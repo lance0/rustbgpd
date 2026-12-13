@@ -861,10 +861,8 @@ pub(crate) enum LoopFlow {
     /// Ran out of elements or hit `break`: the enclosing walk
     /// continues after the loop.
     Completed,
-    /// A body `accept` decided the policy, carrying the deciding
-    /// term's resolved modifications (the caller merges accumulated
-    /// `Continue` modifications under it, as with any permit).
-    Permit(RouteModifications),
+    /// The bit preserves the source spelling (`done` vs `accept`) for explain.
+    Permit(RouteModifications, bool),
     /// A body `reject` decided the policy.
     Deny,
 }
@@ -1822,7 +1820,7 @@ impl CompiledChain {
                             };
                             match outcome.flow {
                                 LoopFlow::Completed => {}
-                                LoopFlow::Permit(mods) => {
+                                LoopFlow::Permit(mods, _) => {
                                     permit_mods = Some(Some(mods));
                                     break;
                                 }
@@ -2076,7 +2074,7 @@ impl CompiledChain {
                         ) {
                             Ok(outcome) => match outcome.flow {
                                 LoopFlow::Completed => {}
-                                LoopFlow::Permit(mods) => {
+                                LoopFlow::Permit(mods, _) => {
                                     return match continued {
                                         Some(mut acc) => {
                                             if let Err(kind) = charge_merge(fuel, Some(&acc), &mods)
@@ -2261,7 +2259,7 @@ impl CompiledChain {
                     continue;
                 }
                 match &term.action {
-                    TermAction::Permit(mods) => {
+                    TermAction::Permit(mods) | TermAction::Done(mods) => {
                         let resolved = self
                             .resolve_computed(
                                 mods,
@@ -2273,7 +2271,10 @@ impl CompiledChain {
                         return Ok(LoopOutcome {
                             iterations,
                             decided_at: Some(iterations - 1),
-                            flow: LoopFlow::Permit(resolved.unwrap_or_else(|| mods.clone())),
+                            flow: LoopFlow::Permit(
+                                resolved.unwrap_or_else(|| mods.clone()),
+                                matches!(term.action, TermAction::Done(_)),
+                            ),
                         });
                     }
                     TermAction::Deny => {
@@ -2372,7 +2373,7 @@ impl CompiledChain {
                             .map_err(|(kind, _)| (kind, iterations - 1))?;
                         match outcome.flow {
                             LoopFlow::Completed => {}
-                            flow @ (LoopFlow::Permit(_) | LoopFlow::Deny) => {
+                            flow @ (LoopFlow::Permit(..) | LoopFlow::Deny) => {
                                 return Ok(LoopOutcome {
                                     iterations,
                                     decided_at: Some(iterations - 1),

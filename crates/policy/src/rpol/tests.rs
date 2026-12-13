@@ -12220,6 +12220,188 @@ mod typed_parameter_round_three {
     }
 }
 
+mod done {
+    use super::*;
+    use crate::eval::DatasetPins;
+    use crate::{NamedPolicy, PolicyChain, explain_chain_statements};
+
+    const PROGRAM: &str = "
+        policy leaf(n: u32) {
+            default-action reject
+            term finish { if route.med == n { set med route.origin-as; done } }
+            term back { accept }
+        }
+        policy middle { term m { add community 65000:1; apply leaf(7); reject } }
+        policy outer { term o { set local-pref 300; apply middle; reject } }
+        policy flat {
+            term o { set local-pref 300; add community 65000:1 }
+            term finish { if route.med == 7 { set med route.origin-as; accept } }
+            term rest { reject }
+        }
+        policy veto { term guard { reject } }
+        test finish {
+            route { prefix 192.0.2.0/24; med 7; as-path \"64500\" }
+            expect outer == accept with only local-pref 300, community 65000:1, med 64500
+            expect flat == accept with only local-pref 300, community 65000:1, med 64500
+            expect chain [outer, veto] == reject
+        }";
+
+    fn chain(file: &RpolFile, names: &[&str]) -> PolicyChain {
+        let mut store = SetStore::new();
+        PolicyChain::from_named(
+            names
+                .iter()
+                .map(|name| {
+                    let compiled = file.compile_policy(name, &[], &mut store).unwrap();
+                    NamedPolicy::from_rpol((*name).into(), Arc::new(compiled))
+                })
+                .collect(),
+        )
+    }
+
+    #[test]
+    fn nested_done_matches_handwritten_member_in_every_walk() {
+        let file = RpolFile::parse(PROGRAM).unwrap();
+        let (report, coverage) = file.run_tests_with_coverage();
+        assert!(report.all_passed(), "{:?}", report.failures);
+        let leaf = coverage.policies.iter().find(|p| p.name == "leaf").unwrap();
+        assert_eq!(leaf.terms[0].matched, 2);
+        assert_eq!(leaf.terms[1].evaluated, 0);
+        for veto in [false, true] {
+            let nested = chain(&file, if veto { &["outer", "veto"] } else { &["outer"] });
+            let flat = chain(&file, if veto { &["flat", "veto"] } else { &["flat"] });
+            for (med, origin_asn) in [(7, Some(64500)), (8, None), (7, None)] {
+                let ctx = RouteContext {
+                    med: Some(med),
+                    origin_asn,
+                    ..absent_ctx()
+                };
+                let (expected, fuel) = flat.compiled().evaluate_measuring_fuel(&ctx);
+                let ir = nested.compiled();
+                assert_eq!(ir.evaluate_measuring_fuel(&ctx), (expected.clone(), fuel));
+                assert_eq!(nested.evaluate(&ctx), expected);
+                let (result, attribution) = nested.evaluate_with_attribution(&ctx);
+                assert_eq!(result, expected);
+                assert_eq!(
+                    attribution.eval_error.is_some(),
+                    med == 7 && origin_asn.is_none()
+                );
+                assert_eq!(ir.evaluate_with_deny_attribution(&ctx).0, expected);
+                let frame = DatasetPins::default().frame(ir);
+                assert_eq!(ir.evaluate_pinned(&ctx, &frame), expected);
+                let mut hits = ir.zero_term_hits();
+                assert_eq!(ir.evaluate_recording_hits(&ctx, &mut hits), expected);
+                assert_eq!(
+                    ir.evaluate_recording_coverage(
+                        &ctx,
+                        &mut ir.zero_term_hits(),
+                        &mut ir.zero_term_hits()
+                    ),
+                    expected
+                );
+                let trace = explain_chain_statements(Some(&nested), &ctx);
+                assert_eq!(trace.action, expected.action);
+                if origin_asn.is_some() {
+                    let step = &trace.steps[0];
+                    assert!(
+                        step.term_name
+                            .as_ref()
+                            .unwrap()
+                            .ends_with("/leaf(7):finish")
+                    );
+                    assert!(
+                        step.term_traces
+                            .iter()
+                            .any(|line| line.contains("done [matched]"))
+                    );
+                    assert_eq!(trace.steps.len(), 1 + usize::from(veto));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn done_leaves_both_callee_and_caller_loops_with_staged_writes() {
+        let file = RpolFile::parse(
+            "
+            asn-set pair { 1, 2 }
+            policy child { term scan { for a in pair {
+                if a == 2 { set med a; done }
+                set local-pref 99
+            } reject } }
+            policy parent { term scan { for b in pair { apply child; reject } reject } }
+            policy flat { term scan { for b in pair { for a in pair {
+                if a == 2 { set med a; accept }
+                set local-pref 99
+            } reject } reject } }",
+        )
+        .unwrap();
+        let parent = chain(&file, &["parent"]);
+        let ctx = absent_ctx();
+        let (result, fuel) = parent.compiled().evaluate_measuring_fuel(&ctx);
+        assert_eq!(fuel, 3);
+        assert_eq!(result.action, PolicyAction::Permit);
+        assert_eq!(result.modifications.set_local_pref, Some(99));
+        assert_eq!(result.modifications.set_med, Some(2));
+        assert_eq!(
+            chain(&file, &["flat"])
+                .compiled()
+                .evaluate_measuring_fuel(&ctx),
+            (result.clone(), fuel)
+        );
+        assert_eq!(
+            parent
+                .compiled()
+                .evaluate_recording_hits(&ctx, &mut parent.compiled().zero_term_hits()),
+            result
+        );
+        let trace = explain_chain_statements(Some(&parent), &ctx);
+        assert_eq!(trace.action, result.action);
+        assert!(
+            trace.steps[0]
+                .term_traces
+                .iter()
+                .any(|line| line.contains("loop done at iteration 1"))
+        );
+    }
+
+    #[test]
+    fn done_is_contextual_and_terminal_but_never_a_predicate_result() {
+        let source = "policy done(done: u32) { term done { set med done done } }
+            policy use-it { term t { apply done(42) reject } }";
+        let formatted = super::super::format_rpol(source).unwrap();
+        assert!(formatted.contains("set med done\n"), "{formatted}");
+        assert!(formatted.contains("apply done(42)"), "{formatted}");
+        assert_eq!(super::super::format_rpol(&formatted).unwrap(), formatted);
+        assert_eq!(compile_ok(source), compile_ok(&formatted));
+        for body in [
+            "done; reject",
+            "if route.med == 7 { done; accept }",
+            "for c in route.communities { done; break }",
+        ] {
+            let (_, error) = diagnostics_of(&format!("policy p {{ term t {{ {body} }} }}"));
+            assert!(error.contains("unreachable"), "{error}");
+        }
+        let (_, error) = diagnostics_of(
+            "policy target { term t { if route.med == 1 { done } } }
+            policy p { term t { if apply(target) { accept } } }",
+        );
+        assert!(
+            error.contains("contains `done`") && error.contains("use `accept`"),
+            "{error}"
+        );
+        let file = RpolFile::parse("policy p { term t { done } term never { reject } }").unwrap();
+        assert!(
+            file.run_tests_with_coverage()
+                .1
+                .lints
+                .iter()
+                .any(|l| l.kind == super::super::LintKind::UnreachableTerm
+                    && l.message.contains("never"))
+        );
+    }
+}
+
 // ─── `apply p(args)` as a statement ────────────────────────────────
 
 mod callable_policies {

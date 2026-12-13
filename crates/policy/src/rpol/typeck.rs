@@ -527,7 +527,9 @@ fn prepend_walk(
             Stmt::Action(ActionStmt::Prepend { count: n, .. }) => {
                 running = running.saturating_add(count(n));
             }
-            Stmt::Action(ActionStmt::Accept(_)) => return (None, peak.max(running)),
+            Stmt::Action(ActionStmt::Accept(_) | ActionStmt::Done(_)) => {
+                return (None, peak.max(running));
+            }
             Stmt::Action(ActionStmt::Reject(_)) => return (None, peak),
             Stmt::Action(_) => {}
             Stmt::Call(call_stmt) => {
@@ -1288,7 +1290,7 @@ impl<'a> Checker<'a> {
                 Stmt::Action(action) => {
                     self.check_action(action, scope, loop_depth);
                     match action {
-                        ActionStmt::Accept(_) | ActionStmt::Reject(_) => {
+                        ActionStmt::Accept(_) | ActionStmt::Done(_) | ActionStmt::Reject(_) => {
                             terminated = Some((action.span(), "the term already decided here"));
                         }
                         ActionStmt::Break(_) | ActionStmt::Continue(_) => {
@@ -1608,6 +1610,7 @@ impl<'a> Checker<'a> {
             if matches!(
                 action,
                 ActionStmt::Accept(_)
+                    | ActionStmt::Done(_)
                     | ActionStmt::Reject(_)
                     | ActionStmt::Break(_)
                     | ActionStmt::Continue(_)
@@ -1729,6 +1732,7 @@ impl<'a> Checker<'a> {
                 );
             }
             ActionStmt::Accept(_)
+            | ActionStmt::Done(_)
             | ActionStmt::Reject(_)
             | ActionStmt::SetNextHop(..)
             | ActionStmt::Community {
@@ -2776,6 +2780,18 @@ impl<'a> Checker<'a> {
                 let Some(target) = self.check_policy_ref(policy, args, *span, scope) else {
                     return;
                 };
+                if let Some(at) = first_action(target, |a| matches!(a, ActionStmt::Done(_))) {
+                    self.push_diag(
+                        Diagnostic::coded(
+                            DiagnosticCode::Typecheck,
+                            *span,
+                            format!("cannot `apply(...)` policy `{}`: it contains `done`", policy.node),
+                            "a predicate cannot end the calling policy",
+                        )
+                        .with_label(at, "`done` here")
+                        .with_note("use `accept` to return true, or call the policy with an `apply` statement"),
+                    );
+                }
                 // A policy with an `apply` statement runs another policy's
                 // terms, which a pure predicate cannot.
                 if let Some(call_span) = first_call_stmt(target) {
@@ -2802,7 +2818,9 @@ impl<'a> Checker<'a> {
                 // that declares bindings is rejected here rather than
                 // given silently divergent semantics. LAN-304 `fn` is
                 // the designed vehicle for composing computed values.
-                if let Some(let_span) = first_let(target) {
+                if let Some(let_span) =
+                    first_action(target, |a| matches!(a, ActionStmt::Let { .. }))
+                {
                     self.push_diag(
                         Diagnostic::coded(
                             DiagnosticCode::Typecheck,
@@ -4818,19 +4836,19 @@ fn action_value_cost(action: &ActionStmt, fns: &HashMap<&str, FnCost>) -> u64 {
     }
 }
 
-/// Span of the first `let` statement anywhere in a policy — term
-/// bodies, `if`/`else` bodies, and loop bodies — or `None`. Backs the
-/// LAN-302 `apply`-target rejection.
-fn first_let(def: &PolicyDef) -> Option<Span> {
-    fn in_stmts(stmts: &[Stmt]) -> Option<Span> {
+/// Find a forbidden action in a predicate target, including nested bodies.
+fn first_action(def: &PolicyDef, pred: fn(&ActionStmt) -> bool) -> Option<Span> {
+    fn in_stmts(stmts: &[Stmt], pred: fn(&ActionStmt) -> bool) -> Option<Span> {
         stmts.iter().find_map(|stmt| match stmt {
-            Stmt::Action(ActionStmt::Let { span, .. }) => Some(*span),
-            Stmt::Action(_) | Stmt::Call(_) => None,
-            Stmt::If(if_stmt) => if_stmt.bodies().find_map(in_stmts),
-            Stmt::For(for_stmt) => in_stmts(&for_stmt.body),
+            Stmt::Action(action) => pred(action).then(|| action.span()),
+            Stmt::Call(_) => None,
+            Stmt::If(if_stmt) => if_stmt.bodies().find_map(|body| in_stmts(body, pred)),
+            Stmt::For(for_stmt) => in_stmts(&for_stmt.body, pred),
         })
     }
-    def.terms.iter().find_map(|term| in_stmts(&term.stmts))
+    def.terms
+        .iter()
+        .find_map(|term| in_stmts(&term.stmts, pred))
 }
 
 /// Span of the first `apply` statement anywhere in a policy, or `None`.

@@ -317,6 +317,7 @@ pub(super) fn row_contents(action: &TermAction, chain: &CompiledChain) -> String
     };
     match action {
         TermAction::Permit(mods) => staged("accept", mods),
+        TermAction::Done(mods) => staged("done", mods),
         TermAction::Deny => "reject".to_string(),
         TermAction::Continue(mods) => staged("continue", mods),
         TermAction::Bind { name, expr, .. } => format!("let {name} = {expr}"),
@@ -768,6 +769,7 @@ const CONSTRUCTS: &[&str] = &[
     "ast.for.field",
     "ast.for.set",
     "ast.action.accept",
+    "ast.action.done",
     "ast.action.reject",
     "ast.action.set-local-pref",
     "ast.action.set-med",
@@ -1007,6 +1009,7 @@ const CONSTRUCTS: &[&str] = &[
     "ir.value.max",
     "ir.value.clamp",
     "ir.action.permit",
+    "ir.action.done",
     "ir.action.deny",
     "ir.action.continue",
     "ir.action.bind",
@@ -1100,6 +1103,7 @@ fn ast_stmts(stmts: &[Stmt], seen: &mut Seen) {
 fn ast_action(action: &ActionStmt, seen: &mut Seen) {
     let name = match action {
         ActionStmt::Accept(_) => "ast.action.accept",
+        ActionStmt::Done(_) => "ast.action.done",
         ActionStmt::Reject(_) => "ast.action.reject",
         ActionStmt::SetLocalPref(value, _) => {
             ast_value(value, seen);
@@ -1677,6 +1681,10 @@ fn ir_action(
     let mods = match &term.action {
         TermAction::Permit(mods) => {
             seen.insert("ir.action.permit");
+            Some(mods)
+        }
+        TermAction::Done(mods) => {
+            seen.insert("ir.action.done");
             Some(mods)
         }
         TermAction::Deny => {

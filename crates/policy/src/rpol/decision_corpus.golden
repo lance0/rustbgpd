@@ -1,21 +1,22 @@
-# rpol decision corpus: 285 programs, 2107 cases. Regenerate with
+# rpol decision corpus: 286 programs, 2153 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
-ast.policy.default-action 57
+ast.policy.default-action 70
 ast.policy.parameters 37
-ast.stmt.if 647
+ast.stmt.if 667
 ast.stmt.else-if 31
 ast.stmt.else 76
 ast.stmt.nested-if 13
-ast.stmt.for 113
-ast.stmt.call 81
+ast.stmt.for 123
+ast.stmt.call 96
 ast.for.field 102
-ast.for.set 11
-ast.action.accept 1431
-ast.action.reject 532
-ast.action.set-local-pref 213
-ast.action.set-med 371
+ast.for.set 21
+ast.action.accept 1420
+ast.action.done 23
+ast.action.reject 562
+ast.action.set-local-pref 211
+ast.action.set-med 381
 ast.action.set-next-hop-self 3
 ast.action.set-next-hop-address 9
 ast.action.set-next-hop-parameter 1
@@ -31,7 +32,7 @@ ast.community.kind.standard 568
 ast.community.kind.large 94
 ast.community.kind.extended 60
 ast.community.kind.any 2
-ast.literal.standard 483
+ast.literal.standard 486
 ast.literal.large 29
 ast.literal.route-target 13
 ast.literal.route-origin 2
@@ -48,25 +49,25 @@ ast.action.continue 22
 ast.expr.or 11
 ast.expr.and 45
 ast.expr.not 5
-ast.expr.cmp 332
+ast.expr.cmp 340
 ast.expr.in 134
 ast.expr.ident-in 69
-ast.expr.has 9
+ast.expr.has 12
 ast.expr.has-parameter 1
 ast.expr.exists 4
 ast.expr.matches 26
 ast.expr.contains 6
 ast.contains.literal 5
 ast.contains.parameter 1
-ast.expr.value-cmp 120
+ast.expr.value-cmp 130
 ast.expr.apply 1
 ast.call-arg.integer 292
 ast.call-arg.name 312
 ast.call-arg.community 178
 ast.call-arg.ip 178
-ast.value.literal 500
+ast.value.literal 508
 ast.value.community 22
-ast.value.identifier 106
+ast.value.identifier 116
 ast.value.field 215
 ast.value.arithmetic 161
 ast.value.call 72
@@ -75,23 +76,23 @@ ast.arith.sub 35
 ast.arith.mul 81
 ast.arith.div 11
 ast.arith.rem 11
-ast.cmp.eq 222
+ast.cmp.eq 232
 ast.cmp.ne 40
-ast.cmp.ge 222
+ast.cmp.ge 230
 ast.cmp.le 4
-ast.rhs.integer 163
+ast.rhs.integer 171
 ast.rhs.identifier 92
 ast.rhs.ip 9
 ast.rhs.prefix 57
 ast.rhs.string 9
 ast.rhs.field 9
 ast.field.route.prefix 148
-ast.field.route.communities 77
+ast.field.route.communities 80
 ast.field.route.large-communities 1
 ast.field.route.ext-communities 10
 ast.field.route.any-community 5
 ast.field.route.as-path 97
-ast.field.route.as-path.len 68
+ast.field.route.as-path.len 76
 ast.field.route.as-path.first 5
 ast.field.route.as-path.unique-len 3
 ast.field.route.communities.len 4
@@ -140,16 +141,16 @@ ast.param.ip 2
 ast.decl.import 20
 ast.decl.prefix-set 784
 ast.decl.prefix-set.ge-le 499
-ast.decl.community-set 778
-ast.decl.asn-set 521
+ast.decl.community-set 779
+ast.decl.asn-set 553
 ast.decl.as-path-set 24
 ast.decl.dataset.prefix-set 4
 ast.decl.dataset.asn-set 5
 ast.decl.dataset.community-set 132
 ast.decl.fn 31
 ast.decl.fn.let 21
-ast.decl.test 1407
-ast.set.community.standard 768
+ast.decl.test 1453
+ast.set.community.standard 769
 ast.set.community.large 173
 ast.set.community.route-target 132
 ast.set.community.route-origin 132
@@ -166,11 +167,11 @@ ast.set.pattern-field.private-as 132
 ast.set.asn.range 27
 ast.set.asn.private-as 10
 ast.test.dataset-override 137
-ast.test.route.prefix 1304
-ast.test.route.communities 986
+ast.test.route.prefix 1361
+ast.test.route.communities 1000
 ast.test.route.large-communities 614
 ast.test.route.ext-communities 313
-ast.test.route.as-path 999
+ast.test.route.as-path 1013
 ast.test.route.next-hop 294
 ast.test.route.local-pref 328
 ast.test.route.med 525
@@ -183,13 +184,13 @@ ast.test.peer.address 294
 ast.test.peer.asn 299
 ast.test.peer.local-as 132
 ast.test.peer.group 186
-ast.test.expect.chain 161
-ast.test.expect.with-only 635
-ast.test.expect.accept 1396
-ast.test.expect.reject 1181
+ast.test.expect.chain 205
+ast.test.expect.with-only 636
+ast.test.expect.accept 1442
+ast.test.expect.reject 1238
 ast.test.expect.error 23
-ast.test.with.local-pref 849
-ast.test.with.med 819
+ast.test.with.local-pref 850
+ast.test.with.med 862
 ast.test.with.next-hop 299
 ast.test.with.community 736
 ast.test.with.prepend 299
@@ -199,21 +200,21 @@ ast.test.with.removes-large-admin 132
 ast.test.with.removes-all 235
 ast.test.with.not-removed 439
 ast.test.with.without-community 56
-ast.test.with.without.local-pref 256
+ast.test.with.without.local-pref 257
 ast.test.with.without.med 132
 ast.test.with.without.next-hop 132
 ast.test.with.without.prepend 132
-ir.guard.true 1549
+ir.guard.true 1581
 ir.guard.prefix-in-set 222
 ir.guard.address-in-set 13
 ir.guard.prefix-eq 286
 ir.guard.prefix-ne 12
-ir.guard.community-contains 52
+ir.guard.community-contains 59
 ir.guard.community-in-set 25
 ir.guard.community-kind-in-set 85
 ir.guard.as-path-matches 127
 ir.guard.as-path-matches-set 23
-ir.guard.as-path-len 98
+ir.guard.as-path-len 112
 ir.guard.origin-as-eq 21
 ir.guard.origin-as-ne 9
 ir.guard.origin-as-in-set 53
@@ -235,37 +236,38 @@ ir.guard.family-is 101
 ir.guard.family-ne 12
 ir.guard.rpki-is 52
 ir.guard.aspa-is 76
-ir.guard.value-cmp 263
+ir.guard.value-cmp 288
 ir.guard.exists 12
 ir.guard.local-in-asn-set 39
 ir.guard.local-in-community-set 15
 ir.guard.in-dataset 10
-ir.guard.and 287
+ir.guard.and 312
 ir.guard.or 15
 ir.guard.not 91
-ir.value.const 304
+ir.value.const 329
 ir.value.community 16
 ir.value.field 239
-ir.value.local 188
+ir.value.local 213
 ir.value.binary 181
 ir.value.min 51
 ir.value.max 11
 ir.value.clamp 11
-ir.action.permit 1389
-ir.action.deny 476
+ir.action.permit 1378
+ir.action.done 38
+ir.action.deny 495
 ir.action.continue 346
-ir.action.bind 165
-ir.action.for-each 113
+ir.action.bind 180
+ir.action.for-each 135
 ir.action.break 50
 ir.action.continue-loop 22
 ir.action.community-var 43
 ir.action.remove-large-community-admin 22
 ir.action.remove-all-communities 77
 ir.action.remove-communities-in-set 48
-ir.mod.set-local-pref 196
+ir.mod.set-local-pref 197
 ir.mod.set-local-pref-computed 62
 ir.mod.set-med 237
-ir.mod.set-med-computed 131
+ir.mod.set-med-computed 153
 ir.mod.set-next-hop 24
 ir.mod.prepend 34
 ir.mod.prepend-computed 22
@@ -526,8 +528,17 @@ crates/policy/fuzz/seeds/rpol_compile/lan-303-loops.rpol | bogon-path-guard | ro
 crates/policy/fuzz/seeds/rpol_compile/lan-303-loops.rpol | bogon-path-guard | row bogon-path-guard walk.1 => #1 for asn in route.as-path { reject | break }
 crates/policy/fuzz/seeds/rpol_compile/lan-303-loops.rpol | strip-scrub | row strip-scrub walk => #2 accept
 crates/policy/fuzz/seeds/rpol_compile/lan-303-loops.rpol | strip-scrub | row strip-scrub walk.1 => #1 for c in route.communities { remove community c | next iteration }
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | row caller t => #3 reject
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | row caller t.1.1/done:#enter => #1 let #return = 0
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | row caller t.1.2/done:scan => #2 for a in peers { done with set med a }
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | chain [caller, veto] | row caller t => #3 reject
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | chain [caller, veto] | row caller t.1.1/done:#enter => #1 let #return = 0
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | chain [caller, veto] | row caller t.1.2/done:scan => #2 for a in peers { done with set med a }
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | chain [caller, veto] | row veto t => #1 reject
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | done | row done scan => #1 for a in peers { done with set med a }
 crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | nested | row nested t => #2 accept
 crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | nested | row nested t.1 => #1 for a in transits { for b in peers { let first = a | continue with add community 65009:1 | break } }
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | veto | row veto t => #1 reject
 crates/policy/fuzz/seeds/rpol_compile/lan-304-fn-depth.rpol | p | row p t => #11 accept
 crates/policy/fuzz/seeds/rpol_compile/lan-304-fn-depth.rpol | p | row p t.1.1 => #1 let f1.x = route.med
 crates/policy/fuzz/seeds/rpol_compile/lan-304-fn-depth.rpol | p | row p t.1.2 => #2 let f2.x = f1.x
@@ -849,25 +860,30 @@ docs/reference/rpol-language.md#2eb648d1b1173957 | med-minus | row med-minus t =
 docs/reference/rpol-language.md#2eb648d1b1173957 | med-plus | row med-plus t => #1 accept with set med route.med + 10
 docs/reference/rpol-language.md#44f6dee15d76fa13 | strip-many-communities | row strip-many-communities rest => #2 accept
 docs/reference/rpol-language.md#44f6dee15d76fa13 | strip-many-communities | row strip-many-communities too-many => #1 remove community *; remove ext-community *; remove large-community *:*:*
-docs/reference/rpol-language.md#4693595e0f36013f | chain [finish, later-member] | row finish t => #1 accept with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | chain [finish, later-member] | row later-member t => #1 accept with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | chain [finish, reject-long] | row finish t => #1 accept with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | chain [finish, reject-long] | row reject-long t => #1 reject
-docs/reference/rpol-language.md#4693595e0f36013f | chain [later-member, finish] | row finish t => #1 accept with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | chain [later-member, finish] | row later-member t => #1 accept with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | chain [reject-long, finish] | row finish t => #1 accept with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | chain [reject-long, finish] | row reject-long t => #1 reject
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | row done-then-checks done-path => #1 accept with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | row done-then-checks too-long => #2 reject
-docs/reference/rpol-language.md#4693595e0f36013f | finish | row finish t => #1 accept with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | row from-65001 rest => #2 accept
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | row from-65001 t => #1 accept with set local-pref 150
-docs/reference/rpol-language.md#4693595e0f36013f | later-member | row later-member t => #1 accept with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | reject-long | row reject-long t => #1 reject
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | row tiers-then-check rest => #4 accept
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | row tiers-then-check tiers => #2 continue with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | row tiers-then-check tiers.1 => #1 continue with set local-pref 300
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | row tiers-then-check too-long => #3 reject
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [done-then-checks, reject-long] | row done-then-checks done-path.1/finish:#enter => #1 let #return = 0
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [done-then-checks, reject-long] | row done-then-checks done-path/finish:t => #2 done with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [done-then-checks, reject-long] | row done-then-checks too-long => #3 reject
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [done-then-checks, reject-long] | row reject-long t => #1 reject
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [finish, later-member] | row finish t => #1 done with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [finish, later-member] | row later-member t => #1 accept with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [finish, reject-long] | row finish t => #1 done with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [finish, reject-long] | row reject-long t => #1 reject
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [later-member, finish] | row finish t => #1 done with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [later-member, finish] | row later-member t => #1 accept with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [reject-long, finish] | row finish t => #1 done with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | chain [reject-long, finish] | row reject-long t => #1 reject
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | row done-then-checks done-path.1/finish:#enter => #1 let #return = 0
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | row done-then-checks done-path/finish:t => #2 done with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | row done-then-checks too-long => #3 reject
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | finish | row finish t => #1 done with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | row from-65001 rest => #2 accept
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | row from-65001 t => #1 accept with set local-pref 150
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | later-member | row later-member t => #1 accept with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | reject-long | row reject-long t => #1 reject
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | row tiers-then-check rest => #4 accept
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | row tiers-then-check tiers => #2 continue with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | row tiers-then-check tiers.1 => #1 continue with set local-pref 300
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | row tiers-then-check too-long => #3 reject
 docs/reference/rpol-language.md#5385c4f5957c146c | origin-guard | row origin-guard customers => #1 accept
 docs/reference/rpol-language.md#5385c4f5957c146c | origin-guard | row origin-guard rest => #2 reject
 docs/reference/rpol-language.md#58f815b259096878 | p | row p dampen => #5 reject
@@ -913,6 +929,8 @@ docs/reference/rpol-language.md#abe95d01360e284b | bogon-guard-regex | row bogon
 docs/reference/rpol-language.md#acbc24b01a712bbc | block-64500 | row block-64500 blocked => #2 reject
 docs/reference/rpol-language.md#acbc24b01a712bbc | block-64500 | row block-64500 no-origin => #1 reject
 docs/reference/rpol-language.md#acbc24b01a712bbc | block-64500 | row block-64500 rest => #3 accept
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | row pass-gold eligible => #2 accept
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | row pass-gold length => #1 reject
 docs/reference/rpol-language.md#b0fe94130099f5a7 | no-invalid-asn-in-path | row no-invalid-asn-in-path invalid => #1 for asn in route.as-path { reject }
 docs/reference/rpol-language.md#b0fe94130099f5a7 | no-invalid-asn-in-path | row no-invalid-asn-in-path rest => #2 accept
 docs/reference/rpol-language.md#bf2317ce88f600e9 | customer-in | row customer-in common.1/customer-common(200):#enter => #1 let #return = 0
@@ -1159,6 +1177,8 @@ crates/policy/fuzz/seeds/rpol_compile/lan-303-loops.rpol | bogon-path-guard | m0
 crates/policy/fuzz/seeds/rpol_compile/lan-303-loops.rpol | bogon-path-guard | m09-evpn => permit
 crates/policy/fuzz/seeds/rpol_compile/lan-303-loops.rpol | bogon-path-guard | m10-v6-bogon => deny
 crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | test nested-runs | nested => permit with add community 65009:1
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | test nested-done | caller => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | test nested-done | chain [caller, veto] => deny
 crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | nested | m01-v4-transit => permit with add community 65009:1
 crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | nested | m02-v4-invalid-long => permit with add community 65009:1
 crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | nested | m03-v6-tagged => permit with add community 65009:1
@@ -1169,6 +1189,36 @@ crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | nested | m07-d
 crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | nested | m08-host-routes => permit with add community 65009:1
 crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | nested | m09-evpn => permit with add community 65009:1
 crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | nested | m10-v6-bogon => permit with add community 65009:1
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | done | m01-v4-transit => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | done | m02-v4-invalid-long => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | done | m03-v6-tagged => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | done | m04-bare => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | done | m05-internal => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | done | m06-local-as-set => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | done | m07-default => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | done | m08-host-routes => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | done | m09-evpn => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | done | m10-v6-bogon => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | m01-v4-transit => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | m02-v4-invalid-long => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | m03-v6-tagged => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | m04-bare => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | m05-internal => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | m06-local-as-set => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | m07-default => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | m08-host-routes => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | m09-evpn => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | caller | m10-v6-bogon => permit with set med 65020
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | veto | m01-v4-transit => deny
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | veto | m02-v4-invalid-long => deny
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | veto | m03-v6-tagged => deny
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | veto | m04-bare => deny
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | veto | m05-internal => deny
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | veto | m06-local-as-set => deny
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | veto | m07-default => deny
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | veto | m08-host-routes => deny
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | veto | m09-evpn => deny
+crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol | veto | m10-v6-bogon => deny
 crates/policy/fuzz/seeds/rpol_compile/lan-304-fn-depth.rpol | p | m01-v4-transit => permit
 crates/policy/fuzz/seeds/rpol_compile/lan-304-fn-depth.rpol | p | m02-v4-invalid-long => deny
 crates/policy/fuzz/seeds/rpol_compile/lan-304-fn-depth.rpol | p | m03-v6-tagged => permit
@@ -2785,79 +2835,93 @@ docs/reference/rpol-language.md#18fe62d24c72b97d | tag-only | m07-default => per
 docs/reference/rpol-language.md#18fe62d24c72b97d | tag-only | m08-host-routes => permit with add community 65000:1
 docs/reference/rpol-language.md#18fe62d24c72b97d | tag-only | m09-evpn => permit with add community 65000:1
 docs/reference/rpol-language.md#18fe62d24c72b97d | tag-only | m10-v6-bogon => permit with add community 65000:1
-docs/reference/rpol-language.md#4693595e0f36013f | test first-branch-wins-over-a-later-branch | tiers-then-check => permit with set local-pref 300
-docs/reference/rpol-language.md#4693595e0f36013f | test later-check-runs-after-a-modifying-branch | tiers-then-check => deny
-docs/reference/rpol-language.md#4693595e0f36013f | test second-branch-applies-alone | tiers-then-check => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | test neighbor-is-matches-first-asn | from-65001 => permit with set local-pref 150
-docs/reference/rpol-language.md#4693595e0f36013f | test neighbor-is-is-boundary-anchored | from-65001 => permit
-docs/reference/rpol-language.md#4693595e0f36013f | test neighbor-is-matches-a-one-asn-path | from-65001 => permit with set local-pref 150
-docs/reference/rpol-language.md#4693595e0f36013f | test neighbor-is-ignores-later-asns | from-65001 => permit
-docs/reference/rpol-language.md#4693595e0f36013f | test accept-does-not-stop-the-chain | chain [finish, later-member] => permit with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | test last-in-the-chain-keeps-its-scalar-write | chain [later-member, finish] => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | test a-rejection-wins-in-either-order | chain [reject-long, finish] => deny
-docs/reference/rpol-language.md#4693595e0f36013f | test a-rejection-wins-in-either-order | chain [finish, reject-long] => deny
-docs/reference/rpol-language.md#4693595e0f36013f | test done-path-skips-the-later-check | done-then-checks => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | test other-paths-still-run-the-check | done-then-checks => deny
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | m01-v4-transit => permit
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | m02-v4-invalid-long => deny
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | m03-v6-tagged => permit
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | m04-bare => permit
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | m05-internal => permit with set local-pref 300
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | m06-local-as-set => permit
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | m07-default => permit
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | m08-host-routes => permit
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | m09-evpn => permit
-docs/reference/rpol-language.md#4693595e0f36013f | tiers-then-check | m10-v6-bogon => permit
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | m01-v4-transit => permit
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | m02-v4-invalid-long => permit
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | m03-v6-tagged => permit
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | m04-bare => permit
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | m05-internal => permit
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | m06-local-as-set => permit
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | m07-default => permit
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | m08-host-routes => permit
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | m09-evpn => permit
-docs/reference/rpol-language.md#4693595e0f36013f | from-65001 | m10-v6-bogon => permit
-docs/reference/rpol-language.md#4693595e0f36013f | finish | m01-v4-transit => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | finish | m02-v4-invalid-long => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | finish | m03-v6-tagged => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | finish | m04-bare => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | finish | m05-internal => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | finish | m06-local-as-set => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | finish | m07-default => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | finish | m08-host-routes => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | finish | m09-evpn => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | finish | m10-v6-bogon => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | later-member | m01-v4-transit => permit with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | later-member | m02-v4-invalid-long => permit with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | later-member | m03-v6-tagged => permit with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | later-member | m04-bare => permit with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | later-member | m05-internal => permit with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | later-member | m06-local-as-set => permit with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | later-member | m07-default => permit with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | later-member | m08-host-routes => permit with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | later-member | m09-evpn => permit with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | later-member | m10-v6-bogon => permit with set local-pref 100
-docs/reference/rpol-language.md#4693595e0f36013f | reject-long | m01-v4-transit => permit
-docs/reference/rpol-language.md#4693595e0f36013f | reject-long | m02-v4-invalid-long => deny
-docs/reference/rpol-language.md#4693595e0f36013f | reject-long | m03-v6-tagged => permit
-docs/reference/rpol-language.md#4693595e0f36013f | reject-long | m04-bare => permit
-docs/reference/rpol-language.md#4693595e0f36013f | reject-long | m05-internal => permit
-docs/reference/rpol-language.md#4693595e0f36013f | reject-long | m06-local-as-set => permit
-docs/reference/rpol-language.md#4693595e0f36013f | reject-long | m07-default => permit
-docs/reference/rpol-language.md#4693595e0f36013f | reject-long | m08-host-routes => permit
-docs/reference/rpol-language.md#4693595e0f36013f | reject-long | m09-evpn => permit
-docs/reference/rpol-language.md#4693595e0f36013f | reject-long | m10-v6-bogon => permit
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | m01-v4-transit => permit
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | m02-v4-invalid-long => deny
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | m03-v6-tagged => permit
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | m04-bare => permit
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | m05-internal => permit with set local-pref 200
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | m06-local-as-set => permit
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | m07-default => permit
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | m08-host-routes => permit
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | m09-evpn => permit
-docs/reference/rpol-language.md#4693595e0f36013f | done-then-checks | m10-v6-bogon => permit
+docs/reference/rpol-language.md#adca58edcd305dde | test eligible | pass-gold => permit
+docs/reference/rpol-language.md#adca58edcd305dde | test later-drop-wins | pass-gold => deny
+docs/reference/rpol-language.md#adca58edcd305dde | test no-pass | pass-gold => deny
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | m01-v4-transit => deny
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | m02-v4-invalid-long => deny
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | m03-v6-tagged => deny
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | m04-bare => deny
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | m05-internal => permit
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | m06-local-as-set => deny
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | m07-default => deny
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | m08-host-routes => deny
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | m09-evpn => deny
+docs/reference/rpol-language.md#adca58edcd305dde | pass-gold | m10-v6-bogon => deny
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test first-branch-wins-over-a-later-branch | tiers-then-check => permit with set local-pref 300
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test later-check-runs-after-a-modifying-branch | tiers-then-check => deny
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test second-branch-applies-alone | tiers-then-check => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test neighbor-is-matches-first-asn | from-65001 => permit with set local-pref 150
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test neighbor-is-is-boundary-anchored | from-65001 => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test neighbor-is-matches-a-one-asn-path | from-65001 => permit with set local-pref 150
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test neighbor-is-ignores-later-asns | from-65001 => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test done-does-not-stop-the-chain | chain [finish, later-member] => permit with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test last-in-the-chain-keeps-its-scalar-write | chain [later-member, finish] => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test a-rejection-wins-in-either-order | chain [reject-long, finish] => deny
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test a-rejection-wins-in-either-order | chain [finish, reject-long] => deny
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test done-path-skips-the-later-check | done-then-checks => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test done-path-skips-the-later-check | chain [done-then-checks, reject-long] => deny
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | test other-paths-still-run-the-check | done-then-checks => deny
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | m01-v4-transit => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | m02-v4-invalid-long => deny
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | m03-v6-tagged => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | m04-bare => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | m05-internal => permit with set local-pref 300
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | m06-local-as-set => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | m07-default => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | m08-host-routes => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | m09-evpn => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | tiers-then-check | m10-v6-bogon => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | m01-v4-transit => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | m02-v4-invalid-long => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | m03-v6-tagged => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | m04-bare => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | m05-internal => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | m06-local-as-set => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | m07-default => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | m08-host-routes => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | m09-evpn => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | from-65001 | m10-v6-bogon => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | finish | m01-v4-transit => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | finish | m02-v4-invalid-long => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | finish | m03-v6-tagged => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | finish | m04-bare => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | finish | m05-internal => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | finish | m06-local-as-set => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | finish | m07-default => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | finish | m08-host-routes => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | finish | m09-evpn => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | finish | m10-v6-bogon => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | later-member | m01-v4-transit => permit with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | later-member | m02-v4-invalid-long => permit with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | later-member | m03-v6-tagged => permit with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | later-member | m04-bare => permit with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | later-member | m05-internal => permit with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | later-member | m06-local-as-set => permit with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | later-member | m07-default => permit with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | later-member | m08-host-routes => permit with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | later-member | m09-evpn => permit with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | later-member | m10-v6-bogon => permit with set local-pref 100
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | reject-long | m01-v4-transit => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | reject-long | m02-v4-invalid-long => deny
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | reject-long | m03-v6-tagged => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | reject-long | m04-bare => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | reject-long | m05-internal => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | reject-long | m06-local-as-set => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | reject-long | m07-default => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | reject-long | m08-host-routes => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | reject-long | m09-evpn => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | reject-long | m10-v6-bogon => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m01-v4-transit => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m02-v4-invalid-long => deny
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m03-v6-tagged => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m04-bare => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m05-internal => permit with set local-pref 200
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m06-local-as-set => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m07-default => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m08-host-routes => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m09-evpn => permit
+docs/reference/rpol-language.md#45b1a36c8c2ba9bc | done-then-checks | m10-v6-bogon => permit
 examples/manrs-action1/member-a-irr.rpol | test authorized-origin-and-prefix-is-accepted | member-a-irr => permit
 examples/manrs-action1/member-a-irr.rpol | test registered-prefix-with-wrong-origin-is-rejected | member-a-irr => deny
 examples/manrs-action1/member-a-irr.rpol | test registered-origin-with-other-prefix-is-rejected | member-a-irr => deny

@@ -18,3 +18,14 @@ test nested-runs {
     route { }
     expect nested == accept
 }
+
+policy done {
+    term scan { for a in peers { if a == 65020 { set med a; done } } }
+}
+policy caller { term t { apply done; reject } }
+policy veto { term t { reject } }
+test nested-done {
+    route { prefix 192.0.2.0/24 }
+    expect caller == accept with med 65020
+    expect chain [caller, veto] == reject
+}

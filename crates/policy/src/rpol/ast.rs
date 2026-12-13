@@ -687,6 +687,8 @@ impl PrependAsArg {
 pub enum ActionStmt {
     /// `accept` — terminal permit.
     Accept(Span),
+    /// `done` — permit the chain member, even inside a called policy.
+    Done(Span),
     /// `reject` — terminal deny.
     Reject(Span),
     /// `set local-pref <value-expr>` (a plain literal or parameter is
@@ -748,6 +750,7 @@ impl ActionStmt {
     pub fn span(&self) -> Span {
         match self {
             ActionStmt::Accept(span)
+            | ActionStmt::Done(span)
             | ActionStmt::Reject(span)
             | ActionStmt::SetLocalPref(_, span)
             | ActionStmt::SetMed(_, span)
