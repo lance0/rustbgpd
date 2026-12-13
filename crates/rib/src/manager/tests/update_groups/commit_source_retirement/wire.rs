@@ -808,3 +808,97 @@ async fn ordinary_drain_starts_no_chunk_on_admission() {
     assert_eq!(permit.unfinished(), 0);
     assert!(manager.loc_rib.get(&key).is_some());
 }
+const RELEASE_STALE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 43);
+const RELEASE_FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+
+/// A clean commit while the source family has release pages pending must fall
+/// back before adopting its prepared destination: the shared old-to-new delta
+/// cannot represent a partial initial table, so `owed_release_open` in
+/// `shared_policy_transition_ready_but_replay` refuses it. The control
+/// completes the same release first and commits.
+fn prepared_release(release_mid: bool) -> &'static str {
+    let (manager, peers, _receivers) = rs_fixture(2, 8);
+    let stale = peer_v4(RELEASE_STALE);
+    let mut manager = manager.with_selection_deferral(SelectionDeferralConfig {
+        timeout: std::time::Duration::from_mins(1),
+        waiters: vec![SelectionDeferralWaiterConfig {
+            peer: stale.into(),
+            families: vec![RELEASE_FAMILY],
+        }],
+    });
+    let next = one_prefix_chain(0xFDE8_2102);
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
+        peer: peers[0],
+        export_policy: Some(next.clone()),
+        reply,
+    });
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+    assert_eq!(
+        response.try_recv().unwrap().unwrap(),
+        crate::update::DestinationPreparation::Staged
+    );
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer: stale,
+        session_id: 7,
+        peer_restart_state: false,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: vec![RELEASE_FAMILY],
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+    register_test_peer(&mut manager, stale, 7);
+    let held: Vec<_> = (0..4_096_u32)
+        .map(|index| {
+            let prefix = if index == 0 {
+                fixture_prefix(0)
+            } else {
+                Ipv4Prefix::new(Ipv4Addr::from(0xc612_0000 + index), 32)
+            };
+            crate::test_support::make_route_with_lp(prefix, RELEASE_STALE, 100)
+        })
+        .collect();
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 7,
+        peer: stale,
+        announced: held,
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    while manager.process_next_route_chunk() {}
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: stale,
+        session_id: 7,
+        afi: RELEASE_FAMILY.0,
+        safi: RELEASE_FAMILY.1,
+    });
+    if release_mid {
+        manager.advance_unicast_release();
+        assert!(manager.unicast_release_runnable(), "release pages pending");
+    } else {
+        while manager.unicast_release_runnable() {
+            manager.advance_unicast_release();
+        }
+    }
+    let _response = super::super::start_clean_transition(&mut manager, &peers, &next);
+    let mut outcome = "continue";
+    while outcome == "continue" {
+        (_, outcome) = super::super::step_parked_transition(&mut manager);
+    }
+    outcome
+}
+
+#[tokio::test(start_paused = true)]
+async fn clean_commit_with_pending_release_pages_falls_back() {
+    assert_eq!(prepared_release(true), "fallback");
+    assert_eq!(prepared_release(false), "committed");
+}
