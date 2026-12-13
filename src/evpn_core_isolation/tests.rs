@@ -716,6 +716,7 @@ fn discovery_downs_new_members_and_never_re_downs_an_override() {
         std::slice::from_ref(&owned_m0),
         &BTreeSet::new(),
         &BTreeSet::new(),
+        &BTreeSet::new(),
         &host(),
     );
     assert_eq!(actions.len(), 2, "{actions:?}");
@@ -731,6 +732,7 @@ fn discovery_downs_new_members_and_never_re_downs_an_override() {
         &[],
         &overridden,
         &BTreeSet::new(),
+        &BTreeSet::new(),
         &host(),
     );
     assert_eq!(actions.len(), 1, "{actions:?}");
@@ -742,6 +744,7 @@ fn discovery_downs_new_members_and_never_re_downs_an_override() {
         &binding,
         &links,
         &[],
+        &BTreeSet::new(),
         &BTreeSet::new(),
         &BTreeSet::new(),
         &host(),
@@ -758,6 +761,7 @@ fn discovery_downs_new_members_and_never_re_downs_an_override() {
         std::slice::from_ref(&owned_m0),
         &BTreeSet::new(),
         &left_bond,
+        &BTreeSet::new(),
         &host(),
     );
     assert!(matches!(&actions[0], MemberAction::Redown { entry, .. } if *entry == owned_m0));
@@ -915,6 +919,9 @@ fn kernel(mut answers: Vec<Result<Vec<AdminLinkState>, i32>>) -> AdminLinks {
         link.header.index = state.ifindex;
         if state.admin_up {
             link.header.flags = LinkFlags::Up;
+        }
+        if let Some(master) = state.master {
+            link.attributes.push(LinkAttribute::Controller(master));
         }
         link.attributes.push(LinkAttribute::IfName(state.name));
         RouteNetlinkMessage::NewLink(link)
@@ -1098,3 +1105,278 @@ fn repaired_receipt_clears_the_read_error() {
 
 #[cfg(target_os = "linux")]
 mod netns;
+
+/// A controller with an empty receipt and a locked store.
+fn controller_with_store() -> (Controller, tempfile::TempDir) {
+    let mut controller = controller_with_three_members();
+    controller.receipt.clear();
+    controller.receipt_loaded = true;
+    let directory = tempfile::tempdir().unwrap();
+    controller.store =
+        Some(receipt::ReceiptStore::lock(std::fs::File::open(directory.path()).unwrap()).unwrap());
+    (controller, directory)
+}
+
+/// A kernel whose member `m0` (7) can be raised or lowered. Reads listed in
+/// `silent_reads` get no answer; writes return no answer and lower `m0` only
+/// after `land_after` writes.
+fn member_kernel(
+    state: std::sync::Arc<std::sync::Mutex<Vec<AdminLinkState>>>,
+    writes: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    silent_reads: Vec<usize>,
+    land_after: usize,
+    end_on_write: bool,
+) -> AdminLinks {
+    use netlink_packet_route::RouteNetlinkMessage;
+    use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
+    use rtnetlink::packet_core::{NLM_F_DUMP, NetlinkPayload};
+
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let row = |state: AdminLinkState| {
+        let mut link = LinkMessage::default();
+        link.header.index = state.ifindex;
+        if state.admin_up {
+            link.header.flags = LinkFlags::Up;
+        }
+        if let Some(master) = state.master {
+            link.attributes.push(LinkAttribute::Controller(master));
+        }
+        link.attributes.push(LinkAttribute::IfName(state.name));
+        RouteNetlinkMessage::NewLink(link)
+    };
+    AdminLinks::from_handle(crate::scripted_socket::handle(move |request| {
+        let NetlinkPayload::InnerMessage(message) = &request.payload else {
+            panic!("unexpected request: {request:?}");
+        };
+        match message {
+            RouteNetlinkMessage::GetLink(get) => {
+                if request.header.flags & NLM_F_DUMP != 0 {
+                    let rows = state
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .cloned()
+                        .map(row)
+                        .collect::<Vec<_>>();
+                    return crate::scripted_socket::dump((rows, false));
+                }
+                let read = reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if silent_reads.contains(&read) {
+                    return Vec::new();
+                }
+                match state
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|link| link.ifindex == get.header.index)
+                {
+                    Some(found) => vec![(NetlinkPayload::InnerMessage(row(found.clone())), 0)],
+                    None => Vec::new(),
+                }
+            }
+            RouteNetlinkMessage::SetLink(_) => {
+                assert!(!end_on_write, "the connection ends");
+                let write = writes.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+                if write > land_after {
+                    for link in state.lock().unwrap().iter_mut() {
+                        if link.ifindex == 7 {
+                            link.admin_up = false;
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }))
+}
+
+fn m0_entry() -> (OwnedLink, Vec<AdminLinkState>) {
+    let mut m0 = link(7, "m0", Some(3), true);
+    m0.address = None;
+    m0.bond_perm_hwaddr = None;
+    let links = vec![link(3, "bond0", None, true), m0];
+    let entry = OwnedLink {
+        boot_id: host().boot_id,
+        netns: host().netns,
+        esi: "auto-lacp".into(),
+        binding: "bond0".into(),
+        link: LinkIdentity::in_dump(&links[1], &links),
+    };
+    (entry, links)
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_take_down_is_retried_until_the_link_is_seen_down() {
+    let (mut controller, _directory) = controller_with_store();
+    let (entry, initial) = m0_entry();
+    let state = std::sync::Arc::new(std::sync::Mutex::new(initial));
+    let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    controller.links = Some(member_kernel(
+        std::sync::Arc::clone(&state),
+        std::sync::Arc::clone(&writes),
+        vec![3],
+        1,
+        false,
+    ));
+    controller.take_down(entry.clone()).await;
+    assert_eq!(names(&controller.receipt), ["m0"]);
+    assert!(
+        controller.runtime["bond0"]
+            .unconfirmed
+            .contains(&(7, "m0".to_string()))
+    );
+
+    let binding = snapshot("bond0", Some(esi(1))).bindings["bond0"].clone();
+    let up = state.lock().unwrap().clone();
+    controller.hold_pass("bond0", &binding, &up).await;
+    assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert_eq!(names(&controller.receipt), ["m0"]);
+    assert!(
+        !state
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|l| l.ifindex == 7)
+            .unwrap()
+            .admin_up
+    );
+    assert!(
+        !controller.runtime["bond0"]
+            .unconfirmed
+            .contains(&(7, "m0".to_string()))
+    );
+
+    // Seen down: held, no action. A later raise is an override.
+    let down = state.lock().unwrap().clone();
+    controller.hold_pass("bond0", &binding, &down).await;
+    state
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .find(|l| l.ifindex == 7)
+        .unwrap()
+        .admin_up = true;
+    let raised = state.lock().unwrap().clone();
+    controller.hold_pass("bond0", &binding, &raised).await;
+    assert!(controller.receipt.is_empty(), "the raise is overridden");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_definite_failed_take_down_drops_the_record_and_retries() {
+    let (mut controller, _directory) = controller_with_store();
+    let (entry, initial) = m0_entry();
+    let state = std::sync::Arc::new(std::sync::Mutex::new(initial));
+    let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    controller.links = Some(member_kernel(
+        std::sync::Arc::clone(&state),
+        std::sync::Arc::clone(&writes),
+        Vec::new(),
+        99,
+        false,
+    ));
+    controller.take_down(entry).await;
+    assert!(
+        controller.receipt.is_empty(),
+        "the write definitely did not land"
+    );
+    let binding = snapshot("bond0", Some(esi(1))).bindings["bond0"].clone();
+    let up = state.lock().unwrap().clone();
+    controller.hold_pass("bond0", &binding, &up).await;
+    assert_eq!(writes.load(std::sync::atomic::Ordering::Relaxed), 2);
+    assert!(controller.receipt.is_empty(), "a definite failure drops it");
+    controller.hold_pass("bond0", &binding, &up).await;
+    assert_eq!(
+        writes.load(std::sync::atomic::Ordering::Relaxed),
+        3,
+        "the next poll tries again"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_unconfirmed_raise_keeps_the_record() {
+    let (mut controller, _directory) = controller_with_store();
+    let (entry, mut initial) = m0_entry();
+    initial[1].admin_up = false;
+    let state = std::sync::Arc::new(std::sync::Mutex::new(initial.clone()));
+    let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    controller.receipt.push(entry.clone());
+    controller.links = Some(member_kernel(
+        std::sync::Arc::clone(&state),
+        std::sync::Arc::clone(&writes),
+        vec![3],
+        99,
+        false,
+    ));
+    let down = initial.clone();
+    controller.release_entry(&entry, &down).await;
+    assert_eq!(names(&controller.receipt), ["m0"]);
+    let kept = release_entries(
+        controller.links.as_ref().unwrap(),
+        &host(),
+        &down,
+        vec![entry],
+    )
+    .await
+    .unwrap();
+    assert_eq!(kept.len(), 1, "the helper keeps it too");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ended_connection_keeps_the_record() {
+    let (mut controller, _directory) = controller_with_store();
+    let (entry, mut initial) = m0_entry();
+    initial[1].admin_up = false;
+    let state = std::sync::Arc::new(std::sync::Mutex::new(initial.clone()));
+    let writes = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    controller.receipt.push(entry.clone());
+    controller.links = Some(member_kernel(
+        std::sync::Arc::clone(&state),
+        std::sync::Arc::clone(&writes),
+        Vec::new(),
+        99,
+        true,
+    ));
+    let down = initial.clone();
+    controller.release_entry(&entry, &down).await;
+    assert_eq!(names(&controller.receipt), ["m0"]);
+
+    // The helper uses a fresh connection; ending its write stream is the
+    // same case.
+    let handle = member_kernel(
+        std::sync::Arc::clone(&state),
+        std::sync::Arc::clone(&writes),
+        Vec::new(),
+        99,
+        true,
+    );
+    let kept = release_entries(&handle, &host(), &down, vec![entry])
+        .await
+        .unwrap();
+    assert_eq!(kept.len(), 1, "an ended write keeps the entry");
+}
+
+#[test]
+fn an_unconfirmed_member_is_taken_down_again() {
+    let links = vec![link(3, "bond0", None, true), link(7, "m0", Some(3), true)];
+    let entry = OwnedLink {
+        boot_id: host().boot_id,
+        netns: host().netns,
+        esi: "auto-lacp".into(),
+        binding: "bond0".into(),
+        link: LinkIdentity::in_dump(&links[1], &links),
+    };
+    let actions = discover(
+        "bond0",
+        &snapshot("bond0", Some(esi(1))).bindings["bond0"],
+        &links,
+        &[entry],
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        &BTreeSet::from([(7, "m0".to_string())]),
+        &host(),
+    );
+    assert!(
+        matches!(&actions[..], [MemberAction::Redown { entry, .. }] if entry.link.ifindex == 7)
+    );
+}

@@ -422,6 +422,9 @@ struct BindingRuntime {
     /// that is enslaved again comes back admin-up from the kernel, not
     /// from another writer, so it is taken down again.
     left_bond: BTreeSet<(u32, String)>,
+    /// Take-down writes whose result was never confirmed. The member is
+    /// taken down again on the next poll that sees it up.
+    unconfirmed: BTreeSet<(u32, String)>,
     action_failed: bool,
     ambiguous: bool,
     ambiguous_logged: bool,
@@ -549,6 +552,7 @@ impl Controller {
                 if let Some(runtime) = self.runtime.get_mut(interface) {
                     runtime.overridden.clear();
                     runtime.left_bond.clear();
+                    runtime.unconfirmed.clear();
                 }
             }
         }
@@ -893,6 +897,7 @@ impl Controller {
                     let runtime = self.runtime.entry(interface.clone()).or_default();
                     runtime.overridden.clear();
                     runtime.left_bond.clear();
+                    runtime.unconfirmed.clear();
                 }
             }
         }
@@ -970,10 +975,29 @@ impl Controller {
                 }
             }
         }
-        let (overridden, left_bond) = self
+        if let Some(runtime) = self.runtime.get_mut(interface) {
+            for entry in self.receipt.iter().filter(|e| e.binding == interface) {
+                if links.iter().any(|link| {
+                    link.ifindex == entry.link.ifindex
+                        && link.name == entry.link.name
+                        && !link.admin_up
+                }) {
+                    runtime
+                        .unconfirmed
+                        .remove(&(entry.link.ifindex, entry.link.name.clone()));
+                }
+            }
+        }
+        let (overridden, left_bond, unconfirmed) = self
             .runtime
             .get(interface)
-            .map(|r| (r.overridden.clone(), r.left_bond.clone()))
+            .map(|r| {
+                (
+                    r.overridden.clone(),
+                    r.left_bond.clone(),
+                    r.unconfirmed.clone(),
+                )
+            })
             .unwrap_or_default();
         for action in discover(
             interface,
@@ -982,6 +1006,7 @@ impl Controller {
             &self.receipt,
             &overridden,
             &left_bond,
+            &unconfirmed,
             &host,
         ) {
             match action {
@@ -1014,16 +1039,19 @@ impl Controller {
     /// Take an owned member that was re-enslaved during the hold down
     /// again. Its receipt entry already exists and matches.
     async fn redown(&mut self, interface: &str, entry: &OwnedLink, key: (u32, String)) {
-        let result = match self.fresh(&entry.link).await {
-            Ok(Some((identity, true))) if identity == entry.link => self
-                .links
-                .as_ref()
-                .expect("kernel handles are open")
-                .set_admin_up(entry.link.ifindex, false)
-                .await
-                .map_err(|e| e.to_string()),
-            Ok(_) => Err("link changed before the write".to_string()),
-            Err(error) => Err(error),
+        let (result, ambiguous) = match self.fresh(&entry.link).await {
+            Ok(Some((identity, true))) if identity == entry.link => {
+                let write = self
+                    .links
+                    .as_ref()
+                    .expect("kernel handles are open")
+                    .set_admin_up(entry.link.ifindex, false)
+                    .await;
+                let ambiguous = matches!(&write, Err(DataplaneError::Unconfirmed(_)));
+                (write.map_err(|e| e.to_string()), ambiguous)
+            }
+            Ok(_) => (Err("link changed before the write".to_string()), false),
+            Err(error) => (Err(error), false),
         };
         match result {
             Ok(()) => {
@@ -1035,9 +1063,19 @@ impl Controller {
                 );
                 if let Some(runtime) = self.runtime.get_mut(interface) {
                     runtime.left_bond.remove(&key);
+                    runtime.unconfirmed.remove(&key);
                 }
             }
-            Err(error) => self.fail(interface, &entry.link.name, &error),
+            Err(error) => {
+                if ambiguous {
+                    self.runtime
+                        .entry(interface.to_string())
+                        .or_default()
+                        .unconfirmed
+                        .insert(key);
+                }
+                self.fail(interface, &entry.link.name, &error);
+            }
         }
     }
 
@@ -1069,14 +1107,27 @@ impl Controller {
             Err(error) => (Err(error), false),
         };
         match result {
-            Ok(()) => info!(
-                reason = "held",
-                interface = %entry.binding,
-                member = %entry.link.name,
-                "core-isolation hold took a CE-facing member administratively down"
-            ),
+            Ok(()) => {
+                if let Some(runtime) = self.runtime.get_mut(&entry.binding) {
+                    runtime
+                        .unconfirmed
+                        .remove(&(entry.link.ifindex, entry.link.name.clone()));
+                }
+                info!(
+                    reason = "held",
+                    interface = %entry.binding,
+                    member = %entry.link.name,
+                    "core-isolation hold took a CE-facing member administratively down"
+                );
+            }
             Err(error) => {
-                if !ambiguous {
+                if ambiguous {
+                    self.runtime
+                        .entry(entry.binding.clone())
+                        .or_default()
+                        .unconfirmed
+                        .insert((entry.link.ifindex, entry.link.name.clone()));
+                } else {
                     self.receipt.retain(|e| *e != entry);
                     self.persist();
                 }
@@ -1297,6 +1348,10 @@ pub(crate) enum MemberAction {
 /// was seen outside the bond during this hold, when re-enslaving raised it
 /// and it is taken down again. Not owned and up, not overridden this hold:
 /// take down. Not owned and down: left alone and not recorded.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "one argument per independent piece of discovery state"
+)]
 pub(crate) fn discover(
     interface: &str,
     binding: &CoreIsolationBinding,
@@ -1304,6 +1359,7 @@ pub(crate) fn discover(
     receipt: &[OwnedLink],
     overridden: &BTreeSet<(u32, String)>,
     left_bond: &BTreeSet<(u32, String)>,
+    unconfirmed: &BTreeSet<(u32, String)>,
     host: &HostIdentity,
 ) -> Vec<MemberAction> {
     let members: Vec<&AdminLinkState> = match links.iter().find(|l| l.name == interface) {
@@ -1327,10 +1383,12 @@ pub(crate) fn discover(
                     && e.link == identity
             });
             match owned {
-                Some(entry) if left_bond.contains(&key) => Some(MemberAction::Redown {
-                    entry: entry.clone(),
-                    key,
-                }),
+                Some(entry) if left_bond.contains(&key) || unconfirmed.contains(&key) => {
+                    Some(MemberAction::Redown {
+                        entry: entry.clone(),
+                        key,
+                    })
+                }
                 Some(entry) => Some(MemberAction::Overridden {
                     entry: entry.clone(),
                     key,

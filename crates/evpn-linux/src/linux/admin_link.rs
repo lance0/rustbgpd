@@ -176,28 +176,27 @@ impl AdminLinks {
         let message = if up { builder.up() } else { builder.down() }.build();
         let result =
             tokio::time::timeout(LOOKUP_TIMEOUT, self.handle.link().set(message).execute()).await;
-        match result {
-            Ok(Ok(())) => Ok(()),
-            Ok(Err(e)) => Err(match e {
-                rtnetlink::Error::NetlinkError(ref m)
-                    if matches!(-m.raw_code(), libc::EPERM | libc::EACCES) =>
-                {
-                    DataplaneError::PermissionDenied(format!("link {ifindex} admin state: {e}"))
+        if let Ok(Err(rtnetlink::Error::NetlinkError(m))) = &result {
+            return Err(if matches!(-m.raw_code(), libc::EPERM | libc::EACCES) {
+                DataplaneError::PermissionDenied(format!("link {ifindex} admin state: {m}"))
+            } else if m.raw_code() == -libc::ENODEV {
+                DataplaneError::LinkNotFound {
+                    name: ifindex.to_string(),
                 }
-                rtnetlink::Error::NetlinkError(ref m) if m.raw_code() == -libc::ENODEV => {
-                    DataplaneError::LinkNotFound {
-                        name: ifindex.to_string(),
-                    }
-                }
-                other => DataplaneError::Other(format!("link {ifindex} admin state: {other}")),
-            }),
-            Err(_) => self.check_after_lost_write(ifindex, up).await,
+            } else {
+                DataplaneError::Other(format!("link {ifindex} admin state: {m}"))
+            });
         }
+        // Only a netlink error is a definite answer. A lost reply, an ended
+        // stream, or a successful execute whose stream ended without an
+        // acknowledgement all require a fresh read before the caller
+        // changes its receipt.
+        self.check_after_write(ifindex, up).await
     }
 
-    /// The write's reply was lost. Ask the link what actually happened
-    /// before the caller changes its receipt.
-    async fn check_after_lost_write(&self, ifindex: u32, up: bool) -> Result<(), DataplaneError> {
+    /// Confirm the link's actual admin state after a write without a
+    /// definite kernel answer.
+    async fn check_after_write(&self, ifindex: u32, up: bool) -> Result<(), DataplaneError> {
         match self.get(ifindex).await {
             Ok(Some(state)) if state.admin_up == up => Ok(()),
             Ok(Some(_)) => Err(DataplaneError::Other(format!(
@@ -207,7 +206,7 @@ impl AdminLinks {
                 name: ifindex.to_string(),
             }),
             Err(error) => Err(DataplaneError::Unconfirmed(format!(
-                "link {ifindex} admin state: write reply lost and the state read failed: {error}"
+                "link {ifindex} admin state: no definite write answer and the state read failed: {error}"
             ))),
         }
     }

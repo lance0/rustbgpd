@@ -1,6 +1,7 @@
 ### Fixed
 
 - Core isolation now bounds each link admin-state write by the same timeout as
-  its link reads. If the write's reply is lost, the daemon re-reads the link
-  before deciding whether to keep or drop the receipt, so a link it took down
-  stays recorded and can be raised later.
+  its link reads and re-reads the link whenever the write has no definite
+  kernel answer, including a lost reply or an ended connection. A link it took
+  down stays recorded and a member whose take-down was never confirmed is
+  taken down again on the next poll.
