@@ -38,6 +38,9 @@ rustbgpd --version && rbgp --version
 ```
 <!-- release-install-contract:tarball:end -->
 
+To run under systemd after editing the config, follow the
+[deployment guide](../how-to/deployment.md#systemd) for `daemon-reload` and `enable --now`.
+
 **Optional, kernel-dataplane hosts only.** Skip this unless the config
 programs the kernel (`[[fib_tables]]`, `install_blackhole_discard`, or the
 EVPN VTEP/IRB dataplane). The drop-in grants the service `CAP_NET_ADMIN`,
@@ -320,7 +323,8 @@ rbgp policy counters --direction both
 # Reload config after editing the file.
 kill -HUP $(pidof rustbgpd)
 
-# Support bundle for a bug report; it needs the daemon running.
+# If the daemon is unreachable, doctor still writes a partial support
+# bundle and marks daemon.reachable as failed.
 rbgp doctor
 
 # Graceful shutdown: writes the GR marker and notifies peers. On a terminal

@@ -4053,7 +4053,7 @@ rustbgpd uses structured logging: JSON under `log_format = "json"` (the
 
 | Message | Level | Meaning |
 |---------|-------|---------|
-| `starting rustbgpd` | INFO | Daemon started successfully |
+| `starting rustbgpd` | INFO | Runtime setup has begun. Check `/readyz` for readiness. |
 | `session established` | INFO | BGP session reached Established |
 | `session down` | INFO | BGP session left Established |
 | `fast external failover: interface down, closing session without NOTIFICATION` | WARN | A session whose own connection runs over that interface stopped without waiting for its hold timer |
