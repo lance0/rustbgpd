@@ -1090,7 +1090,7 @@ AFI (2 bytes) | SAFI (1) | NH-Len (1) | Next Hop (variable) | Reserved (1) | NLR
   capability 77 was negotiated, and imports the route with the link-local
   next hop on the session's interface; `::` is never stored or exported. A
   bare 16-byte `::`, `::` followed by a non-link-local address, the same form
-  on a global session, and other SAFIs stay invalid next hops
+  on a global session, and other SAFIs using the 32-byte form stay invalid
   (treat-as-withdraw); a next-hop length other than 16 or 32 still fails
   decoding.
 - RFC 2545 §3 includes the link-local only when the speaker shares a subnet
@@ -1107,7 +1107,15 @@ AFI (2 bytes) | SAFI (1) | NH-Len (1) | Next Hop (variable) | Reserved (1) | NLR
   RFC 8950 §4) follow the same rule: a reflected 32-octet labeled or 48-octet
   VPN next hop keeps its link-local half only toward a peer bound to the
   source's interface, and every other receiver gets the 16- or 24-octet
-  global form. FRR's default does the same for these families.
+  global form when a global address is present.
+- RFC 4659 §3.2.1.1 also permits a VPNv6 speaker with no global address to
+  send a 48-octet `[RD + ::, RD + link-local]` next hop with both RDs zero.
+  rustbgpd accepts this only over an interface-bound link-local session and
+  reflects both addresses unchanged only to a link-local peer on that same
+  interface. Other peers get no route (`exact_export_rejected` in export
+  explain). There is no global address to send alone, and rewriting the
+  next hop would move the label to a different speaker. A 24-octet `RD + ::`
+  or a non-link-local second address remains treat-as-withdraw.
 - NLRI: same prefix-length encoding as IPv4, but up to 128 bits (16 bytes
   of address data).
 - When `MP_REACH_NLRI` is present in an UPDATE, the body NEXT_HOP attribute
@@ -1363,9 +1371,21 @@ fails, the routes stay stale until the restart timer or a later session's
 End-of-RIB, as for any graceful restart. While the old session's input waits
 for RIB admission, or while it is inside owned output work past the command
 deadline, the close is refused and the new connection is closed with Cease
-6/7; the peer retries. A `[[dynamic_neighbors]]` member keeps the plain
-§6.8 behavior: its reconnect is closed at accept, before its OPEN, and the
-old session ends on its own.
+6/7; the peer retries. A `[[dynamic_neighbors]]` member gets the same takeover
+while its accepting range still admits it (matching prefix, peer group, remote
+AS and TCP-AO protection, outside a staged config transaction), a new accept
+would resolve to the settings the member already runs, and the source is
+within its `[inbound_admission]` rate. After a peer-group edit that applies on
+the next session, the reconnect is closed at accept instead; the old session
+ends on its own, and the next connection takes the new settings. The range and
+the settings are checked again when the reconnect's OPEN arrives. Closing the
+old session carries its reported retention
+into the member's retained-dynamic record without adding a second slot or
+double-counting its counters, so a reconnect that fails before establishing
+keeps stale routes under the original restart timer, while an end that retains
+nothing creates no retained record. If the old connection fails before the
+reconnect's OPEN arrives, the reconnect becomes the session at once under the
+same checks, as for a static neighbor.
 
 **Family handling:** ALL families from the peer's GR capability are retained
 as stale (not just those with `forwarding_preserved=true`). The

@@ -691,6 +691,24 @@ impl KernelFdbEntry {
             .or(self.dst.map(SelfTarget::Vtep))
     }
 
+    /// Whether this row is the one a withdrawal expected at `dst` or
+    /// `nh_id`. A destination caller never owns a nexthop-group row, and a
+    /// group caller never owns a destination row; a row with neither is a
+    /// bridge-only leftover.
+    #[must_use]
+    pub(crate) fn matches_removal(&self, dst: Option<IpAddr>, nh_id: Option<u32>) -> bool {
+        match (dst, nh_id) {
+            (Some(want), None) => {
+                self.nh_id.is_none() && self.dst.is_none_or(|found| found == want)
+            }
+            (None, Some(want)) => {
+                self.dst.is_none() && self.nh_id.is_none_or(|found| found == want)
+            }
+            (None, None) => self.dst.is_none() && self.nh_id.is_none(),
+            (Some(_), Some(_)) => false,
+        }
+    }
+
     /// `true` when this row forwards through something other than
     /// `nh_id` (`None` is a plain row). A lone bridge-master leg names
     /// nothing and never differs.
@@ -1320,6 +1338,17 @@ impl OwnedSet {
         self.flood.iter().copied()
     }
 
+    /// Iterate only the flood rows of `vni`, without scanning other VNIs.
+    pub fn iter_flood_vni(
+        &self,
+        vni: EvpnInstanceId,
+    ) -> impl Iterator<Item = (EvpnInstanceId, IpAddr)> + '_ {
+        self.flood
+            .range((vni, IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED))..)
+            .take_while(move |(row_vni, _)| *row_vni == vni)
+            .map(|&(vni, dst)| (vni, dst))
+    }
+
     /// Empty owned set — the actor's startup state.
     #[must_use]
     pub fn new() -> Self {
@@ -1731,6 +1760,27 @@ mod tests {
         ] {
             bridge.port_vlan_inventory[0].vlans = invalid;
             assert_eq!(peer_sync_vlan_members(&bridge, 12), None);
+        }
+    }
+
+    #[test]
+    fn flood_range_visits_each_entry_once() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let other = EvpnInstanceId::new(200).unwrap();
+        for size in [3usize, 50] {
+            let mut owned = OwnedSet::new();
+            for i in 0..size {
+                let last = u8::try_from(i).unwrap();
+                owned
+                    .record_flood_applied(vni, IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, last)));
+                owned.record_flood_applied(
+                    other,
+                    IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 1, last)),
+                );
+            }
+            let visited: Vec<_> = owned.iter_flood_vni(vni).collect();
+            assert_eq!(visited.len(), size);
+            assert!(visited.iter().all(|(row_vni, _)| *row_vni == vni));
         }
     }
 

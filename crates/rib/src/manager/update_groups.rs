@@ -2928,8 +2928,8 @@ impl RibManager {
             || self.private_common_admission_incomplete(peer))
     }
 
-    /// The admitted receipt a private peer takes into a group if its capture
-    /// is refused during selection deferral. A session that registered
+    /// The admitted receipt a private peer takes into a group during
+    /// selection deferral. A session that registered
     /// private inside the hold has no receipt, and the join clears the
     /// bodies that could still supply one. `None` when the table is not the
     /// whole wire. The caller stores it without parking the member's resync:
@@ -4053,6 +4053,30 @@ impl RibManager {
         let mut visits = self.frozen_group_local_visit_budget(newly_held);
         for peer in peers {
             self.replacement_checkpoint(false);
+            // A writer already dirty here may have missed a replacement before
+            // the hold, when no pass recorded its key. Owe each blackholing
+            // local row once more, as `defer_unsent_outbound_pass` does.
+            if self.dirty_peers.contains(&peer)
+                && self.grouped_member_of(peer).is_some()
+                && let Some(rib) = self.adj_ribs_out.get(&peer)
+            {
+                let keys: Vec<_> = rib
+                    .local_export_sources()
+                    .inspect(|_| self.replacement_checkpoint(false))
+                    .filter(|(key, source)| {
+                        source.deferral_exempt
+                            && newly_held.contains(&super::helpers::prefix_family(&key.0))
+                    })
+                    .map(|(key, _)| *key)
+                    .collect();
+                if !keys.is_empty() {
+                    self.pending_extra_withdraws
+                        .entry(peer)
+                        .or_default()
+                        .unicast
+                        .extend(keys);
+                }
+            }
             // Freeze known clean counts before a bounded capture can refuse;
             // desired group state may advance after this activation hook.
             let previous = self.initial_group_admitted_counts(peer).or_else(|| {
@@ -4134,6 +4158,7 @@ impl RibManager {
                 self.set_initial_group_admitted_counts(peer, previous);
             }
         }
+        self.refresh_group_residue_gauge();
     }
 
     pub(super) fn complete_initial_selection_replay(&mut self, peer: PeerId) {
@@ -4340,26 +4365,24 @@ impl RibManager {
         }
         // A source-flip member-scoped withdraw (this member is the delta's
         // new source) keeps the key IN the table, invisible to tombstones.
-        // A held grouped receiver whose proof was refused has no body
-        // proof: an in-place replacement at the same key looks unchanged to
-        // provenance. Retain the output key of a local row this writer has
-        // already proven, so the refused-proof retry replays it once. Keys
-        // still projected keep the candidate (the resync's retention guard
-        // never turns it into a withdrawal); a later success consumes it.
         let mut candidates: Vec<(Prefix, u32)> = stage
             .member_scoped_withdraws(peer, &|| self.replacement_checkpoint(false))
             .collect();
-        // Record a missed local replacement only for a refused writer. A
-        // reconnect can miss it before the retry sets selection_partial_pending.
+        // The proof can be refused on the retry, after this delta is gone.
+        // Provenance then proves presence, not the body. Keep just the missed
+        // output key until this writer admits it. A projected key is never
+        // withdrawn by the resync's retention guard.
         if self.selection_deferred_any()
-            && self.admission_proof_refused(peer)
-            && self.selection_receiver_held_families(peer)[..2].contains(&true)
             && let Some(rib) = self
                 .adj_ribs_out
                 .get(&peer)
                 .filter(|rib| rib.has_local_export_sources())
         {
-            let proven = |key: &(Prefix, u32)| rib.local_export_source(&key.0, key.1).is_some();
+            let held = self.selection_receiver_held_families(peer);
+            let proven = |key: &(Prefix, u32)| {
+                held[usize::from(matches!(key.0, Prefix::V6(_)))]
+                    && rib.local_export_source(&key.0, key.1).is_some()
+            };
             candidates.extend(
                 stage
                     .deltas

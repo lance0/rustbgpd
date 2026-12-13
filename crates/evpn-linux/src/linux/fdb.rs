@@ -1368,11 +1368,9 @@ pub(crate) async fn apply_op(
             let msg = build_remote_fdb_message(target.ifindex, mac, *dst, *vlan, target.source_vni);
             fdb_request.write_neighbour(FdbWrite::Replace, msg).await
         }
-        DataplaneOp::RemoveRemoteFdb { vlan, .. } => {
-            guard_foreign_fdb(fdb_request, cache, &target, vni, mac, *vlan).await?;
-            let msg = build_remove_fdb_message(target.ifindex, mac, *vlan, target.source_vni);
-            fdb_request.write_neighbour(FdbWrite::Delete, msg).await
-        }
+        DataplaneOp::RemoveRemoteFdb {
+            vlan, dst, nh_id, ..
+        } => remove_remote_fdb(fdb_request, cache, &target, vni, mac, *vlan, (*dst, *nh_id)).await,
         DataplaneOp::AddPeerSyncFdb { .. }
         | DataplaneOp::RemovePeerSyncFdb { .. }
         | DataplaneOp::AddFloodFdb { .. }
@@ -1483,16 +1481,18 @@ pub(crate) async fn apply_remote_self(
             fdb_request.write_neighbour(FdbWrite::Replace, msg).await
         }
         SelfLegAction::Delete(from) => {
-            let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni);
-            msg.header.flags = NeighbourFlags::Own;
-            // A group row is deleted by MAC. The read above confirmed its group.
-            if let SelfTarget::Vtep(dst) = from {
-                msg.attributes
-                    .push(NeighbourAttribute::Destination(match dst {
-                        IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
-                        IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
-                    }));
-            }
+            let dst = match from {
+                SelfTarget::Vtep(dst) => Some(dst),
+                SelfTarget::Group(_) => None,
+            };
+            let msg = build_remove_fdb_message(
+                target.ifindex,
+                mac,
+                vlan,
+                target.source_vni,
+                NeighbourFlags::Own,
+                dst,
+            );
             fdb_request.write_neighbour(FdbWrite::Delete, msg).await
         }
     }
@@ -1546,6 +1546,81 @@ fn scoped_self_message(msg: &mut NeighbourMessage) {
         .retain(|attr| !matches!(attr, NeighbourAttribute::Protocol(_)));
 }
 
+/// Read the live remote-MAC row and remove only what this writer may
+/// have programmed. A marked row pointing at another VTEP is another
+/// controller's replacement and stays; a row whose bridge leg is gone
+/// (a detached VXLAN device) is removed with the SELF flag alone.
+async fn remove_remote_fdb(
+    fdb_request: &mut FdbRequest,
+    cache: &LinkCache,
+    target: &FdbVxlanTarget,
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    vlan: Option<u16>,
+    (dst, nh_id): (Option<IpAddr>, Option<u32>),
+) -> Result<(), DataplaneError> {
+    let dump = guard_foreign_fdb(fdb_request, cache, target, vni, mac, vlan).await?;
+    let rows = remove_fdb_rows(&dump, vni, mac, vlan);
+    if !rows.iter().all(|row| row.matches_removal(dst, nh_id)) {
+        tracing::warn!(
+            ?vni,
+            %mac,
+            ?vlan,
+            ?dst,
+            ?nh_id,
+            "FDB row belongs to another writer; delete skipped (row preserved)"
+        );
+        return Ok(());
+    }
+    let Some(flags) = remove_fdb_flags(rows.iter().copied()) else {
+        return Ok(());
+    };
+    let msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni, flags, dst);
+    fdb_request.write_neighbour(FdbWrite::Delete, msg).await
+}
+
+/// Rows a withdrawal may touch. An unscoped delete visits the native
+/// bridge row, its per-VLAN copies, and the VXLAN leg; a scoped delete
+/// visits only that VLAN key.
+fn remove_fdb_rows(
+    dump: &FdbDump,
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    vlan: Option<u16>,
+) -> Vec<&KernelFdbEntry> {
+    match vlan {
+        Some(vlan) => dump
+            .unicast
+            .get(&(vni, Some(vlan), mac))
+            .into_iter()
+            .collect(),
+        None => dump
+            .unicast
+            .iter()
+            .filter(|((row_vni, _, row_mac), _)| *row_vni == vni && *row_mac == mac)
+            .map(|(_, row)| row)
+            .collect(),
+    }
+}
+
+/// Flags for every leg the live rows actually have. A bridge-only
+/// leftover names only the bridge leg; naming SELF too would delete the
+/// bridge row and then fail on the absent VXLAN row.
+fn remove_fdb_flags<'a>(
+    rows: impl IntoIterator<Item = &'a KernelFdbEntry>,
+) -> Option<NeighbourFlags> {
+    let mut flags = NeighbourFlags::empty();
+    for row in rows {
+        if row.flags.self_flag {
+            flags |= NeighbourFlags::Own;
+        }
+        if row.flags.master {
+            flags |= NeighbourFlags::Controller;
+        }
+    }
+    (!flags.is_empty()).then_some(flags)
+}
+
 /// Build the `RTM_DELNEIGH` message for the row [`build_remote_fdb_message`]
 /// programs: a single `NTF_SELF | NTF_MASTER` message on the VXLAN port,
 /// from which the kernel removes both the bridge-FDB row and the
@@ -1555,12 +1630,14 @@ fn build_remove_fdb_message(
     mac: MacAddress,
     vlan: Option<u16>,
     source_vni: Option<EvpnInstanceId>,
+    flags: NeighbourFlags,
+    dst: Option<IpAddr>,
 ) -> NeighbourMessage {
     let mut msg = NeighbourMessage::default();
     msg.header.family = AddressFamily::Bridge;
     msg.header.ifindex = vxlan_ifindex;
     msg.header.kind = RouteType::Unspec;
-    msg.header.flags = NeighbourFlags::Own | NeighbourFlags::Controller;
+    msg.header.flags = flags;
     msg.attributes
         .push(NeighbourAttribute::LinkLayerAddress(mac.octets().to_vec()));
     if let Some(vlan) = vlan {
@@ -1569,6 +1646,13 @@ fn build_remove_fdb_message(
     if let Some(vni) = source_vni {
         msg.attributes
             .push(NeighbourAttribute::SourceVni(vni.as_u32()));
+    }
+    if let Some(dst) = dst {
+        msg.attributes
+            .push(NeighbourAttribute::Destination(match dst {
+                IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
+                IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
+            }));
     }
     msg
 }
@@ -1610,19 +1694,10 @@ pub(crate) async fn reap_remote_fdb(
     } else {
         None
     };
-    let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, source_vni);
-    msg.header.flags = match (dst.is_some(), row.flags.master) {
-        (true, true) => NeighbourFlags::Own | NeighbourFlags::Controller,
-        (true, false) => NeighbourFlags::Own,
-        (false, _) => NeighbourFlags::Controller,
+    let Some(flags) = remove_fdb_flags(std::iter::once(row)) else {
+        return Ok(ReapOutcome::Replaced);
     };
-    if let Some(dst) = dst {
-        msg.attributes
-            .push(NeighbourAttribute::Destination(match dst {
-                IpAddr::V4(v4) => NeighbourAddress::Inet(v4),
-                IpAddr::V6(v6) => NeighbourAddress::Inet6(v6),
-            }));
-    }
+    let msg = build_remove_fdb_message(target.ifindex, mac, vlan, source_vni, flags, dst);
     if !current() {
         return Ok(ReapOutcome::Deferred);
     }
@@ -3453,6 +3528,149 @@ mod tests {
         );
         assert!(report2.failed.is_empty(), "{:?}", report2.failed);
         count
+    }
+
+    /// A delete names only the legs the live row has.
+    #[test]
+    fn remove_flags_follow_the_legs_present() {
+        let row = |self_flag: bool, master: bool| crate::snapshot::KernelFdbEntry {
+            mac: MacAddress::new([0x02, 0, 0, 0, 0, 1]),
+            vlan: Some(10),
+            dst: self_flag.then(|| "10.0.0.2".parse().unwrap()),
+            nh_id: None,
+            protocol: None,
+            flags: crate::snapshot::KernelFdbFlags {
+                master,
+                self_flag,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            remove_fdb_flags([&row(true, true)]),
+            Some(NeighbourFlags::Own | NeighbourFlags::Controller)
+        );
+        assert_eq!(
+            remove_fdb_flags([&row(true, false)]),
+            Some(NeighbourFlags::Own)
+        );
+        assert_eq!(
+            remove_fdb_flags([&row(false, true)]),
+            Some(NeighbourFlags::Controller)
+        );
+        assert_eq!(remove_fdb_flags([&row(false, false)]), None);
+
+        let msg = build_remove_fdb_message(
+            11,
+            row(true, true).mac,
+            Some(10),
+            None,
+            NeighbourFlags::Own | NeighbourFlags::Controller,
+            Some("10.0.0.2".parse().unwrap()),
+        );
+        assert!(
+            msg.attributes.iter().any(|attr| matches!(
+                attr,
+                NeighbourAttribute::Destination(NeighbourAddress::Inet(dst))
+                    if *dst == "10.0.0.2".parse::<std::net::Ipv4Addr>().unwrap()
+            )),
+            "{msg:?}"
+        );
+    }
+
+    /// An unscoped withdrawal includes per-VLAN bridge copies when the
+    /// native bridge row is missing, so neither leftover case is skipped.
+    #[test]
+    fn unscoped_remove_reads_native_and_vlan_copy_rows() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0, 0, 0, 0, 1]);
+        let flags = |self_flag, master| crate::snapshot::KernelFdbFlags {
+            master,
+            self_flag,
+            ..Default::default()
+        };
+        let self_row = crate::snapshot::KernelFdbEntry {
+            mac,
+            vlan: None,
+            dst: Some("10.0.0.2".parse().unwrap()),
+            nh_id: None,
+            protocol: None,
+            flags: flags(true, false),
+        };
+        let copy = crate::snapshot::KernelFdbEntry {
+            mac,
+            vlan: Some(10),
+            dst: None,
+            nh_id: None,
+            protocol: None,
+            flags: flags(false, true),
+        };
+        let mut dump = FdbDump {
+            local: BTreeMap::new(),
+            unicast: HashMap::new(),
+            vlan_copies: BTreeSet::new(),
+            flood: Vec::new(),
+        };
+        dump.unicast.insert((vni, None, mac), self_row);
+        dump.unicast.insert((vni, Some(10), mac), copy);
+        let rows = remove_fdb_rows(&dump, vni, mac, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            remove_fdb_flags(rows.iter().copied()),
+            Some(NeighbourFlags::Own | NeighbourFlags::Controller)
+        );
+
+        dump.unicast.remove(&(vni, None, mac));
+        let rows = remove_fdb_rows(&dump, vni, mac, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            remove_fdb_flags(rows.iter().copied()),
+            Some(NeighbourFlags::Controller)
+        );
+    }
+
+    /// One withdrawal reads its bridge key and VXLAN self leg once each;
+    /// the destination check reuses that read instead of adding another.
+    #[tokio::test(start_paused = true)]
+    async fn withdrawing_one_mac_reads_its_row_once() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&lookups);
+        let cache = test_link_cache_for_vnis(&[(100, 10, 11)]);
+        let mut request =
+            FdbRequest::from_handle(crate::linux::scripted_socket::handle(move |msg| match &msg
+                .payload
+            {
+                netlink_packet_core::NetlinkPayload::InnerMessage(
+                    RouteNetlinkMessage::GetLink(_),
+                ) => vec![vxlan_link_reply(11, 10, 100)],
+                netlink_packet_core::NetlinkPayload::InnerMessage(
+                    RouteNetlinkMessage::GetNeighbour(_),
+                ) => {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    vec![netlink_errno_reply(libc::ENOENT)]
+                }
+                netlink_packet_core::NetlinkPayload::InnerMessage(
+                    RouteNetlinkMessage::DelNeighbour(_),
+                ) => vec![netlink_ack_reply()],
+                _ => Vec::new(),
+            }));
+        let mac = MacAddress::new([0x02, 0, 0, 0, 0, 1]);
+        apply_op(
+            &mut request,
+            &cache,
+            &DataplaneOp::RemoveRemoteFdb {
+                vni: EvpnInstanceId::new(100).unwrap(),
+                mac,
+                vlan: Some(10),
+                dst: Some("10.0.0.2".parse().unwrap()),
+                nh_id: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(lookups.load(Ordering::Relaxed), 2, "bridge + self read");
     }
 
     #[tokio::test(start_paused = true)]
