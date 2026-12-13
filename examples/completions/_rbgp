@@ -4514,7 +4514,7 @@ _arguments "${_arguments_options[@]}" : \
 (add)
 _arguments "${_arguments_options[@]}" : \
 '--peer-group=[Peer group the dynamic peers inherit]:PEER_GROUP:_default' \
-'--remote-asn=[Expected remote ASN (0 = accept any ASN from OPEN)]:ASN:_default' \
+'--remote-asn=[Expected remote ASN (0 = wildcard; eBGP-only groups exclude the local ASN)]:ASN:_default' \
 '--description=[Optional description]:DESCRIPTION:_default' \
 '-s+[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \
 '--addr=[gRPC server address or unix\:///path/to/socket]:ADDR:_default' \

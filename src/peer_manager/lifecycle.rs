@@ -5,8 +5,8 @@ use std::net::IpAddr;
 use rustbgpd_api::peer_types::{
     ConfigEvent, DynamicPeerBounceOutcome, DynamicRangeTarget, OutboundRefreshError, PeerKey,
     PeerLifecycleError, PeerManagerNeighborConfig, PeerReconfigureError,
-    PresenceAwareNeighborCreate, RestoreMaxPrefixCountdown, SessionLifecycleEventType,
-    SetGshutError,
+    PresenceAwareNeighborCreate, RestoreDeletedIncidents, RestoreMaxPrefixCountdown,
+    SessionLifecycleEventType, SetGshutError,
 };
 use rustbgpd_rib::{RibCommandError, RibUpdate};
 use rustbgpd_transport::{PeerCommand, PeerCommandError};
@@ -500,6 +500,29 @@ impl PeerManager {
             .min();
     }
 
+    /// A dynamic neighbor's due restart is checked against `current_config`,
+    /// which a rollback may replace while a transaction is staged. It waits
+    /// for the commit or restore.
+    fn max_prefix_restart_waits(&self, peer: &PeerKey) -> bool {
+        self.config_snapshot_staged
+            && self
+                .peers
+                .get(peer)
+                .is_some_and(|managed| managed.is_dynamic)
+    }
+
+    /// When the run loop next handles due restarts, without the waiting ones.
+    pub(super) fn max_prefix_restart_wake(&self) -> Option<tokio::time::Instant> {
+        if !self.config_snapshot_staged {
+            return self.next_max_prefix_restart_deadline;
+        }
+        self.max_prefix_latches
+            .iter()
+            .filter(|(peer, _)| !self.max_prefix_restart_waits(peer))
+            .filter_map(|(_, latch)| latch.deadline)
+            .min()
+    }
+
     pub(super) fn install_max_prefix_latch(
         &mut self,
         peer: PeerKey,
@@ -645,11 +668,45 @@ impl PeerManager {
         }
     }
 
-    pub(super) fn remove_max_prefix_latch(&mut self, peer: &PeerKey) {
-        if self.max_prefix_latches.remove(peer).is_some() {
-            self.publish_max_prefix_latched_metric(peer, false);
+    pub(super) fn remove_max_prefix_latch(
+        &mut self,
+        peer: &PeerKey,
+    ) -> Option<super::MaxPrefixLatch> {
+        let removed = self.max_prefix_latches.remove(peer)?;
+        self.publish_max_prefix_latched_metric(peer, false);
+        self.recompute_next_max_prefix_restart_deadline();
+        Some(removed)
+    }
+
+    /// Re-install a deleted peer's captured incident records before admission
+    /// checks `explicit_enable_hold`; returns `(latch, crashes)` installed so a
+    /// failed re-add undoes only its own inserts.
+    fn install_deleted_incidents(
+        &mut self,
+        peer: &PeerKey,
+        incidents: Option<Box<RestoreDeletedIncidents>>,
+    ) -> (bool, bool) {
+        let Some(incidents) = incidents.filter(|_| !self.peers.contains_key(peer)) else {
+            return (false, false);
+        };
+        let mut installed = (false, false);
+        if let Some(latch) = incidents.max_prefix_latch
+            && !self.max_prefix_latches.contains_key(peer)
+        {
+            self.max_prefix_latches.insert(peer.clone(), latch);
             self.recompute_next_max_prefix_restart_deadline();
+            installed.0 = true;
         }
+        if let Some(crashes) = incidents.session_crashes
+            && !self.session_crashes.contains_key(peer)
+        {
+            self.restore_session_crashes(
+                peer,
+                super::notifications::SessionCrashes::from_restore(crashes),
+            );
+            installed.1 = true;
+        }
+        installed
     }
 
     pub(super) fn dynamic_restart_policy_still_current(&self, managed: &ManagedPeerState) -> bool {
@@ -704,6 +761,7 @@ impl PeerManager {
         let mut due: Vec<(PeerKey, u64)> = self
             .max_prefix_latches
             .iter()
+            .filter(|(peer, _)| !self.max_prefix_restart_waits(peer))
             .filter_map(|(peer, latch)| {
                 latch
                     .deadline
@@ -983,6 +1041,7 @@ impl PeerManager {
             restore_admin_enabled: Some(managed.enabled),
             restore_graceful_shutdown: managed.advertise_graceful_shutdown,
             restore_max_prefix_countdown: None,
+            restore_deleted_incidents: None,
             hold_time: managed.hold_time,
             min_hold_time: tc.peer.min_hold_time,
             send_hold_time: Some(tc.peer.send_hold_time),
@@ -1311,11 +1370,14 @@ impl PeerManager {
 
     pub(super) async fn add_peer_impl(
         &mut self,
-        config: PeerManagerNeighborConfig,
+        mut config: PeerManagerNeighborConfig,
         sync_config_snapshot: bool,
         enabled: bool,
         emit_presence: bool,
     ) -> Result<(), PeerLifecycleError> {
+        let peer_key = PeerKey::new(config.address, config.interface.clone());
+        let (restored_latch, restored_crashes) =
+            self.install_deleted_incidents(&peer_key, config.restore_deleted_incidents.take());
         // A replayed rollback prior (`restore_admin_enabled.is_some()`, set
         // only by `removed_peer_config`) was already admitted at startup and
         // may still be awaiting a deferred link-local interface; forward
@@ -1325,14 +1387,24 @@ impl PeerManager {
         } else {
             LinkLocalScopeAdmission::Strict
         };
-        self.add_peer_with_scope_admission(
-            config,
-            sync_config_snapshot,
-            enabled,
-            emit_presence,
-            admission,
-        )
-        .await
+        let result = self
+            .add_peer_with_scope_admission(
+                config,
+                sync_config_snapshot,
+                enabled,
+                emit_presence,
+                admission,
+            )
+            .await;
+        if result.is_err() {
+            if restored_latch {
+                self.remove_max_prefix_latch(&peer_key);
+            }
+            if restored_crashes {
+                self.clear_session_crashes(&peer_key);
+            }
+        }
+        result
     }
 
     #[expect(
@@ -3307,7 +3379,7 @@ impl PeerManager {
         DeleteSettlement {
             peer,
             next_config,
-            removed_config,
+            mut removed_config,
             reap_metric_series,
             purge_earlier_retention,
         }: DeleteSettlement,
@@ -3319,11 +3391,29 @@ impl PeerManager {
             self.end_unreached_replacement_retention(&peer);
         }
         if reap_metric_series {
-            // A real operator deletion is authoritative even if the actor
-            // crossed max-prefix while it was being joined. Reconfigure keeps
-            // the latch for the replacement generation.
-            self.remove_max_prefix_latch(&peer);
-            self.clear_session_crashes(&peer);
+            // Authoritative deletion: clear both incident maps, carrying them on
+            // the returned prior so a rollback re-add restores them.
+            let mut max_prefix_latch = self.remove_max_prefix_latch(&peer);
+            // Enabled when detached, so this latch came from a notice the
+            // stopping session sent after it left `peers`, where the
+            // configured duration could not be read.
+            if removed_config.restore_admin_enabled == Some(true)
+                && let Some(latch) = &mut max_prefix_latch
+            {
+                latch.deadline = removed_config.max_prefix_restart_seconds.map(|seconds| {
+                    tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
+                });
+            }
+            let session_crashes = self
+                .take_session_crashes(&peer)
+                .map(super::notifications::SessionCrashes::into_restore);
+            if max_prefix_latch.is_some() || session_crashes.is_some() {
+                removed_config.restore_deleted_incidents =
+                    Some(Box::new(RestoreDeletedIncidents {
+                        max_prefix_latch,
+                        session_crashes,
+                    }));
+            }
         }
         if shutdown.joined() {
             info!(peer = %address, "peer deleted");

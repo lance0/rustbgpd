@@ -3,6 +3,7 @@ use super::*;
 fn context() -> PolicySnapshotContext {
     PolicySnapshotContext {
         forward: LazyRibBudget::default(),
+        preparation_timed_out: false,
         rollback: LazyRibBudget::default(),
         clean_state_window: CleanStateQueryWindow::default(),
         unrefreshed_restores: Vec::new(),
@@ -39,7 +40,12 @@ impl PeerManager {
             )
         });
         let captured = self
-            .apply_resolved_policy_snapshot_authoritatively(targets, &mut context, true, &mut 0)
+            .apply_resolved_policy_snapshot_authoritatively(
+                targets,
+                &mut context,
+                true,
+                &mut PolicySnapshotPhaseTimings::default(),
+            )
             .await
             .expect("the forward walk succeeds");
         observe.await;

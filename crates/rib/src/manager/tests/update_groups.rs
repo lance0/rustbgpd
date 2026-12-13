@@ -6690,7 +6690,7 @@ async fn cold_registration_and_policy_use_one_destination_in_both_orders() {
         let (tx, rx) = mpsc::channel(8);
         manager.rx = rx;
         let actor = tokio::spawn(manager.run_actor());
-        assert_eq!(preparation.unwrap().await.unwrap(), Ok(()));
+        preparation.unwrap().await.unwrap().expect("staged");
         let prefixes_len = prefixes.len();
         let mut remaining: std::collections::HashSet<_> =
             prefixes.into_iter().map(Prefix::V4).collect();
@@ -21920,9 +21920,7 @@ async fn discarding_a_paced_preparation_retires_its_hold_withdrawals() {
         export_policy: None,
         reply,
     });
-    while manager.first_group_build.is_some() {
-        manager.advance_first_group_build();
-    }
+    competing_policy_destination::compare_handed_off_destination(&mut manager);
     prepared.try_recv().unwrap().unwrap();
     let gid = manager.paced_policy_destination.unwrap();
     assert_eq!(manager.prepared_destination, Some(gid));

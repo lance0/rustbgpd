@@ -151,7 +151,7 @@ pub(in crate::manager) struct PrestagedTransitionInventory {
     classes: Box<RuleClasses>,
     pub(in crate::manager) probe: Option<crate::manager::distribution::PrestagedTransitionProbe>,
     /// Keys failing a drift check as of their last visit.
-    failed: ShardedMap<(Prefix, u32), &'static str>,
+    pub(in crate::manager) failed: ShardedMap<(Prefix, u32), &'static str>,
     /// The keys of `failed` whose term is [`RS_CONTROL_CHANGED`], so the
     /// fenced re-check finds the preferred cause without a scan.
     rs_control_failed: ShardedMap<(Prefix, u32), ()>,
@@ -384,8 +384,8 @@ pub(in crate::manager) enum PrestagedInventoryOutcome {
     /// fenced walk would, under the cause the fenced walk reports.
     Degraded(PacedFallbackCause),
     /// The prestaged walk cannot vouch for the current tables (none, for
-    /// another pair, unfinished, a group recreated, or an RS ASN outside
-    /// the walk's set): run the fenced walk.
+    /// another pair, stopped at a failure that has since cleared, a group
+    /// recreated, or an RS ASN outside the walk's set): run the fenced walk.
     Unusable(PacedFallbackCause),
 }
 
@@ -734,7 +734,13 @@ impl RibManager {
                 continue;
             }
             match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
-                Err(term) => prestaged.fail(key, term),
+                Err(term) => {
+                    prestaged.fail(key, term);
+                    // Stop at this key. The fence rechecks it, and walks the
+                    // tables afresh if churn has cleared the failure.
+                    prestaged.cursor = slot + 1;
+                    return Some(prestaged.cursor == prestaged.initial_slots);
+                }
                 Ok(InventoryEntry::Unchanged) => {}
                 Ok(InventoryEntry::Changed { next_hop, rule }) => {
                     if prestaged.announce.capacity() == 0 {
@@ -781,17 +787,21 @@ impl RibManager {
             return PrestagedInventoryOutcome::Unusable(PacedFallbackCause::InventoryMissing);
         };
         let usable = (prestaged.source, prestaged.destination) == (source, destination)
-            && prestaged.complete
             && logs.iter().all(Option::is_some)
             && rs_asns
                 .iter()
                 .all(|asn| prestaged.rs_asns.binary_search(asn).is_ok());
-        let mut dirty = self.reserve_dirty_union(&logs);
-        for log in logs.iter().flatten() {
-            for &key in log.keys() {
-                self.replacement_checkpoint(false);
-                debug_assert!(dirty.len() < dirty.capacity() || dirty.contains(&key));
-                dirty.insert(key);
+        let mut dirty = FastSet::default();
+        // Only a complete walk is reconciled. One that stopped early answers
+        // from its stopped row, so churn elsewhere must not cost this turn.
+        if usable && prestaged.complete {
+            dirty = self.reserve_dirty_union(&logs);
+            for log in logs.iter().flatten() {
+                for &key in log.keys() {
+                    self.replacement_checkpoint(false);
+                    debug_assert!(dirty.len() < dirty.capacity() || dirty.contains(&key));
+                    dirty.insert(key);
+                }
             }
         }
         let outcome = if usable {
@@ -969,6 +979,24 @@ impl RibManager {
         };
         if !clean_inventory_pair(old, new) {
             return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
+        }
+        if !prestaged.complete {
+            // The walk stopped at its first failure. While that key still
+            // fails, it refutes the pair without the rows behind it.
+            let key = prestaged.failed.keys().next().copied();
+            let term = key.and_then(|(prefix, path_id)| {
+                let route = new.table.get(&prefix, path_id)?;
+                inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes).err()
+            });
+            return match term {
+                Some(term) => {
+                    inventory_degraded(source, destination, key, term);
+                    PrestagedInventoryOutcome::Degraded(degraded_cause(term))
+                }
+                None => {
+                    PrestagedInventoryOutcome::Unusable(PacedFallbackCause::InventoryIncomplete)
+                }
+            };
         }
         let checkpoint = || {
             self.replacement_checkpoint_at("shared_inventory", false);

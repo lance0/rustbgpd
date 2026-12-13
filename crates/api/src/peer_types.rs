@@ -1694,7 +1694,7 @@ pub enum PeerManagerCommand {
         prefix: String,
         /// Peer group whose config dynamic peers inherit.
         peer_group: String,
-        /// Expected remote ASN (0 = accept any ASN from OPEN).
+        /// Expected remote ASN (0 = wildcard subject to the group's eBGP requirements).
         remote_asn: u32,
         /// Optional description applied to dynamic peers from this range.
         description: Option<String>,
@@ -1724,7 +1724,7 @@ pub enum OwnedNeighborMutation {
         prefix: String,
         /// Inherited peer group.
         peer_group: String,
-        /// Expected remote ASN (`0` accepts any ASN).
+        /// Expected remote ASN (0 = wildcard subject to the group's eBGP requirements).
         remote_asn: u32,
         /// Optional range description.
         description: Option<String>,
@@ -2322,6 +2322,46 @@ pub struct RestoreMaxPrefixCountdown {
     pub replaced_generation: u64,
 }
 
+/// A peer's max-prefix latch, kept across session lifetimes and carried on a
+/// deleted peer's rollback prior.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MaxPrefixLatch {
+    pub error: String,
+    pub generation: u64,
+    pub source_session_id: u64,
+    pub deadline: Option<tokio::time::Instant>,
+}
+
+impl MaxPrefixLatch {
+    /// An indefinite or consumed hold-down never gains a new automatic attempt.
+    pub fn reschedule(&mut self, generation: u64, seconds: Option<u32>) -> bool {
+        if self.deadline.is_none() {
+            return false;
+        }
+        self.generation = generation;
+        self.deadline = seconds.map(|seconds| {
+            tokio::time::Instant::now() + std::time::Duration::from_secs(seconds.into())
+        });
+        true
+    }
+}
+
+/// A deleted peer's session-task crash history, carried on a rollback prior.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreSessionCrashes {
+    pub recent: Vec<tokio::time::Instant>,
+    pub last_error: String,
+    pub latched: bool,
+}
+
+/// Incident state removed by a peer deletion, carried on the returned prior
+/// so a rollback re-add puts it back before admission checks the hold.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RestoreDeletedIncidents {
+    pub max_prefix_latch: Option<MaxPrefixLatch>,
+    pub session_crashes: Option<RestoreSessionCrashes>,
+}
+
 /// Configuration for adding a peer dynamically.
 #[derive(Clone)]
 #[expect(
@@ -2365,6 +2405,10 @@ pub struct PeerManagerNeighborConfig {
     /// Boxed: most configs never carry one, and a wider config enlarges
     /// every reload future that holds several.
     pub restore_max_prefix_countdown: Option<Box<RestoreMaxPrefixCountdown>>,
+    /// Set only on a prior returned by a peer deletion that removed a
+    /// max-prefix latch or session-crash record; replaying it through an add
+    /// puts both back before admission checks the hold.
+    pub restore_deleted_incidents: Option<Box<RestoreDeletedIncidents>>,
     /// Override hold time (None = use default).
     pub hold_time: Option<u16>,
     /// Minimum hold time accepted from the peer.
@@ -2702,7 +2746,7 @@ pub enum ConfigEvent {
         prefix: String,
         /// Peer group whose config dynamic peers inherit.
         peer_group: String,
-        /// Expected remote ASN (0 = accept any ASN from OPEN).
+        /// Expected remote ASN (0 = wildcard subject to the group's eBGP requirements).
         remote_asn: u32,
         /// Optional description.
         description: Option<String>,

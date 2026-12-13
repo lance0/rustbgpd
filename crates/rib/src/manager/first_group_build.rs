@@ -522,6 +522,9 @@ impl RibManager {
         if let Some(job) = self.first_group_build.as_mut() {
             debug_assert!(job.writer.is_none() && !job.other_destination_waits);
             job.other_destination_waits = true;
+        } else if self.prestaging_destination(held) {
+            // The walk reads the table this command displaces.
+            self.discard_prepared_export_destination();
         } else if !self.retire_prepared_first_group(held) {
             return false;
         }

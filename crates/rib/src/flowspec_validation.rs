@@ -85,7 +85,11 @@ impl MoreSpecificCheck {
         {
             return ControlFlow::Continue(());
         }
-        let reason = match neighboring_as(candidate, self.local_as) {
+        let reason = match neighboring_as_path(
+            candidate.validation_as_path(),
+            candidate.origin_type,
+            self.local_as,
+        ) {
             Ok(asn) if asn == self.best_neighbor_as => return ControlFlow::Continue(()),
             Ok(_) => InfeasibleReason::ConflictingMoreSpecific,
             Err(_) => InfeasibleReason::UnknownNeighborAs,
@@ -146,7 +150,7 @@ fn prepare(
     let best = best_match
         .filter(|route| covers(route.prefix, destination))
         .ok_or(InfeasibleReason::NoCoveringUnicast)?;
-    let flow_head = sequence_head(flow.as_path())?;
+    let flow_head = sequence_head(flow.validation_as_path())?;
     let local_domain = flow.origin_type == RouteOrigin::Ibgp && flow_head.is_none();
     if !local_domain
         && originator(flow.originator_id(), flow.peer)
@@ -154,7 +158,8 @@ fn prepare(
     {
         return Err(InfeasibleReason::OriginatorMismatch);
     }
-    let best_neighbor_as = neighboring_as(best, local_as)?;
+    let best_neighbor_as =
+        neighboring_as_path(best.validation_as_path(), best.origin_type, local_as)?;
     if flow.origin_type == RouteOrigin::Ebgp {
         let flow_as = flow_head.ok_or(InfeasibleReason::UnknownNeighborAs)?;
         // Section 4.2 requires a real leftmost AS_SEQUENCE AS, so a local
@@ -163,7 +168,8 @@ fn prepare(
         if best.origin_type == RouteOrigin::Local && best.as_path().is_none() {
             return Err(InfeasibleReason::LocalCoveringUnicast);
         }
-        let best_as = sequence_head(best.as_path())?.ok_or(InfeasibleReason::UnknownNeighborAs)?;
+        let best_as =
+            sequence_head(best.validation_as_path())?.ok_or(InfeasibleReason::UnknownNeighborAs)?;
         if flow_as != best_as {
             return Err(InfeasibleReason::LeftmostAsMismatch);
         }
@@ -206,14 +212,18 @@ fn sequence_head(path: Option<&AsPath>) -> Result<Option<u32>, InfeasibleReason>
     })
 }
 
-fn neighboring_as(route: &Route, local_as: u32) -> Result<u32, InfeasibleReason> {
+fn neighboring_as_path(
+    path: Option<&AsPath>,
+    origin_type: RouteOrigin,
+    local_as: u32,
+) -> Result<u32, InfeasibleReason> {
     // Local API injection need not carry an AS_PATH attribute at all.
-    if route.origin_type == RouteOrigin::Local && route.as_path().is_none() {
+    if origin_type == RouteOrigin::Local && path.is_none() {
         return Ok(local_as);
     }
-    match sequence_head(route.as_path())? {
+    match sequence_head(path)? {
         Some(asn) => Ok(asn),
-        None if route.origin_type != RouteOrigin::Ebgp => Ok(local_as),
+        None if origin_type != RouteOrigin::Ebgp => Ok(local_as),
         None => Err(InfeasibleReason::UnknownNeighborAs),
     }
 }
@@ -232,6 +242,8 @@ fn covers(cover: Prefix, destination: Prefix) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use rustbgpd_wire::{Afi, Ipv6PrefixOffset, PathAttribute};
 
     use super::*;
@@ -342,6 +354,73 @@ mod tests {
         assert_eq!(
             evaluate(&flow, Some(&cover), &[]),
             invalid(InfeasibleReason::LeftmostAsMismatch)
+        );
+    }
+
+    fn received(path: &[u32]) -> Arc<Option<AsPath>> {
+        Arc::new(Some(AsPath {
+            segments: vec![AsPathSegment::AsSequence(path.to_vec())],
+        }))
+    }
+
+    #[test]
+    fn policy_prepend_does_not_make_more_specific_neighbors_match() {
+        let (mut flow, mut cover) = fixture();
+        flow.attributes = AttrSet::new(vec![path(&[64999, 65001])]);
+        flow.received_as_path = Some(received(&[65001]));
+        cover.attributes = AttrSet::new(vec![path(&[64999, 65001])]);
+        cover.received_as_path = Some(received(&[65001]));
+        let mut child = cover.clone();
+        child.prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 25));
+        child.attributes = AttrSet::new(vec![path(&[64999, 65002])]);
+        child.received_as_path = Some(received(&[65002]));
+        assert_eq!(
+            evaluate(&flow, Some(&cover), &[child]),
+            invalid(InfeasibleReason::ConflictingMoreSpecific)
+        );
+    }
+
+    #[test]
+    fn policy_prepend_on_unicast_only_does_not_fail_the_flow() {
+        let (mut flow, mut cover) = fixture();
+        flow.attributes = AttrSet::new(vec![path(&[65001])]);
+        cover.attributes = AttrSet::new(vec![path(&[64999, 65001])]);
+        cover.received_as_path = Some(received(&[65001]));
+        assert_eq!(evaluate(&flow, Some(&cover), &[]), Feasibility::Feasible);
+    }
+
+    #[test]
+    fn candidate_stored_path_matching_the_best_does_not_hide_its_received_as() {
+        let (mut flow, mut cover) = fixture();
+        flow.attributes = AttrSet::new(vec![path(&[64999, 65001])]);
+        flow.received_as_path = Some(received(&[65001]));
+        cover.attributes = AttrSet::new(vec![path(&[64999, 65001])]);
+        cover.received_as_path = Some(received(&[65001]));
+        let mut child = cover.clone();
+        child.prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 25));
+        child.attributes = AttrSet::new(vec![path(&[65001])]);
+        child.received_as_path = Some(received(&[65002]));
+        assert_eq!(
+            evaluate(&flow, Some(&cover), &[child]),
+            invalid(InfeasibleReason::ConflictingMoreSpecific)
+        );
+    }
+
+    #[test]
+    fn reflected_more_specific_still_uses_the_received_neighbor_as() {
+        let (mut flow, mut cover) = fixture();
+        flow.attributes = AttrSet::new(vec![path(&[64999, 65001])]);
+        flow.received_as_path = Some(received(&[65001]));
+        cover.attributes = AttrSet::new(vec![path(&[64999, 65001])]);
+        cover.received_as_path = Some(received(&[65001]));
+        let mut child = cover.clone();
+        child.prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 25));
+        child.origin_type = RouteOrigin::Ibgp;
+        child.attributes = AttrSet::new(vec![path(&[64999, 65002])]);
+        child.received_as_path = Some(received(&[65002]));
+        assert_eq!(
+            evaluate(&flow, Some(&cover), &[child]),
+            invalid(InfeasibleReason::ConflictingMoreSpecific)
         );
     }
 

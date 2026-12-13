@@ -70,7 +70,7 @@ use crate::l3_diff::L3ResolutionReceipt;
 use crate::snapshot::{
     ForeignFdbEntries, InstanceProbe, InstanceProbes, KernelFdbEntry, KernelLinkInfo,
     KernelSnapshot, KernelVlanUpperLinkInfo, KernelVrfLinkInfo, KernelVxlanLinkInfo, OwnedEntry,
-    OwnedEntryKind, OwnedSet, peer_sync_vlan_members, svd_vlan_bindings_present,
+    OwnedEntryKind, OwnedSet, ZERO_MAC, peer_sync_vlan_members, svd_vlan_bindings_present,
 };
 use crate::worker_progress::{WorkerProgress, WorkerProgressState};
 
@@ -483,7 +483,9 @@ fn fdb_attempt_outcome(
         } => match snapshot.local_fdb.get(&(*vni, *vlan, *mac)) {
             Some((port, row)) if port == ifindex && row_is_ours(row, None, None) => Applied,
             Some(_) => Replaced,
-            None => Retry,
+            // The read can have skipped the row. With a record, the diff
+            // writes it again or removes it.
+            None => Applied,
         },
         DataplaneOp::RemovePeerSyncFdb {
             vni,
@@ -491,19 +493,20 @@ fn fdb_attempt_outcome(
             vlan,
             ifindex,
         } => match snapshot.local_fdb.get(&(*vni, *vlan, *mac)) {
-            None => Applied,
+            // Repeating the delete is safe, whether or not the read skipped
+            // the row.
+            None => Retry,
             Some((port, row)) if port == ifindex && row_is_ours(row, None, None) => Retry,
             Some(_) => Replaced,
         },
-        DataplaneOp::AddFloodFdb { vni, dst } => match snapshot.flood(*vni) {
+        // The same for flood rows.
+        DataplaneOp::AddFloodFdb { vni, .. } => match snapshot.flood(*vni) {
             Some(entry) if !entry.owned => Replaced,
-            Some(entry) if entry.dsts.contains(dst) => Applied,
-            _ => Retry,
-        },
-        DataplaneOp::RemoveFloodFdb { vni, dst } => match snapshot.flood(*vni) {
-            Some(entry) if !entry.owned => Replaced,
-            Some(entry) if entry.dsts.contains(dst) => Retry,
             _ => Applied,
+        },
+        DataplaneOp::RemoveFloodFdb { vni, .. } => match snapshot.flood(*vni) {
+            Some(entry) if !entry.owned => Replaced,
+            _ => Retry,
         },
         _ => Retry,
     }
@@ -532,6 +535,11 @@ type FdbKeySet = BTreeSet<(EvpnInstanceId, MacAddress)>;
 type FdbVlanKey = (EvpnInstanceId, Option<u16>, MacAddress);
 /// The real row and the planner's view of it (see `self_only_rows`).
 type SelfOnlyRows = BTreeMap<FdbVlanKey, (KernelFdbEntry, Option<KernelFdbEntry>)>;
+
+/// Key of an instance's flood entry.
+const fn flood_key(vni: EvpnInstanceId) -> FdbVlanKey {
+    (vni, None, ZERO_MAC)
+}
 
 /// Maximum keyed `RTM_GETNEIGH` confirmation lookups issued per normal
 /// reconcile pass when a full `AF_BRIDGE` dump returns partial or suspect
@@ -590,6 +598,20 @@ fn needs_remote_fdb_confirm(
         }
         Some(_) => true,
     }
+}
+
+/// Whether this MAC is wanted at exactly this VLAN.
+fn wants_remote_fdb(
+    desired: &RemoteMacTable,
+    instances: &EvpnInstanceTable,
+    vni: EvpnInstanceId,
+    vlan: Option<u16>,
+    mac: MacAddress,
+) -> bool {
+    desired.get(vni, mac).is_some()
+        && instances.get(vni).is_some_and(|instance| {
+            instance.bridge_vlan.map(rustbgpd_evpn::BridgeVlan::as_u16) == vlan
+        })
 }
 
 /// Key of the row that a remote-FDB plan op writes or deletes, if any.
@@ -1159,8 +1181,8 @@ struct ActorState {
     /// stale cleanup. Gates the one-shot adoption/cleanup phase so
     /// subsequent passes skip the dump + sweep.
     adoption_done: bool,
-    /// ADR-0079 slice 2: `extern_learn` FDB rows adopted from the first
-    /// kernel snapshot of this process lifetime — crash leftovers
+    /// ADR-0079 slice 2: `extern_learn` FDB rows adopted from the kernel
+    /// snapshots until the cleanup deadline — crash leftovers
     /// whose ownership record (the in-memory [`OwnedSet`]) died with
     /// the previous process. Scoped to VNIs in the intent's instance
     /// table — marker rows on unmanaged VNIs (a co-resident EVPN
@@ -1184,18 +1206,18 @@ struct ActorState {
     /// whose reply was lost: its marker waits with the pending attempt.
     repaired_self: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
     /// When adopted-but-unclaimed single-dst rows become reapable.
-    /// `None` until the one-shot sweep runs; `Some` doubles as the
-    /// "swept" latch and is never reset within a process lifetime —
-    /// marker rows appearing later are claimed only if desired, never
-    /// queued for reaping (sweeps must not depend on prior-process
-    /// state). A second crash inside the deferral window re-adopts
-    /// harmlessly in the next process (ADR-0079 rule 4).
+    /// `None` until the first adoption; never moved within a process
+    /// lifetime. Every pass before this time adopts, because one read can
+    /// leave out live rows. Marker rows that appear later are claimed only
+    /// if desired, never queued for reaping (sweeps must not depend on
+    /// prior-process state). A second crash inside the deferral window
+    /// re-adopts harmlessly in the next process (ADR-0079 rule 4).
     fdb_adoption_reap_after: Option<Instant>,
     /// When the cleanup of leftover FDB rows last had to stop at this VNI.
     leftover_stopped: BTreeMap<EvpnInstanceId, Instant>,
     /// ADR-0079 L3 sweep: crash-leftover VRF routes adopted from the
-    /// first successful `dump_l3_adoption_candidates` of this process
-    /// lifetime — marker rows (`proto bgp` + onlink in a configured
+    /// successful `dump_l3_adoption_candidates` calls until the cleanup
+    /// deadline — marker rows (`proto bgp` + onlink in a configured
     /// `table_id`) whose ownership record ([`crate::l3_diff::
     /// L3OwnedState`]) died with the previous process. The key is the
     /// physical route slot `(table_id, prefix)`, so two tables that
@@ -1218,13 +1240,15 @@ struct ActorState {
     /// kernel dump but has not matched to an adopted L3VXLAN FDB-NHG
     /// row. Drained after convergence, using L3 release semantics.
     adopted_l3_unreferenced: BTreeMap<u32, crate::dataplane::KernelNexthop>,
+    /// Rows this process gave up while it still adopts. What stands at such
+    /// a key now is not the previous daemon's.
+    l3_released: BTreeSet<L3RowKey>,
     /// When adopted-but-unclaimed L3 rows become reapable. `None`
-    /// until the one-shot sweep runs; `Some` doubles as the "swept"
-    /// latch and is never reset within a process lifetime — same
-    /// rationale as `fdb_adoption_reap_after` above (marker rows
-    /// appearing later are claimed only if desired, never queued for
-    /// reaping; a second crash inside the window re-adopts harmlessly
-    /// in the next process).
+    /// until the first adoption; never moved within a process lifetime.
+    /// Every pass before this time adopts. Same rationale as
+    /// `fdb_adoption_reap_after` above (marker rows appearing after it are
+    /// claimed only if desired, never queued for reaping; a second crash
+    /// inside the window re-adopts harmlessly in the next process).
     l3_adoption_reap_after: Option<Instant>,
     /// L3 adoption / reap deltas accumulated since the last
     /// [`DataplaneReport`]. Drained into the report alongside
@@ -1377,6 +1401,7 @@ impl ActorState {
             adopted_l3_neighbors: BTreeMap::new(),
             adopted_l3_fdb: BTreeMap::new(),
             adopted_l3_unreferenced: BTreeMap::new(),
+            l3_released: BTreeSet::new(),
             l3_adoption_reap_after: None,
             l3_adoption_since_report: L3AdoptionCounters::default(),
             last_drift_check: None,
@@ -1955,8 +1980,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        // ADR-0079 slice 2: one-shot adoption sweep over the first
-        // kernel FDB snapshot. `extern_learn` is OUR ownership marker
+        // ADR-0079 slice 2: adoption sweep over each kernel FDB snapshot
+        // until the cleanup deadline. `extern_learn` is OUR ownership marker
         // by convention on VNIs we manage (the kernel never sets it
         // on its own learned entries — ADR-0079's marker table), so a
         // single-dst marker row on a managed VNI absent from the
@@ -1973,61 +1998,23 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         //
         // Gated on a non-empty instance table (the marker is only
         // ours relative to managed VNIs) — an empty-intent first pass
-        // must not burn the one-shot latch; config arriving later
-        // runs the sweep on the first pass that sees it. Mirrors the
+        // must not set the deadline; config arriving later runs the
+        // first sweep on the pass that sees it. Mirrors the
         // L3 sweep's `!intent.ip_vrfs.is_empty()` gate below.
-        if self.state.fdb_adoption_reap_after.is_none() && !intent.instances.is_empty() {
-            self.state.fdb_adoption_reap_after =
-                Some(Instant::now() + self.config.fdb_adoption_reap_deferral);
-            for ((vni, mac), kernel_entry) in snapshot.iter_fdb() {
-                let Some(instance) = intent.instances.get(vni) else {
-                    continue;
-                };
-                let instance_vlan = instance.bridge_vlan.map(rustbgpd_evpn::BridgeVlan::as_u16);
-                if kernel_entry.vlan != instance_vlan {
-                    continue;
-                }
-                if kernel_entry.matches_adopted(kernel_entry.dst)
-                    && !self.state.owned.contains(vni, mac)
-                {
-                    self.state
-                        .adopted_fdb
-                        .insert((vni, kernel_entry.vlan, mac), kernel_entry.dst);
-                    self.state.fdb_nhg_drift_since_report.single_dst_adopted += 1;
-                    tracing::info!(
-                        ?vni,
-                        %mac,
-                        "adopted extern_learn FDB row from a previous daemon lifetime"
-                    );
-                }
+        if !intent.instances.is_empty() {
+            let now = Instant::now();
+            let first = self.state.fdb_adoption_reap_after.is_none();
+            let deadline = *self
+                .state
+                .fdb_adoption_reap_after
+                .get_or_insert(now + self.config.fdb_adoption_reap_deferral);
+            if first {
+                self.state.owned.released = Some(crate::snapshot::ReleasedKeys::default());
             }
-            for (&key @ (vni, vlan, _), (ifindex, row)) in &snapshot.local_fdb {
-                if row.is_extern_learned()
-                    && intent.instances.get(vni).is_some_and(|instance| {
-                        instance
-                            .bridge_vlan
-                            .is_none_or(|configured| Some(configured.as_u16()) == vlan)
-                    })
-                {
-                    self.state.adopted_peer_sync.insert(key, *ifindex);
-                }
-            }
-            for (vni, entry) in snapshot.iter_flood() {
-                if !entry.owned || intent.instances.get(vni).is_none() {
-                    continue;
-                }
-                for &dst in &entry.dsts {
-                    if !self.state.owned.owns_flood(vni, dst)
-                        && self.state.adopted_flood.insert((vni, dst))
-                    {
-                        self.state.fdb_nhg_drift_since_report.single_dst_adopted += 1;
-                        tracing::info!(
-                            ?vni,
-                            %dst,
-                            "adopted extern_learn flood FDB row from a previous daemon lifetime"
-                        );
-                    }
-                }
+            if first || now < deadline {
+                self.adopt_fdb_rows(&snapshot, &intent.instances);
+            } else {
+                self.state.owned.released = None;
             }
         }
 
@@ -2201,15 +2188,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 &probes,
             )
             .await;
-        // Adopted keys are in the set only while they are not wanted here.
+        // Owned keys and wanted ones; an adopted row that is not wanted has
+        // no part in the plan.
         let unconfirmed_keys: FdbKeySet = unconfirmed
             .iter()
-            .filter(|&&(vni, vlan, mac)| match self.state.owned.get(vni, mac) {
-                Some(owned) => owned.vlan == vlan,
-                None => {
-                    intent.remote_macs.get(vni, mac).is_some()
-                        && crate::diff::desired_vlan(&intent.instances, vni) == vlan
-                }
+            .filter(|&&(vni, vlan, mac)| {
+                self.state
+                    .owned
+                    .get(vni, mac)
+                    .is_some_and(|owned| owned.vlan == vlan)
+                    || wants_remote_fdb(&intent.remote_macs, &intent.instances, vni, vlan, mac)
             })
             .map(|&(vni, _, mac)| (vni, mac))
             .collect();
@@ -2252,12 +2240,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
         // A locally learned takeover relinquishes peer-sync ownership before
         // any withdrawal can target it. Adopted rows share the startup grace.
-        self.state.owned.peer_sync.retain(|key, port| {
-            snapshot
-                .local_fdb
-                .get(key)
-                .is_some_and(|(current, row)| current == port && row.is_extern_learned())
-        });
+        let ports: BTreeSet<u32> = snapshot
+            .bridge_ports
+            .values()
+            .map(|port| port.ifindex)
+            .collect();
+        // A read can skip a live row, so only another row at the key or a
+        // missing port ends our claim. Every removal checks the row again.
+        let still_ours = |key: &_, port: u32| match snapshot.local_fdb.get(key) {
+            Some((current, row)) => *current == port && row.is_extern_learned(),
+            None => ports.contains(&port),
+        };
+        self.state.owned.retain_peer_sync(still_ours);
         if self
             .state
             .fdb_adoption_reap_after
@@ -2265,11 +2259,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         {
             let mut memberships = BTreeMap::new();
             for (key, port) in std::mem::take(&mut self.state.adopted_peer_sync) {
-                if snapshot
-                    .local_fdb
-                    .get(&key)
-                    .is_some_and(|(current, row)| *current == port && row.is_extern_learned())
-                {
+                if still_ours(&key, port) {
                     let (vni, vlan, mac) = key;
                     if intent.remote_macs.peer_sync_fdb().contains_key(&(vni, mac))
                         && intent.instances.get(vni).is_some_and(|instance| {
@@ -2353,8 +2343,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // be promoted back to full-pair ownership.
         plan.foreign_blocked_keys
             .retain(|(vni, mac)| !scoped_self.contains(&(*vni, *mac)));
-        plan.ops.retain(|op| {
-            remote_fdb_key(op).is_none_or(|(vni, _, mac)| !suppressed_self.contains(&(vni, mac)))
+        plan.ops.retain(|op| match op {
+            DataplaneOp::RemoveFloodFdb { vni, .. } => !unconfirmed.contains(&flood_key(*vni)),
+            _ => remote_fdb_key(op)
+                .is_none_or(|(vni, _, mac)| !suppressed_self.contains(&(vni, mac))),
         });
         self.prune_stale_fdb_permanent_failures(intent.remote_macs.as_ref());
 
@@ -2825,8 +2817,8 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 intent.ip_vrfs.as_ref(),
                 &ready_l3vxlan_ifindex,
             );
-            // ADR-0079 L3 sweep: one-shot adoption pass over kernel
-            // rows carrying our L3 ownership markers — `proto bgp` +
+            // ADR-0079 L3 sweep: until the cleanup deadline, each pass adopts
+            // kernel rows carrying our L3 ownership markers — `proto bgp` +
             // onlink routes in configured `[[evpn_ip_vrfs]]` tables,
             // `NUD_PERMANENT` + `extern_learn` neighbors and
             // `extern_learn` FDB rows on managed L3VXLAN devices (the
@@ -2845,10 +2837,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             //
             // Gated on a non-empty `ip_vrfs` table (the markers are
             // only recognizable relative to configured tables /
-            // devices) — config arriving later runs the sweep on the
-            // first pass that sees it. A failed dump leaves the latch
-            // unset so the next pass retries; never sweep a partial
-            // kernel view.
+            // devices) — config arriving later runs the first sweep on the
+            // pass that sees it. A failed first dump leaves the deadline
+            // unset; never sweep a partial kernel view.
             // Current config scopes discovery and new writes. Receipts extend
             // the census to departed devices and prior tables.
             let scope = self.state.l3_census.tables(&intent.ip_vrfs);
@@ -2870,115 +2861,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     .note_missing_l3(live, &ready_l3vxlan_ifindex, &intent.ip_vrfs);
             }
 
-            if self.state.l3_adoption_reap_after.is_none() && !intent.ip_vrfs.is_empty() {
-                match &l3_live {
-                    Some(dump) => {
-                        self.state.l3_adoption_reap_after =
-                            Some(Instant::now() + self.config.l3_adoption_reap_deferral);
-                        // The census may also cover retained departed
-                        // VRFs. Adoption stays scoped to current config:
-                        // a retained definition is cleanup evidence,
-                        // never a reason to adopt a new row.
-                        let current_has_vrf = |id| intent.ip_vrfs.get_by_id(id).is_some();
-                        for (&(vrf_id, prefix), route) in &dump.routes {
-                            if !current_has_vrf(vrf_id) {
-                                continue;
-                            }
-                            if !self
-                                .state
-                                .l3_owned
-                                .installs
-                                .contains_key(&(route.table_id, prefix))
-                            {
-                                self.state.adopted_l3_routes.insert(
-                                    (route.table_id, prefix),
-                                    AdoptedL3RouteReceipt {
-                                        vrf_id,
-                                        l3vxlan_ifindex: route.l3vxlan_ifindex,
-                                        next_hop: route.next_hop,
-                                        next_hops: route.next_hops.clone(),
-                                    },
-                                );
-                                self.state.l3_adoption_since_report.routes_adopted += 1;
-                                tracing::info!(
-                                    vrf_id = vrf_id.as_u32(),
-                                    table_id = route.table_id,
-                                    %prefix,
-                                    next_hop = %route.next_hop,
-                                    "adopted proto-bgp onlink VRF route from a previous daemon lifetime"
-                                );
-                            }
-                        }
-                        for (&(ifindex, next_hop), row) in &dump.neighbors {
-                            let vrf_id = row.vrf_id;
-                            if !current_has_vrf(vrf_id) {
-                                continue;
-                            }
-                            if !self
-                                .state
-                                .l3_owned
-                                .kernel_neighbors
-                                .contains_key(&(ifindex, next_hop))
-                            {
-                                self.state.adopted_l3_neighbors.insert(
-                                    (ifindex, next_hop),
-                                    L3ResolutionReceipt {
-                                        vrf_id,
-                                        value: row.router_mac,
-                                    },
-                                );
-                                self.state.l3_adoption_since_report.neighbors_adopted += 1;
-                                tracing::info!(
-                                    vrf_id = vrf_id.as_u32(),
-                                    l3vxlan_ifindex = ifindex,
-                                    %next_hop,
-                                    "adopted extern_learn L3 neighbor from a previous daemon lifetime"
-                                );
-                            }
-                        }
-                        for (&(ifindex, router_mac), &row) in &dump.l3vxlan_fdb {
-                            if !current_has_vrf(row.vrf_id) {
-                                continue;
-                            }
-                            if !self
-                                .state
-                                .l3_owned
-                                .kernel_fdb
-                                .contains_key(&(ifindex, router_mac))
-                            {
-                                self.state.adopted_l3_fdb.insert(
-                                    (ifindex, router_mac),
-                                    L3ResolutionReceipt {
-                                        vrf_id: row.vrf_id,
-                                        value: row.target,
-                                    },
-                                );
-                                if let AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id } = row.target
-                                {
-                                    self.adopt_l3_fdb_nhg_group(
-                                        crate::group_state::L3NhgKey::new(
-                                            row.vrf_id, ifindex, router_mac,
-                                        ),
-                                        nh_id,
-                                    );
-                                }
-                                self.state.l3_adoption_since_report.l3vxlan_fdb_adopted += 1;
-                                tracing::info!(
-                                    vrf_id = row.vrf_id.as_u32(),
-                                    l3vxlan_ifindex = ifindex,
-                                    %router_mac,
-                                    "adopted extern_learn L3VXLAN FDB row from a previous daemon lifetime"
-                                );
-                            }
-                        }
-                    }
-                    None => {
-                        tracing::warn!(
-                            "L3 adoption dump failed; sweep deferred to a later reconcile pass"
-                        );
-                    }
+            if !self.state.l3_adoption_open() {
+                self.state.l3_released.clear();
+            } else if !intent.ip_vrfs.is_empty() {
+                let first = self.state.l3_adoption_reap_after.is_none();
+                if let Some(dump) = &l3_live {
+                    self.state
+                        .l3_adoption_reap_after
+                        .get_or_insert(Instant::now() + self.config.l3_adoption_reap_deferral);
+                    self.adopt_l3_rows(dump, &intent.ip_vrfs);
+                } else if first {
+                    tracing::warn!(
+                        "L3 adoption dump failed; sweep deferred to a later reconcile pass"
+                    );
                 }
-                if !self.state.adopted_l3_unreferenced.is_empty() {
+                if first && !self.state.adopted_l3_unreferenced.is_empty() {
                     let _ = self.cleanup_unreferenced_l3_adoptions().await;
                 }
             }
@@ -3092,6 +2989,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             if let Some(live) = &mut l3_live {
                 self.state.lookup_budget = LookupBudget::default();
                 let rows = withdrawn_l3_rows(l3_ops_to_apply);
+                if self.state.l3_adoption_open() {
+                    self.state.l3_released.extend(&rows);
+                }
                 self.confirm_skipped_l3(live, ReceiptSource::Written, rows)
                     .await;
             }
@@ -5545,6 +5445,166 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    /// Adopt each marked L2 row in `snapshot` that has no record, unless this
+    /// process wrote a row at its key before.
+    fn adopt_fdb_rows(&mut self, snapshot: &KernelSnapshot, instances: &EvpnInstanceTable) {
+        let Some(released) = &self.state.owned.released else {
+            return;
+        };
+        for ((vni, mac), kernel_entry) in snapshot.iter_fdb() {
+            let Some(instance) = instances.get(vni) else {
+                continue;
+            };
+            let instance_vlan = instance.bridge_vlan.map(rustbgpd_evpn::BridgeVlan::as_u16);
+            if kernel_entry.vlan != instance_vlan {
+                continue;
+            }
+            let key = (vni, kernel_entry.vlan, mac);
+            if kernel_entry.matches_adopted(kernel_entry.dst)
+                && !self.state.owned.contains(vni, mac)
+                && !released.macs.contains(&(vni, mac))
+                && !self.state.adopted_fdb.contains_key(&key)
+            {
+                self.state.adopted_fdb.insert(key, kernel_entry.dst);
+                self.state.fdb_nhg_drift_since_report.single_dst_adopted += 1;
+                tracing::info!(
+                    ?vni,
+                    %mac,
+                    "adopted extern_learn FDB row from a previous daemon lifetime"
+                );
+            }
+        }
+        for (&key @ (vni, vlan, mac), (ifindex, row)) in &snapshot.local_fdb {
+            // An entry without a VLAN comes with one for each VLAN.
+            let ours = [vlan, None]
+                .iter()
+                .any(|&vlan| self.state.owned.peer_sync.contains_key(&(vni, vlan, mac)));
+            if row.is_extern_learned()
+                && !ours
+                && !released.macs.contains(&(vni, mac))
+                && instances.get(vni).is_some_and(|instance| {
+                    instance
+                        .bridge_vlan
+                        .is_none_or(|configured| Some(configured.as_u16()) == vlan)
+                })
+            {
+                self.state.adopted_peer_sync.entry(key).or_insert(*ifindex);
+            }
+        }
+        for (vni, entry) in snapshot.iter_flood() {
+            if !entry.owned || instances.get(vni).is_none() {
+                continue;
+            }
+            for &dst in &entry.dsts {
+                if !self.state.owned.owns_flood(vni, dst)
+                    && !released.flood.contains(&(vni, dst))
+                    && self.state.adopted_flood.insert((vni, dst))
+                {
+                    self.state.fdb_nhg_drift_since_report.single_dst_adopted += 1;
+                    tracing::info!(
+                        ?vni,
+                        %dst,
+                        "adopted extern_learn flood FDB row from a previous daemon lifetime"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Adopt each marked L3 row in `dump` that has no record, unless this
+    /// process wrote a row at its key before.
+    fn adopt_l3_rows(&mut self, dump: &crate::l3_adoption::L3AdoptionDump, ip_vrfs: &IpVrfTable) {
+        // The census may also cover retained departed
+        // VRFs. Adoption stays scoped to current config:
+        // a retained definition is cleanup evidence,
+        // never a reason to adopt a new row.
+        let current_has_vrf = |id| ip_vrfs.get_by_id(id).is_some();
+        for (&(vrf_id, prefix), route) in &dump.routes {
+            if !current_has_vrf(vrf_id) {
+                continue;
+            }
+            let key = (route.table_id, prefix);
+            if !self.state.l3_owned.installs.contains_key(&key)
+                && !self.state.l3_released.contains(&L3RowKey::Route(key))
+                && !self.state.adopted_l3_routes.contains_key(&key)
+            {
+                self.state.adopted_l3_routes.insert(
+                    key,
+                    AdoptedL3RouteReceipt {
+                        vrf_id,
+                        l3vxlan_ifindex: route.l3vxlan_ifindex,
+                        next_hop: route.next_hop,
+                        next_hops: route.next_hops.clone(),
+                    },
+                );
+                self.state.l3_adoption_since_report.routes_adopted += 1;
+                tracing::info!(
+                    vrf_id = vrf_id.as_u32(),
+                    table_id = route.table_id,
+                    %prefix,
+                    next_hop = %route.next_hop,
+                    "adopted proto-bgp onlink VRF route from a previous daemon lifetime"
+                );
+            }
+        }
+        for (&(ifindex, next_hop), row) in &dump.neighbors {
+            let vrf_id = row.vrf_id;
+            if !current_has_vrf(vrf_id) {
+                continue;
+            }
+            let key = (ifindex, next_hop);
+            if !self.state.l3_owned.kernel_neighbors.contains_key(&key)
+                && !self.state.l3_released.contains(&L3RowKey::Neighbor(key))
+                && !self.state.adopted_l3_neighbors.contains_key(&key)
+            {
+                self.state.adopted_l3_neighbors.insert(
+                    key,
+                    L3ResolutionReceipt {
+                        vrf_id,
+                        value: row.router_mac,
+                    },
+                );
+                self.state.l3_adoption_since_report.neighbors_adopted += 1;
+                tracing::info!(
+                    vrf_id = vrf_id.as_u32(),
+                    l3vxlan_ifindex = ifindex,
+                    %next_hop,
+                    "adopted extern_learn L3 neighbor from a previous daemon lifetime"
+                );
+            }
+        }
+        for (&(ifindex, router_mac), &row) in &dump.l3vxlan_fdb {
+            if !current_has_vrf(row.vrf_id) {
+                continue;
+            }
+            let key = (ifindex, router_mac);
+            let group_key = crate::group_state::L3NhgKey::new(row.vrf_id, ifindex, router_mac);
+            if !self.state.l3_owned.kernel_fdb.contains_key(&key)
+                && self.state.l3_groups.group(&group_key).is_none()
+                && !self.state.l3_released.contains(&L3RowKey::Fdb(key))
+                && !self.state.adopted_l3_fdb.contains_key(&key)
+            {
+                self.state.adopted_l3_fdb.insert(
+                    key,
+                    L3ResolutionReceipt {
+                        vrf_id: row.vrf_id,
+                        value: row.target,
+                    },
+                );
+                if let AdoptedL3VxlanFdbTarget::NexthopGroup { nh_id } = row.target {
+                    self.adopt_l3_fdb_nhg_group(group_key, nh_id);
+                }
+                self.state.l3_adoption_since_report.l3vxlan_fdb_adopted += 1;
+                tracing::info!(
+                    vrf_id = row.vrf_id.as_u32(),
+                    l3vxlan_ifindex = ifindex,
+                    %router_mac,
+                    "adopted extern_learn L3VXLAN FDB row from a previous daemon lifetime"
+                );
+            }
+        }
+    }
+
     /// ADR-0079 slice 2 reap: remove adopted single-dst FDB rows that
     /// no EVPN route re-claimed, once the deferral deadline has
     /// passed and the current pass had no failed ops (the same
@@ -5591,9 +5651,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .filter(|scope| scope.replaced_by_foreign(live))
             .collect();
         for scope in taken {
+            let released;
             match scope.key {
                 ReceiptKey::Route(key) => {
                     self.state.l3_owned.record_remove(&key);
+                    released = L3RowKey::Route(key);
                     tracing::warn!(
                         vrf_id = scope.owner.as_u32(),
                         prefix = %key.1,
@@ -5603,6 +5665,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 ReceiptKey::Neighbor(key) => {
                     self.state.l3_owned.kernel_neighbors.remove(&key);
+                    released = L3RowKey::Neighbor(key);
                     tracing::warn!(
                         l3vxlan_ifindex = key.0,
                         next_hop = %key.1,
@@ -5612,6 +5675,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
                 ReceiptKey::Fdb(key) => {
                     self.state.l3_owned.kernel_fdb.remove(&key);
+                    released = L3RowKey::Fdb(key);
                     tracing::warn!(
                         l3vxlan_ifindex = key.0,
                         router_mac = %key.1,
@@ -5622,13 +5686,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 // Group references are not scalar written rows.
                 ReceiptKey::Group(..) => continue,
             }
+            if self.state.l3_adoption_open() {
+                self.state.l3_released.insert(released);
+            }
             self.state.foreign_since_report.owned_relinquished += 1;
         }
     }
 
     /// Confirm owned and eligible adopted remote MACs whose full-dump entry in
     /// `snapshot` would cause ownership retirement or a foreign-takeover
-    /// relinquish, and wanted MACs that seem to have only a bridge row.
+    /// relinquish, and wanted MACs that seem to have only a bridge row. Also
+    /// confirm missing flood entries that are about to lose a destination.
     ///
     /// Completely missing non-`repaired_self` owned rows are NOT looked up in
     /// a normal pass: wanted rows re-install via `compute_diff` (so a
@@ -5671,6 +5739,25 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // of one pass (`MAX_REMOTE_FDB_CONFIRM_LOOKUPS_PER_PASS`) bounds it.
         suspects.extend(self.lone_bridge_rows(snapshot, desired, instances, probes));
 
+        // A VLAN copy belongs to an entry without a VLAN. If this read left
+        // out the bridge half of that entry, ask once before this pass reports
+        // the copy as another program's. A static copy is another program's,
+        // but it blocks the MAC only next to a lone bridge entry.
+        for &(vni, mac, _) in &snapshot.vlan_copies {
+            let shown = snapshot
+                .find_fdb(vni, mac)
+                .is_some_and(|row| row.flags.master);
+            if shown || self.state.warned_foreign_fdb.contains(&(vni, mac)) {
+                continue;
+            }
+            let owned = self.state.owned.get(vni, mac);
+            if owned.is_some_and(|owned| owned.vlan.is_none())
+                || (probes.is_ready(vni) && wants_remote_fdb(desired, instances, vni, None, mac))
+            {
+                suspects.insert((vni, None, mac));
+            }
+        }
+
         let adopted_eligible = self.state.pending_fdb_attempt.is_none()
             && self
                 .state
@@ -5686,11 +5773,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 {
                     continue;
                 }
-                let Some(inst) = instances.get(vni) else {
+                if instances.get(vni).is_none() {
                     continue;
-                };
-                let instance_vlan = inst.bridge_vlan.map(rustbgpd_evpn::BridgeVlan::as_u16);
-                if desired.get(vni, mac).is_some() && instance_vlan == vlan {
+                }
+                if wants_remote_fdb(desired, instances, vni, vlan, mac) {
                     continue;
                 }
                 let snap_row = snapshot.find_fdb_in_vlan(vni, mac, vlan);
@@ -5699,6 +5785,21 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 {
                     suspects.insert(key);
                 }
+            }
+        }
+
+        // Before a destination of a flood entry that this read left out is
+        // removed, the kernel must say that the entry is still ours. Adopted
+        // ones are asked for early, as the deadline can pass during this pass.
+        let adopted = self.state.adopted_flood.iter().copied();
+        let adopted = adopted.filter(|(vni, _)| instances.get(*vni).is_some());
+        for (vni, dst) in self.state.owned.iter_flood().chain(adopted) {
+            let wanted = probes.is_ready(vni)
+                && desired
+                    .flood_vteps(vni)
+                    .is_some_and(|vteps| vteps.contains(&dst));
+            if !wanted && snapshot.flood(vni).is_none() {
+                suspects.insert(flood_key(vni));
             }
         }
 
@@ -5771,8 +5872,16 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
             let lookup = self.dataplane.lookup_remote_fdb(vni, mac, vlan);
             match self.state.lookup_budget.spend(lookup).await {
+                Ok(Some(entry)) if mac == ZERO_MAC => {
+                    snapshot.insert_flood_answer(vni, &entry);
+                    self.state.confirm_remote_fdb_failed.remove(&key);
+                }
                 Ok(Some(entry)) => {
+                    let native = vlan.is_none() && entry.flags.master && entry.is_extern_learned();
                     snapshot.insert_fdb(vni, entry);
+                    if native {
+                        snapshot.remove_vlan_copies(vni, mac);
+                    }
                     self.state.confirm_remote_fdb_failed.remove(&key);
                 }
                 Ok(None) => {
@@ -5790,7 +5899,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     );
                 }
                 // Every retry gets the same answer, so the dump has to decide.
+                // A flood entry waits for one that shows it.
                 Err(error) if error.is_unsupported_read() => {
+                    if mac == ZERO_MAC {
+                        unconfirmed.insert(key);
+                    }
                     self.state.confirm_remote_fdb_failed.remove(&key);
                 }
                 Err(DataplaneError::InvalidArgument(reason)) => {
@@ -5833,6 +5946,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
         }
+
+        // A flood entry goes with its device; the delete then drops the record.
+        unconfirmed.retain(|&(vni, _, mac)| mac != ZERO_MAC || !missing_target_vnis.contains(&vni));
 
         if !stopped_early {
             self.state.confirm_remote_fdb_cursor = None;
@@ -6345,6 +6461,69 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         }
     }
 
+    /// Remove our flood destinations of every VNI in `of` at shutdown. An
+    /// entry that turned foreign keeps every destination. `true` ends the FDB
+    /// drain: a call got no answer.
+    async fn drain_flood(
+        &mut self,
+        snapshot: &KernelSnapshot,
+        of: impl Fn(EvpnInstanceId) -> bool,
+    ) -> bool {
+        let rows = self.state.owned.iter_flood();
+        let rows: Vec<_> = rows.filter(|&(vni, _)| of(vni)).collect();
+        for (vni, dst) in rows {
+            if snapshot.flood(vni).is_some_and(|entry| !entry.owned) {
+                self.state.owned.record_flood_withdrawn(vni, dst);
+                self.state.foreign_since_report.deletes_skipped += 1;
+                tracing::warn!(
+                    ?vni,
+                    %dst,
+                    "foreign zero-MAC flood entry at shutdown; drain skips it"
+                );
+                continue;
+            }
+            let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+            if let Err(e) = self.dataplane.apply(&op).await {
+                if e.stops_fdb_pass() {
+                    tracing::warn!(error = %e, ?op, "flood drain unanswered; stopping FDB drain");
+                    return true;
+                }
+                tracing::debug!(error = %e, ?op, "drain apply failed");
+            } else {
+                self.state.owned.record_flood_withdrawn(vni, dst);
+            }
+        }
+        false
+    }
+
+    /// The same for the entries that the dump left out. Without an answer they
+    /// stay, and the next startup adopts them.
+    async fn drain_skipped_flood(&mut self, snapshot: &mut KernelSnapshot) -> bool {
+        let rows = self.state.owned.iter_flood();
+        let vnis: BTreeSet<_> = rows
+            .map(|(vni, _)| vni)
+            .filter(|&vni| snapshot.flood(vni).is_none())
+            .collect();
+        for vni in vnis {
+            match self.dataplane.lookup_remote_fdb(vni, ZERO_MAC, None).await {
+                Ok(row) => {
+                    if let Some(row) = &row {
+                        snapshot.insert_flood_answer(vni, row);
+                    }
+                    if self.drain_flood(snapshot, |of| of == vni).await {
+                        return true;
+                    }
+                }
+                Err(DataplaneError::LinkNotFound { .. } | DataplaneError::InvalidArgument(_)) => {}
+                Err(error) => {
+                    tracing::warn!(%error, ?vni, "shutdown flood lookup failed; leaving the rest");
+                    return error.stops_fdb_pass();
+                }
+            }
+        }
+        false
+    }
+
     /// Remove `stale_rows` from the drift check and, once their deadline has
     /// passed and this pass converged, the adopted rows that no route claimed.
     /// The first unanswered call ends the pass for all of them, and its VNI
@@ -6386,7 +6565,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let stopped = self.remove_stale_rows(vni, &stale_rows).await
                 || reap
                     && (self
-                        .reap_adopted_flood(vni, snapshot, desired, instances)
+                        .reap_adopted_flood(vni, snapshot, desired, instances, unconfirmed)
                         .await
                         || self
                             .reap_adopted_fdb(vni, snapshot, desired, instances, unconfirmed)
@@ -6542,6 +6721,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
+        unconfirmed: &BTreeSet<FdbVlanKey>,
     ) -> bool {
         let candidates: Vec<_> = self
             .state
@@ -6553,17 +6733,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         for (vni, dst) in candidates {
             self.state.progress.checkpoint();
             if instances.get(vni).is_none()
+                || unconfirmed.contains(&flood_key(vni))
                 || desired
                     .flood_vteps(vni)
                     .is_some_and(|vteps| vteps.contains(&dst))
             {
                 continue;
             }
-            if !snapshot
-                .flood(vni)
-                .is_some_and(|entry| entry.owned && entry.dsts.contains(&dst))
-            {
-                // Gone or taken over since adoption: not ours to reap.
+            if snapshot.flood(vni).is_some_and(|entry| !entry.owned) {
+                // Taken over since adoption: not ours to reap. Otherwise the
+                // entry is ours or gone, as the read or a lookup showed, and
+                // the delete names its destination.
                 self.state.adopted_flood.remove(&(vni, dst));
                 continue;
             }
@@ -6584,6 +6764,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         self.state.pending_fdb_attempt = Some(PendingFdbAttempt::Op(op));
                     }
                     return true;
+                }
+                Err(DataplaneError::LinkNotFound { .. }) => {
+                    self.state.adopted_flood.remove(&(vni, dst));
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -7029,12 +7212,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         self.state.owned.record_flood_withdrawn(*vni, *dst)
                     }
                     DataplaneOp::AddPeerSyncFdb { vni, mac, vlan, .. }
-                    | DataplaneOp::RemovePeerSyncFdb { vni, mac, vlan, .. } => self
-                        .state
-                        .owned
-                        .peer_sync
-                        .remove(&(*vni, *vlan, *mac))
-                        .is_some(),
+                    | DataplaneOp::RemovePeerSyncFdb { vni, mac, vlan, .. } => {
+                        self.state.owned.release_peer_sync(&(*vni, *vlan, *mac))
+                    }
                     DataplaneOp::RemoveFdbNhg {
                         vni,
                         mac,
@@ -7045,27 +7225,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         self.state.repaired_self.remove(&(*vni, *vlan, *mac));
                         self.state.owned.record_withdrawn(*vni, *mac).is_some()
                     }
-                    DataplaneOp::AddRemoteFdb { vni, mac, vlan, .. }
-                    | DataplaneOp::UpdateRemoteFdb { vni, mac, vlan, .. }
-                    | DataplaneOp::InstallFdbNhg { vni, mac, vlan, .. } => {
-                        let single_dst = self.state.owned.get(*vni, *mac).is_some_and(|entry| {
-                            matches!(entry.kind, OwnedEntryKind::SingleDst { .. })
+                    DataplaneOp::AddRemoteFdb { vni, mac, .. }
+                    | DataplaneOp::UpdateRemoteFdb { vni, mac, .. }
+                    | DataplaneOp::InstallFdbNhg { vni, mac, .. } => {
+                        let on_group = self.state.owned.get(*vni, *mac).is_some_and(|entry| {
+                            matches!(entry.kind, OwnedEntryKind::FdbNhg { .. })
                         });
-                        let released =
-                            single_dst && self.state.owned.record_withdrawn(*vni, *mac).is_some();
-                        // Never leave the marker behind without a receipt. A
-                        // MAC that was on this group before keeps both: this
-                        // pass then sees from the marker that a full pair on
-                        // the row is not ours.
-                        if self
-                            .state
-                            .owned
-                            .get(*vni, *mac)
-                            .is_none_or(|entry| entry.vlan != *vlan)
-                        {
-                            self.state.repaired_self.remove(&(*vni, *vlan, *mac));
-                        }
-                        released
+                        // A MAC that was on this group before keeps its
+                        // receipt and its repair marker: this pass then sees
+                        // from the marker that a full pair on the row is not
+                        // ours.
+                        !on_group && self.state.owned.record_withdrawn(*vni, *mac).is_some()
                     }
                     DataplaneOp::RemoveRemoteFdb { vni, mac, vlan } => {
                         let single_dst = self.state.owned.get(*vni, *mac).is_some_and(|entry| {
@@ -7093,6 +7263,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 );
             }
         }
+        debug_assert!(
+            self.state.repaired_self.iter().all(|&(vni, vlan, mac)| {
+                let receipt = self.state.owned.get(vni, mac);
+                receipt.is_some_and(|entry| entry.vlan == vlan)
+            }),
+            "repair marker without a receipt after {op:?}"
+        );
     }
 
     /// Drop the group reference an unconfirmed `InstallFdbNhg` held while
@@ -7228,6 +7405,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
 
     fn record_full_fdb(&mut self, vni: EvpnInstanceId, mac: MacAddress, entry: OwnedEntry) {
         self.state.repaired_self.remove(&(vni, entry.vlan, mac));
+        // A VLAN move whose old row could not be deleted.
+        if let Some(old) = self.state.owned.get(vni, mac) {
+            self.state.repaired_self.remove(&(vni, old.vlan, mac));
+        }
         self.state.owned.record_applied(vni, mac, entry);
         self.state.retry.record_success((vni, mac));
     }
@@ -7249,7 +7430,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 self.state.retry.record_success((*vni, *mac));
             }
             DataplaneOp::RemovePeerSyncFdb { vni, mac, vlan, .. } => {
-                self.state.owned.peer_sync.remove(&(*vni, *vlan, *mac));
+                self.state.owned.release_peer_sync(&(*vni, *vlan, *mac));
                 self.state.retry.record_success((*vni, *mac));
             }
             DataplaneOp::AddRemoteFdb {
@@ -8164,7 +8345,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     if snapshot
                         .local_fdb
                         .get(&(vni, vlan, mac))
-                        .is_some_and(|(port, row)| *port == ifindex && row.is_extern_learned())
+                        .is_none_or(|(port, row)| *port == ifindex && row.is_extern_learned())
                     {
                         let op = DataplaneOp::RemovePeerSyncFdb {
                             vni,
@@ -8234,40 +8415,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 )
                 .await;
             }
-            // Flood rows drain under the same revalidation: a VNI whose
-            // zero-MAC entry turned foreign keeps every destination.
-            let flood_drain: Vec<(EvpnInstanceId, IpAddr)> =
-                if drain_snapshot.is_some() && !fdb_drain_stopped {
-                    self.state.owned.iter_flood().collect()
-                } else {
-                    Vec::new()
-                };
-            for (vni, dst) in flood_drain {
-                if drain_snapshot
-                    .as_ref()
-                    .and_then(|snap| snap.flood(vni))
-                    .is_some_and(|entry| !entry.owned)
-                {
-                    self.state.owned.record_flood_withdrawn(vni, dst);
-                    self.state.foreign_since_report.deletes_skipped += 1;
-                    tracing::warn!(
-                        ?vni,
-                        %dst,
-                        "foreign zero-MAC flood entry at shutdown; drain skips it"
-                    );
-                    continue;
-                }
-                let op = DataplaneOp::RemoveFloodFdb { vni, dst };
-                if let Err(e) = self.dataplane.apply(&op).await {
-                    if e.stops_fdb_pass() {
-                        tracing::warn!(error = %e, ?op, "flood drain unanswered; stopping FDB drain");
-                        fdb_drain_stopped = true;
-                        break;
-                    }
-                    tracing::debug!(error = %e, ?op, "drain apply failed");
-                } else {
-                    self.state.owned.record_flood_withdrawn(vni, dst);
-                }
+            // Entries that the dump left out need a lookup and wait too.
+            if let Some(snapshot) = &drain_snapshot
+                && !fdb_drain_stopped
+            {
+                fdb_drain_stopped = self
+                    .drain_flood(snapshot, |vni| snapshot.flood(vni).is_some())
+                    .await;
             }
 
             // Gate 9 slice 6c L3 drain. Withdraw every owned route
@@ -8474,6 +8628,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     if !self.state.repaired_self.contains(&(vni, entry.vlan, mac)) {
                         suspect_drain.push((vni, mac, entry.vlan, entry.kind.clone()));
                     }
+                }
+                if !fdb_drain_stopped {
+                    fdb_drain_stopped = self.drain_skipped_flood(snapshot).await;
                 }
             }
             let mut missing_target_vnis: BTreeSet<EvpnInstanceId> = BTreeSet::new();

@@ -294,7 +294,7 @@ fn spawn_generation_rib(
                     let _ = reply.send(Ok(receipts));
                 }
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
                 }
                 RibUpdate::PublishDampeningOwners { reply, .. } => {
                     let _ = reply.send(Ok(()));
@@ -6513,7 +6513,7 @@ async fn failed_policy_snapshot_restores_the_conditional_install() {
                     let _ = reply.send(Ok(receipts));
                 }
                 RibUpdate::PrepareExportPolicyDestination { reply, .. } => {
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(rustbgpd_rib::update::DestinationPreparation::Staged));
                 }
                 RibUpdate::QueryPeerRetainedStale { reply, .. } => {
                     let _ = reply.send(0);
@@ -9171,4 +9171,405 @@ async fn dataset_reload_reobserve_waits_over_a_full_rib_queue() {
     );
     interposer.abort();
     relay.abort();
+}
+
+/// A failed reload generation that removed a max-prefix-latched
+/// neighbor (also holding a crash record) must restore both the latch (with
+/// original generation, deadline, error, next deadline, and metric) and the
+/// crash record, and fire exactly one automatic restart at the deadline.
+#[tokio::test(start_paused = true)]
+async fn failed_generation_restores_a_removed_members_max_prefix_latch_and_crash_record() {
+    use super::session_crash::{crash_primary, install_crashing_primary};
+
+    let fixture = RsFixture::new();
+    let base = fixture.base_toml().replace(
+        "max_prefixes = 1000\n",
+        "max_prefixes = 1000\nmax_prefix_restart_seconds = 30\n",
+    );
+    fixture.write_toml(&base);
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let member = key("10.0.0.2".parse().unwrap());
+    let trigger = install_crashing_primary(&mut harness.mgr, &member);
+    crash_primary(&mut harness.mgr, trigger).await;
+    let crash = harness
+        .mgr
+        .session_crash_error(&member)
+        .map(|(error, latched)| (error.to_string(), latched));
+    assert!(matches!(&crash, Some((_, false))), "{crash:?}");
+    harness.mgr.peers.get_mut(&member).unwrap().enabled = false;
+    assert!(harness.mgr.install_max_prefix_latch(
+        member.clone(),
+        0,
+        "max-prefix limit exceeded".to_string(),
+        Some(30),
+    ));
+    let generation = harness.mgr.max_prefix_latches[&member].generation;
+    let deadline = harness.mgr.max_prefix_latches[&member].deadline.unwrap();
+
+    // Remove 10.0.0.2 and add 10.0.0.50 whose session fails to start.
+    let without_member = base.replace(
+        "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"members\"\n",
+        "",
+    );
+    fixture.write_toml(&format!(
+        "{without_member}\n[[neighbors]]\naddress = \"10.0.0.50\"\nremote_asn = 65050\n"
+    ));
+    let candidate = fixture.load();
+    harness.mgr.fail_next_peer_start = true;
+
+    let outcome = harness.apply(&candidate).await;
+    let ReloadGenerationOutcome::FullyCompensated(error) = outcome else {
+        panic!("{outcome:?}");
+    };
+    assert!(error.contains("add 10.0.0.50"), "{error}");
+
+    assert!(!harness.mgr.peers[&member].enabled);
+    let latch = harness
+        .mgr
+        .max_prefix_latches
+        .get(&member)
+        .expect("removed member's max-prefix latch must be restored on rollback");
+    assert_eq!(latch.generation, generation);
+    assert_eq!(latch.deadline, Some(deadline));
+    assert_eq!(latch.error, "max-prefix limit exceeded");
+    assert_eq!(harness.mgr.next_max_prefix_restart_deadline, Some(deadline));
+    assert_eq!(
+        peer_identity_gauge(
+            &harness.mgr.metrics,
+            "bgp_max_prefix_latched",
+            "10.0.0.2",
+            ""
+        ),
+        Some(1.0)
+    );
+    assert_eq!(
+        harness
+            .mgr
+            .session_crash_error(&member)
+            .map(|(error, latched)| (error.to_string(), latched)),
+        crash,
+        "removed member's crash record must be restored on rollback"
+    );
+
+    tokio::time::advance(deadline - Duration::from_millis(1) - tokio::time::Instant::now()).await;
+    harness.mgr.handle_due_max_prefix_restarts().await;
+    assert!(!harness.mgr.peers[&member].enabled, "fired before deadline");
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    harness.mgr.handle_due_max_prefix_restarts().await;
+    assert!(harness.mgr.peers[&member].enabled);
+    assert!(!harness.mgr.max_prefix_latches.contains_key(&member));
+    assert_eq!(harness.mgr.next_max_prefix_restart_deadline, None);
+    assert_eq!(
+        peer_identity_gauge(
+            &harness.mgr.metrics,
+            "bgp_max_prefix_latched",
+            "10.0.0.2",
+            ""
+        ),
+        Some(0.0)
+    );
+    harness.shutdown().await;
+}
+
+/// A rolled-back removal keeps a crash-latched peer disabled with its crash
+/// record and gauge; a later successful removal clears the latch, the crash
+/// record, and the gauge.
+#[tokio::test(start_paused = true)]
+async fn failed_generation_restores_crash_latched_removed_member_and_commit_clears_it() {
+    use super::session_crash::{SESSION_CRASH_LATCH, crash_primary, install_crashing_primary};
+
+    let fixture = RsFixture::new();
+    let base = fixture.base_toml().replace(
+        "max_prefixes = 1000\n",
+        "max_prefixes = 1000\nmax_prefix_restart_seconds = 30\n",
+    );
+    fixture.write_toml(&base);
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let member = key("10.0.0.2".parse().unwrap());
+    for _ in 0..SESSION_CRASH_LATCH {
+        let trigger = install_crashing_primary(&mut harness.mgr, &member);
+        crash_primary(&mut harness.mgr, trigger).await;
+    }
+    assert!(harness.mgr.session_crash_latched(&member));
+    assert!(!harness.mgr.peers[&member].enabled);
+    let crash = harness
+        .mgr
+        .session_crash_error(&member)
+        .map(|(error, latched)| (error.to_string(), latched));
+    assert!(matches!(&crash, Some((_, true))), "{crash:?}");
+
+    let without_member = base.replace(
+        "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"members\"\n",
+        "",
+    );
+    fixture.write_toml(&format!(
+        "{without_member}\n[[neighbors]]\naddress = \"10.0.0.50\"\nremote_asn = 65050\n"
+    ));
+    let failing = fixture.load();
+    harness.mgr.fail_next_peer_start = true;
+
+    let outcome = harness.apply(&failing).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+        "{outcome:?}"
+    );
+    assert!(!harness.mgr.peers[&member].enabled);
+    assert!(harness.mgr.session_crash_latched(&member));
+    assert_eq!(
+        harness
+            .mgr
+            .session_crash_error(&member)
+            .map(|(error, latched)| (error.to_string(), latched)),
+        crash
+    );
+    assert_eq!(
+        peer_identity_gauge(
+            &harness.mgr.metrics,
+            "bgp_session_crash_latched",
+            "10.0.0.2",
+            ""
+        ),
+        Some(1.0)
+    );
+
+    // Also install a max-prefix latch and then commit the removal for good:
+    // both incident maps and the latched gauges must be gone.
+    assert!(harness.mgr.install_max_prefix_latch(
+        member.clone(),
+        0,
+        "max-prefix".to_string(),
+        Some(30),
+    ));
+    fixture.write_toml(&without_member);
+    let committed = fixture.load();
+    let outcome = harness.apply(&committed).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert!(!harness.mgr.peers.contains_key(&member));
+    assert!(!harness.mgr.max_prefix_latches.contains_key(&member));
+    assert!(!harness.mgr.session_crash_latched(&member));
+    assert_eq!(harness.mgr.session_crash_error(&member), None);
+    assert_eq!(harness.mgr.next_max_prefix_restart_deadline, None);
+    assert_eq!(
+        peer_identity_gauge(
+            &harness.mgr.metrics,
+            "bgp_max_prefix_latched",
+            "10.0.0.2",
+            ""
+        ),
+        None
+    );
+    assert_eq!(
+        peer_identity_gauge(
+            &harness.mgr.metrics,
+            "bgp_session_crash_latched",
+            "10.0.0.2",
+            ""
+        ),
+        None
+    );
+    harness.shutdown().await;
+}
+
+/// Two edge cases of a reload rollback that re-adds a latched neighbor:
+/// (a) when the restart deadline passes while the reload is still running,
+/// rollback puts the overdue deadline back and the peer restarts once;
+/// (b) when the rollback itself fails after re-adding the removed peer, the
+/// generation reports `CompensationAmbiguous` (never `FullyCompensated`).
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "overdue-deadline and rollback-failure assertions share one paused-time reload harness"
+)]
+async fn failed_generation_handles_overdue_deadline_and_rollback_failure_honestly() {
+    let fixture = RsFixture::new();
+    let base = fixture.base_toml().replace(
+        "max_prefixes = 1000\n",
+        "max_prefixes = 1000\nmax_prefix_restart_seconds = 1\n",
+    );
+    fixture.write_toml(&base);
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let member = key("10.0.0.2".parse().unwrap());
+    let silent = key("10.0.0.9".parse().unwrap());
+    // A second removed peer that never answers Stop makes the removal wait out
+    // its 500 ms shutdown window, long enough to cross the restart deadline.
+    let (cmd_tx, mut cmd_rx) = mpsc::channel(4);
+    let silent_task = tokio::spawn(async move {
+        let _rx = &mut cmd_rx;
+        std::future::pending::<Result<(), rustbgpd_transport::TransportError>>().await
+    });
+    let sid = harness.mgr.peers[&silent].session_id();
+    let _old =
+        harness
+            .mgr
+            .peers
+            .replace_handle(&silent, PeerHandle::from_parts(cmd_tx, silent_task), sid);
+    harness.mgr.peers.get_mut(&member).unwrap().enabled = false;
+    assert!(harness.mgr.install_max_prefix_latch(
+        member.clone(),
+        0,
+        "max-prefix".to_string(),
+        Some(1),
+    ));
+    let deadline = harness.mgr.max_prefix_latches[&member].deadline.unwrap();
+    // Start the reload 250 ms before the 1 s deadline, so that window crosses
+    // it while the reload is in progress.
+    tokio::time::advance(Duration::from_millis(750)).await;
+
+    let without_both = base
+        .replace(
+            "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"members\"\n",
+            "",
+        )
+        .replace(
+            "[[neighbors]]\naddress = \"10.0.0.9\"\nremote_asn = 65009\nhold_time = 180\nexport_policy_chain = [\"members-out\"]\n",
+            "",
+        );
+    fixture.write_toml(&format!(
+        "{without_both}\n[[neighbors]]\naddress = \"10.0.0.50\"\nremote_asn = 65050\n"
+    ));
+    let candidate = fixture.load();
+    harness.mgr.fail_next_peer_start = true;
+
+    let outcome = harness.apply(&candidate).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        tokio::time::Instant::now() > deadline,
+        "deadline must have passed during the reload"
+    );
+    assert!(!harness.mgr.peers[&member].enabled);
+    assert_eq!(harness.mgr.next_max_prefix_restart_deadline, Some(deadline));
+
+    // Swap in a counting handle so we prove Start is sent exactly once.
+    let counters = Arc::new(FakePeerCounters::default());
+    let sid = harness.mgr.peers[&member].session_id();
+    let _old = harness.mgr.peers.replace_handle(
+        &member,
+        fake_peer_handle(member.address, SessionState::Idle, None, counters.clone()),
+        sid,
+    );
+    harness.mgr.handle_due_max_prefix_restarts().await;
+    harness.mgr.handle_due_max_prefix_restarts().await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(counters.start.load(Ordering::SeqCst), 1);
+    assert!(harness.mgr.peers[&member].enabled);
+    assert!(!harness.mgr.max_prefix_latches.contains_key(&member));
+
+    // Part B: when re-adding a removed peer succeeds for the latched member
+    // (disabled, so it does not consume fail_next_peer_start) and then fails
+    // on an enabled sibling's re-add, the rollback is CompensationAmbiguous.
+    harness.mgr.peers.get_mut(&member).unwrap().enabled = false;
+    assert!(harness.mgr.install_max_prefix_latch(
+        member.clone(),
+        0,
+        "max-prefix".to_string(),
+        Some(30),
+    ));
+    // Fail step 5 (replace 2001:db8::3) without consuming fail_next_peer_start,
+    // then fail the rollback re-add of enabled 10.0.0.9 after 10.0.0.2 is back.
+    fixture.write_toml(&without_both.replace("remote_asn = 65003", "remote_asn = 65013"));
+    let candidate_replace_fail = fixture.load();
+    harness
+        .mgr
+        .inject_reconfigure_failures
+        .insert(key("2001:db8::3".parse().unwrap()), 0);
+    harness.mgr.fail_next_peer_start = true;
+    let outcome = harness.apply(&candidate_replace_fail).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::CompensationAmbiguous(_)),
+        "a failed rollback must never report FullyCompensated: {outcome:?}"
+    );
+    // And a failed re-add of a deleted peer carrying incidents leaves no orphan.
+    harness.mgr.test_record_session_crashes(&member, 1);
+    let mut bad_readd = harness
+        .mgr
+        .delete_peer(member.clone(), false)
+        .await
+        .unwrap();
+    bad_readd.address = "10.0.0.77".parse().unwrap();
+    bad_readd.interface = Some("eth0".to_string()); // invalid: IPv4 with interface
+    let err = harness
+        .mgr
+        .add_peer(bad_readd, false)
+        .await
+        .expect_err("invalid IPv4-with-interface re-add must fail");
+    assert!(
+        matches!(
+            err,
+            rustbgpd_api::peer_types::PeerLifecycleError::Invalid(_)
+        ),
+        "{err}"
+    );
+    let bad_key = PeerKey::new("10.0.0.77".parse().unwrap(), Some("eth0".to_string()));
+    assert!(!harness.mgr.max_prefix_latches.contains_key(&bad_key));
+    assert_eq!(harness.mgr.session_crash_error(&bad_key), None);
+    harness.shutdown().await;
+}
+
+/// A removed neighbor whose session crosses its limit while the reload is
+/// stopping it: the late notice finds the neighbor out of the table, so the
+/// latch it installs has no duration to read. The rollback must bring the
+/// neighbor back with the countdown its configuration asks for.
+#[tokio::test(start_paused = true)]
+async fn failed_generation_arms_the_restart_of_a_breach_reported_while_removing() {
+    let fixture = RsFixture::new();
+    let base = fixture.base_toml().replace(
+        "max_prefixes = 1000\n",
+        "max_prefixes = 1000\nmax_prefix_restart_seconds = 30\n",
+    );
+    fixture.write_toml(&base);
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let member = key("10.0.0.2".parse().unwrap());
+    let session_id = harness.mgr.peers[&member].session_id();
+    let breaching = max_prefix_on_command_peer_handle(
+        member.address,
+        session_id,
+        rustbgpd_transport::SessionRole::Primary,
+        MaxPrefixTrigger::Shutdown,
+        harness.mgr.session_notify_tx.clone(),
+        Arc::new(FakePeerCounters::default()),
+    );
+    let _old = harness
+        .mgr
+        .peers
+        .replace_handle(&member, breaching, session_id);
+    assert!(harness.mgr.peers[&member].enabled);
+
+    let without_member = base.replace(
+        "[[neighbors]]\naddress = \"10.0.0.2\"\nremote_asn = 65002\npeer_group = \"members\"\n",
+        "",
+    );
+    fixture.write_toml(&format!(
+        "{without_member}\n[[neighbors]]\naddress = \"10.0.0.50\"\nremote_asn = 65050\n"
+    ));
+    let candidate = fixture.load();
+    harness.mgr.fail_next_peer_start = true;
+    let outcome = harness.apply(&candidate).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::FullyCompensated(_)),
+        "{outcome:?}"
+    );
+
+    assert!(!harness.mgr.peers[&member].enabled);
+    assert!(harness.mgr.max_prefix_latches.contains_key(&member));
+    let deadline = harness
+        .mgr
+        .next_max_prefix_restart_deadline
+        .expect("the configured restart is armed");
+    tokio::time::advance(deadline - tokio::time::Instant::now()).await;
+    harness.mgr.handle_due_max_prefix_restarts().await;
+    assert!(harness.mgr.peers[&member].enabled);
+    harness.shutdown().await;
 }

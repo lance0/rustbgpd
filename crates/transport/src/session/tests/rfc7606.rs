@@ -1704,6 +1704,112 @@ async fn malformed_as4_path_discards_only_sidecar_and_keeps_reachable_nlri() {
     assert_single_malformed_disposition(&session, "attribute_discard");
 }
 
+/// RFC 7606 §7.2: an `AS_PATH` with a zero-length segment withdraws the route
+/// on two- and four-octet sessions, also when an `AS4_PATH` would cover the
+/// segment or an `AS_SET` and a wrong first AS stand next to it. A zero-length
+/// `AS4_PATH` segment costs only that attribute.
+#[tokio::test]
+async fn zero_length_as_path_segment_withdraws_without_reset() {
+    const AS4: &[u8] = &[0xC0, 17, 6, 2, 1, 0, 0, 0xFD, 0xEB]; // [65003]
+    const TWO: &[&[u8]] = &[
+        // empty, [65002, 65003]
+        &[0x40, 2, 8, 2, 0, 2, 2, 0xFD, 0xEA, 0xFD, 0xEB],
+        // [65002], empty, [65003]
+        &[0x40, 2, 10, 2, 1, 0xFD, 0xEA, 2, 0, 2, 1, 0xFD, 0xEB],
+        // [65002, 65003], empty
+        &[0x40, 2, 8, 2, 2, 0xFD, 0xEA, 0xFD, 0xEB, 2, 0],
+        // [65002, 65003], empty AS_SET
+        &[0x40, 2, 8, 2, 2, 0xFD, 0xEA, 0xFD, 0xEB, 1, 0],
+        // [65099], empty, AS_SET {65025}, [65003]
+        &[
+            0x40, 2, 14, 2, 1, 0xFE, 0x4B, 2, 0, 1, 1, 0xFE, 1, 2, 1, 0xFD, 0xEB,
+        ],
+    ];
+    const FOUR: &[&[u8]] = &[
+        &[0x40, 2, 8, 2, 0, 2, 1, 0, 0, 0xFD, 0xEA],
+        &[
+            0x40, 2, 14, 2, 1, 0, 0, 0xFD, 0xEA, 2, 0, 2, 1, 0, 0, 0xFD, 0xEB,
+        ],
+        &[0x40, 2, 8, 2, 1, 0, 0, 0xFD, 0xEA, 2, 0],
+        &[0x40, 2, 8, 2, 1, 0, 0, 0xFD, 0xEA, 1, 0],
+        &[
+            0x40, 2, 20, 2, 1, 0, 0, 0xFE, 0x4B, 2, 0, 1, 1, 0, 0, 0xFE, 1, 2, 1, 0, 0, 0xFD, 0xEB,
+        ],
+    ];
+    const VALID_TWO: &[u8] = &[0x40, 2, 6, 2, 2, 0xFD, 0xEA, 0xFD, 0xEB];
+    const VALID_FOUR: &[u8] = &[0x40, 2, 10, 2, 2, 0, 0, 0xFD, 0xEA, 0, 0, 0xFD, 0xEB];
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let update = |as_path: &[u8], as4_path: &[u8]| {
+        let attrs = [
+            &[0x40, 1, 1, 0][..],
+            as_path,
+            &[0x40, 3, 4, 10, 0, 0, 2],
+            as4_path,
+        ]
+        .concat();
+        rfc7606_update(attrs, &[prefix])
+    };
+    for (four_octet_as, valid, malformed) in [(false, VALID_TWO, TWO), (true, VALID_FOUR, FOUR)] {
+        for as_path in malformed {
+            for as4_path in [&[][..], AS4] {
+                let context = format!("{as_path:02x?} + {as4_path:02x?}");
+                let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+                let (client, _server) = connected_stream_pair().await;
+                session.test_install_stream(client);
+                establish_test_session(&mut session, 65002).await;
+                let mut negotiated = negotiated_session(65002, false);
+                negotiated.four_octet_as = four_octet_as;
+                install_test_negotiated_session(&mut session, negotiated);
+                session.process_update(update(valid, &[])).await;
+                rfc7606_drain(&mut rib_rx);
+
+                session.process_update(update(as_path, as4_path)).await;
+
+                let Ok(RibUpdate::RoutesReceived {
+                    announced,
+                    withdrawn,
+                    ..
+                }) = rib_rx.try_recv()
+                else {
+                    panic!("expected a withdrawal: {context}");
+                };
+                assert!(announced.is_empty(), "{context}");
+                assert_eq!(withdrawn, vec![(Prefix::V4(prefix), 0)], "{context}");
+                assert_eq!(session.fsm.state(), SessionState::Established, "{context}");
+                assert_eq!(
+                    update_malformed_count(&session, "treat_as_withdraw"),
+                    1,
+                    "{context}"
+                );
+            }
+        }
+    }
+
+    // AS4_PATH [65003], empty: discarded; the route keeps its AS_PATH.
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (client, _server) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.four_octet_as = false;
+    install_test_negotiated_session(&mut session, negotiated);
+    rfc7606_drain(&mut rib_rx);
+    session
+        .process_update(update(
+            VALID_TWO,
+            &[0xC0, 17, 8, 2, 1, 0, 0, 0xFD, 0xEB, 2, 0],
+        ))
+        .await;
+    let Ok(RibUpdate::RoutesReceived { announced, .. }) = rib_rx.try_recv() else {
+        panic!("the route must survive a malformed AS4_PATH");
+    };
+    assert_eq!(
+        announced[0].as_path().unwrap().asns().collect::<Vec<_>>(),
+        vec![65002, 65003]
+    );
+    assert_single_malformed_disposition(&session, "attribute_discard");
+}
+
 /// RFC 9552 §8.2.2: malformed TLV framing discards the complete BGP-LS
 /// Attribute while preserving its BGP-LS NLRI and the session.
 ///

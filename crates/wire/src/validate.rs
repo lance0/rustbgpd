@@ -405,7 +405,8 @@ pub fn is_valid_ipv6_nexthop(addr: &std::net::Ipv6Addr) -> bool {
         && !addr.is_multicast()
         && !is_ipv6_link_local(addr)
 }
-/// (3,11) Malformed `AS_PATH`.
+/// (3,11) Malformed `AS_PATH`. The decoder already refuses empty segments;
+/// this covers paths a caller built itself.
 fn check_as_path(path: &AsPath) -> Result<(), UpdateError> {
     for segment in &path.segments {
         let asns = match segment {

@@ -286,6 +286,17 @@ The first-AS exception is derived only from the local BGP Role. A local
 server, so its leftmost ASN must match the negotiated member ASN. Mismatches use
 RFC 7606 treat-as-withdraw without resetting the session.
 
+### 2026-12-12 — Neighbors known only as AS_TRANS
+
+The 2026-08-03 rule stands: the first-AS check uses the reconstructed AS_PATH.
+It has one exception. A peer with a 4-byte ASN that does not advertise the
+four-octet-AS capability sends AS_TRANS (23456) in its OPEN, so rustbgpd never
+learns its ASN, and the reconstructed path, which starts with the real ASN,
+never matched 23456. For such a peer the received two-octet AS_PATH must start
+with 23456, and ASPA verifies the reconstructed path with an unknown neighbor
+ASN. A peer with its own two-octet ASN stays under the original rule; checking
+only its received AS_PATH would let it remove its ASN through AS4_PATH.
+
 ### 2026-08-03 — Draft-v27 mitigation is retention-gated
 
 [ADR-0123](0123-aspa-v27-mitigation-and-retention.md) records the target from

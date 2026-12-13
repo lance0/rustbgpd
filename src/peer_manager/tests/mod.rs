@@ -65,12 +65,77 @@ async fn replay_outbound_result(
     response.await.expect("replay scheduling reply")
 }
 
+impl PeerManager {
+    pub(crate) async fn add_configured_peers_for_test(
+        &mut self,
+        configs: Vec<PeerManagerNeighborConfig>,
+    ) {
+        self.add_configured_peers(configs).await.unwrap();
+    }
+
+    pub(crate) fn test_install_max_prefix_latch(
+        &mut self,
+        peer: &PeerKey,
+        error: String,
+        restart_seconds: Option<u32>,
+    ) -> (u64, Option<tokio::time::Instant>) {
+        if let Some(managed) = self.peers.get_mut(peer) {
+            managed.enabled = false;
+        }
+        assert!(self.install_max_prefix_latch(peer.clone(), 0, error, restart_seconds));
+        let latch = &self.max_prefix_latches[peer];
+        (latch.generation, latch.deadline)
+    }
+
+    /// Insert a dynamic peer of `10.30.0.0/16` in `group`, latched with an
+    /// armed `restart_seconds` countdown.
+    pub(crate) fn test_insert_latched_dynamic_peer(
+        &mut self,
+        peer: &PeerKey,
+        group: &str,
+        restart_seconds: u32,
+    ) {
+        insert_test_dynamic_managed_peer(
+            self,
+            peer.address,
+            1,
+            fake_peer_handle(
+                peer.address,
+                SessionState::Idle,
+                None,
+                Arc::new(FakePeerCounters::default()),
+            ),
+            false,
+            IpAddr::V4(Ipv4Addr::new(10, 30, 0, 0)),
+            16,
+            group,
+        );
+        self.peers.get_mut(peer).unwrap().max_prefix_restart_seconds = Some(restart_seconds);
+        self.test_install_max_prefix_latch(peer, "max-prefix".to_string(), Some(restart_seconds));
+    }
+
+    pub(crate) fn test_record_session_crashes(&mut self, peer: &PeerKey, count: usize) {
+        let mut latched = false;
+        for _ in 0..count {
+            let (_, now_latched, _) = self.record_session_crash(peer, "injected session panic");
+            latched |= now_latched;
+        }
+        if latched {
+            if let Some(managed) = self.peers.get_mut(peer) {
+                managed.enabled = false;
+            }
+            self.publish_session_crash_latched_metric(peer);
+        }
+    }
+}
+
 pub(super) fn make_config(addr: IpAddr, asn: u32) -> PeerManagerNeighborConfig {
     PeerManagerNeighborConfig {
         admin_down: None,
         restore_admin_enabled: None,
         restore_graceful_shutdown: false,
         restore_max_prefix_countdown: None,
+        restore_deleted_incidents: None,
         min_hold_time: None,
         address: addr,
         interface: None,

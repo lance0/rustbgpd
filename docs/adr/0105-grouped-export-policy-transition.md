@@ -1182,3 +1182,50 @@ prefix limit. Each limited move requires a full-table resync on large tables
 and can hold up the entire RIB actor. Unlimited movers still follow the
 usual time budget. When a second limited mover would enter the command,
 it and the remaining clients stay in caller order for the next command.
+
+### 2026-12-12 amendment — serial clean transitions for additional export pairs
+
+The initial cohort selection is unchanged. In a forward apply the peer
+manager considers each remaining pair at its first occurrence, before
+switching any of its sessions. If only export changes, neither chain reads
+a dataset and no member uses per-client best, it can prepare one destination
+for two or more Established members. It runs one clean transition for those
+members, then finishes the rest of the pair before starting another. Only
+one transition owns the comparison at a time.
+
+The 100-session bound from November does **not** apply to a promoted pair.
+Otherwise a 300-member pair would compare the same two tables three times.
+As for the initial cohort, all 300 sessions can have switched by the time
+the RIB reports a failure. No later pair has switched. The failed pair
+unwinds first, then earlier units in reverse order, then the initial cohort.
+Compensation still restores at most 100 members per batch, newest first.
+
+Prepare has a five-second budget, including time in the RIB queue behind
+retirement of the preceding source table. A timeout spends the last
+preparation attempt for this snapshot. An explicit refusal affects only
+that pair. The manager serves pending session events after Prepare and
+before it captures the first session handle. This narrows the task-exit
+race; it cannot prevent a later exit or drain an arbitrary backlog.
+
+The manager knows negotiated families, but only the RIB knows which
+families each registration can send. For example, a peer can negotiate
+IPv6 without a usable IPv6 next hop. Peers with different sendable
+families can switch together and then require separate RIB batches.
+
+A filter edit can change which prefixes are permitted or denied. An edit
+can also change only the next hop of a route. The shared transition carries
+neither. When Prepare sees such a pair or row, the initial cohort still
+takes the fenced check. If Prepare stopped at a row, the fence first checks
+that row again, and compares both tables only if a route change cleared the
+mismatch. A later pair keeps the 100-member steps before any of its
+sessions switch. Its first batch can adopt the staged table. The manager
+releases any unused preparation by ID when that pair settles, including on
+failure. A successful check is not a promise: routes can change before the
+fenced comparison.
+
+If the RIB hands the clean transition back before moving anyone, the manager
+sends the already switched members in authoritative batches of at most 100
+without reinstalling session policy. A partial commit sends only deferred
+members to the paced walk. A missing commit reply is not a handoff: the
+manager restores all captured priors. This amendment does not promote
+additional pairs during restore or change the RIB's eligibility checks.

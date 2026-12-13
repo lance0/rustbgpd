@@ -588,7 +588,7 @@ fn complete_preparation(
         }
         manager.advance_destination_prestage();
     }
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    response.try_recv().unwrap().expect("destination staged");
     let gid = manager.prepared_destination.expect("completed destination");
     assert!(manager.group_ribs[&gid].members.is_empty());
     gid
@@ -804,7 +804,7 @@ async fn replace_preparation(fleet: &mut Fleet, target: &PolicyChain, preparatio
     .unwrap();
     let manager = std::mem::replace(&mut fleet.manager, fixture(0).0);
     let wait = async move {
-        assert_eq!(response.await.unwrap(), Ok(()));
+        response.await.unwrap().expect("destination staged");
         drop(tx);
     };
     let (manager, ()) = tokio::join!(Box::pin(manager.run_actor()), wait);

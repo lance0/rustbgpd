@@ -128,6 +128,25 @@ fn raw_mp_reach_encodes_nlri(raw_attrs: &[u8]) -> bool {
     })
 }
 
+/// First ASN of the two-octet `AS_PATH` as received, before `AS4_PATH` is
+/// merged in. `None` if it is empty or does not start with an `AS_SEQUENCE`
+/// that has members.
+fn raw_as_path_first_as_2byte(raw_attrs: &[u8]) -> Option<u32> {
+    use rustbgpd_wire::constants::{as_path_segment, attr_flags, attr_type};
+    let attr = raw_path_attribute(raw_attrs, attr_type::AS_PATH)?;
+    let header = if attr[0] & attr_flags::EXTENDED_LENGTH != 0 {
+        4
+    } else {
+        3
+    };
+    match &attr[header..] {
+        [as_path_segment::AS_SEQUENCE, 1..=u8::MAX, high, low, ..] => {
+            Some(u32::from(u16::from_be_bytes([*high, *low])))
+        }
+        _ => None,
+    }
+}
+
 fn malformed_subcode_reason(subcode: u8) -> MalformedUpdateReason {
     use rustbgpd_wire::notification::update_subcode;
     match subcode {
@@ -2127,12 +2146,20 @@ impl PeerSession {
             .flatten()
     }
     pub(super) fn aspa_validation_context(&self) -> AspaValidationContext {
-        rustbgpd_rpki::aspa_verify::validation_context(
+        let mut context = rustbgpd_rpki::aspa_verify::validation_context(
             self.negotiated
                 .as_ref()
                 .map_or(self.config.peer.remote_asn, |n| n.peer_asn),
             self.config.peer.local_role,
-        )
+        );
+        // AS_TRANS in the OPEN of a peer without the 4-octet AS capability
+        // stands for an ASN we never learn.
+        if self.negotiated.as_ref().is_some_and(|n| {
+            !n.four_octet_as && n.peer_asn == u32::from(rustbgpd_wire::constants::AS_TRANS)
+        }) {
+            context.neighbor_asn = None;
+        }
+        context
     }
     /// The interned id of [`Self::aspa_validation_context`] plus the
     /// configured interface of a scoped neighbor, which the id records as
@@ -2155,13 +2182,19 @@ impl PeerSession {
         self.aspa_context_id.1
     }
     /// Return the received and negotiated ASNs when an IPv4/IPv6-unicast
-    /// UPDATE from an eBGP peer fails the ASPA first-AS precondition. A
-    /// session on which this speaker is the RS client remains exempt.
+    /// UPDATE from an eBGP peer fails the first-AS check. A session on which
+    /// this speaker is the RS client remains exempt.
+    ///
+    /// The check reads the effective path, after `AS4_PATH` is merged in. Only
+    /// a peer known as `AS_TRANS` cannot match there: its received `AS_PATH`
+    /// must start with `AS_TRANS` instead. A local replay (`raw_attrs` is
+    /// `None`) has passed that check already.
     pub(super) fn aspa_first_as_mismatch(
         &self,
         is_ebgp: bool,
         has_unicast_announcements: bool,
         attrs: &[PathAttribute],
+        raw_attrs: Option<&[u8]>,
     ) -> Option<(Option<u32>, u32)> {
         if !is_ebgp || !has_unicast_announcements {
             return None;
@@ -2170,7 +2203,11 @@ impl PeerSession {
         if context.first_as_check_exempt {
             return None;
         }
-        let neighbor_asn = context.neighbor_asn?;
+        let Some(neighbor_asn) = context.neighbor_asn else {
+            let as_trans = u32::from(rustbgpd_wire::constants::AS_TRANS);
+            let received_first_as = raw_as_path_first_as_2byte(raw_attrs?);
+            return (received_first_as != Some(as_trans)).then_some((received_first_as, as_trans));
+        };
         let path = attrs.iter().find_map(|attr| match attr {
             PathAttribute::AsPath(path) => Some(path),
             _ => None,
@@ -2206,6 +2243,46 @@ impl PeerSession {
             })
     }
 
+    /// Once a replay key needs deduplication, keep tracking later keys too:
+    /// another unknown ID can overlap a known one or an explicit withdrawal.
+    pub(super) fn withdrawal_batch<K: Clone + Eq + std::hash::Hash>(
+        withdrawn: &mut Vec<K>,
+    ) -> impl FnMut(K, bool) + '_ {
+        let mut seen: Option<std::collections::HashSet<K>> = None;
+        move |key, known| {
+            if (!known || seen.is_some())
+                && !withdrawn.is_empty()
+                && !seen
+                    .get_or_insert_with(|| withdrawn.iter().cloned().collect())
+                    .insert(key.clone())
+            {
+                return;
+            }
+            withdrawn.push(key);
+        }
+    }
+
+    // Path admission runs before either rejection path. Blocked IDs no longer
+    // appear in the input vectors, but the cap records each exact attempt.
+    fn withdraw_capped_unicast(
+        &mut self,
+        withdrawn: &mut Vec<(Prefix, u32)>,
+        admission: &super::PathReceiveAdmission,
+    ) {
+        let blocked = admission.exceeded.iter().filter_map(|path| match path.key {
+            super::PathCapKey::Prefix(prefix) if path.action == super::MaxPrefixAction::Block => {
+                Some((prefix, path.path_id))
+            }
+            _ => None,
+        });
+        self.withdraw_rejected(
+            withdrawn,
+            blocked,
+            |&(prefix, _)| (super::prefix_afi(prefix), Safi::Unicast),
+            |_, _| false,
+        );
+    }
+
     /// Preserve the explicit withdrawals at the head of the batch. Normally
     /// removing the live key also deduplicates it. Only an untracked key in
     /// an open replay window needs a batch-local overlap check.
@@ -2216,22 +2293,50 @@ impl PeerSession {
         family: impl Fn(&K) -> (Afi, Safi),
         mut forget: impl FnMut(&mut Self, &K) -> bool,
     ) {
-        let mut seen: Option<std::collections::HashSet<K>> = None;
+        let mut append = Self::withdrawal_batch(withdrawn);
         for key in rejected {
             let known = forget(self, &key);
-            if !known && !self.rib_may_retain(family(&key)) {
-                continue;
+            if known || self.rib_may_retain(family(&key)) {
+                append(key, known);
             }
-            if (!known || seen.is_some())
-                && !withdrawn.is_empty()
-                && !seen
-                    .get_or_insert_with(|| withdrawn.iter().cloned().collect())
-                    .insert(key.clone())
-            {
-                continue;
-            }
-            withdrawn.push(key);
         }
+    }
+
+    /// Withdraw even a withheld key: the RIB can still have its stale route
+    /// during replay. Only retention needs to know whether any were withheld.
+    fn withdraw_rejected_unicast(
+        &mut self,
+        withdrawn: &mut Vec<(Prefix, u32)>,
+        rejected: impl IntoIterator<Item = (Prefix, u32)>,
+    ) -> bool {
+        let mut withheld = false;
+        self.withdraw_rejected(
+            withdrawn,
+            rejected,
+            |&(prefix, _)| (super::prefix_afi(prefix), Safi::Unicast),
+            |session, &(prefix, id)| {
+                if !session.remember_rejected_path(prefix, id) {
+                    withheld = true;
+                    // An earlier denial may predate a live received limit.
+                    if !session.rejected_routes.is_empty() {
+                        session.rejected_routes.remove(&ImportDecisionKey {
+                            afi: super::prefix_afi(prefix),
+                            safi: Safi::Unicast,
+                            prefix,
+                            path_id: id,
+                        });
+                    }
+                }
+                session.forget_known_path(prefix, id)
+            },
+        );
+        withheld
+    }
+
+    /// After received-limit admission, a tracked prefix has a rejected
+    /// identity exactly when it took a slot. No separate per-UPDATE set.
+    fn admitted_reject(&self, prefix: Prefix) -> bool {
+        !self.tracks_received(prefix) || self.has_rejected_identity(prefix)
     }
 
     /// RFC 7606 treat-as-withdraw primitive: drop every announcement carried
@@ -2398,16 +2503,8 @@ impl PeerSession {
                 admission.permits(self, prefix, path_id, self.tracks_received(prefix))
             });
         }
-        self.withdraw_rejected(
-            &mut loop_withdrawn,
-            rejected_unicast.iter().copied(),
-            |&(p, _)| (super::prefix_afi(p), Safi::Unicast),
-            |session, &(p, id)| {
-                let known = session.forget_known_path(p, id);
-                session.remember_rejected_path(p, id);
-                known
-            },
-        );
+        let withheld =
+            self.withdraw_rejected_unicast(&mut loop_withdrawn, rejected_unicast.iter().copied());
         if self.import_explain_enabled {
             for &(prefix, path_id) in &loop_withdrawn {
                 let afi = match prefix {
@@ -2425,8 +2522,8 @@ impl PeerSession {
         }
         // LAN-472: the retention store follows the same conversion.
         // Explicit withdrawals (and replaced identities) clear any
-        // retained reject first, then every unicast announcement this
-        // UPDATE carried is retained under the shared gate reason —
+        // retained reject first, then every admitted unicast announcement
+        // is retained under the shared gate reason —
         // same-identity overlap nets to the reject, the current truth.
         if self.reject_retention_enabled {
             if !self.rejected_routes.is_empty() {
@@ -2442,6 +2539,9 @@ impl PeerSession {
                         path_id,
                     });
                 }
+            }
+            if withheld {
+                rejected_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
             }
             if !rejected_unicast.is_empty() {
                 let entry = Self::gate_reject_entry(parsed, reject_reason, reject_detail, None);
@@ -2512,10 +2612,11 @@ impl PeerSession {
         // gauges) after the complete accounting transaction and before the
         // first awaited RIB delivery so actor state and gauges cannot diverge
         // on backpressure or channel failure.
-        if let Some(admission) = path_admission
-            && self.enforce_path_receive_limits(admission.exceeded).await
-        {
-            return;
+        if let Some(admission) = path_admission {
+            self.withdraw_capped_unicast(&mut loop_withdrawn, &admission);
+            if self.enforce_path_receive_limits(admission.exceeded).await {
+                return;
+            }
         }
         if self.enforce_max_prefix_limits(true).await {
             return;
@@ -3032,7 +3133,8 @@ impl PeerSession {
         // RFC 4271 §6.3 first-AS check before ASPA verification and treats a
         // mismatch with the negotiated eBGP neighbor AS as withdraw (RFC 7606). For
         // an RFC 6793 OLD peer, `parse_revised` has already reconstructed the
-        // effective path before this check. Section 6.2 scopes ASPA
+        // effective path before this check; only a peer known as AS_TRANS is
+        // compared with the received AS_PATH. Section 6.2 scopes ASPA
         // verification to IPv4/IPv6 unicast. Apply this before policy/ASPA
         // state so the disposition cannot depend on an operator policy or
         // cache snapshot.
@@ -3047,9 +3149,12 @@ impl PeerSession {
                             && !mp.announced.is_empty()
                 )
             });
-        if let Some((received_first_as, neighbor_asn)) =
-            self.aspa_first_as_mismatch(is_ebgp, has_unicast_announcements, &parsed.attributes)
-        {
+        if let Some((received_first_as, neighbor_asn)) = self.aspa_first_as_mismatch(
+            is_ebgp,
+            has_unicast_announcements,
+            &parsed.attributes,
+            update.map(|u| u.path_attributes.as_ref()),
+        ) {
             let (warn, malformed_updates) = self.log_malformed_update(
                 ErrorDisposition::TreatAsWithdraw,
                 &deferred,
@@ -3554,9 +3659,10 @@ impl PeerSession {
         //
         // draft v27 §5.4 step 2 also requires the most-recent AS in `AS_PATH`
         // to equal the negotiated neighbor ASN, with a transparent-route-
-        // server-client exception. The context always carries the neighbor
-        // ASN; a configured role selects verification direction, not whether
-        // the first-AS precondition applies.
+        // server-client exception. The context carries the neighbor ASN
+        // unless the peer is known only as AS_TRANS; a configured role selects
+        // verification direction, not whether the first-AS precondition
+        // applies.
         let aspa_context = self.aspa_validation_context();
         let aspa_context_id = self.aspa_context_id();
         let route_received_at = rustbgpd_rib::route::ReceivedAt::from_instant(now);
@@ -3914,6 +4020,11 @@ impl PeerSession {
                                     afi: mp.afi,
                                     rd: None,
                                     peer: self.rib_peer(),
+                                    received_as_path: import_attr_memo.received_path_override(
+                                        parsed_as_path,
+                                        &attrs,
+                                        &result.modifications,
+                                    ),
                                     attributes: attrs,
                                     received_at: now,
                                     origin_type: route_origin,
@@ -4574,25 +4685,54 @@ impl PeerSession {
             }
         }
         // RFC 9324: explicit withdrawals and pre-policy safety rejections
-        // forget retained input. Applied after `Block` below, with the
-        // admitted denies captured here before they are consumed.
-        let (retention_forget, retention_admitted_denies) = if retention_active {
-            let forget: Vec<RetainedKey> = withdrawn
+        // forget retained input, even when the received limit is full.
+        let retention_forget: Vec<RetainedKey> = if retention_active {
+            withdrawn
                 .iter()
                 .chain(&otc_rejected_unicast)
                 .chain(&ownership_rejected_unicast)
                 .copied()
-                .collect();
-            (forget, denied_unicast.clone())
+                .collect()
         } else {
-            (Vec::new(), Vec::new())
+            Vec::new()
         };
+        // Only safety rejections mark withdrawn decisions. Import-policy
+        // denies keep their own decision.
+        let explicit = withdrawn.len();
+        let gate_withheld = self.withdraw_rejected_unicast(
+            &mut withdrawn,
+            otc_rejected_unicast
+                .iter()
+                .chain(&ownership_rejected_unicast)
+                .copied(),
+        );
+        if explain_enabled {
+            for &(prefix, path_id) in &withdrawn[explicit..] {
+                self.import_decision_cache
+                    .mark_withdrawn(&ImportDecisionKey {
+                        afi: super::prefix_afi(prefix),
+                        safi: Safi::Unicast,
+                        prefix,
+                        path_id,
+                    });
+            }
+        }
+        if self.withdraw_rejected_unicast(&mut withdrawn, denied_unicast.iter().copied()) {
+            rejected_retained.retain(|&(prefix, _, _)| self.admitted_reject(prefix));
+            if retention_active {
+                denied_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
+            }
+        }
         // LAN-472: retain the pre-policy safety rejections under their
         // gate reason. One shared entry per gate, derived from the
         // bounded per-UPDATE prototype — the attribute summary is
         // identical across the rejected identities, so each identity
         // clones the ≤ 512 B prototype instead of re-deriving it.
         if retention_enabled {
+            if gate_withheld {
+                otc_rejected_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
+                ownership_rejected_unicast.retain(|&(prefix, _)| self.admitted_reject(prefix));
+            }
             if let OtcIngressAction::DropUnicastAnnouncements(otc_reason) = otc_action
                 && !otc_rejected_unicast.is_empty()
             {
@@ -4619,35 +4759,6 @@ impl PeerSession {
                 }
             }
         }
-        // OTC and next-hop ownership rejections are disjoint; both mark
-        // withdrawn decisions. Import-policy denies keep their own decision.
-        let unicast_family =
-            |&(prefix, _): &(Prefix, u32)| (super::prefix_afi(prefix), Safi::Unicast);
-        let forget = |session: &mut Self, &(prefix, id): &(Prefix, u32)| {
-            session.remember_rejected_path(prefix, id);
-            session.forget_known_path(prefix, id)
-        };
-        let explicit = withdrawn.len();
-        self.withdraw_rejected(
-            &mut withdrawn,
-            otc_rejected_unicast
-                .into_iter()
-                .chain(ownership_rejected_unicast),
-            unicast_family,
-            forget,
-        );
-        if explain_enabled {
-            for &(prefix, path_id) in &withdrawn[explicit..] {
-                self.import_decision_cache
-                    .mark_withdrawn(&ImportDecisionKey {
-                        afi: super::prefix_afi(prefix),
-                        safi: Safi::Unicast,
-                        prefix,
-                        path_id,
-                    });
-            }
-        }
-        self.withdraw_rejected(&mut withdrawn, denied_unicast, unicast_family, forget);
         // Retain the policy denies (body + MP unicast), clear any stale
         // reject for identities accepted this UPDATE, then refresh the
         // gauge once. Empty when retention is disabled. Runs before
@@ -4677,7 +4788,10 @@ impl PeerSession {
         // `Block`: withhold net-new prefixes beyond a full bound before
         // they are accounted or delivered; withdrawals above already freed
         // their slots.
-        self.block_over_limit_announcements(&mut announced);
+        if let Some(admission) = &path_admission {
+            self.withdraw_capped_unicast(&mut withdrawn, admission);
+        }
+        self.block_over_limit_announcements(&mut announced, &mut withdrawn);
         // RFC 9324: evaluated identities are retained or forgotten by their
         // import outcome, but only past Add-Path admission and `Block`: a
         // withheld identity is not in the Adj-RIB-In, so it is forgotten.
@@ -4686,7 +4800,7 @@ impl PeerSession {
             let admitted: std::collections::HashSet<RetainedKey> = announced
                 .iter()
                 .map(|route| (route.prefix, route.path_id))
-                .chain(retention_admitted_denies)
+                .chain(denied_unicast)
                 .collect();
             for (key, retain) in &mut retention_evaluated {
                 if !admitted.contains(key) {
@@ -4721,7 +4835,7 @@ impl PeerSession {
             FlowSpecKey::family,
             Self::forget_flowspec,
         );
-        self.block_over_limit_flowspec(&mut flowspec_announced);
+        self.block_over_limit_flowspec(&mut flowspec_announced, &mut flowspec_withdrawn);
         for route in &flowspec_announced {
             self.remember_flowspec(route.selection_key());
         }
@@ -4734,7 +4848,7 @@ impl PeerSession {
             |_| (Afi::L2Vpn, Safi::Evpn),
             |s, k| s.known_evpn.remove(k),
         );
-        self.block_over_limit_evpn(&mut evpn_announced);
+        self.block_over_limit_evpn(&mut evpn_announced, &mut evpn_withdrawn);
         for route in &evpn_announced {
             self.known_evpn.insert(route.key());
         }
@@ -4760,8 +4874,12 @@ impl PeerSession {
             Self::forget_vpn,
         );
         let mut vpn_labeled_exceeded = Vec::new();
-        self.withhold_excess_vpn_paths(&mut vpn_announced, &mut vpn_labeled_exceeded);
-        self.block_over_limit_vpn(&mut vpn_announced);
+        self.withhold_excess_vpn_paths(
+            &mut vpn_announced,
+            &mut vpn_labeled_exceeded,
+            &mut vpn_withdrawn,
+        );
+        self.block_over_limit_vpn(&mut vpn_announced, &mut vpn_withdrawn);
         for route in &vpn_announced {
             // Keyed by (RD+prefix, path_id): under VPN Add-Path each received
             // path counts toward the aggregate max-prefix separately.
@@ -4779,8 +4897,12 @@ impl PeerSession {
             LabeledRibRouteKey::afi_safi,
             Self::forget_labeled,
         );
-        self.withhold_excess_labeled_paths(&mut labeled_announced, &mut vpn_labeled_exceeded);
-        self.block_over_limit_labeled(&mut labeled_announced);
+        self.withhold_excess_labeled_paths(
+            &mut labeled_announced,
+            &mut vpn_labeled_exceeded,
+            &mut labeled_withdrawn,
+        );
+        self.block_over_limit_labeled(&mut labeled_announced, &mut labeled_withdrawn);
         for route in &labeled_announced {
             // Keyed by (prefix, path_id): under labeled Add-Path each
             // received path counts toward the aggregate max-prefix
@@ -4797,7 +4919,7 @@ impl PeerSession {
             |_| (Afi::Ipv4, Safi::RtConstrain),
             |s, k| s.known_rtc.remove(k),
         );
-        self.block_over_limit_rtc(&mut rtc_announced);
+        self.block_over_limit_rtc(&mut rtc_announced, &mut rtc_withdrawn);
         for route in &rtc_announced {
             self.known_rtc.insert(route.key());
         }

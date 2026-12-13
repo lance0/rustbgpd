@@ -115,10 +115,10 @@ Heterogeneous export extension: `GEN_EXPORT_PAIRS=G` (mixed mode only,
 Group 0 keeps the global `member-out`; group k >= 1 gets a per-neighbor
 `member-out-k` chain that adds the generation community plus the constant
 `65401:k`, so every group is a distinct export-policy pair for the daemon's
-cohort selection. The daemon batches only the largest group (group 0,
-`ceil(changed_peers / G)` peers, when that is at least 2) and applies every
-other changed peer one at a time: G=7 at 700 changed gives cohort 100 and
-remainder 600; G=changed_peers gives cohort 0 and remainder changed_peers.
+cohort selection. The initial cohort is group 0 (`ceil(changed_peers / G)`
+peers, when that is at least 2). Other pairs can each run a clean transition
+inside the remainder: G=7 at 700 changed gives cohort 100 and remainder 600;
+G=changed_peers gives cohort 0 and remainder changed_peers.
 Pairs with the harness's `RELOADSTALL_EXPORT_PAIRS=G`. G=1 or absent emits
 the historical files byte-for-byte.
 
@@ -243,8 +243,7 @@ if export_pairs != 1 and not (mixed_export_only and ibgp_rr_asn is None
 # Changed peer i -> export pair: contiguous quotient/remainder groups.
 pair_quotient, pair_extra = divmod(changed_peers, export_pairs)
 pair_of = [k for k in range(export_pairs) for _ in range(pair_quotient + (k < pair_extra))]
-# The daemon batches only the largest group (group 0, which also holds the
-# lowest peer keys and so wins ties) and only when it has at least 2 peers.
+# The initial cohort is the largest group (group 0 wins ties by peer key).
 export_cohort = len([k for k in pair_of if k == 0])
 export_cohort = export_cohort if export_cohort >= 2 else 0
 out.mkdir(parents=True, exist_ok=True)

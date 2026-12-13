@@ -201,24 +201,42 @@ impl PeerSession {
         }
     }
 
-    pub(super) fn block_over_limit_flowspec(&mut self, announced: &mut Vec<FlowSpecRoute>) {
-        self.block_over_limit_family_routes(announced, |session, route| {
-            let key = route.selection_key();
-            let family = match key.afi {
-                Afi::Ipv6 => PrefixLimitFamily::Ipv6Flowspec,
-                _ => PrefixLimitFamily::Ipv4Flowspec,
-            };
-            let accepted = session.known_flowspec.contains(&key);
-            (family, key, accepted)
-        });
+    pub(super) fn block_over_limit_flowspec(
+        &mut self,
+        announced: &mut Vec<FlowSpecRoute>,
+        withdrawn: &mut Vec<FlowSpecKey>,
+    ) {
+        self.block_over_limit_family_routes(
+            announced,
+            withdrawn,
+            |key, _| key,
+            |session, route| {
+                let key = route.selection_key();
+                let family = match key.afi {
+                    Afi::Ipv6 => PrefixLimitFamily::Ipv6Flowspec,
+                    _ => PrefixLimitFamily::Ipv4Flowspec,
+                };
+                let accepted = session.known_flowspec.contains(&key);
+                (family, key, accepted)
+            },
+        );
     }
 
-    pub(super) fn block_over_limit_evpn(&mut self, announced: &mut Vec<EvpnRibRoute>) {
-        self.block_over_limit_family_routes(announced, |session, route| {
-            let key = route.key();
-            let accepted = session.known_evpn.contains(&key);
-            (PrefixLimitFamily::L2vpnEvpn, key, accepted)
-        });
+    pub(super) fn block_over_limit_evpn(
+        &mut self,
+        announced: &mut Vec<EvpnRibRoute>,
+        withdrawn: &mut Vec<super::EvpnRouteKey>,
+    ) {
+        self.block_over_limit_family_routes(
+            announced,
+            withdrawn,
+            |key, _| key,
+            |session, route| {
+                let key = route.key();
+                let accepted = session.known_evpn.contains(&key);
+                (PrefixLimitFamily::L2vpnEvpn, key, accepted)
+            },
+        );
     }
 
     /// Withhold net-new VPN Add-Path IDs past the per-key receive cap
@@ -227,19 +245,26 @@ impl PeerSession {
         &self,
         announced: &mut Vec<VpnRibRoute>,
         exceeded: &mut Vec<ExceededPath>,
+        withdrawn: &mut Vec<VpnRibRouteKey>,
     ) {
-        self.withhold_excess_paths(announced, exceeded, |session, route| {
-            let key = route.key();
-            let identity = session.vpn_identity(&key)?;
-            Some(CapCandidate {
-                family: key.afi_safi(),
-                identity,
-                display: PathCapKey::Vpn(identity),
-                path_id: key.path_id,
-                known: session.known_vpn.contains(&key),
-                retained: session.vpn_counts.paths(&identity),
-            })
-        });
+        self.withhold_excess_paths(
+            announced,
+            exceeded,
+            withdrawn,
+            VpnRibRoute::key,
+            |session, route| {
+                let key = route.key();
+                let identity = session.vpn_identity(&key)?;
+                Some(CapCandidate {
+                    family: key.afi_safi(),
+                    identity,
+                    display: PathCapKey::Vpn(identity),
+                    path_id: key.path_id,
+                    known: session.known_vpn.contains(&key),
+                    retained: session.vpn_counts.paths(&identity),
+                })
+            },
+        );
     }
 
     /// Labeled-unicast sibling of [`Self::withhold_excess_vpn_paths`].
@@ -247,29 +272,38 @@ impl PeerSession {
         &self,
         announced: &mut Vec<LabeledRibRoute>,
         exceeded: &mut Vec<ExceededPath>,
+        withdrawn: &mut Vec<LabeledRibRouteKey>,
     ) {
-        self.withhold_excess_paths(announced, exceeded, |session, route| {
-            let key = route.key();
-            let identity = session.labeled_identity(key)?;
-            Some(CapCandidate {
-                family: key.afi_safi(),
-                identity,
-                display: PathCapKey::Prefix(identity),
-                path_id: key.path_id,
-                known: session.known_labeled.contains(&key),
-                retained: session.labeled_counts.paths(&identity),
-            })
-        });
+        self.withhold_excess_paths(
+            announced,
+            exceeded,
+            withdrawn,
+            LabeledRibRoute::key,
+            |session, route| {
+                let key = route.key();
+                let identity = session.labeled_identity(key)?;
+                Some(CapCandidate {
+                    family: key.afi_safi(),
+                    identity,
+                    display: PathCapKey::Prefix(identity),
+                    path_id: key.path_id,
+                    known: session.known_labeled.contains(&key),
+                    retained: session.labeled_counts.paths(&identity),
+                })
+            },
+        );
     }
 
     /// Shared per-key cap for VPN and labeled unicast. `classify` yields
     /// `None` outside negotiated Add-Path receive. Withdrawals in the same
     /// UPDATE are already released, so `retained` is current; a replacement of
     /// an accepted ID needs no slot.
-    fn withhold_excess_paths<R, U: Eq + Hash + Copy>(
+    fn withhold_excess_paths<R, U: Eq + Hash + Copy, K: Clone + Eq + Hash>(
         &self,
         announced: &mut Vec<R>,
         exceeded: &mut Vec<ExceededPath>,
+        withdrawn: &mut Vec<K>,
+        key: impl Fn(&R) -> K,
         classify: impl Fn(&Self, &R) -> Option<CapCandidate<U>>,
     ) {
         let bound = usize::from(self.path_receive_limit().0);
@@ -282,6 +316,7 @@ impl PeerSession {
         {
             return;
         }
+        let mut append = Self::withdrawal_batch(withdrawn);
         let mut reserved: HashMap<U, usize> = HashMap::new();
         let mut admitted: HashSet<(U, u32)> = HashSet::new();
         announced.retain(|route| {
@@ -301,6 +336,9 @@ impl PeerSession {
                     action,
                 });
                 if action != MaxPrefixAction::Warning {
+                    if action == MaxPrefixAction::Block && self.rib_may_retain(candidate.family) {
+                        append(key(route), false);
+                    }
                     return false;
                 }
             }
@@ -310,35 +348,62 @@ impl PeerSession {
         });
     }
 
-    pub(super) fn block_over_limit_vpn(&mut self, announced: &mut Vec<VpnRibRoute>) {
-        self.block_over_limit_family_routes(announced, |session, route| {
-            let key = route.key();
-            let family = match key.afi_safi().0 {
-                Afi::Ipv6 => PrefixLimitFamily::L3vpnIpv6,
-                _ => PrefixLimitFamily::L3vpnIpv4,
-            };
-            let accepted = session.vpn_identity_accepted(&key);
-            (family, key.nlri_key, accepted)
-        });
+    pub(super) fn block_over_limit_vpn(
+        &mut self,
+        announced: &mut Vec<VpnRibRoute>,
+        withdrawn: &mut Vec<VpnRibRouteKey>,
+    ) {
+        self.block_over_limit_family_routes(
+            announced,
+            withdrawn,
+            |_, route| route.key(),
+            |session, route| {
+                let key = route.key();
+                let family = match key.afi_safi().0 {
+                    Afi::Ipv6 => PrefixLimitFamily::L3vpnIpv6,
+                    _ => PrefixLimitFamily::L3vpnIpv4,
+                };
+                let accepted = session.vpn_identity_accepted(&key);
+                (family, key.nlri_key, accepted)
+            },
+        );
     }
 
-    pub(super) fn block_over_limit_labeled(&mut self, announced: &mut Vec<LabeledRibRoute>) {
-        self.block_over_limit_family_routes(announced, |session, route| {
-            let key = route.key();
-            let family = match key.afi_safi().0 {
-                Afi::Ipv6 => PrefixLimitFamily::Ipv6LabeledUnicast,
-                _ => PrefixLimitFamily::Ipv4LabeledUnicast,
-            };
-            (family, key.prefix, session.labeled_identity_accepted(&key))
-        });
+    pub(super) fn block_over_limit_labeled(
+        &mut self,
+        announced: &mut Vec<LabeledRibRoute>,
+        withdrawn: &mut Vec<LabeledRibRouteKey>,
+    ) {
+        self.block_over_limit_family_routes(
+            announced,
+            withdrawn,
+            |_, route| route.key(),
+            |session, route| {
+                let key = route.key();
+                let family = match key.afi_safi().0 {
+                    Afi::Ipv6 => PrefixLimitFamily::Ipv6LabeledUnicast,
+                    _ => PrefixLimitFamily::Ipv4LabeledUnicast,
+                };
+                (family, key.prefix, session.labeled_identity_accepted(&key))
+            },
+        );
     }
 
-    pub(super) fn block_over_limit_rtc(&mut self, announced: &mut Vec<RtcRibRoute>) {
-        self.block_over_limit_family_routes(announced, |session, route| {
-            let key = route.key();
-            let accepted = session.known_rtc.contains(&key);
-            (PrefixLimitFamily::Rtc, key, accepted)
-        });
+    pub(super) fn block_over_limit_rtc(
+        &mut self,
+        announced: &mut Vec<RtcRibRoute>,
+        withdrawn: &mut Vec<rustbgpd_rib::RtcRibRouteKey>,
+    ) {
+        self.block_over_limit_family_routes(
+            announced,
+            withdrawn,
+            |key, _| key,
+            |session, route| {
+                let key = route.key();
+                let accepted = session.known_rtc.contains(&key);
+                (PrefixLimitFamily::Rtc, key, accepted)
+            },
+        );
     }
 
     /// Under `Block`, drop every announced route of a bounded family that
@@ -347,9 +412,11 @@ impl PeerSession {
     /// (attribute change, another Add-Path path) always passes; withdrawals in
     /// the same UPDATE have already freed their slots. `classify` returns the
     /// route's family, its identity, and whether that identity is accepted.
-    fn block_over_limit_family_routes<R, I: Eq + Hash>(
+    fn block_over_limit_family_routes<R, I: Eq + Hash, K: Clone + Eq + Hash>(
         &mut self,
         announced: &mut Vec<R>,
+        withdrawn: &mut Vec<K>,
+        key: impl Fn(I, &R) -> K,
         classify: impl Fn(&Self, &R) -> (PrefixLimitFamily, I, bool),
     ) {
         if !self.blocks_over_limit()
@@ -359,6 +426,7 @@ impl PeerSession {
             return;
         }
         let mut reserved = HashSet::new();
+        let mut append = Self::withdrawal_batch(withdrawn);
         let mut reserved_counts = [0_usize; PrefixLimitFamily::ALL.len()];
         let mut blocked = [false; PrefixLimitFamily::ALL.len()];
         announced.retain(|route| {
@@ -376,6 +444,9 @@ impl PeerSession {
                 >= bound as usize
             {
                 blocked[index] = true;
+                if self.rib_may_retain(family.afi_safi()) {
+                    append(key(identity, route), false);
+                }
                 return false;
             }
             reserved.insert(identity);

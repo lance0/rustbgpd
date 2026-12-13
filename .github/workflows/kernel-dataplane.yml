@@ -1060,6 +1060,9 @@ jobs:
       - name: Local hosts learned before startup netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_startup
 
+      - name: Local hosts on another bridge with the same VNI netns test
+        run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh foreign_bridge_local_hosts
+
       - name: Local hosts after a netlink overflow netns test
         run: bash crates/evpn-linux/tests/docker/run-netns-tests.sh local_hosts_overflow
 

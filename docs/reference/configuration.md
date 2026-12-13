@@ -571,10 +571,11 @@ does not satisfy the requirement.
 
 Because rustbgpd's policy model is neighbor-wide, one directional verdict covers
 every configured and negotiated family on that peer. iBGP sessions are not
-affected. A `[[dynamic_neighbors]]` range with `remote_asn = 0` is accept-any,
-not AS 0: its accepted children are treated as external for their whole session,
-including after the OPEN reveals a peer ASN. Configure an explicit
-`remote_asn` on the range or a static neighbor if you need iBGP treatment.
+affected. A `[[dynamic_neighbors]]` range with `remote_asn = 0` uses a
+wildcard, not AS 0. For RFC 8212, rustbgpd treats every accepted child as
+external for the whole session, even if the OPEN reveals the local ASN.
+Groups with eBGP-only settings refuse that OPEN. Set `remote_asn` to the
+local ASN on a range without those settings if you need iBGP treatment.
 
 `rfc8212_missing_import_policy` and `rfc8212_missing_export_policy` are
 reserved policy names. A `[policy.definitions]` entry or `.rpol` policy using
@@ -2388,14 +2389,23 @@ Dynamic peers:
 |---------------|--------|----------|---------|-------------|
 | `prefix`      | string | yes      | --      | IPv4 or IPv6 prefix range in CIDR notation |
 | `peer_group`  | string | yes      | --      | Peer group whose settings dynamic peers inherit |
-| `remote_asn`  | u32    | no       | `0`     | Expected remote ASN. `0` means accept any ASN from the peer's OPEN |
+| `remote_asn`  | u32    | no       | `0`     | Expected remote ASN. `0` accepts any valid ASN except the local ASN when the group requires eBGP |
 | `description` | string | no       | --      | Optional description applied to accepted dynamic peers |
 | `tcp_ao`      | table or array | no | -- | Direct ordered TCP-AO prefix keyring; Linux; append a non-preferred successor, then select it in a later observation-gated SIGHUP generation |
 | `bfd`         | table  | no       | --      | Single-hop BFD for every accepted session, `{ profile = "..." }`; see [Dynamic-range BFD](#dynamic-range-bfd) |
 
-When `remote_asn = 0`, the accepted peer keeps the configured range as
-accept-any, but the ephemeral peer's session state uses the ASN learned from the
-peer's OPEN. Peer snapshots, gRPC state, BMP peer state, and RIB peer-up
+With `remote_asn = 0`, a group that sets `route_server_client = true`,
+`role`, `next_hop_ownership`, or `remove_private_as` accepts only external
+ASNs. An OPEN with the local ASN gets **Bad Peer AS**. Without these
+settings the wildcard still accepts the local ASN. A nonzero `remote_asn`
+always requires an exact match.
+
+Adding `role`, `route_server_client = true`, or `next_hop_ownership` to a
+wildcard group through SIGHUP or `SetPeerGroup` leaves existing same-AS
+sessions up. The new OPEN check refuses them on their next connection.
+
+The range keeps its wildcard, but each session uses the ASN learned from
+the peer's OPEN. Peer snapshots, gRPC state, BMP peer state, and RIB peer-up
 metadata therefore report the learned ASN rather than the sentinel `0`.
 For operator attribution, live dynamic-peer snapshots also retain the
 canonical prefix and peer group that accepted the connection. That captured
@@ -2438,7 +2448,8 @@ Validation rules:
 - static `[[neighbors]]` cannot use `remote_asn = 0`; that sentinel is reserved for `[[dynamic_neighbors]]`
 - inherited RR/ORR settings require a fixed local-AS `remote_asn`; wildcard
   `0` is external and cannot form an iBGP route-reflector session
-- inherited route-server mode and BGP Roles require eBGP (`0` remains valid);
+- inherited route-server mode, BGP Roles and `remove_private_as` require eBGP
+  (`0` remains valid, but a range pinned to the local ASN is invalid);
   `per_client_best` and `next_hop_ownership` require route-server mode, while
   `strict_role` requires a role
 - two ranges covering the **identical** effective prefix (same masked network
@@ -2564,8 +2575,9 @@ rbgp dynamic-neighbor delete 10.0.0.0/24
 - **Delete stops *future* accepts only.** Already-established dynamic peers from
   a removed range keep running and drain naturally when they next return to
   Idle; delete never tears down a live session.
-- Add is rejected for an unknown or BFD-enabled peer group, an invalid prefix,
-  or a duplicate effective prefix. Runtime add carries no `bfd`, and delete is
+- Add is rejected for an unknown or BFD-enabled peer group, incompatible
+  peer modes, an invalid prefix, or a duplicate effective prefix.
+  Runtime add carries no `bfd`, and delete is
   rejected for a range that runs BFD. Delete matches by effective prefix, so a
   host-bit variant of the same network (e.g. `10.0.0.7/24`) removes the
   `10.0.0.0/24` range.
@@ -2955,6 +2967,10 @@ not restart the original LLGR stale deadline; End-of-RIB or that deadline
 removes unrefreshed stale paths. The RIB uses logarithmic per-key indexes
 for these accumulated IDs, but does not impose an additional retained-path
 memory cap. Account for this retention when enabling LLGR on Add-Path peers.
+
+If a peer reannounces a stale path during GR or LLGR and a path or prefix
+limit blocks it, rustbgpd withdraws that exact stale path before End-of-RIB.
+Other path IDs for the prefix are unaffected.
 
 Past the cap, `max_prefix_action = "block"` withholds a net-new ID and
 counts it as `"block"`. `"shutdown"` sends Cease/1, latches the peer and
@@ -4497,11 +4513,17 @@ fields are **restart-required per-peer** on reload; see
 [`reload-matrix.md`](reload-matrix.md) and the "Answer a member's 'why
 is my route filtered?'" runbook in [`OPERATIONS.md`](operations.md).
 
+When a received-prefix limit is full, `max_prefix_action = "block"` keeps
+new prefixes out of this store even if import policy or an inbound check
+rejects them. They cannot evict earlier rejections. Peers can still update
+a rejection for a prefix that already occupies a slot.
+
 The same bounded store is the authority for RFC 9972 BMP policy-rejection
 statistics (type 22). With retention enabled and zero evictions since the
 session reset, each negotiated IPv4/IPv6-unicast family is reported with its
-exact count, including an explicit zero and including when Add-Path receive is
-negotiated (the retained identity includes `path_id`). Disabled retention or
+count of retained policy denials, including an explicit zero and including
+when Add-Path receive is negotiated (the retained identity includes `path_id`).
+Type 22 excludes denials withheld by a received-prefix limit. Disabled retention or
 the first capacity eviction makes the count unavailable, so type 22 is omitted
 until the next session reset rather than exported as a false lower bound.
 
@@ -4563,7 +4585,11 @@ direction. The first-AS check still applies when `route_server_client = true`:
 that flag identifies the remote peer as a route-server member. Only a local
 `route_server_client` Role is exempt, because a remote route server transparently relays
 the member's AS_PATH without adding its own ASN. RFC 6793 OLD peers are checked
-after AS_PATH reconstruction. Routes learned over iBGP
+after AS_PATH reconstruction. The exception is a peer with a 4-byte ASN that
+does not advertise the 4-octet AS capability: its OPEN carries only AS_TRANS
+(23456), so its received AS_PATH must start with 23456, and ASPA treats the
+neighbor ASN as unknown. Such a peer can claim any first ASN in AS4_PATH, and
+ASPA can still return `"valid"` for that path. Routes learned over iBGP
 always present `aspa = "unknown"` to import policy and keep that state across
 ASPA cache revalidation, following
 `draft-ietf-sidrops-aspa-verification-31` §6.2, which makes the procedures

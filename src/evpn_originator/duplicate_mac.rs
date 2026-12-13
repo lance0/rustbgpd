@@ -117,16 +117,10 @@ pub(super) fn outstanding_route_keys_for_mac(
 ) -> Vec<EvpnRouteKey> {
     let mut keys = Vec::new();
     if let Some(orig) = state.mac_originators.get(&vni) {
-        keys.extend(
-            orig.outstanding_keys()
-                .filter_map(|(m, key)| (m == mac).then_some(key)),
-        );
+        keys.extend(orig.outstanding_key_for_mac(mac));
     }
     if let Some(orig) = state.mac_ip_originators.get(&vni) {
-        keys.extend(
-            orig.outstanding_keys()
-                .filter_map(|(k, key)| (k.mac == mac).then_some(key)),
-        );
+        keys.extend(orig.outstanding_keys_for_mac(mac));
     }
     keys
 }

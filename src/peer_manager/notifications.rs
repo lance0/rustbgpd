@@ -57,6 +57,22 @@ impl SessionCrashes {
         self.current(Instant::now())
             .then_some((self.last_error.as_str(), self.latched))
     }
+
+    pub(super) fn into_restore(self) -> rustbgpd_api::peer_types::RestoreSessionCrashes {
+        rustbgpd_api::peer_types::RestoreSessionCrashes {
+            recent: self.recent.into(),
+            last_error: self.last_error,
+            latched: self.latched,
+        }
+    }
+
+    pub(super) fn from_restore(crashes: rustbgpd_api::peer_types::RestoreSessionCrashes) -> Self {
+        Self {
+            recent: crashes.recent.into(),
+            last_error: crashes.last_error,
+            latched: crashes.latched,
+        }
+    }
 }
 
 struct RetiringNotificationSession {
@@ -248,6 +264,7 @@ impl PeerManager {
         let (aborted, _) = self
             .peers
             .replace_handle(peer_key, replacement, new_session_id)?;
+        let registration = aborted.rib_registration_state();
         self.transfer_restored_primary(peer_key, old_session_id, new_session_id);
         // Join cancellation before publishing PeerDown, so the old actor
         // emits nothing new behind the fence. What it already held follows
@@ -255,6 +272,11 @@ impl PeerManager {
         // Established; the RIB drops route messages from a session it no
         // longer registers.
         let panic = aborted.join_exited().await;
+        if let Some(managed) = self.peers.get(peer_key) {
+            managed
+                .handle()
+                .inherit_rib_registration(&registration, old_session_id);
+        }
 
         // The aborted session retires itself in the RIB, but this send stays:
         // it is on this actor's ordered lane, ahead of the barrier or Enable
@@ -268,17 +290,21 @@ impl PeerManager {
         // however long the mailbox delays it.
         //
         // Without `wait_for_rib` a full mailbox defers this one as a late
-        // end as well, so the replacement's `PeerUp` can reach the RIB
-        // first. The dead session's routes are still withdrawn by its own
-        // hand-off: its drop sent the open epoch's late `PeerDown` at once
-        // or through a queued mailbox reservation, ahead of the replacement's
-        // `PeerUp` a BGP handshake later, so it reaches the RIB while the
-        // dead session is still registered and runs the full teardown. The
-        // registration reset alone would not: it keeps a graceful-restart
-        // peer's Adj-RIB-In. This late end then finds the dead session no
-        // longer registered and is discarded by session ID; it purges no
-        // retention an earlier session of the peer owns. A waited send
-        // keeps reads queued while the peer's session identity is mid-swap.
+        // end as well, so it can reach the RIB before, between or after the
+        // hand-off's messages. The replacement inherits the dead session's
+        // registration tail: its `PeerUp` waits until the hand-off has
+        // queued all of them, so the dead session has ended in the RIB by
+        // then. The registration reset alone would not withdraw its routes:
+        // it keeps a graceful-restart peer's Adj-RIB-In.
+        //
+        // This end also withdraws routes the dead session's own restart end
+        // retained, unless the `PeerUp` overtakes it. A dead session that
+        // never registered can have inherited the held restart end of an
+        // earlier session. That one still retains its routes, because the
+        // `PeerUp` waits for it too and this end names another session. Once
+        // the RIB has applied that restart end, this end sent plain still
+        // ends the retention. A waited send keeps reads queued while the
+        // peer's session identity is mid-swap.
         if !wait_for_rib {
             self.defer_retired_session_down(peer_key, old_session_id);
         } else if self
@@ -338,7 +364,11 @@ impl PeerManager {
     /// Record one crash of `peer_key`'s session task and set its
     /// `last_error`. Returns the crashes within the window, whether this one
     /// latches the peer, and the error. `cause` is already scrubbed.
-    fn record_session_crash(&mut self, peer_key: &PeerKey, cause: &str) -> (usize, bool, String) {
+    pub(super) fn record_session_crash(
+        &mut self,
+        peer_key: &PeerKey,
+        cause: &str,
+    ) -> (usize, bool, String) {
         let now = Instant::now();
         // Records outlive their peers (a dynamic peer reconnects under the
         // same key), so lapsed ones are dropped here, where records are made.
@@ -455,11 +485,10 @@ impl PeerManager {
     /// does not wait for mailbox room: a policy walk serves this handler
     /// where its stall detector is not polled. With room, the dead epoch is
     /// closed in the RIB before the new one's `PeerUp`. With the mailbox
-    /// full, the `PeerDown` is deferred as a late end and the `PeerUp` can
-    /// arrive first. The dead session's routes are then withdrawn by its own
-    /// drop hand-off, whose late `PeerDown` was queued ahead of the `PeerUp`
-    /// and arrives while that session is still registered; this actor's
-    /// late end is discarded by session ID.
+    /// full, the `PeerDown` is deferred as a late end. Either way the
+    /// replacement inherits the dead session's registration tail, so its
+    /// `PeerUp` follows everything the dead session's hand-off still
+    /// delivers, including an earlier session's end that it inherited.
     #[expect(
         clippy::too_many_lines,
         reason = "one ordered decision: which exit retires, which is replaced, and whether the replacement starts"
@@ -1772,6 +1801,7 @@ impl PeerManager {
         if managed.is_dynamic && managed.remote_asn == 0 {
             managed.remote_asn = peer_asn;
             managed.transport_config.peer.remote_asn = peer_asn;
+            managed.transport_config.peer.remote_asn_external = false;
         } else if managed.transport_config.peer.remote_asn_external
             && managed.remote_asn != peer_asn
         {

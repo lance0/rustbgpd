@@ -1630,6 +1630,9 @@ async fn nested_prepare_owns_both_credits_until_the_founder_checks_its_source() 
         assert_eq!(budget.unfinished(), 0);
         let delta = source_changes(&manager) - before;
         assert_eq!(delta, f64::from(u8::from(source_closes)));
+        while manager.pending_destination_prestage.is_some() {
+            manager.advance_destination_prestage();
+        }
         let result = prepared.try_recv().unwrap();
         if source_closes {
             assert!(result.unwrap_err().contains("source registration changed"));

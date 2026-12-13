@@ -1886,3 +1886,323 @@ async fn import_change_without_route_refresh_is_refused_by_the_session() {
         .expect("a peer with Route Refresh takes the change");
     assert_eq!(session.import_policy, None);
 }
+
+/// The `FlowSpec` route must keep the path as received, not the prepended path
+/// stored by import policy, so RIB validation can compare neighbor ASes.
+#[tokio::test]
+async fn flowspec_receive_keeps_the_pre_policy_path() {
+    use rustbgpd_wire::attribute::MpReachNlri;
+
+    let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+    let mut statement = retention_statement(None, PolicyAction::Permit);
+    statement.modifications.as_path_prepend = vec![rustbgpd_policy::AsPathPrepend::asn(64999, 1)];
+    session.install_import_policy(Some(PolicyChain::new(vec![Policy {
+        entries: vec![statement],
+        default_action: PolicyAction::Deny,
+    }])));
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::FlowSpec)];
+    session.negotiated = Some(Arc::new(negotiated));
+
+    let rule = FlowSpecRule {
+        components: vec![FlowSpecComponent::IpProtocol(vec![NumericMatch {
+            end_of_list: true,
+            and_bit: false,
+            lt: false,
+            gt: false,
+            eq: true,
+            value: 6,
+        }])],
+    };
+    let received = AsPath {
+        segments: vec![AsPathSegment::AsSequence(vec![65002])],
+    };
+    let update = rustbgpd_wire::UpdateMessage::build(
+        &[],
+        &[],
+        &[
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(received.clone()),
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+                afi: Afi::Ipv4,
+                safi: Safi::FlowSpec,
+                next_hop: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
+                link_local_next_hop: None,
+                announced: vec![],
+                flowspec_announced: vec![rule],
+                evpn_announced: vec![],
+                bgpls_announced: vec![],
+                labeled_announced: vec![],
+                vpn_announced: vec![],
+                rtc_announced: vec![],
+                vpn_flowspec_announced: vec![],
+            })),
+        ],
+        true,
+        false,
+        rustbgpd_wire::Ipv4UnicastMode::Body,
+    );
+    session.process_update(update).await;
+
+    let mut route = None;
+    while let Ok(message) = rib_rx.try_recv() {
+        if let RibUpdate::RoutesReceived {
+            flowspec_announced, ..
+        } = message
+            && let Some(announced) = flowspec_announced.into_iter().next()
+        {
+            route = Some(announced);
+        }
+    }
+    let route = route.expect("permitted FlowSpec route reaches the RIB");
+    assert_eq!(
+        route.as_path(),
+        Some(&AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![64999, 65002])],
+        })
+    );
+    assert_eq!(
+        route.validation_as_path(),
+        Some(&received),
+        "validation sees the path as received"
+    );
+}
+
+const FLOWSPEC_V4: (Afi, Safi) = (Afi::Ipv4, Safi::FlowSpec);
+
+/// One eBGP session per peer in front of one validating RIB, as deployed.
+struct FlowSpecValidationRig {
+    rib_tx: mpsc::Sender<RibUpdate>,
+    sessions: Vec<(PeerSession, mpsc::Receiver<RibUpdate>)>,
+}
+
+impl FlowSpecValidationRig {
+    async fn new(remote_asns: &[u32], statements: &[PolicyStatement]) -> Self {
+        let (rib_tx, rx) = mpsc::channel(64);
+        let (_query_tx, query_rx) = mpsc::channel(8);
+        tokio::spawn(
+            rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new())
+                .with_flowspec_validation(65000)
+                .run(),
+        );
+        let mut sessions = Vec::new();
+        for (host, &asn) in (2u8..).zip(remote_asns) {
+            let mut peer_config = PeerConfig::new(65000, asn, Ipv4Addr::new(10, 0, 0, 1));
+            peer_config.families = vec![(Afi::Ipv4, Safi::Unicast), FLOWSPEC_V4];
+            let address = IpAddr::V4(Ipv4Addr::new(10, 0, 0, host));
+            let config = TransportConfig::new(peer_config, (address, 179).into());
+            let (_cmd_tx, cmd_rx) = mpsc::channel(8);
+            let (session_tx, session_rx) = mpsc::channel(64);
+            let mut session = PeerSession::new(
+                config,
+                BgpMetrics::new(),
+                cmd_rx,
+                session_tx,
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+            );
+            session.install_import_policy(Some(PolicyChain::new(vec![Policy {
+                entries: statements.to_vec(),
+                default_action: PolicyAction::Permit,
+            }])));
+            let mut negotiated = negotiated_session(asn, false);
+            negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::Unicast), FLOWSPEC_V4];
+            session.negotiated = Some(Arc::new(negotiated));
+            register_test_source(&rib_tx, session.rib_peer(), 0).await;
+            sessions.push((session, session_rx));
+        }
+        Self { rib_tx, sessions }
+    }
+
+    /// Receive one UPDATE on session `from` and pass its output to the RIB.
+    async fn receive(
+        &mut self,
+        from: usize,
+        as_path: &[u32],
+        communities: &[u32],
+        unicast: &[Ipv4Prefix],
+        rules: &[Ipv4Prefix],
+    ) {
+        use rustbgpd_wire::attribute::MpReachNlri;
+
+        let (session, session_rx) = &mut self.sessions[from];
+        let IpAddr::V4(next_hop) = session.peer_ip else {
+            unreachable!("IPv4 fixture")
+        };
+        let mut attributes = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(as_path.to_vec())],
+            }),
+            PathAttribute::NextHop(next_hop),
+        ];
+        if !communities.is_empty() {
+            attributes.push(PathAttribute::Communities(communities.to_vec()));
+        }
+        if !rules.is_empty() {
+            attributes.push(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+                afi: Afi::Ipv4,
+                safi: Safi::FlowSpec,
+                next_hop: IpAddr::V4(next_hop),
+                link_local_next_hop: None,
+                announced: vec![],
+                flowspec_announced: rules
+                    .iter()
+                    .map(|&destination| FlowSpecRule {
+                        components: vec![FlowSpecComponent::DestinationPrefix(
+                            rustbgpd_wire::FlowSpecPrefix::V4(destination),
+                        )],
+                    })
+                    .collect(),
+                evpn_announced: vec![],
+                bgpls_announced: vec![],
+                labeled_announced: vec![],
+                vpn_announced: vec![],
+                rtc_announced: vec![],
+                vpn_flowspec_announced: vec![],
+            })));
+        }
+        let unicast: Vec<_> = unicast
+            .iter()
+            .map(|&prefix| rustbgpd_wire::Ipv4NlriEntry { path_id: 0, prefix })
+            .collect();
+        session
+            .process_update(rustbgpd_wire::UpdateMessage::build(
+                &unicast,
+                &[],
+                &attributes,
+                true,
+                false,
+                rustbgpd_wire::Ipv4UnicastMode::Body,
+            ))
+            .await;
+        let mut routes = 0;
+        while let Ok(message) = session_rx.try_recv() {
+            routes += usize::from(matches!(message, RibUpdate::RoutesReceived { .. }));
+            self.rib_tx.send(message).await.unwrap();
+        }
+        assert_eq!(routes, 1, "fixture UPDATE must reach the RIB");
+    }
+
+    /// Settled verdict and stored path of the only rule received on `from`.
+    async fn verdict(
+        &self,
+        from: usize,
+    ) -> (
+        rustbgpd_rib::FlowSpecValidationStatus,
+        Option<&'static str>,
+        Option<AsPath>,
+    ) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (reply, rows) = oneshot::channel();
+                self.rib_tx
+                    .send(RibUpdate::QueryReceivedFlowSpecRoutes {
+                        peer: self.sessions[from].0.rib_peer(),
+                        filter: None,
+                        reply,
+                    })
+                    .await
+                    .unwrap();
+                let rows = rows.await.unwrap();
+                assert_eq!(rows.len(), 1);
+                if !rows[0].pending {
+                    return (
+                        rows[0].validation,
+                        rows[0].reason,
+                        rows[0].route.as_path().cloned(),
+                    );
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("validation settles")
+    }
+}
+
+fn sequence(asns: &[u32]) -> AsPath {
+    AsPath {
+        segments: vec![AsPathSegment::AsSequence(asns.to_vec())],
+    }
+}
+
+/// Two eBGP peers share an import prepend of one AS. One sends the cover and
+/// the rule in a single UPDATE, the other a more-specific route: the rule
+/// conflicts although every stored path starts with the same AS.
+#[tokio::test]
+async fn flowspec_validation_sees_through_a_prepend_shared_by_two_peers() {
+    use rustbgpd_rib::FlowSpecValidationStatus::{Feasible, Infeasible};
+
+    let mut prepend = retention_statement(None, PolicyAction::Permit);
+    prepend.modifications.as_path_prepend = vec![rustbgpd_policy::AsPathPrepend::asn(64999, 1)];
+    let mut rig = FlowSpecValidationRig::new(&[65001, 65002], &[prepend]).await;
+    let net = |len| Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), len);
+
+    rig.receive(0, &[65001], &[], &[net(23), net(26)], &[net(24)])
+        .await;
+    let stored = Some(sequence(&[64999, 65001]));
+    assert_eq!(
+        rig.verdict(0).await,
+        (Feasible, None, stored.clone()),
+        "a more-specific route from the same neighbor AS does not conflict"
+    );
+    rig.receive(1, &[65002], &[], &[net(25)], &[]).await;
+    assert_eq!(
+        rig.verdict(0).await,
+        (Infeasible, Some("conflicting_more_specific"), stored)
+    );
+}
+
+/// The prepend depends on a community that the same term removes, so two
+/// different received paths store identical attributes. The verdict still
+/// follows the received path.
+fn prepend_and_strip(community: u32) -> PolicyStatement {
+    let mut statement = retention_statement(None, PolicyAction::Permit);
+    statement.match_community =
+        vec![rustbgpd_policy::CommunityMatch::Standard { value: community }];
+    statement.modifications.as_path_prepend = vec![rustbgpd_policy::AsPathPrepend::asn(64999, 1)];
+    statement.modifications.communities_remove = vec![community];
+    statement
+}
+
+#[tokio::test]
+async fn flowspec_validation_reruns_when_only_the_rules_received_path_changes() {
+    use rustbgpd_rib::FlowSpecValidationStatus::{Feasible, Infeasible};
+
+    let tag = 0xfde8_0001;
+    let mut rig = FlowSpecValidationRig::new(&[65001], &[prepend_and_strip(tag)]).await;
+    let net = |len| Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), len);
+    rig.receive(0, &[65001], &[], &[net(23)], &[]).await;
+    rig.receive(0, &[65001], &[tag], &[], &[net(24)]).await;
+    let stored = Some(sequence(&[64999, 65001]));
+    assert_eq!(rig.verdict(0).await, (Feasible, None, stored.clone()));
+    rig.receive(0, &[64999, 65001], &[], &[], &[net(24)]).await;
+    assert_eq!(
+        rig.verdict(0).await,
+        (Infeasible, Some("leftmost_as_mismatch"), stored)
+    );
+}
+
+#[tokio::test]
+async fn flowspec_validation_reruns_when_only_the_covers_received_path_changes() {
+    use rustbgpd_rib::FlowSpecValidationStatus::{Feasible, Infeasible};
+
+    // iBGP: an external AS heads the path, and no first-AS check applies.
+    let tag = 0xfde8_0001;
+    let mut rig = FlowSpecValidationRig::new(&[65000], &[prepend_and_strip(tag)]).await;
+    let net = |len| Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), len);
+    rig.receive(0, &[65001], &[tag], &[net(23)], &[]).await;
+    rig.receive(0, &[65001], &[], &[net(25)], &[net(24)]).await;
+    let stored = Some(sequence(&[65001]));
+    assert_eq!(rig.verdict(0).await, (Feasible, None, stored.clone()));
+    rig.receive(0, &[64999, 65001], &[], &[net(23)], &[]).await;
+    assert_eq!(
+        rig.verdict(0).await,
+        (Infeasible, Some("conflicting_more_specific"), stored)
+    );
+}

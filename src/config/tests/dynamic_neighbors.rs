@@ -31,6 +31,11 @@ fn dynamic_neighbor_effective_mode_validation_matrix() {
         (rr_loopback, 65001, "unspecified or loopback"),
         ("route_server_client = true", 65001, "requires eBGP"),
         (
+            "remove_private_as = \"all\"",
+            65001,
+            "remove_private_as requires eBGP",
+        ),
+        (
             "per_client_best = true",
             65002,
             "per_client_best on neighbor",
@@ -57,6 +62,65 @@ fn dynamic_neighbor_effective_mode_validation_matrix() {
         assert!(reason.contains("peer_group \"modes\""));
         assert!(reason.contains(expected), "{group_fields:?}: {reason}");
     }
+}
+
+#[test]
+fn dynamic_open_enforces_only_the_configured_asn_constraint() {
+    use rustbgpd_fsm::negotiation::validate_open;
+    use rustbgpd_wire::notification::open_subcode::BAD_PEER_AS;
+    use rustbgpd_wire::{Capability, OpenMessage};
+
+    let open_from = |asn: u16| OpenMessage {
+        version: 4,
+        my_as: asn,
+        hold_time: 90,
+        bgp_identifier: "10.0.0.42".parse().unwrap(),
+        capabilities: vec![Capability::FourOctetAs {
+            asn: u32::from(asn),
+        }],
+    };
+
+    for (fields, asn, accepts_local) in [
+        ("", 0, true),
+        ("route_server_client = false", 0, true),
+        ("route_server_client = true", 0, false),
+        ("role = \"peer\"", 0, false),
+        ("remove_private_as = \"replace\"", 0, false),
+        (
+            "route_server_client = true\nnext_hop_ownership = \"strict_peer\"",
+            0,
+            false,
+        ),
+        ("route_server_client = true", 65002, false),
+    ] {
+        let cfg = parse(&dynamic_modes_toml(fields, asn)).unwrap();
+        let peer = resolve_dynamic_modes(&cfg, asn).transport_config.peer;
+        let local = validate_open(&open_from(65001), &peer);
+        if accepts_local {
+            local.unwrap();
+        } else {
+            assert_eq!(local.unwrap_err().subcode, BAD_PEER_AS, "{fields}");
+        }
+        validate_open(&open_from(65002), &peer).unwrap();
+        if asn != 0 {
+            assert_eq!(
+                validate_open(&open_from(65003), &peer).unwrap_err().subcode,
+                BAD_PEER_AS
+            );
+        }
+    }
+}
+
+#[test]
+fn dynamic_local_as_remove_private_as_is_invalid_for_transactions() {
+    let source = tier_authorized_uds_test_config(&dynamic_modes_toml(
+        "remove_private_as = \"remove\"",
+        65001,
+    ));
+    assert!(matches!(
+        Config::load_rpc_candidate(&source, "transaction", true, None),
+        Err(CandidateLoadError::Invalid(reason)) if reason.contains("remove_private_as requires eBGP")
+    ));
 }
 
 #[test]

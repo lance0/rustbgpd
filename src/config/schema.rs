@@ -475,7 +475,7 @@ pub struct DynamicNeighborConfig {
     pub prefix: String,
     /// Peer group whose config the dynamic peer inherits.
     pub peer_group: String,
-    /// Expected remote ASN. 0 = accept any ASN from OPEN message.
+    /// Expected remote ASN. With 0, eBGP-only groups exclude the local ASN; other groups accept any valid ASN.
     #[serde(default)]
     pub remote_asn: u32,
     /// Description applied to dynamic peers from this range.

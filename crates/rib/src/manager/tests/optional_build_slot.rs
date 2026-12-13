@@ -47,7 +47,7 @@ fn fixture() -> (RibManager, mpsc::Receiver<OutboundRouteUpdate>) {
 fn prepare(
     manager: &mut RibManager,
     target: &rustbgpd_policy::PolicyChain,
-) -> oneshot::Receiver<Result<(), String>> {
+) -> oneshot::Receiver<Result<crate::update::DestinationPreparation, String>> {
     let (reply, response) = oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
         preparation: None,
@@ -101,7 +101,10 @@ fn legacy_prepare_first_releases_an_idle_holder_for_a_cold_registration() {
     while manager.pending_destination_prestage.is_some() {
         manager.advance_destination_prestage();
     }
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::InventoryRejected)
+    );
     assert_eq!(manager.prepared_destination, Some(prepared_gid));
 
     // This successful caller issues neither commit nor discard. The waiting

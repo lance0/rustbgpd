@@ -571,6 +571,7 @@ impl Dataplane for LinuxDataplane {
         let fdb_entries = fdb::dump_fdb(&mut self.fdb_request, &cache).await?;
         let mut snap = KernelSnapshot::new();
         snap.local_fdb = fdb_entries.local;
+        snap.vlan_copies = fdb_entries.vlan_copies;
         for ((vni, _vlan, _mac), entry) in fdb_entries.unicast {
             snap.insert_fdb(vni, entry);
         }

@@ -1313,10 +1313,8 @@ fn received_limit_add_path_identities_share_one_prefix_slot() {
 
     assert!(session.remember_rejected_path(prefix, 1));
     assert!(session.remember_rejected_path(prefix, 2));
-    assert!(
-        !session.remember_rejected_path(prefix, 2),
-        "a duplicate rejected identity must not bump the refcount"
-    );
+    assert!(session.remember_rejected_path(prefix, 2));
+    assert_eq!(session.rejected_prefix_refcounts[&prefix], 2);
     assert_eq!(
         session.received_unicast_v4(),
         1,
@@ -1358,7 +1356,7 @@ fn received_accounting_is_inert_without_a_received_bound() {
     let mut session = make_test_session(65001, 65002);
     install_test_negotiated_session(&mut session, negotiated_session(65002, false));
     let prefix = Prefix::V4(v4_prefix(1));
-    assert!(!session.remember_rejected_path(prefix, 0));
+    assert!(session.remember_rejected_path(prefix, 0));
     assert!(session.rejected_plain_prefixes.is_empty());
     assert_eq!(session.received_unicast_v4(), 0);
     assert!(session.remember_known_path(prefix, 0));
