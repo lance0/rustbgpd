@@ -360,3 +360,730 @@ fn prune_settles_dead_unindexed_family_rejections_in_one_walk_per_family() {
         "per family: a probe and a keyed lookup per dead identity, then each row once"
     );
 }
+
+fn rejection_metric_total(m: &RibManager) -> f64 {
+    m.metrics
+        .registry()
+        .gather()
+        .into_iter()
+        .find(|f| f.name() == "bgp_exact_export_rejections_total")
+        .map_or(0.0, |f| {
+            f.get_metric()
+                .iter()
+                .map(|s| s.get_counter().get_value())
+                .sum()
+        })
+}
+
+fn send_unicast(
+    m: &mut RibManager,
+    peer: PeerId,
+    announced: Vec<Route>,
+    withdrawn: Vec<(Prefix, u32)>,
+) {
+    m.handle_update(RibUpdate::RoutesReceived {
+        peer,
+        session_id: 1,
+        announced,
+        withdrawn,
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(m);
+}
+
+fn eorr_fixture(
+    private: bool,
+    families: Vec<(Afi, Safi)>,
+    reject: Vec<ExactExportKey>,
+    dirty_proofless: Option<bool>,
+) -> (
+    RibManager,
+    mpsc::Receiver<OutboundRouteUpdate>,
+    Arc<super::exportability::MockExactExportEncoder>,
+) {
+    let (v4, src_ip) = ((Afi::Ipv4, Safi::Unicast), Ipv4Addr::new(198, 51, 100, 1));
+    let (src, target) = (peer_v4(src_ip), peer_v4(Ipv4Addr::new(192, 0, 2, 10)));
+    let (p_r, p_q) = (
+        Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24),
+        Ipv4Prefix::new(Ipv4Addr::new(203, 0, 114, 0), 24),
+    );
+    let mut m = test_manager();
+    peer_up(&mut m, src, 1);
+    let enc = super::exportability::MockExactExportEncoder::accepting(1);
+    enc.set_profile(2, reject);
+    m.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer: target,
+        session_id: 7,
+        encoder: enc.clone(),
+    });
+    let (out_tx, mut out_rx) = mpsc::channel(if dirty_proofless.is_some() { 2 } else { 16 });
+    m.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: target,
+        session_id: 7,
+        peer_asn: 65002,
+        peer_router_id: Ipv4Addr::new(192, 0, 2, 10),
+        outbound_tx: out_tx.clone(),
+        export_policy: None,
+        sendable_families: families,
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: if private { vec![v4] } else { vec![] },
+        negotiated_llgr_families: vec![],
+    });
+    if private {
+        let (reply, mut rx) = oneshot::channel();
+        m.handle_update(RibUpdate::PeerOrfUpdate {
+            peer: target,
+            session_id: 7,
+            afi: v4.0,
+            safi: v4.1,
+            when: rustbgpd_wire::WhenToRefresh::Immediate,
+            groups: vec![],
+            reply,
+        });
+        rx.try_recv().unwrap().unwrap();
+    }
+    while out_rx.try_recv().is_ok() {}
+    if let Some(proofless) = dirty_proofless {
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        if proofless {
+            m.pending_group_admitted.fail_next_allocation_for_test();
+        }
+        send_unicast(&mut m, src, vec![make_route(p_q, src_ip)], vec![]);
+        assert_eq!(m.pending_group_admitted.contains_key(&target), !proofless);
+    }
+    (m, out_rx, enc)
+}
+
+async fn finish_source_refresh(m: &mut RibManager, source: PeerId, fam: (Afi, Safi), mode: u8) {
+    m.handle_update(RibUpdate::BeginRouteRefresh {
+        peer: source,
+        session_id: 1,
+        afi: fam.0,
+        safi: fam.1,
+    });
+    match mode {
+        0 => m.handle_update(RibUpdate::EndRouteRefresh {
+            peer: source,
+            session_id: 1,
+            afi: fam.0,
+            safi: fam.1,
+        }),
+        1 => m.handle_update(RibUpdate::RouteRefreshTimeout {
+            peer: source,
+            session_id: 1,
+            afi: fam.0,
+            safi: fam.1,
+        }),
+        _ => {
+            let deadline = m.next_refresh_deadline().unwrap();
+            tokio::time::advance(Duration::from_secs(301)).await;
+            m.expire_refresh_windows(deadline);
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn eorr_retires_exact_export_rejections_across_endings_and_families() {
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let (src_ip, backup_ip) = (
+        Ipv4Addr::new(198, 51, 100, 1),
+        Ipv4Addr::new(198, 51, 100, 2),
+    );
+    let (src, backup, target) = (
+        peer_v4(src_ip),
+        peer_v4(backup_ip),
+        peer_v4(Ipv4Addr::new(192, 0, 2, 10)),
+    );
+    let p_r = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let key_r = ExactExportKey::Unicast(Prefix::V4(p_r), 0);
+
+    for mode in [0_u8, 1, 2] {
+        let (mut m, mut rx, enc) = eorr_fixture(true, vec![v4], vec![key_r.clone()], None);
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+        assert_eq!(rejection_metric_total(&m), 1.0);
+        finish_source_refresh(&mut m, src, v4, mode).await;
+        assert!(
+            !m.peer_unexportable.contains_key(&target)
+                && m.clean_policy_transition_peer_ready(target)
+        );
+        assert_eq!(m.test_exact_export_full_prune_calls, 0);
+
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+        assert_eq!(rejection_metric_total(&m), 2.0);
+        finish_source_refresh(&mut m, src, v4, mode).await;
+        enc.set_profile(3, []);
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+        let envs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(delivered)).collect();
+        assert_eq!(
+            envs.iter()
+                .flat_map(|u| u.announce.iter().map(|r| r.prefix))
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p_r)]
+        );
+        assert_eq!(
+            envs.iter()
+                .flat_map(OutboundRouteUpdate::unicast_withdrawals)
+                .count(),
+            0
+        );
+    }
+
+    let (mut m, _rx, _enc) = eorr_fixture(true, vec![v4], vec![key_r.clone()], None);
+    peer_up(&mut m, backup, 1);
+    send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+    send_unicast(&mut m, backup, vec![make_route(p_r, backup_ip)], vec![]);
+    finish_source_refresh(&mut m, src, v4, 0).await;
+    assert!(m.peer_unexportable[&target].contains(&key_r));
+
+    eorr_retires_all_typed_families(src_ip, src, target, p_r, &key_r);
+}
+
+fn eorr_sweep(m: &mut RibManager, peer: PeerId, fam: (Afi, Safi)) {
+    m.handle_update(RibUpdate::BeginRouteRefresh {
+        peer,
+        session_id: 1,
+        afi: fam.0,
+        safi: fam.1,
+    });
+    m.handle_update(RibUpdate::EndRouteRefresh {
+        peer,
+        session_id: 1,
+        afi: fam.0,
+        safi: fam.1,
+    });
+}
+
+fn typed_family_cases(
+    src_ip: Ipv4Addr,
+    src: PeerId,
+) -> [((Afi, Safi), ExactExportKey, RibUpdate); 6] {
+    let (vpn, fs, labeled, evpn, bgpls, rtc) = (
+        make_vpn_rib_route(src_ip, 41, 1041, 100),
+        make_flowspec_route(src_ip),
+        make_labeled_rib_route(src_ip, 42, 1042, 100),
+        make_evpn_imet(src_ip, 101),
+        make_bgpls_route(src_ip, 0x41, 100),
+        make_rtc_rib_route(src_ip, 43, 100),
+    );
+    let batch = |flowspec_announced, evpn_announced| RibUpdate::RoutesReceived {
+        peer: src,
+        session_id: 1,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced,
+        flowspec_withdrawn: vec![],
+        evpn_announced,
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    };
+    [
+        (
+            (Afi::Ipv4, Safi::MplsVpn),
+            ExactExportKey::Vpn(vpn.key()),
+            RibUpdate::VpnRoutesReceived {
+                peer: src,
+                session_id: 1,
+                announced: vec![vpn],
+                withdrawn: vec![],
+            },
+        ),
+        (
+            (Afi::Ipv4, Safi::FlowSpec),
+            ExactExportKey::FlowSpec(fs.selection_key()),
+            batch(vec![fs], vec![]),
+        ),
+        (
+            (Afi::Ipv4, Safi::LabeledUnicast),
+            ExactExportKey::Labeled(labeled.key()),
+            RibUpdate::LabeledRoutesReceived {
+                peer: src,
+                session_id: 1,
+                announced: vec![labeled],
+                withdrawn: vec![],
+            },
+        ),
+        (
+            (Afi::L2Vpn, Safi::Evpn),
+            ExactExportKey::Evpn(evpn.key()),
+            batch(vec![], vec![evpn]),
+        ),
+        (
+            (Afi::BgpLs, Safi::BgpLs),
+            ExactExportKey::BgpLs(bgpls.key()),
+            RibUpdate::BgpLsRoutesReceived {
+                peer: src,
+                session_id: 1,
+                announced: vec![bgpls],
+                withdrawn: vec![],
+            },
+        ),
+        (
+            (Afi::Ipv4, Safi::RtConstrain),
+            ExactExportKey::Rtc(rtc.key()),
+            RibUpdate::RtcRoutesReceived {
+                peer: src,
+                session_id: 1,
+                announced: vec![rtc],
+                withdrawn: vec![],
+            },
+        ),
+    ]
+}
+
+fn eorr_retires_all_typed_families(
+    src_ip: Ipv4Addr,
+    src: PeerId,
+    target: PeerId,
+    p_r: Ipv4Prefix,
+    key_r: &ExactExportKey,
+) {
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    for (fam, key, update) in typed_family_cases(src_ip, src) {
+        let (mut m, _rx, _enc) =
+            eorr_fixture(true, vec![v4, fam], vec![key_r.clone(), key.clone()], None);
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+        m.handle_update(update);
+        drain_route_chunks(&mut m);
+        assert!(
+            m.peer_unexportable
+                .get(&target)
+                .is_some_and(|s| s.contains(&key) && s.contains(key_r)),
+            "family {fam:?} and unicast rejections must both be recorded before EoRR"
+        );
+        eorr_sweep(&mut m, src, fam);
+        assert!(
+            m.peer_unexportable
+                .get(&target)
+                .is_some_and(|s| !s.contains(&key) && s.contains(key_r)),
+            "family {fam:?} EoRR must retire only its own rejection"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn proofless_dirty_grouped_guard_prevents_spurious_withdrawals_and_clears() {
+    let (v4, src_ip) = ((Afi::Ipv4, Safi::Unicast), Ipv4Addr::new(198, 51, 100, 1));
+    let (src, target) = (peer_v4(src_ip), peer_v4(Ipv4Addr::new(192, 0, 2, 10)));
+    let p_r = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let key_r = ExactExportKey::Unicast(Prefix::V4(p_r), 0);
+    let resync = |m: &mut RibManager, rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        while rx.try_recv().is_ok() {}
+        m.resync_dirty_peers_bounded();
+        std::iter::from_fn(|| rx.try_recv().ok().map(delivered)).collect::<Vec<_>>()
+    };
+
+    for trigger in [0_u8, 1, 2, 3] {
+        let (mut m, mut rx, _enc) = eorr_fixture(false, vec![v4], vec![key_r.clone()], Some(true));
+        match trigger {
+            0 => finish_source_refresh(&mut m, src, v4, 0).await,
+            1 => finish_source_refresh(&mut m, src, v4, 2).await,
+            2 => send_unicast(&mut m, src, vec![], vec![(Prefix::V4(p_r), 0)]),
+            _ => m.handle_update(RibUpdate::PeerDown {
+                peer: src,
+                session_id: 1,
+            }),
+        }
+        assert!(m.peer_unexportable[&target].contains(&key_r));
+        let envs = resync(&mut m, &mut rx);
+        assert!(
+            !envs
+                .iter()
+                .flat_map(OutboundRouteUpdate::unicast_withdrawals)
+                .any(|k| *k == (Prefix::V4(p_r), 0))
+        );
+        assert!(!m.peer_unexportable.contains_key(&target));
+    }
+
+    let (mut m, mut rx, _enc) = eorr_fixture(false, vec![v4], vec![key_r.clone()], Some(false));
+    finish_source_refresh(&mut m, src, v4, 0).await;
+    assert!(!m.peer_unexportable.contains_key(&target));
+    assert_eq!(
+        resync(&mut m, &mut rx)
+            .iter()
+            .flat_map(OutboundRouteUpdate::unicast_withdrawals)
+            .count(),
+        0
+    );
+
+    let (mut m, mut rx, _enc) = eorr_fixture(false, vec![v4], vec![key_r.clone()], Some(true));
+    finish_source_refresh(&mut m, src, v4, 0).await;
+    let old_gid = m.grouped_member_of(target).unwrap();
+    m.handle_update(RibUpdate::PeerSlowState {
+        peer: target,
+        session_id: 7,
+        slow: true,
+    });
+    assert!(m.grouped_member_of(target).is_none() && !m.group_ribs.contains_key(&old_gid));
+    m.prune_exact_export_rejections();
+    assert!(m.peer_unexportable[&target].contains(&key_r));
+    let envs = resync(&mut m, &mut rx);
+    assert!(
+        !envs
+            .iter()
+            .flat_map(OutboundRouteUpdate::unicast_withdrawals)
+            .any(|k| *k == (Prefix::V4(p_r), 0))
+    );
+    assert!(!m.peer_unexportable.contains_key(&target));
+
+    let (mut m, _rx, _enc) = eorr_fixture(false, vec![v4], vec![key_r.clone()], Some(true));
+    finish_source_refresh(&mut m, src, v4, 0).await;
+    m.handle_update(RibUpdate::PeerDown {
+        peer: target,
+        session_id: 7,
+    });
+    assert!(!m.peer_unexportable.contains_key(&target));
+
+    for exportable in [true, false] {
+        let (mut m, mut rx, enc) = eorr_fixture(false, vec![v4], vec![key_r.clone()], Some(true));
+        finish_source_refresh(&mut m, src, v4, 0).await;
+        if exportable {
+            enc.set_profile(3, []);
+        }
+        send_unicast(&mut m, src, vec![make_route(p_r, src_ip)], vec![]);
+        let envs = resync(&mut m, &mut rx);
+        assert_eq!(
+            envs.iter()
+                .flat_map(|u| u.announce.iter().map(|r| r.prefix))
+                .any(|p| p == Prefix::V4(p_r)),
+            exportable
+        );
+        assert_eq!(m.peer_unexportable.contains_key(&target), !exportable);
+        if !exportable {
+            finish_source_refresh(&mut m, src, v4, 0).await;
+            assert!(!m.peer_unexportable.contains_key(&target));
+        }
+    }
+
+    proofless_dirty_grouped_vpn_guard(src_ip, src, target);
+}
+
+fn proofless_dirty_grouped_vpn_guard(src_ip: Ipv4Addr, src: PeerId, target: PeerId) {
+    let vpn_fam = (Afi::Ipv4, Safi::MplsVpn);
+    let vpn_r = make_vpn_rib_route(src_ip, 41, 1041, 100);
+    let vpn_q = make_vpn_rib_route(src_ip, 42, 1042, 100);
+    let vpn_r_key = ExactExportKey::Vpn(vpn_r.key());
+    let vpn_r_nlri = vpn_r.key().nlri_key;
+    let (mut m, mut rx, _enc) = eorr_fixture(false, vec![vpn_fam], vec![vpn_r_key.clone()], None);
+    let out_tx = m.outbound_peers[&target].clone();
+    m.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: src,
+        session_id: 1,
+        announced: vec![vpn_r],
+        withdrawn: vec![],
+    });
+    assert!(m.vpn_grouped_member_of(target).is_some());
+    assert!(m.peer_unexportable[&target].contains(&vpn_r_key));
+    while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+    m.pending_group_admitted.fail_next_allocation_for_test();
+    m.handle_update(RibUpdate::VpnRoutesReceived {
+        peer: src,
+        session_id: 1,
+        announced: vec![vpn_q],
+        withdrawn: vec![],
+    });
+    assert!(!m.pending_group_admitted.contains_key(&target) && m.dirty_peers.contains(&target));
+    eorr_sweep(&mut m, src, vpn_fam);
+    assert!(m.peer_unexportable[&target].contains(&vpn_r_key));
+    while rx.try_recv().is_ok() {}
+    m.resync_dirty_peers_bounded();
+    let envs: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok().map(delivered)).collect();
+    assert!(
+        !envs
+            .iter()
+            .any(|u| u.vpn_withdraw.iter().any(|k| k.nlri_key == vpn_r_nlri))
+    );
+    assert!(!m.peer_unexportable.contains_key(&target));
+}
+
+#[test]
+fn eorr_rejection_retirement_answers_readiness_under_selection_owner() {
+    let (v4, src_ip) = ((Afi::Ipv4, Safi::Unicast), Ipv4Addr::new(198, 51, 100, 1));
+    let src = peer_v4(src_ip);
+    let (mut m, readiness_tx) = super::llgr_promotion::readiness_manager();
+    stable_overlay(&mut m);
+    peer_up(&mut m, src, 1);
+    send_unicast(
+        &mut m,
+        src,
+        (1..=32_u8)
+            .map(|i| make_route(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, i), 32), src_ip))
+            .collect(),
+        vec![],
+    );
+    m.handle_update(RibUpdate::BeginRouteRefresh {
+        peer: src,
+        session_id: 1,
+        afi: v4.0,
+        safi: v4.1,
+    });
+    let counts = super::ingest_readiness::count_answered_readiness(&mut m, readiness_tx, |m| {
+        m.handle_update(RibUpdate::EndRouteRefresh {
+            peer: src,
+            session_id: 1,
+            afi: v4.0,
+            safi: v4.1,
+        });
+    });
+    assert!(
+        counts
+            .get("exact_rejection_retirement")
+            .copied()
+            .unwrap_or(0)
+            > 0,
+        "EoRR rejection retirement must answer readiness under the selection owner: {counts:?}"
+    );
+}
+
+#[test]
+fn rtc_rejection_cleanup_answers_readiness_without_outer_owner() {
+    let src_ip = Ipv4Addr::new(198, 51, 100, 1);
+    let (src, target) = (peer_v4(src_ip), peer_v4(Ipv4Addr::new(192, 0, 2, 10)));
+    let fill_overlay = |m: &mut RibManager, rtc_key: ExactExportKey| {
+        let mut entries: HashSet<_> = (0..128_u8)
+            .map(|i| {
+                ExactExportKey::Unicast(
+                    Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 45, 0, i), 32)),
+                    0,
+                )
+            })
+            .collect();
+        entries.insert(rtc_key);
+        m.peer_unexportable.insert(target, entries);
+    };
+
+    // Withdrawal path (`retire_exact_export_rejections`): with no other RTC
+    // route in any Adj-RIB-In, the unindexed walk visits zero rows, so every
+    // answered probe comes from the overlay cleanup and set retirement.
+    let (mut m, readiness_tx) = super::llgr_promotion::readiness_manager();
+    peer_up(&mut m, src, 1);
+    let r = rtc_rule(src_ip, 1, 0);
+    let r_key = ExactExportKey::Rtc(r.key());
+    m.handle_update(RibUpdate::RtcRoutesReceived {
+        peer: src,
+        session_id: 1,
+        announced: vec![r.clone()],
+        withdrawn: vec![],
+    });
+    fill_overlay(&mut m, r_key.clone());
+    assert!(m.replacement_readiness.is_none());
+    let counts = super::ingest_readiness::count_answered_readiness(&mut m, readiness_tx, |m| {
+        m.handle_update(RibUpdate::RtcRoutesReceived {
+            peer: src,
+            session_id: 1,
+            announced: vec![],
+            withdrawn: vec![r.key()],
+        });
+    });
+    assert!(!m.peer_unexportable[&target].contains(&r_key));
+    assert!(
+        counts
+            .get("exact_rejection_retirement")
+            .copied()
+            .unwrap_or(0)
+            >= 128,
+        "RTC withdrawal overlay cleanup must answer readiness without an outer owner: {counts:?}"
+    );
+
+    // Full prune path (`prune_exact_export_rejections` from `PeerDown`, which
+    // runs outside any readiness section): same zero-row walk, large overlay.
+    let (mut m, readiness_tx) = super::llgr_promotion::readiness_manager();
+    peer_up(&mut m, src, 1);
+    m.handle_update(RibUpdate::RtcRoutesReceived {
+        peer: src,
+        session_id: 1,
+        announced: vec![r.clone()],
+        withdrawn: vec![],
+    });
+    fill_overlay(&mut m, r_key.clone());
+    assert!(m.replacement_readiness.is_none());
+    let counts = super::ingest_readiness::count_answered_readiness(&mut m, readiness_tx, |m| {
+        m.handle_update(RibUpdate::PeerDown {
+            peer: src,
+            session_id: 1,
+        });
+    });
+    assert!(m.peer_unexportable.is_empty());
+    assert!(
+        counts
+            .get("exact_rejection_retirement")
+            .copied()
+            .unwrap_or(0)
+            >= 128,
+        "PeerDown overlay prune with an RTC refusal must answer readiness without an outer owner: {counts:?}"
+    );
+}
+
+fn fs_rule(ip: Ipv4Addr, id: u8, path_id: u32) -> crate::route::FlowSpecRoute {
+    let mut r = make_flowspec_route(ip);
+    r.path_id = path_id;
+    r.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+        rustbgpd_wire::FlowSpecPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 44, id, 0), 24)),
+    )];
+    r
+}
+
+fn rtc_rule(ip: Ipv4Addr, id: u8, path_id: u32) -> crate::route::RtcRibRoute {
+    let mut r = make_rtc_rib_route(ip, u16::from(id), 100);
+    r.path_id = path_id;
+    r
+}
+
+fn send_fs(m: &mut RibManager, peer: PeerId, flowspec_announced: Vec<crate::route::FlowSpecRoute>) {
+    m.handle_update(RibUpdate::RoutesReceived {
+        peer,
+        session_id: 1,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced,
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(m);
+}
+
+fn run_unindexed_partial_eorr(is_rtc: bool, remaining: u8, removed: u8) -> u64 {
+    let (src_ip, backup_ip) = (
+        Ipv4Addr::new(198, 51, 100, 1),
+        Ipv4Addr::new(198, 51, 100, 2),
+    );
+    let (src, backup, target) = (
+        peer_v4(src_ip),
+        peer_v4(backup_ip),
+        peer_v4(Ipv4Addr::new(192, 0, 2, 10)),
+    );
+    let fam = if is_rtc {
+        (Afi::Ipv4, Safi::RtConstrain)
+    } else {
+        (Afi::Ipv4, Safi::FlowSpec)
+    };
+    let mut m = test_manager();
+    peer_up(&mut m, src, 1);
+    peer_up(&mut m, backup, 1);
+    let mut rejected = HashSet::new();
+    let shared_row = 250_u8;
+    let backup_key = if is_rtc {
+        let mut all: Vec<_> = (0..remaining + removed)
+            .map(|id| rtc_rule(src_ip, id, 0))
+            .collect();
+        for r in &all[usize::from(remaining)..] {
+            rejected.insert(ExactExportKey::Rtc(r.key()).nlri_identity());
+        }
+        let keep = all[..usize::from(remaining)].to_vec();
+        let s = rtc_rule(src_ip, shared_row, 0);
+        let key = ExactExportKey::Rtc(s.key()).nlri_identity();
+        rejected.insert(key.clone());
+        all.push(s);
+        let send_rtc = |m: &mut RibManager, peer, announced| {
+            m.handle_update(RibUpdate::RtcRoutesReceived {
+                peer,
+                session_id: 1,
+                announced,
+                withdrawn: vec![],
+            });
+        };
+        send_rtc(&mut m, src, all);
+        send_rtc(&mut m, backup, vec![rtc_rule(backup_ip, shared_row, 7)]);
+        m.peer_unexportable.insert(target, rejected);
+        m.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: src,
+            session_id: 1,
+            afi: fam.0,
+            safi: fam.1,
+        });
+        send_rtc(&mut m, src, keep);
+        key
+    } else {
+        let mut all: Vec<_> = (0..remaining + removed)
+            .map(|id| fs_rule(src_ip, id, 0))
+            .collect();
+        for r in &all[usize::from(remaining)..] {
+            rejected.insert(ExactExportKey::FlowSpec(r.selection_key()));
+        }
+        let keep = all[..usize::from(remaining)].to_vec();
+        let s = fs_rule(src_ip, shared_row, 0);
+        let key = ExactExportKey::FlowSpec(s.selection_key());
+        rejected.insert(key.clone());
+        all.push(s);
+        send_fs(&mut m, src, all);
+        send_fs(&mut m, backup, vec![fs_rule(backup_ip, shared_row, 7)]);
+        m.peer_unexportable.insert(target, rejected);
+        m.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: src,
+            session_id: 1,
+            afi: fam.0,
+            safi: fam.1,
+        });
+        send_fs(&mut m, src, keep);
+        key
+    };
+    m.test_exact_export_liveness_reads = 0;
+    m.handle_update(RibUpdate::EndRouteRefresh {
+        peer: src,
+        session_id: 1,
+        afi: fam.0,
+        safi: fam.1,
+    });
+    assert_eq!(
+        m.peer_unexportable.get(&target),
+        Some(&HashSet::from([backup_key])),
+        "fam={fam:?} k={removed}: only the backup path_id=7 identity must remain"
+    );
+    m.test_exact_export_liveness_reads
+}
+
+#[test]
+fn eorr_unindexed_family_rejection_retirement_walks_remaining_rows_once() {
+    const REMAINING: u8 = 100;
+    for is_rtc in [false, true] {
+        let r8 = run_unindexed_partial_eorr(is_rtc, REMAINING, 8);
+        let r32 = run_unindexed_partial_eorr(is_rtc, REMAINING, 32);
+        let delta = r32.saturating_sub(r8);
+        assert!(
+            delta < u64::from(REMAINING) * 2,
+            "is_rtc={is_rtc}: reads grew by {delta} ({r8} -> {r32}), indicating repeated row walks"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn eorr_unrelated_sweep_performs_zero_exact_export_liveness_reads() {
+    let (v4, src_ip) = ((Afi::Ipv4, Safi::Unicast), Ipv4Addr::new(198, 51, 100, 1));
+    let src = peer_v4(src_ip);
+    for (k, mode) in [(8_u8, 0_u8), (8, 2), (32, 0), (32, 2)] {
+        let mut m = test_manager();
+        stable_overlay(&mut m);
+        peer_up(&mut m, src, 1);
+        send_unicast(
+            &mut m,
+            src,
+            (1..=k)
+                .map(|i| make_route(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, i), 32), src_ip))
+                .collect(),
+            vec![],
+        );
+        m.test_exact_export_full_prune_calls = 0;
+        m.test_exact_export_liveness_reads = 0;
+        finish_source_refresh(&mut m, src, v4, mode).await;
+        assert_eq!(
+            (
+                m.test_exact_export_full_prune_calls,
+                m.test_exact_export_liveness_reads
+            ),
+            (0, 0)
+        );
+    }
+}

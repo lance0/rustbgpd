@@ -318,6 +318,285 @@ fn grouped_helper_drops_rtbh_deleted_behind_a_full_writer_before_the_flap() {
     assert_deleted_exempt_leaves_helper_within_hold(true, true, 182, false);
 }
 
+fn count_withdrawals(
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    rib: &mut PeerRib,
+    target: (Prefix, u32),
+) -> (usize, usize) {
+    let mut withdrawals = 0;
+    let markers = apply_observing(rx, rib, None, |update, _| {
+        withdrawals += update
+            .unicast_withdrawals()
+            .filter(|k| **k == target)
+            .count();
+    });
+    (withdrawals, markers)
+}
+
+fn assert_withheld_and_kept_withdraw_once(
+    manager: &mut RibManager,
+    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+    peer_rib: &mut PeerRib,
+    kept: Ipv4Prefix,
+    withheld: Ipv4Prefix,
+    label: &str,
+) {
+    let observer = peer_v4(OBSERVER);
+    let (kept_key, withheld_key) = ((Prefix::V4(kept), 0), (Prefix::V4(withheld), 0));
+
+    manager.resync_dirty_peers_bounded();
+    apply(rx, peer_rib, Some(kept_key));
+    let carried = &manager.helper_stale_exempt[&observer].keys;
+    assert!(
+        !carried.contains(&kept_key) && carried.contains(&withheld_key),
+        "{label}: carry={carried:?}"
+    );
+
+    delete(manager, withheld);
+    let (mut w_withheld, mut markers) = (0, 0);
+    for _ in 0..4 {
+        manager.resync_dirty_peers_bounded();
+        let (w, m) = count_withdrawals(rx, peer_rib, withheld_key);
+        w_withheld += w;
+        markers += m;
+    }
+    assert!(manager.selection_deferred(FAMILY), "{label}");
+    assert_eq!((w_withheld, markers), (1, 0), "{label}");
+    assert!(!peer_rib.contains_key(&withheld_key), "{label}");
+    assert!(manager.helper_stale_exempt.is_empty(), "{label}");
+
+    // Counterpart: deleting the re-advertised key sends exactly one withdrawal.
+    delete(manager, kept);
+    let (mut w_kept, mut markers_after) = count_withdrawals(rx, peer_rib, kept_key);
+    for _ in 0..4 {
+        manager.resync_dirty_peers_bounded();
+        let (w, m) = count_withdrawals(rx, peer_rib, kept_key);
+        w_kept += w;
+        markers_after += m;
+    }
+    assert_eq!((w_kept, markers_after), (1, 0), "{label}");
+    assert!(!peer_rib.contains_key(&kept_key), "{label}");
+}
+
+#[test]
+fn limited_helper_withdraws_deleted_withheld_rtbh_and_readvertised_once() {
+    use super::outbound_prefix_limits::{apply as apply_limits, limit_config, prepare};
+
+    for grouped in [false, true] {
+        let mut manager = manager_with_dormant_waiter();
+        let _source = connect(&mut manager, SOURCE, 64, false, false);
+        let (_old_tx, mut old_rx, _) = register(&mut manager, 82, grouped, false);
+        let mut peer_rib = PeerRib::new();
+        apply(&mut old_rx, &mut peer_rib, None);
+        let _waiter = connect(&mut manager, WAITER, 64, true, false);
+        assert!(manager.selection_deferred(FAMILY));
+
+        let p1 = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32);
+        let p2 = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32);
+        let (k1, k2) = ((Prefix::V4(p1), 0), (Prefix::V4(p2), 0));
+        inject_rtbh(&mut manager, p1);
+        inject_rtbh(&mut manager, p2);
+        apply(&mut old_rx, &mut peer_rib, None);
+
+        clean_end(&mut manager, 82);
+        drop(old_rx);
+        for stale in peer_rib.values_mut() {
+            *stale = true;
+        }
+        prepare(
+            &mut manager,
+            1,
+            limit_config(&[(peer_v4(OBSERVER), Some(1), None)], &[]),
+        )
+        .unwrap();
+        apply_limits(&mut manager, 1, true).unwrap();
+
+        let (_new_tx, mut new_rx, _) = register(&mut manager, 182, grouped, false);
+        assert_eq!(apply(&mut new_rx, &mut peer_rib, None), 0);
+        assert!(
+            manager
+                .pending_group_admitted
+                .get(&peer_v4(OBSERVER))
+                .is_none()
+        );
+        let (admitted_prefix, withheld_prefix) = match (peer_rib.get(&k1), peer_rib.get(&k2)) {
+            (Some(false), Some(true)) => (p1, p2),
+            (Some(true), Some(false)) => (p2, p1),
+            other => panic!("grouped={grouped}: expected 1 admitted + 1 withheld: {other:?}"),
+        };
+        assert_withheld_and_kept_withdraw_once(
+            &mut manager,
+            &mut new_rx,
+            &mut peer_rib,
+            admitted_prefix,
+            withheld_prefix,
+            &format!("grouped={grouped}"),
+        );
+    }
+}
+
+#[test]
+fn grouped_helper_withdraws_deleted_rtbh_suppressed_by_per_client_rules() {
+    #[derive(Clone, Copy, Debug)]
+    enum Reason {
+        RsControl,
+        Unexportable,
+    }
+    let observer = peer_v4(OBSERVER);
+    let kept = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 10), 32);
+    let withheld = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 11), 32);
+    let (kept_key, withheld_key) = ((Prefix::V4(kept), 0), (Prefix::V4(withheld), 0));
+
+    for reason in [Reason::RsControl, Reason::Unexportable] {
+        let mut manager = manager_with_dormant_waiter();
+        let _source = connect(&mut manager, SOURCE, 64, false, false);
+        let (_old_tx, mut old_rx, _) = if matches!(reason, Reason::RsControl) {
+            register_rs_client(&mut manager, 82, true)
+        } else {
+            register(&mut manager, 82, true, false)
+        };
+        let mut peer_rib = PeerRib::new();
+        apply(&mut old_rx, &mut peer_rib, None);
+        let _waiter = connect(&mut manager, WAITER, 64, true, false);
+        inject_rtbh(&mut manager, kept);
+        inject_rtbh(&mut manager, withheld);
+        apply(&mut old_rx, &mut peer_rib, None);
+        assert_eq!(peer_rib.get(&withheld_key), Some(&false), "{reason:?}");
+
+        clean_end(&mut manager, 82);
+        drop(old_rx);
+        for stale in peer_rib.values_mut() {
+            *stale = true;
+        }
+        match reason {
+            Reason::RsControl => suppress_member_rtbh(&mut manager, withheld),
+            Reason::Unexportable => {
+                let enc = super::exportability::MockExactExportEncoder::accepting(1);
+                enc.set_profile(2, [ExactExportKey::Unicast(Prefix::V4(withheld), 0)]);
+                manager.handle_update(RibUpdate::SetPeerExportEncoder {
+                    peer: observer,
+                    session_id: 182,
+                    encoder: enc,
+                });
+            }
+        }
+        let (_new_tx, mut new_rx, _) = if matches!(reason, Reason::RsControl) {
+            register_rs_client(&mut manager, 182, true)
+        } else {
+            register(&mut manager, 182, true, false)
+        };
+        assert_eq!(apply(&mut new_rx, &mut peer_rib, None), 0, "{reason:?}");
+        assert!(manager.grouped_member_of(observer).is_some(), "{reason:?}");
+        assert!(
+            manager.pending_group_admitted.get(&observer).is_none(),
+            "{reason:?}"
+        );
+        assert_eq!(peer_rib.get(&kept_key), Some(&false), "{reason:?}");
+        assert_eq!(peer_rib.get(&withheld_key), Some(&true), "{reason:?}");
+
+        assert_withheld_and_kept_withdraw_once(
+            &mut manager,
+            &mut new_rx,
+            &mut peer_rib,
+            kept,
+            withheld,
+            &format!("{reason:?}"),
+        );
+    }
+}
+
+#[test]
+fn private_limited_helper_stale_exempt_withdrawals_before_and_after_eor() {
+    use super::outbound_prefix_limits::{apply as apply_limits, limit_config, prepare};
+
+    let mut manager = manager_with_dormant_waiter();
+    let _source = connect(&mut manager, SOURCE, 64, false, false);
+    let (_old_tx, mut old_rx, _) = register(&mut manager, 82, false, false);
+    let mut peer_rib = PeerRib::new();
+    apply(&mut old_rx, &mut peer_rib, None);
+    let _waiter = connect(&mut manager, WAITER, 64, true, false);
+    assert!(manager.selection_deferred(FAMILY));
+
+    let prefixes = [1_u8, 2, 3].map(|h| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, h), 32));
+    for p in prefixes {
+        inject_rtbh(&mut manager, p);
+    }
+    apply(&mut old_rx, &mut peer_rib, None);
+    assert_eq!(peer_rib.len(), 3);
+
+    clean_end(&mut manager, 82);
+    drop(old_rx);
+    for stale in peer_rib.values_mut() {
+        *stale = true;
+    }
+    prepare(
+        &mut manager,
+        1,
+        limit_config(&[(peer_v4(OBSERVER), Some(1), None)], &[]),
+    )
+    .unwrap();
+    apply_limits(&mut manager, 1, true).unwrap();
+
+    let (_new_tx, mut new_rx, _) = register(&mut manager, 182, false, false);
+    let mut markers = apply(&mut new_rx, &mut peer_rib, None);
+    assert_eq!(markers, 0);
+    let admitted = *prefixes
+        .iter()
+        .find(|&&p| peer_rib.get(&(Prefix::V4(p), 0)) == Some(&false))
+        .expect("one route admitted");
+    let withheld: Vec<_> = prefixes
+        .iter()
+        .copied()
+        .filter(|&p| p != admitted)
+        .collect();
+    assert_eq!(withheld.len(), 2);
+    let admitted_key = (Prefix::V4(admitted), 0);
+
+    // Before End-of-RIB: while both withheld routes stay in Loc-RIB, no withdrawal goes out.
+    manager.resync_dirty_peers_bounded();
+    markers += apply(&mut new_rx, &mut peer_rib, Some(admitted_key));
+    assert_eq!(markers, 0);
+    for &w in &withheld {
+        assert_eq!(peer_rib.get(&(Prefix::V4(w), 0)), Some(&true));
+    }
+
+    // Deleting one withheld route inside the hold withdraws it before End-of-RIB.
+    delete(&mut manager, withheld[0]);
+    for _ in 0..4 {
+        manager.resync_dirty_peers_bounded();
+        markers += apply(&mut new_rx, &mut peer_rib, Some(admitted_key));
+    }
+    assert_eq!(markers, 0);
+    assert!(!peer_rib.contains_key(&(Prefix::V4(withheld[0]), 0)));
+    assert_eq!(peer_rib.get(&(Prefix::V4(withheld[1]), 0)), Some(&true));
+
+    // Releasing the hold sends exactly one End-of-RIB, purging the remaining stale route.
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: u64::from(WAITER.octets()[3]),
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    markers += apply(&mut new_rx, &mut peer_rib, Some(admitted_key));
+    for _ in 0..4 {
+        manager.distribute_resync_request();
+        manager.resync_dirty_peers_bounded();
+        markers += apply(&mut new_rx, &mut peer_rib, Some(admitted_key));
+    }
+    let row = manager
+        .outbound_prefix_limit_rows(peer_v4(OBSERVER))
+        .swap_remove(0);
+    assert_eq!(
+        (markers, row.usage, row.limit, row.blocking),
+        (1, 1, Some(1), true)
+    );
+    assert_eq!(
+        peer_rib.into_iter().collect::<Vec<_>>(),
+        [(admitted_key, false)]
+    );
+    assert!(manager.helper_stale_exempt.is_empty());
+}
+
 #[test]
 fn grouped_helper_drops_rtbh_deleted_before_the_new_table_is_admitted() {
     assert_deleted_exempt_leaves_helper_within_hold(true, false, 182, false);
@@ -3555,6 +3834,78 @@ fn oversized_carried_set_retires_chunk_by_chunk() {
     }
     assert_eq!(withdrawn, keys, "every carried key is withdrawn");
     assert_eq!(carried(&manager), 0);
+}
+
+/// A second session ends before a resync tick, having advertised nothing
+/// exempt. The first session's carry must name the second as its ended
+/// session, or that end's own pass spends the withdrawal on the dying
+/// session and the third session never gets it. A blackhole route that
+/// appears afterward and still exists is not withdrawn.
+#[test]
+fn second_session_loss_keeps_the_stale_blackhole_withdrawal_for_the_third() {
+    for grouped in [false, true] {
+        for closed in [false, true] {
+            for gr_end in [true, false] {
+                let case = format!("grouped={grouped} closed={closed} gr_end={gr_end}");
+                let mut manager = manager_with_dormant_waiter();
+                let _source = connect(&mut manager, SOURCE, 64, false, false);
+                let (tx, mut rx, _) = register_rs_client(&mut manager, 82, grouped);
+                let mut rib = PeerRib::new();
+                apply(&mut rx, &mut rib, None);
+                let _waiter = connect(&mut manager, WAITER, 64, true, false);
+                let gone = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 1), 32);
+                let kept = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 2), 32);
+                inject_rtbh(&mut manager, gone);
+                apply(&mut rx, &mut rib, None);
+                let (gone_key, kept_key) = ((Prefix::V4(gone), 0), (Prefix::V4(kept), 0));
+                assert_eq!(rib.len(), 1, "{case}");
+                clean_end(&mut manager, 82);
+                drop((tx, rx));
+                for stale in rib.values_mut() {
+                    *stale = true;
+                }
+                delete(&mut manager, gone);
+
+                // The second session ends before its table is built.
+                let (tx, rx, _) = register_rs_client(&mut manager, 182, grouped);
+                let receiver = if closed {
+                    drop(rx);
+                    None
+                } else {
+                    Some(rx)
+                };
+                if gr_end {
+                    clean_end(&mut manager, 182);
+                } else {
+                    manager.handle_update(RibUpdate::PeerDown {
+                        peer: peer_v4(OBSERVER),
+                        session_id: 182,
+                    });
+                }
+                drop((tx, receiver));
+                inject_rtbh(&mut manager, kept);
+
+                let (_tx, mut rx, _) = register_rs_client(&mut manager, 282, grouped);
+                let mut withdrawn = [0, 0];
+                for _ in 0..4 {
+                    manager.resync_dirty_peers_bounded();
+                    apply_observing(&mut rx, &mut rib, None, |update, _| {
+                        for key in update.unicast_withdrawals() {
+                            withdrawn[0] += usize::from(*key == gone_key);
+                            withdrawn[1] += usize::from(*key == kept_key);
+                        }
+                    });
+                }
+                assert!(manager.selection_deferred(FAMILY), "{case}");
+                assert_eq!(withdrawn, [1, 0], "{case}: withdrawals of [gone, kept]");
+                assert_eq!(
+                    rib.keys().copied().collect::<Vec<_>>(),
+                    [kept_key],
+                    "{case}: only the live blackhole route stays at the helper"
+                );
+            }
+        }
+    }
 }
 
 mod carry_cap;

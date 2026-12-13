@@ -43,15 +43,33 @@ impl Member {
     }
 
     async fn register_with_role(primary: &mpsc::Sender<RibUpdate>, last: u8, rs: bool) -> Self {
+        Self::with_profile(
+            primary,
+            last,
+            rs,
+            false,
+            connected_stream_pair().await,
+            policy(OLD),
+        )
+        .await
+    }
+
+    async fn with_profile(
+        primary: &mpsc::Sender<RibUpdate>,
+        last: u8,
+        rs: bool,
+        enh: bool,
+        (client, socket): (TcpStream, TcpStream),
+        initial: PolicyChain,
+    ) -> Self {
         let (mut session, _) = make_test_session_with_rib(65001, 65002);
         session.rib_tx = primary.clone();
         session.config.route_server_client = rs;
         session.peer_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, last));
-        let (client, socket) = connected_stream_pair().await;
         session.test_install_stream(client);
-        install_test_negotiated_session(&mut session, negotiated_session(65002, false));
+        install_test_negotiated_session(&mut session, negotiated_session(65002, enh));
         session.publish_export_profile();
-        let mut exports = register_export_session(&session, 1, Some(policy(OLD))).await;
+        let mut exports = register_export_session(&session, 1, Some(initial)).await;
         assert_eq!(
             next_export(&mut exports).await.end_of_rib,
             [(Afi::Ipv4, Safi::Unicast)]
@@ -69,6 +87,7 @@ impl Member {
         }
         // Same FIFO and writer as the data. The marker makes an extra frame
         // visible and terminates even a completely empty phase.
+        assert_eq!(self.session.pending_outbound_teardown_cause, None);
         self.session.enqueue_bulk(&Message::Keepalive).unwrap();
         let mut delta = Delta::default();
         loop {
@@ -76,7 +95,25 @@ impl Member {
                 Message::Keepalive => return delta,
                 Message::Update(update) => {
                     let parsed = update.parse(true, false, &[]).unwrap();
-                    assert!(!parsed.announced.is_empty() || !parsed.withdrawn.is_empty());
+                    let mut mp = false;
+                    for attr in &parsed.attributes {
+                        if let PathAttribute::MpReachNlri(reach) = attr {
+                            for row in &reach.announced {
+                                let Prefix::V4(prefix) = row.prefix else {
+                                    panic!("expected IPv4")
+                                };
+                                assert_eq!(row.path_id, 0);
+                                assert!(
+                                    delta
+                                        .announce
+                                        .insert(prefix, parsed.attributes.clone())
+                                        .is_none()
+                                );
+                                mp = true;
+                            }
+                        }
+                    }
+                    assert!(mp || !parsed.announced.is_empty() || !parsed.withdrawn.is_empty());
                     for route in parsed.withdrawn {
                         assert_eq!(route.path_id, 0);
                         assert!(delta.withdraw.insert(route.prefix), "duplicate withdrawal");

@@ -450,14 +450,7 @@ fn refused_cold_batch_replies_without_displacing_founder_or_prepared_destination
     }
 }
 
-fn replay_republished_writer_after_retirement(manager: &mut RibManager) {
-    for _ in 0..32 {
-        if !manager.optional_destination_retirement_active() {
-            break;
-        }
-        manager.advance_optional_destination_retirement();
-    }
-    assert!(!manager.optional_destination_retirement_active());
+fn replay_republished_writer(manager: &mut RibManager) {
     assert!(manager.try_recv_primary().is_none());
     let writer = manager.take_first_group_deferred_intent().unwrap();
     assert!(matches!(
@@ -496,6 +489,7 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
     install_destination(&mut manager, peers[2], &target);
     manager.first_group_build_min_routes = 1;
     let _founder = join_overlap_founder(&mut manager, 1);
+    let founder_gid = manager.first_group_build.as_ref().unwrap().gid;
     let (reply, mut original) = oneshot::channel();
     primary
         .try_send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
@@ -554,7 +548,8 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
     assert_eq!(manager.first_group_deferred_intents.len(), 8);
     assert_eq!(original.try_recv(), Err(Empty));
     manager.advance_first_group_build();
-    assert!(manager.optional_destination_retirement_active());
+    assert!(!manager.optional_destination_retirement_active());
+    assert!(manager.first_group_replay_due());
     assert_eq!(manager.first_group_deferred_intents.len(), 9);
     assert_eq!(original.try_recv(), Err(Empty));
     assert!(
@@ -572,8 +567,9 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
             reply,
         })
         .unwrap();
-    replay_republished_writer_after_retirement(&mut manager);
+    replay_republished_writer(&mut manager);
     original.try_recv().unwrap().unwrap();
+    assert!(manager.group_ribs.contains_key(&founder_gid));
     for (policy, response) in &mut younger {
         while receivers[3].try_recv().map(delivered).is_ok() {}
         assert_eq!(response.try_recv(), Err(Empty));
@@ -587,6 +583,66 @@ async fn republished_founder_writer_precedes_eight_retained_policy_requests() {
     assert!(manager.drain_ready_updates().await);
     assert_eq!(fresh.try_recv().unwrap(), Ok(()));
     assert!(manager.export_policy_for(peers[3]).is_none());
+}
+
+// The founder builds the plain table. Removing the community policy has
+// to advertise the new attributes, but never rebuild that table.
+fn reload_reusing_founders_table(wait_for_founder: bool) {
+    use crate::manager::{GROUP_TABLE_BUILD_ROW, slice_timing};
+
+    let (mut manager, members, mut receivers) = direct_clean_transition_manager(2, 1, None);
+    manager.first_group_build_min_routes = 1;
+    let _founder = join_overlap_founder(&mut manager, 1);
+    let destination = manager.first_group_build.as_ref().unwrap().gid;
+    if !wait_for_founder {
+        while manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+        }
+        assert!(manager.group_ribs.contains_key(&destination));
+        assert!(manager.first_group_slot_available());
+    }
+    let rows = || {
+        slice_timing::checkpoints()
+            .get(GROUP_TABLE_BUILD_ROW)
+            .copied()
+            .unwrap_or(0)
+    };
+    let before = rows();
+    let mut reply = replace_exports(&mut manager, &members, None);
+    if wait_for_founder {
+        assert!(manager.first_group_pending_writer().is_some());
+        while manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+        }
+    }
+    assert_eq!(reply.try_recv().unwrap(), Ok(vec![]));
+    assert_eq!(rows() - before, 0, "synchronous destination build rows");
+    for (peer, rx) in members.into_iter().zip(&mut receivers) {
+        assert_eq!(manager.grouped_member_of(peer), Some(destination));
+        let update = delivered(rx.try_recv().unwrap());
+        assert_eq!(update.announce.len(), 1);
+        let route = &update.announce[0];
+        assert_eq!(
+            route.prefix,
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 0, 0), 24))
+        );
+        assert_eq!(route.communities(), &[] as &[u32]);
+    }
+    crate::manager::tests::assert_paced_fallbacks_where(
+        &manager.metrics,
+        |job| job == "reload_build",
+        &[],
+    );
+}
+
+#[test]
+fn reload_reusing_a_published_table_has_no_build_fallback() {
+    reload_reusing_founders_table(false);
+}
+
+#[test]
+fn reload_waiting_for_the_founders_table_has_no_build_fallback() {
+    reload_reusing_founders_table(true);
 }
 
 #[tokio::test]

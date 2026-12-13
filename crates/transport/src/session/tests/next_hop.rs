@@ -5842,7 +5842,7 @@ async fn unspecified_or_link_local_only_next_hop_stays_invalid_outside_scoped_pa
     }
 }
 
-async fn connected_ipv6_stream_pair() -> (TcpStream, TcpStream) {
+pub(super) async fn connected_ipv6_stream_pair() -> (TcpStream, TcpStream) {
     let listener = TcpListener::bind("[::1]:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let (client, server) = tokio::join!(TcpStream::connect(addr), listener.accept());

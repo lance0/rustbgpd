@@ -1,4 +1,4 @@
-use super::super::initial_member_replay::PacedFallbackCause;
+use super::super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::{
     AdjRibOut, ExactExportKey, FastMap, GroupMembership, GroupRibOut, HashSet, PolicyChain,
     RegroupBaseline, RibManager, VpnRibRouteKey,
@@ -1151,6 +1151,15 @@ impl RibManager {
         #[cfg(test)]
         let _work = crate::manager::slice_timing::GroupBuildWork::start();
         if !self.group_ribs.contains_key(&gid) {
+            // Count the first synchronous build, not reuse of a founder's
+            // table, a deferred cohort, or every destination in a batch.
+            if let Some(cause) = self
+                .authoritative_source_batch
+                .as_mut()
+                .and_then(|batch| batch.reload_fallback.take())
+            {
+                self.note_paced_fallback(PacedJob::ReloadBuild, cause, peer);
+            }
             #[cfg(test)]
             if let Some(observer) = &self.replacement_readiness_test_hook {
                 observer(if self.group_ribs.is_empty() {

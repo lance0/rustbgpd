@@ -3589,12 +3589,14 @@ fn lifecycle_rejection_prune_reads_follow_the_overlay_not_the_table() {
     );
 }
 
-/// Every lifecycle sweep still removes a rejection whose route is gone and
-/// keeps one whose route is live.
+/// Every whole-overlay lifecycle prune sweep removes a rejection whose route is
+/// gone and keeps one whose route is live. (Enhanced Route Refresh window
+/// expiry uses targeted retirement of its own swept keys instead of a whole-
+/// overlay prune; see `exact_export_lifecycle`.)
 #[test]
 fn lifecycle_sweeps_prune_dead_rejections_and_keep_live_ones() {
     type Event = fn(&mut RibManager, PeerId);
-    let events: [(&str, Event); 6] = [
+    let events: [(&str, Event); 5] = [
         ("end-of-rib", |manager, peer| {
             overlay_end_of_rib(manager, peer, 7);
         }),
@@ -3614,9 +3616,6 @@ fn lifecycle_sweeps_prune_dead_rejections_and_keep_live_ones() {
         }),
         ("llgr family expiry", |manager, peer| {
             manager.sweep_llgr_stale(peer, &[]);
-        }),
-        ("refresh window expiry", |manager, _| {
-            manager.expire_refresh_windows(tokio::time::Instant::now());
         }),
     ];
     let mut wrong = Vec::new();

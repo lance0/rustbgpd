@@ -783,3 +783,28 @@ async fn retirement_chunk_start_requires_at_most_one_parked_head_before_and_afte
         assert_eq!(permit.unfinished(), 0);
     }
 }
+
+// Combined admission is a retirement-only rule. An ordinary drain keeps its
+// one-message-per-unit seam: admitting a route batch must leave its chunk to
+// the next unit even when that chunk is already the only queued work.
+#[tokio::test(start_paused = true)]
+async fn ordinary_drain_starts_no_chunk_on_admission() {
+    let (mut manager, _peers, _receivers) = rs_fixture(2, 8);
+    assert!(manager.transition_source_retiring().is_none());
+    assert!(manager.pending_route_batches.is_empty());
+    let (tx, rx) = mpsc::channel(4);
+    manager.rx = rx;
+    let rows = (40..57).map(|i| source_route(i, 200, false)).collect();
+    let (key, permit) = send_metered_answer(&tx, rows, false);
+    tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
+    assert!(manager.drain_primary_unit(false));
+    assert_eq!(
+        permit.unfinished(),
+        17,
+        "the admission must not consume its own chunk"
+    );
+    assert!(manager.loc_rib.get(&key).is_none());
+    assert!(manager.drain_primary_unit(false));
+    assert_eq!(permit.unfinished(), 0);
+    assert!(manager.loc_rib.get(&key).is_some());
+}

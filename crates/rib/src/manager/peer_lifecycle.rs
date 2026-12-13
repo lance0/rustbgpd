@@ -1422,7 +1422,9 @@ impl RibManager {
         let Some(ended) = self.outbound_peers.get(&peer).map(mpsc::Sender::downgrade) else {
             return;
         };
-        if !keys.is_empty() {
+        // An earlier session's carry also moves to this session when it
+        // advertised no exempt route, so its end does not spend the carry.
+        if !keys.is_empty() || self.helper_stale_exempt.contains_key(&peer) {
             let carried =
                 self.helper_stale_exempt
                     .entry(peer)
@@ -1535,9 +1537,10 @@ impl RibManager {
         Some(match self.grouped_member_of(peer) {
             Some(gid) => self.pending_group_admitted.get(&peer).map_or_else(
                 || {
-                    self.group_ribs
-                        .get(&gid)
-                        .is_some_and(|group| group.adv_entry(peer, &prefix, path_id).is_some())
+                    self.group_ribs.get(&gid).is_some_and(|group| {
+                        self.grouped_member_unicast_entry(group, peer, &prefix, path_id)
+                            .is_some()
+                    })
                 },
                 |admitted| admitted.contains(&ExactExportKey::Unicast(prefix, path_id)),
             ),
