@@ -158,6 +158,7 @@ mod unnumbered {
         pub(super) async fn restore_interface_only_policies(
             &mut self,
             _: Vec<rustbgpd_api::peer_types::ResolvedPeerPolicy>,
+            _: super::OperatorReadAdmission,
         ) -> bool {
             true
         }

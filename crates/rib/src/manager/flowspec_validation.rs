@@ -1510,7 +1510,7 @@ mod tests {
         use rustbgpd_wire::{FlowSpecComponent, NumericMatch};
 
         let (mut manager, _tx, flow, _cover) = fixture();
-        manager.flowspec_validation = ValidationState::default();
+        *manager.flowspec_validation = ValidationState::default();
         let port = |value| {
             FlowSpecComponent::DestinationPort(vec![NumericMatch {
                 end_of_list: true,
@@ -1566,7 +1566,7 @@ mod tests {
     #[test]
     fn flowspec_validation_off_preserves_selection_without_unicast_cover() {
         let (mut manager, _tx, flow, cover) = fixture();
-        manager.flowspec_validation = ValidationState::default();
+        *manager.flowspec_validation = ValidationState::default();
         manager.loc_rib.recompute(cover.prefix, std::iter::empty());
         manager.recompute_and_distribute_flowspec(&HashSet::from([flow.selection_key()]));
         assert!(selected(&manager, &flow));

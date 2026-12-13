@@ -202,7 +202,9 @@ impl PeerManager {
         // add_peer_with_admin_state above, so a disabled changed peer never
         // transiently starts before being disabled again.
         for (addr, (_was_enabled, gshut_enabled)) in preserved_runtime_state {
-            if !gshut_enabled {
+            // A failed replacement already recorded the removal. There is
+            // no session to restore, and the removal is still authoritative.
+            if !gshut_enabled || !self.peers.contains_key(&addr) {
                 continue;
             }
             let label = addr.to_string();
