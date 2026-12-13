@@ -981,7 +981,10 @@ mod tests {
             (bridge, vlan): HostKey,
             mac: MacAddress,
         ) -> Result<Option<NeighbourMessage>, DataplaneError> {
-            assert_eq!(bridge, BRIDGE);
+            assert!(
+                bridge == BRIDGE || bridge == BRIDGE + 1,
+                "unexpected bridge {bridge}"
+            );
             tokio::time::sleep(self.lookup_time).await;
             if self.lookup_fails {
                 return Err(DataplaneError::Other("no answer".to_owned()));
@@ -2320,6 +2323,30 @@ mod tests {
             };
             assert_eq!(changes, expected, "{instance:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn mac_on_a_foreign_bridge_with_the_same_vni_is_not_learned() {
+        const FOREIGN: u32 = BRIDGE + 1;
+        let mut cache = cache();
+        let mut foreign = cache.bridges["br100"].clone();
+        foreign.ifindex = FOREIGN;
+        foreign.ce_port_ifindexes = vec![FOREIGN + 1];
+        cache.bridges.insert("br-foreign".to_string(), foreign);
+        cache.bridge_port_to_vni.insert(FOREIGN + 1, 100);
+        cache
+            .configured_mac_bridges
+            .insert(100, "br100".to_string());
+        cache.rebuild_local_mac_vlan_attribution();
+        let kernel = FakeKernel::new(vec![row(PORT, 1), row(FOREIGN + 1, 2)]);
+        let changes = compare_in(Arc::new(Mutex::new(Arc::new(cache))), kernel, &[])
+            .await
+            .unwrap();
+        assert_eq!(
+            changes,
+            vec![learned(1, PORT)],
+            "only the configured bridge's port counts"
+        );
     }
 
     /// Without a configured bridge, every bridge with the VNI can hold its

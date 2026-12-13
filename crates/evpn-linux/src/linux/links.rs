@@ -180,6 +180,10 @@ pub(crate) struct LinkCache {
     /// `None` for a VLAN-aware one, where a VLAN interface does. A VNI
     /// without a configured bridge has no entry, and any bridge counts.
     pub(crate) ip_bridges: HashMap<u32, Option<String>>,
+    /// Bridge configured for a VNI, kept for local-MAC attribution even when
+    /// the instance is VLAN-aware. A VNI without a configured bridge has no
+    /// entry, and any bridge counts.
+    pub(crate) configured_mac_bridges: HashMap<u32, String>,
     /// VLAN-aware non-VXLAN bridge-port attribution:
     /// `(port_ifindex, bridge_vlan) -> VNI`. Populated only from
     /// configured `bridge_vlan` instances whose observed topology has
@@ -588,18 +592,7 @@ impl LinkCache {
         {
             return vlan.and_then(|vid| self.bridge_port_vlan_to_vni.get(&(ifindex, vid)).copied());
         }
-        let vni = *self.bridge_port_to_vni.get(&ifindex)?;
-        let Some(configured) = self.ip_bridges.get(&vni) else {
-            return Some(vni);
-        };
-        let (name, _) = self
-            .bridges
-            .iter()
-            .find(|(_, bridge)| bridge.ce_port_ifindexes.contains(&ifindex))?;
-        configured
-            .as_deref()
-            .is_none_or(|bridge| bridge == name.as_str())
-            .then_some(vni)
+        self.bridge_port_to_vni.get(&ifindex).copied()
     }
 
     /// Devices `(optional_bridge_name, ifindex)` holding `AF_INET`/`AF_INET6`
@@ -647,6 +640,7 @@ impl LinkCache {
             && self.vxlan_ports_requiring_vlan_attribution
                 == other.vxlan_ports_requiring_vlan_attribution
             && self.ip_neighbour_vlan_upper_to_vni == other.ip_neighbour_vlan_upper_to_vni
+            && self.configured_mac_bridges == other.configured_mac_bridges
             && self.ip_neighbour_bridges() == other.ip_neighbour_bridges()
     }
 
@@ -658,10 +652,14 @@ impl LinkCache {
     pub(crate) fn bind_local_mac_vlan_attribution(&mut self, instances: &EvpnInstanceTable) {
         self.local_mac_vlan_bindings.clear();
         self.ip_bridges.clear();
+        self.configured_mac_bridges.clear();
         for inst in instances.iter() {
-            if inst.bridge.is_some() {
-                let own = inst.bridge.clone().filter(|_| inst.bridge_vlan.is_none());
-                self.ip_bridges.insert(inst.id.as_u32(), own);
+            if let Some(bridge) = &inst.bridge {
+                let own = bridge.clone();
+                self.ip_bridges
+                    .insert(inst.id.as_u32(), inst.bridge_vlan.is_none().then_some(own));
+                self.configured_mac_bridges
+                    .insert(inst.id.as_u32(), bridge.clone());
             }
             let (Some(bridge), Some(bridge_vlan)) = (&inst.bridge, inst.bridge_vlan) else {
                 continue;
@@ -734,15 +732,34 @@ impl LinkCache {
         self.local_mac_vlan_bindings
             .clone_from(&previous.local_mac_vlan_bindings);
         self.ip_bridges.clone_from(&previous.ip_bridges);
+        self.configured_mac_bridges
+            .clone_from(&previous.configured_mac_bridges);
         self.rebuild_local_mac_vlan_attribution();
     }
 
-    fn rebuild_local_mac_vlan_attribution(&mut self) {
+    pub(super) fn rebuild_local_mac_vlan_attribution(&mut self) {
         let mut bridge_port_vlan_to_vni = HashMap::new();
         let mut vxlan_port_vlan_to_vni = HashMap::new();
         let mut ip_neighbour_vlan_upper_to_vni = HashMap::new();
         let mut bridge_ports_requiring_vlan_attribution = HashSet::new();
         let mut vxlan_ports_requiring_vlan_attribution = HashSet::new();
+        let mut configured_ports = HashMap::new();
+        for (name, bridge) in &self.bridges {
+            let Some(vxlan) = &bridge.vxlan else {
+                continue;
+            };
+            if self
+                .configured_mac_bridges
+                .get(&vxlan.vni)
+                .is_some_and(|configured| configured != name)
+            {
+                continue;
+            }
+            for port in &bridge.ce_port_ifindexes {
+                configured_ports.insert(*port, vxlan.vni);
+            }
+        }
+        self.bridge_port_to_vni = configured_ports;
         for ((bridge_name, vlan), vni) in &self.local_mac_vlan_bindings {
             let Some(bridge) = self.bridges.get(bridge_name) else {
                 continue;
@@ -1258,6 +1275,7 @@ fn finish_link_dump(state: LinkDumpState, vlan_inventory_error: Option<String>) 
         bridge_port_to_vni,
         local_mac_vlan_bindings: HashMap::new(),
         ip_bridges: HashMap::new(),
+        configured_mac_bridges: HashMap::new(),
         bridge_port_vlan_to_vni: HashMap::new(),
         bridge_ports_requiring_vlan_attribution: HashSet::new(),
         vlan_upper_links,
