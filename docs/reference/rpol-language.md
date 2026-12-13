@@ -1176,12 +1176,19 @@ and evaluation enforce the following bounds:
   test's `expect chain`) adds the members' bounds. A chain composed
   without these checks fails a route closed above 255
   (`prepend-limit-exceeded`).
-- **Runtime fuel.** Every evaluation starts with `MAX_EVAL_COST` fuel,
-  decremented at loop iteration steps and for the staged community
-  entries that work traverses: a community scan pays one step per staged
-  addition and removal of its kind, and merging a community action into
-  the staged modifications pays one step per staged entry of the opposite
-  operation it checks for cancellation. Staged entries have no
+- **Runtime fuel and chain static loop budget.** Every evaluation starts
+  with `MAX_EVAL_COST` (1,000,000) fuel shared across the whole chain,
+  decremented by one at each entered loop iteration and for the staged
+  community entries that work traverses: a community scan pays one step per
+  staged addition and removal of its kind, and merging a community action
+  into the staged modifications pays one step per staged entry of the
+  opposite operation it checks for cancellation. Chain attachment (and a
+  test's `expect chain`) sums each member's static loop iterations over
+  named `asn-set`s — counting one per entered iteration, multiplying nested
+  named-set loops, and counting loops inside `apply` targets per call site
+  — and rejects chains whose cumulative static iterations exceed
+  `MAX_EVAL_COST` before installation (loops over route attributes are
+  data-dependent and are left to runtime fuel). Staged entries also have no
   compile-time bound — loops stage one per iteration and chain members
   carry them forward — so this is the work the compile-time bound cannot
   pre-pay. Other straight-line code is pre-paid, so a chain with no loops

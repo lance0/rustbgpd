@@ -283,6 +283,10 @@ pub(super) struct Lowerer<'a> {
     /// lowering, keyed by the statement's address in the source tree: a
     /// caller's own bound is computed right after its body lowers its calls.
     call_prepends: HashMap<usize, u64>,
+    /// Each `apply` statement's callee static named-set loop iterations in
+    /// its latest lowering, keyed by the statement's address in the source
+    /// tree.
+    call_loop_iterations: HashMap<usize, u64>,
 }
 
 /// The interned set data of one source file: every defined
@@ -417,6 +421,7 @@ impl<'a> Lowerer<'a> {
             typed_frames: Vec::new(),
             slot_base: 0,
             call_prepends: HashMap::new(),
+            call_loop_iterations: HashMap::new(),
         };
         for (index, def) in file.prefix_sets.iter().enumerate() {
             let id = SetId(u32::try_from(index).expect("fits u32"));
@@ -686,6 +691,20 @@ impl<'a> Lowerer<'a> {
                 &|count| u64::from(resolve_u32(count, env)),
                 &|call| {
                     self.call_prepends
+                        .get(&std::ptr::from_ref(call).addr())
+                        .copied()
+                        .unwrap_or(0)
+                },
+            ),
+            static_loop_iterations: policy_static_loop_iterations(
+                def,
+                &|name| {
+                    self.asn_set_ids
+                        .get(name)
+                        .map_or(0, |id| self.asn_sets[id.0 as usize].asns().len() as u64)
+                },
+                &|call| {
+                    self.call_loop_iterations
                         .get(&std::ptr::from_ref(call).addr())
                         .copied()
                         .unwrap_or(0)
@@ -1356,6 +1375,10 @@ impl<'a> Lowerer<'a> {
         let callee = self.lower_policy(def, &args, store);
         self.call_prepends
             .insert(std::ptr::from_ref(call).addr(), callee.prepend_bound);
+        self.call_loop_iterations.insert(
+            std::ptr::from_ref(call).addr(),
+            callee.static_loop_iterations,
+        );
         self.slot_base = outer_base;
         lets.reset(scope);
 
@@ -2557,4 +2580,83 @@ fn or_of(mut children: Vec<MatchExpr>) -> MatchExpr {
         1 => children.pop().expect("len checked"),
         _ => MatchExpr::Or(children),
     }
+}
+
+/// Static loop-iteration fuel steps along any single path through `stmts`,
+/// counting named `asn-set` loops in the exact unit the runtime charges
+/// (`1` per entered iteration, nested named-set loops multiplying as
+/// `iters * (1 + inner)`, `apply` calls adding per call site, and `if`/`else`
+/// branches taking the maximum). Loops over route attributes are
+/// data-dependent and contribute zero.
+fn static_loop_walk(
+    stmts: &[Stmt],
+    mut running: u64,
+    set_len: &dyn Fn(&str) -> u64,
+    call: &dyn Fn(&super::ast::CallStmt) -> u64,
+) -> (Option<u64>, u64) {
+    let mut peak = running;
+    for stmt in stmts {
+        match stmt {
+            Stmt::Action(
+                ActionStmt::Accept(_)
+                | ActionStmt::Reject(_)
+                | ActionStmt::Break(_)
+                | ActionStmt::Continue(_),
+            ) => return (None, peak.max(running)),
+            Stmt::Action(_) => {}
+            Stmt::Call(call_stmt) => {
+                running = running.saturating_add(call(call_stmt));
+                peak = peak.max(running);
+            }
+            Stmt::If(if_stmt) => {
+                let mut max_fallthrough = if_stmt.else_body.is_none().then_some(running);
+                let bodies = if_stmt
+                    .branches
+                    .iter()
+                    .map(|branch| &branch.body)
+                    .chain(if_stmt.else_body.iter().map(|body| &body.body));
+                for body in bodies {
+                    let (after, branch_peak) = static_loop_walk(body, running, set_len, call);
+                    peak = peak.max(branch_peak);
+                    if let Some(after) = after {
+                        max_fallthrough = Some(max_fallthrough.map_or(after, |m| m.max(after)));
+                    }
+                }
+                let Some(next) = max_fallthrough else {
+                    return (None, peak);
+                };
+                running = next;
+            }
+            Stmt::For(for_stmt) => {
+                if let ForSource::Set(name) = &for_stmt.source {
+                    let iters = set_len(&name.node);
+                    let (body_after, body_peak) =
+                        static_loop_walk(&for_stmt.body, 0, set_len, call);
+                    let per_iter = 1u64.saturating_add(body_peak.max(body_after.unwrap_or(0)));
+                    running = running.saturating_add(iters.saturating_mul(per_iter));
+                    peak = peak.max(running);
+                }
+            }
+        }
+    }
+    (Some(running), peak.max(running))
+}
+
+/// Largest total of static named-set loop iterations along any path through
+/// `def`, matching the runtime fuel charge of one step per entered iteration.
+fn policy_static_loop_iterations(
+    def: &PolicyDef,
+    set_len: &dyn Fn(&str) -> u64,
+    call: &dyn Fn(&super::ast::CallStmt) -> u64,
+) -> u64 {
+    let (mut running, mut bound) = (0u64, 0u64);
+    for term in &def.terms {
+        let (after, peak) = static_loop_walk(&term.stmts, running, set_len, call);
+        bound = bound.max(peak);
+        let Some(next) = after else {
+            break;
+        };
+        running = next;
+    }
+    bound.max(running)
 }

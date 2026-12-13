@@ -1328,3 +1328,98 @@ fn chain_node_budget_rejects_named_chains_no_neighbor_inherits() {
         assert!(error.contains("MAX_CHAIN_NODES"), "{error}");
     }
 }
+
+#[test]
+fn chain_static_loop_fuel_rejects_four_members_and_permits_three() {
+    use rustbgpd_policy::{PolicyAction, RouteContext};
+    use std::fmt::Write as _;
+
+    let mut source = String::from("asn-set deny_asns { 65501 }\nasn-set s { ");
+    for asn in 1..=4096u32 {
+        if asn > 1 {
+            source.push_str(", ");
+        }
+        write!(source, "{asn}").unwrap();
+    }
+    source.push_str(" }\npolicy p {\n");
+    for i in 0..81 {
+        writeln!(
+            source,
+            "  term t{i} {{ for a in s {{ if a in deny_asns {{ reject }} }} }}"
+        )
+        .unwrap();
+    }
+    source.push_str("}\npolicy q(tag: u32) {\n  term tag { set local-pref tag }\n");
+    for i in 0..81 {
+        writeln!(
+            source,
+            "  term t{i} {{ for a in s {{ if a in deny_asns {{ reject }} }} }}"
+        )
+        .unwrap();
+    }
+    source.push_str("}\n");
+
+    let dir = rpol_config_dir(&source, "\"p\", \"p\", \"p\"");
+    let config = load_dir(&dir).unwrap();
+    // Control: 3 * 81 * 4096 = 995,328 static loop iterations <= MAX_EVAL_COST.
+    config.validate().unwrap();
+    let (import, _) = config
+        .effective_policy_chains_for_neighbor(&config.neighbors[0])
+        .unwrap();
+    let chain = import.expect("three-member import chain");
+    let ctx = RouteContext {
+        origin_asn: Some(65500),
+        ..route_server_test_context(
+            route_server_test_prefix("192.0.2.0/24"),
+            rustbgpd_wire::RpkiValidation::NotFound,
+            rustbgpd_wire::AspaValidation::Unknown,
+        )
+    };
+    assert_eq!(chain.evaluate(&ctx).action, PolicyAction::Permit);
+
+    let assert_over_fuel = |err: ConfigError, label: &str| {
+        assert!(
+            matches!(err, ConfigError::PolicyChainTooLarge { .. }),
+            "expected PolicyChainTooLarge for {label}, got {err:?}"
+        );
+        assert!(err.to_string().contains("MAX_EVAL_COST"), "{label}: {err}");
+    };
+
+    // Four members: 4 * 81 * 4096 = 1,327,104 > MAX_EVAL_COST -> PolicyChainTooLarge.
+    let mut four = config.clone();
+    four.neighbors[0].import_policy_chain = vec!["p".to_string(); 4];
+    assert_over_fuel(four.validate().unwrap_err(), "neighbor chain");
+
+    // Parameterized policy chain: 4 * q(...) also exceeds MAX_EVAL_COST.
+    let mut param = config.clone();
+    param.neighbors[0].import_policy_chain = ["q(1)", "q(2)", "q(3)", "q(4)"]
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    assert_over_fuel(param.validate().unwrap_err(), "parameterized chain");
+
+    // Global chain inherited by a neighbor: 4 * p exceeds MAX_EVAL_COST.
+    let mut global = config.clone();
+    global.policy.import_chain = vec!["p".to_string(); 4];
+    global.neighbors[0].import_policy_chain.clear();
+    assert_over_fuel(global.validate().unwrap_err(), "global chain");
+
+    // Peer-group chain (including dynamic neighbor inheritance): 4 * p fails.
+    let mut group_cfg = config.clone();
+    let mut group: PeerGroupConfig = toml::from_str("").unwrap();
+    group.export_policy_chain = vec!["p".to_string(); 4];
+    group_cfg.peer_groups.insert("heavy".to_string(), group);
+    assert_over_fuel(group_cfg.validate().unwrap_err(), "peer-group chain");
+
+    // Policy admin API mutation (`SetGlobalImportChain`) goes through the same budget.
+    let mut api_cfg = config;
+    let err = crate::policy_admin::apply_config_event(
+        &mut api_cfg,
+        &rustbgpd_api::peer_types::ConfigEvent::SetGlobalImportChain {
+            policy_names: vec!["p".to_string(); 4],
+            ack: None,
+        },
+    )
+    .unwrap_err();
+    assert_over_fuel(err, "SetGlobalImportChain");
+}
