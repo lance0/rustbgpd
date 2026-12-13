@@ -997,8 +997,19 @@ each retains its 100 ms bound, including RIB admission and reply. Missing
 inputs are omitted and output remains nonblocking, with existing drop counts.
 
 Readiness retains its live actor checks and existing transaction seams.
-Operator deadlines, complete-result requirements, and the clean transition's
-atomic commit remain unchanged. The [paired native rollback receipt](../perf/artifacts/rib-summary-rollback-2026-09-12/README.md)
+Operator deadlines and complete-result requirements remain unchanged.
+A queued peer departure, Route Refresh or End-of-RIB can split a prepared
+grouped export-policy change once. This applies to SIGHUP, gRPC policy edits,
+policy-only peer-group edits and config transactions, including
+`rbgp config rollback N`. Reads between commits can see clients on different
+policies. Restoring prior policies after a failed, aborted or unconfirmed
+change does not pause for these events.
+If the remaining clients can no longer move together, or their preparation
+times out, the daemon applies their policies through the ordinary batched
+path. It does not repeat the first part. If that fallback fails or the RIB
+does not acknowledge the second commit, the daemon restores the whole
+group's prior policies or enters recovery if it cannot confirm the restore.
+The [paired native rollback receipt](../perf/artifacts/rib-summary-rollback-2026-09-12/README.md)
 records successful baseline and candidate reads, including candidate calls
 inside restore. It does not establish a baseline deadline failure. For
 release-level operating evidence, see the [flagship soak receipts](../soaks/README.md#historical-receipts).
@@ -2951,7 +2962,7 @@ name it.
 | `bgp_rib_policy_transition_in_progress` | Whether the RIB actor owns an atomic export-policy transition (`1` = in progress). Mutations remain fenced until the transition is terminal; general RIB queries are served from the pre-commit state between the pre-commit polls and wait only through the commit batches, while the dedicated core-readiness lane remains responsive throughout |
 | `bgp_rib_policy_transition_last_duration_milliseconds` | Monotonic elapsed duration of the most recently completed atomic export-policy transition; retained across idle periods for post-event diagnosis |
 | `bgp_rib_policy_transition_actor_poll_duration_seconds{poll_kind}` | Duration of each real RIB actor transition poll. Bounded `poll_kind` values are `bounded` (chunked phase work), `prefix_snapshot` (destination and inventory setup polls), `finalize` (pre-commit validation), and `commit` (`CommitMembers` batches, at most eight members flushed per poll, with retries for affected peers in the terminal batch) |
-| `bgp_rib_policy_transition_total{outcome}` | Terminal actor-owned policy transitions. `committed` means the atomic cohort transition committed; `fallback_handoff` means uncommitted cleanup succeeded and authoritative per-peer apply is required; `fallback_cleanup_error` means that cleanup failed. Empty, rejected, missing, in-progress, abandoned, continued, pre-ownership, and synthetic actor-exit paths do not increment it. `BgpPolicyTransitionFallback` fires when either fallback outcome increased in the last 15 minutes |
+| `bgp_rib_policy_transition_total{outcome}` | Terminal actor-owned policy transitions. `committed` counts each part that commits, not reloads. A group that pauses for a peer event and commits the remaining clients together counts twice. `fallback_handoff` means uncommitted cleanup succeeded and authoritative per-peer apply is required; `fallback_cleanup_error` means that cleanup failed. Empty, rejected, missing, in-progress, abandoned, continued, pre-ownership, and synthetic actor-exit paths do not increment it. `BgpPolicyTransitionFallback` fires when either fallback outcome increased in the last 15 minutes |
 | `bgp_readiness_probe_failures_total{reason}` | Failed `/readyz` probes, one per `503` response, by the closed `reason` set described under [HTTP probes](#http-probes): `deadline`, `peer_manager_unavailable`, `peer_manager_timeout`, `rib_unavailable`, `rib_timeout`, `rib_stalled`, `daemon_unavailable`. All seven series are exported at 0 from startup |
 | `bgp_management_server_crashes_total{server}` | Unexpected exits and failed starts of a management server. The daemon restarts the server in place unless it is shutting down. `server` is `metrics` (the `/metrics`, `/readyz` and `/livez` HTTP server, see [Metrics/readiness server exits unexpectedly](#metricsreadiness-server-exits-unexpectedly)) or `grpc` (the gRPC server with all its listeners, see [gRPC server dies unexpectedly](#grpc-server-dies-unexpectedly)). Both series are exported at 0 from startup. The metrics server reports its own crashes, so that increase is visible only after it is back; while it is down the signal is the failed scrape. `BgpManagementServerCrashed` fires on any increase |
 | `bgp_rib_stalled` | 1 while the daemon's latest sample of the RIB actor (every 5 seconds, 5-second deadline, independent of `/readyz` requests) got a stalled readiness answer: a readiness owner has run for 30 seconds or more. 0 after a ready answer and at startup. A sample that gets no answer leaves the value unchanged; silence is covered by `bgp_systemd_watchdog_pings_skipped_total`. The gauge is always exported but sampled only when the telemetry listener is configured and startup completed; without a sampler it stays 0. `BgpReadinessRibStalled` fires when it reads 1 on every evaluation for ten minutes |

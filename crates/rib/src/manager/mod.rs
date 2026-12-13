@@ -9182,10 +9182,12 @@ impl RibManager {
                         };
                         manager.finish_policy_transition_observability(transition, member_count, done.elapsed());
                         let batch = done.source_batch;
-                        let outcome = if deferred.is_empty() {
+                        let outcome = if let Some((first, exemplar)) = done.yielded() {
+                            crate::update::ExportPolicyCohortOutcome::Yielded { first, exemplar }
+                        } else if deferred.is_empty() {
                             crate::update::ExportPolicyCohortOutcome::Committed
                         } else {
-                            let prepared_batch = done.preparation.filter(|id| shared == 0
+                            let prepared_batch = done.preparation.map(crate::update::CohortPreparation::id).filter(|id| shared == 0
                                 && manager.prepared_clean_batch == Some(*id)
                                 && manager.completed_memberless_optional().is_some());
                             crate::update::ExportPolicyCohortOutcome::CommittedExcept { peers: deferred, prepared_batch }

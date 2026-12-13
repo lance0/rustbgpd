@@ -16,6 +16,30 @@ fn context() -> PolicySnapshotContext {
     }
 }
 
+#[tokio::test]
+async fn resume_without_a_batch_id_hands_the_suffix_back_before_prepare() {
+    // Exercise exhaustion without changing the process-wide ID allocator.
+    let mut manager = crate::peer_manager::tests::test_peer_manager();
+    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    manager.rib_tx = tx;
+    let peer = PeerId::from_ipv4(std::net::Ipv4Addr::new(192, 0, 2, 1));
+    let suffix = [PeerExportPolicyReplacement {
+        peer,
+        export_policy: None,
+        original_registration: None,
+    }];
+    assert_eq!(
+        manager
+            .resume_export_cohort(&suffix, peer, None, &mut context(), false)
+            .await,
+        Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply)
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+}
+
 impl PeerManager {
     /// Compensate a successful forward walk's actual priors after the client
     /// independently observed its candidate chain. No induced failure.

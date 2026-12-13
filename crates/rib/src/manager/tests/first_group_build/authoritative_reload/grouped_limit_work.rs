@@ -756,7 +756,8 @@ async fn deferred_clean_terminal(
     fleet
         .manager
         .handle_update(RibUpdate::ReplacePeerExportPolicies {
-            preparation: std::num::NonZeroU64::new(preparation),
+            preparation: std::num::NonZeroU64::new(preparation)
+                .map(crate::update::CohortPreparation::Initial),
             replacements: replacements(&peers, target),
             reply,
         });

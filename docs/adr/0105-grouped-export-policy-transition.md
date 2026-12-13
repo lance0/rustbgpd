@@ -1229,3 +1229,32 @@ without reinstalling session policy. A partial commit sends only deferred
 members to the paced walk. A missing commit reply is not a handoff: the
 manager restores all captured priors. This amendment does not promote
 additional pairs during restore or change the RIB's eligibility checks.
+
+### Amendment: one ordered interruption of member commit
+
+A forward change includes SIGHUP, a gRPC policy edit, a policy-only peer-group
+edit or a config transaction. `rbgp config rollback N` applies a history
+revision as a new change and retains its own priors.
+
+The barrier rule above still prevents a departure, Route Refresh or End-of-RIB
+from running against a sealed inventory. Instead, if one heads the FIFO after
+an install and at least two members remain, a prepared forward commit can end
+at the next poll boundary. The RIB releases unsent reservations, settles the
+installed members and sends both groups their owed changes before replying.
+It never sends the original inventory to a later mover: a departure may have
+withdrawn a row or selected a different source.
+
+The peer manager retains every original prior while the event runs in FIFO
+order. It prepares the suffix from a member other than the departing one and
+submits it once, without repeating session changes. One surviving registered
+member can use this fresh proof. An initial request still requires two.
+The two commits are visible separately. If the second preparation fails
+or expires, or the RIB refuses the retry before moving
+anyone, the authoritative walk applies only the unsent suffix. The manager
+releases the second preparation by ID. A lost retry commit reply leaves the
+suffix's state unknown. That loss or a failed authoritative walk triggers
+compensation for both parts under the original owner.
+Restoring prior policies after a failed, aborted or unconfirmed change keeps
+the original fence. So do a second event, a closed or guarded seam and a
+cohort with deferred members. The change gives no scheduling guarantee
+to timers, general reads or later reloads.
