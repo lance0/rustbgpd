@@ -846,6 +846,140 @@ fn eorr_rejection_retirement_answers_readiness_under_selection_owner() {
     );
 }
 
+fn fs_rule(ip: Ipv4Addr, id: u8, path_id: u32) -> crate::route::FlowSpecRoute {
+    let mut r = make_flowspec_route(ip);
+    r.path_id = path_id;
+    r.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+        rustbgpd_wire::FlowSpecPrefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 44, id, 0), 24)),
+    )];
+    r
+}
+
+fn rtc_rule(ip: Ipv4Addr, id: u8, path_id: u32) -> crate::route::RtcRibRoute {
+    let mut r = make_rtc_rib_route(ip, u16::from(id), 100);
+    r.path_id = path_id;
+    r
+}
+
+fn send_fs(m: &mut RibManager, peer: PeerId, flowspec_announced: Vec<crate::route::FlowSpecRoute>) {
+    m.handle_update(RibUpdate::RoutesReceived {
+        peer,
+        session_id: 1,
+        announced: vec![],
+        withdrawn: vec![],
+        flowspec_announced,
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(m);
+}
+
+fn run_unindexed_partial_eorr(is_rtc: bool, remaining: u8, removed: u8) -> u64 {
+    let (src_ip, backup_ip) = (
+        Ipv4Addr::new(198, 51, 100, 1),
+        Ipv4Addr::new(198, 51, 100, 2),
+    );
+    let (src, backup, target) = (
+        peer_v4(src_ip),
+        peer_v4(backup_ip),
+        peer_v4(Ipv4Addr::new(192, 0, 2, 10)),
+    );
+    let fam = if is_rtc {
+        (Afi::Ipv4, Safi::RtConstrain)
+    } else {
+        (Afi::Ipv4, Safi::FlowSpec)
+    };
+    let mut m = test_manager();
+    peer_up(&mut m, src, 1);
+    peer_up(&mut m, backup, 1);
+    let mut rejected = HashSet::new();
+    let shared_row = 250_u8;
+    let backup_key = if is_rtc {
+        let mut all: Vec<_> = (0..remaining + removed)
+            .map(|id| rtc_rule(src_ip, id, 0))
+            .collect();
+        for r in &all[usize::from(remaining)..] {
+            rejected.insert(ExactExportKey::Rtc(r.key()).nlri_identity());
+        }
+        let keep = all[..usize::from(remaining)].to_vec();
+        let s = rtc_rule(src_ip, shared_row, 0);
+        let key = ExactExportKey::Rtc(s.key()).nlri_identity();
+        rejected.insert(key.clone());
+        all.push(s);
+        let send_rtc = |m: &mut RibManager, peer, announced| {
+            m.handle_update(RibUpdate::RtcRoutesReceived {
+                peer,
+                session_id: 1,
+                announced,
+                withdrawn: vec![],
+            });
+        };
+        send_rtc(&mut m, src, all);
+        send_rtc(&mut m, backup, vec![rtc_rule(backup_ip, shared_row, 7)]);
+        m.peer_unexportable.insert(target, rejected);
+        m.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: src,
+            session_id: 1,
+            afi: fam.0,
+            safi: fam.1,
+        });
+        send_rtc(&mut m, src, keep);
+        key
+    } else {
+        let mut all: Vec<_> = (0..remaining + removed)
+            .map(|id| fs_rule(src_ip, id, 0))
+            .collect();
+        for r in &all[usize::from(remaining)..] {
+            rejected.insert(ExactExportKey::FlowSpec(r.selection_key()));
+        }
+        let keep = all[..usize::from(remaining)].to_vec();
+        let s = fs_rule(src_ip, shared_row, 0);
+        let key = ExactExportKey::FlowSpec(s.selection_key());
+        rejected.insert(key.clone());
+        all.push(s);
+        send_fs(&mut m, src, all);
+        send_fs(&mut m, backup, vec![fs_rule(backup_ip, shared_row, 7)]);
+        m.peer_unexportable.insert(target, rejected);
+        m.handle_update(RibUpdate::BeginRouteRefresh {
+            peer: src,
+            session_id: 1,
+            afi: fam.0,
+            safi: fam.1,
+        });
+        send_fs(&mut m, src, keep);
+        key
+    };
+    m.test_exact_export_liveness_reads = 0;
+    m.handle_update(RibUpdate::EndRouteRefresh {
+        peer: src,
+        session_id: 1,
+        afi: fam.0,
+        safi: fam.1,
+    });
+    assert_eq!(
+        m.peer_unexportable.get(&target),
+        Some(&HashSet::from([backup_key])),
+        "fam={fam:?} k={removed}: only the backup path_id=7 identity must remain"
+    );
+    m.test_exact_export_liveness_reads
+}
+
+#[test]
+fn eorr_unindexed_family_rejection_retirement_walks_remaining_rows_once() {
+    const REMAINING: u8 = 100;
+    for is_rtc in [false, true] {
+        let r8 = run_unindexed_partial_eorr(is_rtc, REMAINING, 8);
+        let r32 = run_unindexed_partial_eorr(is_rtc, REMAINING, 32);
+        let delta = r32.saturating_sub(r8);
+        assert!(
+            delta < u64::from(REMAINING) * 2,
+            "is_rtc={is_rtc}: reads grew by {delta} ({r8} -> {r32}), indicating repeated row walks"
+        );
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn eorr_unrelated_sweep_performs_zero_exact_export_liveness_reads() {
     let (v4, src_ip) = ((Afi::Ipv4, Safi::Unicast), Ipv4Addr::new(198, 51, 100, 1));
