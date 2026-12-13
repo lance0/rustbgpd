@@ -4,6 +4,7 @@ use std::future::{Future, poll_fn};
 
 use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE;
+use crate::manager::tests::update_groups::community_chain;
 
 const RS_ASN: u32 = 65_000;
 const PAGES: u16 = 4;
@@ -447,6 +448,106 @@ fn a_waiting_founders_group_retires_when_it_leaves() {
         "the unclaimed table stayed"
     );
     assert!(!manager.optional_destination_retirement_active());
+}
+
+// Both cold founders publish before a replay slot frees. The second
+// departure removes the last waiter while the first table is retiring.
+#[test]
+fn unclaimed_founders_retire_in_pages_even_with_steady_input() {
+    for parked_joiner in [false, true] {
+        let Published {
+            mut manager,
+            tx: _tx,
+            ..
+        } = published();
+        let _parked = fill_replay_slots(&mut manager);
+        let groups = manager.group_ribs.len();
+        let _first = client(&mut manager, 100, 1 << 12, None, &DUAL);
+        let _second = shaped_client(&mut manager, 101, 1 << 12, None, &DUAL, true);
+        let _other = parked_joiner.then(|| rs_client(&mut manager, 102, 1 << 12));
+        settle(&mut manager);
+        assert_eq!(manager.group_ribs.len(), groups + 2);
+        for n in [100, 101] {
+            manager.handle_update(RibUpdate::PeerDown {
+                peer: receiver(n),
+                session_id: 1,
+            });
+            settle(&mut manager);
+            assert!(manager.optional_destination_retirement_active());
+        }
+        assert_eq!(
+            manager.pending_initial_registrations.len(),
+            usize::from(parked_joiner)
+        );
+        let mut search = 0;
+        let mut retired = 0;
+        for _ in 0..256 {
+            if manager.optional_destination_retirement_active() {
+                let work = manager.advance_optional_destination_retirement();
+                assert!(work <= REGISTRATION_PAGE_SIZE);
+                retired += work;
+            } else if manager.registration_runnable() {
+                manager.advance_busy_first_group(&mut search);
+            } else {
+                break;
+            }
+        }
+        assert_eq!(manager.group_ribs.len(), groups);
+        assert!(retired >= 2 * ROWS);
+        assert!(!manager.optional_destination_retirement_active());
+        assert!(!manager.registration_runnable());
+    }
+}
+
+/// While input stays queued only busy turns run, and they leave the departed
+/// client's entry in the queue. They still find the table it left unused.
+#[test]
+fn an_unclaimed_founders_group_retires_on_busy_turns_alone() {
+    for (parked_joiner, leaves) in [(false, true), (true, true), (false, false), (true, false)] {
+        let Published {
+            mut manager,
+            tx: _tx,
+            ..
+        } = published();
+        let _parked = fill_replay_slots(&mut manager);
+        let _founder = client(&mut manager, 100, 1 << 12, None, &DUAL);
+        let _other = parked_joiner.then(|| rs_client(&mut manager, 102, 1 << 12));
+        settle(&mut manager);
+        let peer = receiver(100);
+        let gid = manager.pending_replay_rows(peer).1.expect("published");
+        let mut search = 0;
+        let mut busy_turns = |manager: &mut RibManager| {
+            for _ in 0..64 {
+                if manager.optional_destination_retirement_active() {
+                    manager.advance_optional_destination_retirement();
+                } else if manager.registration_runnable() || manager.first_group_build.is_some() {
+                    manager.advance_busy_first_group(&mut search);
+                }
+            }
+        };
+        busy_turns(&mut manager);
+        assert!(manager.group_ribs.contains_key(&gid), "retired a claim");
+        manager.handle_update(if leaves {
+            RibUpdate::PeerDown {
+                peer,
+                session_id: 1,
+            }
+        } else {
+            RibUpdate::SetPeerSessionExportPolicy {
+                peer,
+                session_id: 1,
+                export_policy: Some(community_chain(77)),
+            }
+        });
+        busy_turns(&mut manager);
+        assert!(
+            !manager.group_ribs.contains_key(&gid),
+            "joiner {parked_joiner} leaves {leaves}: the unused table stayed"
+        );
+        settle(&mut manager);
+        assert!(!manager.registration_runnable());
+        assert_eq!(manager.pending_replay_rows(peer).1.is_some(), !leaves);
+    }
 }
 
 /// With every replay slot held, register client `n` and advance until it
