@@ -4958,18 +4958,6 @@ impl RibManager {
             rpki_adj_rib_in_post,
         });
     }
-    pub(super) fn handle_query_neighbor_policy_stats(
-        &mut self,
-        peer: PeerId,
-        reply: tokio::sync::oneshot::Sender<NeighborPolicyStats>,
-    ) {
-        let stats = self
-            .export_policy_counters
-            .get(&peer)
-            .map(crate::update::ExportPolicyCounters::snapshot)
-            .unwrap_or_default();
-        let _ = reply.send(stats);
-    }
     /// Answer `NeighborService`'s aggregate read in one actor turn.  Keep this
     /// adjacent to the individual count/counter handlers so their semantics
     /// cannot drift: the aggregate is deliberately their one-turn projection,
