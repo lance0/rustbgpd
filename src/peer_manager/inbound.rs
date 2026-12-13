@@ -1595,33 +1595,28 @@ impl PeerManager {
         peer_key: &PeerKey,
         retirement: PrimaryRetirement,
     ) -> bool {
-        let Some(session_id) = self
-            .peers
-            .get(peer_key)
-            .map(super::peer_table::ManagedPeer::session_id)
-        else {
+        let Some(primary) = self.peers.get(peer_key) else {
             return false;
         };
+        let session_id = primary.session_id();
+        let commands = primary.handle().commands_sender();
         // Its teardown notifications belong to a retiring session, as they
         // would after the handle swap.
         self.retiring_sessions.insert(session_id, peer_key.clone());
-        let Some(handle) = self
-            .peers
-            .get(peer_key)
-            .map(super::peer_table::ManagedPeer::handle)
-        else {
-            return false;
-        };
         let retired = match retirement {
             PrimaryRetirement::CollisionDump => {
-                handle
-                    .collision_dump_unless_established_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT)
-                    .await
+                self.await_session_sweep(PeerHandle::collision_dump_unless_established_with(
+                    commands,
+                    PEER_LIFECYCLE_COMMAND_TIMEOUT,
+                ))
+                .await
             }
             PrimaryRetirement::GracefulRestart => {
-                handle
-                    .close_for_graceful_restart_timeout(PEER_LIFECYCLE_COMMAND_TIMEOUT)
-                    .await
+                self.await_session_sweep(PeerHandle::close_for_graceful_restart_with(
+                    commands,
+                    PEER_LIFECYCLE_COMMAND_TIMEOUT,
+                ))
+                .await
             }
         };
         match retired {

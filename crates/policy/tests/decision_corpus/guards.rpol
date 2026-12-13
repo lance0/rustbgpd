@@ -179,3 +179,19 @@ test any-kind-neither {
     route { prefix 192.0.2.0/24; communities [65000:0] }
     expect any-kind-twins == accept with without local-pref
 }
+
+asn-set edges { 64500 }
+policy path-fields {
+    term edge { if route.as-path.first in edges && route.as-path.unique-len == 2 { accept } }
+    term rest { reject }
+}
+
+test repeated-first-hop {
+    route { as-path "64500 64500 64501" }
+    expect path-fields == accept
+}
+
+test no-first-hop {
+    route { as-path "{64500} 64501" }
+    expect path-fields == reject
+}

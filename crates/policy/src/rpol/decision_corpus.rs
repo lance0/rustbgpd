@@ -844,6 +844,8 @@ const CONSTRUCTS: &[&str] = &[
     "ast.field.route.any-community",
     "ast.field.route.as-path",
     "ast.field.route.as-path.len",
+    "ast.field.route.as-path.first",
+    "ast.field.route.as-path.unique-len",
     "ast.field.route.communities.len",
     "ast.field.route.large-communities.len",
     "ast.field.route.ext-communities.len",
@@ -961,6 +963,7 @@ const CONSTRUCTS: &[&str] = &[
     "ir.guard.origin-as-eq",
     "ir.guard.origin-as-ne",
     "ir.guard.origin-as-in-set",
+    "ir.guard.as-path-in-set",
     "ir.guard.peer-as-in-set",
     "ir.guard.local-pref",
     "ir.guard.med",
@@ -1330,6 +1333,10 @@ fn ast_field(path: &FieldPath, seen: &mut Seen) {
         Field::AnyCommunity => "ast.field.route.any-community",
         Field::AsPath => "ast.field.route.as-path",
         Field::AsPathLen => "ast.field.route.as-path.len",
+        Field::PathScalar(crate::ir::AsPathField::First) => "ast.field.route.as-path.first",
+        Field::PathScalar(crate::ir::AsPathField::UniqueLen) => {
+            "ast.field.route.as-path.unique-len"
+        }
         Field::CommunitiesLen => "ast.field.route.communities.len",
         Field::LargeCommunitiesLen => "ast.field.route.large-communities.len",
         Field::ExtCommunitiesLen => "ast.field.route.ext-communities.len",
@@ -1776,6 +1783,7 @@ fn ir_guard(expr: &MatchExpr, seen: &mut std::collections::BTreeSet<&'static str
         MatchExpr::OriginAsEq(_) => "ir.guard.origin-as-eq",
         MatchExpr::OriginAsNe(_) => "ir.guard.origin-as-ne",
         MatchExpr::OriginAsInSet(_) => "ir.guard.origin-as-in-set",
+        MatchExpr::AsPathInSet(..) => "ir.guard.as-path-in-set",
         MatchExpr::PeerAsInSet(_) => "ir.guard.peer-as-in-set",
         MatchExpr::LocalPref(_) => "ir.guard.local-pref",
         MatchExpr::Med(_) => "ir.guard.med",

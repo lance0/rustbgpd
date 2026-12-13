@@ -826,8 +826,10 @@ impl PeerManager {
         Ok(plan)
     }
 
+    // Only the readiness pump needs mutable access. Each read-only planner
+    // hands its session senders to a preflight with no manager access.
     pub(super) async fn preflight_tcp_ao_rotation(
-        &self,
+        &mut self,
         generation: TcpAoRotationGeneration,
         operation: TcpAoRotationOperation,
         listener_keys: &[TcpAoListenerKey],
@@ -837,22 +839,27 @@ impl PeerManager {
     ) -> Result<(), String> {
         match operation {
             TcpAoRotationOperation::AddOnly => {
-                self.preflight_tcp_ao_add_only(generation, listener_keys, static_keyrings)
+                let plan =
+                    self.build_tcp_ao_add_only_plan(generation, listener_keys, static_keyrings)?;
+                self.await_session_sweep(Self::preflight_tcp_ao_add_only(plan))
                     .await
             }
             TcpAoRotationOperation::Selection => {
-                self.preflight_tcp_ao_selection(generation, listener_keys, static_keyrings)
+                let plan =
+                    self.build_tcp_ao_selection_plan(generation, listener_keys, static_keyrings)?;
+                self.await_session_sweep(Self::preflight_tcp_ao_selection(plan))
                     .await
             }
             TcpAoRotationOperation::Delete => {
-                self.preflight_tcp_ao_delete(
+                let plan = self.build_tcp_ao_deletion_plan(
                     generation,
                     current_listener_keys,
                     listener_keys,
                     current_static_keyrings,
                     static_keyrings,
-                )
-                .await
+                )?;
+                self.await_session_sweep(Self::preflight_tcp_ao_delete(plan))
+                    .await
             }
         }
     }
@@ -888,13 +895,7 @@ impl PeerManager {
         }
     }
 
-    async fn preflight_tcp_ao_add_only(
-        &self,
-        generation: TcpAoRotationGeneration,
-        listener_keys: &[TcpAoListenerKey],
-        static_keyrings: &[(PeerKey, TcpAoKeyring)],
-    ) -> Result<(), String> {
-        let plan = self.build_tcp_ao_add_only_plan(generation, listener_keys, static_keyrings)?;
+    async fn preflight_tcp_ao_add_only(plan: SessionApplyPlan) -> Result<(), String> {
         for (_, desired, sessions) in plan {
             for commands in sessions {
                 preflight_session(commands, desired.clone()).await?;
@@ -992,7 +993,10 @@ impl PeerManager {
         for (peer, desired, sessions) in plan {
             let mut error = None;
             for commands in &sessions {
-                if let Err(failure) = apply_to_session(commands.clone(), desired.clone()).await {
+                if let Err(failure) = self
+                    .await_session_sweep(apply_to_session(commands.clone(), desired.clone()))
+                    .await
+                {
                     error = Some(failure);
                     break;
                 }
@@ -1000,8 +1004,11 @@ impl PeerManager {
             if let Some(failure) = error {
                 let mut error = failure.message;
                 if failure.mutation_may_have_started {
-                    let reset_failures =
-                        reset_sessions_after_failed_mutation(&sessions, generation).await;
+                    let reset_failures = self
+                        .await_session_sweep(reset_sessions_after_failed_mutation(
+                            &sessions, generation,
+                        ))
+                        .await;
                     if !reset_failures.is_empty() {
                         error = format!(
                             "{error}; fail-closed sibling reset was incomplete: {}",
@@ -1083,21 +1090,7 @@ impl PeerManager {
         Ok(())
     }
 
-    async fn preflight_tcp_ao_delete(
-        &self,
-        generation: TcpAoRotationGeneration,
-        current_listener_keys: &[TcpAoListenerKey],
-        desired_listener_keys: &[TcpAoListenerKey],
-        current_static_keyrings: &[(PeerKey, TcpAoKeyring)],
-        desired_static_keyrings: &[(PeerKey, TcpAoKeyring)],
-    ) -> Result<(), String> {
-        let plan = self.build_tcp_ao_deletion_plan(
-            generation,
-            current_listener_keys,
-            desired_listener_keys,
-            current_static_keyrings,
-            desired_static_keyrings,
-        )?;
+    async fn preflight_tcp_ao_delete(plan: SessionDeletionPlan) -> Result<(), String> {
         let mut preflights = Vec::new();
         for entry in &plan {
             for commands in &entry.sessions {
@@ -1189,7 +1182,7 @@ impl PeerManager {
                 });
             }
         }
-        let results = join_all(applies).await;
+        let results = self.await_session_sweep(join_all(applies)).await;
         if let Some((peer, detail)) = results.iter().find_map(|(peer, _, result)| {
             result
                 .as_ref()
@@ -1204,7 +1197,9 @@ impl PeerManager {
             });
             let mut reset_failures = Vec::new();
             if mutation_may_have_started {
-                reset_failures = reset_affected_deletion_cohort(&plan, generation).await;
+                reset_failures = self
+                    .await_session_sweep(reset_affected_deletion_cohort(&plan, generation))
+                    .await;
                 if !reset_failures.is_empty() {
                     self.abort_affected_deletion_cohort(&plan);
                 }
@@ -1258,13 +1253,7 @@ impl PeerManager {
         Ok(())
     }
 
-    async fn preflight_tcp_ao_selection(
-        &self,
-        generation: TcpAoRotationGeneration,
-        listener_keys: &[TcpAoListenerKey],
-        static_keyrings: &[(PeerKey, TcpAoKeyring)],
-    ) -> Result<(), String> {
-        let plan = self.build_tcp_ao_selection_plan(generation, listener_keys, static_keyrings)?;
+    async fn preflight_tcp_ao_selection(plan: SessionSelectionPlan) -> Result<(), String> {
         let mut preflights = Vec::new();
         for entry in plan.iter().filter(|entry| entry.selection_changed) {
             for commands in &entry.sessions {
@@ -1381,7 +1370,7 @@ impl PeerManager {
                     .push(async move { (peer, apply_selection_session(commands, desired).await) });
             }
         }
-        let apply_results = join_all(applies).await;
+        let apply_results = self.await_session_sweep(join_all(applies)).await;
         if let Some((peer, failure)) = apply_results
             .iter()
             .find_map(|(peer, result)| result.as_ref().err().map(|error| (peer, error)))
@@ -1396,7 +1385,9 @@ impl PeerManager {
             });
             let mut reset_failures = Vec::new();
             if mutation_may_have_started {
-                reset_failures = reset_affected_selection_cohort(&plan, generation).await;
+                reset_failures = self
+                    .await_session_sweep(reset_affected_selection_cohort(&plan, generation))
+                    .await;
                 if !reset_failures.is_empty() {
                     self.abort_affected_selection_cohort(&plan);
                 }
@@ -1428,7 +1419,7 @@ impl PeerManager {
                 });
             }
         }
-        let observation_results = join_all(observations).await;
+        let observation_results = self.await_session_sweep(join_all(observations)).await;
         if let Some((peer, error)) = observation_results.iter().find_map(|(peer, result)| {
             result
                 .as_ref()
@@ -1441,7 +1432,9 @@ impl PeerManager {
             // discarded before publishing SelectionFailed. If any session
             // cannot acknowledge the reset, abort all cohort tasks so no
             // potentially mutated stream remains reusable.
-            let reset_failures = reset_affected_selection_cohort(&plan, generation).await;
+            let reset_failures = self
+                .await_session_sweep(reset_affected_selection_cohort(&plan, generation))
+                .await;
             if !reset_failures.is_empty() {
                 self.abort_affected_selection_cohort(&plan);
             }
@@ -1503,7 +1496,7 @@ impl PeerManager {
                     .push(async move { (peer, commit_selection_session(commands, desired).await) });
             }
         }
-        for (peer, result) in join_all(commits).await {
+        for (peer, result) in self.await_session_sweep(join_all(commits)).await {
             if let Err(error) = result {
                 let error =
                     format!("TCP-AO selection metadata commit failed for {peer:?}: {error}");
@@ -2085,6 +2078,73 @@ mod tests {
         }
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn serves_readiness_during_second_peer_compensation() {
+        use crate::peer_manager::PeerManagerReadinessQuery;
+        use std::time::Duration;
+
+        let (ready, rx) = mpsc::channel(1);
+        let mut manager =
+            crate::peer_manager::tests::test_peer_manager().with_readiness_queries(rx);
+        let generation = TcpAoRotationGeneration::STARTUP.next().unwrap();
+        let old = TcpAoKeyring(vec![key(1, 11)]);
+        let new = TcpAoKeyring(vec![key(1, 11), key(2, 12)]);
+        let first = install_rotation_peer(
+            &mut manager,
+            "192.0.2.1".parse().unwrap(),
+            1,
+            rotation_peer_handle(Ok(())),
+            old.clone(),
+        );
+        let (tx, mut commands) = mpsc::channel(2);
+        let second = install_rotation_peer(
+            &mut manager,
+            "192.0.2.2".parse().unwrap(),
+            2,
+            PeerHandle::from_parts(tx, tokio::spawn(std::future::pending())),
+            old,
+        );
+        let desired = [(first.clone(), new.clone()), (second.clone(), new)];
+        let session = async {
+            let Some(PeerCommand::ApplyTcpAoAddOnly { reply, .. }) = commands.recv().await else {
+                panic!("expected apply");
+            };
+            reply
+                .send(Err(PeerCommandError::TcpAoMutationFailed(
+                    "second apply".into(),
+                )))
+                .unwrap();
+            let Some(PeerCommand::ResetTcpAoAfterFailedMutation { reply, .. }) =
+                commands.recv().await
+            else {
+                panic!("expected compensation");
+            };
+            let (ping, response) = oneshot::channel();
+            ready
+                .try_send(PeerManagerReadinessQuery::Ping { reply: ping })
+                .unwrap();
+            tokio::time::timeout(Duration::from_millis(200), response)
+                .await
+                .expect("readiness must not wait for the reset acknowledgement")
+                .unwrap();
+            reply.send(()).unwrap();
+        };
+        let (result, ()) = tokio::join!(
+            manager.apply_tcp_ao_add_only(generation, &[], &desired),
+            session
+        );
+        let error = result.unwrap_err();
+        assert!(
+            error.contains("second apply") && !error.contains("incomplete"),
+            "{error}"
+        );
+        assert_eq!(manager.peers[&first].tcp_ao_rotation.applied, generation);
+        assert_eq!(
+            manager.peers[&second].tcp_ao_rotation.applied,
+            TcpAoRotationGeneration::STARTUP
+        );
+    }
+
     #[tokio::test]
     async fn later_peer_failure_preserves_earlier_peer_applied_generation() {
         let old = TcpAoRotationGeneration::STARTUP;
@@ -2226,7 +2286,14 @@ mod tests {
         ];
 
         manager
-            .preflight_tcp_ao_selection(generation, &listener_keys, &static_keyrings)
+            .preflight_tcp_ao_rotation(
+                generation,
+                TcpAoRotationOperation::Selection,
+                &listener_keys,
+                &[],
+                &static_keyrings,
+                &[],
+            )
             .await
             .unwrap();
         let preflight_order = order.lock().unwrap().clone();
@@ -2352,7 +2419,14 @@ mod tests {
 
         tokio::time::timeout(
             std::time::Duration::from_secs(1),
-            manager.preflight_tcp_ao_selection(generation, &listener_keys, &static_keyrings),
+            manager.preflight_tcp_ao_rotation(
+                generation,
+                TcpAoRotationOperation::Selection,
+                &listener_keys,
+                &[],
+                &static_keyrings,
+                &[],
+            ),
         )
         .await
         .expect("both preflight commands must be in flight before either reply")
