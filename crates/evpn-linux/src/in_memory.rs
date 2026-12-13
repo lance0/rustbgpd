@@ -3107,7 +3107,7 @@ impl InMemoryHandle {
             l3vxlan_ifindex,
             next_hop,
             marked,
-            0,
+            l3_route_metric(prefix),
             0,
         );
     }
@@ -3157,7 +3157,7 @@ impl InMemoryHandle {
         self.state.lock().expect("poisoned").l3_routes.insert(
             (table_id, prefix),
             InMemoryL3Route {
-                metric: 0,
+                metric: l3_route_metric(prefix),
                 tos: 0,
                 l3vxlan_ifindex,
                 next_hop: next_hops[0],
