@@ -11350,20 +11350,18 @@ async fn apply_first_l3_route<D: Dataplane>(
             return Ok(Some(L3NhgApplyOutcome::Applied));
         }
         if lookups.exhausted() {
-            // Waiting conflicts retry on the next reconcile pass through the
-            // existing unapplied-route path.
-            return Ok(Some(L3NhgApplyOutcome::ForeignBlocked));
+            // Not proof of another writer: hand this route to the existing
+            // transient retry path and leave the next conflicts for that pass.
+            return Err(crate::error::DataplaneError::Other(
+                "route conflict waits for a route lookup in a later pass".to_owned(),
+            ));
         }
         let mut found = crate::l3_adoption::L3AdoptionDump::default();
         found.vrf_ifindexes.clone_from(&live.vrf_ifindexes);
         let row = crate::l3_adoption::L3RowKey::Route((table_id, prefix));
-        if lookups
+        lookups
             .spend(dataplane.lookup_l3_row(vrf_id, row, &mut found))
-            .await
-            .is_err()
-        {
-            return Ok(Some(L3NhgApplyOutcome::ForeignBlocked));
-        }
+            .await?;
         if let Some(found) = found.routes.get(&(vrf_id, prefix)) {
             let own_metric = match prefix {
                 rustbgpd_evpn::EvpnIpPrefixValue::V6(_) => 1024,
@@ -15180,16 +15178,18 @@ mod l3_delete_bookkeeping_tests {
         live.vrf_ifindexes.insert(TABLE_ID, 1);
         let mut budget = LookupBudget::default();
         for prefix in &prefixes {
-            let outcome = apply_first_l3_route(
+            let result = apply_first_l3_route(
                 &mut f.actor.dataplane,
                 &f.actor.state.l3_owned,
                 &first_route_op(*prefix),
                 &live,
                 &mut budget,
             )
-            .await
-            .unwrap();
-            assert!(matches!(outcome, Some(L3NhgApplyOutcome::ForeignBlocked)));
+            .await;
+            assert!(
+                result.is_err(),
+                "an unanswered lookup is a retry, not foreign"
+            );
         }
         assert_eq!(
             budget.lookups, 1,
