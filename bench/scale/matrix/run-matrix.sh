@@ -92,6 +92,14 @@ case "$MEMBERSHIP_CHURN" in
 esac
 if [ "$MEMBERSHIP_CHURN" = 1 ]; then
     RSS_LIMIT_KIB=$((16 * 1024 * 1024))
+    # Bound the harness, not the individual waits for its stage/ready files.
+    # Allow 15 min for startup and 10 min per reload on top of requested sleeps.
+    quiesce=${RELOADSTALL_CYCLE_QUIESCE_SECS:-20}
+    if ! [[ $CONTROL_SECS =~ ^[0-9]+$ && $RELOADS =~ ^[0-9]+$ && $quiesce =~ ^[0-9]+$ ]]; then
+        echo 'membership cell requires integer control, reload and quiesce counts' >&2
+        exit 2
+    fi
+    membership_cap=$((900 + 10#$CONTROL_SECS + 10#$RELOADS * (600 + 10#$quiesce)))
     if [ "${GEN_DUALSTACK:-0}" != 1 ] || [ "${RELOADSTALL_DUALSTACK:-0}" != 1 ] ||
        [ "${RELOADSTALL_GTSM:-0}" != 1 ] || [ -z "$CHANGED_PEERS" ] ||
        [ -z "$PROBE_PREFIXES" ] || [ -n "$FLAPSTORM" ] ||
@@ -801,10 +809,9 @@ run_cell() {
     [ -n "$FLAPSTORM" ] && [ -n "$FLAP_ROUNDS" ] && hargs+=(--flap-rounds "$FLAP_ROUNDS")
 
     # Harness in the background so the RSS guard can abort the cell.
-    local settlement_env=()
+    local settlement_env=() harness_guard=()
     if [ "$MEMBERSHIP_CHURN" = 1 ]; then
-        python3 "$RSTALL/membership_churn.py" watch "$run" "$RBGP" "$PORT" >"$cdir/membership.log" 2>&1 &
-        membership_pid=$!
+        harness_guard=(timeout -k 10 "${membership_cap}s")
         local stage_command
         printf -v stage_command 'python3 %q stage %q %q %q' "$RSTALL/membership_churn.py" "$run" "$RBGP" "$PORT"
         settlement_env+=("RELOADSTALL_STAGE_CMD=$stage_command" "RELOADSTALL_EVIDENCE_DIR=$run/membership-finish")
@@ -822,9 +829,13 @@ run_cell() {
     # dirty pages inline on whichever runtime worker allocates, and a purge of
     # the post-convergence heap delayed churn writes enough to trip the
     # control-window churn-gap check. The harness is outside the memory scope.
-    env "${settlement_env[@]}" _RJEM_MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1 \
+    "${harness_guard[@]}" env "${settlement_env[@]}" _RJEM_MALLOC_CONF=dirty_decay_ms:-1,muzzy_decay_ms:-1 \
         "$HARNESS" "${hargs[@]}" >"$cdir/reloadstall.log" 2>&1 &
     local hpid=$!
+    if [ "$MEMBERSHIP_CHURN" = 1 ]; then
+        python3 "$RSTALL/membership_churn.py" watch "$run" "$RBGP" "$PORT" "$hpid" >"$cdir/membership.log" 2>&1 &
+        membership_pid=$!
+    fi
     local rc=""
     while kill -0 "$hpid" 2>/dev/null; do
         local last_kib
