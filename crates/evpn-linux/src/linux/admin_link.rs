@@ -37,9 +37,6 @@ use super::read_links;
 use super::request::LOOKUP_TIMEOUT;
 use crate::error::DataplaneError;
 
-#[cfg(test)]
-static READBACKS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 /// One kernel link as the core-isolation hold sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdminLinkState {
@@ -215,8 +212,6 @@ impl AdminLinks {
     /// Confirm the link's actual admin state after a write without a
     /// definite kernel answer.
     async fn check_after_write(&self, ifindex: u32, up: bool) -> Result<(), DataplaneError> {
-        #[cfg(test)]
-        READBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match self.get(ifindex).await {
             Ok(Some(state)) if state.admin_up == up => Ok(()),
             Ok(Some(_)) => Err(DataplaneError::Other(format!(
@@ -439,12 +434,6 @@ mod tests {
             assert_ne!(links.dump().await.unwrap(), []);
         }
     }
-}
-
-#[cfg(test)]
-mod write_answer_tests {
-    use super::*;
-
     #[tokio::test]
     async fn a_closed_connection_is_definite_not_unconfirmed() {
         let (connection, handle, messages) = rtnetlink::new_connection().unwrap();
@@ -457,44 +446,36 @@ mod write_answer_tests {
         );
     }
 
-    /// A real connection must forward the positive ACK; otherwise every
-    /// successful write takes the readback path. Requires `EVPN_LINUX_NETNS=1`
-    /// and `CAP_NET_ADMIN`.
-    #[tokio::test]
-    async fn open_acknowledges_without_reading_back() {
-        if std::env::var("EVPN_LINUX_NETNS").as_deref() != Ok("1") {
-            eprintln!("skipping: set EVPN_LINUX_NETNS=1 to test real write ACKs");
-            return;
-        }
-        let name = format!("rbgp-ack-{}", std::process::id());
-        let _ = std::process::Command::new("ip")
-            .args(["link", "del", &name])
-            .output();
-        let added = std::process::Command::new("ip")
-            .args(["link", "add", &name, "type", "dummy"])
-            .status()
-            .expect("run ip");
-        if !added.success() {
-            eprintln!("skipping: CAP_NET_ADMIN is unavailable");
-            return;
-        }
-        let ifindex: u32 = std::fs::read_to_string(format!("/sys/class/net/{name}/ifindex"))
-            .unwrap()
-            .trim()
-            .parse()
-            .unwrap();
-        let links = AdminLinks::open().unwrap();
-        READBACKS.store(0, std::sync::atomic::Ordering::Relaxed);
-        links.set_admin_up(ifindex, false).await.unwrap();
-        assert_eq!(
-            READBACKS.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "a confirmed write must not read the link back"
+    async fn last_reply_is_ack(links: &AdminLinks) {
+        use netlink_packet_route::link::LinkMessage;
+        use rtnetlink::packet_core::{NLM_F_ACK, NLM_F_REQUEST};
+        let mut link = LinkMessage::default();
+        link.header.index = 1;
+        let mut message = NetlinkMessage::from(RouteNetlinkMessage::GetLink(link));
+        message.header.flags = NLM_F_REQUEST | NLM_F_ACK;
+        let mut replies = links.handle.clone().request(message).unwrap();
+        let mut last = None;
+        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while let Some(reply) = replies.next().await {
+                last = Some(reply.payload);
+            }
+        })
+        .await
+        .expect("ACK arrives");
+        assert!(
+            matches!(last, Some(NetlinkPayload::Error(ref error)) if error.code.is_none()),
+            "the connection must forward the positive ACK: {last:?}"
         );
-        links.set_admin_up(ifindex, true).await.unwrap();
-        assert_eq!(READBACKS.load(std::sync::atomic::Ordering::Relaxed), 0);
-        let _ = std::process::Command::new("ip")
-            .args(["link", "del", &name])
-            .output();
+    }
+
+    #[tokio::test]
+    async fn opened_connections_forward_write_acks() {
+        let (Ok(plain), Ok((with_events, _events))) =
+            (AdminLinks::open(), AdminLinks::open_with_events())
+        else {
+            return;
+        };
+        last_reply_is_ack(&plain).await;
+        last_reply_is_ack(&with_events).await;
     }
 }

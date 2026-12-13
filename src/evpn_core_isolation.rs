@@ -890,10 +890,12 @@ impl Controller {
         for runtime in self.runtime.values_mut() {
             runtime.action_failed = false;
         }
+        let mut pass_stopped = false;
         if enabled {
             for (interface, binding) in &bindings {
                 if held.contains(interface) {
                     if !self.hold_pass(interface, binding, links).await {
+                        pass_stopped = true;
                         break;
                     }
                 } else {
@@ -912,9 +914,11 @@ impl Controller {
             .filter(|e| !self.entry_is_current(e) || !held.contains(&e.binding))
             .cloned()
             .collect();
-        for entry in release {
-            if !self.release_entry(&entry, links).await {
-                break;
+        if !pass_stopped {
+            for entry in release {
+                if !self.release_entry(&entry, links).await {
+                    break;
+                }
             }
         }
         // Ambiguity is a property of the receipt against current links.

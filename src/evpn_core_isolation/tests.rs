@@ -1808,3 +1808,184 @@ async fn a_definite_read_error_does_not_stop_the_pass() {
     );
     assert_eq!(names(&controller.receipt), [] as [&str; 0]);
 }
+
+fn pass_kernel(
+    state: std::sync::Arc<std::sync::Mutex<Vec<AdminLinkState>>>,
+    reads: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    silent: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) -> AdminLinks {
+    use netlink_packet_route::RouteNetlinkMessage;
+    use netlink_packet_route::link::{LinkAttribute, LinkFlags, LinkMessage};
+    use rtnetlink::packet_core::{ErrorMessage, NLM_F_DUMP, NetlinkPayload};
+
+    let row = |state: AdminLinkState| {
+        let mut link = LinkMessage::default();
+        link.header.index = state.ifindex;
+        if state.admin_up {
+            link.header.flags = LinkFlags::Up;
+        }
+        if let Some(master) = state.master {
+            link.attributes.push(LinkAttribute::Controller(master));
+        }
+        link.attributes.push(LinkAttribute::IfName(state.name));
+        RouteNetlinkMessage::NewLink(link)
+    };
+    AdminLinks::from_handle(crate::scripted_socket::handle(move |request| {
+        let NetlinkPayload::InnerMessage(message) = &request.payload else {
+            panic!("unexpected request: {request:?}");
+        };
+        match message {
+            RouteNetlinkMessage::GetLink(get) => {
+                if request.header.flags & NLM_F_DUMP != 0 {
+                    let rows = state
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .cloned()
+                        .map(row)
+                        .collect::<Vec<_>>();
+                    return crate::scripted_socket::dump((rows, false));
+                }
+                reads.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if silent.load(std::sync::atomic::Ordering::Relaxed) {
+                    return Vec::new();
+                }
+                state
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find(|link| link.ifindex == get.header.index)
+                    .map(|found| vec![(NetlinkPayload::InnerMessage(row(found.clone())), 0)])
+                    .unwrap_or_default()
+            }
+            RouteNetlinkMessage::SetLink(message) => {
+                let up = message.header.flags.contains(LinkFlags::Up);
+                for link in state.lock().unwrap().iter_mut() {
+                    if link.ifindex == message.header.index {
+                        link.admin_up = up;
+                    }
+                }
+                vec![(NetlinkPayload::Error(ErrorMessage::default()), 0)]
+            }
+            other => panic!("unexpected request: {other:?}"),
+        }
+    }))
+}
+
+fn links_without_mac(mut link: AdminLinkState) -> AdminLinkState {
+    link.address = None;
+    link.bond_perm_hwaddr = None;
+    link
+}
+
+#[tokio::test(start_paused = true)]
+async fn act_stops_the_whole_pass_after_one_unanswered_read() {
+    let (mut controller, _directory) = controller_with_store();
+    controller.receipt.clear();
+    let mut snapshot = snapshot("bond0", Some(esi(1)));
+    let mut bond1 = snapshot.bindings["bond0"].clone();
+    bond1.esi_text = "00:00:00:00:00:00:00:00:00:02".into();
+    bond1.esi = Some(esi(2));
+    snapshot.bindings.insert("bond1".into(), bond1);
+    let held: BTreeSet<String> = snapshot.bindings.keys().cloned().collect();
+    controller.snapshot = std::sync::Arc::new(snapshot);
+    let mut planner = HoldPlanner::startup(&settings(10, 180), Instant::now());
+    planner.expire(&held, Instant::now());
+    controller.planner = Some(planner);
+
+    let initial = vec![
+        link(3, "bond0", None, true),
+        link(4, "bond1", None, true),
+        links_without_mac(link(7, "m0", Some(3), true)),
+        links_without_mac(link(8, "m1", Some(4), true)),
+        links_without_mac(link(9, "m2", None, false)),
+    ];
+    let state = std::sync::Arc::new(std::sync::Mutex::new(initial.clone()));
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let silent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    controller.links = Some(pass_kernel(
+        std::sync::Arc::clone(&state),
+        std::sync::Arc::clone(&reads),
+        std::sync::Arc::clone(&silent),
+    ));
+    let entry = OwnedLink {
+        boot_id: host().boot_id,
+        netns: host().netns,
+        esi: "unbound".into(),
+        binding: "bond9".into(),
+        link: LinkIdentity::in_dump(&initial[4], &initial),
+    };
+    controller.receipt.push(entry);
+    let started = Instant::now();
+    controller.act(&initial).await;
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert_eq!(
+        names(&controller.receipt),
+        ["m2"],
+        "the release waits for the next pass"
+    );
+
+    silent.store(false, std::sync::atomic::Ordering::Relaxed);
+    let updated = state.lock().unwrap().clone();
+    for (interface, binding) in &controller.snapshot.clone().bindings {
+        let ok = controller.hold_pass(interface, binding, &updated).await;
+        assert!(ok);
+    }
+    let m2 = controller
+        .receipt
+        .iter()
+        .find(|entry| entry.link.name == "m2")
+        .cloned()
+        .expect("release entry");
+    assert!(controller.release_entry(&m2, &updated).await);
+    let routes = state.lock().unwrap();
+    assert!(!routes.iter().find(|l| l.ifindex == 7).unwrap().admin_up);
+    assert!(!routes.iter().find(|l| l.ifindex == 8).unwrap().admin_up);
+    assert!(routes.iter().find(|l| l.ifindex == 9).unwrap().admin_up);
+    assert_eq!(names(&controller.receipt), ["m0", "m1"]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn act_stops_releases_after_one_unanswered_read() {
+    let (mut controller, _directory) = controller_with_store();
+    controller.receipt.clear();
+    let mut snapshot = snapshot("bond0", Some(esi(1)));
+    snapshot.bindings.clear();
+    controller.snapshot = std::sync::Arc::new(snapshot);
+    controller.planner = Some(HoldPlanner::startup(&settings(10, 180), Instant::now()));
+
+    let initial = vec![
+        link(3, "bond0", None, true),
+        links_without_mac(link(9, "m2", None, false)),
+        links_without_mac(link(10, "m3", None, false)),
+    ];
+    let state = std::sync::Arc::new(std::sync::Mutex::new(initial.clone()));
+    let reads = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let silent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    controller.links = Some(pass_kernel(
+        std::sync::Arc::clone(&state),
+        std::sync::Arc::clone(&reads),
+        std::sync::Arc::clone(&silent),
+    ));
+    for ifindex in [9, 10] {
+        let index = initial.iter().position(|l| l.ifindex == ifindex).unwrap();
+        controller.receipt.push(OwnedLink {
+            boot_id: host().boot_id,
+            netns: host().netns,
+            esi: "unbound".into(),
+            binding: "bond9".into(),
+            link: LinkIdentity::in_dump(&initial[index], &initial),
+        });
+    }
+    controller.act(&initial).await;
+    assert_eq!(reads.load(std::sync::atomic::Ordering::Relaxed), 1);
+
+    silent.store(false, std::sync::atomic::Ordering::Relaxed);
+    let updated = state.lock().unwrap().clone();
+    controller.act(&updated).await;
+    let routes = state.lock().unwrap();
+    assert!(routes.iter().find(|l| l.ifindex == 9).unwrap().admin_up);
+    assert!(routes.iter().find(|l| l.ifindex == 10).unwrap().admin_up);
+    assert_eq!(controller.receipt.len(), 0);
+}
