@@ -3315,7 +3315,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     let fdb_failed = failed_fdb_keys.contains(&(*l3vxlan_ifindex, *router_mac));
                     if neigh_failed || fdb_failed {
                         if restore.is_none() {
-                            tracing::warn!(
+                            tracing::debug!(
                                 ?op,
                                 neigh_failed,
                                 fdb_failed,
@@ -3346,7 +3346,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     let group_missing = self.state.l3_groups.route_group(&route) != Some(group_key);
                     if neigh_failed || group_failed || group_missing {
                         if restore.is_none() {
-                            tracing::warn!(
+                            tracing::debug!(
                                 ?op,
                                 neigh_failed,
                                 group_failed,
