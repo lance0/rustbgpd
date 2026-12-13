@@ -1374,38 +1374,30 @@ async fn dual_bind_fails_when_both_families_unavailable() {
     );
 }
 
+/// A non-listening wildcard reserves the port on both loopback addresses
+/// at once. `SO_REUSEADDR` lets the real listeners bind the specific IPs.
+fn reserve_strict_pair() -> (tokio::net::TcpSocket, [std::net::SocketAddr; 2]) {
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    socket.set_reuseaddr(true).unwrap();
+    socket.bind(([0, 0, 0, 0], 0).into()).unwrap();
+    let port = socket.local_addr().unwrap().port();
+    (
+        socket,
+        [([127, 0, 0, 2], port).into(), ([127, 0, 0, 3], port).into()],
+    )
+}
+
 #[tokio::test]
 async fn strict_explicit_listener_binds_two_same_family_addresses_on_one_port() {
-    // The probed port is free only until the probe closes, and sibling tests
-    // in this binary draw from the same ephemeral pool: retry a taken port.
-    let mut attempt = 0;
-    let (listener, addresses, _rx) = loop {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = probe.local_addr().unwrap().port();
-        drop(probe);
-        let addresses: Vec<std::net::SocketAddr> = vec![
-            format!("127.0.0.2:{port}").parse().unwrap(),
-            format!("127.0.0.3:{port}").parse().unwrap(),
-        ];
-        let (tx, rx) = mpsc::channel(1);
-        match BgpListener::bind_strict_with_options(
-            addresses.clone(),
-            tx,
-            rustbgpd_transport::ListenerSocketOptions::default(),
-        )
-        .await
-        {
-            Ok(listener) => break (listener, addresses, rx),
-            Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
-                attempt += 1;
-                assert!(
-                    attempt < 10,
-                    "no port free on both addresses found: {error}"
-                );
-            }
-            Err(error) => panic!("strict same-family bind failed: {error}"),
-        }
-    };
+    let (_reservation, addresses) = reserve_strict_pair();
+    let (tx, _rx) = mpsc::channel(1);
+    let listener = BgpListener::bind_strict_with_options(
+        addresses.to_vec(),
+        tx,
+        rustbgpd_transport::ListenerSocketOptions::default(),
+    )
+    .await
+    .unwrap();
     assert_eq!(listener.local_addrs(), addresses);
 }
 
@@ -1426,10 +1418,8 @@ async fn strict_explicit_listener_rejects_an_empty_endpoint_set() {
 
 #[tokio::test]
 async fn strict_explicit_bind_failure_releases_every_earlier_socket() {
-    let occupier = std::net::TcpListener::bind("127.0.0.3:0").unwrap();
-    let port = occupier.local_addr().unwrap().port();
-    let first: std::net::SocketAddr = format!("127.0.0.2:{port}").parse().unwrap();
-    let second = occupier.local_addr().unwrap();
+    let (_reservation, [first, second]) = reserve_strict_pair();
+    let _occupier = occupy(second);
     let (tx, _rx) = mpsc::channel(1);
     assert!(
         BgpListener::bind_strict_with_options(
