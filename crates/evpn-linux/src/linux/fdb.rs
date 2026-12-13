@@ -1563,53 +1563,76 @@ async fn remove_remote_fdb(
     dst: Option<IpAddr>,
 ) -> Result<(), DataplaneError> {
     let dump = guard_foreign_fdb(fdb_request, cache, target, vni, mac, vlan).await?;
-    let row = dump.unicast.get(&(vni, vlan, mac));
-    if let Some(row) = row {
-        if let (Some(expected), Some(found)) = (dst, row.dst)
-            && expected != found
-        {
-            tracing::warn!(
-                ?vni,
-                %mac,
-                ?vlan,
-                expected = %expected,
-                found = %found,
-                "FDB row points at another VTEP; delete skipped (row preserved)"
-            );
-            return Ok(());
-        }
-        if row.dst.is_some() && dst.is_none() {
-            tracing::warn!(
-                ?vni,
-                %mac,
-                ?vlan,
-                "FDB row points at a VTEP this writer did not record; delete skipped \
-                 (row preserved)"
-            );
-            return Ok(());
-        }
-    }
-    let Some(row) = row else {
-        // Neither leg is present: the row is already gone.
+    let rows = remove_fdb_rows(&dump, vni, mac, vlan);
+    let destination = rows.iter().find_map(|row| row.dst);
+    if let (Some(expected), Some(found)) = (dst, destination)
+        && expected != found
+    {
+        tracing::warn!(
+            ?vni,
+            %mac,
+            ?vlan,
+            expected = %expected,
+            found = %found,
+            "FDB row points at another VTEP; delete skipped (row preserved)"
+        );
         return Ok(());
-    };
-    let Some(flags) = remove_fdb_flags(row) else {
+    }
+    if destination.is_some() && dst.is_none() {
+        tracing::warn!(
+            ?vni,
+            %mac,
+            ?vlan,
+            "FDB row points at a VTEP this writer did not record; delete skipped \
+             (row preserved)"
+        );
+        return Ok(());
+    }
+    let Some(flags) = remove_fdb_flags(rows.iter().copied()) else {
         return Ok(());
     };
     let msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni, flags);
     fdb_request.write_neighbour(FdbWrite::Delete, msg).await
 }
 
-/// Flags for the legs a live row actually has. A bridge-only leftover
-/// names only the bridge leg; naming SELF too would delete the bridge row
-/// and then fail on the absent VXLAN row.
-fn remove_fdb_flags(row: &KernelFdbEntry) -> Option<NeighbourFlags> {
-    let mut flags = NeighbourFlags::empty();
-    if row.flags.self_flag {
-        flags |= NeighbourFlags::Own;
+/// Rows a withdrawal may touch. An unscoped delete visits the native
+/// bridge row, its per-VLAN copies, and the VXLAN leg; a scoped delete
+/// visits only that VLAN key.
+fn remove_fdb_rows(
+    dump: &FdbDump,
+    vni: EvpnInstanceId,
+    mac: MacAddress,
+    vlan: Option<u16>,
+) -> Vec<&KernelFdbEntry> {
+    match vlan {
+        Some(vlan) => dump
+            .unicast
+            .get(&(vni, Some(vlan), mac))
+            .into_iter()
+            .collect(),
+        None => dump
+            .unicast
+            .iter()
+            .filter(|((row_vni, _, row_mac), _)| *row_vni == vni && *row_mac == mac)
+            .map(|(_, row)| row)
+            .collect(),
     }
-    if row.flags.master {
-        flags |= NeighbourFlags::Controller;
+}
+
+/// Flags for every leg the live rows actually have. A bridge-only
+/// leftover names only the bridge leg; naming SELF too would delete the
+/// bridge row and then fail on the absent VXLAN row.
+fn remove_fdb_flags<'a>(
+    rows: impl IntoIterator<Item = &'a KernelFdbEntry>,
+) -> Option<NeighbourFlags> {
+    let mut flags = NeighbourFlags::empty();
+    for row in rows {
+        if row.flags.self_flag {
+            flags |= NeighbourFlags::Own;
+        }
+        if row.flags.master {
+            flags |= NeighbourFlags::Controller;
+        }
     }
     (!flags.is_empty()).then_some(flags)
 }
@@ -1679,7 +1702,7 @@ pub(crate) async fn reap_remote_fdb(
     } else {
         None
     };
-    let Some(flags) = remove_fdb_flags(row) else {
+    let Some(flags) = remove_fdb_flags(std::iter::once(row)) else {
         return Ok(ReapOutcome::Replaced);
     };
     let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, source_vni, flags);
@@ -3538,18 +3561,69 @@ mod tests {
             },
         };
         assert_eq!(
-            remove_fdb_flags(&row(true, true)),
+            remove_fdb_flags([&row(true, true)]),
             Some(NeighbourFlags::Own | NeighbourFlags::Controller)
         );
         assert_eq!(
-            remove_fdb_flags(&row(true, false)),
+            remove_fdb_flags([&row(true, false)]),
             Some(NeighbourFlags::Own)
         );
         assert_eq!(
-            remove_fdb_flags(&row(false, true)),
+            remove_fdb_flags([&row(false, true)]),
             Some(NeighbourFlags::Controller)
         );
-        assert_eq!(remove_fdb_flags(&row(false, false)), None);
+        assert_eq!(remove_fdb_flags([&row(false, false)]), None);
+    }
+
+    /// An unscoped withdrawal includes per-VLAN bridge copies when the
+    /// native bridge row is missing, so neither leftover case is skipped.
+    #[test]
+    fn unscoped_remove_reads_native_and_vlan_copy_rows() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0, 0, 0, 0, 1]);
+        let flags = |self_flag, master| crate::snapshot::KernelFdbFlags {
+            master,
+            self_flag,
+            ..Default::default()
+        };
+        let self_row = crate::snapshot::KernelFdbEntry {
+            mac,
+            vlan: None,
+            dst: Some("10.0.0.2".parse().unwrap()),
+            nh_id: None,
+            protocol: None,
+            flags: flags(true, false),
+        };
+        let copy = crate::snapshot::KernelFdbEntry {
+            mac,
+            vlan: Some(10),
+            dst: None,
+            nh_id: None,
+            protocol: None,
+            flags: flags(false, true),
+        };
+        let mut dump = FdbDump {
+            local: BTreeMap::new(),
+            unicast: HashMap::new(),
+            vlan_copies: BTreeSet::new(),
+            flood: Vec::new(),
+        };
+        dump.unicast.insert((vni, None, mac), self_row);
+        dump.unicast.insert((vni, Some(10), mac), copy);
+        let rows = remove_fdb_rows(&dump, vni, mac, None);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(
+            remove_fdb_flags(rows.iter().copied()),
+            Some(NeighbourFlags::Own | NeighbourFlags::Controller)
+        );
+
+        dump.unicast.remove(&(vni, None, mac));
+        let rows = remove_fdb_rows(&dump, vni, mac, None);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(
+            remove_fdb_flags(rows.iter().copied()),
+            Some(NeighbourFlags::Controller)
+        );
     }
 
     /// One withdrawal reads its bridge key and VXLAN self leg once each;
