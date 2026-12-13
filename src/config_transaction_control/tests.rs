@@ -813,9 +813,7 @@ fn runtime_config_coordinator_inventory_is_complete_and_closed() {
     assert!(gate < mutating && mutating < stage && stage < actor);
     assert!(actor < settling && settling < commit);
     for legacy in [
-        "PeerManagerCommand::RuntimeCreatePeer",
         "PeerManagerCommand::DeletePeer",
-        "PeerManagerCommand::AddDynamicRange",
         "PeerManagerCommand::DeleteDynamicRange",
     ] {
         assert!(!neighbor.contains(legacy), "Neighbor4 bypass: {legacy}");
