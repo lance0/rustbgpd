@@ -14004,3 +14004,94 @@ async fn config_transaction_delete_rollback_restarts_once_when_deadline_passes_d
     drop(rib_tx);
     rib_task.await.unwrap();
 }
+
+/// Removing a range protected by `md5_password` is refused only after the
+/// candidate is staged. A locked neighbor of that range keeps its countdown
+/// and restarts at the original time.
+#[tokio::test(start_paused = true)]
+async fn refused_protected_range_removal_keeps_the_dynamic_restart_countdown() {
+    let group = "[peer_groups.ix]\nmd5_password = \"secret\"\nmax_prefix_restart_seconds = 30\n";
+    let current_toml = base_toml(&format!(
+        "{group}\n[[dynamic_neighbors]]\nprefix = \"10.30.0.0/16\"\npeer_group = \"ix\"\n"
+    ));
+    let candidate_toml = base_toml(group);
+    let current = Config::load_toml_with_diagnostics(&current_toml, "tx-md5-current").unwrap();
+    let candidate =
+        Config::load_toml_with_diagnostics(&candidate_toml, "tx-md5-candidate").unwrap();
+
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (_query_tx, query_rx) = mpsc::channel(1);
+    let rib_task = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, query_rx, None, None, BgpMetrics::new()).run(),
+    );
+    let (peer_tx, peer_rx) = mpsc::channel(64);
+    let (internal_tx, internal_rx) = mpsc::channel(16);
+    let mut peer_manager = crate::peer_manager::PeerManager::new_with_config(
+        peer_rx,
+        internal_rx,
+        current.global.asn,
+        current.global.router_id.parse().unwrap(),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx.clone(),
+        None,
+        None,
+        current,
+    );
+    let key = PeerKey::new("10.30.0.5".parse().unwrap(), None);
+    peer_manager.test_insert_latched_dynamic_peer(&key, "ix", 30);
+    let peer_task = tokio::spawn(peer_manager.run());
+
+    let (config_tx, config_rx) = mpsc::channel(8);
+    let observed = Arc::new(Mutex::new(None));
+    let bridge = tokio::spawn(staged_transaction_bridge(
+        config_rx,
+        Ok(()),
+        None,
+        Arc::clone(&observed),
+    ));
+    let failure = commit_dynamic_neighbors_locked(
+        &peer_tx,
+        &internal_tx,
+        &config_tx,
+        candidate_toml,
+        &candidate,
+        &RuntimeConfigMutationProgress::default(),
+    )
+    .await
+    .expect_err("a protected range cannot be removed by a transaction");
+    assert!(
+        matches!(&failure.error, ConfigTransactionApplyError::FailedPrecondition(message)
+            if message.contains("protected by md5_password")),
+        "{failure:?}"
+    );
+    assert!(failure.fence_reason.is_none(), "{failure:?}");
+    bridge.await.unwrap();
+
+    let peer = || async {
+        let (reply, response) = oneshot::channel();
+        peer_tx
+            .send(PeerManagerCommand::ListPeers { reply })
+            .await
+            .unwrap();
+        let peers = response.await.unwrap();
+        peers
+            .into_iter()
+            .find(|p| p.address == key.address)
+            .unwrap()
+    };
+    let refused = peer().await;
+    assert!(!refused.enabled);
+    assert_eq!(refused.max_prefix_restart_remaining_millis, Some(30_000));
+    tokio::time::advance(Duration::from_secs(31)).await;
+    for _ in 0..10 {
+        tokio::task::yield_now().await;
+    }
+    assert!(peer().await.enabled, "restarts at the original time");
+
+    peer_tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    peer_task.await.unwrap();
+    drop(rib_tx);
+    rib_task.await.unwrap();
+}

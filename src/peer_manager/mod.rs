@@ -3759,7 +3759,7 @@ impl PeerManager {
             let evpn_recovery_retry_at = self.evpn_recovery_retry_at;
             let link_check_retry_at = self.link_check.retry_at;
             let bfd_scope_retry_at = self.bfd_scope_deadline();
-            let max_prefix_restart_deadline = self.next_max_prefix_restart_deadline;
+            let max_prefix_restart_deadline = self.max_prefix_restart_wake();
             let conditional_retry_at = self.conditional_reconcile_retry.map(|(at, _)| at);
             let unnumbered_retry_at = self.unnumbered_retry_at();
             if self.retention.admission_dirty && !self.config_snapshot_staged {
