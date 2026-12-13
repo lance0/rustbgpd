@@ -18,6 +18,35 @@ pub const MAX_IFNAME_LEN: usize = 15;
 /// Maximum configured owner token length for ADR-0091 v1.
 pub const MAX_OWNER_TOKEN_LEN: usize = 63;
 
+/// Validate an existing Linux kernel interface name against Linux
+/// `dev_valid_name` rules: non-empty, at most [`MAX_IFNAME_LEN`] (15) bytes,
+/// no `/`, `:`, NUL, or whitespace, and not `.` or `..`.
+///
+/// This is intentionally looser than the managed-netdev charset so operators
+/// can bind existing bridges, VRFs, or VXLAN devices that use other characters
+/// Linux permits.
+///
+/// # Errors
+/// Returns a static explanation when `name` can never match a Linux netdev.
+pub fn validate_kernel_ifname(name: &str) -> Result<(), &'static str> {
+    if name.trim().is_empty() {
+        return Err("must not be empty");
+    }
+    if name.len() > MAX_IFNAME_LEN {
+        return Err("exceeds the Linux 15-byte interface name limit");
+    }
+    if name == "." || name == ".." {
+        return Err("must not be '.' or '..'");
+    }
+    if name
+        .chars()
+        .any(|c| c == '/' || c == ':' || c == '\0' || c.is_whitespace())
+    {
+        return Err("must not contain '/', ':', NUL, or whitespace");
+    }
+    Ok(())
+}
+
 /// Managed netdev class. ADR-0091 ships lifecycle support class by class:
 /// bridge, fixed-VNI VXLAN, SVD VXLAN, VRF, L3VXLAN, and VLAN-upper rows all
 /// have lifecycle support.

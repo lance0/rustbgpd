@@ -241,6 +241,49 @@ pub fn endpoint_uri(address: &str, tls: bool) -> String {
     }
 }
 
+/// Validate a dial-out collector `host:port` address and return its full
+/// endpoint URI (`http://...` or `https://...`).
+///
+/// Builds [`endpoint_uri`] and parses it with `tonic`'s URI parser so
+/// unbracketed IPv6 literals, embedded whitespace, paths/queries/userinfo
+/// that would misparse the host or port, and port `0` are rejected at config
+/// load rather than failing repeatedly in the background dial loop.
+///
+/// # Errors
+/// Returns a human-readable explanation when `address` is not a valid
+/// `host:port` authority with a non-zero port.
+pub fn validate_target_endpoint(address: &str, tls: bool) -> Result<String, String> {
+    if address.is_empty() || address.chars().any(char::is_whitespace) {
+        return Err(format!("address {address:?} must be host:port"));
+    }
+    let uri_str = endpoint_uri(address, tls);
+    let uri: tonic::transport::Uri = uri_str
+        .parse()
+        .map_err(|e| format!("address {address:?} is not a valid host:port URI: {e}"))?;
+    if uri.path_and_query().is_some_and(|pq| pq.as_str() != "/")
+        || address.contains(['/', '?', '#', '@'])
+    {
+        return Err(format!(
+            "address {address:?} must be host:port without a path, query, or userinfo"
+        ));
+    }
+    let Some(authority) = uri.authority() else {
+        return Err(format!("address {address:?} must be host:port"));
+    };
+    if authority.as_str() != address || authority.host().is_empty() {
+        return Err(format!("address {address:?} must be host:port"));
+    }
+    let Some(port) = authority.port_u16() else {
+        return Err(format!("address {address:?} must include a valid port"));
+    };
+    if port == 0 {
+        return Err(format!("address {address:?}: port must be > 0"));
+    }
+    Endpoint::from_shared(uri_str.clone())
+        .map_err(|e| format!("address {address:?} is not a valid endpoint: {e}"))?;
+    Ok(uri_str)
+}
+
 /// Owns the per-target dial-out tasks. The daemon holds one manager and
 /// calls [`DialoutManager::apply`] at startup and after every successful
 /// SIGHUP reload; the manager diffs the desired target set against the

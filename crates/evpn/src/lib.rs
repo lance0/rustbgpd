@@ -184,8 +184,8 @@ pub use managed_netdev::{
     ManagedSvdVxlanBinding, ManagedSvdVxlanNetdev, ManagedSvdVxlanNetdevSpec,
     ManagedVlanUpperNetdev, ManagedVlanUpperNetdevSpec, ManagedVrfNetdev, ManagedVrfNetdevSpec,
     ManagedVxlanNetdev, ManagedVxlanNetdevSpec, bridge_ownership_stamp, l3vxlan_ownership_stamp,
-    parse_ownership_stamp, svd_vxlan_ownership_stamp, vlan_upper_ownership_stamp,
-    vrf_ownership_stamp, vxlan_ownership_stamp,
+    parse_ownership_stamp, svd_vxlan_ownership_stamp, validate_kernel_ifname,
+    vlan_upper_ownership_stamp, vrf_ownership_stamp, vxlan_ownership_stamp,
 };
 pub use origination::{LocalMacOriginator, OriginationAction, RemoteMacView, is_same_segment_peer};
 pub use origination_es::{LocalEadPerEsOriginator, LocalEadPerEviOriginator, LocalEsOriginator};

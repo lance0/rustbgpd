@@ -8259,10 +8259,10 @@ fn parse_evpn_instance(
             })?;
 
     if let Some(bridge) = cfg.bridge.as_deref()
-        && bridge.trim().is_empty()
+        && let Err(reason) = rustbgpd_evpn::validate_kernel_ifname(bridge)
     {
         return Err(ConfigError::InvalidEvpnInstance {
-            reason: format!("vni {}: bridge name must not be empty", cfg.vni),
+            reason: format!("vni {}: invalid bridge name {bridge:?}: {reason}", cfg.vni),
         });
     }
     let bridge_vlan = cfg
@@ -9101,17 +9101,11 @@ pub(crate) fn gnmi_dialout_targets(
         if !seen_names.insert(target.name.as_str()) {
             return Err(fail(format!("duplicate name {:?}", target.name)));
         }
-        // host:port shape (DNS names allowed, IPv6 literals bracketed).
-        let addr_ok = target
-            .address
-            .rsplit_once(':')
-            .is_some_and(|(host, port)| !host.is_empty() && port.parse::<u16>().is_ok());
-        if !addr_ok {
-            return Err(fail(format!(
-                "address {:?} must be host:port",
-                target.address
-            )));
-        }
+        // Validate by building and parsing the exact endpoint URI that
+        // tonic will dial (DNS names allowed, IPv6 literals bracketed, port > 0).
+        let endpoint =
+            dialout::validate_target_endpoint(&target.address, target.tls_ca_file.is_some())
+                .map_err(fail)?;
         match (&target.tls_cert_file, &target.tls_key_file) {
             (Some(_), None) | (None, Some(_)) => {
                 return Err(fail(
@@ -9155,7 +9149,7 @@ pub(crate) fn gnmi_dialout_targets(
         });
         targets.push(dialout::DialoutTarget {
             name: target.name.clone(),
-            endpoint: dialout::endpoint_uri(&target.address, tls.is_some()),
+            endpoint,
             tls,
             subscriptions,
             backoff_initial: std::time::Duration::from_secs(target.backoff_initial),
