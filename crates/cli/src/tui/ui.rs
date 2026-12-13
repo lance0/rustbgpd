@@ -385,6 +385,8 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
     };
 
     let cfg = neighbor.config.as_ref();
+    let retained = neighbor.retention_only == Some(true);
+    let absent = || absent_posture_label(neighbor).to_string();
     let title = format!(" Peer Detail: {address} | r Routes | Esc peer table | j/k scroll ");
 
     let block = Block::default()
@@ -420,27 +422,27 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
         || negotiation.to_string(),
         |session| negotiated_families_label(&session.families),
     );
-    let configured_hold = cfg.map_or_else(
-        || "unknown".to_string(),
-        |config| match config.hold_time {
-            0 => "default (no override)".to_string(),
-            seconds => format!("{seconds}s"),
-        },
-    );
-    let configured_families = cfg.map_or_else(
-        || "unknown".to_string(),
-        |config| {
-            if config.families.is_empty() {
-                "ipv4_unicast (default)".to_string()
-            } else {
-                negotiated_families_label(&config.families)
-            }
-        },
-    );
-    let peer_group = match cfg.map(|config| config.peer_group.as_str()) {
-        None => "unknown",
-        Some("") => "none",
-        Some(group) => group,
+    let configured_hold =
+        cfg.filter(|_| !retained)
+            .map_or_else(absent, |config| match config.hold_time {
+                0 => "default (no override)".to_string(),
+                seconds => format!("{seconds}s"),
+            });
+    let configured_families = cfg.filter(|_| !retained).map_or_else(absent, |config| {
+        if config.families.is_empty() {
+            "ipv4_unicast (default)".to_string()
+        } else {
+            negotiated_families_label(&config.families)
+        }
+    });
+    let peer_group = if retained {
+        absent_posture_label(neighbor)
+    } else {
+        match cfg.map(|config| config.peer_group.as_str()) {
+            None => "unknown",
+            Some("") => "none",
+            Some(group) => group,
+        }
     };
     let update_group = if neighbor.update_group.is_empty() {
         "unknown (not exposed or no outbound registration)"
@@ -452,10 +454,14 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
     } else {
         "false (not configured)"
     };
-    let route_server_client = cfg.map_or_else(
-        || "unknown".to_string(),
-        |config| config.route_server_client.to_string(),
-    );
+    let route_server_client = if retained {
+        absent()
+    } else {
+        cfg.map_or_else(
+            || "unknown".to_string(),
+            |config| config.route_server_client.to_string(),
+        )
+    };
     let slow_peer = if neighbor.slow_peer {
         "true (queue backlog signal; not a session-health verdict)"
     } else {
@@ -495,8 +501,12 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
         ),
         row(
             "Description:",
-            cfg.map(|config| config.description.clone())
-                .unwrap_or_default(),
+            if retained {
+                absent()
+            } else {
+                cfg.map(|config| config.description.clone())
+                    .unwrap_or_default()
+            },
             text,
         ),
         row("Source:", neighbor_source_label(neighbor), text),
@@ -1748,6 +1758,37 @@ mod tests {
         );
         assert_detail_row(&rendered, "Import:", "unknown");
         assert_detail_row(&rendered, "Export:", "unknown");
+    }
+
+    #[test]
+    fn peer_detail_retention_only_row_hides_default_configuration() {
+        let mut app = App::new();
+        app.on_data(snapshot(
+            vec![NeighborState {
+                config: Some(NeighborConfig {
+                    address: "198.51.100.2".into(),
+                    ..Default::default()
+                }),
+                retention_only: Some(true),
+                ..Default::default()
+            }],
+            Freshness::Fresh,
+        ));
+        app.view = View::PeerDetail("198.51.100.2".into());
+        let rendered = rendered_detail(&mut app, 130, 50);
+        for label in [
+            "Configured Hold Time:",
+            "Configured Families:",
+            "Peer Group:",
+            "Route Server Client:",
+            "Description:",
+        ] {
+            assert_detail_row(
+                &rendered,
+                label,
+                "none (retention-only row: no configuration)",
+            );
+        }
     }
 
     /// A retention-only row comes from a current daemon: the absent session

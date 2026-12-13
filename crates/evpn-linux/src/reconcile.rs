@@ -1205,6 +1205,10 @@ struct ActorState {
     /// never left as a tombstone. The one exception is a group install
     /// whose reply was lost: its marker waits with the pending attempt.
     repaired_self: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
+    /// Tracked SELF legs whose withdrawal conflict was already warned
+    /// about. Cleared on a successful write or when the receipt is gone,
+    /// so a later conflict warns again.
+    warned_self_conflict: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
     /// When adopted-but-unclaimed single-dst rows become reapable.
     /// `None` until the first adoption; never moved within a process
     /// lifetime. Every pass before this time adopts, because one read can
@@ -1395,6 +1399,7 @@ impl ActorState {
             adoption_done: false,
             adopted_fdb: BTreeMap::new(),
             repaired_self: BTreeSet::new(),
+            warned_self_conflict: BTreeSet::new(),
             fdb_adoption_reap_after: None,
             leftover_stopped: BTreeMap::new(),
             adopted_l3_routes: BTreeMap::new(),
@@ -6159,6 +6164,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             },
         }
 
+        self.state
+            .warned_self_conflict
+            .retain(|key| self.state.repaired_self.contains(key));
         // Without this, a repaired MAC on such a segment would lose its row
         // here and get it back from the planner, in every pass. MACs that the
         // planner leaves out as foreign have a say here: at worst a repaired
@@ -6414,13 +6422,35 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             (FailureClass::Transient, _) | (FailureClass::Conflict, true) => {
                                 let now = self.state.now_ms();
                                 self.state.retry.record_failure((vni, mac), now);
-                                tracing::debug!(
-                                    error = %error,
-                                    ?vni,
-                                    %mac,
-                                    ?vlan,
-                                    "tracked VXLAN SELF leg write deferred for re-plan"
-                                );
+                                if matches!(error.class(), FailureClass::Conflict) {
+                                    if self.state.warned_self_conflict.insert(key) {
+                                        tracing::warn!(
+                                            error = %error,
+                                            ?vni,
+                                            %mac,
+                                            ?vlan,
+                                            "tracked VXLAN SELF leg cannot be withdrawn because \
+                                             the kernel entry changed; it may still forward; \
+                                             retrying (see the EVPN troubleshooting guide)"
+                                        );
+                                    } else {
+                                        tracing::debug!(
+                                            error = %error,
+                                            ?vni,
+                                            %mac,
+                                            ?vlan,
+                                            "tracked VXLAN SELF withdrawal conflict persists"
+                                        );
+                                    }
+                                } else {
+                                    tracing::debug!(
+                                        error = %error,
+                                        ?vni,
+                                        %mac,
+                                        ?vlan,
+                                        "tracked VXLAN SELF leg write deferred for re-plan"
+                                    );
+                                }
                             }
                             (FailureClass::Conflict, false) => {
                                 // A replacement appeared between the
@@ -7465,6 +7495,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         desired: &RemoteMacTable,
     ) {
         let (vni, vlan, mac) = key;
+        self.state.warned_self_conflict.remove(&key);
         match receipt {
             SelfReceiptAction::Own => {
                 let dst = target.expect("an owned SELF receipt has a destination");
@@ -16600,6 +16631,204 @@ mod accepted_probe_tests {
         warns.store(0, Ordering::Relaxed);
         run_drift(&mut actor, &healthy_live, 3_000);
         assert_eq!(warns.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn tracked_self_withdrawal_conflict_warns_once_per_conflict() {
+        use crate::in_memory::InMemoryDataplane;
+        use crate::snapshot::{KernelFdbEntry, KernelFdbFlags, KernelSnapshot};
+        use rustbgpd_evpn::RemoteMacTable;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x31]);
+        let a: IpAddr = "10.0.0.2".parse().unwrap();
+        let b: IpAddr = "10.0.0.9".parse().unwrap();
+        let key = (vni, None, mac);
+        let repaired = |dst| KernelFdbEntry {
+            mac,
+            vlan: None,
+            dst: Some(dst),
+            nh_id: None,
+            protocol: None,
+            flags: KernelFdbFlags {
+                extern_learn: true,
+                noarp: true,
+                self_repair: true,
+                self_flag: true,
+                ..Default::default()
+            },
+        };
+
+        let track = |actor: &mut ReconcileActor<InMemoryDataplane>| {
+            actor.state.owned.record_applied(
+                vni,
+                mac,
+                OwnedEntry {
+                    vlan: None,
+                    kind: OwnedEntryKind::SingleDst {
+                        dst: a,
+                        mobility_seq: None,
+                    },
+                },
+            );
+            actor.state.repaired_self.insert(key);
+        };
+
+        let dp = InMemoryDataplane::new();
+        let handle = dp.handle();
+        let (_intent_tx, intent_rx) = tokio::sync::watch::channel(std::sync::Arc::new(
+            rustbgpd_evpn::DataplaneIntent::empty(),
+        ));
+        let (report_tx, _report_rx) = tokio::sync::mpsc::channel(8);
+        let mut actor = ReconcileActor::new(
+            ReconcileActorConfig::for_tests(),
+            dp,
+            intent_rx,
+            report_tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        track(&mut actor);
+
+        let desired = RemoteMacTable::builder().build();
+        let instances = EvpnInstanceTable::new();
+        let probes = InstanceProbes::new();
+        let unconfirmed = BTreeSet::new();
+        let warns = std::sync::Arc::new(AtomicUsize::new(0));
+        let dispatch = tracing::Dispatch::new(WarnCounter {
+            warns: warns.clone(),
+        });
+        let run = |actor: &mut ReconcileActor<InMemoryDataplane>| {
+            let mut snapshot = KernelSnapshot::new();
+            snapshot.insert_fdb(vni, repaired(a));
+            tracing::dispatcher::with_default(&dispatch, || {
+                futures::executor::block_on(actor.reconcile_tracked_self_legs(
+                    &desired,
+                    &instances,
+                    &mut snapshot,
+                    &probes,
+                    &unconfirmed,
+                ));
+            });
+        };
+
+        // A transient failure first schedules a retry but does not warn.
+        handle.pre_load_fdb(vni, repaired(b));
+        handle.inject_failure_other(None, "boom");
+        run(&mut actor);
+        assert!(actor.state.retry.next_due_for((vni, mac)).is_some());
+        assert_eq!(warns.load(Ordering::Relaxed), 0, "transient failure");
+        tokio::time::advance(Duration::from_secs(60)).await;
+
+        for pass in 0..3 {
+            handle.pre_load_fdb(vni, repaired(b));
+            run(&mut actor);
+            assert!(actor.state.repaired_self.contains(&key), "pass {pass}");
+            assert!(actor.state.retry.next_due_for((vni, mac)).is_some());
+            tokio::time::advance(Duration::from_secs(60)).await;
+        }
+        assert_eq!(warns.load(Ordering::Relaxed), 1, "three due passes");
+
+        // The conflict clears: the leg we track comes back and is withdrawn.
+        handle.force_remove_fdb(vni, None, mac);
+        handle.pre_load_fdb(vni, repaired(a));
+        run(&mut actor);
+        assert!(!actor.state.repaired_self.contains(&key));
+        assert_eq!(actor.state.retry.next_due_for((vni, mac)), None);
+        assert_eq!(warns.load(Ordering::Relaxed), 1);
+
+        // A new conflict on a fresh receipt warns again.
+        handle.force_remove_fdb(vni, None, mac);
+        handle.pre_load_fdb(vni, repaired(b));
+        track(&mut actor);
+        run(&mut actor);
+        assert_eq!(warns.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn settled_self_write_clears_the_withdrawal_conflict_warning() {
+        use crate::in_memory::InMemoryDataplane;
+        use crate::snapshot::{KernelFdbEntry, KernelFdbFlags, KernelSnapshot};
+        use rustbgpd_evpn::RemoteMacTable;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x32]);
+        let a: IpAddr = "10.0.0.2".parse().unwrap();
+        let b: IpAddr = "10.0.0.9".parse().unwrap();
+        let key = (vni, None, mac);
+        let repaired = |dst| KernelFdbEntry {
+            mac,
+            vlan: None,
+            dst: Some(dst),
+            nh_id: None,
+            protocol: None,
+            flags: KernelFdbFlags {
+                extern_learn: true,
+                noarp: true,
+                self_repair: true,
+                self_flag: true,
+                ..Default::default()
+            },
+        };
+        let dp = InMemoryDataplane::new();
+        let handle = dp.handle();
+        let (_intent_tx, intent_rx) = tokio::sync::watch::channel(std::sync::Arc::new(
+            rustbgpd_evpn::DataplaneIntent::empty(),
+        ));
+        let (report_tx, _report_rx) = tokio::sync::mpsc::channel(8);
+        let mut actor = ReconcileActor::new(
+            ReconcileActorConfig::for_tests(),
+            dp,
+            intent_rx,
+            report_tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        actor
+            .state
+            .owned
+            .record_applied(vni, mac, OwnedEntry::single_dst_in_vlan(a, None, None));
+        actor.state.repaired_self.insert(key);
+        let desired = RemoteMacTable::builder().build();
+        let warns = std::sync::Arc::new(AtomicUsize::new(0));
+        let dispatch = tracing::Dispatch::new(WarnCounter {
+            warns: warns.clone(),
+        });
+        let withdraw_with_conflict = |actor: &mut ReconcileActor<InMemoryDataplane>| {
+            handle.pre_load_fdb(vni, repaired(b));
+            let mut snapshot = KernelSnapshot::new();
+            snapshot.insert_fdb(vni, repaired(a));
+            tracing::dispatcher::with_default(&dispatch, || {
+                futures::executor::block_on(actor.reconcile_tracked_self_legs(
+                    &desired,
+                    &EvpnInstanceTable::new(),
+                    &mut snapshot,
+                    &InstanceProbes::new(),
+                    &BTreeSet::new(),
+                ));
+            });
+        };
+        withdraw_with_conflict(&mut actor);
+        assert_eq!(warns.load(Ordering::Relaxed), 1, "first conflict");
+        assert!(actor.state.warned_self_conflict.contains(&key));
+
+        // A lost reply is settled from the next snapshot as applied.
+        let mut snapshot = KernelSnapshot::new();
+        snapshot.insert_fdb(vni, repaired(a));
+        actor.settle_pending_self_attempt(
+            &snapshot,
+            &desired,
+            vni,
+            mac,
+            None,
+            Some(b),
+            Some(a),
+            SelfReceiptAction::Keep,
+        );
+        assert!(actor.state.warned_self_conflict.is_empty(), "settled write");
+        tokio::time::advance(Duration::from_secs(60)).await;
+        withdraw_with_conflict(&mut actor);
+        assert_eq!(warns.load(Ordering::Relaxed), 2, "conflict after settle");
     }
 
     #[tokio::test]

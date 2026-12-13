@@ -8,6 +8,7 @@
 use bytes::Bytes;
 use std::fmt::Write as _;
 
+use crate::bgpls_topo::{BGP_LS_TLV_LOCAL_NODE_DESCRIPTORS, BGP_LS_TLV_REMOTE_NODE_DESCRIPTORS};
 use crate::error::{DecodeError, EncodeError};
 
 /// BGP-LS AFI (RFC 9552 §5.2).
@@ -172,8 +173,8 @@ impl BgpLsNlri {
     ///
     /// # Errors
     ///
-    /// Returns `DecodeError` if a known NLRI's descriptor TLV bytes are
-    /// structurally truncated.
+    /// Returns `DecodeError` for truncated or noncanonical descriptors,
+    /// including unordered or duplicate Node Descriptor sub-TLVs.
     pub fn descriptor_tlvs(&self) -> Result<Option<Vec<BgpLsTlv>>, DecodeError> {
         let Some(bytes) = self.descriptor_bytes() else {
             return Ok(None);
@@ -222,7 +223,7 @@ pub fn decode_bgpls_nlri(input: &[u8]) -> Result<Vec<BgpLsNlri>, DecodeError> {
 }
 
 /// Like [`decode_bgpls_nlri`] but also returns the number of NLRIs discarded
-/// for out-of-order descriptor TLVs, so the session layer can observe the
+/// for noncanonical descriptors, so the session layer can observe the
 /// otherwise-silent RFC 9552 drop with peer context.
 ///
 /// # Errors
@@ -245,7 +246,7 @@ pub fn decode_bgpls_vpn_nlri(input: &[u8]) -> Result<Vec<BgpLsNlri>, DecodeError
 }
 
 /// Like [`decode_bgpls_vpn_nlri`] but also returns the number of NLRIs
-/// discarded for out-of-order descriptor TLVs (see [`decode_bgpls_nlri_counted`]).
+/// discarded for noncanonical descriptors (see [`decode_bgpls_nlri_counted`]).
 ///
 /// # Errors
 ///
@@ -359,8 +360,8 @@ pub fn encode_bgpls_tlvs(tlvs: &[BgpLsTlv], out: &mut Vec<u8>) -> Result<(), Enc
 
 /// Decode BGP-LS NLRIs, also returning the number of *recoverable* discards.
 ///
-/// The `u32` is the count of known NLRIs dropped for out-of-order descriptor
-/// TLVs (RFC 9552 fault management): the NLRI is isolated, the session survives.
+/// The `u32` counts known NLRIs dropped for noncanonical descriptors
+/// (RFC 9552 fault management): the NLRI is isolated, the session survives.
 /// Structurally fatal input still returns `Err`, so a discarded NLRI never
 /// hides a framing/length error — the two paths stay distinct.
 fn decode_bgpls_nlri_inner(input: &[u8], vpn: bool) -> Result<(Vec<BgpLsNlri>, u32), DecodeError> {
@@ -396,7 +397,7 @@ fn decode_bgpls_nlri_inner(input: &[u8], vpn: bool) -> Result<(Vec<BgpLsNlri>, u
                 payload: Bytes::copy_from_slice(payload),
             });
         } else {
-            // Recoverable RFC 9552 fault: out-of-order descriptor TLVs.
+            // Recoverable RFC 9552 fault: outer ordering or node sub-TLVs.
             // Drop just this NLRI, keep the session, and surface the count.
             discarded = discarded.saturating_add(1);
         }
@@ -442,7 +443,29 @@ fn validate_bgpls_payload(
         )));
     }
     let tlvs = decode_bgpls_tlvs(&payload[KNOWN_NLRI_MIN_PAYLOAD_LEN..])?;
-    Ok(bgpls_nlri_tlv_order_violation(&tlvs).is_none())
+    Ok(bgpls_nlri_tlv_order_violation(&tlvs).is_none() && canonical_node_descriptors(&tlvs))
+}
+
+// RFC 9552 §§5.2.1.4, 8.2.2: strict type order inside each container,
+// including unknown types. Its outer length already delimits the NLRI,
+// so even a short inner value can be isolated without losing its siblings.
+fn canonical_node_descriptors(tlvs: &[BgpLsTlv]) -> bool {
+    tlvs.iter().all(|tlv| {
+        if !matches!(
+            tlv.type_code,
+            BGP_LS_TLV_LOCAL_NODE_DESCRIPTORS | BGP_LS_TLV_REMOTE_NODE_DESCRIPTORS
+        ) {
+            return true;
+        }
+        let mut previous = None;
+        let mut ordered = true;
+        visit_bgpls_tlvs(&tlv.value, |ty, _| {
+            ordered &= previous.is_none_or(|prev| prev < ty);
+            previous = Some(ty);
+        })
+        .is_ok()
+            && ordered
+    })
 }
 
 fn decode_bgpls_nlri_tlvs(input: &[u8]) -> Result<Vec<BgpLsTlv>, DecodeError> {
@@ -453,6 +476,11 @@ fn decode_bgpls_nlri_tlvs(input: &[u8]) -> Result<Vec<BgpLsTlv>, DecodeError> {
             describe_bgpls_tlv_for_order(left),
             describe_bgpls_tlv_for_order(right)
         )));
+    }
+    if !canonical_node_descriptors(&tlvs) {
+        return Err(malformed(
+            "BGP-LS Node Descriptor sub-TLVs truncated, duplicated or out of order".to_string(),
+        ));
     }
     Ok(tlvs)
 }
@@ -526,7 +554,7 @@ mod tests {
         payload.extend_from_slice(&42_u64.to_be_bytes());
         encode_bgpls_tlvs(
             &[
-                BgpLsTlv::new(256, Bytes::from_static(&[0, 0, 253, 232])),
+                BgpLsTlv::new(256, Bytes::from_static(&[2, 0, 0, 4, 0, 0, 253, 232])),
                 BgpLsTlv::new(515, Bytes::from_static(&[0x03, 0x00, 0x00, 0x01])),
             ],
             &mut payload,
@@ -575,7 +603,7 @@ mod tests {
             .expect("known NLRI has descriptors");
         assert_eq!(tlvs.len(), 2);
         assert_eq!(tlvs[0].type_code, 256);
-        assert_eq!(tlvs[0].value.as_ref(), &[0, 0, 253, 232]);
+        assert_eq!(tlvs[0].value.as_ref(), &[2, 0, 0, 4, 0, 0, 253, 232]);
         assert_eq!(tlvs[1].type_code, 515);
     }
 
@@ -731,6 +759,44 @@ mod tests {
             discarded, 1,
             "the out-of-order NLRI is counted as discarded"
         );
+    }
+
+    #[test]
+    fn node_descriptor_order_discards_only_the_bad_nlri_in_both_safis() {
+        for rd in [None, Some([1; 8])] {
+            let link = |local: &[u16], remote: &[u16]| {
+                let mut payload = vec![0; KNOWN_NLRI_MIN_PAYLOAD_LEN];
+                payload[0] = 2;
+                for (container, types) in [(256, local), (257, remote)] {
+                    let mut inner = Vec::new();
+                    for &ty in types {
+                        inner.extend_from_slice(&ty.to_be_bytes());
+                        inner.extend_from_slice(&[0, 4, 0, 0, 0, 1]);
+                    }
+                    encode_bgpls_tlvs(&[BgpLsTlv::new(container, inner.into())], &mut payload)
+                        .unwrap();
+                }
+                BgpLsNlri::try_new(BgpLsNlriType::Link, rd, payload.into()).unwrap()
+            };
+            let valid = [512, 515, 65001];
+            let good = link(&valid, &valid);
+            let reversed = link(&[515, 512], &valid);
+            let duplicate = link(&valid, &[512, 65001, 65001]);
+            let mut short = vec![0; KNOWN_NLRI_MIN_PAYLOAD_LEN];
+            short.extend_from_slice(&[1, 0, 0, 4, 2, 0, 0, 4]); // sub-TLV 512 lacks its value
+            let short = BgpLsNlri::try_new(BgpLsNlriType::Node, rd, short.into()).unwrap();
+            let mut bytes = Vec::new();
+            encode_bgpls_nlri(
+                &[reversed.clone(), short, good.clone(), duplicate.clone()],
+                &mut bytes,
+            )
+            .unwrap();
+            let (routes, discarded) = decode_bgpls_nlri_inner(&bytes, rd.is_some()).unwrap();
+            assert_eq!(discarded, 3);
+            assert_eq!(routes, [good]);
+            assert!(reversed.descriptor_tlvs().is_err());
+            assert!(duplicate.descriptor_tlvs().is_err());
+        }
     }
 
     #[test]
