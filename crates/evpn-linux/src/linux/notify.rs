@@ -369,13 +369,7 @@ pub(super) fn resolve_bridge_port_observation_vni(
     ifindex: u32,
     vlan: Option<u16>,
 ) -> Option<u32> {
-    if cache
-        .bridge_ports_requiring_vlan_attribution
-        .contains(&ifindex)
-    {
-        return vlan.and_then(|vid| cache.bridge_port_vlan_to_vni.get(&(ifindex, vid)).copied());
-    }
-    cache.bridge_port_to_vni.get(&ifindex).copied()
+    cache.bridge_port_vni(ifindex, vlan)
 }
 
 /// `AF_INET` / `AF_INET6` classifier — kernel ARP / ND events on the bridge
@@ -839,6 +833,81 @@ pub(super) mod tests {
             vlan_inventory_error: None,
             older_vlan_rows: HashSet::new(),
         }
+    }
+
+    #[test]
+    fn configured_bridge_change_and_port_move_follow_the_bridge() {
+        let mut cache = cache_for(100, 11, 22);
+        let mut foreign = cache.bridges["br100"].clone();
+        foreign.ifindex = 199;
+        foreign.ce_port_ifindexes = vec![33];
+        cache.bridges.insert("br200".to_string(), foreign);
+        cache.bridge_port_to_vni.insert(33, 100);
+
+        // Unknown config: VNI alone decides.
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 33, None),
+            Some(100)
+        );
+        // Configured bridge appears later: the foreign port drops out without
+        // a fresh map, while our port remains.
+        cache.ip_bridges.insert(100, Some("br100".to_string()));
+        assert_eq!(resolve_bridge_port_observation_vni(&cache, 33, None), None);
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 22, None),
+            Some(100)
+        );
+
+        // A reload moves the configured bridge.
+        cache.ip_bridges.insert(100, Some("br200".to_string()));
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 33, None),
+            Some(100)
+        );
+        assert_eq!(resolve_bridge_port_observation_vni(&cache, 22, None), None);
+
+        // A port move follows the bridge that now owns it.
+        cache.bridge_port_to_vni.remove(&33);
+        cache.bridge_port_to_vni.insert(22, 100);
+        cache
+            .bridges
+            .get_mut("br100")
+            .unwrap()
+            .ce_port_ifindexes
+            .clear();
+        cache.bridges.get_mut("br200").unwrap().ce_port_ifindexes = vec![22];
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 22, None),
+            Some(100)
+        );
+    }
+
+    #[test]
+    fn configured_bridge_filters_a_foreign_bridge_with_the_same_vni() {
+        let mut cache = cache_for(100, 11, 22);
+        let mut foreign = cache.bridges["br100"].clone();
+        foreign.ifindex = 199;
+        foreign.ce_port_ifindexes = vec![33];
+        cache.bridges.insert("br200".to_string(), foreign);
+        cache.bridge_port_to_vni.insert(33, 100);
+        cache.ip_bridges.insert(100, Some("br100".to_string()));
+
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 22, None),
+            Some(100)
+        );
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 33, None),
+            None,
+            "the other bridge's port is foreign"
+        );
+
+        cache.ip_bridges.clear();
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 33, None),
+            Some(100),
+            "without a configured bridge the VNI alone decides"
+        );
     }
 
     fn vlan_upper_cache() -> LinkCache {

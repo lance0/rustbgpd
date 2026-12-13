@@ -568,9 +568,37 @@ impl LinkCache {
             .as_ref()
             .filter(|_| !bridge.vlan_filtering)?
             .vni;
-        let configured = self.ip_bridges.get(&vni);
+        self.configured_bridge_owns(vni, name).then_some(vni)
+    }
+
+    /// Whether the configured instance for `vni` admits `bridge_name`.
+    /// `None` in the map means no bridge was configured, so any bridge counts.
+    fn configured_bridge_owns(&self, vni: u32, bridge_name: &str) -> bool {
+        self.ip_bridges
+            .get(&vni)
+            .is_none_or(|configured| configured.as_deref() == Some(bridge_name))
+    }
+
+    /// Resolve a non-VXLAN bridge port to its EVPN VNI, honoring the
+    /// instance's configured bridge. VLAN-aware ports keep their binding map.
+    pub(super) fn bridge_port_vni(&self, ifindex: u32, vlan: Option<u16>) -> Option<u32> {
+        if self
+            .bridge_ports_requiring_vlan_attribution
+            .contains(&ifindex)
+        {
+            return vlan.and_then(|vid| self.bridge_port_vlan_to_vni.get(&(ifindex, vid)).copied());
+        }
+        let vni = *self.bridge_port_to_vni.get(&ifindex)?;
+        let Some(configured) = self.ip_bridges.get(&vni) else {
+            return Some(vni);
+        };
+        let (name, _) = self
+            .bridges
+            .iter()
+            .find(|(_, bridge)| bridge.ce_port_ifindexes.contains(&ifindex))?;
         configured
-            .is_none_or(|bridge| bridge.as_deref() == Some(name))
+            .as_deref()
+            .is_none_or(|bridge| bridge == name.as_str())
             .then_some(vni)
     }
 

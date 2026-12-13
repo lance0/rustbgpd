@@ -2503,6 +2503,50 @@ async fn linux_dataplane_finds_hosts_learned_before_startup_inner() {
             mac: vlan_host,
         }]
     );
+
+    // A second bridge with the same VNI on another UDP port is foreign: its
+    // learned MAC must not become a host of the configured bridge.
+    run("ip", &["link", "add", "br100b", "type", "bridge"]);
+    run(
+        "ip",
+        &[
+            "link",
+            "add",
+            "vxlan100b",
+            "type",
+            "vxlan",
+            "id",
+            "100",
+            "local",
+            local_ip,
+            "dstport",
+            "4791",
+            "nolearning",
+        ],
+    );
+    run("ip", &["link", "set", "vxlan100b", "master", "br100b"]);
+    run(
+        "ip",
+        &[
+            "link", "add", "veth3", "type", "veth", "peer", "name", "host3",
+        ],
+    );
+    run(
+        "ip",
+        &["link", "set", "veth3", "address", "02:cc:00:00:00:01"],
+    );
+    run("ip", &["link", "set", "veth3", "master", "br100b"]);
+    run("ip", &["link", "set", "br100b", "up"]);
+    run("ip", &["link", "set", "vxlan100b", "up"]);
+    run("ip", &["link", "set", "veth3", "up"]);
+    run("ip", &["link", "set", "host3", "addrgenmode", "none"]);
+    run("ip", &["link", "set", "host3", "up"]);
+    send_ethernet_frame("host3", "02:cc:00:00:00:02");
+    assert_eq!(
+        held.compare(&reader, &table).await,
+        Vec::<LocalMacObservation>::new(),
+        "a host on the foreign bridge is not advertised"
+    );
 }
 
 /// Flushing 3,000 hosts at once overflows the netlink receive buffer or the
