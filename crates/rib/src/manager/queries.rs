@@ -3589,17 +3589,17 @@ impl RibManager {
         Some(view)
     }
 
-    pub(super) fn grouped_member_unicast_row(
+    /// Resolve a grouped member's advertised entry for `(prefix, path_id)`
+    /// without cloning the route, applying every per-client exclusion
+    /// (route-server control, RFC 9234 egress OTC, saved initial proof,
+    /// `peer_unexportable`, and outbound prefix limits).
+    pub(super) fn grouped_member_unicast_entry<'a>(
         &self,
-        group: &update_groups::GroupRibOut,
+        group: &'a update_groups::GroupRibOut,
         peer: PeerId,
         prefix: &Prefix,
         path_id: u32,
-    ) -> Option<(
-        crate::Route,
-        Option<rustbgpd_policy::NextHopAction>,
-        Option<crate::adj_rib_out::LocalExportSource>,
-    )> {
+    ) -> Option<(update_groups::AdvEntry<'a>, Option<(u32, u32)>)> {
         let rs_control = self.rs_control_context(peer);
         let entry = group.adv_entry_post_backstop_for(peer, prefix, path_id, rs_control)?;
         let route = entry.route;
@@ -3618,6 +3618,23 @@ impl RibManager {
         {
             return None;
         }
+        Some((entry, rs_control))
+    }
+
+    pub(super) fn grouped_member_unicast_row(
+        &self,
+        group: &update_groups::GroupRibOut,
+        peer: PeerId,
+        prefix: &Prefix,
+        path_id: u32,
+    ) -> Option<(
+        crate::Route,
+        Option<rustbgpd_policy::NextHopAction>,
+        Option<crate::adj_rib_out::LocalExportSource>,
+    )> {
+        let (entry, rs_control) =
+            self.grouped_member_unicast_entry(group, peer, prefix, path_id)?;
+        let route = entry.route;
         let (_, large_communities) = group.source_control_for_route(route, entry.source_attrs);
         let mut member_route = route.clone();
         distribution::rs_control::rs_control_route_rewrite(

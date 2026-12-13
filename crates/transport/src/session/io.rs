@@ -254,7 +254,10 @@ impl PeerSession {
     /// is no active TCP connection.
     pub(super) fn enqueue_bulk(&mut self, msg: &Message) -> Result<(), TransportError> {
         let max_len = self.outbound_max_message_len();
-        let encoded = rustbgpd_wire::encode_message_with_limit(msg, max_len)?;
+        let encoded =
+            rustbgpd_wire::encode_message_with_limit(msg, max_len).inspect_err(|error| {
+                self.fail_committed_export(format_args!("bulk {}: {error}", msg.message_type()));
+            })?;
         if self.writer_bulk_tx.is_none() {
             debug!(
                 peer = %self.peer_label,
@@ -307,12 +310,11 @@ impl PeerSession {
             && is_update
             && !(self.replay_eor_suppressed && super::replay::ordinary_eor(&encoded)))
         .then(|| encoded.clone());
-        let admitted = self
-            .writer_bulk_admitted
-            .checked_add(encoded.len() as u64)
-            .ok_or_else(|| {
-                TransportError::Io(std::io::Error::other("bulk admission counter exhausted"))
-            })?;
+        let Some(admitted) = self.writer_bulk_admitted.checked_add(encoded.len() as u64) else {
+            let error = std::io::Error::other("bulk admission counter exhausted");
+            self.fail_committed_export(format_args!("{error}"));
+            return Err(TransportError::Io(error));
+        };
         match tx.try_send(encoded) {
             Ok(()) => {
                 self.writer_bulk_admitted = admitted;
@@ -575,6 +577,19 @@ impl PeerSession {
         );
         self.trigger_outbound_out_of_resources_teardown(
             crate::handle::SessionFailureCause::OutboundSaturation,
+        );
+    }
+
+    /// An omitted committed row invalidates even a later envelope's marker.
+    #[cold]
+    pub(super) fn fail_committed_export(&mut self, reason: std::fmt::Arguments<'_>) {
+        warn!(
+            peer = %self.peer_label,
+            %reason,
+            "cannot send committed export; sending Cease/Out-of-Resources to rebuild Adj-RIB-Out"
+        );
+        self.trigger_outbound_out_of_resources_teardown(
+            crate::handle::SessionFailureCause::PostCommitInvariant,
         );
     }
 

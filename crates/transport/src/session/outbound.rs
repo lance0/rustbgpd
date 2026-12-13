@@ -2035,16 +2035,18 @@ impl PeerSession {
                     }
                 }
                 Ok(_) => unreachable!("unicast withdrawal must prepare as unicast"),
+                // PeerUp withholds scoped IPv4 without ENH from the RIB.
+                // Never fall back to body NLRI here or on announcements.
                 Err(ExportProbeError::Ipv4RequiresExtendedNextHop) => {
                     scoped_ipv4_without_extended_nexthop =
                         scoped_ipv4_without_extended_nexthop.saturating_add(1);
                 }
-                Err(error) => warn!(
-                    peer = %self.peer_label,
-                    %prefix,
-                    %error,
-                    "not sending unicast withdrawal: exact export preparation failed"
-                ),
+                Err(error) => {
+                    self.fail_committed_export(format_args!(
+                        "unicast withdrawal {prefix}: {error}"
+                    ));
+                    return false;
+                }
             }
         }
         if scoped_ipv4_without_extended_nexthop != 0 {
@@ -2243,24 +2245,13 @@ impl PeerSession {
                             }),
                         }
                     }
-                    Err(error) if use_extended_nexthop_ipv4 => {
-                        // Unreachable while every producer runs the
-                        // exact-export preflight on this same snapshot;
-                        // if it ever fires, a silent drop would leave
-                        // Adj-RIB-Out ahead of the wire, so fail closed
-                        // like the oversize branches.
-                        warn!(
-                            peer = %self.peer_label,
-                            prefix = %route.prefix,
-                            %error,
-                            "IPv4 Extended Next Hop route failed exact export preparation after RIB commit — sending Cease/Out-of-Resources and tearing down"
-                        );
-                        self.trigger_outbound_out_of_resources_teardown(
-                            crate::handle::SessionFailureCause::PostCommitInvariant,
-                        );
+                    Err(error) => {
+                        self.fail_committed_export(format_args!(
+                            "IPv4 unicast {}: {error}",
+                            route.prefix
+                        ));
                         return false;
                     }
-                    Err(_) => {}
                 }
             }
             // Grouping is done, so its lookup state goes now. Each group
@@ -2359,19 +2350,10 @@ impl PeerSession {
                         !matches!(&error, ExportProbeError::MissingIpv6NextHop),
                         "RIB sent IPv6 route to eBGP peer with no valid IPv6 next-hop"
                     );
-                    // Unreachable while every producer runs the exact-export
-                    // preflight on this same snapshot; if it ever fires, a
-                    // silent drop would leave Adj-RIB-Out ahead of the wire,
-                    // so fail closed like the oversize branches.
-                    warn!(
-                        peer = %self.peer_label,
-                        prefix = %route.prefix,
-                        %error,
-                        "IPv6 route failed exact export preparation after RIB commit — sending Cease/Out-of-Resources and tearing down"
-                    );
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
+                    self.fail_committed_export(format_args!(
+                        "IPv6 unicast {}: {error}",
+                        route.prefix
+                    ));
                     return false;
                 }
             };
@@ -2452,33 +2434,28 @@ impl PeerSession {
                 else {
                     unreachable!("FlowSpec key must prepare as FlowSpec")
                 };
+                let index = match prepared.afi {
+                    Afi::Ipv4 => 0,
+                    Afi::Ipv6 => 1,
+                    afi => {
+                        self.fail_committed_export(format_args!(
+                            "{:?} withdrawal {:?}: non-IP AFI {afi:?}",
+                            prepared.safi,
+                            key.rule.destination_prefix()
+                        ));
+                        return false;
+                    }
+                };
                 match prepared.nlri {
                     FlowSpecNlri::Global(rule) => {
-                        let slot = match prepared.afi {
-                            Afi::Ipv4 => &mut global[0],
-                            Afi::Ipv6 => &mut global[1],
-                            // FlowSpec is defined for IPv4/IPv6 only (RFC 8955/8956).
-                            _ => {
-                                warn!(afi = ?prepared.afi, "ignoring FlowSpec withdrawal with non-IP AFI");
-                                continue;
-                            }
-                        };
-                        let group = slot.get_or_insert_with(|| {
+                        let group = global[index].get_or_insert_with(|| {
                             (prepared.afi, prepared.ipv4_mode, Vec::new(), Vec::new())
                         });
                         group.2.push(rule);
                         group.3.push(source);
                     }
                     FlowSpecNlri::Vpn(rule) => {
-                        let slot = match prepared.afi {
-                            Afi::Ipv4 => &mut vpn[0],
-                            Afi::Ipv6 => &mut vpn[1],
-                            _ => {
-                                warn!(afi = ?prepared.afi, "ignoring VPN FlowSpec withdrawal with non-IP AFI");
-                                continue;
-                            }
-                        };
-                        let group = slot.get_or_insert_with(|| {
+                        let group = vpn[index].get_or_insert_with(|| {
                             (prepared.afi, prepared.ipv4_mode, Vec::new(), Vec::new())
                         });
                         group.2.push(rule);
@@ -2988,6 +2965,8 @@ impl PeerSession {
                 if !self.negotiated_families().contains(&family) {
                     continue;
                 }
+                // The RIB's exact probe calls this same helper first. Keep
+                // the writer's capability filter for directly supplied rows.
                 let prepared = match export.prepare_vpn_candidate_with(vpn_route, || {
                     export.prepare_mp_attributes_cached(
                         &mut attr_cache,
@@ -3060,6 +3039,7 @@ impl PeerSession {
                 if !self.negotiated_families().contains(&family) {
                     continue;
                 }
+                // As for VPN, repeat the exact probe's capability filter.
                 let prepared = match export.prepare_labeled_candidate_with(labeled_route, || {
                     export.prepare_mp_attributes_cached(
                         &mut attr_cache,
@@ -3361,10 +3341,7 @@ impl PeerSession {
         }
         let message =
             Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(afi, safi, subtype));
-        if let Err(error) = self.enqueue_bulk(&message) {
-            warn!(peer = %self.peer_label, %error, "failed to send ROUTE-REFRESH frame");
-            return Err(());
-        }
+        self.enqueue_bulk(&message).map_err(|_| ())?;
         if subtype == RouteRefreshSubtype::Normal {
             info!(peer = %self.peer_label, ?afi, ?safi, "sent ROUTE-REFRESH request (RIB-manager initiated)");
         }
@@ -3385,10 +3362,8 @@ impl PeerSession {
         let message = export
             .build_end_of_rib(afi, safi)
             .expect("empty End-of-RIB construction is infallible");
-        if let Err(error) = self.enqueue_bulk(&Message::Update(message)) {
-            warn!(peer = %self.peer_label, %error, "failed to send End-of-RIB for {afi:?}/{safi:?}");
-            return Err(());
-        }
+        self.enqueue_bulk(&Message::Update(message))
+            .map_err(|_| ())?;
         info!(peer = %self.peer_label, ?afi, ?safi, "sent End-of-RIB");
         self.config.neighbor_counters.record_update_sent();
         self.metrics.record_message_sent(&self.peer_label, "update");
@@ -3581,30 +3556,20 @@ impl PeerSession {
                         continue;
                     }
                     match other {
-                        Ok(message) => warn!(
-                            peer = %self.peer_label,
-                            size = message.encoded_len(),
-                            max = max_len,
-                            "single {family} {kind} exceeds maximum message length — tearing down the session so Adj-RIB-Out is rebuilt on reconnect"
-                        ),
-                        Err(error) => warn!(
-                            peer = %self.peer_label,
-                            %error,
-                            max = max_len,
-                            "single {family} {kind} cannot be encoded — tearing down the session so Adj-RIB-Out is rebuilt on reconnect"
-                        ),
+                        Ok(message) => self.fail_committed_export(format_args!(
+                            "single {family} {kind} ({} bytes) exceeds {max_len} bytes",
+                            message.encoded_len()
+                        )),
+                        Err(error) => self.fail_committed_export(format_args!(
+                            "cannot encode single {family} {kind} (limit {max_len} bytes): {error}"
+                        )),
                     }
-                    self.trigger_outbound_out_of_resources_teardown(
-                        crate::handle::SessionFailureCause::PostCommitInvariant,
-                    );
                     return Err(());
                 }
             };
             sizer.accepted(&message, end - idx);
-            if let Err(error) = self.enqueue_bulk(&Message::Update(message)) {
-                warn!(peer = %self.peer_label, %error, "failed to send {family} {kind} UPDATE");
-                return Err(());
-            }
+            self.enqueue_bulk(&Message::Update(message))
+                .map_err(|_| ())?;
             self.config.neighbor_counters.record_update_sent();
             self.metrics.record_message_sent(&self.peer_label, "update");
             idx = end;

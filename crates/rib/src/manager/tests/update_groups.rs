@@ -3335,6 +3335,11 @@ async fn clean_policy_transition_builds_and_probes_once_per_wire_cohort() {
     }
     probes.store(0, Ordering::Relaxed);
     reuses.store(0, Ordering::Relaxed);
+    // Poison the gauge so a clean reload that forgets to republish leaves a
+    // visibly wrong value even though the route count itself does not change.
+    for &peer in &peers {
+        metrics.set_outbound_prefix_usage(&peer.to_string(), "ipv4_unicast", 1, false);
+    }
 
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::ReplacePeerExportPolicies {
@@ -3382,6 +3387,18 @@ async fn clean_policy_transition_builds_and_probes_once_per_wire_cohort() {
             &updates[0].next_hop_override,
             &update.next_hop_override
         ));
+    }
+    for &peer in &peers {
+        assert_eq!(
+            super::outbound_usage_reload::gauge(
+                &metrics,
+                "bgp_outbound_prefix_usage",
+                peer,
+                "ipv4_unicast",
+            ),
+            Some(f64::from(u32::try_from(ROUTE_COUNT).unwrap())),
+            "{peer} usage right after the clean reload"
+        );
     }
     assert_eq!(
         probes.load(Ordering::Relaxed),

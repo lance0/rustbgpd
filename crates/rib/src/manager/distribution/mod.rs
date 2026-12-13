@@ -1405,6 +1405,7 @@ pub(super) struct AuthoritativeSourceBatch {
     id: u64,
     groups: usize,
     outcome: &'static str,
+    pub(super) reload_fallback: Option<PacedFallbackCause>,
 }
 
 impl AuthoritativeSourceBatch {
@@ -4214,6 +4215,7 @@ impl RibManager {
                             crate::manager::helpers::UNICAST_FAMILIES,
                             advertised,
                         );
+                        manager.refresh_outbound_gauges(member.peer);
                     }
                     flushed += batch;
                     if prepared.is_empty() || manager.poll_budget_spent(poll_start) {
@@ -8184,12 +8186,17 @@ impl RibManager {
 
     /// The acceptance check has already run. Losing the receiver during
     /// private construction cannot cancel the command or its compensation.
-    pub(in crate::manager) fn finish_authoritative_replacement(&mut self, command: RibUpdate) {
+    pub(in crate::manager) fn finish_authoritative_replacement(
+        &mut self,
+        command: RibUpdate,
+        reload_fallback: Option<PacedFallbackCause>,
+    ) {
         let batch_id = self.metrics.start_rib_policy_batch();
         self.authoritative_source_batch = Some(AuthoritativeSourceBatch {
             id: batch_id,
             groups: 0,
             outcome: "empty",
+            reload_fallback,
         });
         match command {
             RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
@@ -9971,6 +9978,7 @@ impl RibManager {
                 crate::manager::helpers::UNICAST_FAMILIES,
                 advertised,
             );
+            self.refresh_outbound_gauges(peer);
         }
         receipt.member_emit_state_us = receipt
             .member_emit_state_us

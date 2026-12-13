@@ -977,6 +977,14 @@ impl RibManager {
         replay: &std::sync::Arc<rustbgpd_bmp::BmpReplay>,
         mut operation: OutboundOperation,
     ) -> bool {
+        // Fault injection: with a channel exactly the size of the reservation,
+        // hold back slots so a later publication fails after acceptance.
+        #[cfg(test)]
+        let _held = self.test_replay_slots_after_accept.take().map(|keep| {
+            (keep..operation.reserved())
+                .map(|_| operation.slot().unwrap())
+                .collect::<Vec<_>>()
+        });
         // Absorption publishes too. Answer before any of it, and withhold
         // the terminal if a reserved write fails, just as for the tables.
         for &family in &families {
@@ -3169,6 +3177,29 @@ impl RibManager {
             // withdrawn from this peer's Adj-RIB-Out.
             self.rebuild_rtc_membership_and_restage_vpn(peer);
         }
+        let retired = if any_affected && !self.peer_unexportable.is_empty() {
+            use crate::update::ExactExportKey;
+
+            affected
+                .iter()
+                .copied()
+                .map(|p| ExactExportKey::Unicast(p, 0))
+                .chain(fs_affected.iter().cloned().map(ExactExportKey::FlowSpec))
+                .chain(evpn_affected.iter().copied().map(ExactExportKey::Evpn))
+                .chain(bgpls_affected.iter().cloned().map(ExactExportKey::BgpLs))
+                .chain(vpn_affected.iter().cloned().map(ExactExportKey::Vpn))
+                .chain(
+                    labeled_affected
+                        .iter()
+                        .copied()
+                        .map(ExactExportKey::Labeled),
+                )
+                .chain(rtc_affected.iter().cloned().map(ExactExportKey::Rtc))
+                .inspect(|_| inventory())
+                .collect()
+        } else {
+            Vec::new()
+        };
         super::retire_hash_set(&mut affected, &mut inventory);
         super::retire_hash_set(&mut fs_affected, &mut inventory);
         super::retire_hash_set(&mut evpn_affected, &mut inventory);
@@ -3176,5 +3207,8 @@ impl RibManager {
         super::retire_hash_set(&mut vpn_affected, &mut inventory);
         super::retire_hash_set(&mut labeled_affected, &mut inventory);
         super::retire_hash_set(&mut rtc_affected, &mut inventory);
+        if !retired.is_empty() {
+            self.retire_exact_export_rejections(retired);
+        }
     }
 }

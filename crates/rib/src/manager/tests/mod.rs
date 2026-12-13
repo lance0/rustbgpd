@@ -1957,6 +1957,7 @@ mod outbound_limit_policy_transition;
 mod outbound_owing;
 mod outbound_prefix_limits;
 mod outbound_resync_state;
+mod outbound_usage_reload;
 mod owed_cancellation;
 mod owed_evpn_cursor;
 mod owed_labeled_cursor;

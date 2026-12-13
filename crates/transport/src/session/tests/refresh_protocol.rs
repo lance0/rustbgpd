@@ -614,6 +614,226 @@ async fn enhanced_only_unknown_subtype_restarts_the_hold_timer() {
     );
 }
 
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "wires real 65535B source, 4096B receiver, and wire BoRR/EoRR sweeps"
+)]
+async fn eorr_retires_exact_export_rejection_for_wire_rearrival() {
+    use rustbgpd_wire::PathAttribute;
+
+    async fn register_wire_peer(
+        rib_tx: &mpsc::Sender<RibUpdate>,
+        ip: Ipv4Addr,
+        asn: u32,
+        extended: bool,
+        private_orf: bool,
+    ) -> (PeerSession, TcpStream, mpsc::Receiver<OutboundRouteUpdate>) {
+        let fam = (Afi::Ipv4, Safi::Unicast);
+        let (mut s, server, _rib, _bmp) = refresh_session(extended, extended).await;
+        s.rib_tx = rib_tx.clone();
+        s.config.remote_addr = std::net::SocketAddr::from((ip, 179));
+        s.peer_ip = std::net::IpAddr::V4(ip);
+        s.config.rib_peer = crate::config::RibPeerSlot::default();
+        s.config.peer.remote_asn = asn;
+        if extended {
+            s.read_buf.set_max_message_len(65_535);
+        }
+        let mut neg = (*s.negotiated.clone().unwrap()).clone();
+        neg.peer_asn = asn;
+        neg.peer_extended_message = extended;
+        neg.peer_enhanced_route_refresh = extended;
+        neg.peer_route_refresh = true;
+        neg.negotiated_orf_recv = if private_orf { vec![fam] } else { vec![] };
+        install_test_negotiated_session(&mut s, neg);
+        let (peer, sid) = (s.rib_peer(), s.session_identity.id);
+        let (out_tx, out_rx) = mpsc::channel(64);
+        if private_orf {
+            s.publish_export_profile();
+            let _ = rib_tx
+                .send(RibUpdate::SetPeerExportEncoder {
+                    peer,
+                    session_id: sid,
+                    encoder: s.export_encoder.clone(),
+                })
+                .await;
+        }
+        let _ = rib_tx
+            .send(RibUpdate::PeerUp {
+                supersedes: None,
+                peer,
+                session_id: sid,
+                peer_asn: asn,
+                peer_router_id: ip,
+                outbound_tx: out_tx,
+                export_policy: None,
+                sendable_families: vec![fam],
+                is_ebgp: true,
+                route_reflector_client: false,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: vec![],
+                add_path_send_max: 0,
+                negotiated_orf_recv: if private_orf { vec![fam] } else { vec![] },
+                negotiated_llgr_families: vec![],
+            })
+            .await;
+        if private_orf {
+            let (reply, done) = oneshot::channel();
+            let _ = rib_tx
+                .send(RibUpdate::PeerOrfUpdate {
+                    peer,
+                    session_id: sid,
+                    afi: fam.0,
+                    safi: fam.1,
+                    when: WhenToRefresh::Immediate,
+                    groups: vec![],
+                    reply,
+                })
+                .await;
+            done.await.unwrap().unwrap();
+        }
+        (s, server, out_rx)
+    }
+
+    async fn drain_rx(
+        s: &mut PeerSession,
+        out_rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
+        server: &mut TcpStream,
+    ) -> (Vec<Ipv4Prefix>, Vec<Ipv4Prefix>) {
+        while let Ok(u) = out_rx.try_recv() {
+            s.send_route_update(u);
+        }
+        s.enqueue_bulk(&Message::Keepalive).unwrap();
+        let (mut ann, mut wdr) = (Vec::new(), Vec::new());
+        loop {
+            match read_single_bgp_message(server).await {
+                Message::Keepalive => break,
+                Message::Update(upd) => {
+                    let parsed = upd.parse(true, false, &[]).unwrap();
+                    ann.extend(parsed.announced.into_iter().map(|e| e.prefix));
+                    wdr.extend(parsed.withdrawn.into_iter().map(|e| e.prefix));
+                }
+                other => panic!("unexpected wire msg: {other:?}"),
+            }
+        }
+        (ann, wdr)
+    }
+
+    let fam = (Afi::Ipv4, Safi::Unicast);
+    let p_r = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let (_q_tx, q_rx) = mpsc::channel(8);
+    let metrics = BgpMetrics::new();
+    let manager = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rib_rx, q_rx, None, None, metrics.clone()).run(),
+    );
+
+    let rejections = |m: &BgpMetrics| -> f64 {
+        m.registry()
+            .gather()
+            .into_iter()
+            .find(|f| f.name() == "bgp_exact_export_rejections_total")
+            .map_or(0.0, |f| {
+                f.get_metric()
+                    .iter()
+                    .map(|s| s.get_counter().get_value())
+                    .sum()
+            })
+    };
+    let sync = async |tx: &mpsc::Sender<RibUpdate>| {
+        let (reply, done) = oneshot::channel();
+        tx.send(RibUpdate::QueryLocRibCount { reply })
+            .await
+            .unwrap();
+        done.await.unwrap()
+    };
+    let feed_update = async |s: &mut PeerSession, oversized: bool| {
+        let mut attrs = vec![
+            PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
+            PathAttribute::AsPath(rustbgpd_wire::AsPath {
+                segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![65002])],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 11)),
+        ];
+        if oversized {
+            attrs.push(PathAttribute::Communities(
+                (0..1100_u32).map(|i| 0xFDE9_0000 | i).collect(),
+            ));
+        }
+        let msg = Message::Update(rustbgpd_wire::UpdateMessage::build(
+            &[rustbgpd_wire::Ipv4NlriEntry {
+                path_id: 0,
+                prefix: p_r,
+            }],
+            &[],
+            &attrs,
+            true,
+            false,
+            rustbgpd_wire::Ipv4UnicastMode::Body,
+        ));
+        s.read_buf
+            .buf
+            .extend_from_slice(&rustbgpd_wire::encode_message_with_limit(&msg, 65_535).unwrap());
+        s.process_read_buffer().await;
+    };
+    let sweep = async |s: &mut PeerSession| {
+        for sub in [RouteRefreshSubtype::BoRR, RouteRefreshSubtype::EoRR] {
+            let msg =
+                Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(fam.0, fam.1, sub));
+            s.read_buf.buf.extend_from_slice(
+                &rustbgpd_wire::encode_message_with_limit(&msg, 65_535).unwrap(),
+            );
+        }
+        s.process_read_buffer().await;
+    };
+
+    let (mut src, _s1, _o1) =
+        register_wire_peer(&rib_tx, Ipv4Addr::new(10, 0, 0, 11), 65002, true, false).await;
+    let (mut rx, mut rx_srv, mut rx_out) =
+        register_wire_peer(&rib_tx, Ipv4Addr::new(10, 0, 0, 22), 65003, false, true).await;
+    assert_eq!(sync(&rib_tx).await, 0);
+    let _ = drain_rx(&mut rx, &mut rx_out, &mut rx_srv).await;
+
+    feed_update(&mut src, true).await;
+    assert_eq!(sync(&rib_tx).await, 1);
+    assert_eq!(
+        drain_rx(&mut rx, &mut rx_out, &mut rx_srv).await,
+        (vec![], vec![])
+    );
+    assert_eq!(rejections(&metrics), 1.0);
+
+    sweep(&mut src).await;
+    assert_eq!(sync(&rib_tx).await, 0);
+    assert_eq!(
+        drain_rx(&mut rx, &mut rx_out, &mut rx_srv).await,
+        (vec![], vec![])
+    );
+
+    feed_update(&mut src, true).await;
+    assert_eq!(sync(&rib_tx).await, 1);
+    assert_eq!(
+        drain_rx(&mut rx, &mut rx_out, &mut rx_srv).await,
+        (vec![], vec![])
+    );
+    assert_eq!(rejections(&metrics), 2.0);
+
+    sweep(&mut src).await;
+    assert_eq!(sync(&rib_tx).await, 0);
+    let _ = drain_rx(&mut rx, &mut rx_out, &mut rx_srv).await;
+
+    feed_update(&mut src, false).await;
+    assert_eq!(sync(&rib_tx).await, 1);
+    assert_eq!(
+        drain_rx(&mut rx, &mut rx_out, &mut rx_srv).await,
+        (vec![p_r], vec![])
+    );
+
+    drop((rib_tx, src, rx));
+    manager.await.unwrap();
+}
+
 #[derive(Debug, PartialEq, Eq)]
 enum WireEvent {
     BoRR(Afi, Safi),

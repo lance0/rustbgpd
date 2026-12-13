@@ -73,10 +73,8 @@ fn authoritative_destination_requires_only_single_best_unicast() {
         let expected: &[_] = if paged {
             &[]
         } else if !per_client_best {
-            &[
-                ("reload_build", "ineligible_shape", 1.0),
-                ("authoritative_cohort", "ineligible_shape", 1.0),
-            ]
+            // A deferred cohort doesn't build a destination in this batch.
+            &[("authoritative_cohort", "ineligible_shape", 1.0)]
         } else {
             &[("reload_build", "ineligible_shape", 1.0)]
         };
