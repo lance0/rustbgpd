@@ -2210,10 +2210,16 @@ async fn linux_reconcile_actor_repairs_l3_nhg_after_external_delete() {
             .unwrap();
     }
     let want = if case == "flush" { 2 } else { 1 };
+    // Only reports for the final intent count; an older queued report could
+    // still show the original prefix as the installed route.
+    let final_generation = if case == "flush" { 2 } else { 3 };
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
     let mut installed = None;
     while tokio::time::Instant::now() < deadline {
         if let Ok(Some(report)) = tokio::time::timeout_at(deadline, report_rx.recv()).await {
+            if report.intent_generation < final_generation {
+                continue;
+            }
             if let Some(count) = report.ip_vrf_installed_routes.get(&vrf_id) {
                 installed = Some(*count);
                 if *count == want {

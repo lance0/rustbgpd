@@ -111,6 +111,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -133,6 +134,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -147,6 +149,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -163,6 +166,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -182,6 +186,7 @@ async fn config_admin_down_hot_edges_disable_enable_and_keep_runtime_toggle() {
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -367,7 +372,8 @@ async fn failed_admin_down_stop_enqueue_is_retried_by_the_next_reload() {
             down.clone(),
             rustbgpd_transport::ImportPolicyInstall::Change,
             false,
-            &mut super::super::policy::CleanStateQueryWindow::default()
+            &mut super::super::policy::CleanStateQueryWindow::default(),
+            OperatorReadAdmission::Served,
         )
         .await
         .is_err()
@@ -380,6 +386,7 @@ async fn failed_admin_down_stop_enqueue_is_retried_by_the_next_reload() {
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -501,6 +508,7 @@ async fn hot_update_enable_refusal_is_not_a_no_effect_precondition() {
             rustbgpd_transport::ImportPolicyInstall::Change,
             false,
             &mut super::super::policy::CleanStateQueryWindow::default(),
+            OperatorReadAdmission::Served,
         )
         .await
         .expect_err("no configured range admits the peer");
@@ -623,6 +631,7 @@ async fn latched_then_configured_down(
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -700,6 +709,7 @@ async fn hot_clear_of_admin_down_keeps(latch: Latch) {
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -810,6 +820,7 @@ async fn hot_clear_of_admin_down_keeps_a_dampening_capacity_block() {
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -823,6 +834,7 @@ async fn hot_clear_of_admin_down_keeps_a_dampening_capacity_block() {
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .expect("a held peer does not fail the reload");
@@ -867,6 +879,7 @@ async fn clear_of_admin_down_keeps_crash_history(rebuild: bool) {
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -882,6 +895,7 @@ async fn clear_of_admin_down_keeps_crash_history(rebuild: bool) {
             rustbgpd_transport::ImportPolicyInstall::Change,
             false,
             &mut super::super::policy::CleanStateQueryWindow::default(),
+            OperatorReadAdmission::Served,
         )
         .await
         .unwrap();
@@ -936,6 +950,7 @@ async fn clear_of_admin_down_keeps_an_armed_max_prefix_restart() {
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -977,6 +992,7 @@ async fn rollback_replay_keeps_a_held_peer_down_without_warning() {
         rustbgpd_transport::ImportPolicyInstall::Restore,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
@@ -1016,6 +1032,7 @@ async fn rebuild_with_an_unblocked_replacement_admission_starts_without_warning(
         rustbgpd_transport::ImportPolicyInstall::Change,
         false,
         &mut super::super::policy::CleanStateQueryWindow::default(),
+        OperatorReadAdmission::Served,
     )
     .await
     .unwrap();
