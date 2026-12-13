@@ -997,8 +997,13 @@ each retains its 100 ms bound, including RIB admission and reply. Missing
 inputs are omitted and output remains nonblocking, with existing drop counts.
 
 Readiness retains its live actor checks and existing transaction seams.
-Operator deadlines, complete-result requirements, and the clean transition's
-atomic commit remain unchanged. The [paired native rollback receipt](../perf/artifacts/rib-summary-rollback-2026-09-12/README.md)
+Operator deadlines and complete-result requirements remain unchanged.
+During a grouped export-policy reload, a queued peer departure, Route Refresh
+or End-of-RIB can split a prepared group change once. Reads between the two
+commits can see some clients on the new policy and others on the old one.
+The reload waits for both commits. If the second fails, the daemon restores
+the whole group's prior policies or enters recovery if it cannot confirm
+the restore. The [paired native rollback receipt](../perf/artifacts/rib-summary-rollback-2026-09-12/README.md)
 records successful baseline and candidate reads, including candidate calls
 inside restore. It does not establish a baseline deadline failure. For
 release-level operating evidence, see the [flagship soak receipts](../soaks/README.md#historical-receipts).

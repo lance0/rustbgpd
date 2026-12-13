@@ -442,8 +442,8 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::ExportApplied,
     },
     WaitSite {
-        site: "policy.rs::try_apply_export_only_policy_cohort",
-        awaits: "RibUpdate::PrepareExportPolicyDestination reply (destination prestage)",
+        site: "policy.rs::prepare_cohort_destination",
+        awaits: "RibUpdate::PrepareExportPolicyDestination reply (initial or resumed cohort)",
         drive: FORWARD_COHORT,
         rib: RibHold::Reply(is_prestage),
         session: answer_all,
@@ -536,8 +536,8 @@ const WAIT_SITES: &[WaitSite] = &[
     // Clean generation replay admits live reads. The failed hot-knob restore
     // counterexample in reload_generation keeps the owner's full fence.
     WaitSite {
-        site: "policy.rs::try_apply_export_only_policy_cohort",
-        awaits: "RibUpdate::PrepareExportPolicyDestination reply (destination prestage)",
+        site: "policy.rs::prepare_cohort_destination",
+        awaits: "RibUpdate::PrepareExportPolicyDestination reply (initial or resumed cohort)",
         drive: Drive::CompensatingReplay,
         rib: RibHold::LaterReply(is_prestage, 1),
         session: answer_all,
@@ -2980,9 +2980,10 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     ),
     (
         "policy.rs::try_apply_export_only_policy_cohort",
-        3,
-        "owned installs and restores: hot_apply_session_policy uses await_with_readiness_budget \
-         with 500 ms of actor attention per operation",
+        4,
+        "four owned installs and restores: hot_apply_session_policy uses await_with_readiness_budget \
+         with 500 ms of actor attention per operation. The Prepare wait used to mask one here; \
+         both initial and resumed Prepare now wait in prepare_cohort_destination",
     ),
     (
         "retained_dynamic.rs::check_due_retained_dynamic",

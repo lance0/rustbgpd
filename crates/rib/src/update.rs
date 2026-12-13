@@ -1206,6 +1206,25 @@ pub enum DestinationPreparation {
     InventoryRejected,
 }
 
+/// A forward cohort may release the commit fence once. The next command
+/// brings a fresh inventory, not the reservations from the first command.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CohortPreparation {
+    /// First attempt, eligible to yield to an ordered event.
+    Initial(std::num::NonZeroU64),
+    /// Finish the unsent suffix, even if another event arrives.
+    Resume(std::num::NonZeroU64),
+}
+
+impl CohortPreparation {
+    /// Batch to settle if the caller cannot consume the prepared table.
+    pub(crate) const fn id(self) -> std::num::NonZeroU64 {
+        match self {
+            Self::Initial(id) | Self::Resume(id) => id,
+        }
+    }
+}
+
 /// Result of attempting an optimized export-policy cohort transition.
 ///
 /// A whole-cohort handoff is fail-closed: the RIB has removed every uncommitted destination
@@ -1218,6 +1237,14 @@ pub enum DestinationPreparation {
 pub enum ExportPolicyCohortOutcome {
     /// The cohort transition committed atomically.
     Committed,
+    /// A prefix committed. Keep every prior and prepare the remaining suffix
+    /// before dispatching it once with [`CohortPreparation::Resume`].
+    Yielded {
+        /// First unsent replacement in the original caller order.
+        first: PeerId,
+        /// Member to prepare from, excluding the departure at the FIFO head.
+        exemplar: PeerId,
+    },
     /// These registered peers remain unchanged and require individual admission in caller order.
     CommittedExcept {
         /// Registered peers that still need the ordinary admission writer.
@@ -4273,8 +4300,8 @@ pub enum RibUpdate {
     /// limited members that still need individual admission. A precommit
     /// fallback hands the caller its whole batch.
     ReplacePeerExportPolicies {
-        /// Identity of the optional preparation issued by this transaction.
-        preparation: Option<std::num::NonZeroU64>,
+        /// Only an initial prepared forward command may yield a suffix.
+        preparation: Option<CohortPreparation>,
         /// Replacements in caller transaction order.
         replacements: Vec<PeerExportPolicyReplacement>,
         /// Response channel for failure or the committed/per-peer-handoff outcome.

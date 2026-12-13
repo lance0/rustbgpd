@@ -15,6 +15,7 @@ use rustbgpd_api::peer_types::{
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_fsm::SessionState;
 use rustbgpd_policy::PolicyChain;
+use rustbgpd_rib::update::{CohortPreparation, DestinationPreparation};
 use rustbgpd_rib::{
     ExportPolicyCohortOutcome, ExportPolicyRestoreOutcome, PeerExportPolicyReplacement,
     PeerExportPolicyRestoreReceipt, RibCommandError, RibUpdate,
@@ -3538,42 +3539,15 @@ impl PeerManager {
         let prestaged = if preparation.is_none() {
             false
         } else {
-            let (reply_tx, reply_rx) = oneshot::channel();
-            let rib_tx = self.rib_tx.clone();
-            let peer = self.rib_peer_of(&peer_keys[0]);
-            let export_policy = targets[0].export_policy.clone();
-            let round_trip = async move {
-                if rib_tx
-                    .send(RibUpdate::PrepareExportPolicyDestination {
-                        preparation,
-                        peer,
-                        export_policy,
-                        reply: reply_tx,
-                    })
-                    .await
-                    .is_err()
-                {
-                    return None;
-                }
-                reply_rx.await.ok()
-            };
-            self.operator_read_seam = super::OperatorReadSeam::Prestage;
             let prepared = self
-                .await_with_readiness_budget(round_trip, RIB_REPLY_TIMEOUT, context.operator_reads)
+                .prepare_cohort_destination(
+                    preparation,
+                    self.rib_peer_of(&peer_keys[0]),
+                    targets[0].export_policy.clone(),
+                    context,
+                )
                 .await;
-            if prepared.is_none() {
-                use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
-
-                // Only the caller sees the entire wait, including admission
-                // behind a retiring source. The RIB retires abandoned work
-                // without charging this timeout again.
-                self.metrics.record_rib_paced_fallback(
-                    PacedJob::DestinationPrestage,
-                    PacedFallbackCause::Lag,
-                );
-                context.preparation_timed_out = true;
-            }
-            let outcome = match prepared.flatten() {
+            let outcome = match prepared {
                 // A timeout can drop an already queued success. The RIB
                 // can't see that loss. Settle this batch before any session
                 // can refuse the change and skip the cohort altogether.
@@ -4018,11 +3992,13 @@ impl PeerManager {
             .as_ref()
             .map(|b| b.begin(&self.metrics));
         let command = RibUpdate::ReplacePeerExportPolicies {
-            preparation: preparation.filter(|_| prestaged),
+            preparation: preparation
+                .filter(|_| prestaged)
+                .map(CohortPreparation::Initial),
             replacements: replacements.clone(),
             reply: reply_tx,
         };
-        let cohort_result = self
+        let mut cohort_result = self
             .await_export_policy_cohort_rib_reply(
                 command,
                 reply_rx,
@@ -4030,24 +4006,49 @@ impl PeerManager {
                 remainder.then(|| context.forward.deadline()),
             )
             .await;
+        // Do not release the captured priors or repeat any session work.
+        // Even if the RPC went away, this owner awaits the fresh RIB command
+        // or restores the entire original cohort, including its sent prefix.
+        let mut prepared_id = preparation.filter(|_| prestaged);
+        let mut start = 0;
+        if let Ok(ExportPolicyCohortOutcome::Yielded { first, exemplar }) = cohort_result {
+            start = replacements
+                .iter()
+                .position(|r| r.peer == first)
+                .expect("the RIB returned a member of this cohort");
+            prepared_id = next_preparation_id();
+            cohort_result = self
+                .resume_export_cohort(
+                    &replacements[start..],
+                    exemplar,
+                    prepared_id,
+                    context,
+                    remainder,
+                )
+                .await;
+        }
+        let replacements = &replacements[start..];
+        let batch_keys = &peer_keys[start..];
         if cohort_result.is_ok()
             && let Some((b, stamp)) = self.reload_policy_batches.as_ref().zip(observation)
         {
             b.acknowledged(&self.metrics, stamp, "clean");
         }
-        let mut discard_on_failure = prestaged;
         let rib_result = match cohort_result {
             Ok(ExportPolicyCohortOutcome::Committed) => Ok(()),
+            Ok(ExportPolicyCohortOutcome::Yielded { .. }) => {
+                Err("RIB yielded a resumed cohort".into())
+            }
             Ok(ExportPolicyCohortOutcome::CommittedExcept {
                 peers,
                 prepared_batch,
             }) => {
-                discard_on_failure = false;
+                prepared_id = None;
                 self.operator_read_seam = super::OperatorReadSeam::CommitBatches;
                 let outcome = self
                     .walk_paced_export_policies(
-                        &peer_keys,
-                        &replacements,
+                        batch_keys,
+                        replacements,
                         &peers,
                         &mut LazyRibBudget::default(),
                         context.operator_reads,
@@ -4058,6 +4059,9 @@ impl PeerManager {
                         .await;
                 }
                 outcome
+            }
+            Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply) if start != 0 => {
+                Err("RIB refused the resumed export-policy cohort".into())
             }
             Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply) => {
                 phase_timings.authoritative_fallback = true;
@@ -4079,7 +4083,7 @@ impl PeerManager {
                 };
                 let mut budget = LazyRibBudget::default();
                 let mut result = Ok(());
-                for (keys, batch) in peer_keys.chunks(width).zip(replacements.chunks(width)) {
+                for (keys, batch) in batch_keys.chunks(width).zip(replacements.chunks(width)) {
                     result = self
                         .apply_export_policy_replacements_authoritatively(
                             keys,
@@ -4098,7 +4102,7 @@ impl PeerManager {
         };
         phase_timings.cohort_rib_transition_us += elapsed_us(rib_transition_started);
         if let Err(error) = rib_result {
-            if let Some(id) = preparation.filter(|_| discard_on_failure) {
+            if let Some(id) = prepared_id {
                 self.discard_prepared_export_destination(targets[0], Some(id))
                     .await;
             }
@@ -4400,6 +4404,79 @@ impl PeerManager {
             refused: false,
             session: super::lifecycle::SoftResetSession::Live,
         })
+    }
+
+    async fn prepare_cohort_destination(
+        &mut self,
+        preparation: Option<std::num::NonZeroU64>,
+        peer: rustbgpd_rib::PeerId,
+        export_policy: Option<PolicyChain>,
+        context: &mut PolicySnapshotContext,
+    ) -> Option<Result<DestinationPreparation, String>> {
+        let rib_tx = self.rib_tx.clone();
+        let round_trip = async move {
+            let (reply, rx) = oneshot::channel();
+            rib_tx
+                .send(RibUpdate::PrepareExportPolicyDestination {
+                    preparation,
+                    peer,
+                    export_policy,
+                    reply,
+                })
+                .await
+                .ok()?;
+            rx.await.ok()
+        };
+        self.operator_read_seam = super::OperatorReadSeam::Prestage;
+        let prepared = self
+            .await_with_readiness_budget(round_trip, RIB_REPLY_TIMEOUT, context.operator_reads)
+            .await;
+        if prepared.is_none() {
+            use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
+            // Only the caller sees the entire wait, including admission.
+            self.metrics
+                .record_rib_paced_fallback(PacedJob::DestinationPrestage, PacedFallbackCause::Lag);
+            context.preparation_timed_out = true;
+        }
+        prepared.flatten()
+    }
+
+    async fn resume_export_cohort(
+        &mut self,
+        suffix: &[PeerExportPolicyReplacement],
+        exemplar: rustbgpd_rib::PeerId,
+        preparation: Option<std::num::NonZeroU64>,
+        context: &mut PolicySnapshotContext,
+        promoted: bool,
+    ) -> Result<ExportPolicyCohortOutcome, String> {
+        let id = preparation.ok_or("exhausted export-policy preparation identifiers")?;
+        let policy = suffix
+            .iter()
+            .find(|r| r.peer == exemplar)
+            .expect("Prepare exemplar belongs to the unsent suffix")
+            .export_policy
+            .clone();
+        let prepared = self
+            .prepare_cohort_destination(Some(id), exemplar, policy, context)
+            .await
+            .ok_or("no reply preparing the remaining export-policy cohort")??;
+        if prepared != DestinationPreparation::Staged {
+            return Err("RIB rejected the remaining export-policy inventory".into());
+        }
+        let (reply, rx) = oneshot::channel();
+        let command = RibUpdate::ReplacePeerExportPolicies {
+            preparation: Some(CohortPreparation::Resume(id)),
+            replacements: suffix.to_vec(),
+            reply,
+        };
+        self.operator_read_seam = super::OperatorReadSeam::ForwardTransition;
+        self.await_export_policy_cohort_rib_reply(
+            command,
+            rx,
+            context.operator_reads,
+            promoted.then(|| context.forward.deadline()),
+        )
+        .await
     }
 
     /// An ordinary handoff releases its completed preparation through the

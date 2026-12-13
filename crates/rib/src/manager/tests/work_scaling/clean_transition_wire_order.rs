@@ -33,6 +33,7 @@
 //! sender, the member without control, and the old group's member outside
 //! the cohort. UPDATEs queued together share one window at the seam too, so
 //! no receiver gains the intermediate announcement.
+mod redrive;
 use super::rs_control_reload::{Tags, control, large};
 use super::*;
 use crate::manager::distribution::CleanPolicyTransitionAdvance;

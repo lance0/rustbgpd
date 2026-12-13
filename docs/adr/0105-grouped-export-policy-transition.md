@@ -1229,3 +1229,23 @@ without reinstalling session policy. A partial commit sends only deferred
 members to the paced walk. A missing commit reply is not a handoff: the
 manager restores all captured priors. This amendment does not promote
 additional pairs during restore or change the RIB's eligibility checks.
+
+### Amendment: one ordered interruption of member commit
+
+The barrier rule above still prevents a departure, Route Refresh or End-of-RIB
+from running against a sealed inventory. Instead, if one heads the FIFO after
+an install and at least two members remain, a prepared forward commit can end
+at the next poll boundary. The RIB releases unsent reservations, settles the
+installed members and sends both groups their owed changes before replying.
+It never sends the original inventory to a later mover: a departure may have
+withdrawn a row or selected a different source.
+
+The peer manager retains every original prior while the event runs in FIFO
+order. It prepares the suffix from a member other than the departing one and
+submits it once, without repeating session changes. One surviving registered
+member can use this fresh proof. An initial request still requires two.
+The two commits are visible separately. A failed preparation, refused retry
+or lost reply triggers compensation for both parts under the original owner.
+A second event, a closed or guarded seam, rollback and a cohort with deferred
+members retain the original fence. The change gives no scheduling guarantee
+to timers, general reads or later reloads.

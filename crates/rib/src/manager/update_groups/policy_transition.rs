@@ -481,6 +481,8 @@ impl RibManager {
         }
         self.replacement_checkpoint(true);
         let mut keys = Vec::with_capacity(new.table.len());
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work("fenced_inventory_rows", new.table.len());
         self.replacement_checkpoint(true);
         for route in new.table.iter() {
             self.replacement_checkpoint_at("shared_inventory", false);
@@ -715,6 +717,11 @@ impl RibManager {
             prestaged.cursor,
             prestaged.initial_slots,
             crate::manager::POLICY_TRANSITION_ROUTE_SLICE,
+        );
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work(
+            "prepared_inventory_slots",
+            end - prestaged.cursor,
         );
         for slot in prestaged.cursor..end {
             self.replacement_checkpoint_at("shared_inventory", false);

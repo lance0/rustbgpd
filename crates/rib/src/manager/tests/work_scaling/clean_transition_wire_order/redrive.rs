@@ -1,0 +1,611 @@
+//! Enqueue at an actual install, not at admission to the transition.
+use super::*;
+use crate::manager::tests::{
+    lifecycle::test_session_routes_received, update_groups::community_chain,
+};
+use crate::update::{CohortPreparation, DestinationPreparation};
+use std::cell::{Cell, RefCell};
+use std::num::NonZeroU64;
+
+struct Trigger {
+    at: usize,
+    tx: mpsc::Sender<RibUpdate>,
+    events: Vec<RibUpdate>,
+}
+
+thread_local! {
+    static ARRIVAL: RefCell<Option<Trigger>> = const { RefCell::new(None) };
+    static POLL_START: Cell<Option<usize>> = const { Cell::new(None) };
+    static TERMINAL: Cell<usize> = const { Cell::new(0) };
+}
+fn work(name: &str) -> usize {
+    slice_timing::group_work()
+        .get(name)
+        .copied()
+        .unwrap_or_default()
+}
+fn installs() -> usize {
+    work("shared_transition_member_commits")
+}
+fn inject(manager: &RibManager) {
+    // Include retirement and publication, not the subsequent event handler.
+    if manager.pending_clean_policy_transition.is_some() {
+        POLL_START.set(Some(slice_timing::checkpoint_count()));
+    } else if let Some(start) = POLL_START.take() {
+        TERMINAL.set(slice_timing::checkpoint_count() - start);
+    }
+    ARRIVAL.with_borrow_mut(|slot| {
+        if let Some(t) = slot
+            && installs() >= t.at
+        {
+            let t = slot.take().unwrap();
+            assert_eq!(installs(), t.at);
+            for update in t.events {
+                t.tx.try_send(update).unwrap();
+            }
+        }
+    });
+}
+
+fn backup() -> PeerId {
+    peer_v4(Ipv4Addr::new(198, 51, 100, 2))
+}
+fn input(peer: PeerId, session: u64, keys: impl IntoIterator<Item = usize>) -> RibUpdate {
+    let IpAddr::V4(hop) = peer.addr() else {
+        unreachable!()
+    };
+    let rows = keys
+        .into_iter()
+        .map(|k| {
+            let mut route = make_route(prefix(42, k), hop);
+            let mut attrs = if peer == backup() {
+                vec![PathAttribute::AsPath(AsPath {
+                    segments: vec![AsPathSegment::AsSequence(vec![64502, 64503])],
+                })]
+            } else {
+                vec![as_path(if session == 2 { 64504 } else { 64501 })]
+            };
+            if k == 3 {
+                attrs.push(PathAttribute::LargeCommunities(vec![
+                    large(0, 0),
+                    large(1, 65100),
+                ]));
+            }
+            route.attributes = AttrSet::new(attrs);
+            route
+        })
+        .collect();
+    test_session_routes_received(peer, session, rows)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Event {
+    Idle,
+    Down,
+    Flap,
+    Refresh,
+    Eor,
+    Member(usize),
+    Last,
+    Owed,
+    Second,
+    Full,
+    Refused,
+    Lost,
+}
+impl Event {
+    fn rolls_back(self) -> bool {
+        matches!(self, Self::Full | Self::Refused | Self::Lost)
+    }
+}
+fn down(peer: PeerId, session_id: u64) -> RibUpdate {
+    RibUpdate::PeerDown { peer, session_id }
+}
+fn replacements(range: std::ops::Range<usize>, tag: u32) -> Vec<PeerExportPolicyReplacement> {
+    let chain = community_chain(tag);
+    range
+        .map(|i| PeerExportPolicyReplacement {
+            peer: member(i),
+            export_policy: Some(chain.clone()),
+            original_registration: None,
+        })
+        .collect()
+}
+async fn prepare(tx: &mpsc::Sender<RibUpdate>, peer: PeerId, id: NonZeroU64) {
+    let (reply, rx) = oneshot::channel();
+    tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: Some(id),
+        peer,
+        export_policy: Some(community_chain(NEW)),
+        reply,
+    })
+    .await
+    .unwrap();
+    assert_eq!(rx.await.unwrap(), Ok(DestinationPreparation::Staged));
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Count {
+    ahead: usize,
+    slots: usize,
+    rows: usize,
+    checkpoints: usize,
+}
+fn events(event: Event, size: usize) -> Vec<RibUpdate> {
+    match event {
+        Event::Owed => vec![input(backup(), 0, [5]), down(external(), 0)],
+        Event::Member(i) => vec![down(member(i), 1)],
+        Event::Last => vec![down(member(size - 1), 1)],
+        Event::Down | Event::Second | Event::Full | Event::Lost | Event::Refused => {
+            vec![down(external(), 0)]
+        }
+        Event::Flap => vec![
+            down(external(), 0),
+            crate::manager::tests::registering_peer_up(external(), 2),
+            input(external(), 2, [2]),
+        ],
+        Event::Refresh => vec![RibUpdate::RouteRefreshRequest {
+            peer: member(size - 1),
+            session_id: 1,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+        }],
+        Event::Eor => vec![RibUpdate::EndOfRib {
+            peer: member(size - 1),
+            session_id: 1,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        }],
+        Event::Idle => Vec::new(),
+    }
+}
+
+async fn apply(
+    tx: &mpsc::Sender<RibUpdate>,
+    range: std::ops::Range<usize>,
+    preparation: CohortPreparation,
+) -> ExportPolicyCohortOutcome {
+    let (reply, result) = oneshot::channel();
+    tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(preparation),
+        replacements: replacements(range, NEW),
+        reply,
+    })
+    .await
+    .unwrap();
+    result.await.unwrap().unwrap()
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the ordered actor experiment compares all deliveries with the same starting inventory and work counters"
+)]
+async fn scenario(size: usize, event: Event) -> Count {
+    let (tx, mut m) = manager();
+    m.flush_poll_budget = Duration::ZERO;
+    let mut receivers = members(&mut m, size, true, Some(&community_chain(OLD)));
+    register_test_peer(&mut m, backup(), 0);
+    // Key 0 disappears; 1 must switch to the worse backup; 2 is the new
+    // session's alone. A real control rule makes a stride one member.
+    for update in [
+        input(backup(), 0, [1, 3]),
+        input(backup(), 0, 10..135),
+        input(external(), 0, [0, 1]),
+    ] {
+        m.handle_update(update);
+        drain_route_chunks(&mut m);
+    }
+    let key = |i| prefix(42, i).to_string();
+    let mut wires: Vec<_> = (0..size).map(|_| Wire::default()).collect();
+    record_all(&mut wires, &mut receivers, false);
+    for w in &mut wires {
+        assert!(w.held[&key(0)].contains("as64501") && w.held[&key(1)].contains("as64501"));
+        w.sequence.clear();
+    }
+    let before = installs();
+    let slots = work("prepared_inventory_slots");
+    let fenced = work("fenced_inventory_rows");
+    let checks = slice_timing::checkpoint_count();
+    let mut events = events(event, size);
+    let target = m.outbound_peers[&member(size - 1)].clone();
+    let (reply, handled) = oneshot::channel();
+    if event != Event::Idle {
+        // A FIFO read, not a general-query-lane read. Count before the
+        // caller can submit any more installs.
+        events.push(RibUpdate::QueryLocRibCount { reply });
+        let at = if event == Event::Last { size - 1 } else { 1 };
+        ARRIVAL.with_borrow_mut(|s| {
+            *s = Some(Trigger {
+                at: before + at,
+                tx: tx.clone(),
+                events,
+            });
+        });
+        m.actor_turn_check = Some(inject);
+    }
+    let actor = tokio::spawn(m.run_actor());
+    let id = NonZeroU64::MIN;
+    prepare(&tx, member(0), id).await;
+    let result = apply(&tx, 0..size, CohortPreparation::Initial(id)).await;
+    let ahead = if event == Event::Idle {
+        0
+    } else {
+        handled.await.unwrap();
+        if event == Event::Down {
+            let terminal = TERMINAL.get();
+            eprintln!("yielded {size}: terminal checkpoints {terminal}");
+            // Release one bundle per unsent client, never revisit its table.
+            assert!((size - 1..128 + 8 * size).contains(&terminal));
+        }
+        installs() - before - 1
+    };
+    let mut total = size;
+    if matches!(event, Event::Idle | Event::Last) {
+        assert_eq!(result, ExportPolicyCohortOutcome::Committed);
+    } else {
+        let start = 1 + usize::from(event == Event::Owed);
+        let exemplar = member(start + usize::from(event == Event::Member(start)));
+        assert_eq!(
+            result,
+            ExportPolicyCohortOutcome::Yielded {
+                first: member(start),
+                exemplar
+            }
+        );
+        if matches!(event, Event::Member(i) if i >= start) {
+            total -= 1;
+        }
+        if event == Event::Owed {
+            record_all(&mut wires, &mut receivers, false);
+            for (i, w) in wires.iter().enumerate() {
+                assert!(w.held[&key(5)].contains(if i < start { "new" } else { "old" }));
+            }
+        }
+        let id = NonZeroU64::new(2).unwrap();
+        if event == Event::Refused {
+            // The next event takes the exemplar away before Prepare.
+            tx.send(down(exemplar, 1)).await.unwrap();
+            let (reply, rx) = oneshot::channel();
+            tx.send(RibUpdate::PrepareExportPolicyDestination {
+                preparation: Some(id),
+                peer: exemplar,
+                export_policy: Some(community_chain(NEW)),
+                reply,
+            })
+            .await
+            .unwrap();
+            assert!(rx.await.unwrap().is_err());
+        } else {
+            prepare(&tx, exemplar, id).await;
+        }
+        if event == Event::Second {
+            ARRIVAL.with_borrow_mut(|s| {
+                *s = Some(Trigger {
+                    at: before + 2,
+                    tx: tx.clone(),
+                    events: vec![down(backup(), 0)],
+                });
+            });
+        }
+        if event == Event::Full {
+            let permits = target
+                .try_reserve_many(target.capacity())
+                .unwrap()
+                .collect::<Vec<_>>();
+            assert!(!permits.is_empty());
+            assert_eq!(
+                apply(&tx, start..size, CohortPreparation::Resume(id)).await,
+                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+            );
+            drop(permits);
+        } else if event == Event::Lost {
+            let (reply, lost) = oneshot::channel();
+            tx.send(RibUpdate::ReplacePeerExportPolicies {
+                preparation: Some(CohortPreparation::Resume(id)),
+                replacements: replacements(start..size, NEW),
+                reply,
+            })
+            .await
+            .unwrap();
+            let (reply, barrier) = oneshot::channel();
+            tx.send(RibUpdate::QueryLocRibCount { reply })
+                .await
+                .unwrap();
+            barrier.await.unwrap();
+            assert_eq!(installs() - before, size);
+            drop(lost);
+        } else if event != Event::Refused {
+            assert_eq!(
+                apply(&tx, start..size, CohortPreparation::Resume(id)).await,
+                ExportPolicyCohortOutcome::Committed
+            );
+        }
+        if event.rolls_back() {
+            assert_eq!(work("fenced_inventory_rows") - fenced, 0);
+            tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+                peer: exemplar,
+                export_policy: Some(community_chain(NEW)),
+                prepared_batch: Some(id),
+            })
+            .await
+            .unwrap();
+            restore(&tx, size).await;
+        }
+    }
+    drop(tx);
+    let m = actor.await.unwrap();
+    if !event.rolls_back() {
+        assert_eq!(installs() - before, total);
+    }
+    if let Event::Member(i) = event {
+        assert_eq!(m.current_session_id(member(i)), None);
+    }
+    if event == Event::Last {
+        assert_eq!(m.current_session_id(member(size - 1)), None);
+    }
+    if !event.rolls_back() {
+        assert_eq!(work("fenced_inventory_rows") - fenced, 0);
+    }
+    let count = Count {
+        ahead,
+        slots: work("prepared_inventory_slots") - slots,
+        rows: m.policy_transition_stats.route_shell_materializations,
+        checkpoints: slice_timing::checkpoint_count() - checks,
+    };
+    eprintln!("{size} {event:?} {count:?}");
+    record_all(&mut wires, &mut receivers, false);
+    for (i, w) in wires.iter().enumerate() {
+        if event == Event::Member(i)
+            || (event == Event::Last && i == size - 1)
+            || (event == Event::Refused && i == 1)
+        {
+            continue;
+        }
+        if matches!(
+            event,
+            Event::Down | Event::Flap | Event::Owed | Event::Second
+        ) || event.rolls_back()
+        {
+            let pos = w
+                .sequence
+                .iter()
+                .position(|e| e.contains(&format!("-{}", key(0))))
+                .expect("withdrawn");
+            assert!(
+                w.sequence[pos..]
+                    .iter()
+                    .all(|s| !s.contains(&format!("+{}{{", key(0)))),
+                "resurrection: {:?}",
+                w.sequence
+            );
+            assert!(!w.held.contains_key(&key(0)));
+            if event == Event::Second {
+                assert!(w.held.is_empty());
+                assert!(m.current_session_id(backup()).is_none());
+                continue;
+            }
+            assert!(w.held[&key(1)].contains("as64502_64503"));
+            if event == Event::Flap {
+                assert!(w.held[&key(2)].contains("as64504") && w.held[&key(2)].contains("new"));
+            }
+        }
+        let tag = if event.rolls_back() { "old" } else { "new" };
+        assert!(w.held.values().all(|attrs| attrs.contains(tag)));
+        if event == Event::Refresh {
+            let markers = w.sequence.iter().filter(|e| e.contains("eor(")).count();
+            assert_eq!(markers, usize::from(i == size - 1));
+            if i == size - 1 {
+                let marker = w.sequence.iter().position(|e| e.contains("eor(")).unwrap();
+                assert!(
+                    w.sequence[..=marker]
+                        .iter()
+                        .any(|e| e.contains(&format!("+{}{{", key(0))) && e.contains("old"))
+                );
+                assert!(w.sequence[marker + 1..].iter().any(|e| e.contains("new")));
+            }
+        }
+    }
+    count
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_ordered_event_at_the_first_install_does_not_wait_for_the_fleet() {
+    let mut waits = Vec::new();
+    for size in [SMALL, LARGE] {
+        for event in [
+            Event::Idle,
+            Event::Down,
+            Event::Flap,
+            Event::Refresh,
+            Event::Eor,
+        ] {
+            let count = scenario(size, event).await;
+            if event == Event::Idle {
+                // Same fixture on the parent, including unfenced preparation.
+                assert_eq!(
+                    count,
+                    Count {
+                        ahead: 0,
+                        slots: 128,
+                        rows: 128,
+                        checkpoints: if size == SMALL { 10027 } else { 11047 }
+                    }
+                );
+            } else {
+                waits.push(count.ahead);
+            }
+        }
+    }
+    assert_eq!(waits, [0; 8]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn only_the_initial_cohort_requires_two_members_and_can_yield() {
+    for event in [
+        Event::Member(0),
+        Event::Member(1),
+        Event::Member(5),
+        Event::Last,
+        Event::Owed,
+        Event::Second,
+        Event::Full,
+        Event::Refused,
+        Event::Lost,
+    ] {
+        scenario(SMALL, event).await;
+    }
+    scenario(3, Event::Member(1)).await;
+    scenario(2, Event::Last).await;
+
+    let (tx, mut m) = manager();
+    let _feeds = members(&mut m, 1, true, Some(&community_chain(OLD)));
+    m.handle_update(input(external(), 0, [0]));
+    drain_route_chunks(&mut m);
+    let actor = tokio::spawn(m.run_actor());
+    prepare(&tx, member(0), NonZeroU64::MIN).await;
+    assert_eq!(
+        apply(&tx, 0..1, CohortPreparation::Initial(NonZeroU64::MIN)).await,
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+    );
+    drop(tx);
+    assert_eq!(actor.await.unwrap().policy_transition_stats.plan_builds, 0);
+}
+
+// A mover cannot start with an outstanding initial marker. Outside clients
+// can: hold their markers for GR, then deliver the wire changes and expire
+// grace between the two commands.
+#[tokio::test(start_paused = true)]
+async fn grace_markers_follow_the_withdrawal_across_a_cut() {
+    use crate::{EorGraceConfig, EorGracePeerConfig};
+    let (tx, m) = manager();
+    let grace = Duration::from_secs(30);
+    let peers = [member(90), member(91)];
+    let mut m = m.with_eor_grace(EorGraceConfig {
+        peers: peers
+            .map(|peer| EorGracePeerConfig {
+                peer: peer.into(),
+                deadline: tokio::time::Instant::now() + grace,
+                families: ipv4_sendable(),
+            })
+            .into(),
+        replay_owners: Vec::new(),
+    });
+    m.flush_poll_budget = Duration::ZERO;
+    let _feeds = members(&mut m, SMALL, true, Some(&community_chain(OLD)));
+    let mut witnesses = peers.map(|peer| {
+        m.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id: 1,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_restart_time: 120,
+            peer_gr_families: ipv4_sendable(),
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        let (out, rx) = mpsc::channel(32);
+        m.handle_update(test_peer_up(peer, 1, out));
+        assert!(m.eor.owes_peer(peer));
+        rx
+    });
+    register_test_peer(&mut m, backup(), 0);
+    for update in [input(external(), 0, [0, 1]), input(backup(), 0, [1, 3])] {
+        m.handle_update(update);
+        drain_route_chunks(&mut m);
+    }
+    m.actor_turn_check = Some(inject);
+    ARRIVAL.with_borrow_mut(|s| {
+        *s = Some(Trigger {
+            at: installs() + 1,
+            tx: tx.clone(),
+            events: vec![down(external(), 0)],
+        });
+    });
+    let actor = tokio::spawn(m.run_actor());
+    prepare(&tx, member(0), NonZeroU64::MIN).await;
+    assert!(matches!(
+        apply(&tx, 0..SMALL, CohortPreparation::Initial(NonZeroU64::MIN)).await,
+        ExportPolicyCohortOutcome::Yielded { .. }
+    ));
+    let id = NonZeroU64::new(2).unwrap();
+    prepare(&tx, member(1), id).await;
+    tokio::time::advance(grace).await;
+    assert_eq!(
+        apply(&tx, 1..SMALL, CohortPreparation::Resume(id)).await,
+        ExportPolicyCohortOutcome::Committed
+    );
+    drop(tx);
+    let m = actor.await.unwrap();
+    for (peer, rx) in peers.into_iter().zip(&mut witnesses) {
+        let mut w = Wire::default();
+        while let Ok(msg) = rx.try_recv() {
+            w.record(false, &msg);
+        }
+        assert!(!m.eor.owes_peer(peer));
+        assert_eq!(
+            w.sequence
+                .iter()
+                .filter(|line| line.contains("eor("))
+                .count(),
+            1
+        );
+        assert!(w.sequence.last().unwrap().ends_with("eor(Ipv4/Unicast)"));
+        assert!(
+            w.sequence
+                .iter()
+                .any(|line| line.contains(&format!("-{}", prefix(42, 0))))
+        );
+        assert!(!w.held.contains_key(&prefix(42, 0).to_string()));
+        assert!(w.held[&prefix(42, 1).to_string()].contains("as64502_64503"));
+    }
+}
+
+async fn restore(tx: &mpsc::Sender<RibUpdate>, size: usize) {
+    use crate::update::{ExportPolicyRestoreOutcome, PeerExportPolicyRestoreReceipt};
+    let (reply, result) = oneshot::channel();
+    tx.send(RibUpdate::RestorePeerExportPolicies {
+        replacements: replacements(0..size, OLD),
+        reply,
+    })
+    .await
+    .unwrap();
+    let receipts = match result.await.unwrap().unwrap() {
+        ExportPolicyRestoreOutcome::Committed(receipts) => receipts,
+        ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore => {
+            let (reply, result) = oneshot::channel();
+            tx.send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                replacements: replacements(0..size, OLD),
+                reply,
+            })
+            .await
+            .unwrap();
+            result.await.unwrap().unwrap()
+        }
+    };
+    assert!(
+        receipts
+            .iter()
+            .map(PeerExportPolicyRestoreReceipt::peer)
+            .eq((0..size).rev().map(member))
+    );
+    for receipt in receipts {
+        if let PeerExportPolicyRestoreReceipt::Deferred { peer } = receipt {
+            let (reply, result) = oneshot::channel();
+            let batch = replacements(0..size, OLD)
+                .into_iter()
+                .filter(|r| r.peer == peer)
+                .collect();
+            tx.send(RibUpdate::RestorePacedExportPolicies {
+                replacements: batch,
+                cost: None,
+                reply,
+            })
+            .await
+            .unwrap();
+            let applied = result.await.unwrap().unwrap();
+            assert!(applied.pending.is_empty() && applied.skipped.is_empty());
+        }
+    }
+}

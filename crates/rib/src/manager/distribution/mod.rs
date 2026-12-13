@@ -48,8 +48,8 @@ use crate::event::{RouteEvent, RouteEventType};
 use crate::fast_hash::{FastMap, FastSet};
 use crate::loc_rib::LocRib;
 use crate::update::{
-    ExactExportKey, ExplainAdvertisedRoute, ExplainDecision, ExplainReason, ExportGateStep,
-    ExportGateVerdict, NeighborPolicyStats, OutboundRouteUpdate, PacedApplyOutcome,
+    CohortPreparation, ExactExportKey, ExplainAdvertisedRoute, ExplainDecision, ExplainReason,
+    ExportGateStep, ExportGateVerdict, NeighborPolicyStats, OutboundRouteUpdate, PacedApplyOutcome,
     PacedMemberCost, PeerExportPolicyReplacement, PeerExportPolicyRestoreReceipt, RibCommandError,
     RibUpdate, SharedWithdrawals,
 };
@@ -1432,7 +1432,7 @@ impl AuthoritativeSourceBatch {
 /// Loc-RIB and every receiver outside the pair's two groups at once, and the
 /// pair at commit, or before the reply on fallback, from [`OwedPairKeys`].
 pub(super) struct PendingCleanPolicyTransition {
-    pub(super) preparation: Option<std::num::NonZeroU64>,
+    pub(super) preparation: Option<CohortPreparation>,
     pub(super) source_batch: Option<u64>,
     replacements: Vec<PeerExportPolicyReplacement>,
     original_member_count: usize,
@@ -1491,6 +1491,8 @@ struct OwedPairKeys {
     affected: HashSet<Prefix>,
     /// Seams that admitted a message, for the transition's debug line.
     admitted: usize,
+    /// First unsent peer and Prepare exemplar, only at the terminal poll.
+    yielded: Option<(PeerId, PeerId)>,
     /// Why the last seam that found a queued head refused it: `barrier`,
     /// `guard` or `overflow`. An overflow closes intake: no later seam of
     /// this transition admits.
@@ -1955,6 +1957,42 @@ impl PendingCleanPolicyTransition {
 
     pub(super) fn member_count(&self) -> usize {
         self.original_member_count
+    }
+
+    pub(super) fn yielded(&self) -> Option<(PeerId, PeerId)> {
+        self.owed.yielded
+    }
+
+    /// Read the same head the sealed seam refused. A closed log, a guarded
+    /// seam, Restore, deferred members and a second event retain the fence.
+    /// Finish a solitary tail here: there is no further stride to save.
+    fn yield_at_barrier(&mut self, manager: &RibManager, cursor: usize) -> bool {
+        if self.owed.stop != Some("barrier")
+            || cursor == 0
+            || !matches!(self.preparation, Some(CohortPreparation::Initial(_)))
+            || !self.deferred.is_empty()
+        {
+            return false;
+        }
+        let [first, second, ..] = &self.replacements[cursor..] else {
+            return false;
+        };
+        let exemplar = match manager.parked.head().map(RibUpdate::unmetered) {
+            Some(RibUpdate::PeerDown { peer, .. }) if *peer == first.peer => second.peer,
+            Some(
+                RibUpdate::PeerDown { .. }
+                | RibUpdate::RouteRefreshRequest { .. }
+                | RibUpdate::EndOfRib { .. },
+            ) => first.peer,
+            _ => return false,
+        };
+        self.owed.yielded = Some((first.peer, exemplar));
+        self.original_member_count = cursor;
+        for replacement in self.replacements.drain(cursor..) {
+            drop(replacement);
+            manager.replacement_checkpoint(false);
+        }
+        true
     }
 
     /// The parked phase's name, for per-phase work bounds in tests.
@@ -3362,7 +3400,11 @@ impl RibManager {
                 mut seen,
                 mut transition,
             } => {
-                if pending.replacements.len() < 2 {
+                // A departure can leave one registered member of an already
+                // partially committed pair. Its new proof covers that survivor.
+                if pending.replacements.len() < 2
+                    && !matches!(pending.preparation, Some(CohortPreparation::Resume(_)))
+                {
                     pending.phase = Some(CleanPolicyTransitionPhase::Classify { cursor, seen, transition });
                     return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::IneligibleShape);
                 }
@@ -3605,6 +3647,11 @@ impl RibManager {
                             return CleanPolicyTransitionAdvance::Fallback(pending, cause);
                         }
                         super::update_groups::PrestagedInventoryOutcome::Unusable(cause) => {
+                            if matches!(pending.preparation, Some(CohortPreparation::Resume(_))) {
+                                // Never rebuild an invalidated retry inventory in one fenced turn.
+                                pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
+                                return CleanPolicyTransitionAdvance::Fallback(pending, cause);
+                            }
                             let Some(snapshot) =
                                 manager.begin_clean_policy_transition_inventory(source, destination)
                             else {
@@ -4122,16 +4169,17 @@ impl RibManager {
                 // mutation can invalidate the prepared state.
                 // Never fall back from here — an envelope may already be on
                 // a member's wire (see the phase-level invariant comment).
-                // Flush stride-sized batches until the poll's wall-clock
-                // budget elapses. A member commit is ~0.1 ms but ~10 ms of
-                // interleaved actor work separates polls, so parking on a
-                // fixed member count makes emission start scale with fleet
-                // size; the budget bounds the readiness-seam latency
-                // instead.
+                // A departure can invalidate the entire sealed vector. Release
+                // unsent reservations before settling the committed prefix;
+                // the normal terminal pass still pays both groups' owed keys.
+                if pending.yield_at_barrier(manager, cursor) {
+                    super::retire_vec(&mut prepared, &mut || checkpoint());
+                }
+                // Flush stride-sized batches until the poll budget elapses.
                 let poll_start = std::time::Instant::now();
                 let mut flushed = 0_usize;
                 let page_source = prepared.len() == manager.group_ribs[&source].members.len();
-                loop {
+                while !prepared.is_empty() {
                     checkpoint();
                     // Whole members, each charged the keys its rs-control
                     // install visits, until one route slice of that work or
@@ -4259,8 +4307,8 @@ impl RibManager {
                     HashMap::new(),
                     false,
                 );
-                // Every member is committed: the pair takes the keys admitted
-                // at seams, after its commit envelopes and before the reply,
+                // Both groups take the keys admitted at seams, after this
+                // commit's envelopes and before the reply,
                 // as the UPDATEs would have reached it once the fence lifted.
                 // The source group may be detached by now; the targets come
                 // from membership, never `group_ribs[&source]`.
@@ -7972,7 +8020,7 @@ impl RibManager {
     /// A precommit failure hands off the original request before any emission.
     pub(super) fn handle_replace_peer_export_policies(
         &mut self,
-        preparation: Option<std::num::NonZeroU64>,
+        preparation: Option<CohortPreparation>,
         replacements: Vec<PeerExportPolicyReplacement>,
         reply: tokio::sync::oneshot::Sender<
             Result<crate::update::ExportPolicyCohortOutcome, String>,
@@ -8014,7 +8062,7 @@ impl RibManager {
 
     fn begin_clean_policy_transition(
         &mut self,
-        preparation: Option<std::num::NonZeroU64>,
+        preparation: Option<CohortPreparation>,
         replacements: Vec<PeerExportPolicyReplacement>,
         mut reply: Option<
             tokio::sync::oneshot::Sender<Result<crate::update::ExportPolicyCohortOutcome, String>>,
@@ -8107,8 +8155,8 @@ impl RibManager {
                         walk.peer,
                     );
                 }
-                if let Some(id) = preparation {
-                    self.settle_prepared_clean_batch(id);
+                if let Some(prepared) = preparation {
+                    self.settle_prepared_clean_batch(prepared.id());
                 } else {
                     self.discard_prepared_export_destination();
                 }

@@ -916,7 +916,10 @@ async fn check_refresh_after_handoff(partial_clean: bool, prepared: bool) {
             panic!("expected cohort RIB command");
         };
         assert_eq!(replacements.len(), peers.len());
-        assert_eq!(preparation, issued);
+        assert_eq!(
+            preparation,
+            issued.map(rustbgpd_rib::update::CohortPreparation::Initial)
+        );
         if partial_clean {
             let deferred: Vec<_> = replacements
                 .iter()
@@ -3668,6 +3671,108 @@ async fn paced_admission_rechecks_the_deadline_after_waiting_for_capacity() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn yielded_cohort_keeps_the_original_priors_until_the_suffix_settles() {
+    use rustbgpd_rib::update::{
+        CohortPreparation, DestinationPreparation, ExportPolicyCohortOutcome,
+    };
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Case {
+        Refused,
+        LostPrepare,
+        LostCommit,
+        Full,
+        Success,
+    }
+    use Case::{Full, LostCommit, LostPrepare, Refused, Success};
+    for case in [Refused, LostPrepare, LostCommit, Full, Success] {
+        let (mut manager, mut rx, peers, installs) = paced_handoff_fixture(47, 4);
+        let next = deny_policy_chain();
+        let apply = manager.apply_resolved_policy_snapshot(paced_targets(&peers, &next));
+        let drive = async {
+            let initial = prepare_for_handoff(&mut rx, true).await.unwrap();
+            let RibUpdate::ReplacePeerExportPolicies {
+                preparation,
+                replacements,
+                reply,
+            } = recv_rib(&mut rx).await
+            else {
+                panic!("initial cohort")
+            };
+            assert_eq!(preparation, Some(CohortPreparation::Initial(initial)));
+            let first = replacements[1].peer;
+            let exemplar = replacements[2].peer;
+            reply
+                .send(Ok(ExportPolicyCohortOutcome::Yielded { first, exemplar }))
+                .unwrap();
+            let RibUpdate::PrepareExportPolicyDestination {
+                preparation: Some(id),
+                peer,
+                reply,
+                ..
+            } = recv_rib(&mut rx).await
+            else {
+                panic!("fresh Prepare")
+            };
+            assert_ne!(id, initial);
+            assert_eq!(peer, exemplar);
+            assert_eq!(installs.load(Ordering::SeqCst), peers.len());
+            match case {
+                Case::Refused => reply.send(Err("fresh Prepare refused".into())).unwrap(),
+                Case::LostPrepare => drop(reply),
+                _ => {
+                    reply.send(Ok(DestinationPreparation::Staged)).unwrap();
+                    let RibUpdate::ReplacePeerExportPolicies {
+                        preparation,
+                        replacements: suffix,
+                        reply,
+                    } = recv_rib(&mut rx).await
+                    else {
+                        panic!("resumed cohort")
+                    };
+                    assert_eq!(preparation, Some(CohortPreparation::Resume(id)));
+                    assert!(
+                        suffix
+                            .iter()
+                            .map(|r| r.peer)
+                            .eq(replacements[1..].iter().map(|r| r.peer))
+                    );
+                    match case {
+                        Case::LostCommit => drop(reply),
+                        Case::Full => reply
+                            .send(Ok(
+                                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                            ))
+                            .unwrap(),
+                        Case::Success => {
+                            reply
+                                .send(Ok(ExportPolicyCohortOutcome::Committed))
+                                .unwrap();
+                            return;
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            expect_preparation_settled(&mut rx, id).await;
+            answer_restore(&mut rx, &peers).await;
+        };
+        let (result, ()) = tokio::join!(apply, drive);
+        let success = case == Case::Success;
+        assert_eq!(result.is_ok(), success, "{case:?}: {result:?}");
+        assert_eq!(
+            installs.load(Ordering::SeqCst),
+            peers.len() * if success { 1 } else { 2 }
+        );
+        for peer in peers {
+            let state = manager.peers.get(&key(peer)).unwrap();
+            assert_eq!(state.export_policy.as_ref(), success.then_some(&next));
+            assert!(!state.pending_export_apply);
+            manager.delete_peer(key(peer), false).await.unwrap();
+        }
+    }
+}
+
 /// A RIB error after a partial list fails the reload only after every
 /// captured prior is restored: those already applied and those not yet.
 #[tokio::test]
@@ -3701,7 +3806,10 @@ async fn check_partial_walk_rollback(partial_clean: bool, prepared: bool) {
             else {
                 panic!("expected clean cohort");
             };
-            assert_eq!(preparation, issued);
+            assert_eq!(
+                preparation,
+                issued.map(rustbgpd_rib::update::CohortPreparation::Initial)
+            );
             let deferred: Vec<_> = replacements
                 .iter()
                 .skip(usize::from(!prepared))
