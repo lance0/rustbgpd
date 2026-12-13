@@ -664,6 +664,7 @@ impl RtcMembership {
                 checkpoint();
                 nlri.matches(rt)
                     || (rt.as_es_import_rt().is_some()
+                        && nlri.prefix_len <= 96
                         && (rt.as_u64() ^ nlri.route_target_bits)
                             .checked_shr(96 - u32::from(nlri.prefix_len))
                             .unwrap_or(0)

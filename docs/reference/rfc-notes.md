@@ -1019,7 +1019,8 @@ does not make retained routes' stale next hops reachable.
   Target bits, so it also covers every Route Target. A longer partial prefix
   compares every covered Route Target bit. Lengths 1–31 cannot cover the
   origin-AS field and are rejected as malformed on decode.
-- Only Route Target extended communities match. Route Origin and other
+- Route Target extended communities match, and so does the EVPN ES-Import RT
+  (type 0x06, subtype 0x02) under RFC 7432 §7.6. Route Origin and other
   extended communities never match, even against the default membership.
 - The outbound RT membership gate applies this to VPN and EVPN advertisements
   toward a peer that negotiated RT-Constrain.

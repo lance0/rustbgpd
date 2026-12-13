@@ -5,6 +5,8 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## Unreleased
 
+- `RtcNlri::matches` now returns false for a prefix length above 96 instead of
+  panicking on the subtraction.
 - **Breaking (wire behavior):** `FlowSpec` numeric and bitmask operators now
   treat the first operator's AND bit as unset on decode and never emit it on
   encode, as RFC 8955 §4.2.1.1 and §4.2.1.2 require. `NumericMatch::and_bit`
