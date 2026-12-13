@@ -793,6 +793,9 @@ const CONSTRUCTS: &[&str] = &[
     "ast.literal.route-target-ipv4",
     "ast.literal.route-origin-ipv4",
     "ast.literal.well-known-ext",
+    "ast.literal.link-bandwidth",
+    "ast.literal.color",
+    "ast.literal.raw-ext",
     "ast.action.prepend",
     "ast.action.let",
     "ast.action.break",
@@ -905,6 +908,9 @@ const CONSTRUCTS: &[&str] = &[
     "ast.set.community.route-target",
     "ast.set.community.route-origin",
     "ast.set.community.well-known-ext",
+    "ast.set.community.link-bandwidth",
+    "ast.set.community.color",
+    "ast.set.community.raw-ext",
     "ast.set.pattern.standard",
     "ast.set.pattern.large",
     "ast.set.pattern.route-target",
@@ -1298,7 +1304,12 @@ fn ast_literal(lit: CommunityLit, seen: &mut Seen) {
             (true, true) => "ast.literal.route-target-ipv4",
             (false, true) => "ast.literal.route-origin-ipv4",
         },
-        CommunityLit::ExtRaw(_) => "ast.literal.well-known-ext",
+        CommunityLit::ExtRaw(raw) => match raw.to_be_bytes() {
+            [0x43, 0, 0, 0, 0, 0, 0, 0..=2] => "ast.literal.well-known-ext",
+            [0x40, 4, ..] => "ast.literal.link-bandwidth",
+            [3, 0x0b, 0, 0, ..] => "ast.literal.color",
+            _ => "ast.literal.raw-ext",
+        },
     });
 }
 
@@ -1573,7 +1584,12 @@ fn community_member(member: &CommunityMember, seen: &mut Seen) {
                 CommunityMatch::LargeCommunity { .. } => "ast.set.community.large",
                 CommunityMatch::RouteTarget { .. } => "ast.set.community.route-target",
                 CommunityMatch::RouteOrigin { .. } => "ast.set.community.route-origin",
-                CommunityMatch::ExactExt(_) => "ast.set.community.well-known-ext",
+                CommunityMatch::ExactExt(raw) => match raw.to_be_bytes() {
+                    [0x43, 0, 0, 0, 0, 0, 0, 0..=2] => "ast.set.community.well-known-ext",
+                    [0x40, 4, ..] => "ast.set.community.link-bandwidth",
+                    [3, 0x0b, 0, 0, ..] => "ast.set.community.color",
+                    _ => "ast.set.community.raw-ext",
+                },
             });
             return;
         }

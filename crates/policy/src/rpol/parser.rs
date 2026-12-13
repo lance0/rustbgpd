@@ -663,6 +663,53 @@ impl Parser<'_> {
     }
 
     fn ext_community_lit(&mut self, text: &str, span: Span) -> PResult<CommunityLit> {
+        if let Some(color) = text.strip_prefix("COLOR:") {
+            // RFC 9012 §4.3: transitive opaque, zero flags, four-octet color.
+            let value = self.parse_u32_text(color, span)?;
+            return Ok(CommunityLit::ExtRaw(
+                0x030b_0000_0000_0000 | u64::from(value),
+            ));
+        }
+        if let Some(body) = text.strip_prefix("LB:") {
+            let (admin, rate) = body.split_once(':').expect("token shape");
+            let asn = admin.parse::<u16>().map_err(|_| {
+                self.push_diag(Diagnostic::coded(
+                    DiagnosticCode::Parse,
+                    span,
+                    "link bandwidth ASN exceeds 65535; RFC 10005 recommends AS_TRANS (23456) for larger ASNs",
+                    "two-octet ASN required",
+                ));
+                Fail
+            })?;
+            let bytes = rate.parse::<u64>().map_err(|_| {
+                self.push_diag(Diagnostic::coded(
+                    DiagnosticCode::Parse,
+                    span,
+                    "link bandwidth in bytes per second does not fit in u64",
+                    "out of range",
+                ));
+                Fail
+            })?;
+            #[expect(
+                clippy::cast_precision_loss,
+                reason = "RFC 10005 encodes bytes/s rounded to binary32"
+            )]
+            let value = rustbgpd_wire::ExtendedCommunity::link_bandwidth(asn, bytes as f32);
+            return Ok(CommunityLit::ExtRaw(value.as_u64()));
+        }
+        if text.starts_with("0x") {
+            return crate::extcomm::parse(text)
+                .map(CommunityLit::ExtRaw)
+                .ok_or_else(|| {
+                    self.push_diag(Diagnostic::coded(
+                        DiagnosticCode::Parse,
+                        span,
+                        "raw extended community requires exactly 16 hex digits after `0x`",
+                        "expected eight wire octets",
+                    ));
+                    Fail
+                });
+        }
         let route_target = text.starts_with("RT:");
         let body = &text[3..];
         let (admin, local) = body.split_once(':').expect("token shape");

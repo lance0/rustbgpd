@@ -293,7 +293,15 @@ fn fmt_community_match(cm: &CommunityMatch) -> String {
         } => format!("LC:{global_admin}:{local_data1}:{local_data2}"),
         // Well-known values (e.g. the RFC 8097 OV_* states) render by
         // name via the wire Display impl; unknown raws render as hex.
-        CommunityMatch::ExactExt(raw) => rustbgpd_wire::ExtendedCommunity::new(*raw).to_string(),
+        CommunityMatch::ExactExt(raw) => {
+            let ec = rustbgpd_wire::ExtendedCommunity::new(*raw);
+            // RT:/RO: guards match across encodings; a hex guard does not.
+            if ec.route_target().is_some() || ec.route_origin().is_some() {
+                format!("0x{raw:016x}")
+            } else {
+                ec.to_string()
+            }
+        }
     }
 }
 
