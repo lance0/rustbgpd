@@ -1610,8 +1610,9 @@ impl RibManager {
     pub(super) fn reselect_newly_deferred_local(&mut self, previous: &HashSet<(Afi, Safi)>) {
         let families: HashSet<_> = self
             .deferred_selection_families()
-            .difference(previous)
-            .copied()
+            .into_iter()
+            // A Stage held back by a validation walk leaves its family deferred.
+            .filter(|family| !previous.contains(family) || self.held_stage_is_blocked(*family))
             .collect();
         if families.is_empty() {
             return;

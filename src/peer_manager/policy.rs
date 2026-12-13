@@ -2666,6 +2666,18 @@ impl PeerManager {
         budget.exclude_since(started);
     }
 
+    /// Serve waiting operator reads between finished neighbors without charging
+    /// the read service against `budget`.
+    async fn drain_operator_queries_excluding(
+        &mut self,
+        admission: OperatorReadAdmission,
+        budget: &mut LazyRibBudget,
+    ) {
+        let started = tokio::time::Instant::now();
+        self.drain_operator_queries(admission).await;
+        budget.exclude_since(started);
+    }
+
     async fn complete_policy_snapshot(
         &mut self,
         captured: Vec<CapturedResolvedPolicy>,
@@ -5436,6 +5448,11 @@ impl PeerManager {
                 }
             }
             self.serve_walk_events(&mut context.rollback).await;
+            // Any failed neighbor's retry intent is now recorded; serve one
+            // waiting read under the rollback's own admission setting without
+            // spending the shared rollback RIB budget.
+            self.drain_operator_queries_excluding(context.operator_reads, &mut context.rollback)
+                .await;
         }
 
         let mut duplicate = false;
@@ -8717,7 +8734,16 @@ impl PeerManager {
                 .await
             else {
                 applied.push((prior, latch));
+                self.drain_operator_queries(OperatorReadAdmission::Served)
+                    .await;
                 continue;
+            };
+            let undo_reads = if matches!(error, PeerLifecycleError::Precondition(_)) {
+                OperatorReadAdmission::Served
+            } else {
+                OperatorReadAdmission::Fenced {
+                    reason: "failed peer-group member may have applied part of its update",
+                }
             };
             let total = applied.len();
             let mut failures = Vec::new();
@@ -8732,7 +8758,12 @@ impl PeerManager {
                     )
                     .await
                 {
-                    Ok(()) => self.restore_max_prefix_latch(&restored, latch),
+                    Ok(()) => {
+                        self.restore_max_prefix_latch(&restored, latch);
+                        if failures.is_empty() {
+                            self.drain_operator_queries(undo_reads).await;
+                        }
+                    }
                     Err(restore_error) => failures.push(format!("{restored}: {restore_error}")),
                 }
             }

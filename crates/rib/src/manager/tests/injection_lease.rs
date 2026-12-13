@@ -45,13 +45,16 @@ impl Harness {
     async fn start_with(stall: Option<Duration>, observer: Option<StageObserver>) -> Self {
         let (tx, rx) = mpsc::channel(64);
         let metrics = BgpMetrics::new();
-        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
-        manager.test_ingest_stall = stall;
-        manager.replacement_readiness_test_hook = observer;
-        let leases = manager.injection_leases();
-        let (cancel, cancel_rx) = oneshot::channel();
-        let expiry = tokio::spawn(Arc::clone(&leases).run_expiry(tx.clone(), cancel_rx));
-        let manager = tokio::spawn(manager.run());
+        // Keep the manager out of the fixture future across the readiness wait.
+        let (leases, cancel, expiry, manager) = {
+            let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+            manager.test_ingest_stall = stall;
+            manager.replacement_readiness_test_hook = observer;
+            let leases = manager.injection_leases();
+            let (cancel, cancel_rx) = oneshot::channel();
+            let expiry = tokio::spawn(Arc::clone(&leases).run_expiry(tx.clone(), cancel_rx));
+            (leases, cancel, expiry, tokio::spawn(manager.run()))
+        };
         let (out_tx, mut out_rx) = mpsc::channel(64);
         tx.send(RibUpdate::PeerUp {
             supersedes: None,

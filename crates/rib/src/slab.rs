@@ -279,6 +279,7 @@ impl<T> RouteSlab<T> {
         self.segments.iter().flatten().filter_map(Option::as_ref)
     }
 
+    #[cfg(test)]
     pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.segments
             .iter_mut()
