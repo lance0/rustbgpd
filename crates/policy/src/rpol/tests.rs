@@ -14610,3 +14610,230 @@ fn route_family_covers_every_configured_wire_family() {
         );
     }
 }
+
+mod chain_static_loop_fuel {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+
+    use super::{RpolFile, SetStore, compile_rpol, route_ctx, run_rpol_tests, v4};
+    use crate::compile::{ChainNodeBudget, compile_chain};
+    use crate::engine::{NamedPolicy, PolicyAction, PolicyChain};
+    use crate::eval::{EvalErrorKind, MAX_EVAL_COST};
+    use rustbgpd_wire::RpkiValidation;
+
+    fn asn_set_source(name: &str, count: u32) -> String {
+        let mut out = format!("asn-set {name} {{ ");
+        for asn in 1..=count {
+            if asn > 1 {
+                out.push_str(", ");
+            }
+            write!(out, "{asn}").unwrap();
+        }
+        out.push_str(" }\n");
+        out
+    }
+
+    /// Exact boundary proof: a chain at `static_loop_iterations == MAX_EVAL_COST`
+    /// is accepted by `ChainNodeBudget` and succeeds at runtime consuming
+    /// exactly `MAX_EVAL_COST` fuel; one extra static iteration (`MAX_EVAL_COST + 1`)
+    /// is refused by `ChainNodeBudget` and exhausts fuel if run unbudgeted.
+    #[test]
+    fn exact_limit_runs_and_one_over_is_refused() {
+        let mut source = String::from("asn-set deny_asns { 65501 }\nasn-set one { 1 }\n");
+        source.push_str(&asn_set_source("s4000", 4000));
+        source.push_str("policy p50 {\n");
+        for i in 0..50 {
+            writeln!(
+                source,
+                "  term t{i} {{ for a in s4000 {{ if a in deny_asns {{ reject }} }} }}"
+            )
+            .unwrap();
+        }
+        source.push_str("}\npolicy p1 {\n");
+        source.push_str("  term t0 { for a in one { if a in deny_asns { reject } } }\n");
+        source.push_str("}\n");
+
+        let file = RpolFile::parse(&source).expect("compiles");
+        let mut store = SetStore::new();
+        let p50 = Arc::new(file.compile_policy("p50", &[], &mut store).expect("p50"));
+        let p1 = Arc::new(file.compile_policy("p1", &[], &mut store).expect("p1"));
+        assert_eq!(p50.policies[0].static_loop_iterations, 200_000);
+        assert_eq!(p1.policies[0].static_loop_iterations, 1);
+
+        let named_p50 = NamedPolicy::from_rpol("p50".to_string(), Arc::clone(&p50));
+        let named_p1 = NamedPolicy::from_rpol("p1".to_string(), Arc::clone(&p1));
+
+        // 5 * 200_000 = 1_000_000 == MAX_EVAL_COST: budget accepts AND runtime runs clean.
+        let mut budget = ChainNodeBudget::default();
+        let exact_members = vec![named_p50.clone(); 5];
+        for member in &exact_members {
+            budget.add_named(member, &mut store).unwrap();
+        }
+        let exact_chain =
+            compile_chain(&PolicyChain::from_named(exact_members.clone()), &mut store);
+        let ctx = route_ctx(v4(192, 0, 2, 0, 24), &[], RpkiValidation::NotFound);
+        let (result, consumed) = exact_chain.evaluate_measuring_fuel(&ctx);
+        assert_eq!(result.action, PolicyAction::Permit);
+        assert_eq!(consumed, MAX_EVAL_COST);
+
+        // +1 static loop iteration (1_000_001): budget refuses, and unbudgeted run exhausts fuel.
+        let err = budget.add_named(&named_p1, &mut store).unwrap_err();
+        assert!(err.contains("MAX_EVAL_COST"), "{err}");
+
+        let mut over_members = exact_members;
+        over_members.push(named_p1);
+        let over_chain = compile_chain(&PolicyChain::from_named(over_members), &mut store);
+        let (over_result, attr) = over_chain.evaluate_with_attribution(&ctx);
+        assert_eq!(over_result.action, PolicyAction::Deny);
+        assert_eq!(
+            attr.eval_error.map(|e| e.kind),
+            Some(EvalErrorKind::FuelExhausted)
+        );
+    }
+
+    /// Static loop accounting matches runtime fuel across nested named-set
+    /// loops, deduplicated asn-sets, `apply` calls (both sequential and inside
+    /// a loop), mutually exclusive `if`/`else` branches, and ignores
+    /// data-dependent route-attribute loops.
+    #[test]
+    fn nested_apply_dedup_if_else_and_route_attribute_loops() {
+        let source = r"
+asn-set deny_asns { 65501 }
+asn-set dup { 1, 1, 2 }
+asn-set s5 { 1, 2, 3, 4, 5 }
+asn-set s10 { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10 }
+asn-set s20 { 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20 }
+
+policy helper10 {
+    term t { for a in s10 { if a in deny_asns { reject } } }
+}
+
+policy helper20 {
+    term t { for a in s20 { if a in deny_asns { reject } } }
+}
+
+policy nested {
+    term t {
+        for a in s10 {
+            for b in s20 {
+                if b in deny_asns { reject }
+            }
+        }
+    }
+}
+
+policy dedup {
+    term t { for a in dup { if a in deny_asns { reject } } }
+}
+
+policy apply_and_loop {
+    term t {
+        apply helper10
+        apply helper10
+        for a in s5 {
+            apply helper10
+        }
+    }
+}
+
+policy branches {
+    term t {
+        if route.med == 1 {
+            apply helper10
+        } else {
+            apply helper20
+        }
+    }
+}
+
+policy route_attr_only {
+    term t {
+        for c in route.communities {
+            for a in s10 {
+                if a in deny_asns { reject }
+            }
+        }
+        for a in route.as-path {
+            if a in deny_asns { reject }
+        }
+    }
+}
+";
+        let file = RpolFile::parse(source).expect("compiles");
+        let mut store = SetStore::new();
+        let ctx = route_ctx(v4(192, 0, 2, 0, 24), &[], RpkiValidation::NotFound);
+
+        let mut check = |name: &str, expected_static: u64, expected_runtime: u64| {
+            let compiled = file.compile_policy(name, &[], &mut store).unwrap();
+            assert_eq!(
+                compiled.policies[0].static_loop_iterations, expected_static,
+                "{name} static"
+            );
+            let (result, consumed) = compiled.evaluate_measuring_fuel(&ctx);
+            assert_eq!(result.action, PolicyAction::Permit, "{name} verdict");
+            assert_eq!(consumed, expected_runtime, "{name} runtime fuel");
+        };
+
+        // Nested: 10 outer back-edges + 10 * 20 inner back-edges = 210.
+        check("nested", 210, 210);
+        // Deduplicated asn-set {1, 1, 2} iterates 2 elements.
+        check("dedup", 2, 2);
+        // Two sequential apply helper10 (20) + s5 loop * (1 + 10) (55) = 75.
+        check("apply_and_loop", 75, 75);
+        // Mutually exclusive if/else: max(10, 20) = 20 (on med=None, else runs -> 20).
+        check("branches", 20, 20);
+        // Route-attribute loops (even containing a named-set loop) count 0 statically.
+        check("route_attr_only", 0, 0);
+    }
+
+    /// `test` blocks (`expect chain`) and `compile_rpol` (`zero_param_chain`)
+    /// enforce the same cumulative static loop-iteration budget.
+    #[test]
+    fn test_runner_expect_chain_and_compile_rpol_enforce_budget() {
+        let mut source = String::from("asn-set deny_asns { 65501 }\n");
+        source.push_str(&asn_set_source("s4096", 4096));
+        source.push_str("policy p {\n");
+        for i in 0..81 {
+            writeln!(
+                source,
+                "  term t{i} {{ for a in s4096 {{ if a in deny_asns {{ reject }} }} }}"
+            )
+            .unwrap();
+        }
+        source.push_str(
+            "}\n\
+             test over {\n\
+               route { prefix 192.0.2.0/24 }\n\
+               expect chain [p, p, p, p] == accept\n\
+             }\n",
+        );
+
+        let report = run_rpol_tests(&source).expect("file parses");
+        assert_eq!(report.total, 1);
+        assert_eq!(report.failures.len(), 1);
+        assert!(
+            report.failures[0].message.contains("MAX_EVAL_COST"),
+            "{}",
+            report.failures[0].message
+        );
+
+        // Four distinct zero-param policies in one `compile_rpol` unit exceed MAX_EVAL_COST.
+        let mut multi = String::from("asn-set deny_asns { 65501 }\n");
+        multi.push_str(&asn_set_source("s4096", 4096));
+        for p in 0..4 {
+            writeln!(multi, "policy p{p} {{").unwrap();
+            for i in 0..81 {
+                writeln!(
+                    multi,
+                    "  term t{i} {{ for a in s4096 {{ if a in deny_asns {{ reject }} }} }}"
+                )
+                .unwrap();
+            }
+            multi.push_str("}\n");
+        }
+        let err = compile_rpol(&multi, &mut SetStore::new())
+            .expect_err("zero-param chain over MAX_EVAL_COST must fail");
+        let rendered = err.render("multi.rpol", &multi, false);
+        assert!(rendered.contains("MAX_EVAL_COST"), "{rendered}");
+    }
+}

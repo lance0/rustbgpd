@@ -669,6 +669,55 @@ impl RibManager {
         }
     }
 
+    /// Project only cross-family rows, from the action that belongs to the
+    /// same admitted entry. Never rewrite shared rows or re-evaluate policy.
+    fn advertised_next_hops(
+        &self,
+        peer: PeerId,
+        rows: &mut [crate::Route],
+        baseline: Option<&update_groups::RegroupBaseline>,
+    ) {
+        let mut profile = None;
+        for row in rows {
+            if !matches!(row.prefix, Prefix::V4(_)) || row.next_hop.is_ipv4() {
+                continue;
+            }
+            let Some(snapshot) = profile.get_or_insert_with(|| {
+                self.peer_export_encoders
+                    .get(&peer)
+                    .map(|encoder| encoder.snapshot())
+            }) else {
+                return;
+            };
+            let action = if let Some(baseline) = baseline {
+                baseline.next_hop_overrides.get(&(row.prefix, row.path_id))
+            } else if let Some(group) = self
+                .grouped_member_of(peer)
+                .and_then(|id| self.group_ribs.get(&id))
+            {
+                if let Some(frozen) = self.frozen_group_local_row(peer, &row.prefix) {
+                    frozen.action.as_ref()
+                } else {
+                    group
+                        .adv_entry_post_backstop_for(
+                            peer,
+                            &row.prefix,
+                            row.path_id,
+                            self.rs_control_context(peer),
+                        )
+                        .and_then(|entry| entry.nh)
+                }
+            } else {
+                self.adj_ribs_out
+                    .get(&peer)
+                    .and_then(|rib| rib.next_hop_override(&row.prefix, row.path_id))
+            };
+            if let Some(hop) = snapshot.unicast_wire_next_hop(row, action) {
+                row.next_hop = hop;
+            }
+        }
+    }
+
     /// Visit cancellation at bounded intervals even when every row is filtered
     /// out. Only matching committed rows are cloned; no export re-evaluation.
     pub(super) fn collect_advertised_flowspec(
@@ -1589,6 +1638,7 @@ impl RibManager {
                 // it exists only until the member's next successful resync.
                 let mut page = page_routes(baseline.unicast.values(), filter, after, page_size);
                 self.refresh_advertised_flags(scope, &mut page.routes);
+                self.advertised_next_hops(peer, &mut page.routes, Some(baseline));
                 // Advertised rows carry outbound path IDs, so they are not
                 // tagged; see `tag_injected_rows`.
                 let _ = reply.send(Ok(RoutePage {
@@ -1765,6 +1815,7 @@ impl RibManager {
         if let RouteQueryScope::Advertised { peer } = scope {
             self.rewrite_grouped_advertised_rows(peer, &mut page.routes);
             self.refresh_advertised_flags(scope, &mut page.routes);
+            self.advertised_next_hops(peer, &mut page.routes, None);
         } else {
             self.tag_injected_rows(&mut page);
         }

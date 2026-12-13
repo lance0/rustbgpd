@@ -6,7 +6,8 @@ replace its evidence. It reuses M90's site inputs, GoBGP member configs, and
 
 | Component | Exact boundary |
 |---|---|
-| ARouteServer | Python package 1.23.2; Docker schema-2 manifest `sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc64af1f5bbdce7819e8d1c34d66`; image config `sha256:4a08ef740f00a119f5897b0f834da9ff172a282c93d47fdff636c3b50c9aec93`; upstream `v1.23.2` commit `85f24252564822556bd93cb9eba1f73d1e8268ea` |
+| ARouteServer (1.23.2 leg) | Python package 1.23.2; Docker schema-2 manifest `sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc64af1f5bbdce7819e8d1c34d66`; image config `sha256:4a08ef740f00a119f5897b0f834da9ff172a282c93d47fdff636c3b50c9aec93`; upstream `v1.23.2` commit `85f24252564822556bd93cb9eba1f73d1e8268ea` |
+| ARouteServer (1.27.0 leg) | Python package 1.27.0; Docker schema-2 manifest `sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8`; image config `sha256:f50b6ada96a9b5022201727ea6b6a4d54297bd180cb5b62f367730930065ef8c` |
 | BIRD | 2.19.3 source archive SHA-256 `853ea9e9adc36ea5277c3883c5ceddf06460fc496743dbdbff191975e1f55ebd`, staged by the shared producer before image build; ARouteServer target 2.16; exact runtime version plus `bird -p` before daemon start |
 | GoBGP | 4.11.0 release archive SHA-256 `b45eefb6f8cb662740efa99631f14bac23c9ea8cca158843293a3ecb5cbc72b6`; `gobgp` binary SHA-256 `f2a64916729cb019a6b1b8e1ff83cbf2653d93eae1c5ece498e586bf26afab93`; `gobgpd` binary SHA-256 `58127efa0ff1aaeadfbb802c771b18134c401c8c16229b6d3d2ab30935f288b2` |
 | rustbgpd | Source contains the post-M103 boundary `350eb813b7a2a71ccfae2084d033253e96419cea`; the driver requires the exact checked-out SHA and records the same-run local `rustbgpd:dev` image ID |
@@ -44,7 +45,7 @@ historical `rest` prose from M90's summary.
 
 ## Acceptance boundary
 
-The proof is green only when both halves pass in the same checkout:
+The proof is green only when all three checks pass in the same checkout:
 
 1. The unchanged M90 context-ingestion proof finishes exactly 23/23. It runs a
    fresh pinned-image `template-context` dump, requires byte equality with the
@@ -56,6 +57,21 @@ The proof is green only when both halves pass in the same checkout:
    tree, drives all 11 routes, checks both verdicts, exact rustbgpd
    policy/term attribution and BIRD cause communities for every rejection,
    and requires all six sessions to survive.
+
+3. The M104 1.27.0 leg (`site-1.27/{general.yml,clients.yml,bgpq4-stub.sh}`,
+   reusing the same topology, GoBGP member configs, and bogons) finishes exactly
+   46 passed / 0 failed. Both daemons are rendered from the same ARouteServer
+   1.27.0 site with `blackhole_filtering.client_community`: `member1` (`action:
+   add`, `64500:666` + `LC:64500:666:1`), `member2` (`action: replace`,
+   `64501:666` + `LC:64501:666:1`), and `member3` (control, no client
+   community). For each receiving client, the driver compares the complete
+   sorted community set delivered by rustbgpd and BIRD in the member's
+   `adj-in` against the exact expected value (including normal non-blackhole
+   control routes on all three clients) and requires all six sessions to survive. Passing
+   `--red-proof-drop-client-community` (or
+   `M104_RED_PROOF_DROP_CLIENT_COMMUNITY=1`) strips the rendered client
+   communities from rustbgpd's `config.toml` before startup so the live
+   differential fails on the exact divergence.
 
 Any input hash, image identity, source SHA, renderer output, manifest
 cardinality, verdict, term, cause, or session delta stops the proof. There is
@@ -85,9 +101,11 @@ docker build --build-arg TARGETARCH=amd64 \
   -t gobgp:v4.11.0-m104 -f tests/interop/Dockerfile.gobgp-v47 tests/interop
 docker pull \
   pierky/arouteserver@sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc64af1f5bbdce7819e8d1c34d66
+docker pull \
+  pierky/arouteserver@sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8
 ```
 
-Then run both proof halves:
+Then run both proof halves (plus the 1.27.0 leg on a fresh deploy):
 
 ```bash
 M90_ARS_IMAGE='pierky/arouteserver@sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc64af1f5bbdce7819e8d1c34d66' \
@@ -96,6 +114,11 @@ M90_ARS_IMAGE='pierky/arouteserver@sha256:ba0e9c0b541c63acf0765a08fd2e09c2bba9dc
 containerlab deploy -t tests/interop/m104-arouteserver-current-rs-differential.clab.yml
 M104_EXPECTED_GIT_SHA="$(git rev-parse HEAD)" \
   bash tests/interop/scripts/test-m104-arouteserver-current-rs-differential.sh
+containerlab destroy -t tests/interop/m104-arouteserver-current-rs-differential.clab.yml --cleanup
+
+containerlab deploy -t tests/interop/m104-arouteserver-current-rs-differential.clab.yml
+M104_EXPECTED_GIT_SHA="$(git rev-parse HEAD)" \
+  bash tests/interop/scripts/test-m104-arouteserver-current-rs-differential.sh --leg-1-27
 containerlab destroy -t tests/interop/m104-arouteserver-current-rs-differential.clab.yml --cleanup
 ```
 

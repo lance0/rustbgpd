@@ -710,6 +710,8 @@ impl DetailRows {
 
 fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     let cfg = n.config.as_ref();
+    let retained = n.retention_only == Some(true);
+    let absent = absent_posture_label(n);
     let mut rows = DetailRows::default();
     // An interface-only neighbor has no address of its own; its interface
     // names it, and Learned Address below carries the endpoint.
@@ -746,17 +748,33 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     rows.field(
         0,
         "Description",
-        cfg.map(|c| c.description.as_str()).unwrap_or(""),
+        if retained {
+            absent.to_string()
+        } else {
+            cfg.map(|c| c.description.clone()).unwrap_or_default()
+        },
     );
     rows.field(0, "Peer Source", output::neighbor_source_label(n));
-    rows.field(0, "Hold Time", cfg.map(|c| c.hold_time).unwrap_or(0));
+    rows.field(
+        0,
+        "Hold Time",
+        if retained {
+            absent.to_string()
+        } else {
+            cfg.map_or(0, |c| c.hold_time).to_string()
+        },
+    );
     if let Some(minimum) = cfg.and_then(|c| c.min_hold_time) {
         rows.field(0, "Minimum Hold Time", minimum);
     }
     rows.field(
         0,
         "Send Hold Time",
-        cfg.and_then(|c| c.send_hold_time).unwrap_or(0),
+        if retained {
+            absent.to_string()
+        } else {
+            cfg.and_then(|c| c.send_hold_time).unwrap_or(0).to_string()
+        },
     );
     rows.field(
         0,
@@ -776,7 +794,11 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     rows.field(
         0,
         "Families",
-        cfg.map(|c| c.families.join(", ")).unwrap_or_default(),
+        if retained {
+            absent.to_string()
+        } else {
+            cfg.map(|c| c.families.join(", ")).unwrap_or_default()
+        },
     );
     if let Some(required) = cfg
         .map(|c| &c.required_families)
@@ -829,15 +851,23 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
             );
         }
     }
-    let peer_group = cfg.map(|c| c.peer_group.as_str()).unwrap_or("");
-    if !peer_group.is_empty() {
-        rows.field(0, "Peer Group", peer_group);
+    if retained {
+        rows.field(0, "Peer Group", absent);
+    } else {
+        let peer_group = cfg.map(|c| c.peer_group.as_str()).unwrap_or("");
+        if !peer_group.is_empty() {
+            rows.field(0, "Peer Group", peer_group);
+        }
     }
     rows.field(0, "RR Client", n.route_reflector_client);
     rows.field(
         0,
         "Route Server Client",
-        cfg.map(|c| c.route_server_client).unwrap_or(false),
+        if retained {
+            absent.to_string()
+        } else {
+            cfg.is_some_and(|c| c.route_server_client).to_string()
+        },
     );
     if let Some(codes) = cfg
         .map(|config| config.discard_path_attributes.as_slice())
@@ -3163,6 +3193,29 @@ Last Error:               last_error-value
         assert!(human.contains("\nPeer Source: dynamic\n"));
         assert!(human.contains("\nEffective Posture: unknown (not exposed by daemon)\n"));
         assert_eq!(next_hop_ownership_label(i32::MAX), "unknown");
+    }
+
+    #[test]
+    fn retention_only_human_detail_has_no_configuration() {
+        let state = crate::proto::NeighborState {
+            config: Some(crate::proto::NeighborConfig {
+                address: "198.51.100.2".into(),
+                ..Default::default()
+            }),
+            retention_only: Some(true),
+            ..Default::default()
+        };
+        let human = collapse_value_padding(render_neighbor_detail_human(&state).as_bytes());
+        for line in [
+            "\nDescription: none (retention-only row: no configuration)\n",
+            "\nHold Time: none (retention-only row: no configuration)\n",
+            "\nSend Hold Time: none (retention-only row: no configuration)\n",
+            "\nFamilies: none (retention-only row: no configuration)\n",
+            "\nPeer Group: none (retention-only row: no configuration)\n",
+            "\nRoute Server Client: none (retention-only row: no configuration)\n",
+        ] {
+            assert!(human.contains(line), "{line:?} in {human}");
+        }
     }
 
     /// Load-bearing proof: collapsing protobuf presence, ignoring stale, or

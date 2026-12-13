@@ -6,7 +6,7 @@
 //! TOML plus an integrity manifest for the accepted external-source roster;
 //! they hash but do not archive referenced `.rpol` or dataset bytes.
 //!
-//! V2 payloads and bounded metadata-only v3 rows share one chronology.
+//! Payloads (v2/v4) and bounded metadata-only rows (v3/v5) share one chronology.
 //! Retired TOML is ignored and retained.
 
 #![deny(unsafe_code)]
@@ -36,6 +36,7 @@ pub struct MixedHistoryEntry {
     pub summary: String,
     pub normalized_toml_bytes: Option<u64>,
     pub metadata_only_reason: Option<String>,
+    pub principal: Option<String>,
     row: v2::StoredRow,
 }
 
@@ -45,17 +46,27 @@ pub(crate) enum RecordOutcome {
     Deduplicated { evicted: usize },
 }
 
+const MAX_HISTORY_PRINCIPAL: usize = 4096;
+
+fn valid_principal(version: u32, legacy: u32, attributed: u32, principal: Option<&str>) -> bool {
+    match principal {
+        None => version == legacy,
+        Some(name) => version == attributed && name.len() <= MAX_HISTORY_PRINCIPAL,
+    }
+}
+
 #[cfg(test)]
 pub fn record_accepted(dir: &Path, snapshot: &AcceptedConfigSnapshot) -> io::Result<RecordOutcome> {
-    record_accepted_at(dir, None, snapshot)
+    record_accepted_at(dir, None, snapshot, None)
 }
 
 pub(crate) fn record_accepted_at(
     dir: &Path,
     parent: Option<&std::fs::File>,
     snapshot: &AcceptedConfigSnapshot,
+    principal: Option<&str>,
 ) -> io::Result<RecordOutcome> {
-    v2::record_snapshot(dir, parent, snapshot).map(|(recorded, evicted)| {
+    v2::record_snapshot(dir, parent, snapshot, principal).map(|(recorded, evicted)| {
         if recorded {
             RecordOutcome::Recorded { evicted }
         } else {
@@ -117,7 +128,8 @@ pub(crate) fn list_mixed_at(
 ) -> io::Result<Vec<MixedHistoryEntry>> {
     v2::scan_mixed_at(dir, parent).map(|rows| {
         rows.into_iter()
-            .map(|row| MixedHistoryEntry {
+            .map(|mut row| MixedHistoryEntry {
+                principal: row.principal.take(),
                 index: row.index,
                 timestamp_unix_seconds: row.timestamp_unix_seconds,
                 sha256: row.verified_sha256.map(|digest| v2::encode_hex(&digest)),
@@ -323,6 +335,7 @@ path = "customers.txt"
         let dir = released_v074_history();
         let entries = list_mixed(dir.path()).unwrap();
         assert_eq!(entries.len(), 2);
+        assert!(entries.iter().all(|entry| entry.principal.is_none()));
         let metadata = &entries[0];
         assert_eq!((metadata.index, metadata.row.sequence), (0, 2));
         assert_eq!(metadata.status, HistoryStatus::MetadataOnly);
@@ -374,6 +387,49 @@ path = "customers.txt"
     }
 
     #[test]
+    fn duplicate_snapshot_keeps_the_first_principal() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot =
+            AcceptedConfigSnapshot::load(&external_source_fixture(dir.path()), None).unwrap();
+        let history = history_dir(dir.path());
+        for caller in ["deployer", "on-call"] {
+            record_accepted_at(&history, None, &snapshot, Some(caller)).unwrap();
+        }
+        let rows = list_mixed(&history).unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].principal.as_deref(), Some("deployer"));
+    }
+
+    #[test]
+    fn oversized_label_keeps_the_snapshot_without_inventing_a_shorter_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let snapshot =
+            AcceptedConfigSnapshot::load(&external_source_fixture(dir.path()), None).unwrap();
+        let history = history_dir(dir.path());
+        let name = "a".repeat(MAX_HISTORY_PRINCIPAL + 1);
+        record_accepted_at(&history, None, &snapshot, Some(&name)).unwrap();
+        let rows = list_mixed(&history).unwrap();
+        assert_eq!(rows[0].status, HistoryStatus::Recorded);
+        assert!(rows[0].principal.is_none());
+    }
+
+    #[test]
+    fn history_requires_matching_attribution_in_filename_and_payload() {
+        let dir = released_v074_history();
+        let old = list_mixed(dir.path()).unwrap();
+        for (row, from, to) in [(&old[0], "v3-", "v5-"), (&old[1], "v2-", "v4-")] {
+            let name = row.row.filename.to_str().unwrap();
+            fs::rename(&row.row.path, dir.path().join(name.replacen(from, to, 1))).unwrap();
+        }
+        let entries = list_mixed(dir.path()).unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|row| row.status == HistoryStatus::Unreadable && row.principal.is_none())
+        );
+    }
+
+    #[test]
     fn released_v074_history_future_copy_retains_slot_and_blocks_recording() {
         let dir = released_v074_history();
         let entries = list_mixed(dir.path()).unwrap();
@@ -383,11 +439,11 @@ path = "customers.txt"
                 .filename
                 .to_str()
                 .unwrap()
-                .replacen("v3-", "v4-", 1),
+                .replacen("v3-", "v6-", 1),
         );
         let future = fs::read_to_string(&metadata.path).unwrap().replacen(
             "\"version\":3",
-            "\"version\":4",
+            "\"version\":6",
             1,
         );
         fs::write(&path, &future).unwrap();

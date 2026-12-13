@@ -730,7 +730,7 @@ pub(crate) fn desired_programs_single_dst(
     entry
         .alias_group_key
         .is_none_or(|(esi, tag)| conflicting.contains(&AliasGroupKey::new(vni, esi, tag)))
-        || instance.is_none_or(|instance| !instance.apply_aliasing_ecmp)
+        || instance.is_some_and(|instance| !instance.apply_aliasing_ecmp)
         || !all_same_family(entry)
 }
 
@@ -3169,6 +3169,17 @@ mod tests {
             "RemoveFdbNhg must precede AddRemoteFdb in {:?}",
             plan.ops,
         );
+    }
+
+    #[test]
+    fn desired_single_dst_missing_instance_is_aliasing_enabled() {
+        let entry = entry_multi_homed("10.0.0.2", &["10.0.0.3"], 7);
+        assert!(!desired_programs_single_dst(
+            vni(100),
+            &entry,
+            None,
+            &BTreeSet::new()
+        ));
     }
 
     #[test]

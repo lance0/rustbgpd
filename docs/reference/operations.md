@@ -581,10 +581,11 @@ For operators coming from Junos, the four verbs map directly:
 | `rollback N` | `rbgp config rollback N` |
 
 The daemon retains a bounded, best-effort history of up to 20 recognized rows
-under `<runtime_state_dir>/config-history/`. Payload-bearing v2 rows and
-metadata-only v3 rows share that count and sequence. A new v2 row deduplicates
-only when the newest mixed-history row is verified v2 with matching TOML and
-manifest. Unreadable/duplicate rows count; retired TOML is ignored and retained. Transactions and gRPC CRUD record after writes. Boot and
+under `<runtime_state_dir>/config-history/`. Payload rows (v2/v4) and
+metadata-only rows (v3/v5) share that count and sequence. If the newest
+verified payload has the same TOML and manifest, the daemon keeps that row
+and its original attribution. Unreadable and duplicate rows count; retired
+TOML is ignored and retained. Transactions and gRPC CRUD record after writes. Boot and
 successful SIGHUP reload also record the canonical validated snapshot on a
 best-effort basis; SIGHUP does not rewrite the operator's file. History
 survives restarts:
@@ -604,6 +605,19 @@ rbgp config rollback "$HISTORY_INDEX"
 rbgp config rollback "$HISTORY_INDEX" --confirm-id undo-1 --confirm-timeout 120
 rbgp config confirm undo-1
 ```
+
+`principal` names the authenticated caller of an apply (including streamed
+apply and gNMI Set), manual rollback or abort. Everyone with `sensitive_read`
+access can see the label even after that principal leaves the configuration.
+Boot, SIGHUP, timeout rollback and boot revert show `none (local or automatic)`
+(JSON `""`), never the original committer. `unknown` (JSON `null`) means
+unavailable: an older daemon or row, an unreadable row, a non-transaction
+write, or a label over 4 KiB. The daemon warns and omits oversized labels
+rather than truncating them. Use the `grpc_authz` log for individual calls,
+including requests that did not produce a new snapshot.
+A boot row records what the daemon loaded, not who wrote the file. If a
+transaction published the config but its history write failed, a new row
+at the next boot shows `none (local or automatic)`.
 
 At boot, history directory ownership and private permissions are checked before
 gRPC starts serving. Recording then runs on the blocking pool, so a slow history
@@ -641,16 +655,16 @@ error without calling a mutation RPC.
 provenance status, and—when recorded—a config-source hash over that TOML digest
 plus the canonical accepted rpol/dataset source roster. It also shows a one-line
 summary per entry, never config document contents. The listing also exposes
-normalized byte count and a metadata-only reason. Valid v2 rows are `recorded`;
+normalized byte count and a metadata-only reason. Valid payloads are `recorded`;
 corrupt or duplicate-sequence rows are `unreadable` with both digests withheld.
-Accepted normalized TOML strictly above 10 MiB produces a `metadata_only` v3
+Accepted normalized TOML strictly above 10 MiB produces a `metadata_only`
 row, explicitly marked metadata-only and rollback-ineligible in human output
-and with `rollback_eligible: false` in JSON. Exactly 10 MiB remains v2. A v3
-row contains only hashes, byte count, recording identity, and a redacted summary;
+and with `rollback_eligible: false` in JSON. Exactly 10 MiB retains a payload.
+A metadata row contains hashes, byte count, recording identity and a redacted summary;
 it never retains normalized TOML or the external-source roster. It is capped
-at 64 KiB, with a 4 KiB summary limit. Only an identical verified newest v3
+at 64 KiB, with a 4 KiB summary limit. Only an identical verified newest metadata
 row deduplicates a new metadata record, comparing both hashes and byte count.
-An intervening v2 or unreadable row prevents that deduplication. New large rows
+An intervening payload or unreadable row prevents that deduplication. New large rows
 can evict old rollback-capable rows; successful eviction counts appear in the
 daemon log. Recording failure warns and leaves the accepted config authoritative.
 A directory containing over twenty recognized finals fails listing before any
@@ -663,7 +677,7 @@ an independent deployment copy of large configurations and their source data.
 
 Index 0 means the newest config-history row, not
 necessarily the running or currently persisted config. `config rollback N`
-accepts v2 only when one load reproduces TOML/manifest/source digests;
+accepts a payload only when one load reproduces TOML/manifest/source digests;
 unreadable/mismatched rows fail closed before mutation. An eligible
 row is routed through the **same transaction path as
 `config apply`**: the same plan classification, the same reload-impact and
@@ -671,7 +685,7 @@ update-group annotations, and the same receipts and exit codes. Confirmed rollba
 remains subject to that planner: a full-snapshot rollback with external policy
 inputs is admitted only when the verified history row's `.rpol`/dataset identity is
 byte-identical to the currently accepted one, and an unchanged-external-input
-pure-`[[fib_tables]]` rollback can carry the provenance-verified v2 history
+pure-`[[fib_tables]]` rollback can carry the provenance-verified history
 row's exact accepted prior snapshot through v3 authority. Rolling back across
 an external-content change stays rejected — reload the sources first.
 There is no second apply engine —
@@ -680,9 +694,9 @@ commit live (for example restart-required `[global]` fields) is rejected
 without mutation, exactly like an apply of that file would be. Rolling back
 past the retained history fails cleanly, naming how many entries exist.
 
-Each retained row includes the normalized-TOML digest. V2 rows also hash the
+Each retained row includes the normalized-TOML digest. Payload rows also hash the
 canonical accepted `.rpol` and dataset source roster, lengths, and content
-digests, but do not archive those external bytes. V2 rollback performs one
+digests, but do not archive those external bytes. Rollback performs one
 detached load and requires the live sources to reproduce that identity exactly.
 Keep the operator-authored TOML, `.rpol` graph, and datasets under version control or
 another coordinated deployment system.
@@ -3109,7 +3123,7 @@ without a `reason` label encode the mechanism in the metric name.
 | `bgp_role_mismatch_total{peer,local_role,remote_role}` | OPENs refused with RFC 9234 Role Mismatch (NOTIFICATION 2/11). `local_role` is the configured Role, or `none`. `remote_role` is the first assigned Role in the OPEN (`provider`, `route_server`, `route_server_client`, `customer`, `peer`); `unrecognized` when the OPEN carries Role capabilities with only unassigned values (5-255) or a length other than 1, with the raw value in the warning log's `remote_role_raw` field; `none` when the OPEN carries no Role capability (a `strict_role` rejection). See [RFC notes](rfc-notes.md#rfc-9234--roles-and-only-to-customer). |
 | `bgp_as_path_loop_detected_total{peer}` | Announced NLRI rejected because our own ASN appears in the received `AS_PATH` (RFC 4271 §9.1.2), counted across every address family, including EVPN and FlowSpec. No `reason` label — the mechanism is the metric name; withdrawals in the same UPDATE are still processed |
 | `bgp_rr_loop_detected_total{peer}` | UPDATEs rejected by route-reflection loop detection (RFC 4456 §8). No `reason` label; the debug log line emitted with each increment carries `reason=originator_id` (received `ORIGINATOR_ID` equals our router-id) or `reason=cluster_list` (our cluster-id already in `CLUSTER_LIST`) |
-| `bgp_bgpls_nlri_discarded_total{peer}` | Known BGP-LS NLRIs dropped for out-of-order descriptor TLVs (RFC 9552 fault management). The affected NLRI is isolated and the session is preserved; each increment carries a `family=bgp_ls` debug log line. Fatal BGP-LS framing/length errors are not counted here — they still reset the session |
+| `bgp_bgpls_nlri_discarded_total{peer}` | Known BGP-LS NLRIs dropped for incorrect TLV order or malformed, repeated or unordered Node Descriptor sub-TLVs (RFC 9552 fault management). The affected NLRI is isolated and the session is preserved; each increment carries a `family=bgp_ls` debug log line. Fatal BGP-LS framing/length errors are not counted here — they still reset the session |
 | `bgp_vpn_flowspec_nlri_discarded_total{peer}` | Received IPv4 and IPv6 VPN FlowSpec NLRIs (AFI 1 or 2 / SAFI 134), announced or withdrawn, decoded and then discarded before the Adj-RIB-In. The counter combines both families per peer; the debug log identifies `family=l3vpn_ipv4_flowspec` or `family=l3vpn_ipv6_flowspec`. Both families are scoped to local origination, so received rules are never stored, selected, reflected or validated. Counted only when the session negotiated the corresponding family. A malformed NLRI takes the FlowSpec malformed-input path instead. |
 | `bgp_evpn_recovery_provenance_exhausted_total{cause}` | EVPN recovery-provenance resets executed by the exact captured connection. The counter stays zero while EVPN grouping is inactive. `cause` is `peer_limit`, `daemon_limit`, `allocation_failure`, `capture_unavailable`, or `admission_invariant`; there are no peer or generation labels. Full queues and rejected or dropped execution receipts retain a bounded retry. Stale, closed, duplicate, or merely queued requests do not increment this counter. One structured WARN includes the reset peer/session, attempted peer/daemon byte charges and both caps when the reset is accepted; it identifies a distinct limiting peer when shared metadata resizing would exceed another peer's cap. A separate bounded warning reports a missing execution receipt. Fixed actor acknowledgement/control slots are separate from charged route-key provenance. This is a session reset after recovery admission was refused, not transparent recovery. |
 | `bgp_evpn_nlri_discarded_total{peer}` | Unrecognized or unsupported EVPN typed NLRIs discarded under RFC 7606 §5.4 while supported routes in the same MP attribute and the session are preserved. This existing counter remains the peer aggregate across announcements and withdrawals. Malformed EVPN framing and malformed payloads for supported types are not counted here and retain their existing decode-error handling. |

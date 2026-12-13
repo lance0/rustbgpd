@@ -130,7 +130,7 @@ impl LaunchIdentity {
                 return collision.to_string();
             }
             format!(
-                "v3 commit-confirm boot authority is invalid or unavailable ({:?}); inspect the config-adjacent locator and fixed owner-only pending files",
+                "v3 commit-confirm boot authority is invalid or unavailable ({:?}); inspect the config-adjacent locator and fixed owner-only pending files: {message}",
                 error.kind()
             )
         })
@@ -188,7 +188,11 @@ impl LaunchIdentity {
         )?;
         let accepted =
             AcceptedConfigSnapshot::load_restored(raw_toml, &recorded_target, source_target)
-                .map_err(|_| invalid("journaled prior sources are unavailable or changed"))?;
+                .map_err(|error| {
+                    invalid(format!(
+                        "journaled prior sources are unavailable or changed: {error}"
+                    ))
+                })?;
         verify_snapshot(&accepted, raw_toml, &metadata_wire)?;
 
         super::refuse_retired_journal(&super::journal_path(
@@ -2280,6 +2284,76 @@ log_format = "json"
             assert_eq!(fs::read(&fixture.config).unwrap(), candidate, "{mutation}");
             assert_eq!(unconfirmed_backups(&fixture.config), Vec::<PathBuf>::new());
         }
+    }
+
+    #[test]
+    fn boot_revert_error_names_the_cause() {
+        let fixture = fixture();
+        fixture
+            .launch
+            .publish(&fixture.state, "deploy-1", 9, &fixture.prior)
+            .unwrap();
+        let candidate = b"unconfirmed candidate";
+        fs::write(&fixture.config, candidate).unwrap();
+        let bad = b"not = [";
+        let mut wire = decode_metadata(&fs::read(&fixture.metadata).unwrap()).unwrap();
+        wire.raw_length = bad.len() as u64;
+        wire.raw_sha256 = Sha256::digest(bad).into();
+        wire.manifest.toml_sha256 = wire.raw_sha256;
+        wire.raw_source_sha256 = history_v2::manifest_source_sha256(&wire.manifest);
+        let path = fixture.launch.locator_path();
+        let mut locator = decode_locator(&fs::read(&path).unwrap()).unwrap();
+        locator.prior_sha256 = wire.raw_sha256;
+        locator.prior_source_sha256 = wire.raw_source_sha256;
+        fs::write(&path, encode_locator(&locator).unwrap()).unwrap();
+        fs::write(&fixture.metadata, encode_metadata(&wire).unwrap()).unwrap();
+        fs::write(&fixture.raw, bad).unwrap();
+        let Err(error) = fixture.launch.boot_revert_check() else {
+            panic!("invalid prior config must fail boot revert");
+        };
+        let text = error.clone();
+        assert!(
+            text.contains(
+                "journaled prior sources are unavailable or changed: error: failed to parse config"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("password") && !text.contains("secret"),
+            "{text}"
+        );
+        assert_eq!(fs::read(&fixture.config).unwrap(), candidate);
+    }
+
+    #[test]
+    fn boot_revert_error_redacts_the_secret_line() {
+        let fixture = fixture();
+        fixture
+            .launch
+            .publish(&fixture.state, "deploy-1", 9, &fixture.prior)
+            .unwrap();
+        fs::write(&fixture.config, b"unconfirmed candidate").unwrap();
+        let bad = b"[[neighbors]]\nmd5_password = \"supersecret\"\nnot = [\n";
+        let mut wire = decode_metadata(&fs::read(&fixture.metadata).unwrap()).unwrap();
+        wire.raw_length = bad.len() as u64;
+        wire.raw_sha256 = Sha256::digest(bad).into();
+        wire.manifest.toml_sha256 = wire.raw_sha256;
+        wire.raw_source_sha256 = history_v2::manifest_source_sha256(&wire.manifest);
+        let path = fixture.launch.locator_path();
+        let mut locator = decode_locator(&fs::read(&path).unwrap()).unwrap();
+        locator.prior_sha256 = wire.raw_sha256;
+        locator.prior_source_sha256 = wire.raw_source_sha256;
+        fs::write(&path, encode_locator(&locator).unwrap()).unwrap();
+        fs::write(&fixture.metadata, encode_metadata(&wire).unwrap()).unwrap();
+        fs::write(&fixture.raw, bad).unwrap();
+        let Err(error) = fixture.launch.boot_revert_check() else {
+            panic!("invalid prior config must fail boot revert");
+        };
+        assert!(!error.contains("supersecret"), "{error}");
+        assert!(
+            error.contains("<line contains sensitive material, redacted>"),
+            "{error}"
+        );
     }
 
     #[test]

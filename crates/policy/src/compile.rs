@@ -34,11 +34,15 @@ use crate::sets::{AsnSet, CommunitySet, PrefixSet, SetStore};
 pub const MAX_CHAIN_NODES: usize = 1_000_000;
 
 const CHAIN_NODE_LIMIT: &str = "compiled policy chain exceeds MAX_CHAIN_NODES (1000000 IR nodes)";
+const CHAIN_LOOP_FUEL_LIMIT: &str =
+    "compiled policy chain static loop iterations exceed MAX_EVAL_COST (1000000 steps)";
 
 /// Incremental structural budget for fallible frontend composition.
 ///
 /// Each policy, term, action, guard and value-expression node counts once.
 /// Loop bodies count once structurally, and repeated members count separately.
+/// [`Self::add_policy`] also sums each member's static named-set loop
+/// iterations against `MAX_EVAL_COST`.
 /// [`Self::add_named`] also bounds the chain's merged dataset table by the
 /// [`MAX_UNIT_DATASETS`] slots one evaluation pins, and the ASNs its members
 /// can prepend to one route by [`crate::engine::MAX_PREPEND_ASNS`].
@@ -50,6 +54,8 @@ pub struct ChainNodeBudget {
     datasets: Vec<DatasetSlot>,
     /// The most ASNs the members charged so far can prepend to one route.
     prepends: u64,
+    /// Cumulative static loop iterations over named sets across the chain.
+    static_loop_iterations: u64,
 }
 
 impl Default for ChainNodeBudget {
@@ -58,6 +64,7 @@ impl Default for ChainNodeBudget {
             nodes: Cell::new(MAX_CHAIN_NODES),
             datasets: Vec::new(),
             prepends: 0,
+            static_loop_iterations: 0,
         }
     }
 }
@@ -101,13 +108,21 @@ impl ChainNodeBudget {
         })
     }
 
-    /// Charge one compiled policy, stopping at the first node over the limit.
+    /// Charge one compiled policy, stopping at the first node or static
+    /// loop-iteration total over the limit.
     ///
     /// # Errors
-    /// Returns a diagnostic when the cumulative chain exceeds the node cap.
+    /// Returns a diagnostic when the cumulative chain exceeds the node cap or
+    /// `MAX_EVAL_COST` static loop iterations.
     pub fn add_policy(&mut self, policy: &CompiledPolicy) -> Result<(), &'static str> {
         if self.exhausted(1) || policy.terms.iter().any(|term| self.term_exhausted(term)) {
             return Err(CHAIN_NODE_LIMIT);
+        }
+        self.static_loop_iterations = self
+            .static_loop_iterations
+            .saturating_add(policy.static_loop_iterations);
+        if self.static_loop_iterations > crate::eval::MAX_EVAL_COST {
+            return Err(CHAIN_LOOP_FUEL_LIMIT);
         }
         Ok(())
     }
@@ -272,6 +287,7 @@ pub fn compile_chain(chain: &PolicyChain, store: &mut SetStore) -> CompiledChain
                 .map(|statement| statement.modifications.prepend_len() as u64)
                 .max()
                 .unwrap_or(0),
+            static_loop_iterations: 0,
         });
     }
     sets.into_chain(policies, local_asn)
@@ -316,6 +332,7 @@ fn splice_policy(
         default_action: policy.default_action,
         source: policy.source,
         prepend_bound: policy.prepend_bound,
+        static_loop_iterations: policy.static_loop_iterations,
     }
 }
 
@@ -1006,6 +1023,7 @@ policy bogon-filter {
             default_action: crate::PolicyAction::Permit,
             source: PolicySource::Rpol,
             prepend_bound: 0,
+            static_loop_iterations: 0,
         };
         ChainNodeBudget::default().add_policy(&policy).unwrap();
         let MatchExpr::And(children) = &mut policy.terms[0].guard else {
@@ -1085,6 +1103,7 @@ policy bogon-filter {
             default_action: crate::PolicyAction::Permit,
             source: PolicySource::Rpol,
             prepend_bound: 0,
+            static_loop_iterations: 0,
         };
         // Policy 1 + outer term/action 2 + guard/value 10 + body (9 + 15).
         ChainNodeBudget {
@@ -1161,6 +1180,7 @@ policy bogon-filter {
                     default_action: PolicyAction::Permit,
                     source: PolicySource::Rpol,
                     prepend_bound: 0,
+                    static_loop_iterations: 0,
                 });
             }
             NamedPolicy::from_rpol("m".to_string(), Arc::new(chain))
@@ -1193,5 +1213,32 @@ policy bogon-filter {
         assert!(charge(&[member(&slots[..1]), member(&fifteen)]).is_err());
         // Unprobed donor slots are not chain bindings.
         charge(&[build(&slots[..16], false), member(&slots[16..])]).expect("one probed binding");
+    }
+
+    #[test]
+    fn chain_budget_static_loop_iterations_limit_and_saturation() {
+        use super::ChainNodeBudget;
+        use crate::eval::MAX_EVAL_COST;
+        use crate::ir::{CompiledPolicy, PolicySource};
+
+        let make = |static_loop_iterations: u64| CompiledPolicy {
+            name: None,
+            terms: Vec::new(),
+            default_action: PolicyAction::Permit,
+            source: PolicySource::Rpol,
+            prepend_bound: 0,
+            static_loop_iterations,
+        };
+
+        let mut exact = ChainNodeBudget::default();
+        exact.add_policy(&make(MAX_EVAL_COST - 1)).unwrap();
+        exact.add_policy(&make(1)).unwrap();
+        let err = exact.add_policy(&make(1)).unwrap_err();
+        assert!(err.contains("MAX_EVAL_COST"), "{err}");
+
+        // Saturating addition must never wrap around u64::MAX back under the cap.
+        let mut saturating = ChainNodeBudget::default();
+        assert!(saturating.add_policy(&make(u64::MAX)).is_err());
+        assert!(saturating.add_policy(&make(1)).is_err());
     }
 }

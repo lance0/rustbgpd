@@ -2929,7 +2929,7 @@ impl PeerSession {
         // with the strongest action wins.
         let mut disposition = malformed.iter().map(|m| m.disposition).max();
         // Observe recoverable BGP-LS NLRI discards (RFC 9552 fault management,
-        // PR #616): known NLRIs with out-of-order descriptor TLVs are dropped
+        // PR #616): known NLRIs with noncanonical descriptors are dropped
         // while the session survives. Fatal framing errors take the Err arm
         // above, so this counter never conflates the two.
         if parsed.bgpls_nlri_discarded > 0 {
@@ -2937,7 +2937,7 @@ impl PeerSession {
                 peer = %self.peer_label,
                 family = "bgp_ls",
                 discarded = parsed.bgpls_nlri_discarded,
-                "discarded malformed BGP-LS NLRIs with out-of-order descriptor TLVs"
+                "discarded malformed BGP-LS NLRIs with noncanonical descriptors"
             );
             self.metrics.record_bgpls_nlri_discarded(
                 &self.peer_label,
@@ -3145,7 +3145,7 @@ impl PeerSession {
             return;
         }
         self.normalize_scoped_link_local_next_hops(&mut parsed);
-        // draft-ietf-sidrops-aspa-verification-31 §5.1: rustbgpd applies the
+        // draft-ietf-sidrops-aspa-verification-33 §5.1: rustbgpd applies the
         // RFC 4271 §6.3 first-AS check before ASPA verification and treats a
         // mismatch with the negotiated eBGP neighbor AS as withdraw (RFC 7606). For
         // an RFC 6793 OLD peer, `parse_revised` has already reconstructed the

@@ -24,6 +24,11 @@ existing BGP-LS producers), and the RR runs SPF over that feed. No
 open-source BGP daemon ships ORR (FRR's request has been open since 2018;
 BIRD/GoBGP/OpenBGPd lack it); only commercial routers do.
 
+**Implementation clarification:** The original decoder checked only outer
+TLV order. It now also checks strictly increasing sub-TLV types separately
+inside each Local and Remote Node Descriptor. See the
+[RFC 9552 notes](../reference/rfc-notes.md#rfc-9552-and-rfc-9107--orr-topology-scope).
+
 ## Decisions
 
 1. **Node identity is the canonical descriptor byte string** — protocol-id +

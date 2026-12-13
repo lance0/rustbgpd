@@ -2077,6 +2077,25 @@ jobs:
             'import importlib.metadata; print(importlib.metadata.version("arouteserver"))')" = \
             1.23.2
 
+      - name: Verify and pull exact ARouteServer 1.27.0 image
+        env:
+          AROUTESERVER_127_IMAGE: pierky/arouteserver@sha256:1e65330ac82821004912d0fce2e2fcbe93ffd4ebbe100028c139c24e8c9142d8
+          AROUTESERVER_127_CONFIG: sha256:f50b6ada96a9b5022201727ea6b6a4d54297bd180cb5b62f367730930065ef8c
+        run: |
+          set -euo pipefail
+          manifest_json=$(.github/scripts/retry-docker-image.sh docker buildx imagetools inspect --raw "$AROUTESERVER_127_IMAGE")
+          test "$(jq -er '.schemaVersion' <<<"$manifest_json")" = 2
+          test "$(jq -er '.mediaType' <<<"$manifest_json")" = \
+            application/vnd.docker.distribution.manifest.v2+json
+          test "$(jq -er '.config.digest' <<<"$manifest_json")" = \
+            "$AROUTESERVER_127_CONFIG"
+          .github/scripts/retry-docker-image.sh docker pull "$AROUTESERVER_127_IMAGE"
+          bash tests/interop/scripts/test-m104-arouteserver-current-rs-differential.sh \
+            --preflight-arouteserver-1-27-image
+          test "$(docker run --rm "$AROUTESERVER_127_IMAGE" python3 -c \
+            'import importlib.metadata; print(importlib.metadata.version("arouteserver"))')" = \
+            1.27.0
+
       - name: Stage verified BIRD 2.19.3 archive
         uses: ./.github/actions/stage-bird3-artifact
         id: bird_archive
@@ -2118,6 +2137,17 @@ jobs:
         uses: ./.github/actions/run-interop-test
         with:
           label: M104
+          topology: tests/interop/m104-arouteserver-current-rs-differential.clab.yml
+          script: tests/interop/scripts/test-m104-arouteserver-current-rs-differential.sh
+          max_attempts: "1"
+
+      - name: Run M104 1.27.0 leg (single-attempt client_community differential)
+        env:
+          M104_EXPECTED_GIT_SHA: ${{ github.sha }}
+          M104_LEG: "1.27"
+        uses: ./.github/actions/run-interop-test
+        with:
+          label: M104-1.27
           topology: tests/interop/m104-arouteserver-current-rs-differential.clab.yml
           script: tests/interop/scripts/test-m104-arouteserver-current-rs-differential.sh
           max_attempts: "1"

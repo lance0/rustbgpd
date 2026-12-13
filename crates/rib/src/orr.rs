@@ -475,9 +475,8 @@ pub struct OrrTopology {
     links: Vec<OrrLink>,
     /// Link interface/neighbor address to node. Interface addresses
     /// (TLVs 259/261) map to the LOCAL node, neighbor addresses
-    /// (TLVs 260/262) to the REMOTE node. Conflicts are first-writer-wins
-    /// in route iteration order — a coherent IGP feed does not re-use
-    /// link addresses across nodes, so this stays log-free.
+    /// (TLVs 260/262) to the REMOTE node. If multiple nodes claim the
+    /// same address (e.g. IS-IS L1 and L2), the lowest node key wins.
     addr_index: HashMap<IpAddr, NodeIx>,
     /// Prefix NLRI reachability: advertising node + prefix metric
     /// (TLV 1155, 0 when absent).
@@ -841,7 +840,16 @@ impl OrrTopology {
         ] {
             if let Some(addr) = addr {
                 addresses.push(addr);
-                self.addr_index.entry(addr).or_insert(node);
+                self.addr_index
+                    .entry(addr)
+                    .and_modify(|owner| {
+                        if self.node_keys[node.index()].as_bytes()
+                            < self.node_keys[owner.index()].as_bytes()
+                        {
+                            *owner = node;
+                        }
+                    })
+                    .or_insert(node);
             }
         }
 
@@ -2302,6 +2310,20 @@ mod tests {
             "only A-to-X default cost plus the classic default prefix metric applies"
         );
         assert_eq!(topology.input_diagnostics().excluded_nondefault, 1);
+    }
+
+    #[test]
+    fn exact_address_shared_between_isis_levels_resolves_by_key_not_arrival() {
+        let address = Ipv4Addr::new(10, 255, 0, 1);
+        let link = |level| rib_route(PEER1, link_nlri(level, &[v4_interface(address)]), vec![]);
+        let mut routes = [link(PROTOCOL_ISIS_LEVEL_2), link(PROTOCOL_ISIS_LEVEL_1)];
+        let expected = routes[1].nlri.local_node_key().unwrap();
+        for _ in 0..2 {
+            let topology = OrrTopology::build(routes.iter());
+            let owner = topology.resolve_node(IpAddr::V4(address)).unwrap();
+            assert_eq!(topology.node_key(owner), Some(&expected));
+            routes.reverse();
+        }
     }
 
     #[test]

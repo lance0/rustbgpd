@@ -292,6 +292,13 @@ runtime budget is an evaluation error (Decision 4).
 | Evaluation scratch allocation | 64 KiB arena per route | Values built during evaluation (staged community lists, loop temporaries) draw from a per-evaluation scratch; exceeding = evaluation error. Guard-only paths allocate nothing, as today. |
 | Call depth | none needed | functions are fully inlined; there are no runtime call frames (revisit only if the bytecode gate fires) |
 
+*Note (2026-12-13):* Chain attachment also sums each policy's static loop
+iterations over named `asn-set`s against `MAX_EVAL_COST` (1 per entered
+iteration, multiplying nested named-set loops and counting `apply` calls
+per call site, leaving data-dependent route-attribute loops to runtime
+fuel), so chains that would exhaust instruction fuel on static loops alone
+are rejected at load/attachment time instead of failing closed per route.
+
 ## Decision 4 — Failure semantics: fail closed, transactionally
 
 Any runtime evaluation error — checked-arithmetic error, fuel

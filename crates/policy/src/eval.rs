@@ -177,10 +177,11 @@ pub enum EvalErrorKind {
     UnboundLocal,
     /// The per-evaluation instruction fuel ran out (LAN-303, ADR-0103
     /// Decision 3): the walk executed `MAX_EVAL_COST` (1,000,000)
-    /// loop-iteration steps. The compile-time cost DP bounds each policy below the
-    /// budget, so exhaustion indicates pathological data-dependent
-    /// input compounding across a chain, or a compiler bug — both fail
-    /// closed.
+    /// fuel steps. Per-policy typechecking and chain-level static loop
+    /// accounting bound static named-set loops below the budget across the
+    /// whole chain, so exhaustion indicates data-dependent iteration or
+    /// staged community work compounding across a chain, or a compiler bug
+    /// — both fail closed.
     FuelExhausted,
     /// One loop iterated past `MAX_LOOP_ITERATIONS` (4,096) with
     /// source elements remaining (LAN-303) — e.g. a peer-supplied route
@@ -2787,6 +2788,7 @@ mod tests {
                 default_action: PolicyAction::Deny,
                 source: PolicySource::Toml,
                 prepend_bound: 0,
+                static_loop_iterations: 0,
             }],
             prefix_sets,
             ..CompiledChain::empty()
@@ -2881,6 +2883,7 @@ mod tests {
                 default_action: PolicyAction::Permit,
                 source: PolicySource::Rpol,
                 prepend_bound: 0,
+                static_loop_iterations: 0,
             }],
             ..CompiledChain::empty()
         };
@@ -2986,6 +2989,7 @@ mod tests {
                 default_action: PolicyAction::Deny,
                 source: PolicySource::Toml,
                 prepend_bound: 0,
+                static_loop_iterations: 0,
             }],
             ..CompiledChain::empty()
         };
@@ -3022,6 +3026,7 @@ mod tests {
                     default_action: PolicyAction::Permit,
                     source,
                     prepend_bound: 0,
+                    static_loop_iterations: 0,
                 }],
                 ..CompiledChain::empty()
             };
@@ -3139,6 +3144,7 @@ mod tests {
                 default_action: PolicyAction::Deny,
                 source: PolicySource::Toml,
                 prepend_bound: 0,
+                static_loop_iterations: 0,
             }],
             ..CompiledChain::empty()
         };
@@ -3231,6 +3237,7 @@ mod tests {
                     default_action: PolicyAction::Permit,
                     source: PolicySource::Rpol,
                     prepend_bound: 0,
+                    static_loop_iterations: 0,
                 }],
                 ..CompiledChain::empty()
             };
@@ -3272,6 +3279,7 @@ mod tests {
                     default_action: PolicyAction::Deny,
                     source: PolicySource::Toml,
                     prepend_bound: 0,
+                    static_loop_iterations: 0,
                 },
                 CompiledPolicy {
                     name: Some(Arc::from("p1")),
@@ -3283,6 +3291,7 @@ mod tests {
                     default_action: PolicyAction::Deny,
                     source: PolicySource::Toml,
                     prepend_bound: 0,
+                    static_loop_iterations: 0,
                 },
             ],
             ..CompiledChain::empty()

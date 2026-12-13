@@ -1873,6 +1873,70 @@ mod tests {
         assert!(update.table.is_empty());
     }
 
+    /// Transient disconnect (`flush: false`) retains ASPA records until
+    /// replacement or expiry; both `Expired` and `Disconnected { flush: true }`
+    /// clear the cache's ASPA records and publish the removed customer ASNs.
+    #[tokio::test]
+    async fn aspa_disconnect_retains_until_flush_or_expiry_and_emits_changed_customers() {
+        let (rib_tx, _rib_rx) = mpsc::channel(16);
+        let (aspa_tx, mut aspa_rx) = mpsc::channel(16);
+        let mut mgr = manager(rib_tx).with_aspa_tx(aspa_tx);
+
+        let full = || EnhancedVrpUpdate::Full {
+            charge: test_charge(),
+            server: server1(),
+            entries: vec![],
+            aspa_records: vec![AspaRecord {
+                customer_asn: 65001,
+                provider_asns: vec![65002],
+            }],
+            version: 2,
+            session_id: 7,
+            serial: 1,
+            accepted_at: Instant::now(),
+            expires_at: far_expiry(),
+        };
+
+        mgr.handle_enhanced_update(full()).await;
+        let initial = aspa_rx.try_recv().unwrap();
+        assert_eq!(initial.table.len(), 1);
+        assert!(initial.changed_customer_asns.is_none());
+
+        // Transient disconnect without flush retains the ASPA table.
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Disconnected {
+            server: server1(),
+            flush: false,
+        })
+        .await;
+        assert!(aspa_rx.try_recv().is_err());
+
+        // Expiry clears the cache's ASPA records and names the affected CAS.
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Expired { server: server1() })
+            .await;
+        let expired = aspa_rx.try_recv().unwrap();
+        assert!(expired.table.is_empty());
+        assert_eq!(
+            expired.changed_customer_asns,
+            Some([65001].into_iter().collect())
+        );
+
+        // Reload and then disconnect with flush (fatal corrupt-data path).
+        mgr.handle_enhanced_update(full()).await;
+        let reloaded = aspa_rx.try_recv().unwrap();
+        assert_eq!(reloaded.table.len(), 1);
+        mgr.handle_enhanced_update(EnhancedVrpUpdate::Disconnected {
+            server: server1(),
+            flush: true,
+        })
+        .await;
+        let flushed = aspa_rx.try_recv().unwrap();
+        assert!(flushed.table.is_empty());
+        assert_eq!(
+            flushed.changed_customer_asns,
+            Some([65001].into_iter().collect())
+        );
+    }
+
     #[tokio::test]
     async fn aspa_reannounce_replaces_provider_set() {
         use crate::aspa::ProviderAuth;

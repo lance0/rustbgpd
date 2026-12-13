@@ -366,6 +366,50 @@ links. The stop is graceful and withdraws the daemon's routes from its peers.
 `/var/lib/rustbgpd` and the `rustbgpd` user are kept; `purge` also deletes
 `/etc/rustbgpd/config.toml` on Debian and Ubuntu.
 
+### Switching from a tarball install to the package
+
+Install the package first; these steps run afterward, and the old daemon keeps
+running until the final restart.
+
+The tarball install puts `rustbgpd.service` and `rustbgpd@.service` in
+`/etc/systemd/system`, and binaries in `/usr/local/bin`. The package ships a
+unit in `/lib/systemd/system` (`/usr/lib/systemd/system` on merged-`/usr`
+systems) with binaries in `/usr/bin`; systemd prefers the `/etc` unit, so an
+installed package can keep starting the old binary.
+
+On Debian or Ubuntu, keep the existing configuration when dpkg asks (answer
+`N`, the default). Without a terminal, for example under Ansible, `dpkg`
+prompts on stdin and fails with "end of file on stdin at conffile prompt"; use
+`sudo apt-get install -o Dpkg::Options::=--force-confold ./rustbgpd_..._amd64.deb`
+or `sudo dpkg --force-confold -i ./rustbgpd_..._amd64.deb`. The package writes
+the new example as `config.toml.dpkg-dist` (Fedora: `config.toml.rpmnew`).
+
+Remove the tarball units, binaries, and manual pages, keeping the drop-in
+directory and configuration:
+
+```bash
+sudo rm -f /etc/systemd/system/rustbgpd.service /etc/systemd/system/rustbgpd@.service
+sudo rm -f /usr/local/bin/rustbgpd /usr/local/bin/rbgp \
+  /usr/local/bin/rs-config-render /usr/local/bin/birdwatcher-adapter
+sudo rm -f /usr/local/share/man/man1/rbgp.1 /usr/local/share/man/man8/rustbgpd.8
+# Keep /etc/systemd/system/rustbgpd.service.d/, but check it for /usr/local/bin paths.
+sudo systemctl daemon-reload
+# After deleting the unit, is-enabled still reports "enabled" while the symlink points at the deleted file.
+if systemctl is-enabled --quiet rustbgpd; then sudo systemctl reenable rustbgpd; fi
+systemctl show -P FragmentPath rustbgpd
+sudo -u rustbgpd /usr/bin/rustbgpd --check --strict /etc/rustbgpd/config.toml
+sudo systemctl restart rustbgpd
+# For each configured template instance:
+# sudo systemctl restart rustbgpd@<handle>
+```
+
+`FragmentPath` must name the package unit under `/lib/systemd/system` or
+`/usr/lib/systemd/system`. `reenable` replaces the stale
+`multi-user.target.wants` link; on a disabled service it would enable it, so
+only run it when `is-enabled` succeeds. Compare the running and package
+versions with the [upgrade runbook](#upgrade) before considering the switch
+complete.
+
 ### Verifying release artifacts
 
 Each architecture has a `checksums-<arch>.txt` manifest covering its
@@ -1739,7 +1783,7 @@ verify that the config-adjacent `*.commit-confirm-locator.json` and the retired
 locator-free `commit-confirm-journal.json` are absent. The fixed v3 raw prior
 and metadata may remain after a warning-only cleanup failure: once locator
 absence is verified they are non-authoritative, and rustbgpd v0.64.0 ignores
-those commit-confirm v3-only names. If the target predates either retained
+those commit-confirm v3-only names. If the target predates any retained
 history format, preserve and move the complete `config-history/` directory
 aside after stopping the daemon and before installing the older binary. In
 particular, writable downgrade after a config-history v3 row has been published
@@ -1750,6 +1794,8 @@ an over-cap roster; it cannot make an old writer's collisions trustworthy.
 Builds that recognize newer-format history rows (see
 [ADR-0124](../adr/0124-bounded-config-history-retention.md)) list them as
 unreadable and skip recording, with a warning, until they are moved aside.
+For example, v0.87.0 preserves v4 and v5 rows but cannot read them or
+record more history while they remain in the directory.
 
 For a rollback to v0.64.0 that needs an epoch-aware config converted, v0.83.0
 was the last release with the Linux `downgrade-v0.64` action. Extract both
@@ -1803,7 +1849,7 @@ processes is unsupported even when their configuration files differ.
 | `<runtime_state_dir>/commit-confirm-v3-prior.toml` | Fixed v3 raw accepted prior; secret-bearing normalized TOML. Published first. | Until terminal cleanup; safe residue may remain |
 | `<runtime_state_dir>/commit-confirm-v3-metadata.json` | Fixed confidential provenance, digest, and file-identity metadata; no raw TOML. Published after the raw prior. | Until terminal cleanup; safe residue may remain |
 | `<absolute lexical config path>.commit-confirm-locator.json` | Confidential paths/digests and sole v3 pending boot authority; no raw TOML. Published last and checked before candidate contents. | Until durable unlink and parent sync make the transaction terminal |
-| `config-history/*` | Last 20 owner-private v2/v3 JSON rows for `rbgp config history`; newest is index 0. V2 retains secret-bearing TOML up to 10 MiB; larger accepted snapshots receive at-most-64-KiB metadata-only v3 rows without payloads or source rosters. V3 is permanently rollback-ineligible and independent of commit-confirm recovery. Retired TOML files are ignored and retained. V2 records hash but do not archive external sources and are rollback-eligible only when live sources exactly reproduce recorded provenance. | Yes |
+| `config-history/*` | Last 20 owner-private JSON rows for `rbgp config history`; newest is index 0. v2/v4 payloads retain secret-bearing TOML up to 10 MiB and hash external sources without archiving them. Rollback requires matching live sources. Larger snapshots get v3/v5 metadata rows (at most 64 KiB) without payloads, source rosters or rollback capability. v4/v5 add the recorded principal. History is independent of commit-confirm recovery. Retired TOML files are ignored and retained. | Yes |
 | `fib-owned.json` | FIB ownership receipt — which kernel routes the daemon installed (ADR-0061). Used to drain orphan installs on next start. | Yes |
 | `fib-owned.json.stale` | At startup the daemon tries to rename an unreadable, malformed or unsupported FIB receipt here and starts owning nothing. For a changed `[[fib_tables]]` signature it copies the receipt here and keeps the live `fib-owned.json`, so unchanged tables keep their owned routes. Diagnostic only; never read back. | Yes; replaced by the next one |
 | `blackhole-owned.json` | Exact BLACKHOLE prefix authority. Mode `0600`; adoption and deletion require this receipt plus the kernel marker. | Yes |

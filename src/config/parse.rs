@@ -271,6 +271,14 @@ pub(super) fn parse_named_policy(
                 .to_string(),
         });
     }
+    if name.contains(['(', ')']) {
+        return Err(ConfigError::InvalidPolicyEntry {
+            reason: format!(
+                "policy {name:?}: definition names must not contain '(' or ')' \
+                 (reserved for parameterized .rpol policy calls)"
+            ),
+        });
+    }
     let default_action = match cfg.default_action.as_str() {
         "permit" => PolicyAction::Permit,
         "deny" => PolicyAction::Deny,

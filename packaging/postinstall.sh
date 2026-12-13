@@ -1,6 +1,18 @@
 #!/bin/sh
 set -e
 
+# A tarball install can leave a unit in /etc/systemd/system that systemd
+# prefers over the package unit. Warn only when it starts the old binary; the
+# file may be a deliberate `systemctl edit --full` copy.
+for unit in rustbgpd.service rustbgpd@.service; do
+    path="/etc/systemd/system/$unit"
+    if [ -f "$path" ] && awk '/^ExecStart[ \t]*=/ { sub(/^[^=]*=[ \t]*[-@:+!]*/, ""); cmd = $1 }
+        END { exit cmd != "/usr/local/bin/rustbgpd" }' "$path"; then
+        echo "warning: $path from an earlier tarball install still starts /usr/local/bin/rustbgpd." >&2
+        echo "         Remove it and run systemctl daemon-reload; see docs/how-to/deployment.md." >&2
+    fi
+done
+
 # Pick up the new/changed unit when installing onto a live system.
 if [ -d /run/systemd/system ]; then
     systemctl daemon-reload || true
