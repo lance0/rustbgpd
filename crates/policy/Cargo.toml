@@ -11,6 +11,11 @@ categories.workspace = true
 description = "Minimal policy engine — prefix allow/deny, max-prefix enforcement, attribute filters"
 readme = "README.md"
 
+[features]
+# Exposes deterministic test hooks (e.g. mid-read external-source mutation) to
+# downstream test suites; never enabled in production builds.
+test-support = []
+
 [dependencies]
 # Generation-pinned dataset snapshot handles (LAN-305): evaluation
 # pins with one wait-free load (ADR-0103 Decision 7 bans locks there).

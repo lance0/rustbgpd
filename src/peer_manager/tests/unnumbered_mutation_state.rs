@@ -847,14 +847,15 @@ async fn policy_timeout_requires_convergence(path: PolicyMutation) {
         if matches!(path, PolicyMutation::Restore) {
             assert!(
                 h.mgr
-                    .restore_interface_only_policies(vec![
-                        rustbgpd_api::peer_types::ResolvedPeerPolicy {
+                    .restore_interface_only_policies(
+                        vec![rustbgpd_api::peer_types::ResolvedPeerPolicy {
                             address: key.address,
                             interface: key.interface.clone(),
                             import_policy: None,
                             export_policy: requested.clone(),
-                        },
-                    ])
+                        }],
+                        OperatorReadAdmission::Served,
+                    )
                     .await
             );
         } else {
@@ -1112,4 +1113,206 @@ async fn scoped_membership_restart(set_group: bool) {
             }
         }
     }
+}
+
+/// What one peer-group edit's undo did with a read queued while the numbered
+/// member's runtime-config step failed.
+struct UndoRead {
+    outcome: OwnedCatalogMutationOutcome,
+    /// The read was already answered when the interface-only restore reached
+    /// its session.
+    answered_at_restore: bool,
+    /// The read was already answered when the edit returned.
+    answered_at_return: bool,
+    /// The read, answered once the owner serves its queue again.
+    answered_after: bool,
+}
+
+/// Edit group `fabric` (export chain and `max_prefixes`) with a bound
+/// interface-only member that overrides `max_prefixes` and inherits the chain,
+/// and a numbered member that keeps its own chain, so its runtime-config step
+/// is its first and queues one operator read, then answers `trigger`
+/// (`None` loses the reply). The interface-only session reports whether the
+/// read was already answered when its prior chain arrived.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one harness holds the session handshakes, the RIB stub and the edit together"
+)]
+async fn undo_read_after_numbered_member_fails(
+    trigger: Option<Result<bool, rustbgpd_transport::PeerCommandError>>,
+) -> UndoRead {
+    use rustbgpd_api::peer_types::PeerManagerOperatorQuery;
+
+    let mut h = harness(&[], &[("swp1", 7, true)]);
+    let numbered: IpAddr = "192.0.2.7".parse().unwrap();
+    h.reload(policy_config(&format!(
+        "[peer_groups.fabric]\nmax_prefixes = 10\nexport_policy_chain = [\"allow\"]\n\
+         [[neighbors]]\naddress = \"{numbered}\"\nremote_asn = 65002\npeer_group = \"fabric\"\n\
+         export_policy_chain = [\"allow\"]\n{}",
+        port_stanza("swp1", "peer_group = \"fabric\"\nmax_prefixes = 50\n")
+    )))
+    .await;
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    let bound = swp1_key(2);
+    let prior = h.mgr.peers[&bound].export_policy.clone();
+    let (operator_tx, operator_rx) = mpsc::channel(4);
+    h.mgr = h.mgr.with_operator_queries(operator_rx);
+    let (read_tx, read_rx) = oneshot::channel();
+    let read_rx = Arc::new(Mutex::new(read_rx));
+    let answered_at_restore = Arc::new(Mutex::new(None));
+
+    // The interface-only session: the restore is the second export update.
+    let (commands, mut receiver) = mpsc::channel::<PeerCommand>(16);
+    let (read, seen, expected) = (
+        Arc::clone(&read_rx),
+        Arc::clone(&answered_at_restore),
+        prior.clone(),
+    );
+    let session = h.session(&bound);
+    let handle = PeerHandle::from_parts(
+        commands,
+        tokio::spawn(async move {
+            while let Some(command) = receiver.recv().await {
+                if let PeerCommand::UpdateExportPolicy { policy, .. } = &command
+                    && policy.as_deref() == expected.as_ref()
+                {
+                    *seen.lock().unwrap() = Some(read.lock().unwrap().try_recv().is_ok());
+                }
+                if matches!(command, PeerCommand::Shutdown) {
+                    break;
+                }
+                super::wait_sites::answer_session(command, bound.address, true, false);
+            }
+            Ok(())
+        }),
+    );
+    let _ = h.mgr.peers.replace_handle(&bound, handle, session);
+
+    // The numbered member queues the read as its runtime-config step starts.
+    let (commands, mut receiver) = mpsc::channel::<PeerCommand>(16);
+    let mut pending = Some((operator_tx, read_tx, trigger));
+    let numbered_handle = PeerHandle::from_parts(
+        commands,
+        tokio::spawn(async move {
+            while let Some(command) = receiver.recv().await {
+                match command {
+                    PeerCommand::UpdateRuntimeConfig { reply, .. } if pending.is_some() => {
+                        let (operator, address_reply, answer) = pending.take().unwrap();
+                        operator
+                            .send(
+                                PeerManagerOperatorQuery::HasPeerAddress {
+                                    address: numbered,
+                                    reply: address_reply,
+                                }
+                                .into(),
+                            )
+                            .await
+                            .unwrap();
+                        if let Some(answer) = answer {
+                            let _ = reply.send(answer);
+                        }
+                    }
+                    PeerCommand::Shutdown => break,
+                    command => super::wait_sites::answer_session(command, numbered, true, false),
+                }
+            }
+            Ok(())
+        }),
+    );
+    insert_test_managed_peer(&mut h.mgr, numbered, numbered_handle, false);
+    h.mgr
+        .peers
+        .get_mut(&PeerKey::new(numbered, None))
+        .unwrap()
+        .export_policy
+        .clone_from(&prior);
+
+    let mut rib_rx = std::mem::replace(&mut h.rib_rx, mpsc::channel(1).1);
+    let rib_task = tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            match update {
+                RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } => {
+                    let _ = reply.send(Ok(Vec::new()));
+                }
+                RibUpdate::ReplacePeerExportPolicy { reply, .. } => {
+                    let _ = reply.send(Ok(()));
+                }
+                _ => {}
+            }
+        }
+    });
+    let mut definition =
+        crate::policy_admin::config_peer_group_to_api(&h.mgr.current_config.peer_groups["fabric"]);
+    definition.max_prefixes = Some(20);
+    definition.export_policy_chain = vec!["deny".into()];
+    let (reply, response) = oneshot::channel();
+    let edit = h
+        .mgr
+        .dispatch_command(PeerManagerCommand::OwnedCatalogMutation {
+            mutation: OwnedCatalogMutation::SetPeerGroup {
+                name: "fabric".into(),
+                definition: Box::new(definition),
+            },
+            reply,
+        });
+    let _ = tokio::time::timeout(Duration::from_secs(30), Box::pin(edit))
+        .await
+        .expect("the edit and its undo complete");
+    let outcome = response.await.unwrap();
+    assert_eq!(
+        h.mgr.peers[&bound].export_policy, prior,
+        "the interface-only chain is back when the edit returns"
+    );
+    let answered_at_return = answered_at_restore
+        .lock()
+        .unwrap()
+        .is_some_and(|early| early)
+        || read_rx.lock().unwrap().try_recv().is_ok();
+    h.mgr
+        .drain_operator_queries(OperatorReadAdmission::Served)
+        .await;
+    let answered_after = read_rx.lock().unwrap().try_recv().is_ok();
+    rib_task.abort();
+    UndoRead {
+        outcome,
+        answered_at_restore: answered_at_restore
+            .lock()
+            .unwrap()
+            .expect("the restore reached the session"),
+        answered_at_return,
+        answered_after,
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_ambiguous_group_edit_restores_interface_only_policies_before_serving_reads() {
+    use rustbgpd_transport::PeerCommandError::PendingRibAdmission;
+
+    let ambiguous = undo_read_after_numbered_member_fails(None).await;
+    assert!(
+        matches!(
+            ambiguous.outcome,
+            OwnedCatalogMutationOutcome::CompensationAmbiguous(_)
+        ),
+        "{:?}",
+        ambiguous.outcome
+    );
+    assert!(
+        !ambiguous.answered_at_restore && !ambiguous.answered_at_return,
+        "the read waits for the whole undo"
+    );
+    assert!(ambiguous.answered_after, "and is answered afterwards");
+
+    // A clean refusal changed nothing but the interface-only deltas: the
+    // restore may serve the read.
+    let refused = undo_read_after_numbered_member_fails(Some(Err(PendingRibAdmission))).await;
+    assert!(
+        matches!(
+            refused.outcome,
+            OwnedCatalogMutationOutcome::FullyCompensated(_)
+        ),
+        "{:?}",
+        refused.outcome
+    );
+    assert!(refused.answered_at_restore, "served inside the restore");
 }

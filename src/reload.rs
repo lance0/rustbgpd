@@ -15439,6 +15439,103 @@ import_policy_chain = ["origin-guard"]
     }
 
     #[tokio::test]
+    async fn reload_dataset_changed_mid_read_is_rejected_without_mutating_live_status() {
+        use std::io::Write as _;
+
+        let config_toml = "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+            [global.telemetry]\nlog_format = \"json\"\n\
+            [policy]\nrpol_files = [\"policies/core.rpol\"]\n\
+            [policy.datasets.customers]\npath = \"datasets/customers.list\"\n\
+            [[neighbors]]\naddress = \"192.0.2.1\"\nremote_asn = 65002\n\
+            import_policy_chain = [\"origin-guard\"]\n";
+        let dir = dataset_reload_dir(config_toml, "64500\n");
+        let config_path = dir.path().join("config.toml");
+        let dataset_path = dir.path().join("datasets/customers.list");
+        let prior = AcceptedConfigSnapshot::load(&config_path, None).unwrap();
+        let initial = prior.config_ref().clone();
+        let live = std::sync::Arc::clone(initial.policy.dataset_bindings.get("customers").unwrap());
+        let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(4);
+        let (internal_tx, generation) = spawn_generation_mock(Vec::new(), None);
+        let run_reload = |desired: Arc<AcceptedConfigSnapshot>| {
+            let plan = SighupReloadPlan {
+                running_cluster_id: None,
+                baseline_runtime: initial.clone(),
+                desired,
+                honor_redrive: HonorRedrive::default(),
+            };
+            reload_config_with_tcp_ao(
+                plan,
+                initial.global.telemetry.grpc_tcp.as_ref(),
+                initial.global.telemetry.grpc_uds.as_ref(),
+                &peer_mgr_tx,
+                Some(&internal_tx),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        let dataset_canon = dataset_path.canonicalize().unwrap();
+        let edit_dataset = dataset_path.clone();
+        let desired = {
+            let _guard =
+                rustbgpd_policy::datasets::set_after_read_hook(Some(dataset_canon), move |_| {
+                    let mut file = std::fs::OpenOptions::new()
+                        .append(true)
+                        .open(&edit_dataset)
+                        .unwrap();
+                    writeln!(file, "64999").unwrap();
+                });
+            Arc::new(
+                AcceptedConfigSnapshot::load_for_reload(
+                    &config_path,
+                    &prior,
+                    &initial.policy.dataset_bindings,
+                )
+                .expect("reload stages failed dataset refresh for generation rejection"),
+            )
+        };
+        let SighupReloadOutcome::CleanNoEffect(error) = run_reload(desired).await else {
+            panic!("mid-read dataset edit must reject the reload cleanly");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("changed while reading; retry after the save finishes"),
+            "{error}"
+        );
+        assert_eq!(live.pin().generation, 1);
+        assert_eq!(live.pin().data.records(), 1);
+        assert_eq!(live.status().last_error, None);
+
+        // Once the save finishes, the next reload starts from `prior` and
+        // publishes the complete file.
+        let desired = Arc::new(
+            AcceptedConfigSnapshot::load_for_reload(
+                &config_path,
+                &prior,
+                &initial.policy.dataset_bindings,
+            )
+            .expect("clean reload loads complete dataset"),
+        );
+        let returned = run_reload(desired)
+            .await
+            .expect("next clean reload succeeds");
+        drop(internal_tx);
+        let calls = generation.await.unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(live.pin().generation, 2);
+        assert_eq!(live.pin().data.records(), 2);
+        assert_eq!(live.status().last_error, None);
+        assert!(std::sync::Arc::ptr_eq(
+            &live,
+            returned.policy.dataset_bindings.get("customers").unwrap()
+        ));
+    }
+
+    #[tokio::test]
     async fn reload_halt_before_dataset_step_leaves_live_snapshot_unmodified() {
         let config_toml = r#"
 [global]
