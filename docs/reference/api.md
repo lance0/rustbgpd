@@ -2204,10 +2204,11 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 
 When export policy sets an IPv6 next hop on IPv4 unicast but the session
 did not negotiate Extended Next Hop (RFC 8950), both the list and
-`ExplainAdvertisedRoute` show the default IPv4 next hop sent instead:
-the local address for ordinary eBGP or the stored `NEXT_HOP` for iBGP and
-route-server clients. The `ipv6_next_hop_fallback` step explains why the
-next hop differs from the policy action.
+`ExplainAdvertisedRoute` show the default IPv4 next hop sent instead: the
+local address for ordinary eBGP or the stored `NEXT_HOP` for iBGP and
+route-server clients. A route injected with next hop `0.0.0.0` uses the
+local address on every session. The `ipv6_next_hop_fallback` step explains
+why the next hop differs from the policy action.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
