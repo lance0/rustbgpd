@@ -87,6 +87,33 @@ impl PeerManager {
         (latch.generation, latch.deadline)
     }
 
+    /// Insert a dynamic peer of `10.30.0.0/16` in `group`, latched with an
+    /// armed `restart_seconds` countdown.
+    pub(crate) fn test_insert_latched_dynamic_peer(
+        &mut self,
+        peer: &PeerKey,
+        group: &str,
+        restart_seconds: u32,
+    ) {
+        insert_test_dynamic_managed_peer(
+            self,
+            peer.address,
+            1,
+            fake_peer_handle(
+                peer.address,
+                SessionState::Idle,
+                None,
+                Arc::new(FakePeerCounters::default()),
+            ),
+            false,
+            IpAddr::V4(Ipv4Addr::new(10, 30, 0, 0)),
+            16,
+            group,
+        );
+        self.peers.get_mut(peer).unwrap().max_prefix_restart_seconds = Some(restart_seconds);
+        self.test_install_max_prefix_latch(peer, "max-prefix".to_string(), Some(restart_seconds));
+    }
+
     pub(crate) fn test_record_session_crashes(&mut self, peer: &PeerKey, count: usize) {
         let mut latched = false;
         for _ in 0..count {
