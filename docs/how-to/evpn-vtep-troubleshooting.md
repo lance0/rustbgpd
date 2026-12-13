@@ -776,9 +776,9 @@ or installs remote prefixes.
 
 ## A repaired self leg survives and the MAC is treated as foreign
 
-A crash or interrupted drain can leave the VXLAN `self` leg behind. On the
-next start the MAC is another writer's row, so startup does not adopt it and
-the daemon does not remove it. With `bridge fdb show` the normal entry ends in
+A crash or interrupted drain can leave the VXLAN `self` leg behind. The
+daemon then treats the entry as foreign: it does not take it over and does not
+remove it. With `bridge fdb show` the normal entry ends in
 `permanent`; the stale repaired leg ends in `static`:
 
 ```text
@@ -799,7 +799,8 @@ wanted, there is no warning and the row keeps forwarding to the old VTEP.
 
 Before deleting, confirm no other controller manages this VXLAN device and
 that the destination is no longer current or the daemon reports the MAC as
-blocked. Remove only the `self` line; the `master` rows belong to the bridge:
+blocked. Remove only the `self` line; leave the `master` rows, because they
+belong to whichever program wrote them and the daemon cannot tell which:
 
 ```bash
 bridge fdb del <mac> dev <vxlan> self dst <vtep>
