@@ -369,13 +369,7 @@ pub(super) fn resolve_bridge_port_observation_vni(
     ifindex: u32,
     vlan: Option<u16>,
 ) -> Option<u32> {
-    if cache
-        .bridge_ports_requiring_vlan_attribution
-        .contains(&ifindex)
-    {
-        return vlan.and_then(|vid| cache.bridge_port_vlan_to_vni.get(&(ifindex, vid)).copied());
-    }
-    cache.bridge_port_to_vni.get(&ifindex).copied()
+    cache.bridge_port_vni(ifindex, vlan)
 }
 
 /// `AF_INET` / `AF_INET6` classifier — kernel ARP / ND events on the bridge
@@ -826,7 +820,7 @@ pub(super) mod tests {
             svd_vxlan_ifindexes: HashSet::new(),
             bridge_port_to_vni,
             local_mac_vlan_bindings: HashMap::new(),
-            ip_bridges: HashMap::new(),
+            configured_bridges: HashMap::new(),
             bridge_port_vlan_to_vni: HashMap::new(),
             bridge_ports_requiring_vlan_attribution: HashSet::new(),
             vlan_upper_links: HashMap::new(),
@@ -839,6 +833,84 @@ pub(super) mod tests {
             vlan_inventory_error: None,
             older_vlan_rows: HashSet::new(),
         }
+    }
+
+    #[test]
+    fn a_vlan_aware_configured_bridge_still_excludes_a_plain_foreign_bridge() {
+        let mut cache = cache_for(100, 11, 22);
+        let mut aware = cache.bridges["br100"].clone();
+        aware.ifindex = 188;
+        aware.vlan_filtering = true;
+        aware.ce_port_ifindexes = vec![44];
+        cache.bridges.insert("brvlan".to_string(), aware);
+        cache.bridge_port_to_vni.insert(44, 100);
+        cache
+            .configured_bridges
+            .insert(100, ("brvlan".to_string(), true));
+        cache.rebuild_local_mac_vlan_attribution();
+
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 22, None),
+            None,
+            "the plain bridge is foreign"
+        );
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 44, None),
+            Some(100),
+            "the configured VLAN-aware bridge's port counts"
+        );
+    }
+
+    #[test]
+    fn configured_bridge_change_and_port_move_follow_the_bridge() {
+        let mut cache = cache_for(100, 11, 22);
+        let mut foreign = cache.bridges["br100"].clone();
+        foreign.ifindex = 199;
+        foreign.ce_port_ifindexes = vec![33];
+        cache.bridges.insert("br200".to_string(), foreign);
+        cache.bridge_port_to_vni.insert(33, 100);
+
+        // Unknown config: VNI alone decides.
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 33, None),
+            Some(100)
+        );
+        // Configured bridge appears later: the foreign port drops out, while
+        // our port remains.
+        cache
+            .configured_bridges
+            .insert(100, ("br100".to_string(), false));
+        cache.rebuild_local_mac_vlan_attribution();
+        assert_eq!(resolve_bridge_port_observation_vni(&cache, 33, None), None);
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 22, None),
+            Some(100)
+        );
+
+        // A reload moves the configured bridge.
+        cache
+            .configured_bridges
+            .insert(100, ("br200".to_string(), false));
+        cache.rebuild_local_mac_vlan_attribution();
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 33, None),
+            Some(100)
+        );
+        assert_eq!(resolve_bridge_port_observation_vni(&cache, 22, None), None);
+
+        // A port move follows the bridge that now owns it.
+        cache
+            .bridges
+            .get_mut("br100")
+            .unwrap()
+            .ce_port_ifindexes
+            .clear();
+        cache.bridges.get_mut("br200").unwrap().ce_port_ifindexes = vec![22];
+        cache.rebuild_local_mac_vlan_attribution();
+        assert_eq!(
+            resolve_bridge_port_observation_vni(&cache, 22, None),
+            Some(100)
+        );
     }
 
     fn vlan_upper_cache() -> LinkCache {

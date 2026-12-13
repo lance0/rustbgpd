@@ -771,6 +771,8 @@ mod tests {
     const OTHER_PORT: u32 = 23;
     const BRIDGE: u32 = 99;
     const VLAN_UPPER: u32 = 109;
+    /// The only host port of `br-a`, the bridge `BRIDGE + 1`.
+    const FOREIGN_PORT: u32 = 101;
 
     fn vni() -> EvpnInstanceId {
         EvpnInstanceId::new(100).unwrap()
@@ -981,7 +983,7 @@ mod tests {
             (bridge, vlan): HostKey,
             mac: MacAddress,
         ) -> Result<Option<NeighbourMessage>, DataplaneError> {
-            assert_eq!(bridge, BRIDGE);
+            assert!([BRIDGE, BRIDGE + 1].contains(&bridge));
             tokio::time::sleep(self.lookup_time).await;
             if self.lookup_fails {
                 return Err(DataplaneError::Other("no answer".to_owned()));
@@ -990,7 +992,9 @@ mod tests {
                 .rows
                 .iter()
                 .find(|row| {
-                    notify::extract_mac(row) == Some(mac) && notify::extract_vlan(row) == vlan
+                    (row.header.ifindex == FOREIGN_PORT) == (bridge != BRIDGE)
+                        && notify::extract_mac(row) == Some(mac)
+                        && notify::extract_vlan(row) == vlan
                 })
                 .cloned())
         }
@@ -2319,6 +2323,82 @@ mod tests {
                 vec![ip_removed(1, v4(1)), ip_removed(1, v4(2))]
             };
             assert_eq!(changes, expected, "{instance:?}");
+        }
+    }
+
+    /// Two bridges carry the VNI, and host 3 is on both. The first config and
+    /// each reload move the held hosts to the bridge they name.
+    #[tokio::test]
+    async fn hosts_follow_the_configured_bridge_across_reloads() {
+        let mut unbound = cache();
+        let mut foreign = unbound.bridges["br100"].clone();
+        foreign.ifindex = BRIDGE + 1;
+        foreign.ce_port_ifindexes = vec![FOREIGN_PORT];
+        unbound.bridges.insert("br-a".to_owned(), foreign);
+        unbound.bridge_port_to_vni.insert(FOREIGN_PORT, 100);
+
+        let hosts = [(PORT, 1), (FOREIGN_PORT, 2), (PORT, 3), (FOREIGN_PORT, 3)];
+        let kernel = FakeKernel::new(hosts.map(|(port, last)| row(port, last)).to_vec());
+        let shared = Arc::new(Mutex::new(Arc::new(unbound.clone())));
+        let needed = Arc::new(Notify::new());
+        let (reader, queries) = LocalHostReader::channel(Arc::clone(&needed));
+        tokio::spawn(serve(
+            kernel,
+            Arc::clone(&shared),
+            queries,
+            Arc::clone(&needed),
+            Arc::default(),
+        ));
+
+        // Before the first config, the VNI alone counts.
+        let mut held = LocalHosts::new();
+        let changes = request(&reader, instances(), &held).await.unwrap();
+        let both = [
+            learned(1, PORT),
+            learned(2, FOREIGN_PORT),
+            learned(3, FOREIGN_PORT),
+        ];
+        assert_eq!(changes, both);
+        held.insert(
+            vni(),
+            BTreeMap::from([
+                (mac(1), PORT),
+                (mac(2), FOREIGN_PORT),
+                (mac(3), FOREIGN_PORT),
+            ]),
+        );
+
+        for (bridge, expected, now) in [
+            (
+                "br100",
+                vec![aged(2), learned(3, PORT)],
+                [(mac(1), PORT), (mac(3), PORT)],
+            ),
+            (
+                "br-a",
+                vec![aged(1), learned(2, FOREIGN_PORT), learned(3, FOREIGN_PORT)],
+                [(mac(2), FOREIGN_PORT), (mac(3), FOREIGN_PORT)],
+            ),
+            (
+                "br100",
+                vec![aged(2), learned(1, PORT), learned(3, PORT)],
+                [(mac(1), PORT), (mac(3), PORT)],
+            ),
+        ] {
+            let mut named = instance(100);
+            named.bridge = Some(bridge.to_owned());
+            let mut table = EvpnInstanceTable::new();
+            table.insert(named).unwrap();
+            let mut bound = unbound.clone();
+            bound.bind_local_mac_vlan_attribution(&table);
+            super::super::publish_link_cache(&mut *shared.lock().await, Arc::new(bound), &needed);
+            tokio::time::timeout(Duration::ZERO, reader.resync_needed())
+                .await
+                .expect("the new bridge asks for a comparison");
+
+            let changes = request(&reader, Arc::new(table), &held).await.unwrap();
+            assert_eq!(changes, expected, "{bridge}");
+            held.insert(vni(), BTreeMap::from(now));
         }
     }
 
