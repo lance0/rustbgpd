@@ -632,24 +632,17 @@ pub(crate) struct PeerSession {
     session_telemetry_metric_lease: SessionTelemetryMetricLease,
     /// Optional BMP event sender (None when BMP not configured).
     bmp_tx: Option<mpsc::Sender<BmpEvent>>,
-    /// A `RouteMonitoring` event for this session was dropped on a full
-    /// BMP channel while the mirrored traffic *did* flow (the outbound
-    /// UPDATE reached the writer, or the inbound UPDATE reached the
-    /// RIB): the collectors' view of this peer has silently diverged
-    /// and — rib-in/rib-out being live-only streams with no dump — will
-    /// never self-correct. Repaired by forcing a synthetic
-    /// PeerDown/PeerUp pair ahead of the next BMP event for this peer
-    /// (an RFC 7854 peer-state reset collectors can detect), retried on
-    /// `bmp_repair_timer` so a session that goes quiet right after the
-    /// drop cannot stay diverged indefinitely.
+    /// Peer Up is pending, or a live stream lost a mirror. The repair
+    /// sends Down only for a published epoch, then Up, before any more
+    /// monitoring. Retry on a timer too, even if the peer goes quiet.
     bmp_stream_diverged: bool,
     /// Bounded-latency retry for the forced peer-state reset above.
     /// Armed whenever `bmp_stream_diverged` is set and the reset could
     /// not be emitted yet (BMP channel still full).
     bmp_repair_timer: Option<Pin<Box<Sleep>>>,
     /// A Peer Down that found the BMP channel full, handed to a task that
-    /// awaits room so the close does not. The next Peer Up and the end of
-    /// the session task wait for it; dropping the session aborts it.
+    /// awaits room so the close does not. Defer the next Peer Up until
+    /// it finishes. The session task joins it on exit; Drop aborts it.
     bmp_peer_down_handoff: Option<JoinHandle<()>>,
     /// The queued Peer Up until its Peer Down is queued or its hand-off
     /// settles. On abort this also invalidates the manager's cached copy.
@@ -1386,6 +1379,7 @@ struct AcceptedTransport {
 /// were bound for.
 impl Drop for PeerSession {
     fn drop(&mut self) {
+        self.clear_bmp_stream_repair();
         self.abandon_bmp_peer_down();
         self.close_bmp_epoch();
         if tokio::runtime::Handle::try_current().is_ok() {
@@ -3067,14 +3061,10 @@ impl PeerSession {
     /// (`RouteMonitoring`, `StatsReport`): never blocks and never
     /// backpressures the session (ADR-0041/0097 posture). A full
     /// channel drops the event and bumps `bmp_source_drops_total` —
-    /// but a dropped `RouteMonitoring` additionally latches
-    /// `bmp_stream_diverged`, because the mirrored traffic did flow and
-    /// the collectors' live-only rib-in/rib-out views would otherwise
-    /// be silently wrong forever. The pending divergence is repaired
-    /// (forced PeerDown/PeerUp reset) ahead of the next emission, or
-    /// from the run loop's `bmp_repair_timer` arm if the session goes
-    /// quiet first. Lifecycle events must use
-    /// [`Self::emit_bmp_event_reliable`] instead.
+    /// a lost mirror on a published stream also requires a Down/Up
+    /// reset. Before the first Up there is no stream to reset: collectors
+    /// cannot detect those gaps. Retry before the next emission or on
+    /// `bmp_repair_timer` if the session goes quiet.
     fn emit_bmp_event(&mut self, event: BmpEvent) {
         let Some(tx) = self.bmp_tx.clone() else {
             return;
@@ -3133,43 +3123,43 @@ impl PeerSession {
         }
     }
 
-    /// Reliable BMP emission for the per-peer lifecycle events
-    /// (`PeerUp`, `PeerDown`). These are the collectors' state-reset
-    /// signals — losing one leaves every collector permanently wrong
-    /// about the peer — so instead of the lossy `try_send` they wait for
-    /// channel space. A `PeerDown` never makes the closing session wait
-    /// (see [`Self::hand_off_peer_down`]); a `PeerUp` waits for any
-    /// handed-off `PeerDown`, then for room. A dead manager surfaces as a
-    /// send error (counted, session unaffected).
-    ///
-    /// A real `PeerDown` also supersedes any pending divergence repair:
-    /// it resets collector state, and the re-established session
-    /// re-floods both rib-in (peer resends) and rib-out (initial-table
-    /// walk re-enters the tap).
-    async fn emit_bmp_event_reliable(&mut self, event: BmpEvent) {
+    /// A handed-off Down still owns the *old* epoch. Nothing from this
+    /// session may pass it, including replay enrollment and periodic stats.
+    fn bmp_peer_up_pending(&self) -> bool {
+        self.bmp_stream_diverged
+            && (self.bmp_epoch.is_none() || self.bmp_peer_down_handoff.is_some())
+    }
+
+    fn start_bmp_stream(&mut self) {
         let Some(tx) = self.bmp_tx.clone() else {
             return;
         };
-        if matches!(event, BmpEvent::PeerDown { .. }) {
-            self.cancel_outbound_replay();
-            self.bmp_stream_diverged = false;
-            self.metrics
-                .set_bmp_stream_diverged(&self.peer_label, false);
-            self.bmp_repair_timer = None;
-            self.hand_off_peer_down(tx, event);
-            return;
+        if !self.repair_bmp_stream(&tx) {
+            if tx.is_closed() {
+                self.metrics
+                    .record_bmp_source_drop(&self.peer_label, "channel_closed");
+            } else {
+                self.mark_bmp_stream_diverged();
+            }
         }
-        self.settle_bmp_peer_down().await;
-        let BmpEvent::PeerUp { ref epoch, .. } = event else {
-            unreachable!("reliable events are Peer Up or Peer Down");
-        };
-        let epoch = Arc::clone(epoch);
-        if tx.send(event).await.is_err() {
-            self.metrics
-                .record_bmp_source_drop(&self.peer_label, "channel_closed");
-            debug!(peer = %self.peer_label, "BMP event channel closed");
-        } else {
-            self.bmp_epoch = Some(epoch);
+    }
+
+    fn end_bmp_stream(&mut self, reason: PeerDownReason) {
+        self.cancel_outbound_replay();
+        self.clear_bmp_stream_repair();
+        // A session that ended before its Up needs no Down. In particular
+        // never overwrite a predecessor's hand-off with one of our own.
+        if self.bmp_epoch.is_some()
+            && self.bmp_peer_down_handoff.is_none()
+            && let Some(tx) = self.bmp_tx.clone()
+        {
+            self.hand_off_peer_down(
+                tx,
+                BmpEvent::PeerDown {
+                    peer_info: self.build_bmp_peer_info(),
+                    reason,
+                },
+            );
         }
     }
 
@@ -3177,8 +3167,8 @@ impl PeerSession {
     /// otherwise from a task that awaits room, so a slow or stalled BMP
     /// manager never delays the BGP close. RFC 7854 order holds: every
     /// event this session emitted earlier is already in the channel, it
-    /// emits nothing more until its next `PeerUp`, and that `PeerUp` waits
-    /// for this task. The session task also waits for it before it ends
+    /// emits nothing more until its next `PeerUp`, which cannot overtake
+    /// this task. The session task also waits for it before it ends
     /// ([`Self::run`]), so a successor started after joining this session
     /// cannot overtake it, and daemon shutdown delivers it before the BMP
     /// manager stops.
@@ -3288,41 +3278,43 @@ impl PeerSession {
         }
     }
 
-    /// Latch the divergence flag after a dropped `RouteMonitoring` and
-    /// arm the bounded-latency repair timer.
+    /// Retry a deferred Peer Up or repair a dropped `RouteMonitoring`.
     fn mark_bmp_stream_diverged(&mut self) {
         self.cancel_outbound_replay();
         if !self.bmp_stream_diverged {
-            warn!(
-                peer = %self.peer_label,
-                "BMP RouteMonitoring dropped on a full channel while the mirrored \
-                 traffic flowed — collector view diverged; forcing a BMP peer-state \
-                 reset once the channel drains"
-            );
+            self.bmp_stream_diverged = true;
+            self.metrics.set_bmp_stream_diverged(&self.peer_label, true);
+            if self.bmp_peer_up_pending() {
+                warn!(peer = %self.peer_label, "BMP Peer Up pending; route mirrors will be skipped until it is queued");
+            } else {
+                warn!(peer = %self.peer_label, "BMP route mirror dropped; the incomplete live view will be reset");
+            }
         }
-        self.bmp_stream_diverged = true;
-        self.metrics.set_bmp_stream_diverged(&self.peer_label, true);
         self.bmp_repair_timer = Some(Box::pin(tokio::time::sleep(BMP_STREAM_REPAIR_RETRY)));
     }
 
-    /// Attempt the pending RFC 7854 peer-state reset: a synthetic
-    /// `PeerDown` (reason 2 — local close, no NOTIFICATION, FSM event
-    /// code 0) followed by a fresh `PeerUp`, making the earlier
-    /// divergence collector-detectable (the collector discards its
-    /// state for this peer and rebuilds from subsequent monitoring).
-    /// Returns `true` when the pair was enqueued and the flag cleared;
-    /// `false` when the channel is still saturated (flag and retry
-    /// timer stay armed; a duplicate `PeerDown` from a partial attempt
-    /// is harmless).
+    /// Open an epoch without waiting. An existing epoch needs a synthetic
+    /// Down first (RFC 7854); initial admission and retries after the Down
+    /// was queued need only one slot. Reserve it before rebuilding the OPENs.
     fn repair_bmp_stream(&mut self, tx: &mpsc::Sender<BmpEvent>) -> bool {
-        let down = BmpEvent::PeerDown {
-            peer_info: self.build_bmp_peer_info(),
-            reason: PeerDownReason::LocalNoNotification(0),
-        };
-        if tx.try_send(down).is_err() {
-            return false;
+        if let Some(handoff) = &self.bmp_peer_down_handoff {
+            if !handoff.is_finished() {
+                return false;
+            }
+            self.bmp_peer_down_handoff = None;
+            self.bmp_epoch = None;
         }
-        self.bmp_epoch = None;
+        if self.bmp_epoch.is_some() {
+            let down = BmpEvent::PeerDown {
+                peer_info: self.build_bmp_peer_info(),
+                reason: PeerDownReason::LocalNoNotification(0),
+            };
+            if tx.try_send(down).is_err() {
+                return false;
+            }
+            self.bmp_epoch = None;
+            info!(peer = %self.peer_label, "BMP Peer Down queued to reset the incomplete live view");
+        }
         let Ok(permit) = tx.try_reserve() else {
             return false;
         };
@@ -3331,15 +3323,10 @@ impl PeerSession {
             self.bmp_epoch = Some(Arc::clone(epoch));
         }
         permit.send(up);
-        self.bmp_stream_diverged = false;
-        self.metrics
-            .set_bmp_stream_diverged(&self.peer_label, false);
-        self.bmp_repair_timer = None;
-        info!(
-            peer = %self.peer_label,
-            "BMP peer-state reset emitted after earlier RouteMonitoring drop — \
-             collector view resynchronized via PeerDown/PeerUp"
-        );
+        if self.bmp_stream_diverged {
+            self.clear_bmp_stream_repair();
+            info!(peer = %self.peer_label, "BMP Peer Up queued after backpressure");
+        }
         true
     }
 
@@ -3353,7 +3340,9 @@ impl PeerSession {
         let Some(tx) = self.bmp_tx.clone() else {
             return;
         };
-        if !self.repair_bmp_stream(&tx) {
+        if tx.is_closed() {
+            self.clear_bmp_stream_repair();
+        } else if !self.repair_bmp_stream(&tx) {
             self.bmp_repair_timer = Some(Box::pin(tokio::time::sleep(BMP_STREAM_REPAIR_RETRY)));
         }
     }

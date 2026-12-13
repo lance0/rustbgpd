@@ -62,6 +62,265 @@ async fn abandoned_peer_down_never_replays_a_phantom_peer_up() {
     assert_eq!(phantom, [false; 0], "replayed retired peer (handoff mode)");
 }
 
+#[derive(Clone, Copy)]
+enum WhileFull {
+    Stop,
+    HoldExpiry,
+    Quiet,
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_peer_up_does_not_block_stop() {
+    run_with_pending_peer_up(WhileFull::Stop).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_peer_up_does_not_block_hold_expiry() {
+    run_with_pending_peer_up(WhileFull::HoldExpiry).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_peer_up_retries_even_without_traffic() {
+    run_with_pending_peer_up(WhileFull::Quiet).await;
+}
+
+async fn run_with_pending_peer_up(case: WhileFull) {
+    use super::pre_established::{plain_open, to_open_confirm};
+    use tokio::io::AsyncWriteExt;
+
+    let (mut session, mut rib, mut bmp) = make_test_session_with_rib_and_bmp(65001, 65002);
+    let (commands, rx) = mpsc::channel(8);
+    session.commands = rx;
+    let mut remote = to_open_confirm(&mut session, plain_open()).await;
+    let tx = session.bmp_tx.clone().unwrap();
+    let full = tx.reserve_many(tx.max_capacity()).await.unwrap();
+    let metrics = session.metrics.clone();
+    let task = tokio::spawn(async move { session.run().await });
+    remote
+        .write_all(&rustbgpd_wire::encode_message(&Message::Keepalive).unwrap())
+        .await
+        .unwrap();
+    // The FSM publishes Established *before* trying to send Peer Up.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !counter_samples(&metrics, "bgp_session_state_transitions_total")
+            .iter()
+            .any(|(labels, n)| labels.get("to").is_some_and(|s| s == "established") && *n > 0.0)
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .expect("KEEPALIVE must establish the session");
+    let state = || async {
+        let (reply, answer) = oneshot::channel();
+        commands
+            .send(PeerCommand::QueryState { reply })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), answer)
+            .await
+            .unwrap()
+            .unwrap()
+    };
+    match case {
+        WhileFull::Stop => {
+            commands
+                .send(PeerCommand::Stop { reason: None })
+                .await
+                .unwrap();
+            assert_eq!(state().await.fsm_state, SessionState::Idle);
+            drop(full);
+        }
+        WhileFull::HoldExpiry => {
+            tokio::time::advance(Duration::from_secs(91)).await;
+            let expired = async {
+                loop {
+                    if let Message::Notification(note) = read_single_bgp_message(&mut remote).await
+                    {
+                        break note;
+                    }
+                }
+            };
+            let note = tokio::time::timeout(Duration::from_secs(2), expired)
+                .await
+                .unwrap();
+            assert_eq!(note.code, NotificationCode::HoldTimerExpired);
+            drop(full);
+        }
+        WhileFull::Quiet => {
+            let registration = tokio::time::timeout(
+                Duration::from_secs(2),
+                recv_peer_up_after_export_context(&mut rib),
+            )
+            .await
+            .expect("BMP held up RIB registration");
+            assert!(matches!(registration, RibUpdate::PeerUp { .. }));
+            tokio::time::advance(BMP_STREAM_REPAIR_RETRY * 2).await;
+            let waiting = state().await;
+            assert_eq!(waiting.fsm_state, SessionState::Established);
+            assert!(waiting.negotiated_session.unwrap().bmp_peer_up_pending);
+            drop(full);
+            assert!(matches!(
+                tokio::time::timeout(BMP_STREAM_REPAIR_RETRY * 2, bmp.recv()).await,
+                Ok(Some(BmpEvent::PeerUp { .. }))
+            ));
+            commands
+                .send(PeerCommand::Stop { reason: None })
+                .await
+                .unwrap();
+            assert!(matches!(
+                tokio::time::timeout(Duration::from_secs(2), bmp.recv()).await,
+                Ok(Some(BmpEvent::PeerDown { .. }))
+            ));
+        }
+    }
+    commands.send(PeerCommand::Shutdown).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), task)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(
+        bmp.try_recv().is_err(),
+        "unpaired or duplicate lifecycle event"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_peer_up_holds_mirrors_and_refuses_replay_until_admitted() {
+    let (mut session, _rib, mut bmp) = make_test_session_with_rib_and_bmp(65001, 65002);
+    session.config.bmp_rib_out = true;
+    let (client, _remote) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    let tx = session.bmp_tx.clone().unwrap();
+    let full = tx.reserve_many(tx.max_capacity()).await.unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        establish_test_session(&mut session, 65002),
+    )
+    .await
+    .expect("Peer Up blocked establishment");
+    let mirror = |session: &mut PeerSession, byte| {
+        session.emit_bmp_event(BmpEvent::RouteMonitoring {
+            peer_info: session.build_bmp_peer_info(),
+            update_pdu: Bytes::from(vec![byte]),
+        });
+    };
+    mirror(&mut session, 1);
+    assert_eq!(session.metrics.bmp_stream_diverged(&session.peer_label), 1);
+    drop(full);
+    let (reply, mut answer) = oneshot::channel();
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            session.handle_command(PeerCommand::ReplayOutbound { reply })
+        )
+        .await
+        .expect("must not wait for BMP replay enrollment")
+        .is_continue()
+    );
+    assert!(matches!(
+        answer.try_recv(),
+        Ok(Err(PeerCommandError::ReplayUnavailable(_)))
+    ));
+    mirror(&mut session, 2);
+    assert!(matches!(bmp.try_recv(), Ok(BmpEvent::PeerUp { .. })));
+    assert!(
+        matches!(bmp.try_recv(), Ok(BmpEvent::RouteMonitoring { update_pdu, .. }) if update_pdu.as_ref()==[2])
+    );
+    assert!(bmp.try_recv().is_err());
+    assert_eq!(session.metrics.bmp_stream_diverged(&session.peer_label), 0);
+    assert!(
+        counter_samples(&session.metrics, "bmp_source_drops_total")
+            .iter()
+            .any(
+                |(labels, count)| labels.get("reason").is_some_and(|s| s == "channel_full")
+                    && *count >= 1.0
+            )
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn collision_loser_does_not_clear_the_primary_pending_peer_up() {
+    let (mut primary, _rib, _bmp) = make_test_session_with_rib_and_bmp(65001, 65002);
+    let (client, _remote) = connected_stream_pair().await;
+    primary.test_install_stream(client);
+    let tx = primary.bmp_tx.clone().unwrap();
+    let _full = tx.reserve_many(tx.max_capacity()).await.unwrap();
+    establish_test_session(&mut primary, 65002).await;
+    let metrics = primary.metrics.clone();
+    let label = primary.peer_label.clone();
+    assert_eq!(metrics.bmp_stream_diverged(&label), 1);
+
+    let (mut candidate, _rib2, _bmp2) = make_test_session_with_rib_and_bmp(65001, 65002);
+    candidate.metrics = metrics.clone();
+    candidate.bmp_tx = Some(tx.clone());
+    let _other = super::pre_established::to_open_confirm(
+        &mut candidate,
+        super::pre_established::plain_open(),
+    )
+    .await;
+    assert_eq!(candidate.peer_label, label);
+    assert!(
+        candidate
+            .handle_command(PeerCommand::CollisionDump)
+            .await
+            .is_break()
+    );
+    drop(candidate);
+    assert_eq!(metrics.bmp_stream_diverged(&label), 1);
+    primary.retry_bmp_stream_repair();
+    assert!(primary.bmp_peer_up_pending());
+    assert_eq!(metrics.bmp_stream_diverged(&label), 1);
+
+    // Conversely, dumping the session that raised the gauge must clear it.
+    assert!(
+        primary
+            .handle_command(PeerCommand::CollisionDump)
+            .await
+            .is_break()
+    );
+    assert_eq!(metrics.bmp_stream_diverged(&label), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pending_peer_up_can_end_behind_an_older_down() {
+    let (mut session, _rib, mut bmp) = make_test_session_with_rib_and_bmp(65001, 65002);
+    let (client, _remote) = connected_stream_pair().await;
+    session.test_install_stream(client);
+    establish_test_session(&mut session, 65002).await;
+    assert!(matches!(bmp.try_recv(), Ok(BmpEvent::PeerUp { .. })));
+    let tx = session.bmp_tx.clone().unwrap();
+    let full = tx.reserve_many(tx.max_capacity()).await.unwrap();
+    session.drive_fsm(Event::TcpConnectionFails).await;
+    let _next =
+        super::pre_established::to_open_confirm(&mut session, super::pre_established::plain_open())
+            .await;
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        session.drive_fsm(Event::KeepaliveReceived),
+    )
+    .await
+    .expect("a successor may not wait for the prior Peer Down");
+    assert!(session.bmp_peer_up_pending());
+    session.drive_fsm(Event::TcpConnectionFails).await;
+    let drops = counter_value(
+        &session.metrics,
+        "bmp_source_drops_total",
+        &session.peer_label,
+    );
+    assert!((drops - 1.0).abs() < f64::EPSILON);
+    drop(full);
+    session.settle_bmp_peer_down().await;
+    session.retry_bmp_stream_repair();
+    drop(session);
+    assert!(matches!(bmp.try_recv(), Ok(BmpEvent::PeerDown { .. })));
+    assert!(
+        bmp.try_recv().is_err(),
+        "the unseen successor sent no lifecycle messages"
+    );
+}
+
 #[tokio::test]
 async fn session_established_emits_bmp_peer_up() {
     let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
@@ -119,6 +378,7 @@ async fn session_down_emits_bmp_peer_down() {
     let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
     session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
     session.established_at = Some(tokio::time::Instant::now());
+    session.bmp_epoch = Some(Arc::default());
     session.last_down_reason = Some(PeerDownReason::RemoteNoNotification);
     session.execute_actions(vec![Action::SessionDown]).await;
     match bmp_rx.recv().await.unwrap() {
@@ -834,6 +1094,7 @@ async fn bmp_channel_full_after_wire_send_forces_peer_state_reset() {
     session.negotiated = Some(Arc::new(negotiated));
     session.local_open_pdu = Some(Bytes::from_static(&[1, 2, 3]));
     session.remote_open_pdu = Some(Bytes::from_static(&[4, 5, 6]));
+    session.bmp_epoch = Some(Arc::default());
     // 16 mirrored UPDATEs fill the channel; the 17th reaches the wire
     // but its RouteMonitoring is dropped → divergence latched.
     for _ in 0..17 {
@@ -882,6 +1143,7 @@ async fn bmp_channel_full_after_wire_send_forces_peer_state_reset() {
 async fn bmp_repair_timer_retries_until_channel_drains() {
     let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
     session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
+    session.bmp_epoch = Some(Arc::default());
     // Fill the 16-deep channel, then latch divergence with one more RM.
     let tx = session.bmp_tx.clone().unwrap();
     for _ in 0..16 {
@@ -931,6 +1193,7 @@ async fn bmp_peer_down_survives_full_channel() {
     let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
     session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
     session.established_at = Some(tokio::time::Instant::now());
+    session.bmp_epoch = Some(Arc::default());
     session.last_down_reason = Some(PeerDownReason::RemoteNoNotification);
     let tx = session.bmp_tx.clone().unwrap();
     for _ in 0..16 {
@@ -995,16 +1258,13 @@ async fn established_close_does_not_wait_on_a_full_bmp_channel() {
         assert_ne!(session.fsm.state(), SessionState::Established, "{label}");
 
         // The collector drains; the next Peer Up queues behind the Peer Down.
-        let peer_up = session.build_bmp_peer_up_event();
-        let expected = tx.max_capacity() + 2;
-        let collector = async {
-            let mut events = Vec::new();
-            while events.len() < expected {
-                events.push(bmp_rx.recv().await.unwrap());
-            }
-            events
-        };
-        let ((), events) = tokio::join!(session.emit_bmp_event_reliable(peer_up), collector);
+        session.start_bmp_stream();
+        let mut events = Vec::new();
+        for _ in 0..=tx.max_capacity() {
+            events.push(bmp_rx.recv().await.unwrap());
+        }
+        session.retry_bmp_stream_repair();
+        events.push(bmp_rx.try_recv().unwrap());
         for (index, event) in events[..tx.max_capacity()].iter().enumerate() {
             match event {
                 BmpEvent::RouteMonitoring { update_pdu, .. } => {
@@ -1038,9 +1298,8 @@ async fn a_peer_up_follows_a_handed_off_peer_down() {
             update_pdu: Bytes::from_static(&[0xde, 0xad]),
         });
     }
-    // No yield between the hand-off and the Peer Up, and the collector
-    // yields after each event so the Peer Up's send would hold the first
-    // free slot before the hand-off task first runs.
+    // Free one slot without yielding to the hand-off task. Peer Up
+    // must not take it before the older Down has even started.
     let peer_down = BmpEvent::PeerDown {
         peer_info: session.build_bmp_peer_info(),
         reason: PeerDownReason::RemoteNoNotification,
@@ -1050,17 +1309,15 @@ async fn a_peer_up_follows_a_handed_off_peer_down() {
         session.bmp_peer_down_handoff.is_some(),
         "the channel was full"
     );
-    let peer_up = session.build_bmp_peer_up_event();
-    let expected = tx.max_capacity() + 2;
-    let collector = async {
-        let mut events = Vec::new();
-        while events.len() < expected {
-            events.push(bmp_rx.recv().await.unwrap());
-            tokio::task::yield_now().await;
-        }
-        events
-    };
-    let ((), events) = tokio::join!(session.emit_bmp_event_reliable(peer_up), collector);
+    let mut events = Vec::new();
+    events.push(bmp_rx.try_recv().unwrap());
+    session.start_bmp_stream();
+    assert_eq!(tx.capacity(), 1, "the old Down has not run yet");
+    for _ in 0..tx.max_capacity() {
+        events.push(bmp_rx.recv().await.unwrap());
+    }
+    session.retry_bmp_stream_repair();
+    events.push(bmp_rx.try_recv().unwrap());
     assert!(
         matches!(events[tx.max_capacity()], BmpEvent::PeerDown { .. })
             && matches!(events[tx.max_capacity() + 1], BmpEvent::PeerUp { .. }),
@@ -1136,8 +1393,7 @@ async fn the_session_task_ends_after_its_handed_off_peer_down() {
         make_test_session_with_rib_and_bmp(65001, 65002);
     successor.bmp_tx = Some(tx);
     successor.negotiated = Some(Arc::new(negotiated_session(65002, false)));
-    let peer_up = successor.build_bmp_peer_up_event();
-    successor.emit_bmp_event_reliable(peer_up).await;
+    successor.start_bmp_stream();
     assert!(
         matches!(bmp_rx.try_recv(), Ok(BmpEvent::PeerUp { .. })),
         "the successor's Peer Up follows"
@@ -1328,14 +1584,15 @@ async fn a_session_dropped_while_established_emits_bmp_peer_down() {
             update_pdu: Bytes::from_static(&[0xde, 0xad]),
         });
     }
-    tokio::select! {
-        biased;
-        _ = unseen.execute_actions(vec![Action::SessionEstablished(Box::new(
+    unseen
+        .execute_actions(vec![Action::SessionEstablished(Box::new(
             negotiated_session(65002, false),
-        ))]) => panic!("the Peer Up must wait for room"),
-        () = tokio::task::yield_now() => {}
-    }
-    assert!(unseen.established_at.is_some(), "the epoch had begun");
+        ))])
+        .await;
+    assert!(unseen.established_at.is_some());
+    let metrics = unseen.metrics.clone();
+    let label = unseen.peer_label.clone();
+    assert_eq!(metrics.bmp_stream_diverged(&label), 1);
     // Room again, so a Peer Down the drop owed would be delivered.
     assert_eq!(
         events(&mut bmp_rx),
@@ -1343,6 +1600,9 @@ async fn a_session_dropped_while_established_emits_bmp_peer_down() {
     );
     drop(unseen);
     assert_eq!(events(&mut bmp_rx), Vec::<&str>::new());
+    assert_eq!(metrics.bmp_stream_diverged(&label), 0);
+    let dropped = counter_value(&metrics, "bmp_source_drops_total", &label);
+    assert!((dropped - 1.0).abs() < f64::EPSILON);
 }
 
 /// LAN-200: a TCP disconnect abandons any pending BMP divergence repair.
@@ -1413,16 +1673,13 @@ async fn tcp_disconnect_clears_bmp_repair_latch() {
     );
 }
 
-/// LAN-201: a partial repair attempt — `PeerDown` enqueued, `PeerUp` hits
-/// a full channel — leaves the latch set and retries. The collector-visible
-/// sequence carries a duplicate `PeerDown`, which is acceptable: RFC 7854
-/// `PeerDown` is idempotent (the collector has already discarded peer state
-/// from the first one), and the pair still ends in exactly one `PeerUp`.
+/// Once the synthetic Down was admitted, a single slot suffices for Up.
 #[tokio::test]
-async fn repair_partial_enqueue_duplicate_peer_down_is_acceptable() {
+async fn partial_repair_retries_only_the_missing_peer_up() {
     let (mut session, _rib_rx, mut bmp_rx) = make_test_session_with_rib_and_bmp(65001, 65002);
     session.negotiated = Some(Arc::new(negotiated_session(65002, false)));
     let tx = session.bmp_tx.clone().unwrap();
+    session.bmp_epoch = Some(Arc::default());
     // Leave exactly one free slot in the 16-deep channel: PeerDown will
     // enqueue, the following PeerUp hits Full.
     for _ in 0..15 {
@@ -1458,16 +1715,9 @@ async fn repair_partial_enqueue_duplicate_peer_down_is_acceptable() {
         matches!(bmp_rx.try_recv().unwrap(), BmpEvent::PeerDown { .. }),
         "partial attempt enqueued a PeerDown"
     );
-    // Channel now empty → the retry completes the reset: PeerDown, PeerUp.
-    assert!(
-        session.repair_bmp_stream(&tx),
-        "retry completes once the channel drains"
-    );
+    let _held = tx.reserve_many(tx.max_capacity() - 1).await.unwrap();
+    assert!(session.repair_bmp_stream(&tx));
     assert!(!session.bmp_stream_diverged);
-    assert!(matches!(
-        bmp_rx.try_recv().unwrap(),
-        BmpEvent::PeerDown { .. }
-    ));
     assert!(matches!(
         bmp_rx.try_recv().unwrap(),
         BmpEvent::PeerUp { .. }
