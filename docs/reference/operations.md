@@ -2304,10 +2304,11 @@ count. Deletion, failover, session replacement, GR entry and stale-route expiry 
 `ineligible_shape` when they synchronously remove routes. GR-to-LLGR
 promotion that retains every route and cleanup of an empty peer add zero.
 
-After a cache update the RIB checks unicast routes in batches. A VRP
-update and an ASPA update can share one scan. If the second arrives
-during the first, the scan starts again with both tables. Other updates
-of either kind wait for the last batch. Different prefixes can reflect
+After a cache update the RIB checks unicast routes in batches. When a
+full VRP scan overlaps an ASPA update, the scan starts again with both
+tables. A VRP delta keeps its own place and checks only its affected
+ranges. Further updates of either kind wait for the last batch.
+Different prefixes can reflect
 different snapshots during the scan, but before choosing a best path the
 RIB checks competing paths for that prefix against the same tables.
 

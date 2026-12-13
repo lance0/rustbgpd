@@ -605,6 +605,9 @@ impl RibManager {
                 state.observed_since = now;
                 self.arm_or_apply(&mut state, now, &mut transitions);
             }
+            // Correct a provisional install first. If its walk has finished,
+            // subsequent changes observe the ordinary settle interval.
+            state.immediate &= self.validation_walk.is_some();
             self.publish_conditional_metrics(&state);
             self.conditional_advertisements
                 .definitions
@@ -969,8 +972,6 @@ impl RibManager {
         let Some(mut state) = self.conditional_advertisements.definitions.remove(name) else {
             return;
         };
-        // A restored capture may outlive the walk that held its correction.
-        state.immediate &= self.validation_walk.is_some();
         let matches = self.scan_condition(&state.definition);
         let observed = matches.observation();
         state.matches = Arc::new(matches);
