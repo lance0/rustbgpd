@@ -39,8 +39,8 @@ pub struct ParsedUpdate {
     pub attributes: Vec<PathAttribute>,
     /// Announced IPv4 NLRI entries.
     pub announced: Vec<Ipv4NlriEntry>,
-    /// Count of known BGP-LS NLRIs discarded during decode for out-of-order
-    /// descriptor TLVs (RFC 9552 fault management): the affected NLRI is
+    /// Count of known BGP-LS NLRIs discarded during decode for noncanonical
+    /// descriptors (RFC 9552 fault management): the affected NLRI is
     /// isolated, the session survives. Fatal framing errors are not counted
     /// here — they abort the decode. Lets the session observe the otherwise
     /// silent drop with peer context.
