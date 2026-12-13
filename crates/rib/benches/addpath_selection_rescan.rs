@@ -848,6 +848,7 @@ fn llgr(run: &mut Run, family: Family, cycles: &[u64]) {
             session_id,
             peer_restart_state: true,
             peer_gr_helper: true,
+            peer_restart_time: 120,
             peer_gr_families: vec![(afi, safi)],
             peer_enhanced_refresh: false,
             peer_llgr_families: llgr_families.clone(),

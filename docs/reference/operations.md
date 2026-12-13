@@ -2243,9 +2243,11 @@ route after this daemon has advertised the peer a host route learned from
 another neighbor in that family. Routes the peer learns over its other BGP
 sessions play no part. In those cases the RIB holds the new RTBH route for that
 peer until selection deferral releases, then sends it with the peer's resync.
-The peer never receives a wrong route; it receives the RTBH route late. Changes
-to an RTBH route the peer already received are not held. `gr_restart_time`
-bounds selection deferral, not the resync that follows. The
+The peer receives the new RTBH route late. Changes to an RTBH route the peer
+already received do not wait for selection to resume. If the writer was full,
+the RIB retries the latest attributes when the writer drains, even if recovery
+proof was refused after the change. `gr_restart_time` bounds selection
+deferral, not the resync that follows. The
 `peer.<scoped-address>.outbound_resync` doctor warning names these cases while
 the fallback and an active selection deferral in a unicast family the peer
 negotiated coincide.
@@ -2321,6 +2323,14 @@ count. Deletion, failover, session replacement, GR entry and stale-route expiry 
 `ineligible_shape` when they synchronously remove routes. GR-to-LLGR
 promotion that retains every route and cleanup of an empty peer add zero.
 
+After a cache update the RIB checks unicast routes in batches. When a
+full VRP scan overlaps an ASPA update, the scan starts again with both
+tables. A VRP delta keeps its own place and checks only its affected
+ranges. Further updates of either kind wait for the last batch.
+Different prefixes can reflect
+different snapshots during the scan, but before choosing a best path the
+RIB checks competing paths for that prefix against the same tables.
+
 | `job` | Paced work |
 |-------|------------|
 | `first_group_build` | A cold group's first table, including export-policy groups |
@@ -2333,6 +2343,7 @@ promotion that retains every route and cleanup of an empty peer add zero.
 | `grouped_resync` | The resync of a group member that fell behind, from 10,000 routes |
 | `source_retirement` | The old group's table, released in pages after a clean transition or a paced authoritative reload or rollback empties it |
 | `clean_transition` | A fenced policy cohort handed back for authoritative application |
+| `vrp_validation` | New routes extended a changed VRP's range beyond the original table size (`lag`). Validation finishes that range in fixed pages of the original route slots. |
 | `authoritative_cohort` | An export-policy change or rollback could not move a cohort together, or had to retry an individual member separately |
 | `destination_prestage` | Optional preparation of a clean policy destination |
 | `policy_inventory` | A fenced rebuild after a missing or incomplete inventory, or retirement of a retained export proof |
@@ -3653,9 +3664,10 @@ rustbgpd preserves the row instead of overwriting or deleting it. After an
 ungraceful restart, rustbgpd only recovers rows that also appear in
 `<runtime_state_dir>/fib-owned.json`, belong to a table whose
 `[[fib_tables]]` signature is unchanged, and still have the exact kernel
-next-hop value the previous instance owned. An owned-state file with an
-unsupported (newer) version, or a payload whose shape contradicts its version,
-is renamed to `fib-owned.json.stale` and the daemon starts owning nothing. A
+next-hop value the previous instance owned. A regular owned-state file that
+cannot be read or parsed, has an unsupported (newer) version, or has a payload
+whose shape contradicts its version is renamed to `fib-owned.json.stale` and
+the daemon starts owning nothing. A
 changed `[[fib_tables]]` signature is handled per table: the receipt is copied
 (not renamed) to `fib-owned.json.stale`, only the changed table's rows drop
 out of ownership, and unchanged tables keep their owned routes. Rows of a
@@ -3828,6 +3840,13 @@ failed lifecycle record for triage. The counter intentionally omits
 details stay in the structured daemon log and RPC status.
 
 ### RPKI / ASPA validation
+
+The VRP counts reflect the new snapshot as soon as the RIB installs it.
+Existing routes are checked in batches. During convergence, two prefixes can
+show results from different snapshots. Before selecting a route for a prefix,
+the RIB checks all its paths against the new snapshot, including retained
+paths. The `validation` turn covers installation and the first batch; later
+batches run between messages.
 
 | Metric | What it tells you |
 |--------|-------------------|
@@ -4174,8 +4193,9 @@ by interface:
   the link. A bound neighbor's session is checked as
   `peer.<learned>%<if>.*`, like any other peer.
 - `interface_only.<if>.session` names a max-prefix or session-crash latch
-  holding an unbound neighbor down, with `rbgp neighbor <if> enable` to clear
-  it. Like a latched peer, it is yellow and turns red once the last retained
+  holding an unbound neighbor down; it stays down until a peer address is
+  bound on the link and `rbgp neighbor <if> enable` clears it. Like a latched
+  peer, it is yellow and turns red once the last retained
   event on the interface is more than two minutes old. A max-prefix restart
   countdown is a timed hold instead: yellow with the time remaining, however
   long, unless a session-crash latch also holds the neighbor. While either

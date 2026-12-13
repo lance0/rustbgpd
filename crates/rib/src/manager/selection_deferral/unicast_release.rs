@@ -388,6 +388,10 @@ impl RibManager {
                 })
     }
 
+    pub(in crate::manager) fn release_owns_selection(&self) -> bool {
+        !self.unicast_release.jobs.is_empty()
+    }
+
     pub(in crate::manager) fn unicast_release_runnable(&self) -> bool {
         !self.unicast_release.jobs.is_empty()
             || self.unicast_release.retiring_peers
@@ -424,7 +428,7 @@ impl RibManager {
     // Only finish inline when the entire walk and its member fanout fit here;
     // a parked group delta may never survive the rest of that caller's work.
     pub(super) fn finish_small_unicast_release(&mut self) {
-        if self.small_unicast_release() {
+        if self.validation_walk.is_none() && self.small_unicast_release() {
             while !self.unicast_release.jobs.is_empty() && !self.marker_waits_for_distribution() {
                 self.advance_unicast_release();
             }
@@ -499,6 +503,21 @@ impl RibManager {
         }
     }
 
+    /// Whether a queued Stage now has a waiter that still owes its routes.
+    pub(super) fn held_stage_is_blocked(&self, (afi, safi): (Afi, Safi)) -> bool {
+        safi == Safi::Unicast
+            && self
+                .unicast_release
+                .jobs
+                .iter()
+                .any(|job| job.afi == afi && job.terminal.is_none())
+            && self
+                .selection_deferral
+                .as_ref()
+                .and_then(|selection| selection.active.get(&(afi, safi)))
+                .is_some_and(|gate| super::SelectionDeferral::selection_blocking_waiters(gate) != 0)
+    }
+
     pub(super) fn cancel_rearmed_release(&mut self, family: (Afi, Safi)) {
         if family.1 == Safi::Unicast {
             self.deferred_selection_keys.cancel_unicast_release(family);
@@ -548,7 +567,8 @@ impl RibManager {
             );
         }
         gate.finishing = terminal.is_some();
-        gate.selection_staged = true;
+        // Keep recording deferred changes until the older validation walk finishes.
+        gate.selection_staged = already_staged || self.validation_walk.is_none();
         if let Some(pos) = self
             .unicast_release
             .jobs
@@ -610,6 +630,26 @@ impl RibManager {
         tracing::info!(?afi, safi = ?Safi::Unicast, reason, "RFC 4724 route-selection deferral released");
     }
 
+    fn enroll_release_batch(&mut self, family: (Afi, Safi), after: &mut Option<PeerId>) -> bool {
+        if after.is_none()
+            && let Some(selection) = &mut self.selection_deferral
+        {
+            // A validation walk held the family past the start of this job, so
+            // its conditions could not start to settle there.
+            let held = selection.selection_deferred(family);
+            selection.stage_for_release(family);
+            if held {
+                self.release_conditional_advertisement_family(family);
+            }
+        }
+        let peers = self.release_peer_batch(*after, PEERS_PER_STEP);
+        for &peer in &peers {
+            self.enroll_release_peer(peer, family);
+        }
+        *after = peers.last().copied();
+        peers.len() < PEERS_PER_STEP
+    }
+
     fn enroll_release_peer(&mut self, peer: PeerId, family: (Afi, Safi)) {
         if !self
             .peer_sendable_families
@@ -661,12 +701,7 @@ impl RibManager {
         };
         let family = (job.afi, Safi::Unicast);
         if let Phase::Enroll(after) = &mut job.phase {
-            let peers = self.release_peer_batch(*after, PEERS_PER_STEP);
-            for &peer in &peers {
-                self.enroll_release_peer(peer, family);
-            }
-            if peers.len() == PEERS_PER_STEP {
-                *after = peers.last().copied();
+            if !self.enroll_release_batch(family, after) {
                 self.unicast_release.jobs.push_back(job);
                 return;
             }

@@ -2053,6 +2053,158 @@ async fn linux_dataplane_ignores_port_permanent_macs_inner() {
     expect_aged(&mut rx, 200, static_mac_1).await;
 }
 
+/// Changing an instance's bridge VLAN withdraws a host only on the old VLAN
+/// and advertises one only on the new one; a host on both stays.
+#[tokio::test]
+async fn linux_dataplane_follows_a_bridge_vlan_reload() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    if std::env::var("RUSTBGPD_NETNS_INNER").as_deref() == Ok("vlan-reload") {
+        linux_dataplane_follows_a_bridge_vlan_reload_inner().await;
+        return;
+    }
+    let ns = NetnsFixture::create("vlan-reload");
+    setup_vlan_aware_vxlan_topology(&ns, "10.255.0.10");
+    setup_vlan_access_port(&ns);
+    ns.exec("bridge", &["vlan", "add", "vid", "30", "dev", "vxlan100"]);
+    let status = Command::new("ip")
+        .args(["netns", "exec", &ns.name])
+        .arg(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "--nocapture",
+            "linux_dataplane_follows_a_bridge_vlan_reload",
+        ])
+        .env("RUSTBGPD_NETNS_INNER", "vlan-reload")
+        .env("EVPN_LINUX_NETNS", "1")
+        .status()
+        .unwrap();
+    assert!(status.success(), "inner vlan-reload test failed");
+}
+
+async fn linux_dataplane_follows_a_bridge_vlan_reload_inner() {
+    let local_ip = "10.255.0.10";
+    let macs = [0x71, 0x72, 0x73].map(mac);
+    for (mac, vlan) in [
+        (macs[0], "10"),
+        (macs[1], "30"),
+        (macs[2], "10"),
+        (macs[2], "30"),
+    ] {
+        run(
+            "bridge",
+            &[
+                "fdb",
+                "add",
+                &mac_str(mac),
+                "dev",
+                "swp1",
+                "master",
+                "vlan",
+                vlan,
+                "static",
+            ],
+        );
+    }
+    let mut dp = LinuxDataplane::connect()
+        .await
+        .expect("LinuxDataplane::connect");
+    let reader = dp.take_local_host_reader().expect("local host reader");
+    let table = |vlan: u32| {
+        let mut table = EvpnInstanceTable::new();
+        let id = EvpnInstanceId::new(100).unwrap();
+        table
+            .insert(
+                EvpnInstance::new(
+                    id,
+                    rd_for(id),
+                    vec![RouteTarget::TwoOctetAs {
+                        asn: 65001,
+                        value: 100,
+                    }],
+                    local_ip.parse::<IpAddr>().unwrap(),
+                    Some("brvlan".to_string()),
+                    false,
+                )
+                .unwrap()
+                .with_bridge_vlan(Some(BridgeVlan::new(vlan).unwrap())),
+            )
+            .unwrap();
+        Arc::new(table)
+    };
+    let port = std::fs::read_to_string("/sys/class/net/swp1/ifindex")
+        .unwrap()
+        .trim()
+        .parse()
+        .unwrap();
+    let table10 = table(10);
+    dp.probe(&table10).await.expect("probe binds VLAN 10");
+    tokio::time::timeout(Duration::ZERO, reader.resync_needed())
+        .await
+        .expect("the VLAN 10 probe asks for a comparison");
+    let mut held = LocalHosts::new();
+    let first = reader
+        .request(Arc::clone(&table10), held.clone(), LocalHostIps::new())
+        .expect("reader idle")
+        .await
+        .expect("read")
+        .expect("first read");
+    assert_eq!(
+        first,
+        vec![
+            LocalMacObservation::Learned {
+                vni: EvpnInstanceId::new(100).unwrap(),
+                mac: macs[0],
+                ifindex: port
+            },
+            LocalMacObservation::Learned {
+                vni: EvpnInstanceId::new(100).unwrap(),
+                mac: macs[2],
+                ifindex: port
+            },
+        ]
+    );
+    held.insert(
+        EvpnInstanceId::new(100).unwrap(),
+        std::collections::BTreeMap::from([(macs[0], port), (macs[2], port)]),
+    );
+    let table30 = table(30);
+    dp.probe(&table30).await.expect("probe binds VLAN 30");
+    tokio::time::timeout(Duration::from_secs(2), reader.resync_needed())
+        .await
+        .expect("the VLAN 30 probe asks for a new comparison");
+    let second = reader
+        .request(Arc::clone(&table30), held, LocalHostIps::new())
+        .expect("reader idle")
+        .await
+        .expect("read")
+        .expect("second read");
+    assert!(
+        second.contains(&LocalMacObservation::Aged {
+            vni: EvpnInstanceId::new(100).unwrap(),
+            mac: macs[0],
+        }),
+        "{second:?}"
+    );
+    assert!(
+        second.contains(&LocalMacObservation::Learned {
+            vni: EvpnInstanceId::new(100).unwrap(),
+            mac: macs[1],
+            ifindex: port,
+        }),
+        "{second:?}"
+    );
+    assert!(
+        !second.iter().any(|change| matches!(
+            change,
+            LocalMacObservation::Aged { mac, .. } if *mac == macs[2]
+        )),
+        "the shared host must stay: {second:?}"
+    );
+}
+
 /// Send `count` Ethernet frames from `02:d0:00:00:XX:YY` (`start..start+count`)
 /// over `dev` in one raw AF_PACKET socket so the bridge learns all of them
 /// quickly without spawning thousands of subprocesses.

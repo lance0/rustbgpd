@@ -14,6 +14,7 @@ fn connect_unicast(
         session_id,
         peer_restart_state: false,
         peer_gr_helper: gr_waiter,
+        peer_restart_time: 120,
         peer_gr_families: if gr_waiter { vec![FAMILY] } else { vec![] },
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],

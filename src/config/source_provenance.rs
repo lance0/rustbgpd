@@ -440,7 +440,7 @@ impl AcceptedConfigSnapshot {
         prior: &Self,
         live_bindings: &rustbgpd_policy::datasets::DatasetBindings,
     ) -> Result<Self, String> {
-        Self::load_captured(path, Some(prior), Some(live_bindings), || {})
+        Self::load_captured(path, Some(prior), Some(live_bindings), || {}, || {})
     }
 
     fn load_with_hook(
@@ -452,6 +452,7 @@ impl AcceptedConfigSnapshot {
             path,
             prior,
             prior.map(|snapshot| &snapshot.config.policy.dataset_bindings),
+            || {},
             after_capture,
         )
     }
@@ -460,24 +461,31 @@ impl AcceptedConfigSnapshot {
         path: &Path,
         prior: Option<&Self>,
         live_bindings: Option<&rustbgpd_policy::datasets::DatasetBindings>,
+        after_read: impl FnOnce(),
         after_capture: impl FnOnce(),
     ) -> Result<Self, String> {
-        // Stat the open file before reading it, so the mtime describes these
-        // bytes even if the operator saves again (in place or by rename)
-        // while the load or the reload that follows is still running.
+        // Check the same open file on both sides of the read. A valid TOML
+        // prefix can omit neighbors while an in-place save is in progress.
+        // Leave ctime out: a rename over the path, a chmod or a
+        // hard link changes it too, while the open file stays complete.
         let (bytes, read_mtime, source_file_target) = super::open_config_file(path)
             .and_then(|(mut file, target)| {
-                let mtime = file
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+                let before = file.metadata()?;
+                let modified = before.modified()?;
                 let mut bytes = Vec::new();
                 rustbgpd_api::credential_file::read_bounded(
                     &mut file,
                     super::MAX_CONFIG_FILE_BYTES,
                     &mut bytes,
                 )?;
+                after_read();
+                let after = file.metadata()?;
+                rustbgpd_policy::datasets::check_unchanged_after_read(
+                    &before,
+                    &after,
+                    bytes.len(),
+                )?;
+                let mtime = modified.duration_since(std::time::UNIX_EPOCH).ok();
                 Ok((bytes, mtime, target))
             })
             .map_err(|error| format!("error: failed to read {}: {error}", path.display()))?;
@@ -1486,6 +1494,239 @@ log_format = "json"
             after.manifest.datasets[0].sha256
         );
         assert_ne!(before.source_sha256, after.source_sha256);
+    }
+
+    #[test]
+    fn config_changed_during_read_rejects_a_valid_prefix() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let prior = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        // The second case rewrites bytes in place, so only the mtime moves.
+        for append in [true, false] {
+            let error = AcceptedConfigSnapshot::load_captured(
+                &path,
+                Some(&prior),
+                Some(&prior.config.policy.dataset_bindings),
+                || {
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .append(append)
+                        .open(&path)
+                        .unwrap();
+                    if append {
+                        writeln!(file, "\n# rest of save").unwrap();
+                    } else {
+                        let bytes = fs::read(&path).unwrap();
+                        file.write_all(&bytes).unwrap();
+                        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+                    }
+                },
+                || {},
+            )
+            .err()
+            .expect("must not accept an incomplete save");
+            assert!(
+                error.contains("changed while reading; retry after the save finishes"),
+                "append={append}: {error}"
+            );
+        }
+        AcceptedConfigSnapshot::load(&path, Some(&prior)).expect("complete save loads");
+    }
+
+    #[test]
+    fn config_replaced_by_rename_during_read_keeps_the_complete_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let prior = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        let replacement = dir.path().join("replacement.toml");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("\n# next generation\n");
+        fs::write(&replacement, text).unwrap();
+        let during = AcceptedConfigSnapshot::load_captured(
+            &path,
+            None,
+            None,
+            || fs::rename(&replacement, &path).unwrap(),
+            || {},
+        )
+        .expect("a rename leaves the open file complete");
+        assert_eq!(during.read_sha256, prior.read_sha256);
+        let next = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        assert_ne!(next.read_sha256, prior.read_sha256);
+    }
+
+    #[test]
+    fn dataset_changed_during_reload_keeps_previous_dataset_and_reports_retry() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let dataset_path = dir.path().join("customers.txt");
+        let prior = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        let prior_handle = prior
+            .config
+            .policy
+            .dataset_bindings
+            .get("customers")
+            .unwrap();
+        let prior_data = prior_handle.pin().data.clone();
+        assert_eq!(prior_data.records(), 1);
+        assert_eq!(prior_handle.status().last_error, None);
+
+        // Simulate an in-place save that has written the first line when the
+        // reload reads the file, then appends the remaining line before the
+        // load finishes.
+        let dataset_canon = dataset_path.canonicalize().unwrap();
+        let edit_dataset = dataset_path.clone();
+        let _guard =
+            rustbgpd_policy::datasets::set_after_read_hook(Some(dataset_canon), move |_| {
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&edit_dataset)
+                    .unwrap();
+                writeln!(file, "64501").unwrap();
+            });
+        let mut reloaded = AcceptedConfigSnapshot::load_for_reload(
+            &path,
+            &prior,
+            &prior.config.policy.dataset_bindings,
+        )
+        .expect("reload keeps prior dataset when a dataset refresh fails");
+        let failed = &reloaded.config.policy.dataset_events.failed;
+        assert_eq!(failed.len(), 1, "torn dataset read must fail: {failed:?}");
+        assert_eq!(failed[0].0, "customers");
+        assert!(
+            failed[0]
+                .1
+                .contains("changed while reading; retry after the save finishes"),
+            "{}",
+            failed[0].1
+        );
+        assert_eq!(reloaded.config.policy.dataset_events.swapped.len(), 0);
+        // SIGHUP prepares the staged dataset generation and rejects any
+        // failed refresh without mutating the live handle's data or status.
+        let plan = Arc::make_mut(&mut reloaded.config)
+            .prepare_staged_datasets(&prior.config.policy.dataset_bindings);
+        let err = plan
+            .prepare_generation(&prior.config, &reloaded.config)
+            .err()
+            .expect("generation preparation must reject a failed dataset refresh");
+        assert!(
+            err.contains("changed while reading; retry after the save finishes"),
+            "{err}"
+        );
+        assert_eq!(prior_handle.pin().data, prior_data);
+        assert_eq!(prior_handle.status().last_error, None);
+
+        // Once the save has finished, the next reload starts from `prior`
+        // (not the refused candidate) and publishes the complete file.
+        let mut next = AcceptedConfigSnapshot::load_for_reload(
+            &path,
+            &prior,
+            &prior.config.policy.dataset_bindings,
+        )
+        .unwrap();
+        assert_eq!(next.config.policy.dataset_events.failed.len(), 0);
+        let plan = Arc::make_mut(&mut next.config)
+            .prepare_staged_datasets(&prior.config.policy.dataset_bindings);
+        let prepared = plan
+            .prepare_generation(&prior.config, &next.config)
+            .expect("clean reload prepares generation");
+        drop(prepared.publish());
+        assert_eq!(prior_handle.pin().data.records(), 2);
+        assert_eq!(prior_handle.status().last_error, None);
+    }
+
+    #[test]
+    fn dataset_replaced_by_rename_during_reload_still_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let dataset_path = dir.path().join("customers.txt");
+        let replacement = dir.path().join("customers.txt.new");
+        let prior = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        fs::write(&dataset_path, "64500\n64501\n").unwrap();
+        fs::write(&replacement, "64500\n64501\n64502\n").unwrap();
+
+        let dataset_canon = dataset_path.canonicalize().unwrap();
+        let swap_dataset = dataset_path.clone();
+        let _guard =
+            rustbgpd_policy::datasets::set_after_read_hook(Some(dataset_canon), move |_| {
+                fs::rename(&replacement, &swap_dataset).unwrap();
+            });
+        let mut during = AcceptedConfigSnapshot::load_for_reload(
+            &path,
+            &prior,
+            &prior.config.policy.dataset_bindings,
+        )
+        .unwrap();
+        assert_eq!(during.config.policy.dataset_events.failed.len(), 0);
+        let plan = Arc::make_mut(&mut during.config)
+            .prepare_staged_datasets(&prior.config.policy.dataset_bindings);
+        let prepared = plan
+            .prepare_generation(&prior.config, &during.config)
+            .expect("rename leaves open descriptor complete for generation");
+        drop(prepared.publish());
+        let handle = prior
+            .config
+            .policy
+            .dataset_bindings
+            .get("customers")
+            .unwrap();
+        assert_eq!(handle.pin().data.records(), 2);
+        assert_eq!(handle.status().last_error, None);
+    }
+
+    #[test]
+    fn dataset_and_rpol_changed_during_startup_or_reload_report_retry() {
+        use std::io::Write as _;
+
+        // Startup: dataset modified mid-read fails fatally with retry message.
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let dataset_path = dir.path().join("customers.txt");
+        let dataset_canon = dataset_path.canonicalize().unwrap();
+        let edit_dataset = dataset_path.clone();
+        let _guard =
+            rustbgpd_policy::datasets::set_after_read_hook(Some(dataset_canon), move |_| {
+                let mut file = fs::OpenOptions::new()
+                    .append(true)
+                    .open(&edit_dataset)
+                    .unwrap();
+                writeln!(file, "64501").unwrap();
+            });
+        let err = AcceptedConfigSnapshot::load(&path, None)
+            .err()
+            .expect("startup must refuse a dataset changed mid-read");
+        assert!(
+            err.contains("changed while reading; retry after the save finishes"),
+            "{err}"
+        );
+
+        // Reload: .rpol module modified mid-read rejects the reload with retry message.
+        let prior = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        let rpol_path = dir.path().join("lib.rpol");
+        let rpol_canon = rpol_path.canonicalize().unwrap();
+        let edit_rpol = rpol_path.clone();
+        let _guard = rustbgpd_policy::datasets::set_after_read_hook(Some(rpol_canon), move |_| {
+            let mut file = fs::OpenOptions::new()
+                .append(true)
+                .open(&edit_rpol)
+                .unwrap();
+            writeln!(file, "# rest of save").unwrap();
+        });
+        let err = AcceptedConfigSnapshot::load_for_reload(
+            &path,
+            &prior,
+            &prior.config.policy.dataset_bindings,
+        )
+        .err()
+        .expect("reload must refuse an .rpol module changed mid-read");
+        assert!(
+            err.contains("changed while reading; retry after the save finishes"),
+            "{err}"
+        );
     }
 
     #[test]

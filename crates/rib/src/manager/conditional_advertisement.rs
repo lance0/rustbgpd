@@ -310,6 +310,9 @@ struct DefinitionState {
     /// post-publish re-observation clears it; a rollback discards it with
     /// the replaced state.
     held: bool,
+    /// Applied against the partial tables of an open validation walk: its end
+    /// applies a different observation without a settle interval.
+    immediate: bool,
 }
 
 /// Tracker state owned by the RIB actor.
@@ -443,6 +446,7 @@ impl RibManager {
                 deadline: None,
                 applied: prior_applied.unwrap_or(AppliedConditionalState::Pending),
                 held,
+                immediate: false,
             };
             if let Some(previous) = &previous
                 && !previous.definition.retiring
@@ -458,6 +462,7 @@ impl RibManager {
                 if startup {
                     self.arm_or_apply(&mut state, now, &mut transitions);
                 } else {
+                    state.immediate = self.validation_walk.is_some();
                     Self::apply_observation(&self.metrics, &mut state, &mut transitions);
                 }
             }
@@ -507,6 +512,7 @@ impl RibManager {
             deadline: None,
             applied: AppliedConditionalState::Pending,
             held: false,
+            immediate: false,
         }
     }
 
@@ -599,6 +605,9 @@ impl RibManager {
                 state.observed_since = now;
                 self.arm_or_apply(&mut state, now, &mut transitions);
             }
+            // Correct a provisional install first. If its walk has finished,
+            // subsequent changes observe the ordinary settle interval.
+            state.immediate &= self.validation_walk.is_some();
             self.publish_conditional_metrics(&state);
             self.conditional_advertisements
                 .definitions
@@ -659,12 +668,23 @@ impl RibManager {
                 continue;
             }
             let matches = Arc::make_mut(&mut state.matches);
+            let prior = self.validation_walk.as_ref().map(|_| matches.observation());
             for prefix in prefixes {
                 let verdict = self.observe_condition_prefix(&state.definition, &prefix);
                 matches.record(&state.definition, prefix, verdict);
             }
+            // An intermediate page can lose the only match before another
+            // page supplies it. Only a real change between pages can restart
+            // settling; don't mistake an unchanged partial result for one.
             let observed = matches.observation();
-            self.settle_observation(&mut state, observed, now, &mut transitions);
+            if prior != Some(observed)
+                && !self
+                    .validation_walk
+                    .as_ref()
+                    .is_some_and(|walk| walk.publishing_page)
+            {
+                self.settle_observation(&mut state, observed, now, &mut transitions);
+            }
             self.conditional_advertisements
                 .definitions
                 .insert(name, state);
@@ -825,6 +845,7 @@ impl RibManager {
         state.deadline = None;
         if observed != ConditionObservation::Unknown && !self.condition_deferred(&state.definition)
         {
+            state.immediate = self.validation_walk.is_some();
             Self::apply_observation(&self.metrics, &mut state, out);
         }
         self.publish_conditional_metrics(&state);
@@ -898,6 +919,9 @@ impl RibManager {
 
     /// Earliest armed settle deadline.
     pub(super) fn next_conditional_advertisement_deadline(&self) -> Option<Instant> {
+        if self.validation_walk.is_some() {
+            return None;
+        }
         self.conditional_advertisements
             .definitions
             .values()
@@ -911,6 +935,9 @@ impl RibManager {
     /// backlog covers every deadline at or before it; a later deadline waits
     /// for its own cutoff. Returns the names whose applied state changed.
     pub(super) fn fire_conditional_advertisement_timers(&mut self, due: Instant) -> Vec<Arc<str>> {
+        if self.validation_walk.is_some() {
+            return Vec::new();
+        }
         self.with_replacement_readiness(|manager| {
             let fired: Vec<_> = manager
                 .conditional_advertisements
@@ -956,10 +983,13 @@ impl RibManager {
         let Some(mut state) = self.conditional_advertisements.definitions.remove(name) else {
             return;
         };
-        let matches = self.scan_condition(&state.definition);
-        let observed = matches.observation();
-        state.matches = Arc::new(matches);
-        self.settle_observation(&mut state, observed, now, out);
+        state.matches = Arc::new(self.scan_condition(&state.definition));
+        // A rescan during validation sees only a partial table. Keep the
+        // original deadline until finish_validation_conditions compares it.
+        if self.validation_walk.is_none() {
+            let observed = state.matches.observation();
+            self.settle_observation(&mut state, observed, now, out);
+        }
         self.conditional_advertisements
             .definitions
             .insert(Arc::clone(name), state);
@@ -986,11 +1016,39 @@ impl RibManager {
         }
     }
 
+    // A condition combines different exact keys. Hold ordinary changes until
+    // the walk ends, preserving an unchanged observation's original timer.
+    // A new definition applied immediately must also be corrected immediately.
+    pub(super) fn finish_validation_conditions(&mut self) {
+        let mut definitions = std::mem::take(&mut self.conditional_advertisements.definitions);
+        let now = Instant::now();
+        let mut transitions = Vec::new();
+        for state in definitions.values_mut() {
+            if !state.held && !state.definition.retiring {
+                self.settle_observation(state, state.matches.observation(), now, &mut transitions);
+            }
+            if !state.held
+                && state.deadline.is_none()
+                && Self::target(state).is_some_and(|target| target != state.applied)
+                && !self.condition_deferred(&state.definition)
+            {
+                state.observed_since = now;
+                self.arm_or_apply(state, now, &mut transitions);
+                self.publish_conditional_metrics(state);
+            }
+            state.immediate = false;
+        }
+        self.conditional_advertisements.definitions = definitions;
+        self.mark_conditional_advertisement_peers_dirty(&transitions);
+    }
+
     fn arm_or_apply(&self, state: &mut DefinitionState, now: Instant, out: &mut Vec<Arc<str>>) {
-        if state.definition.retiring {
+        if state.definition.retiring || self.validation_walk.is_some() {
             return;
         }
-        if state.definition.settle_time.is_zero() {
+        // The last page can change the observation during distribution,
+        // before finish_validation_conditions sees it.
+        if state.immediate || state.definition.settle_time.is_zero() {
             Self::apply_observation(&self.metrics, state, out);
         } else {
             state.deadline = Some(now + state.definition.settle_time);

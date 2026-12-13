@@ -1534,6 +1534,7 @@ impl PeerSession {
                             rustbgpd_wire::Capability::GracefulRestart { .. }
                         )
                     });
+                    let peer_restart_time = neg.peer_restart_time;
                     let peer_gr_families = neg
                         .peer_gr_families
                         .iter()
@@ -1633,6 +1634,7 @@ impl PeerSession {
                         session_id: self.session_identity.id,
                         peer_restart_state,
                         peer_gr_helper,
+                        peer_restart_time,
                         peer_gr_families,
                         peer_enhanced_refresh,
                         peer_llgr_families,
@@ -1807,32 +1809,35 @@ impl PeerSession {
                     // advertised Graceful Restart capability and our config
                     // enables GR.  The R-bit is NOT checked here — it
                     // indicates restart state in the NEW OPEN, not the dying
-                    // session.  All families from the peer's GR capability
-                    // are retained (not just forwarding-preserved ones).
-                    // RFC 8538: Cease/Hard Reset bypasses GR unconditionally.
-                    // RFC 9494 §4.2: an LLGR family missing from the GR
-                    // capability has a Restart Time of zero and is still
-                    // retained, so an LLGR-only peer enters retention too.
+                    // session. RFC 8538: Cease/Hard Reset bypasses GR.
+                    // RFC 9494 §4.2: zero Restart Time skips GR even for
+                    // listed families. Only a positive LLGR period remains.
                     let gr_update = self.negotiated.as_ref().and_then(|neg| {
-                        if (neg.peer_gr_capable
-                            || (neg.peer_llgr_capable && self.config.llgr_stale_time > 0))
+                        let restart_time = neg
+                            .peer_restart_time
+                            .min(self.config.gr_peer_restart_time_max);
+                        let listed: Vec<(Afi, Safi)> = neg
+                            .peer_gr_families
+                            .iter()
+                            .map(|f| (f.afi, f.safi))
+                            .collect();
+                        let (gr_families, llgr_only) = rustbgpd_rib::update::retention_phases(
+                            restart_time,
+                            listed,
+                            &neg.peer_llgr_families,
+                            self.config.llgr_stale_time,
+                        );
+                        if (!gr_families.is_empty() || !llgr_only.is_empty())
                             && self.config.peer.graceful_restart
                             && (!self.notification_teardown || neg.peer_notification_gr)
                             && !self.received_hard_reset
                             && !self.sent_hard_reset
                             && !self.suppress_gr_retention
                         {
-                            let gr_families: Vec<(Afi, Safi)> = neg
-                                .peer_gr_families
-                                .iter()
-                                .map(|f| (f.afi, f.safi))
-                                .collect();
                             Some(RibUpdate::PeerGracefulRestart {
                                 peer: self.rib_peer(),
                                 session_id: self.session_identity.id,
-                                restart_time: neg
-                                    .peer_restart_time
-                                    .min(self.config.gr_peer_restart_time_max),
+                                restart_time,
                                 stale_routes_time: self.config.gr_stale_routes_time,
                                 gr_families,
                                 peer_notification_gr: neg.peer_notification_gr,

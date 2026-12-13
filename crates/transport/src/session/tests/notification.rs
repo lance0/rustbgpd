@@ -1136,6 +1136,52 @@ async fn notification_teardown_with_n_bit_uses_peer_graceful_restart() {
     }
 }
 
+#[tokio::test]
+async fn zero_restart_time_retains_only_a_positive_llgr_period() {
+    for (local, remote) in [(60, Some(10)), (0, Some(10)), (60, Some(0)), (60, None)] {
+        let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+        let mut neg = negotiated_session(65002, false);
+        neg.peer_gr_capable = true;
+        neg.peer_restart_time = 0;
+        neg.peer_gr_families = vec![rustbgpd_wire::GracefulRestartFamily {
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+            forwarding_preserved: true,
+        }];
+        if let Some(stale_time) = remote {
+            neg.peer_llgr_capable = true;
+            neg.peer_llgr_families = vec![rustbgpd_wire::LlgrFamily {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                forwarding_preserved: true,
+                stale_time,
+            }];
+        }
+        session.config.peer.graceful_restart = true;
+        session.config.llgr_stale_time = local;
+        session.negotiated = Some(Arc::new(neg));
+        session.execute_actions(vec![Action::SessionDown]).await;
+        let end = rib_rx.try_recv().unwrap();
+        if local > 0 && remote == Some(10) {
+            let RibUpdate::PeerGracefulRestart {
+                gr_families,
+                peer_llgr_families,
+                ..
+            } = end
+            else {
+                panic!("expected immediate LLGR");
+            };
+            assert_eq!(gr_families.len(), 0);
+            assert_eq!(peer_llgr_families[0].stale_time, 10);
+        } else {
+            assert!(
+                matches!(end, RibUpdate::PeerDown { .. }),
+                "local={local}, remote={remote:?}"
+            );
+        }
+    }
+}
+
 /// RFC 9494 §4.2: a peer whose GR capability lists no family, but whose LLGR
 /// capability lists one, still gets that family retained under LLGR when LLGR
 /// is configured locally.
