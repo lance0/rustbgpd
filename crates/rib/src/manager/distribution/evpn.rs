@@ -141,8 +141,10 @@ impl RibManager {
             .map_or(LocalEvpnOrigin::Native, |entry| entry.origin)
     }
 
-    /// Only the selected local path has an owner in the local Adj-RIB-In.
-    /// A remote winner at the same key must still reach both consumers.
+    /// A remote winner always passes. A local MAC counts as another site
+    /// only while the API claims it: during selection deferral the Loc-RIB
+    /// can still show a withdrawn injection, which must no longer steer the
+    /// remote FDB or cause a mobility increment.
     pub(in crate::manager) fn native_mac(&self, route: &crate::route::EvpnRibRoute) -> bool {
         route.peer == LOCAL_PEER
             && matches!(route.route, rustbgpd_wire::EvpnRoute::MacIp(_))
@@ -156,6 +158,19 @@ impl RibManager {
             self.local_evpn_owners.remove(&key);
         } else {
             self.local_evpn_owners.insert(key, entry);
+        }
+    }
+
+    fn recompute_local_evpn(&mut self, key: rustbgpd_wire::EvpnRouteKey, owner_changed: bool) {
+        let generation = self.evpn_dataplane_generation;
+        self.recompute_and_distribute_evpn(&HashSet::from([key]));
+        // Ownership can change the remote MAC projection even if selection
+        // is deferred or the new owner's BGP attributes are identical.
+        if owner_changed
+            && matches!(key, rustbgpd_wire::EvpnRouteKey::MacIp { .. })
+            && self.evpn_dataplane_generation == generation
+        {
+            self.evpn_dataplane_generation = generation.wrapping_add(1);
         }
     }
 
@@ -207,22 +222,10 @@ impl RibManager {
             .or_insert_with(|| AdjRibIn::new(LOCAL_PEER));
         let replaced = rib.insert_evpn(route);
         debug!(?key, ?origin, "injected local EVPN route");
-        let mut evpn_affected = HashSet::new();
-        evpn_affected.insert(key);
-        let generation = self.evpn_dataplane_generation;
-        self.recompute_and_distribute_evpn(&evpn_affected);
-        // An API-to-native takeover can change the remote MAC projection
-        // without changing any BGP attribute. No wire update is needed.
-        if owner == Some(LocalEvpnOrigin::Api)
-            && origin.is_native()
-            && self.evpn_dataplane_generation == generation
-            && self
-                .loc_rib
-                .get_evpn(&key)
-                .is_some_and(|r| self.native_mac(r))
-        {
-            self.evpn_dataplane_generation = generation.wrapping_add(1);
-        }
+        self.recompute_local_evpn(
+            key,
+            owner.map(LocalEvpnOrigin::is_native) != Some(origin.is_native()),
+        );
         self.defer_attr_gc(usize::from(replaced));
         self.sync_attr_intern_gauge();
         let _ = reply.send(Ok(()));
@@ -285,6 +288,8 @@ impl RibManager {
             .ribs
             .entry(LOCAL_PEER)
             .or_insert_with(|| AdjRibIn::new(LOCAL_PEER));
+        // Restoring the other daemon role keeps the MAC native.
+        let removed_key = displaced.is_none();
         if let Some((restored, route)) = displaced.map(|saved| *saved) {
             // Replace in place: peers get one announcement and no withdraw.
             rib.insert_evpn(route);
@@ -300,9 +305,7 @@ impl RibManager {
             debug_assert!(removed, "existing local EVPN key must withdraw");
             debug!(?key, ?origin, "withdrawn local EVPN route");
         }
-        let mut evpn_affected = HashSet::new();
-        evpn_affected.insert(key);
-        self.recompute_and_distribute_evpn(&evpn_affected);
+        self.recompute_local_evpn(key, removed_key);
         self.defer_attr_gc(1);
         self.sync_attr_intern_gauge();
         let _ = reply.send(Ok(()));
