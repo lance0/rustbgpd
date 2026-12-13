@@ -1468,6 +1468,11 @@ async fn replay_parking_preserves_live_wire_order_without_blocking_bgp() {
         let limit = capacity / 2;
         let count = if exit == ParkExit::Full { limit } else { 3 };
         for i in 0..count {
+            if exit == ParkExit::Refusal && i == count - 1 {
+                sent.push(ordinary_eor(&outbound, &mut wire, Arc::clone(&exact)).await);
+                assert!(collector.messages.try_recv().is_err());
+                break;
+            }
             let mut row = make_route(100);
             row.prefix = Prefix::V4(Ipv4Prefix::new(
                 Ipv4Addr::new(192, 0, 2, u8::try_from(i).unwrap()),
@@ -1700,7 +1705,23 @@ fn replay_rib(
     (rib, out)
 }
 
-async fn replay_admission(case: AdmissionCase) -> Vec<u8> {
+async fn ordinary_eor(
+    outbound: &mpsc::Sender<OutboundRouteUpdate>,
+    wire: &mut TcpStream,
+    exact: Arc<dyn rustbgpd_rib::ExactExportSnapshot>,
+) -> Vec<u8> {
+    let mut update = empty_outbound_update();
+    update.exact_export_snapshot = Some(exact);
+    update.end_of_rib = vec![(Afi::Ipv4, Safi::Unicast)];
+    outbound.send(update).await.unwrap();
+    let frame = tokio::time::timeout(Duration::from_secs(1), read_single_raw_bgp_message(wire))
+        .await
+        .expect("ordinary EoR reaches BGP independently of replay admission");
+    assert_eq!(&frame[19..], &[0, 0, 0, 0]);
+    frame
+}
+
+async fn replay_admission(case: AdmissionCase, during: bool) -> Vec<u8> {
     use AdmissionCase as C;
     let (mut session, mut registration, _bmp) = make_test_session_with_rib_and_bmp(65001, 65002);
     session.config.bmp_rib_out = true;
@@ -1710,6 +1731,7 @@ async fn replay_admission(case: AdmissionCase) -> Vec<u8> {
     read_single_bgp_message(&mut wire).await;
     read_single_bgp_message(&mut wire).await;
     let (mut rib, mut out) = replay_rib(&session, &mut registration, case);
+    let exact: Arc<dyn rustbgpd_rib::ExactExportSnapshot> = session.publish_export_profile();
     let mut collector = ReplayCollector::attach(&mut session, 8).await;
     let (commands, receiver) = mpsc::channel(8);
     session.commands = receiver;
@@ -1729,6 +1751,13 @@ async fn replay_admission(case: AdmissionCase) -> Vec<u8> {
     else {
         panic!("expected ReplayPeerOutbound");
     };
+    if during {
+        ordinary_eor(&outbound, &mut wire, Arc::clone(&exact)).await;
+        assert!(
+            collector.message_types().await.is_empty(),
+            "early completion"
+        );
+    }
     if case == C::StaleSession {
         *session_id += 1;
     }
@@ -1781,6 +1810,9 @@ async fn replay_admission(case: AdmissionCase) -> Vec<u8> {
         caller.send(result).unwrap();
         let error = response.await.unwrap().unwrap_err();
         assert!(error.to_string().contains(expected), "{case:?}: {error}");
+        if !during {
+            ordinary_eor(&outbound, &mut wire, exact).await;
+        }
     }
     let types = collector.message_types().await;
     run.abort();
@@ -1803,20 +1835,22 @@ async fn replay_admission_refusals_preserve_collector() {
         C::Expired,
         C::InitialReplay,
     ] {
-        let types = Box::pin(replay_admission(case)).await;
-        if !types.is_empty() {
-            unexpected.push((case, types));
+        for during in [false, true] {
+            let types = Box::pin(replay_admission(case, during)).await;
+            if types != [0] {
+                unexpected.push((case, during, types));
+            }
         }
     }
     assert!(
         unexpected.is_empty(),
-        "unexpected BMP traffic: {unexpected:?}"
+        "expected just the ordinary EoR (case, during wait, BMP types): {unexpected:?}"
     );
 }
 
 #[tokio::test(start_paused = true)]
 async fn replay_admission_late_answer_never_resets_or_certifies() {
-    let types = Box::pin(replay_admission(AdmissionCase::LateReply)).await;
+    let types = Box::pin(replay_admission(AdmissionCase::LateReply, true)).await;
     // The RIB already committed the wire UPDATE. It remains ordinary live
     // monitoring after cancellation, without a reset or a terminal marker.
     assert_eq!(types, [0]);
@@ -1825,7 +1859,7 @@ async fn replay_admission_late_answer_never_resets_or_certifies() {
 #[tokio::test(start_paused = true)]
 async fn replay_admission_reset_precedes_route_and_completion() {
     assert_eq!(
-        Box::pin(replay_admission(AdmissionCase::Success)).await,
+        Box::pin(replay_admission(AdmissionCase::Success, true)).await,
         [2, 3, 0, 0]
     );
 }

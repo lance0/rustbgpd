@@ -3100,6 +3100,11 @@ impl PeerSession {
                 }
                 Err(_) => self.cancel_outbound_replay(),
             }
+            // A slot can open between the failed reservation and try_send.
+            if matches!(&event, BmpEvent::RouteMonitoring { update_pdu, .. } if replay::ordinary_eor(update_pdu))
+            {
+                return;
+            }
         }
         let is_route_monitoring = matches!(event, BmpEvent::RouteMonitoring { .. });
         if let Err(e) = tx.try_send(event) {

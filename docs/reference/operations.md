@@ -4692,11 +4692,13 @@ omits `rib_in_pre` (for example `monitor = ["rib_out_post"]`; the default
 Before replay, each receives a monitoring-only Peer Down (reason 5) followed
 by the current Peer Up, clearing its previous peer inventory. The BGP session
 stays established. Mixed inbound/outbound collectors are excluded because
-this operation cannot rebuild their inbound inventory. After enrollment,
-ordinary initial-table and peer-refresh unicast EoRs are not mirrored for the
-rest of this BGP writer generation, including for collectors excluded from
-enrollment. The actual BGP EoRs are still sent. Further complete BMP boundaries require
-another explicit replay; a new BGP session restores ordinary EoR mirroring.
+this operation cannot rebuild their inbound inventory.
+
+If the RIB refuses in time, collectors still receive ordinary unicast EoRs
+after the routes they cover. Once the RIB accepts a replay or the session
+loses the answer, no collector receives ordinary initial-table or peer-refresh
+unicast EoRs until the peer reconnects. Repeat the replay to get a completion
+marker. The peer still receives its BGP EoRs.
 
 The CLI reports scheduling only. Terminal BMP EoRs mark completion after the
 session writer completes the replay and terminal wire EoRs; they do not prove
