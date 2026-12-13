@@ -1553,13 +1553,23 @@ impl RibManager {
         session_id: u64,
         family: (Afi, Safi),
     ) -> bool {
-        self.selection_deferral
-            .as_ref()
-            .and_then(|selection| selection.released.get(&family))
-            .is_some_and(|released| {
-                released.reason == SelectionDeferralReleaseReason::TimerExpired
-                    && released.waiters.get(&peer) == Some(&WaiterState::AwaitingEor { session_id })
-            })
+        let Some(selection) = &self.selection_deferral else {
+            return false;
+        };
+        // A paged release keeps its gate until the last page. Only the timer
+        // finishes a gate that still has a waiter.
+        let waiters = match selection.released.get(&family) {
+            Some(released) => (released.reason == SelectionDeferralReleaseReason::TimerExpired)
+                .then_some(&released.waiters),
+            None => selection
+                .active
+                .get(&family)
+                .filter(|gate| gate.finishing)
+                .map(|gate| &gate.waiters),
+        };
+        waiters.is_some_and(|waiters| {
+            waiters.get(&peer) == Some(&WaiterState::AwaitingEor { session_id })
+        })
     }
 
     pub(super) fn expire_selection_deferral(&mut self) {

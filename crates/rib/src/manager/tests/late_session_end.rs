@@ -165,6 +165,22 @@ fn counted(manager: &RibManager, name: &str, count: u32) -> bool {
     (total - f64::from(count)).abs() < f64::EPSILON
 }
 
+/// Whether every series of the gauge family `name` reads zero.
+fn gauge_is_zero(manager: &RibManager, name: &str) -> bool {
+    manager
+        .metrics
+        .registry()
+        .gather()
+        .into_iter()
+        .filter(|family| family.name() == name)
+        .all(|family| {
+            family
+                .get_metric()
+                .iter()
+                .all(|metric| metric.get_gauge().get_value().abs() < f64::EPSILON)
+        })
+}
+
 /// Session 1 ended and session 2 then went down under graceful restart.
 fn second_session_retained() -> RibManager {
     let mut manager = test_manager();
@@ -1339,6 +1355,69 @@ async fn expired_llst_before_eor_selection_timer_synchronizes_only_its_waiter() 
         restart(&mut m, 2);
         assert_eq!(held(&m, 1), (!excluded).then_some((true, false, true)));
     }
+}
+
+/// The release of a larger table spans turns. The LLST that fires between
+/// them finds a family the selection timer has already synchronized.
+#[tokio::test(start_paused = true)]
+async fn llst_expiry_inside_the_selection_timers_paged_release_keeps_retention() {
+    let mut m = test_manager();
+    replay_before_expiry(&mut m, true).await;
+    for octet in 3..60 {
+        announce(&mut m, 2, octet);
+    }
+    let mut m = m.with_selection_deferral(crate::SelectionDeferralConfig {
+        timeout: Duration::from_secs(20),
+        waiters: vec![crate::SelectionDeferralWaiterConfig {
+            peer: peer().into(),
+            families: vec![DUAL_STACK[0]],
+        }],
+    });
+    let _ = m.selection_deferral.as_mut().unwrap().classify_session(
+        peer(),
+        2,
+        false,
+        &HashSet::from([DUAL_STACK[0]]),
+        &m.metrics,
+    );
+    tokio::time::advance(Duration::from_secs(20)).await;
+    m.expire_selection_deferral();
+    assert!(m.unicast_release_runnable(), "the release spans turns");
+    m.sweep_expired_llgr_stale(tokio::time::Instant::now());
+    assert_eq!(held(&m, 2).map(|row| row.1), None);
+    drain_unicast_release(&mut m);
+    restart(&mut m, 2);
+    assert_eq!(held(&m, 1), Some((true, false, true)));
+}
+
+/// Session 3 offers GR without LLGR, and its GR stale timer ends the wait
+/// before its End-of-RIB. That End-of-RIB still retires the original LLST,
+/// which must not fire later and mark a synchronized session.
+#[tokio::test(start_paused = true)]
+async fn late_eor_retires_an_llst_that_outlived_its_waiters() {
+    let mut m = test_manager();
+    peer_up(&mut m, 1);
+    announce(&mut m, 1, 1);
+    announce(&mut m, 1, 2);
+    m.handle_update(llgr_restart_end(1));
+    tokio::time::advance(Duration::from_secs(90)).await;
+    m.sweep_gr_stale(peer());
+    m.handle_update(reconnect_context(2, vec![DUAL_STACK[0]], llgr_both()));
+    peer_up_superseding(&mut m, 2, Some(1));
+    m.handle_update(llgr_restart_end(2));
+    m.handle_update(reconnect_context(3, vec![DUAL_STACK[0]], vec![]));
+    peer_up_superseding(&mut m, 3, Some(2));
+    announce(&mut m, 3, 1);
+    m.sweep_gr_stale(peer());
+    assert_eq!(held(&m, 2), Some((false, true, true)));
+    end_of_rib(&mut m, 3);
+    assert_eq!(held(&m, 2), None, "not re-advertised by session 3");
+    assert_eq!(m.next_llgr_deadline(), None);
+    assert!(gauge_is_zero(&m, "bgp_gr_active_peers"));
+    tokio::time::advance(Duration::from_secs(3600)).await;
+    m.sweep_expired_llgr_stale(tokio::time::Instant::now());
+    restart(&mut m, 3);
+    assert_eq!(held(&m, 1), Some((true, false, true)));
 }
 
 #[tokio::test(start_paused = true)]

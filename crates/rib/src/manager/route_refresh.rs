@@ -242,7 +242,12 @@ impl RibManager {
         }
         let is_gr_peer = self.gr_peers.contains_key(&peer);
         let is_llgr_peer = self.llgr_peers.contains_key(&peer);
-        if !is_gr_peer && !is_llgr_peer {
+        // The original LLST can outlast both waiter sets: the GR stale timer
+        // ended the wait on a session without LLGR. This End-of-RIB still
+        // resolves the family, or that timer later fires on a synchronized
+        // session.
+        let has_llst = self.llgr_stale_deadlines.contains_key(&(peer, afi, safi));
+        if !is_gr_peer && !is_llgr_peer && !has_llst {
             debug!(%peer, ?afi, ?safi, "End-of-RIB received without active GR/LLGR state, ignoring");
         } else {
             self.with_selection_readiness(|manager| {
@@ -508,7 +513,10 @@ impl RibManager {
                 self.metrics.set_gr_stale_routes(&peer_label, 0);
             }
         } else {
-            let all_done = self.llgr_peers.get(&peer).is_some_and(HashSet::is_empty);
+            let all_done = self.llgr_peers.get(&peer).map_or_else(
+                || self.llgr_stale_deadlines.for_peer(peer).is_empty(),
+                HashSet::is_empty,
+            );
             if all_done {
                 info!(%peer, "LLGR complete — all End-of-RIB received");
                 self.llgr_peers.remove(&peer);
