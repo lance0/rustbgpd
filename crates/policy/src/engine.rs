@@ -1906,7 +1906,7 @@ impl PolicyChain {
     }
 
     /// Whether evaluating this chain needs the typed `AS_PATH` on the
-    /// route context (`for asn in route.as-path` iteration, LAN-303).
+    /// route context (iteration, path-first prepends or typed subfields).
     /// Advisory: passing the typed path is free where it is in hand;
     /// this exists for sites that would otherwise have to materialize
     /// one.

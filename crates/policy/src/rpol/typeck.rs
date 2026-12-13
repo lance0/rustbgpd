@@ -15,7 +15,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use crate::datasets::{DatasetKind, MAX_UNIT_DATASETS};
 use crate::engine::AsPathRegex;
 use crate::eval::{MAX_EVAL_COST, MAX_LOOP_ITERATIONS, clamp};
-use crate::ir::{ArithOp, ValueField};
+use crate::ir::{ArithOp, AsPathField, ValueField};
 
 use super::ast::{
     ActionStmt, AsnSetDef, CallArg, CallStmt, CmpOp, CommunityArg, CommunityKind, CommunitySetDef,
@@ -37,6 +37,7 @@ pub(super) enum Field {
     AnyCommunity,
     AsPath,
     AsPathLen,
+    PathScalar(AsPathField),
     CommunitiesLen,
     LargeCommunitiesLen,
     ExtCommunitiesLen,
@@ -302,6 +303,7 @@ pub(super) fn optional_field(field: Field) -> Option<crate::ir::OptionalField> {
     use crate::ir::OptionalField;
     match field {
         Field::OriginAs => Some(OptionalField::OriginAs),
+        Field::PathScalar(field) => Some(OptionalField::AsPath(field)),
         Field::PeerAsn => Some(OptionalField::PeerAsn),
         Field::Med => Some(OptionalField::Med),
         Field::LocalPref => Some(OptionalField::LocalPref),
@@ -332,8 +334,13 @@ pub(super) fn resolve_field(path: &FieldPath) -> Result<Field, Diagnostic> {
     };
     match path.segs.len() {
         1 => Ok(field),
+        2 if field == Field::AsPath => match path.segs[1].node.as_str() {
+            "len" => Ok(Field::AsPathLen),
+            "first" => Ok(Field::PathScalar(AsPathField::First)),
+            "unique-len" => Ok(Field::PathScalar(AsPathField::UniqueLen)),
+            _ => Err(no_sub_field(first, &path.segs[1])),
+        },
         2 if path.segs[1].node == "len" => match field {
-            Field::AsPath => Ok(Field::AsPathLen),
             Field::Communities => Ok(Field::CommunitiesLen),
             Field::LargeCommunities => Ok(Field::LargeCommunitiesLen),
             Field::ExtCommunities => Ok(Field::ExtCommunitiesLen),
@@ -351,7 +358,8 @@ fn no_sub_field(first: &Spanned<String>, extra: &Spanned<String>) -> Diagnostic 
         "unexpected sub-field",
     )
     .with_note(
-        "the sub-fields are `route.as-path.len`, `route.communities.len`, \
+        "the sub-fields are `route.as-path.len`, `route.as-path.first`, \
+         `route.as-path.unique-len`, `route.communities.len`, \
          `route.large-communities.len`, and `route.ext-communities.len`",
     )
 }
@@ -366,6 +374,7 @@ pub(super) fn value_field_of(field: Field) -> Option<ValueField> {
         Field::LocalPref => Some(ValueField::LocalPref),
         Field::Med => Some(ValueField::Med),
         Field::AsPathLen => Some(ValueField::AsPathLen),
+        Field::PathScalar(field) => Some(ValueField::AsPath(field)),
         Field::CommunitiesLen => Some(ValueField::CommunitiesLen),
         Field::LargeCommunitiesLen => Some(ValueField::LargeCommunitiesLen),
         Field::ExtCommunitiesLen => Some(ValueField::ExtCommunitiesLen),
@@ -1901,7 +1910,8 @@ impl<'a> Checker<'a> {
                                 "arithmetic operands are u32",
                             )
                             .with_note(
-                                "value fields: route.local-pref, route.med, route.as-path.len \
+                                "value fields: route.local-pref, route.med, route.as-path.len, \
+                                 route.as-path.first, route.as-path.unique-len \
                                  and the community counts (u32); route.origin-as and peer.asn \
                                  (ASNs, no arithmetic)",
                             ),
@@ -2482,7 +2492,9 @@ impl<'a> Checker<'a> {
                             | Field::ExtCommunities
                             | Field::AnyCommunity,
                         ) => &[ParamType::CommunitySet],
-                        Ok(Field::OriginAs | Field::PeerAsn) => &[ParamType::AsnSet],
+                        Ok(Field::OriginAs | Field::PeerAsn | Field::PathScalar(_)) => {
+                            &[ParamType::AsnSet]
+                        }
                         _ => &[],
                     };
                     if wanted.is_empty() {
@@ -2638,6 +2650,7 @@ impl<'a> Checker<'a> {
                             )
                             .with_note(
                                 "presence tests support only: route.origin-as, peer.asn, \
+                                 route.as-path.first, route.as-path.unique-len, \
                                  route.med, route.local-pref, route.next-hop",
                             ),
                         );
@@ -2855,6 +2868,7 @@ impl<'a> Checker<'a> {
             Field::LocalPref
             | Field::Med
             | Field::AsPathLen
+            | Field::PathScalar(_)
             | Field::CommunitiesLen
             | Field::LargeCommunitiesLen
             | Field::ExtCommunitiesLen
@@ -2947,7 +2961,7 @@ impl<'a> Checker<'a> {
                         "AS paths have no `==`",
                     )
                     .with_note(
-                        "use `route.as-path.len` for length, `contains <asn>`, or `matches \"<regex>\"`",
+                        "use `route.as-path.len` for length, `.first`, `.unique-len`, `contains <asn>`, or `matches \"<regex>\"`",
                     ),
                 );
             }
@@ -3271,7 +3285,7 @@ impl<'a> Checker<'a> {
             | Field::LargeCommunities
             | Field::ExtCommunities
             | Field::AnyCommunity => Some(DatasetKind::Community),
-            Field::OriginAs | Field::PeerAsn => Some(DatasetKind::Asn),
+            Field::OriginAs | Field::PeerAsn | Field::PathScalar(_) => Some(DatasetKind::Asn),
             _ => None,
         };
         if let (Some(expected), Some(decl)) = (expected_kind, self.dataset_of(&set.node)) {
@@ -3327,7 +3341,7 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
-            Field::OriginAs | Field::PeerAsn => self.check_set_reference(
+            Field::OriginAs | Field::PeerAsn | Field::PathScalar(_) => self.check_set_reference(
                 set,
                 "asn-set",
                 "ASN membership needs an asn-set",
@@ -3346,7 +3360,8 @@ impl<'a> Checker<'a> {
                 )
                 .with_note(
                     "`in` works on route.prefix (prefix-sets), community lists \
-                     (community-sets), and route.origin-as / peer.asn (asn-sets)",
+                     (community-sets), and route.origin-as / peer.asn / route.as-path.first / \
+                     route.as-path.unique-len (asn-sets)",
                 ),
             ),
         }

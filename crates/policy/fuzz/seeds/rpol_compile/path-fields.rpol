@@ -1,0 +1,6 @@
+asn-set edges { 64500 }
+policy p(a: asn-set) {
+    term t { if route.as-path.first in a { set med route.as-path.unique-len + 1; accept } }
+    term rest { reject }
+}
+test repeated { route { as-path "64500 64500" } expect p(edges) == accept with med 2 }

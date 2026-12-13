@@ -636,6 +636,9 @@ fn negated_optional(
             } else {
                 "comparison"
             };
+            if matches!(resolved, Field::PathScalar(_)) {
+                return Some((noun, resolved, field.render()));
+            }
             if let Rhs::Ident(name) = rhs
                 && value_field_of(resolved).is_some()
             {
@@ -688,6 +691,12 @@ fn negated_optional(
             };
             Some((noun, from, written))
         }
+        Expr::In { field, .. } => match resolve_field(field) {
+            Ok(resolved @ Field::PathScalar(_)) => {
+                Some(("membership test", resolved, field.render()))
+            }
+            _ => None,
+        },
         Expr::IdentIn { ident, .. } => missing
             .get(ident.node.as_str())
             .map(|(from, written)| ("membership test", *from, written.clone())),
@@ -703,7 +712,9 @@ fn optional_value_field(
 ) -> Option<(Field, String)> {
     match value {
         ValueExprAst::Field(field) => match resolve_field(field) {
-            Ok(resolved @ (Field::OriginAs | Field::PeerAsn)) => Some((resolved, field.render())),
+            Ok(resolved @ (Field::OriginAs | Field::PeerAsn | Field::PathScalar(_))) => {
+                Some((resolved, field.render()))
+            }
             _ => None,
         },
         ValueExprAst::Binary { lhs, rhs, .. } => {
