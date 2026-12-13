@@ -1181,119 +1181,58 @@ async fn immediate_orf_refresh_brackets_err_without_altering_initial_or_legacy_w
         }
     }
 
-    // Control 6 (wire): plain refresh queued while writer is busy, writer
-    // drains, then IMMEDIATE ORF arrives before the resync tick and is answered
-    // directly: non-ERR peer gets routes + EoR, ERR peer gets BoRR + routes + EoRR.
+    // Control 6 (wire, order-independent): a malformed IMMEDIATE ORF entry
+    // after initial EoR resets the filter and sends the complete unfiltered
+    // family (`BoRR -> Announce(p1, p2) -> EoRR` for ERR; `Announce(p1, p2)`
+    // with no trailing EoR for non-ERR). (The direct-answer race between a
+    // drained writer and a queued plain refresh is tested deterministically
+    // without a spawned timer in `rustbgpd_rib::manager::tests::orf`.)
     for enhanced in [true, false] {
         let mut h = OrfErrWireHarness::start(enhanced, true).await;
         assert_eq!(h.drain_wire_events().await, vec![]);
+        // Initial table permits only p1.
         let first = h
             .send_inbound(&prefix_orf_rr(
                 WhenToRefresh::Immediate,
-                vec![
-                    AddressPrefixOrf {
-                        action: OrfAction::Add,
-                        match_: OrfMatch::Permit,
-                        sequence: 10,
-                        min_len: 0,
-                        max_len: 32,
-                        prefix: Some(Prefix::V4(p1)),
-                    },
-                    AddressPrefixOrf {
-                        action: OrfAction::Add,
-                        match_: OrfMatch::Permit,
-                        sequence: 20,
-                        min_len: 0,
-                        max_len: 32,
-                        prefix: Some(Prefix::V4(p2)),
-                    },
-                ],
-            ))
-            .await;
-        assert_eq!(
-            first,
-            vec![WireEvent::Announce(vec![p1, p2]), WireEvent::EoR]
-        );
-
-        let encoded_plain = rustbgpd_wire::encode_message(&plain_rr).unwrap();
-        let encoded_imm = rustbgpd_wire::encode_message(&prefix_orf_rr(
-            WhenToRefresh::Immediate,
-            vec![
-                AddressPrefixOrf {
-                    action: OrfAction::RemoveAll,
-                    match_: OrfMatch::Permit,
-                    sequence: 0,
-                    min_len: 0,
-                    max_len: 0,
-                    prefix: None,
-                },
-                AddressPrefixOrf {
+                vec![AddressPrefixOrf {
                     action: OrfAction::Add,
                     match_: OrfMatch::Permit,
                     sequence: 10,
                     min_len: 0,
                     max_len: 32,
                     prefix: Some(Prefix::V4(p1)),
-                },
-            ],
-        ))
-        .unwrap();
-        // Start one refresh to hold the whole-table latch, sync the RIB so it
-        // emits that blocking envelope and releases transport coalescing, then
-        // queue a second plain refresh behind the live latch.
-        h.session.read_buf.buf.extend_from_slice(&encoded_plain);
-        h.session.process_read_buffer().await;
-        let (reply, done) = oneshot::channel();
-        h.rib_tx
-            .send(RibUpdate::QueryLocRibCount { reply })
-            .await
-            .unwrap();
-        let _ = done.await.unwrap();
-        h.session.read_buf.buf.extend_from_slice(&encoded_plain);
-        h.session.process_read_buffer().await;
-        let (reply, done) = oneshot::channel();
-        h.rib_tx
-            .send(RibUpdate::QueryLocRibCount { reply })
-            .await
-            .unwrap();
-        let _ = done.await.unwrap();
+                }],
+            ))
+            .await;
+        assert_eq!(first, vec![WireEvent::Announce(vec![p1]), WireEvent::EoR]);
 
-        // Drain the blocking refresh envelope so the writer is clear before the
-        // resync tick, then immediately send the IMMEDIATE ORF on the wire.
-        let blocking = h.out_rx.try_recv().expect("blocking first refresh");
-        drop(blocking);
-        h.session.read_buf.buf.extend_from_slice(&encoded_imm);
-        h.session.process_read_buffer().await;
-        let (reply, done) = oneshot::channel();
-        h.rib_tx
-            .send(RibUpdate::QueryLocRibCount { reply })
-            .await
-            .unwrap();
-        let _ = done.await.unwrap();
-
-        let answer = tokio::time::timeout(Duration::from_secs(2), h.out_rx.recv())
-            .await
-            .expect("direct IMMEDIATE answer arrived")
-            .expect("outbound channel open");
-        h.session.send_route_update(answer);
-        let wire = h.drain_wire_events().await;
+        // Malformed IMMEDIATE entry (max_len=40 > 32) resets the filter and
+        // sends the full unfiltered IPv4 table through the family refresh path.
+        let reset_wire = h
+            .send_inbound(&prefix_orf_rr(
+                WhenToRefresh::Immediate,
+                vec![AddressPrefixOrf {
+                    action: OrfAction::Add,
+                    match_: OrfMatch::Permit,
+                    sequence: 20,
+                    min_len: 0,
+                    max_len: 40,
+                    prefix: Some(Prefix::V4(p1)),
+                }],
+            ))
+            .await;
         let expected = if enhanced {
             vec![
                 WireEvent::BoRR(family.0, family.1),
-                WireEvent::Withdraw(vec![p2]),
-                WireEvent::Announce(vec![p1]),
+                WireEvent::Announce(vec![p1, p2]),
                 WireEvent::EoRR(family.0, family.1),
             ]
         } else {
-            vec![
-                WireEvent::Withdraw(vec![p2]),
-                WireEvent::Announce(vec![p1]),
-                WireEvent::EoR,
-            ]
+            vec![WireEvent::Announce(vec![p1, p2])]
         };
         assert_eq!(
-            wire, expected,
-            "enhanced={enhanced}: direct IMMEDIATE after queued plain refresh wire mismatch"
+            reset_wire, expected,
+            "enhanced={enhanced}: malformed IMMEDIATE after EoR wire mismatch"
         );
         h.shutdown().await;
     }

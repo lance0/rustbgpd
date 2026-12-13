@@ -172,13 +172,15 @@ Once a family's initial End-of-RIB has been sent and no selection hold applies,
 a registered peer's `IMMEDIATE` Address-Prefix ORF update (RFC 5291 §4) routes
 through the family-scoped refresh response path
 (`send_route_refresh_response_inner` with `suppress_eor: true`) rather than a
-peer-wide forced resync. Enhanced Route Refresh peers receive `BoRR ->
-withdrawals / announcements -> EoRR` for that family only; non-ERR peers keep a
-routes-only response without a trailing End-of-RIB; and other families of the
-peer are not re-sent. If a plain refresh merges with a waiting `IMMEDIATE`
-refresh while a plain refresh is waiting, the merged or direct answer keeps the
-plain refresh's trailing End-of-RIB for non-ERR peers. Before the family's initial
-End-of-RIB (including during ORF gate lift, `gr_eor_grace_time`, or selection
-deferral) and on malformed/unknown ORF resets, the existing forced-resync path
-remains unchanged so paced initial release and pre-EoR filter updates behave as
-before and no `BoRR`/`EoRR` is emitted ahead of the initial End-of-RIB.
+peer-wide forced resync, including when a malformed entry resets that family's
+filter. Enhanced Route Refresh peers receive `BoRR -> withdrawals /
+announcements -> EoRR` for that family only; non-ERR peers keep a routes-only
+response without a trailing End-of-RIB; and other families of the peer are not
+re-sent. If a plain refresh for the same family is also waiting, the one answer
+keeps that refresh's trailing End-of-RIB for peers without Enhanced Route
+Refresh. Before the family's initial End-of-RIB (including during ORF gate
+lift, `gr_eor_grace_time`, or selection deferral) and on resets without
+`IMMEDIATE` (malformed `DEFER` or an unknown When-to-refresh value), the
+existing forced-resync path remains unchanged so paced initial release and
+pre-EoR filter updates behave as before and no `BoRR`/`EoRR` is emitted ahead
+of the initial End-of-RIB.

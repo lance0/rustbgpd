@@ -895,10 +895,11 @@ With When-to-refresh `IMMEDIATE`, once the family's initial End-of-RIB has been
 sent and no selection hold applies, the RIB answers only that family through
 the route-refresh path (emitting `BoRR` and `EoRR` for Enhanced Route Refresh
 peers, and keeping a routes-only answer without a trailing End-of-RIB for peers
-without Enhanced Route Refresh). Before the family's initial End-of-RIB, under
-a selection hold, or when a malformed entry or an unknown When-to-refresh value
-resets the list, the RIB resyncs a registered receiver as a whole peer in the
-same turn. `DEFER` installs the filter for
+without Enhanced Route Refresh), including when a malformed entry resets that
+family's list. Before the family's initial End-of-RIB, under a selection hold,
+or when a reset occurs without `IMMEDIATE` (a malformed entry with `DEFER`, or
+an unknown When-to-refresh value), the RIB resyncs a registered receiver as a
+whole peer in the same turn. `DEFER` installs the filter for
 later changes and sends nothing. A family for which the peer negotiated
 sending ORFs is withheld at session start until its first plain or
 `IMMEDIATE` refresh (RFC 5291 §6). Its End-of-RIB depends on the peer:

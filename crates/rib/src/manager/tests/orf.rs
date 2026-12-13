@@ -4049,3 +4049,70 @@ fn immediate_orf_answered_directly_after_queued_plain_refresh_keeps_eor() {
         assert!(!manager.pending_refresh_suppress_eor.contains(&(peer, v4)));
     }
 }
+
+/// After the family's initial End-of-RIB, a malformed `IMMEDIATE` ORF update
+/// resets that family's filter and answers only that family with the complete
+/// unfiltered table (`BoRR`/`EoRR`, no trailing `EoR`), leaving other families
+/// untouched.
+#[test]
+fn malformed_immediate_orf_after_eor_resets_and_refreshes_single_family() {
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let v4_markers = vec![
+        (v4.0, v4.1, RouteRefreshSubtype::BoRR),
+        (v4.0, v4.1, RouteRefreshSubtype::EoRR),
+    ];
+    let (mut manager, _out_tx, mut out_rx, p1, p2, v6) = seeded_multi_family_orf_manager(peer, 16);
+
+    // Narrow filter to p1 only, drain the answer.
+    push_orf_groups(
+        &mut manager,
+        peer,
+        WhenToRefresh::Immediate,
+        vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+    )
+    .unwrap();
+    while out_rx.try_recv().is_ok() {}
+    assert!(manager.peer_orf_filters.contains_key(&peer));
+
+    // Send a malformed IMMEDIATE entry (max_len=40 > 32 for IPv4): resets
+    // IPv4's filter and re-advertises the complete IPv4 table with BoRR/EoRR,
+    // no trailing EoR, and without touching IPv6.
+    let malformed = AddressPrefixOrf {
+        action: OrfAction::Add,
+        match_: OrfMatch::Permit,
+        sequence: 9,
+        min_len: 0,
+        max_len: 40,
+        prefix: Some(Prefix::V4(p1)),
+    };
+    push_orf_groups(
+        &mut manager,
+        peer,
+        WhenToRefresh::Immediate,
+        vec![vec![malformed]],
+    )
+    .unwrap();
+    assert!(!manager.peer_orf_filters.contains_key(&peer));
+
+    let updates: Vec<_> = std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
+    assert_eq!(updates.len(), 1);
+    assert_eq!(updates[0].refresh_markers, v4_markers);
+    assert_eq!(updates[0].end_of_rib, [] as [(Afi, Safi); 0]);
+    let mut announced: Vec<_> = updates[0].announce.iter().map(|r| r.prefix).collect();
+    announced.sort();
+    assert_eq!(
+        announced,
+        vec![Prefix::V4(p1), Prefix::V4(p2)],
+        "malformed IMMEDIATE resets filter and refreshes full IPv4 table only"
+    );
+    assert!(
+        !announced.contains(&Prefix::V6(v6)),
+        "IPv6 must not be re-sent by an IPv4 malformed IMMEDIATE ORF"
+    );
+    assert_eq!(
+        updates[0].unicast_withdrawals().count(),
+        0,
+        "no withdrawals on unfiltered reset"
+    );
+}

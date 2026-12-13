@@ -2396,7 +2396,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `writer_unavailable` | The member's writer was full, closed or not registered |
 | `commit_refused` | A fail-closed commit gate refused the page; `bgp_outbound_commit_refusals_total` has the reason |
 | `release_fanout` | A selection-release fan-out reached a replaying member |
-| `forced_resync` | An operator outbound refresh, an ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member |
+| `forced_resync` | An operator outbound refresh, a non-IMMEDIATE ORF reset, or a pre-End-of-RIB ORF IMMEDIATE change forced a resync of a replaying member |
 | `selection_release` | A family selection release, or a partial one, was pending |
 | `ineligible_shape` | For `initial_replay`, the registration's shape is not paced (see the lifecycle matrix). For `reload_build`, the batch cannot be built privately: no member has an open session, members are ungrouped, in different groups, take different policies or send different family sets, a selection deferral can hold a sendable family, no member is both unlimited and past its initial replay or a paced reconcile, the source group is per-client-best or not plain unicast, or the destination group already exists. A group sending both IPv4 and IPv6 unicast can use the paged build. For `source_retirement`, the old table is per-client-best, stages VPN or EVPN routes, or holds OTC entries, so it was released inside the commit |
 | `ungrouped` | The member has no update group |
