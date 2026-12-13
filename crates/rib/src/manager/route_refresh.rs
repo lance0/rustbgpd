@@ -3169,6 +3169,29 @@ impl RibManager {
             // withdrawn from this peer's Adj-RIB-Out.
             self.rebuild_rtc_membership_and_restage_vpn(peer);
         }
+        let retired = if any_affected && !self.peer_unexportable.is_empty() {
+            use crate::update::ExactExportKey;
+
+            affected
+                .iter()
+                .copied()
+                .map(|p| ExactExportKey::Unicast(p, 0))
+                .chain(fs_affected.iter().cloned().map(ExactExportKey::FlowSpec))
+                .chain(evpn_affected.iter().copied().map(ExactExportKey::Evpn))
+                .chain(bgpls_affected.iter().cloned().map(ExactExportKey::BgpLs))
+                .chain(vpn_affected.iter().cloned().map(ExactExportKey::Vpn))
+                .chain(
+                    labeled_affected
+                        .iter()
+                        .copied()
+                        .map(ExactExportKey::Labeled),
+                )
+                .chain(rtc_affected.iter().cloned().map(ExactExportKey::Rtc))
+                .inspect(|_| inventory())
+                .collect()
+        } else {
+            Vec::new()
+        };
         super::retire_hash_set(&mut affected, &mut inventory);
         super::retire_hash_set(&mut fs_affected, &mut inventory);
         super::retire_hash_set(&mut evpn_affected, &mut inventory);
@@ -3176,5 +3199,8 @@ impl RibManager {
         super::retire_hash_set(&mut vpn_affected, &mut inventory);
         super::retire_hash_set(&mut labeled_affected, &mut inventory);
         super::retire_hash_set(&mut rtc_affected, &mut inventory);
+        if !retired.is_empty() {
+            self.retire_exact_export_rejections(retired);
+        }
     }
 }
