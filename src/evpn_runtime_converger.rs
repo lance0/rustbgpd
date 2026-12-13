@@ -262,6 +262,26 @@ pub(crate) enum EvpnRuntimeReloadTerminal {
     PublicationAmbiguous(GrpcEvpnRuntimeApplyError),
 }
 
+/// One warning for a pending repair a reload cannot fix: the failed step
+/// was not restored or acknowledged, so only a restart returns the daemon
+/// to a known EVPN model. Shared by both reload routes.
+pub(crate) const EVPN_REPAIR_NEEDS_RESTART: &str = "EVPN runtime holds a change that was not restored or acknowledged; the live EVPN state may \
+     not match the committed model. Restart rustbgpd to return to a known model.";
+
+/// What a reload can do about a running model that moved past the last
+/// full commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EvpnRuntimeRepairNeed {
+    /// The running model and the committed config agree.
+    None,
+    /// The failed change was fully compensated: the running model is known
+    /// and a reload of the file can converge it back.
+    Repair,
+    /// The failed step was not restored or acknowledged: only a restart
+    /// returns the daemon to a known model.
+    Restart,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct EvpnRuntimeReloadState {
     generation: rustbgpd_evpn::EvpnRuntimeGeneration,
@@ -347,30 +367,18 @@ impl EvpnRuntimeReloadApply {
         converger: Arc<dyn DaemonEvpnRuntimeConverger>,
         committed_config: Config,
     ) -> Self {
-        // The stored generation is only trustworthy when the supplied
-        // committed config still resolves to the coordinator's model. A
-        // caller that builds this after a partial change (a test, or a
-        // future late wiring) supplies a config the coordinator has already
-        // left; seed `0` — never a real generation — so the next reload
-        // repairs instead of trusting a generation the config never reached.
-        let committed_candidate =
-            evpn_runtime_candidate_from_config(&committed_config, &AutoLacpEsis::default());
-        let last_complete_generation = {
-            let coordinator = coordinator
+        // The coordinator holds the model this committed config was built
+        // from, including any derived `auto-lacp` ESIs startup resolved
+        // before construction, so its generation is the one both sides
+        // started at.
+        let last_complete_generation = Arc::new(std::sync::atomic::AtomicU64::new(
+            coordinator
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let model = coordinator.model();
-            let matches = committed_candidate.is_ok_and(|candidate| {
-                model.instances() == candidate.instances()
-                    && model.ip_vrfs() == candidate.ip_vrfs()
-                    && model.ethernet_segments() == candidate.ethernet_segments()
-            });
-            Arc::new(std::sync::atomic::AtomicU64::new(if matches {
-                model.generation().as_u64()
-            } else {
-                0
-            }))
-        };
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .model()
+                .generation()
+                .as_u64(),
+        ));
         Self {
             coordinator,
             apply_lock,
@@ -473,21 +481,52 @@ impl EvpnRuntimeReloadApply {
         copy_evpn_runtime_fields(target, &committed);
     }
 
-    /// Whether the running model has moved past the last full commit: an
-    /// earlier apply or repair left part of a change applied and never
-    /// restored it. Only a later successful apply clears it.
+    /// Whether the running model has moved past the last full commit.
+    /// Only a later successful apply (or a repair) clears it.
+    #[cfg(test)]
     pub(crate) fn needs_repair(&self) -> bool {
-        let current = self
+        !matches!(self.repair_need(), EvpnRuntimeRepairNeed::None)
+    }
+
+    /// Classify a running model that moved past the last full commit, so
+    /// both reload routes agree on whether a reload can repair it.
+    pub(crate) fn repair_need(&self) -> EvpnRuntimeRepairNeed {
+        let (generation, mutation_state) = {
+            let coordinator = self
+                .coordinator
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let model = coordinator.model();
+            (model.generation().as_u64(), model.mutation_state())
+        };
+        if generation
+            == self
+                .last_complete_generation
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            EvpnRuntimeRepairNeed::None
+        } else if mutation_state == rustbgpd_evpn::EvpnRuntimeMutationState::Failed {
+            // The failed step was not restored or acknowledged: nobody knows
+            // what is live, so converging the model would clear `Failed`
+            // without fixing the running state.
+            EvpnRuntimeRepairNeed::Restart
+        } else {
+            EvpnRuntimeRepairNeed::Repair
+        }
+    }
+
+    /// Record that the running model and the committed config now agree.
+    /// Called only where the committed config is stored.
+    fn record_complete_generation(&self) {
+        let generation = self
             .coordinator
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .model()
             .generation()
             .as_u64();
-        current
-            != self
-                .last_complete_generation
-                .load(std::sync::atomic::Ordering::SeqCst)
+        self.last_complete_generation
+            .store(generation, std::sync::atomic::Ordering::SeqCst);
     }
 
     fn committed_config_locked(&self) -> Config {
@@ -678,6 +717,7 @@ impl EvpnRuntimeReloadApply {
                 .await?;
             if !validate_only && apply_commits(&response) {
                 this.set_committed_config(&config);
+                this.record_complete_generation();
             }
             Ok(response)
         });
@@ -744,6 +784,7 @@ impl EvpnRuntimeReloadApply {
             if result.is_ok() {
                 this.gc_drains_against_committed();
                 this.publish_es_link_bindings(&config);
+                this.record_complete_generation();
             }
             AutoLacpRoundOutcome {
                 configured,
@@ -781,24 +822,51 @@ impl EvpnRuntimeReloadApply {
             let _apply_guard = this.apply_lock.lock().await;
             let baseline = this.committed_config_locked();
             let changed_now = changed(&config, &baseline);
-            if !changed_now && (svd_pinned || !this.needs_repair()) {
-                // The EVPN model holds, but the on-disk config may still
-                // have moved its policy directories or credential files.
-                this.set_source_limits(&config);
-                return EvpnRuntimeReloadAttempt {
-                    baseline,
-                    terminal: EvpnRuntimeReloadTerminal::Unchanged,
-                };
-            }
             if !changed_now {
-                // The file matches the committed config, but the running
-                // model still holds the committed part of an earlier failed
-                // change. Converge the file anyway so the model goes back
-                // to what it describes.
-                tracing::info!(
-                    "reload: EVPN runtime tables are unchanged, but the running model still \
-                     holds part of an earlier failed change; converging it back to the file"
-                );
+                match this.repair_need() {
+                    EvpnRuntimeRepairNeed::None => {
+                        // The EVPN model holds, but the on-disk config may
+                        // still have moved its policy directories or
+                        // credential files.
+                        this.set_source_limits(&config);
+                        return EvpnRuntimeReloadAttempt {
+                            baseline,
+                            terminal: EvpnRuntimeReloadTerminal::Unchanged,
+                        };
+                    }
+                    EvpnRuntimeRepairNeed::Restart => {
+                        // The live EVPN state may not match the model; a
+                        // reload of the file cannot establish a known state,
+                        // so keep the failure visible. Says restart, never a
+                        // reload that would not repair it.
+                        this.set_source_limits(&config);
+                        tracing::warn!("{EVPN_REPAIR_NEEDS_RESTART}");
+                        return EvpnRuntimeReloadAttempt {
+                            baseline,
+                            terminal: EvpnRuntimeReloadTerminal::Unchanged,
+                        };
+                    }
+                    EvpnRuntimeRepairNeed::Repair if svd_pinned => {
+                        // The SVD binding edit needs a restart; keep today's
+                        // behavior and leave the repair pending.
+                        this.set_source_limits(&config);
+                        return EvpnRuntimeReloadAttempt {
+                            baseline,
+                            terminal: EvpnRuntimeReloadTerminal::Unchanged,
+                        };
+                    }
+                    EvpnRuntimeRepairNeed::Repair => {
+                        // The file matches the committed config, but the
+                        // running model still holds the committed part of
+                        // an earlier failed change. Converge the file anyway
+                        // so the model goes back to what it describes.
+                        tracing::info!(
+                            "reload: EVPN runtime tables are unchanged, but the running model \
+                             still holds part of an earlier failed change; converging it back \
+                             to the file"
+                        );
+                    }
+                }
             }
 
             let before = match this.reload_state() {
@@ -820,6 +888,7 @@ impl EvpnRuntimeReloadApply {
             if matches!(terminal, EvpnRuntimeReloadTerminal::Applied(_)) {
                 this.set_committed_config(&config);
                 this.set_source_limits(&config);
+                this.record_complete_generation();
             }
 
             EvpnRuntimeReloadAttempt { baseline, terminal }
@@ -999,22 +1068,28 @@ impl EvpnRuntimeReloadApply {
         {
             self.converger.restore_link_drain(prior);
         }
-        // A successful apply is the only point where the running model and
-        // the committed config agree again. Record the generation the model
-        // settled on; a decomposed apply that failed above returns `Err` and
-        // leaves the stored generation behind, so the next reload repairs
-        // the remainder (a no-op `Ok` clears a repairable partial too, since
-        // the committed config then adopts the running model).
-        if result.is_ok() && !validate_only {
-            let generation = self
+        // A failed apply can leave a committed segment deleted while the
+        // published binding map still holds it. Retract bindings for ESIs
+        // the coordinator no longer holds, so re-adding the segment gets a
+        // new incarnation and the link coordinator can undrain it.
+        if result.is_err()
+            && !validate_only
+            && let Some(tx) = self.es_link_bindings_tx.as_ref()
+        {
+            let live: BTreeSet<_> = self
                 .coordinator
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .model()
-                .generation()
-                .as_u64();
-            self.last_complete_generation
-                .store(generation, std::sync::atomic::Ordering::SeqCst);
+                .ethernet_segments()
+                .iter()
+                .map(|segment| segment.esi)
+                .collect();
+            tx.send_if_modified(|current| {
+                let before = current.len();
+                Arc::make_mut(current).retain(|esi, _| live.contains(esi));
+                current.len() != before
+            });
         }
         result
     }

@@ -3573,8 +3573,6 @@ async fn binding_only_edit_is_reported_as_applied_and_validated_as_bindings() {
     assert!(applied.plan.as_ref().expect("plan").bindings_changed);
 }
 
-/// A dry run whose plan has row changes keeps the shape message instead of
-/// replacing it with the binding sentence.
 struct FailSecondConverger {
     calls: std::sync::atomic::AtomicUsize,
 }
@@ -3599,49 +3597,33 @@ impl DaemonEvpnRuntimeConverger for FailSecondConverger {
     }
 }
 
-#[tokio::test]
-async fn reload_of_the_original_file_repairs_a_partial_decomposed_apply() {
-    let baseline_toml = l2vni_one_es_runtime_candidate_toml().replace(
-        "originator_ip = \"10.0.0.1\"",
-        "originator_ip = \"10.0.0.1\"\ninterface = \"bond0\"",
-    );
-    let baseline = load_runtime_test_config(&baseline_toml, "baseline");
-    let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
-    let original = coordinator.lock().unwrap().model().clone();
-    let apply = EvpnRuntimeReloadApply::new(
-        coordinator.clone(),
-        Arc::new(tokio::sync::Mutex::new(())),
-        Arc::new(FailSecondConverger {
-            calls: std::sync::atomic::AtomicUsize::new(0),
-        }),
-        baseline.clone(),
-    );
-    let request = proto::ApplyEvpnRuntimeRequest {
-        candidate_toml: crate::test_support::tier_authorized_uds_test_config(
-            decomposer_mixed_candidate_toml(),
-        ),
-        validate_only: false,
-    };
-    assert!(apply.apply_request(&request, None).await.is_err());
-    let partial = coordinator.lock().unwrap().model().clone();
-    assert_ne!(partial, original, "the first step must have committed");
+#[derive(Clone, Default)]
+struct CapturedLog(Arc<Mutex<Vec<u8>>>);
 
-    let reload = EvpnRuntimeReloadApply::new(
-        coordinator.clone(),
-        Arc::new(tokio::sync::Mutex::new(())),
-        Arc::new(TestRuntimeConverger::ok()),
-        baseline.clone(),
-    );
-    let attempt = reload
-        .apply_config_if_changed(&baseline, |_, _| false, false, || {})
-        .await;
-    assert!(
-        coordinator.lock().unwrap().model() == &original
-            || !matches!(attempt.terminal, EvpnRuntimeReloadTerminal::Unchanged),
-        "reload of the original file reported {:?} and left a partial model {:?}",
-        attempt.terminal,
-        coordinator.lock().unwrap().model()
-    );
+impl std::io::Write for CapturedLog {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl CapturedLog {
+    fn capture(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(move || writer.clone())
+            .finish();
+        let guard = tracing::subscriber::set_default(subscriber);
+        tracing::callsite::rebuild_interest_cache();
+        guard
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+    }
 }
 
 /// Baseline with one L2VNI and one Ethernet Segment, extended with the
@@ -3662,17 +3644,18 @@ fn mixed_candidate_request() -> proto::ApplyEvpnRuntimeRequest {
     }
 }
 
-/// Apply the mixed candidate over `baseline` through the API path, with a
-/// converger that fails its second accepted step, and return the apply
-/// instance so the caller can inspect the pending repair.
-async fn partial_decomposed_apply(
+/// Apply the mixed candidate over `baseline` through the API path with
+/// `converger`, leaving the first decomposed step committed, and return the
+/// same apply instance so the caller can inspect or repair the partial model.
+async fn partial_decomposed_apply_with(
     coordinator: &Arc<Mutex<rustbgpd_evpn::EvpnRuntimeCoordinator>>,
     baseline: &Config,
+    converger: Arc<dyn DaemonEvpnRuntimeConverger>,
 ) -> EvpnRuntimeReloadApply {
     let apply = EvpnRuntimeReloadApply::new(
         coordinator.clone(),
         Arc::new(tokio::sync::Mutex::new(())),
-        Arc::new(ShapeCheckingConverger::failing_on(2)),
+        converger,
         baseline.clone(),
     );
     assert!(
@@ -3684,6 +3667,60 @@ async fn partial_decomposed_apply(
     );
     assert!(apply.needs_repair(), "the first step stays applied");
     apply
+}
+
+/// The ticket's case: the failed step was fully compensated, so the
+/// coordinator is idle and its model is known.
+async fn partial_decomposed_apply(
+    coordinator: &Arc<Mutex<rustbgpd_evpn::EvpnRuntimeCoordinator>>,
+    baseline: &Config,
+) -> EvpnRuntimeReloadApply {
+    partial_decomposed_apply_with(
+        coordinator,
+        baseline,
+        Arc::new(ShapeCheckingConverger::compensated_failing_on(2)),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn reload_of_the_original_file_repairs_a_partial_decomposed_apply() {
+    let baseline = load_runtime_test_config(&decomposer_baseline_toml(), "baseline");
+    let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
+    let original = coordinator.lock().unwrap().model().clone();
+    let apply = partial_decomposed_apply(&coordinator, &baseline).await;
+    assert_ne!(
+        coordinator.lock().unwrap().model(),
+        &original,
+        "the first step must have committed"
+    );
+
+    let attempt = apply
+        .apply_config_if_changed(&baseline, |_, _| false, false, || {})
+        .await;
+    assert!(
+        matches!(attempt.terminal, EvpnRuntimeReloadTerminal::Applied(_)),
+        "reload of the original file must repair the partial model: {:?}",
+        attempt.terminal
+    );
+    let repaired = coordinator.lock().unwrap().model().clone();
+    assert_eq!(
+        repaired.instances(),
+        original.instances(),
+        "the running model must match the file again"
+    );
+    assert_eq!(repaired.ip_vrfs(), original.ip_vrfs());
+    assert_eq!(repaired.ethernet_segments(), original.ethernet_segments());
+    assert!(!apply.needs_repair());
+
+    let again = apply
+        .apply_config_if_changed(&baseline, |_, _| false, false, || {})
+        .await;
+    assert!(
+        matches!(again.terminal, EvpnRuntimeReloadTerminal::Unchanged),
+        "the repaired reload must settle to no change: {:?}",
+        again.terminal
+    );
 }
 
 #[tokio::test]
@@ -3706,49 +3743,26 @@ async fn successful_api_apply_clears_a_partial_decomposed_repair() {
     );
 }
 
-/// Fails every converge and counts the attempts.
-struct CountingFailConverger {
-    calls: Arc<std::sync::atomic::AtomicUsize>,
-}
-
-impl DaemonEvpnRuntimeConverger for CountingFailConverger {
-    fn converge<'a>(
-        &'a self,
-        _current: &'a rustbgpd_evpn::EvpnRuntimeModel,
-        _candidate: &'a rustbgpd_evpn::EvpnRuntimeCandidate,
-        _plan: &'a rustbgpd_evpn::EvpnRuntimePlan,
-    ) -> DaemonEvpnRuntimeConvergeFuture<'a> {
-        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        Box::pin(async { Err(DaemonEvpnRuntimeConvergeError::failed("repair failed")) })
-    }
-}
-
 #[tokio::test]
 async fn a_failed_repair_stays_pending_for_the_next_reload() {
     let baseline = load_runtime_test_config(&decomposer_baseline_toml(), "baseline");
     let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
-    partial_decomposed_apply(&coordinator, &baseline).await;
+    let converger = Arc::new(FailSecondConverger {
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let apply = partial_decomposed_apply_with(&coordinator, &baseline, converger.clone()).await;
 
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let repair = EvpnRuntimeReloadApply::new(
-        coordinator.clone(),
-        Arc::new(tokio::sync::Mutex::new(())),
-        Arc::new(CountingFailConverger {
-            calls: calls.clone(),
-        }),
-        baseline.clone(),
-    );
-    let first = repair
+    let first = apply
         .apply_config_if_changed(&baseline, |_, _| false, false, || {})
         .await;
     assert!(
         !matches!(first.terminal, EvpnRuntimeReloadTerminal::Unchanged),
         "the pending repair must be attempted"
     );
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-    assert!(repair.needs_repair(), "a failed repair stays pending");
+    assert_eq!(converger.calls.load(std::sync::atomic::Ordering::SeqCst), 3);
+    assert!(apply.needs_repair(), "a failed repair stays pending");
 
-    let second = repair
+    let second = apply
         .apply_config_if_changed(&baseline, |_, _| false, false, || {})
         .await;
     assert!(
@@ -3756,8 +3770,8 @@ async fn a_failed_repair_stays_pending_for_the_next_reload() {
         "the next reload must try the repair again"
     );
     assert_eq!(
-        calls.load(std::sync::atomic::Ordering::SeqCst),
-        2,
+        converger.calls.load(std::sync::atomic::Ordering::SeqCst),
+        4,
         "both reloads reached the converger"
     );
 }
@@ -3766,19 +3780,12 @@ async fn a_failed_repair_stays_pending_for_the_next_reload() {
 async fn validate_only_does_not_clear_a_pending_repair() {
     let baseline = load_runtime_test_config(&decomposer_baseline_toml(), "baseline");
     let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
-    partial_decomposed_apply(&coordinator, &baseline).await;
-
-    let repair = EvpnRuntimeReloadApply::new(
-        coordinator.clone(),
-        Arc::new(tokio::sync::Mutex::new(())),
-        Arc::new(TestRuntimeConverger::ok()),
-        baseline.clone(),
-    );
-    assert!(repair.needs_repair());
+    let apply = partial_decomposed_apply(&coordinator, &baseline).await;
+    assert!(apply.needs_repair());
 
     let mut dry_run = mixed_candidate_request();
     dry_run.validate_only = true;
-    let response = repair
+    let response = apply
         .apply_request(&dry_run, None)
         .await
         .expect("the mixed candidate validates against the partial model");
@@ -3787,20 +3794,118 @@ async fn validate_only_does_not_clear_a_pending_repair() {
         proto::EvpnRuntimeApplyOutcome::EvpnRuntimeApplyValidated as i32
     );
     assert!(
-        repair.needs_repair(),
+        apply.needs_repair(),
         "a dry run must not clear the pending repair"
     );
 
-    let attempt = repair
+    let attempt = apply
         .apply_config_if_changed(&baseline, |_, _| false, false, || {})
         .await;
     assert!(matches!(
         attempt.terminal,
         EvpnRuntimeReloadTerminal::Applied(_)
     ));
-    assert!(!repair.needs_repair());
+    assert!(!apply.needs_repair());
 }
 
+#[tokio::test]
+async fn svd_pinned_reload_leaves_a_pending_evpn_repair() {
+    let baseline = load_runtime_test_config(&decomposer_baseline_toml(), "baseline");
+    let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
+    let apply = partial_decomposed_apply(&coordinator, &baseline).await;
+    let generation = coordinator.lock().unwrap().model().generation();
+
+    let attempt = apply
+        .apply_config_if_changed(&baseline, |_, _| false, true, || {})
+        .await;
+    assert!(matches!(
+        attempt.terminal,
+        EvpnRuntimeReloadTerminal::Unchanged
+    ));
+    assert!(
+        apply.needs_repair(),
+        "a pinned SVD binding change must leave the repair pending"
+    );
+    assert_eq!(
+        coordinator.lock().unwrap().model().generation(),
+        generation,
+        "a pinned reload must not converge the repair"
+    );
+}
+
+/// Startup resolves a ready `auto-lacp` bond's derived ESI before the
+/// coordinator is built, so the seed must be the coordinator's generation
+/// itself; a config-based comparison would see a phantom repair.
+#[tokio::test]
+async fn startup_with_ready_auto_lacp_needs_no_repair() {
+    let config = load_runtime_test_config(
+        &es_reclassify_toml("auto-lacp", &[100], &[100], 100),
+        "startup",
+    );
+    let esis = crate::config::AutoLacpEsis::default();
+    esis.replace(BTreeMap::from([(
+        "bond0".to_string(),
+        rustbgpd_wire::EthernetSegmentIdentifier::new([1, 2, 0x11, 0, 0, 0, 0, 1, 0xc1, 0]),
+    )]));
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator_from_config(&config, &esis),
+        Arc::new(tokio::sync::Mutex::new(())),
+        Arc::new(TestRuntimeConverger::ok()),
+        config,
+    )
+    .with_auto_lacp_esis(esis);
+    assert!(!apply.needs_repair(), "false repair at startup");
+}
+
+#[tokio::test]
+async fn unrestored_evpn_failure_needs_a_restart_not_a_repair() {
+    let baseline = load_runtime_test_config(&decomposer_baseline_toml(), "baseline");
+    let coordinator = coordinator_from_config(&baseline, &crate::config::AutoLacpEsis::default());
+    let apply = partial_decomposed_apply_with(
+        &coordinator,
+        &baseline,
+        Arc::new(ShapeCheckingConverger::failing_on(2)),
+    )
+    .await;
+    let model = coordinator.lock().unwrap().model().clone();
+    assert_eq!(
+        model.mutation_state(),
+        rustbgpd_evpn::EvpnRuntimeMutationState::Failed
+    );
+    let generation = model.generation();
+
+    let log = CapturedLog::default();
+    let _guard = log.capture();
+    let attempt = apply
+        .apply_config_if_changed(&baseline, |_, _| false, false, || {})
+        .await;
+    assert!(matches!(
+        attempt.terminal,
+        EvpnRuntimeReloadTerminal::Unchanged
+    ));
+    assert!(apply.needs_repair(), "the failed change stays visible");
+    let after = coordinator.lock().unwrap().model().clone();
+    assert_eq!(
+        after.mutation_state(),
+        rustbgpd_evpn::EvpnRuntimeMutationState::Failed,
+        "a restart-only repair must not clear the failed pin"
+    );
+    assert_eq!(
+        after.generation(),
+        generation,
+        "no repair converge may run while the live state is unknown"
+    );
+    let text = log.text();
+    assert_eq!(
+        text.matches("Restart rustbgpd to return to a known model")
+            .count(),
+        1,
+        "one restart warning, never reload advice: {text}"
+    );
+}
+
+/// A dry run whose plan has row changes keeps the shape message instead of
+/// replacing it with the binding sentence.
 #[tokio::test]
 async fn binding_change_beside_a_decomposed_plan_keeps_both_messages() {
     let baseline_toml = l2vni_one_es_runtime_candidate_toml().replace(
@@ -10647,6 +10752,8 @@ async fn failed_tenant_teardown_keeps_coordinator_and_actor_drain_agreeing() {
 struct ShapeCheckingConverger {
     accepted_plans: Arc<std::sync::Mutex<Vec<rustbgpd_evpn::EvpnRuntimePlan>>>,
     fail_on_accepted_call: Option<usize>,
+    /// Whether the injected failure restored the committed model.
+    restored: bool,
 }
 
 impl ShapeCheckingConverger {
@@ -10654,12 +10761,24 @@ impl ShapeCheckingConverger {
         Self {
             accepted_plans: Arc::new(std::sync::Mutex::new(Vec::new())),
             fail_on_accepted_call: None,
+            restored: false,
         }
     }
 
+    /// Fail the Nth accepted converge with an unrestored effect.
     fn failing_on(call: usize) -> Self {
         Self {
             fail_on_accepted_call: Some(call),
+            ..Self::new()
+        }
+    }
+
+    /// Fail the Nth accepted converge with a fully compensated (no-effect)
+    /// failure, leaving the coordinator idle and its model known.
+    fn compensated_failing_on(call: usize) -> Self {
+        Self {
+            fail_on_accepted_call: Some(call),
+            restored: true,
             ..Self::new()
         }
     }
@@ -10681,7 +10800,7 @@ impl DaemonEvpnRuntimeConverger for ShapeCheckingConverger {
             };
             if self.fail_on_accepted_call == Some(call_number) {
                 return Err(DaemonEvpnRuntimeConvergeError::step_failure(
-                    false,
+                    self.restored,
                     "injected decomposed-step failure",
                     "rollback was not acknowledged",
                 ));
@@ -12123,4 +12242,166 @@ async fn mixed_redefine_unacknowledged_withdraw_is_internal_after_the_re_add() {
     );
     assert_eq!(injects, 2, "VNI 300 plus the committed VNI 100 re-add");
     assert_eq!(withdraws, 3, "the dropped withdraw plus both rollbacks");
+}
+
+// ---------------------------------------------------------------------------
+// Repair with the real segment actor and link-drain coordinator: a repaired
+// segment re-added under the same ESI must not stay link-drained.
+// ---------------------------------------------------------------------------
+
+/// Real actor converger, except that converge call 2 fails.
+struct FailCall2 {
+    inner: EvpnRuntimeActorConverger,
+    calls: std::sync::atomic::AtomicUsize,
+    plans: std::sync::Mutex<Vec<rustbgpd_evpn::EvpnRuntimePlan>>,
+    restored: bool,
+}
+
+impl DaemonEvpnRuntimeConverger for FailCall2 {
+    fn converge<'a>(
+        &'a self,
+        current: &'a rustbgpd_evpn::EvpnRuntimeModel,
+        candidate: &'a rustbgpd_evpn::EvpnRuntimeCandidate,
+        plan: &'a rustbgpd_evpn::EvpnRuntimePlan,
+    ) -> DaemonEvpnRuntimeConvergeFuture<'a> {
+        Box::pin(async move {
+            validate_supported_plan_shape(current, candidate, plan)?;
+            self.plans.lock().unwrap().push(plan.clone());
+            let call = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+            if call == 2 {
+                return Err(DaemonEvpnRuntimeConvergeError::step_failure(
+                    self.restored,
+                    "injected",
+                    "not restored",
+                ));
+            }
+            self.inner.converge(current, candidate, plan).await
+        })
+    }
+    fn seed_link_drain(
+        &self,
+        esis: &BTreeSet<rustbgpd_wire::EthernetSegmentIdentifier>,
+    ) -> Option<Arc<crate::evpn_es_drain::EsDrainReasonMap>> {
+        self.inner.seed_link_drain(esis)
+    }
+    fn restore_link_drain(&self, prior: Arc<crate::evpn_es_drain::EsDrainReasonMap>) {
+        self.inner.restore_link_drain(prior);
+    }
+    fn retain_drained_esis(&self, segments: &[rustbgpd_evpn::EthernetSegment]) {
+        self.inner.retain_drained_esis(segments);
+    }
+}
+
+async fn repair_with_real_link_drain(
+    restored: bool,
+) -> (BTreeSet<crate::evpn_es_drain::EsDrainReason>, String) {
+    use crate::evpn_es_link_drain::{CarrierFeed, EsLinkDrainDeps};
+
+    let baseline = load_runtime_test_config(&decomposer_baseline_toml(), "baseline");
+    let none = crate::config::AutoLacpEsis::default();
+    let coordinator = coordinator_from_config(&baseline, &none);
+    let lock = Arc::new(tokio::sync::Mutex::new(()));
+    let drain = crate::evpn_es_drain::EvpnEsDrainState::default();
+    let probe = evpn_segment::EvpnSegmentControlProbe::new();
+    let (rib_tx, _rib_rx) = mpsc::channel(8);
+    let converger = Arc::new(FailCall2 {
+        inner: EvpnRuntimeActorConverger::new(
+            rib_tx,
+            Arc::new(tokio::sync::Mutex::new(evpn_imet::EvpnImetController::new())),
+            None,
+            None,
+            None,
+            None,
+            Some(probe.control.clone()),
+            drain.clone(),
+        ),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+        plans: std::sync::Mutex::new(Vec::new()),
+        restored,
+    });
+    let bindings = baseline.resolve_es_link_bindings(&none).unwrap();
+    assert_eq!(bindings.len(), 1);
+    let esi = *bindings.keys().next().unwrap();
+    let (bindings_tx, bindings_rx) = tokio::sync::watch::channel(Arc::new(bindings));
+    let (_carrier_tx, carrier_rx) =
+        tokio::sync::watch::channel(Arc::new(BTreeMap::from([("bond0".to_string(), true)])));
+    let shutdown = tokio_util::sync::CancellationToken::new();
+    let _task = crate::evpn_es_link_drain::spawn(
+        bindings_rx,
+        CarrierFeed::Injected(carrier_rx),
+        EsLinkDrainDeps {
+            apply_lock: lock.clone(),
+            coordinator: coordinator.clone(),
+            drain_state: drain.clone(),
+            segment: Some(probe.control.clone()),
+            originator: None,
+            metrics: BgpMetrics::new(),
+        },
+        shutdown.clone(),
+    );
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        drain.reasons_for(esi).is_empty(),
+        "link is up, no drain at start"
+    );
+    let apply = EvpnRuntimeReloadApply::new(
+        coordinator.clone(),
+        lock,
+        converger.clone(),
+        baseline.clone(),
+    )
+    .with_es_link_bindings_publisher(Arc::new(bindings_tx));
+    apply
+        .apply_request(&mixed_candidate_request(), None)
+        .await
+        .expect_err("step 2 fails");
+    assert!(apply.needs_repair());
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    let attempt = apply
+        .apply_config_if_changed(&baseline, evpn_runtime_changed_for_test, false, || {})
+        .await;
+    assert_eq!(
+        matches!(attempt.terminal, EvpnRuntimeReloadTerminal::Applied(_)),
+        restored,
+        "restored={restored}: unexpected repair terminal {:?}",
+        attempt.terminal
+    );
+    assert_eq!(
+        !apply.needs_repair(),
+        restored,
+        "restored={restored}: wrong pending-repair state"
+    );
+    // An hour with the carrier up: far past any recovery hold-off.
+    tokio::time::sleep(Duration::from_secs(3600)).await;
+    let model = coordinator.lock().unwrap().model().clone();
+    assert_eq!(
+        model.ethernet_segments().len(),
+        usize::from(restored),
+        "restored={restored}: wrong segment count"
+    );
+    let repair = converger.plans.lock().unwrap().last().unwrap().clone();
+    let reasons = drain.reasons_for(esi);
+    shutdown.cancel();
+    (
+        reasons,
+        format!(
+            "mutation={:?} lifecycle={:?} instances={:?} es_added={:?}",
+            model.mutation_state(),
+            model.lifecycle(),
+            repair.evpn_instances,
+            repair.ethernet_segments.added
+        ),
+    )
+}
+
+#[tokio::test(start_paused = true)]
+async fn repaired_segment_is_not_left_link_drained() {
+    let (reasons, detail) = repair_with_real_link_drain(true).await;
+    assert!(reasons.is_empty(), "stuck drain {reasons:?}; {detail}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn repair_after_an_unrestored_step_keeps_the_failed_pin() {
+    let (_, detail) = repair_with_real_link_drain(false).await;
+    assert!(detail.contains("mutation=Failed"), "{detail}");
 }

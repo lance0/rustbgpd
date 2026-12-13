@@ -42,7 +42,10 @@ use crate::config::{
     pin_unreconciled_daemon_runtime_fields,
 };
 use crate::config_persister::ConfigMutation;
-use crate::evpn_runtime_converger::{EvpnRuntimeReloadApply, EvpnRuntimeReloadTerminal};
+use crate::evpn_runtime_converger::{
+    EVPN_REPAIR_NEEDS_RESTART, EvpnRuntimeReloadApply, EvpnRuntimeReloadTerminal,
+    EvpnRuntimeRepairNeed,
+};
 use crate::fib_runtime::{FibRuntimeCommand, OwnedFibReplaceOutcome};
 use crate::peer_manager::{InternalCommand, ReloadGenerationOutcome};
 use crate::policy_admin::{
@@ -2955,9 +2958,11 @@ async fn reload_config_with_tcp_ao_recorded_inner(
     // A repair is not an EVPN table change: it must not enter
     // `evpn_runtime_pending`, which also decides the route and would reject a
     // neighbor or policy reload. The sequential path still plans the step,
-    // because `apply_config_if_changed` converges the pending repair there.
-    let evpn_repair_pending =
-        !svd_pinned && evpn_runtime_apply.is_some_and(EvpnRuntimeReloadApply::needs_repair);
+    // because `apply_config_if_changed` converges a repairable pending change
+    // there. A `Restart` need is not planned: the reload cannot fix it.
+    let evpn_repair_pending = !svd_pinned
+        && evpn_runtime_apply
+            .is_some_and(|apply| apply.repair_need() == EvpnRuntimeRepairNeed::Repair);
     // The listener inbound-auth inventory is config-derived, so the family
     // is known even where no listener handle is attached; only the
     // replacement itself needs the handle.
@@ -3286,14 +3291,16 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             );
         }
         config::SighupReloadRoute::Generation => {
-            if let Some(apply) = evpn_runtime_apply
-                && apply.needs_repair()
-            {
-                warn!(
-                    "EVPN runtime still holds part of an earlier failed change; this \
-                     reload's generation path does not touch it. Reload the EVPN runtime \
-                     config without other changes to repair it."
-                );
+            if let Some(apply) = evpn_runtime_apply {
+                match apply.repair_need() {
+                    EvpnRuntimeRepairNeed::None => {}
+                    EvpnRuntimeRepairNeed::Repair => warn!(
+                        "EVPN runtime still holds part of an earlier failed change; this \
+                         reload's generation path does not touch it. Reload the EVPN runtime \
+                         config without other changes to repair it."
+                    ),
+                    EvpnRuntimeRepairNeed::Restart => warn!("{EVPN_REPAIR_NEEDS_RESTART}"),
+                }
             }
             return Box::pin(reload_generation_route(
                 &mut progress,
@@ -3570,6 +3577,26 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                         );
                     }
                 }
+                if let Some(trace) = &progress.trace {
+                    trace
+                        .lock()
+                        .expect("SIGHUP trace poisoned")
+                        .unplan("evpn_runtime.apply", "[[evpn_instances]]");
+                }
+            }
+            EvpnRuntimeReloadTerminal::RejectedNoEffect(error)
+                if !evpn_runtime_changed(&new_config, &attempt.baseline) =>
+            {
+                // Nothing changed the EVPN tables: the apply ran only to
+                // repair a pending partial. A refusal left the model
+                // untouched, so keep the repair pending and let the rest of
+                // the reload continue as with `Unchanged`.
+                warn!(
+                    error = ?error,
+                    "reload: EVPN runtime repair was refused without effect; the earlier \
+                     partial change stays pending, and the rest of this reload continues"
+                );
+                copy_evpn_runtime_fields(&mut new_config, &attempt.baseline);
                 if let Some(trace) = &progress.trace {
                     trace
                         .lock()
@@ -5523,7 +5550,8 @@ log_format = "json"
             // +1: the pinned-TCP-AO hot-global test loads its prior.
             // +1: the unchanged-maxima generation loads its prior.
             // +2: the partial-repair reload tests load their initial file.
-            (concat!("load_tier", "_test_config("), 44),
+            // +1: the refused-repair reload test loads its initial file.
+            (concat!("load_tier", "_test_config("), 45),
             // +4: the two config-bridge advisory tests load their prior and
             // candidate.
             (concat!("load_tier", "_test_toml("), 13),
@@ -7282,9 +7310,40 @@ route_targets = ["65000:200"]
 local_vtep_ip = "10.0.0.1"
 "#;
 
+    /// A fully compensated second-step failure: the committed model stays
+    /// authoritative, so the coordinator remains idle and repairable.
+    #[derive(Clone, Default)]
+    struct CapturedLog(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for CapturedLog {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl CapturedLog {
+        fn capture(&self) -> tracing::subscriber::DefaultGuard {
+            let writer = self.clone();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(move || writer.clone())
+                .finish();
+            let guard = tracing::subscriber::set_default(subscriber);
+            tracing::callsite::rebuild_interest_cache();
+            guard
+        }
+
+        fn text(&self) -> String {
+            String::from_utf8(self.0.lock().unwrap().clone()).unwrap()
+        }
+    }
+
     fn decomposed_second_step_failure()
     -> crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError {
-        crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError::KnownDivergence(
+        crate::evpn_runtime_converger::DaemonEvpnRuntimeConvergeError::Failed(
             rustbgpd_evpn::EvpnRuntimeConvergeError::new("second decomposed step failed"),
         )
     }
@@ -7347,18 +7406,6 @@ local_vtep_ip = "10.0.0.1"
 
     #[tokio::test]
     async fn generation_reload_warns_about_a_pending_evpn_repair() {
-        #[derive(Clone)]
-        struct Sink(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Sink {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().unwrap().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-
         let path = unique_temp_path("reload-evpn-partial-generation-warn");
         std::fs::write(&path, EVPN_ONE_ES_TOML).unwrap();
         let initial = load_tier_test_config(&path);
@@ -7380,13 +7427,8 @@ local_vtep_ip = "10.0.0.1"
         )
         .unwrap();
 
-        let sink = Sink(Arc::new(Mutex::new(Vec::new())));
-        let writer = sink.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .finish();
-        let _guard = tracing::subscriber::set_default(subscriber);
-        tracing::callsite::rebuild_interest_cache();
+        let log = CapturedLog::default();
+        let _guard = log.capture();
 
         let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(8);
         let (internal_tx, internal_handle) =
@@ -7415,10 +7457,80 @@ local_vtep_ip = "10.0.0.1"
             apply.needs_repair(),
             "the generation route does not touch the EVPN runtime"
         );
-        let log = String::from_utf8(sink.0.lock().unwrap().clone()).unwrap();
+        let text = log.text();
         assert!(
-            log.contains("EVPN runtime still holds part of an earlier failed change"),
-            "the reload must warn about the pending repair; captured: {log}"
+            text.contains("EVPN runtime still holds part of an earlier failed change"),
+            "the reload must warn about the pending repair; captured: {text}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[tokio::test]
+    async fn refused_evpn_repair_does_not_block_an_unrelated_sequential_reload() {
+        let path = unique_temp_path("reload-evpn-refused-repair");
+        std::fs::write(&path, EVPN_ONE_ES_TOML).unwrap();
+        let initial = load_tier_test_config(&path);
+        let live_grpc_tcp = initial.global.telemetry.grpc_tcp.clone();
+        let live_grpc_uds = initial.global.telemetry.grpc_uds.clone();
+        let (apply, coordinator) = evpn_reload_apply_sequence(
+            &initial,
+            vec![
+                Ok(()),
+                Err(decomposed_second_step_failure()),
+                Err(decomposed_second_step_failure()),
+            ],
+        );
+        leave_a_partial_decomposed_apply(&apply).await;
+        assert_eq!(
+            coordinator.lock().unwrap().model().mutation_state(),
+            rustbgpd_evpn::EvpnRuntimeMutationState::Idle,
+            "a fully compensated step leaves a known, repairable model"
+        );
+
+        // An unrelated sequential setting: no EVPN table change and no
+        // neighbor or policy generation.
+        std::fs::write(
+            &path,
+            EVPN_ONE_ES_TOML.replace(
+                "listen_port = 179",
+                "listen_port = 179\ndynamic_neighbor_limit = 17",
+            ),
+        )
+        .unwrap();
+        let log = CapturedLog::default();
+        let _guard = log.capture();
+        let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(8);
+        let returned = reload_config(
+            path.to_str().unwrap(),
+            &initial,
+            live_grpc_tcp.as_ref(),
+            live_grpc_uds.as_ref(),
+            &peer_mgr_tx,
+            None,
+            Some(&apply),
+        )
+        .await
+        .expect("a refused repair must not fail the rest of the reload");
+
+        assert_eq!(
+            returned.global.dynamic_neighbor_limit,
+            Some(17),
+            "the unrelated sequential change still applies"
+        );
+        assert!(
+            matches!(returned.completion, SighupCompletion::Complete),
+            "a refused repair must not mark the reload partial: {:?}",
+            returned.completion
+        );
+        assert!(apply.needs_repair(), "the refused repair must stay pending");
+        assert_eq!(
+            coordinator.lock().unwrap().model().mutation_state(),
+            rustbgpd_evpn::EvpnRuntimeMutationState::Idle
+        );
+        let text = log.text();
+        assert!(
+            text.contains("EVPN runtime repair was refused without effect"),
+            "the refusal must be reported; captured: {text}"
         );
         std::fs::remove_file(&path).ok();
     }
