@@ -2022,7 +2022,6 @@ pub(in crate::manager) enum ShutdownSignal {
 
 pub(in crate::manager) struct ShutdownEnd {
     pub(in crate::manager) manager: RibManager,
-    pub(in crate::manager) polls: usize,
     pub(in crate::manager) work: BTreeMap<&'static str, usize>,
 }
 
@@ -2051,7 +2050,7 @@ pub(in crate::manager) fn run_shutdown(
     drop(tx);
     let mut actor = Box::pin(manager.run_actor());
     let mut context = Context::from_waker(Waker::noop());
-    for polls in 1..=MAX_TURNS {
+    for _ in 1..=MAX_TURNS {
         if let Poll::Ready(manager) = actor.as_mut().poll(&mut context) {
             let work = crate::manager::slice_timing::group_work()
                 .into_iter()
@@ -2062,11 +2061,7 @@ pub(in crate::manager) fn run_shutdown(
                     )
                 })
                 .collect();
-            return ShutdownEnd {
-                manager,
-                polls,
-                work,
-            };
+            return ShutdownEnd { manager, work };
         }
     }
     panic!("the actor did not finish within {MAX_TURNS} polls");

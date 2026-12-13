@@ -664,8 +664,8 @@ async fn shutdown_during_a_paced_member_replay() {
                     manager.mark_outbound_dirty(peer);
                     manager.resync_dirty_peers(false);
                     assert!(
-                        manager.is_initial_member_replay(peer)
-                            || manager.dirty_peers.contains(&peer)
+                        manager.is_initial_member_replay(peer),
+                        "the grouped resync must own a live replay"
                     );
                 }
                 if label == "paused_full_writer" {
@@ -690,16 +690,36 @@ async fn shutdown_during_a_paced_member_replay() {
                     }
                     markers += page.end_of_rib.len();
                 }
-                let complete = actual == expected;
-                assert!(
-                    complete || markers == 0,
-                    "rows={rows} {label} {signal:?}: an incomplete table must not carry End-of-RIB"
+                assert_ne!(
+                    actual, expected,
+                    "rows={rows} {label} {signal:?}: table incomplete"
                 );
-                assert_eq!(
-                    markers,
-                    usize::from(complete),
-                    "rows={rows} {label} {signal:?}"
-                );
+                assert_eq!(markers, 0, "rows={rows} {label} {signal:?}: no End-of-RIB");
+                match label {
+                    "paused_full_writer" => assert!(
+                        end.work.values().all(|count| *count == 0),
+                        "rows={rows} {signal:?}: a full writer spends no work"
+                    ),
+                    "grouped_resync" => assert_eq!(
+                        end.work
+                            .get("initial_member_replay_visits")
+                            .copied()
+                            .unwrap_or(0),
+                        1_024,
+                        "rows={rows} {signal:?}: one resync page"
+                    ),
+                    _ => {
+                        let walked = end
+                            .work
+                            .get("initial_member_proof_walk_rows")
+                            .copied()
+                            .unwrap_or(0);
+                        assert!(
+                            walked <= usize::from(rows) + 8,
+                            "rows={rows} {signal:?}: proof walk {walked}"
+                        );
+                    }
+                }
             }
         }
     }
