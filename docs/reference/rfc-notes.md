@@ -188,6 +188,24 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
 
 ## RFC 9552 and RFC 9107 — ORR topology scope
 
+- A Local or Remote Node Descriptor must contain strictly increasing sub-TLV
+  types. RFC 9552 [§5.2.1.4](https://www.rfc-editor.org/rfc/rfc9552#section-5.2.1.4)
+  says, “At most, there MUST be one instance of each sub-TLV type present in
+  any Node Descriptor.” This includes unknown types. An out-of-order,
+  duplicate or truncated sub-TLV discards that NLRI only, not the session
+  or the other NLRIs (§8.2.2). Attribute 29 has separate ordering rules.
+- If several nodes claim the same interface or neighbor address, ORR picks
+  the lowest canonical node key, independent of arrival order. For a one-byte
+  IS-IS metric, ORR ignores the two high bits (§5.3.2.4).
+- **Oversized reflection:** rustbgpd withholds a BGP-LS route that exceeds
+  the destination session's message limit and counts an exact-export
+  rejection. It does not retry without Attribute 29. This differs from
+  [RFC 8654 §4](https://www.rfc-editor.org/rfc/rfc8654#section-4) and
+  [RFC 9552 §5.3](https://www.rfc-editor.org/rfc/rfc9552#section-5.3),
+  which calls for discarding Attribute 29 first when reducing an UPDATE.
+  To carry the full topology data above 4096 bytes, negotiate Extended
+  Messages on every hop.
+
 - ORR builds only the default BGP-LS topology. Link and Prefix NLRIs use a
   single descriptor MT-ID; Node membership comes only from Multi-Topology TLV
   263 inside BGP-LS Attribute 29. IS-IS interprets the lower 12 bits, while
