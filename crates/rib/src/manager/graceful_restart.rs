@@ -322,6 +322,26 @@ impl RibManager {
         );
     }
 
+    /// Only the accepted end or a replacement naming the retired session
+    /// consumes this restriction. Neither GR nor direct LLGR can renew it.
+    pub(super) fn reset_retention_phases(
+        &mut self,
+        peer: PeerId,
+        restart_time: u16,
+        mut gr: Vec<(Afi, Safi)>,
+        llgr: &mut Vec<rustbgpd_wire::LlgrFamily>,
+        local_llst: u32,
+    ) -> (
+        crate::update::RetainedFamilies,
+        crate::update::RetainedFamilies,
+    ) {
+        if let Some(expired) = self.llgr_expired_before_sync.remove(&peer) {
+            gr.retain(|family| !expired.contains(family));
+            llgr.retain(|entry| !expired.contains(&(entry.afi, entry.safi)));
+        }
+        crate::update::retention_phases(restart_time, gr, llgr, local_llst)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "GR peer-up carries negotiated restart and LLGR session state together"
@@ -335,7 +355,7 @@ impl RibManager {
         gr_families: Vec<(Afi, Safi)>,
         peer_notification_gr: bool,
         peer_llgr_capable: bool,
-        peer_llgr_families: Vec<rustbgpd_wire::LlgrFamily>,
+        mut peer_llgr_families: Vec<rustbgpd_wire::LlgrFamily>,
         llgr_stale_time: u32,
     ) -> bool {
         // Same session-identity dispatch as `handle_peer_down`: a GR-down
@@ -368,18 +388,24 @@ impl RibManager {
             | SessionTeardownDisposition::TeardownActive => {}
         }
 
-        info!(%peer, restart_time, stale_routes_time, llgr_stale_time, "peer entered graceful restart");
-        self.retention_owner.insert(peer, session_id);
-
         // Families that skip the GR phase are retained too, and enter the
         // LLGR phase at once (RFC 9494 §4.2).
         let llgr_active = peer_llgr_capable && llgr_stale_time > 0;
-        let (gr_families, llgr_only) = crate::update::retention_phases(
+        let (gr_families, llgr_only) = self.reset_retention_phases(
+            peer,
             restart_time,
             gr_families,
-            &peer_llgr_families,
+            &mut peer_llgr_families,
             if llgr_active { llgr_stale_time } else { 0 },
         );
+        if gr_families.is_empty() && llgr_only.is_empty() {
+            self.peer_down_teardown(peer);
+            self.prune_exact_export_rejections();
+            self.settle_selection_sessions();
+            return true;
+        }
+        info!(%peer, restart_time, stale_routes_time, llgr_stale_time, "peer entered graceful restart");
+        self.retention_owner.insert(peer, session_id);
         let retained: Vec<(Afi, Safi)> = gr_families.iter().chain(&llgr_only).copied().collect();
 
         let original_rows = self.with_selection_readiness(|manager| {
@@ -1703,8 +1729,27 @@ impl RibManager {
             || super::replacement_readiness_checkpoint_at(&readiness, "llgr_intern_cleanup", false);
         inventory();
 
+        let session = self.current_session_id(peer);
         for &(afi, safi) in families {
             inventory();
+            if let Some(id) = session
+                && !self.selection_timer_synchronized(peer, id, (afi, safi))
+            {
+                self.llgr_expired_before_sync
+                    .entry(peer)
+                    .or_default()
+                    .insert((afi, safi));
+                // A later GR stale timer on this same session must not
+                // re-promote a family whose original LLST has elapsed.
+                if let Some(config) = self.llgr_peer_config.get_mut(&peer) {
+                    config
+                        .peer_llgr_families
+                        .retain(|f| (f.afi, f.safi) != (afi, safi));
+                    if config.peer_llgr_families.is_empty() {
+                        self.llgr_peer_config.remove(&peer);
+                    }
+                }
+            }
             self.llgr_stale_deadlines.remove(&(peer, afi, safi));
             if let Some(awaiting) = self.llgr_peers.get_mut(&peer) {
                 awaiting.remove(&(afi, safi));

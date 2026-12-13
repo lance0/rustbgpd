@@ -1129,6 +1129,9 @@ pub struct RibManager {
     /// LLGR-stale: the ORIGINAL Long-Lived Stale Time bounds total
     /// retention, so a reconnect-then-down never restarts the timer.
     llgr_stale_deadlines: retention_deadlines::RetentionDeadlines<(PeerId, Afi, Safi)>,
+    /// Original LLST expired during replay. Fresh routes remain usable, but
+    /// another reset before synchronization must withdraw them (RFC 9494 §4.2).
+    llgr_expired_before_sync: HashMap<PeerId, HashSet<(Afi, Safi)>>,
     /// Configured per-peer LLGR parameters, stored on `PeerGracefulRestart`.
     llgr_peer_config: HashMap<PeerId, LlgrPeerConfig>,
     /// Maximum Add-Path paths per prefix per peer (0 = single-best only).
@@ -3541,6 +3544,7 @@ impl RibManager {
             gr_stale_timers: HashMap::new(),
             llgr_peers: HashMap::new(),
             llgr_stale_deadlines: retention_deadlines::RetentionDeadlines::default(),
+            llgr_expired_before_sync: HashMap::new(),
             llgr_peer_config: HashMap::new(),
             peer_add_path_send_max: HashMap::new(),
             peer_add_path_send_limits: HashMap::new(),

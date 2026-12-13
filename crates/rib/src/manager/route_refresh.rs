@@ -234,6 +234,12 @@ impl RibManager {
     /// GR/LLGR once no family is awaited. Also used at re-establishment for
     /// a family the new OPEN no longer lists.
     pub(super) fn remove_unrefreshed_stale_family(&mut self, peer: PeerId, afi: Afi, safi: Safi) {
+        if let Some(expired) = self.llgr_expired_before_sync.get_mut(&peer) {
+            expired.remove(&(afi, safi));
+            if expired.is_empty() {
+                self.llgr_expired_before_sync.remove(&peer);
+            }
+        }
         let is_gr_peer = self.gr_peers.contains_key(&peer);
         let is_llgr_peer = self.llgr_peers.contains_key(&peer);
         if !is_gr_peer && !is_llgr_peer {

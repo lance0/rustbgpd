@@ -1219,6 +1219,149 @@ fn llgr_restart_end(session_id: u64) -> RibUpdate {
     }
 }
 
+/// The original IPv4 LLST expires after session 2 has refreshed A but
+/// not B. A stays fresh until that session resets (RFC 9494 §4.2).
+async fn replay_before_expiry(m: &mut RibManager, with_open: bool) {
+    peer_up(m, 1);
+    announce(m, 1, 1);
+    announce(m, 1, 2);
+    let mut end = llgr_restart_end(1);
+    if let RibUpdate::PeerGracefulRestart {
+        peer_llgr_families, ..
+    } = &mut end
+    {
+        peer_llgr_families[0].stale_time = 20;
+    }
+    m.handle_update(end);
+    tokio::time::advance(Duration::from_secs(90)).await;
+    m.sweep_gr_stale(peer());
+    assert_eq!(held(m, 1), Some((false, true, true)));
+    if with_open {
+        m.handle_update(reconnect_context(2, vec![DUAL_STACK[0]], llgr_both()));
+    }
+    peer_up_superseding(m, 2, Some(1));
+    announce(m, 2, 1);
+}
+
+async fn expired_during_replay() -> RibManager {
+    let mut m = test_manager();
+    replay_before_expiry(&mut m, true).await;
+    tokio::time::advance(Duration::from_secs(20)).await;
+    m.sweep_expired_llgr_stale(tokio::time::Instant::now());
+    assert_eq!(held(&m, 2), None);
+    assert_eq!(held(&m, 1), Some((false, false, true)));
+    m
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_llst_before_eor_forbids_retention_on_either_reset_order() {
+    for replacement_first in [false, true] {
+        let mut m = expired_during_replay().await;
+        end_of_rib(&mut m, 1); // an old session cannot complete session 2
+        announce_routes(&mut m, 2, vec![ipv6_route_from_peer()]);
+        if replacement_first {
+            m.handle_update(reconnect_context(3, vec![DUAL_STACK[0]], llgr_both()));
+            peer_up_superseding(&mut m, 3, Some(2));
+            late_restart(&mut m, 2);
+        } else {
+            m.handle_update(llgr_restart_end(2));
+        }
+        assert_eq!(held(&m, 1), None, "replacement first: {replacement_first}");
+        assert!(m.loc_rib.get(&v4(1)).is_none());
+        assert_eq!(retention(&m).0, 1, "IPv6 still has time left");
+        assert!(
+            !m.llgr_stale_deadlines
+                .contains_key(&(peer(), Afi::Ipv4, Safi::Unicast))
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_llst_before_eor_does_not_outlive_sync_or_teardown() {
+    for teardown in [false, true] {
+        let mut m = expired_during_replay().await;
+        if teardown {
+            peer_down(&mut m, 2);
+            peer_up(&mut m, 3);
+            announce(&mut m, 3, 1);
+            restart(&mut m, 3);
+        } else {
+            end_of_rib(&mut m, 2);
+            restart(&mut m, 2);
+        }
+        assert_eq!(held(&m, 1), Some((true, false, true)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_llst_before_eor_also_excludes_waiters_without_staged_open() {
+    let mut m = test_manager();
+    replay_before_expiry(&mut m, false).await;
+    tokio::time::advance(Duration::from_secs(20)).await;
+    m.sweep_expired_llgr_stale(tokio::time::Instant::now());
+    peer_up_superseding(&mut m, 3, Some(2));
+    assert_eq!(held(&m, 1), None);
+    assert_eq!(held(&m, 2), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_llst_before_eor_selection_timer_synchronizes_only_its_waiter() {
+    for (excluded, timer_first) in [(false, false), (true, false), (false, true), (true, true)] {
+        let replay = if timer_first {
+            let mut m = test_manager();
+            replay_before_expiry(&mut m, true).await;
+            m
+        } else {
+            expired_during_replay().await
+        };
+        let mut m = replay.with_selection_deferral(crate::SelectionDeferralConfig {
+            timeout: Duration::from_secs(5),
+            waiters: vec![crate::SelectionDeferralWaiterConfig {
+                peer: peer().into(),
+                families: vec![DUAL_STACK[0]],
+            }],
+        });
+        let transitions = m.selection_deferral.as_mut().unwrap().classify_session(
+            peer(),
+            2,
+            excluded,
+            &HashSet::from([DUAL_STACK[0]]),
+            &m.metrics,
+        );
+        m.apply_selection_deferral_transitions(transitions, "reconnect");
+        tokio::time::advance(Duration::from_secs(5)).await;
+        m.expire_selection_deferral();
+        drain_unicast_release(&mut m);
+        if timer_first {
+            tokio::time::advance(Duration::from_secs(15)).await;
+            m.sweep_expired_llgr_stale(tokio::time::Instant::now());
+        }
+        restart(&mut m, 2);
+        assert_eq!(held(&m, 1), (!excluded).then_some((true, false, true)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_llst_before_eor_cannot_be_renewed_by_the_gr_stale_timer() {
+    let mut m = expired_during_replay().await;
+    m.sweep_gr_stale(peer());
+    assert!(
+        !m.llgr_stale_deadlines
+            .contains_key(&(peer(), Afi::Ipv4, Safi::Unicast))
+    );
+    m.handle_update(llgr_restart_end(2));
+    assert_eq!(held(&m, 1), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn expired_llst_before_eor_leaves_no_new_restart_when_only_family_expires() {
+    let mut m = expired_during_replay().await;
+    restart(&mut m, 2);
+    assert_eq!(retention(&m), (0, 0, false));
+    assert_eq!(m.next_gr_deadline(), None);
+    assert_eq!(m.next_llgr_deadline(), None);
+}
+
 /// The replacement's OPEN does not list a family the reconnect completed:
 /// its routes go at the replacement's `PeerUp`, not at End-of-RIB.
 /// Mutation-red: skipping the unlisted-family removal keeps the IPv4 route.
