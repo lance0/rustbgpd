@@ -3347,8 +3347,12 @@ fn encode_vpn_mp_next_hop(mp: &MpReachNlri, buf: &mut Vec<u8>) {
 ///
 /// # Errors
 ///
-/// Returns [`EncodeError`] when a structured MP payload cannot be represented
-/// on the wire, such as an oversized `FlowSpec` rule or BGP-LS NLRI/TLV.
+/// Returns [`EncodeError`] when a path attribute cannot be represented on the
+/// wire: an empty `COMMUNITIES`, `EXTENDED_COMMUNITIES`,
+/// `IPV6_ADDRESS_SPECIFIC_EXTENDED_COMMUNITY`, `LARGE_COMMUNITIES`, or
+/// `CLUSTER_LIST`; an attribute value longer than 65,535 bytes (the encoder
+/// refuses the length instead of narrowing it); or a structured MP payload
+/// such as an oversized `FlowSpec` rule or BGP-LS NLRI/TLV.
 ///
 /// # Panics
 ///
