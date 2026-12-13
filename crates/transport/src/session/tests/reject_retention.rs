@@ -498,7 +498,17 @@ async fn reject_retention_disabled_records_nothing_and_reports_disabled() {
 async fn reject_retention_records_as_path_loop_reason() {
     use rustbgpd_telemetry::reason_labels::ImportRejectReason;
     let looped = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
-    let (mut session, metrics) = retention_session_with_chain(None, |_| {});
+    let (mut session, metrics) = retention_session_with_chain(None, |config| {
+        config.max_prefix_action = MaxPrefixAction::Block;
+        config.max_prefixes_received_ipv4 = Some(2);
+    });
+    // Lowering a live bound does not revoke an existing received slot.
+    let other = v4_prefix(2);
+    session
+        .process_update(retention_update(&[looped, other], &[]))
+        .await;
+    assert_eq!(session.known_prefix_count(), 2);
+    session.config.max_prefixes_received_ipv4 = Some(1);
     // AS_PATH contains our own ASN (65001) → RFC 4271 §9.1.2 loop.
     let update = UpdateMessage::build(
         &[Ipv4NlriEntry {
@@ -518,6 +528,8 @@ async fn reject_retention_records_as_path_loop_reason() {
         Ipv4UnicastMode::Body,
     );
     session.process_update(update).await;
+    assert_eq!(session.known_prefix_count(), 1);
+    assert_eq!(session.received_unicast_v4(), 2);
     let entries = session.rejected_routes.snapshot();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].0, retention_key(looped));
@@ -1036,6 +1048,72 @@ async fn received_block_cannot_evict_an_admitted_reject() {
     }
 }
 
+/// A received limit enabled on a live session has no slots for the rejects
+/// stored before it. When the peer replays them, a withheld one must leave
+/// the store, as a withheld policy accept does.
+#[tokio::test]
+async fn received_block_enabled_live_clears_a_withheld_stored_reject() {
+    let first = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+    let second = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let (mut session, metrics) =
+        retention_session_with_chain(Some(deny_prefix_chain(&[first, second])), |config| {
+            config.max_prefix_action = MaxPrefixAction::Block;
+        });
+    session
+        .process_update(retention_update(&[first, second], &[]))
+        .await;
+    assert_eq!(session.rejected_routes.len(), 2);
+
+    // What `UpdateRuntimeConfig` does before it asks for a plain refresh.
+    session.config.max_prefixes_received_ipv4 = Some(1);
+    session
+        .process_update(retention_update(&[first, second], &[]))
+        .await;
+    assert_eq!(session.received_unicast_v4(), 1);
+    assert_eq!(retained_v4_prefixes(&session), vec![Prefix::V4(first)]);
+    assert_eq!(metrics.rejected_routes_retained("10.0.0.2"), 1);
+    assert_eq!(
+        query_policy_reject_counts(&mut session).await,
+        Some(policy_rejects_v4(1))
+    );
+}
+
+/// The RIB can hold a route of the previous connection that this session
+/// never accepted. Withholding its rejected replay must still withdraw it.
+#[tokio::test]
+async fn received_block_withdraws_the_stale_route_of_a_withheld_reject() {
+    let first = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+    let second = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let (mut session, _) =
+        retention_session_with_chain(Some(deny_prefix_chain(&[second])), |config| {
+            config.max_prefix_action = MaxPrefixAction::Block;
+            config.max_prefixes_received_ipv4 = Some(1);
+        });
+    let (rib_tx, mut rib_rx) = mpsc::channel(8);
+    session.rib_tx = rib_tx;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.peer_restart_state = true;
+    negotiated.peer_gr_families = vec![rustbgpd_wire::GracefulRestartFamily {
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+        forwarding_preserved: true,
+    }];
+    install_test_negotiated_session(&mut session, negotiated);
+    session
+        .process_update(retention_update(&[first], &[]))
+        .await;
+    while rib_rx.try_recv().is_ok() {}
+
+    session
+        .process_update(retention_update(&[second], &[]))
+        .await;
+    assert!(session.rejected_routes.is_empty(), "`second` is withheld");
+    let Ok(RibUpdate::RoutesReceived { withdrawn, .. }) = rib_rx.try_recv() else {
+        panic!("a withheld rejection must still reach the RIB as a withdrawal");
+    };
+    assert_eq!(withdrawn, vec![(Prefix::V4(second), 0)]);
+}
+
 fn policy_rejects_v4(count: u64) -> crate::PolicyRejectCounts {
     crate::PolicyRejectCounts {
         ipv4_unicast: count,
@@ -1233,17 +1311,16 @@ async fn block_withheld_policy_accept_clears_stale_reject() {
         let (mut session, metrics) = retention_session_with_chain(Some(chain.clone()), |config| {
             config.max_prefix_action = MaxPrefixAction::Block;
             config.max_prefixes_ipv4 = accepted;
-            config.max_prefixes_received_ipv4 = Some(received);
+            config.max_prefixes_received_ipv4 = keeps_received_slot.then_some(received);
         });
         session
             .process_update(retention_update(&[first], &[]))
             .await;
         session.process_update(community_tagged_update(held)).await;
-        if keeps_received_slot {
-            assert_eq!(retained_v4_prefixes(&session), vec![Prefix::V4(held)]);
-        } else {
-            assert!(session.rejected_routes.is_empty());
-        }
+        assert_eq!(retained_v4_prefixes(&session), vec![Prefix::V4(held)]);
+        // With the received bound enabled only now, `held` has no slot
+        // but does have an old rejection for the accepted replay to clear.
+        session.config.max_prefixes_received_ipv4 = Some(received);
 
         session.process_update(retention_update(&[held], &[])).await;
         assert_eq!(session.known_prefix_count(), 1, "`held` is withheld");

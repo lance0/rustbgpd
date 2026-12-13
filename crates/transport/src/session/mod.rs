@@ -737,8 +737,8 @@ pub(crate) struct PeerSession {
     /// bound (which also requests one route refresh so the peer replays what
     /// was withheld).
     max_prefix_blocking: [bool; MaxPrefixScope::ALL.len()],
-    /// Set when `Block` withholds a unicast announcement that passed import
-    /// policy; cleared only on session reset. Such a route is in neither the
+    /// Set when `Block` withholds a unicast announcement, including a
+    /// rejection; cleared only on session reset. Such a route is in neither the
     /// accepted set nor the rejected-route store, so the pre-policy
     /// Adj-RIB-In count is unknown until the session restarts.
     unicast_announcement_withheld: bool,

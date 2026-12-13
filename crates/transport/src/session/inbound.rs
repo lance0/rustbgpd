@@ -2247,7 +2247,18 @@ impl PeerSession {
             rejected,
             |&(prefix, _)| (super::prefix_afi(prefix), Safi::Unicast),
             |session, &(prefix, id)| {
-                withheld |= !session.remember_rejected_path(prefix, id);
+                if !session.remember_rejected_path(prefix, id) {
+                    withheld = true;
+                    // An earlier denial may predate a live received limit.
+                    if !session.rejected_routes.is_empty() {
+                        session.rejected_routes.remove(&ImportDecisionKey {
+                            afi: super::prefix_afi(prefix),
+                            safi: Safi::Unicast,
+                            prefix,
+                            path_id: id,
+                        });
+                    }
+                }
                 session.forget_known_path(prefix, id)
             },
         );
