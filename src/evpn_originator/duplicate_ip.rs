@@ -40,6 +40,15 @@ impl DuplicateIpState {
         self.detector.clear_vni(vni);
     }
 
+    #[cfg(test)]
+    pub(super) fn local_owners_snapshot(&self) -> BTreeMap<DuplicateIpKey, BTreeSet<MacAddress>> {
+        self.local
+            .iter()
+            .filter(|(_, owners)| !owners.macs.is_empty())
+            .map(|(&key, owners)| (key, owners.macs.clone()))
+            .collect()
+    }
+
     fn remove_local(&mut self, key: DuplicateIpKey, mac: MacAddress, until: Instant) {
         if let Some(owners) = self.local.get_mut(&key)
             && owners.macs.remove(&mac)
@@ -77,10 +86,41 @@ fn eligible(
         && !quarantines.is_quarantined(DuplicateMacKey::new(inst.id, mac), now)
 }
 
+/// Collect the cached local IPs for `(vni, mac)` before `Aged` /
+/// `ObservedOnVxlanPort` drops the local MAC caches, so duplicate-IP
+/// accounting updates only this MAC's IPs instead of scanning every IP in
+/// every VNI. Returns an empty `Vec` when duplicate-IP detection is disabled.
+pub(super) fn collect_mac_ips_before_drop(
+    obs: &LocalMacObservation,
+    state: &OriginatorState,
+    instances: &EvpnInstanceTable,
+) -> Vec<std::net::IpAddr> {
+    let (LocalMacObservation::Aged { vni, mac }
+    | LocalMacObservation::ObservedOnVxlanPort { vni, mac }) = *obs
+    else {
+        return Vec::new();
+    };
+    if !instances
+        .get(vni)
+        .is_some_and(|inst| inst.duplicate_ip_detection.enabled)
+    {
+        return Vec::new();
+    }
+    let mut ips = Vec::new();
+    if let Some(live) = state.live_mac_ip.get(&vni).and_then(|m| m.get(&mac)) {
+        ips.extend(live.iter().copied());
+    }
+    if let Some(pending) = state.pending_ip_bindings.get(&(vni, mac)) {
+        ips.extend(pending.iter().copied());
+    }
+    ips
+}
+
 /// Called after cache updates, so rejected pending bindings never acquire a
 /// second, unbounded cache. A Learned/recovery replay is not another IP learn.
 pub(super) fn observe_local(
     obs: &LocalMacObservation,
+    aged_ips: &[std::net::IpAddr],
     state: &mut OriginatorState,
     instances: &EvpnInstanceTable,
     metrics: &BgpMetrics,
@@ -147,10 +187,12 @@ pub(super) fn observe_local(
             tracking.remove_local(DuplicateIpKey { vni, ip }, mac, until);
         }
         LocalMacObservation::Aged { .. } | LocalMacObservation::ObservedOnVxlanPort { .. } => {
-            for (key, owners) in &mut tracking.local {
-                if key.vni == vni && owners.macs.remove(&mac) {
-                    owners.removed = Some((mac, until));
-                }
+            for &ip in aged_ips {
+                #[cfg(test)]
+                state
+                    .host_lookup_entries_visited
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracking.remove_local(DuplicateIpKey { vni, ip }, mac, until);
             }
         }
         LocalMacObservation::Learned { .. } => {}

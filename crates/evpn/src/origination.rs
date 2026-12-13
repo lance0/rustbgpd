@@ -404,6 +404,12 @@ impl LocalMacOriginator {
         }
     }
 
+    /// Currently-advertised MAC-only route key for `mac`, if any.
+    #[must_use]
+    pub fn outstanding_key_for_mac(&self, mac: MacAddress) -> Option<EvpnRouteKey> {
+        self.by_mac.get(&mac).and_then(|s| s.originated_key)
+    }
+
     /// Drain the current set of (advertising) state into a snapshot the
     /// daemon can replay on shutdown to issue a final withdraw burst.
     ///
@@ -1365,5 +1371,40 @@ mod tests {
         let l2 = o.on_local_learned(mac(0xAA), 10, false, None);
         assert!(matches!(l2[0], OriginationAction::Inject { .. }));
         assert!(o.by_mac.get(&mac(0xAA)).unwrap().originated_key.is_some());
+    }
+
+    #[test]
+    fn outstanding_key_for_mac_isolates_neighbor_and_extreme_macs() {
+        let mut o = fresh();
+        let lowest = MacAddress::new([0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+        let lowest_next = MacAddress::new([0x00, 0x00, 0x00, 0x00, 0x00, 0x01]);
+        let mid_prev = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xfe]);
+        let mid = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xff]);
+        let mid_next = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x00]);
+        let highest_prev = MacAddress::new([0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]);
+        let highest = MacAddress::new([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]);
+        let all_macs = [
+            lowest,
+            lowest_next,
+            mid_prev,
+            mid,
+            mid_next,
+            highest_prev,
+            highest,
+        ];
+
+        for m in all_macs {
+            let _ = o.on_local_learned(m, 10, false, None);
+        }
+        let _ = o.on_local_aged(lowest_next);
+        let _ = o.on_local_aged(mid);
+        let _ = o.on_local_aged(highest_prev);
+
+        for m in all_macs {
+            let expected = o
+                .outstanding_keys()
+                .find_map(|(k, key)| (k == m).then_some(key));
+            assert_eq!(o.outstanding_key_for_mac(m), expected, "mac={m}");
+        }
     }
 }

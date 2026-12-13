@@ -8397,4 +8397,301 @@ async fn aged_observation_for_unheld_mac_is_harmless_noop() {
     assert_eq!(h.counts.count(vni(100)), 0);
 }
 
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "populates 1,000 and 10,000 hosts and exercises full learn/move/age lookup cycle"
+)]
+async fn local_host_observation_lookup_work_stays_flat_from_1000_to_10000_hosts() {
+    use std::sync::atomic::Ordering;
+
+    let make_mac = |i: usize| {
+        let n = u64::try_from(i + 1).unwrap();
+        MacAddress::new([
+            0x02,
+            0x00,
+            ((n >> 24) & 0xff) as u8,
+            ((n >> 16) & 0xff) as u8,
+            ((n >> 8) & 0xff) as u8,
+            (n & 0xff) as u8,
+        ])
+    };
+    let make_v4 = |i: usize| {
+        let n = u32::try_from(i + 1).unwrap();
+        IpAddr::V4(std::net::Ipv4Addr::new(
+            10,
+            ((n >> 16) & 0xff) as u8,
+            ((n >> 8) & 0xff) as u8,
+            (n & 0xff) as u8,
+        ))
+    };
+    let make_v6 = |i: usize| {
+        let n = u128::try_from(i + 1).unwrap();
+        IpAddr::V6(std::net::Ipv6Addr::from(
+            0x2001_0db8_0000_0000_0000_0000_0000_0000u128 | n,
+        ))
+    };
+
+    let measure = |host_count: usize| async move {
+        let instances = instance_table_with(local_instance(100).with_duplicate_ip_detection(
+            rustbgpd_evpn::DuplicateIpConfig::new(true, Duration::from_secs(60), 5).unwrap(),
+        ));
+        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(64);
+        let responder = tokio::spawn(async move {
+            while let Some(msg) = rib_rx.recv().await {
+                match msg {
+                    RibUpdate::InjectEvpn { reply, .. } | RibUpdate::WithdrawEvpn { reply, .. } => {
+                        let _ = reply.send(Ok(()));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        let (q_tx, _q_rx) = watch::channel(Arc::new(BTreeSet::new()));
+        let mut state = OriginatorState::new(&instances, q_tx);
+        state.remote_snapshot_ready = true;
+        let metrics = BgpMetrics::new();
+        let counts = OriginatedLocalMacCounts::default();
+        let segments = BTreeMap::new();
+        let drained = BTreeSet::new();
+
+        for i in 0..host_count {
+            let mac = make_mac(i);
+            for obs in [
+                LocalMacObservation::Learned {
+                    vni: vni(100),
+                    mac,
+                    ifindex: 10,
+                },
+                LocalMacObservation::IpAdded {
+                    vni: vni(100),
+                    mac,
+                    ip: make_v4(i),
+                },
+                LocalMacObservation::IpAdded {
+                    vni: vni(100),
+                    mac,
+                    ip: make_v6(i),
+                },
+            ] {
+                handle_observation(
+                    &obs, &mut state, &instances, &rib_tx, &metrics, &counts, &segments, &drained,
+                )
+                .await;
+            }
+        }
+
+        state
+            .host_lookup_entries_visited
+            .store(0, Ordering::Relaxed);
+        let sample = 10;
+        for k in 0..sample {
+            let idx = host_count + k;
+            let mac = make_mac(idx);
+            let v4 = make_v4(idx);
+            let v6 = make_v6(idx);
+            for obs in [
+                LocalMacObservation::Learned {
+                    vni: vni(100),
+                    mac,
+                    ifindex: 10,
+                },
+                LocalMacObservation::IpAdded {
+                    vni: vni(100),
+                    mac,
+                    ip: v4,
+                },
+                LocalMacObservation::IpAdded {
+                    vni: vni(100),
+                    mac,
+                    ip: v6,
+                },
+                LocalMacObservation::Learned {
+                    vni: vni(100),
+                    mac,
+                    ifindex: 11,
+                },
+                LocalMacObservation::IpRemoved {
+                    vni: vni(100),
+                    mac: Some(mac),
+                    ip: v4,
+                },
+                LocalMacObservation::Aged { vni: vni(100), mac },
+            ] {
+                handle_observation(
+                    &obs, &mut state, &instances, &rib_tx, &metrics, &counts, &segments, &drained,
+                )
+                .await;
+            }
+        }
+        let visits_per_host = state.host_lookup_entries_visited.load(Ordering::Relaxed) / sample;
+        drop(rib_tx);
+        responder.await.unwrap();
+        visits_per_host
+    };
+
+    let per_host_1000 = measure(1_000).await;
+    let per_host_10000 = measure(10_000).await;
+    assert_eq!(
+        per_host_1000, per_host_10000,
+        "per-host lookup visits must stay flat from 1,000 ({per_host_1000}) to 10,000 ({per_host_10000}) hosts"
+    );
+    assert!(
+        per_host_1000 <= 16,
+        "expected constant small visit count per host cycle, got {per_host_1000}"
+    );
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "differential oracle verifies lookups, advertised RIB keys, and duplicate-IP local owners at every random step"
+)]
+async fn randomized_local_host_sequences_match_full_scan_lookups_and_routes() {
+    let macs = [
+        MacAddress::new([0x00, 0x00, 0x00, 0x00, 0x00, 0x00]),
+        MacAddress::new([0x00, 0x00, 0x00, 0x00, 0x00, 0x01]),
+        MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xfe]),
+        MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xff]),
+        MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x01, 0x00]),
+        MacAddress::new([0xff, 0xff, 0xff, 0xff, 0xff, 0xfe]),
+        MacAddress::new([0xff, 0xff, 0xff, 0xff, 0xff, 0xff]),
+    ];
+    let ips = [
+        IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED),
+        IpAddr::V4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+        IpAddr::V4(std::net::Ipv4Addr::BROADCAST),
+        IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED),
+        IpAddr::V6("2001:db8::1".parse().unwrap()),
+        IpAddr::V6(std::net::Ipv6Addr::from(u128::MAX)),
+    ];
+
+    for seed in [1_u64, 7, 42, 1337, 99_991] {
+        let mut rng = seed;
+        let mut next_u64 = || {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            rng
+        };
+
+        let mut h = duplicate_ip_harness(true);
+        for step in 0..250 {
+            let m = macs[usize::try_from(next_u64() % (macs.len() as u64)).unwrap()];
+            let ip = ips[usize::try_from(next_u64() % (ips.len() as u64)).unwrap()];
+            let obs = match next_u64() % 6 {
+                0 => LocalMacObservation::Learned {
+                    vni: vni(100),
+                    mac: m,
+                    ifindex: 10,
+                },
+                1 => LocalMacObservation::Learned {
+                    vni: vni(100),
+                    mac: m,
+                    ifindex: 11 + u32::try_from(next_u64() % 3).unwrap(),
+                },
+                2 => LocalMacObservation::IpAdded {
+                    vni: vni(100),
+                    mac: m,
+                    ip,
+                },
+                3 => LocalMacObservation::IpRemoved {
+                    vni: vni(100),
+                    mac: if next_u64().is_multiple_of(2) {
+                        Some(m)
+                    } else {
+                        None
+                    },
+                    ip,
+                },
+                4 => LocalMacObservation::Aged {
+                    vni: vni(100),
+                    mac: m,
+                },
+                _ => LocalMacObservation::ObservedOnVxlanPort {
+                    vni: vni(100),
+                    mac: m,
+                },
+            };
+
+            h.observe(obs).await;
+            let _ = h.take_log().await;
+
+            // Every lookup helper and advertised RIB table must match the full-scan oracle.
+            let rib_keys: BTreeSet<EvpnRouteKey> =
+                h.advertised.lock().await.keys().copied().collect();
+            let mut full_scan_all = BTreeSet::new();
+            for &check_mac in &macs {
+                let mut full_scan_keys = Vec::new();
+                if let Some(orig) = h.state.mac_originators.get(&vni(100)) {
+                    full_scan_keys.extend(
+                        orig.outstanding_keys()
+                            .filter_map(|(k, key)| (k == check_mac).then_some(key)),
+                    );
+                }
+                if let Some(orig) = h.state.mac_ip_originators.get(&vni(100)) {
+                    full_scan_keys.extend(
+                        orig.outstanding_keys()
+                            .filter_map(|(k, key)| (k.mac == check_mac).then_some(key)),
+                    );
+                }
+                full_scan_all.extend(full_scan_keys.iter().copied());
+                let direct_keys = super::duplicate_mac::outstanding_route_keys_for_mac(
+                    &h.state,
+                    vni(100),
+                    check_mac,
+                );
+                assert_eq!(
+                    direct_keys, full_scan_keys,
+                    "seed={seed} step={step} outstanding_route_keys_for_mac mismatch for {check_mac}"
+                );
+
+                let full_scan_advertising = h
+                    .state
+                    .mac_ip_originators
+                    .get(&vni(100))
+                    .is_some_and(|orig| orig.outstanding_keys().any(|(k, _)| k.mac == check_mac));
+                assert_eq!(
+                    h.state.is_mac_ip_advertising(vni(100), check_mac),
+                    full_scan_advertising,
+                    "seed={seed} step={step} is_mac_ip_advertising mismatch for {check_mac}"
+                );
+            }
+            assert_eq!(
+                rib_keys, full_scan_all,
+                "seed={seed} step={step} advertised RIB routes diverged from originator state"
+            );
+
+            // Duplicate-IP local owners must stay identical to live_mac_ip U pending_ip_bindings.
+            let mut expected_dup_local: BTreeMap<
+                rustbgpd_evpn::DuplicateIpKey,
+                BTreeSet<MacAddress>,
+            > = BTreeMap::new();
+            if let Some(per_vni) = h.state.live_mac_ip.get(&vni(100)) {
+                for (&m, ips) in per_vni {
+                    for &ip in ips {
+                        expected_dup_local
+                            .entry(rustbgpd_evpn::DuplicateIpKey { vni: vni(100), ip })
+                            .or_default()
+                            .insert(m);
+                    }
+                }
+            }
+            for (&(entry_vni, m), ips) in &h.state.pending_ip_bindings {
+                for &ip in ips {
+                    expected_dup_local
+                        .entry(rustbgpd_evpn::DuplicateIpKey { vni: entry_vni, ip })
+                        .or_default()
+                        .insert(m);
+                }
+            }
+            assert_eq!(
+                h.state.duplicate_ip.local_owners_snapshot(),
+                expected_dup_local,
+                "seed={seed} step={step} duplicate_ip local owners diverged from live/pending caches"
+            );
+        }
+    }
+}
+
 mod resync;

@@ -111,6 +111,7 @@ pub(super) async fn handle_observation(
         }
         ref other => other.clone(),
     };
+    let aged_ips = super::duplicate_ip::collect_mac_ips_before_drop(&resolved, state, instances);
     if super::vni_is_drained(obs_vni, vni_to_esi, drained_esis) {
         debug!(
             vni = ?obs_vni,
@@ -129,10 +130,10 @@ pub(super) async fn handle_observation(
                 ip,
             };
             handle_observation_while_drained(&displaced, state);
-            super::duplicate_ip::observe_local(&displaced, state, instances, metrics);
+            super::duplicate_ip::observe_local(&displaced, &[], state, instances, metrics);
         }
         handle_observation_while_drained(&resolved, state);
-        super::duplicate_ip::observe_local(&resolved, state, instances, metrics);
+        super::duplicate_ip::observe_local(&resolved, &aged_ips, state, instances, metrics);
         return;
     }
     match resolved {
@@ -189,6 +190,7 @@ pub(super) async fn handle_observation(
                         mac: Some(old_mac),
                         ip,
                     },
+                    &[],
                     state,
                     instances,
                     metrics,
@@ -267,7 +269,7 @@ pub(super) async fn handle_observation(
             .await;
         }
     }
-    super::duplicate_ip::observe_local(&resolved, state, instances, metrics);
+    super::duplicate_ip::observe_local(&resolved, &aged_ips, state, instances, metrics);
 }
 
 /// Withdraw lost ownership even when a RIB snapshot is unavailable. Only
