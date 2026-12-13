@@ -85,15 +85,20 @@ fn short_mp_header(message: &UpdateMessage) -> bool {
 ///
 /// Body entries are counted from the message's own buffers, so the UPDATE's
 /// withdrawn-routes and total-attribute length fields are never read. MP
-/// entries are read from the attribute's own length field, which the
-/// encoder truncates to 16 bits. A value over 65,535 bytes therefore reads
-/// 65,536 short and leaves at least that many bytes after it, more than
-/// the other attributes of any sendable message; such a build is refused.
-fn split(message: &UpdateMessage) -> Option<(usize, usize)> {
+/// entries are read from the attribute's own length field; the encoder
+/// refuses any attribute value over 65,535 bytes instead of truncating it,
+/// and `split` still rejects any synthetic length wrap whose remaining
+/// attribute bytes exceed `u16::MAX`.
+///
+/// Returns `(overhead, entry_bytes, mp_fixed)`, where `mp_fixed` is the
+/// fixed prefix inside a leading `MP_REACH_NLRI` / `MP_UNREACH_NLRI` value
+/// (`5 + next_hop_len` or `3`) so an attribute-length overflow error on a
+/// later trial build can still be measured into exact entry bytes.
+fn split(message: &UpdateMessage) -> Option<(usize, usize, Option<usize>)> {
     let total = message.encoded_len();
     let body = message.nlri.len() + message.withdrawn_routes.len();
     if body != 0 {
-        return Some((total - body, body));
+        return Some((total - body, body, None));
     }
     let attrs = &message.path_attributes;
     let extended = attrs.first()? & attr_flags::EXTENDED_LENGTH != 0;
@@ -116,7 +121,11 @@ fn split(message: &UpdateMessage) -> Option<(usize, usize)> {
     if attrs.len().checked_sub(header + value_len)? > usize::from(u16::MAX) {
         return None;
     }
-    Some((total - entries + usize::from(!extended), entries))
+    Some((
+        total - entries + usize::from(!extended),
+        entries,
+        Some(fixed),
+    ))
 }
 
 /// Chooses the length of each contiguous chunk of one group.
@@ -181,11 +190,15 @@ impl ChunkSizer {
     }
 
     /// A build of `tried` entries was too long or failed: the next is shorter.
-    pub(super) fn rejected(&mut self, tried: usize, message: Option<&UpdateMessage>) {
+    pub(super) fn rejected_build(
+        &mut self,
+        tried: usize,
+        candidate: Result<&UpdateMessage, &rustbgpd_wire::EncodeError>,
+    ) {
         #[cfg(test)]
         tally(tried);
         if let Some(state) = &mut self.state {
-            state.rejected(tried, message);
+            state.rejected_build(tried, candidate);
         }
     }
 
@@ -204,6 +217,10 @@ struct Sizing {
     max_len: usize,
     /// Bytes of one UPDATE of this group outside its entries.
     overhead: Option<usize>,
+    /// Fixed prefix bytes inside a leading `MP_REACH_NLRI` / `MP_UNREACH_NLRI`
+    /// attribute value, used to recover exact entry bytes when a trial build
+    /// trips the 65,535-byte attribute-length limit.
+    mp_fixed: Option<usize>,
     /// Entry bytes and entry count of the last chunk sent, or of the
     /// single-entry measurement.
     last: (usize, usize),
@@ -236,6 +253,7 @@ impl Sizing {
         Self {
             max_len,
             overhead: None,
+            mp_fixed: None,
             last: (0, 0),
             known: (0, 0),
             cap: usize::MAX,
@@ -301,17 +319,30 @@ impl Sizing {
         true
     }
 
-    fn rejected(&mut self, tried: usize, message: Option<&UpdateMessage>) {
+    fn rejected_build(
+        &mut self,
+        tried: usize,
+        candidate: Result<&UpdateMessage, &rustbgpd_wire::EncodeError>,
+    ) {
         let predicted = self.sized && self.overhead.is_some();
-        let measured = message.and_then(|message| self.measure(message));
+        let measured = match candidate {
+            Ok(message) => self.measure(message),
+            Err(rustbgpd_wire::EncodeError::ValueOutOfRange {
+                field: "attribute length",
+                value,
+            }) => self
+                .mp_fixed
+                .and_then(|fixed| value.parse::<usize>().ok()?.checked_sub(fixed)),
+            Err(_) => None,
+        };
         if let Some(bytes) = measured {
             self.known = (bytes, tried);
         }
         // A measured rejection re-sizes the chunk: with exact sizes from
         // the overhead it revealed, without them from the bytes it measured
-        // for these entries. A build that failed, could not be measured,
-        // missed an exact prediction, or follows two re-sized rejections
-        // halves instead.
+        // for these entries. A build that failed without a measurable length,
+        // could not be measured, missed an exact prediction, or follows two
+        // re-sized rejections halves instead.
         let resize = measured.is_some() && !predicted && self.rejections < RESIZED_REJECTIONS;
         self.cap = if resize { tried - 1 } else { tried / 2 }.max(1);
         self.rejections += 1;
@@ -344,8 +375,9 @@ impl Sizing {
             let short = usize::from(short_mp_header(message));
             return Some((message.encoded_len() + short).saturating_sub(overhead));
         }
-        let (overhead, entry_bytes) = split(message)?;
+        let (overhead, entry_bytes, mp_fixed) = split(message)?;
         self.overhead = Some(overhead);
+        self.mp_fixed = mp_fixed;
         Some(entry_bytes)
     }
 }
@@ -383,7 +415,7 @@ mod tests {
             .collect()
     }
 
-    fn message(first: PathAttribute) -> UpdateMessage {
+    fn try_message(first: PathAttribute) -> Result<UpdateMessage, rustbgpd_wire::EncodeError> {
         UpdateMessage::try_build(
             &[],
             &[],
@@ -392,7 +424,10 @@ mod tests {
             false,
             Ipv4UnicastMode::Body,
         )
-        .unwrap()
+    }
+
+    fn message(first: PathAttribute) -> UpdateMessage {
+        try_message(first).unwrap()
     }
 
     /// A message is taken apart into the same overhead whether its
@@ -400,8 +435,8 @@ mod tests {
     /// header, and into exactly its entries' bytes.
     #[test]
     fn overhead_is_the_same_on_both_sides_of_the_extended_length_header() {
-        let reach = |count| {
-            message(PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+        let reach_attr = |count| {
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
                 afi: Afi::Ipv6,
                 safi: Safi::Unicast,
                 next_hop: IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -414,31 +449,34 @@ mod tests {
                 vpn_announced: vec![],
                 rtc_announced: vec![],
                 vpn_flowspec_announced: vec![],
-            })))
+            }))
         };
-        let (short, long) = (reach(1), reach(100));
+        let reach = |count| message(reach_attr(count));
+        let (short, long, near_max) = (reach(1), reach(100), reach(9_300));
         assert_eq!(short.path_attributes[0] & attr_flags::EXTENDED_LENGTH, 0);
         assert_ne!(long.path_attributes[0] & attr_flags::EXTENDED_LENGTH, 0);
-        let (overhead, entry_bytes) = split(&long).unwrap();
+        assert_ne!(near_max.path_attributes[0] & attr_flags::EXTENDED_LENGTH, 0);
+        let (overhead, entry_bytes, mp_fixed) = split(&long).unwrap();
         assert_eq!(entry_bytes, 100 * 7);
+        assert_eq!(mp_fixed, Some(21));
         assert_eq!(overhead + entry_bytes, long.encoded_len());
-        assert_eq!(split(&short), Some((overhead, 7)));
+        assert_eq!(split(&short), Some((overhead, 7, Some(21))));
+        assert_eq!(split(&near_max), Some((overhead, 9_300 * 7, Some(21))));
 
-        // 10,000 entries make a 70 KB attribute whose 16-bit length field
-        // has wrapped: it is not measured from that field. A sizer that
-        // already knows the group's overhead takes the entries as the rest
-        // of the message.
-        let wrapped = reach(10_000);
-        assert!(wrapped.encoded_len() > 70_000);
-        assert_eq!(split(&wrapped), None);
+        // 10,000 entries make a 70 KB attribute that the encoder now rejects
+        // instead of wrapping the 16-bit length field. A sizer without known
+        // overhead halves; a sizer that already knows the group's MP header
+        // recovers the exact entry bytes from the overflow length.
+        let err = try_message(reach_attr(10_000)).unwrap_err();
         let mut sizer = Sizing::new(65_535);
-        sizer.rejected(10_000, Some(&wrapped));
+        sizer.rejected_build(10_000, Err(&err));
         assert_eq!(
             sizer.overhead, None,
-            "nothing learned from a wrapped length"
+            "nothing learned before overhead and MP fixed length are known"
         );
+        assert_eq!(sizer.cap, 5_000);
         sizer.accepted(&long, 100);
-        sizer.rejected(10_000, Some(&wrapped));
+        sizer.rejected_build(10_000, Err(&err));
         assert_eq!(sizer.known, (70_000, 10_000));
         assert_eq!(sizer.next(&[(); 20_000], None), (65_535 - overhead) / 7);
         // Anything else leading the attributes is not measured.

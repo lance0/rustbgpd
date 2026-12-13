@@ -2,7 +2,7 @@ use crate::attribute::PathAttribute;
 use crate::constants::{HEADER_LEN, MAX_MESSAGE_LEN};
 use crate::error::{DecodeError, EncodeError};
 use crate::header::{BgpHeader, MessageType};
-use crate::nlri::{Ipv4NlriEntry, Ipv4Prefix};
+use crate::nlri::Ipv4NlriEntry;
 use crate::{Afi, Safi};
 use bytes::{Buf, BufMut, Bytes};
 /// How IPv4 unicast NLRI should be encoded in an outbound UPDATE.
@@ -358,8 +358,8 @@ impl UpdateMessage {
     ///
     /// # Errors
     ///
-    /// Returns [`EncodeError`] if any structured path attribute contains a
-    /// value that cannot be represented on the wire.
+    /// Returns [`EncodeError`] if any structured path attribute or NLRI prefix
+    /// contains a value that cannot be represented on the wire.
     pub fn try_build(
         announced: &[Ipv4NlriEntry],
         withdrawn: &[Ipv4NlriEntry],
@@ -394,12 +394,7 @@ impl UpdateMessage {
     ) -> Result<Self, EncodeError> {
         let mut withdrawn_buf = Vec::new();
         if matches!(ipv4_unicast_mode, Ipv4UnicastMode::Body) {
-            if add_path {
-                crate::nlri::encode_nlri_addpath(withdrawn, &mut withdrawn_buf);
-            } else {
-                let prefixes: Vec<Ipv4Prefix> = withdrawn.iter().map(|e| e.prefix).collect();
-                crate::nlri::encode_nlri(&prefixes, &mut withdrawn_buf);
-            }
+            crate::nlri::try_encode_ipv4_entries(withdrawn, add_path, &mut withdrawn_buf)?;
         }
         let mut attrs_buf = Vec::new();
         crate::attribute::encode_path_attributes_iter(
@@ -410,12 +405,7 @@ impl UpdateMessage {
         )?;
         let mut nlri_buf = Vec::new();
         if matches!(ipv4_unicast_mode, Ipv4UnicastMode::Body) {
-            if add_path {
-                crate::nlri::encode_nlri_addpath(announced, &mut nlri_buf);
-            } else {
-                let prefixes: Vec<Ipv4Prefix> = announced.iter().map(|e| e.prefix).collect();
-                crate::nlri::encode_nlri(&prefixes, &mut nlri_buf);
-            }
+            crate::nlri::try_encode_ipv4_entries(announced, add_path, &mut nlri_buf)?;
         }
         Ok(Self {
             withdrawn_routes: Bytes::from(withdrawn_buf),
@@ -438,7 +428,7 @@ impl UpdateMessage {
 mod tests {
     use super::*;
     use crate::constants::MAX_MESSAGE_LEN;
-    use crate::{NlriEntry, Prefix};
+    use crate::{Ipv4Prefix, NlriEntry, Prefix};
     use bytes::BytesMut;
     #[test]
     fn decode_minimal_update() {
