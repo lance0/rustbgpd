@@ -440,7 +440,7 @@ impl AcceptedConfigSnapshot {
         prior: &Self,
         live_bindings: &rustbgpd_policy::datasets::DatasetBindings,
     ) -> Result<Self, String> {
-        Self::load_captured(path, Some(prior), Some(live_bindings), || {})
+        Self::load_captured(path, Some(prior), Some(live_bindings), || {}, || {})
     }
 
     fn load_with_hook(
@@ -452,6 +452,7 @@ impl AcceptedConfigSnapshot {
             path,
             prior,
             prior.map(|snapshot| &snapshot.config.policy.dataset_bindings),
+            || {},
             after_capture,
         )
     }
@@ -460,24 +461,39 @@ impl AcceptedConfigSnapshot {
         path: &Path,
         prior: Option<&Self>,
         live_bindings: Option<&rustbgpd_policy::datasets::DatasetBindings>,
+        after_read: impl FnOnce(),
         after_capture: impl FnOnce(),
     ) -> Result<Self, String> {
-        // Stat the open file before reading it, so the mtime describes these
-        // bytes even if the operator saves again (in place or by rename)
-        // while the load or the reload that follows is still running.
+        // Check the same open file on both sides of the read. A valid TOML
+        // prefix can omit neighbors while an in-place save is in progress.
         let (bytes, read_mtime, source_file_target) = super::open_config_file(path)
             .and_then(|(mut file, target)| {
-                let mtime = file
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+                let before = file.metadata()?;
+                let modified = before.modified()?;
                 let mut bytes = Vec::new();
                 rustbgpd_api::credential_file::read_bounded(
                     &mut file,
                     super::MAX_CONFIG_FILE_BYTES,
                     &mut bytes,
                 )?;
+                after_read();
+                let after = file.metadata()?;
+                let changed = before.len() != after.len()
+                    || after.len() != bytes.len() as u64
+                    || modified != after.modified()?;
+                #[cfg(unix)]
+                let changed = {
+                    use std::os::unix::fs::MetadataExt as _;
+                    changed
+                        || before.ctime() != after.ctime()
+                        || before.ctime_nsec() != after.ctime_nsec()
+                };
+                if changed {
+                    return Err(std::io::Error::other(
+                        "changed while reading; retry the reload",
+                    ));
+                }
+                let mtime = modified.duration_since(std::time::UNIX_EPOCH).ok();
                 Ok((bytes, mtime, target))
             })
             .map_err(|error| format!("error: failed to read {}: {error}", path.display()))?;
@@ -1486,6 +1502,31 @@ log_format = "json"
             after.manifest.datasets[0].sha256
         );
         assert_ne!(before.source_sha256, after.source_sha256);
+    }
+
+    #[test]
+    fn config_changed_during_read_rejects_a_valid_prefix() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let prior = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        let result = AcceptedConfigSnapshot::load_captured(
+            &path,
+            Some(&prior),
+            Some(&prior.config.policy.dataset_bindings),
+            || {
+                let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+                writeln!(file, "\n# rest of save").unwrap();
+            },
+            || {},
+        );
+        let error = result.err().expect("must not accept an incomplete save");
+        assert!(
+            error.contains("changed while reading; retry the reload"),
+            "{error}"
+        );
+        AcceptedConfigSnapshot::load(&path, Some(&prior)).expect("complete save loads");
     }
 
     #[test]
