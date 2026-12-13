@@ -18,18 +18,25 @@ pub const MAX_IFNAME_LEN: usize = 15;
 /// Maximum configured owner token length for ADR-0091 v1.
 pub const MAX_OWNER_TOKEN_LEN: usize = 63;
 
+/// Whether `byte` is whitespace under Linux's `isspace()` in `lib/ctype.c`
+/// (`dev_valid_name` checks raw bytes, not Unicode scalar values).
+pub(crate) const fn is_linux_ifname_space(byte: u8) -> bool {
+    matches!(byte, 0x09..=0x0d | 0x20 | 0xa0)
+}
+
 /// Validate an existing Linux kernel interface name against Linux
-/// `dev_valid_name` rules: non-empty, at most [`MAX_IFNAME_LEN`] (15) bytes,
-/// no `/`, `:`, NUL, or whitespace, and not `.` or `..`.
+/// `dev_valid_name` byte rules: non-empty, at most [`MAX_IFNAME_LEN`] (15)
+/// bytes, no `/`, `:`, NUL, or Linux `isspace` bytes (`0x09..=0x0d`, `0x20`,
+/// `0xa0`), and not `.` or `..`.
 ///
 /// This is intentionally looser than the managed-netdev charset so operators
-/// can bind existing bridges, VRFs, or VXLAN devices that use other characters
+/// can bind existing bridges, VRFs, or VXLAN devices that use other bytes
 /// Linux permits.
 ///
 /// # Errors
 /// Returns a static explanation when `name` can never match a Linux netdev.
 pub fn validate_kernel_ifname(name: &str) -> Result<(), &'static str> {
-    if name.trim().is_empty() {
+    if name.is_empty() {
         return Err("must not be empty");
     }
     if name.len() > MAX_IFNAME_LEN {
@@ -39,10 +46,10 @@ pub fn validate_kernel_ifname(name: &str) -> Result<(), &'static str> {
         return Err("must not be '.' or '..'");
     }
     if name
-        .chars()
-        .any(|c| c == '/' || c == ':' || c == '\0' || c.is_whitespace())
+        .bytes()
+        .any(|b| b == b'/' || b == b':' || b == 0 || is_linux_ifname_space(b))
     {
-        return Err("must not contain '/', ':', NUL, or whitespace");
+        return Err("must not contain '/', ':', NUL, or Linux whitespace bytes");
     }
     Ok(())
 }

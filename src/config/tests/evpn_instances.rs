@@ -139,6 +139,7 @@ fn evpn_instance_rejects_invalid_kernel_bridge_names() {
         "br:100",
         "br 100",
         "br100 ",
+        "brà1",
         ".",
         "..",
     ] {
@@ -162,7 +163,7 @@ bridge = {bad:?}
 
 #[test]
 fn evpn_instance_accepts_non_managed_charset_bridge_names() {
-    for ok in ["br+100", "br@100", "0123456789abcde"] {
+    for ok in ["br+100", "br@100", "0123456789abcde", "br\u{2003}1"] {
         let toml = evpn_toml_with(&format!(
             r#"
 [[evpn_instances]]
@@ -170,7 +171,7 @@ vni = 200
 rd = "10.0.0.100:200"
 route_targets = ["65000:200"]
 local_vtep_ip = "10.0.0.100"
-bridge = {ok:?}
+bridge = "{ok}"
 "#
         ));
         let config = parse(&toml).unwrap_or_else(|e| panic!("expected {ok:?} to parse: {e}"));

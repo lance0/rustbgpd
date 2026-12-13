@@ -307,6 +307,8 @@ fn gnmi_dialout_invalid_address_rejected() {
         "192.0.2.10:notaport",
         "",
         "2001:db8::10:57400",
+        "[2001:db8::gg]:57400",
+        "[fe80::1%]:57400",
         "127.0.0.1: 57400",
         "col lector:57400",
         " 127.0.0.1:57400",
@@ -330,6 +332,7 @@ fn gnmi_dialout_invalid_address_rejected() {
 fn gnmi_dialout_bracketed_ipv6_and_hostname_accepted() {
     for (addr, expected) in [
         ("[2001:db8::10]:57400", "http://[2001:db8::10]:57400"),
+        ("[fe80::1%eth0]:57400", "http://[fe80::1%eth0]:57400"),
         (
             "collector.example.com:57400",
             "http://collector.example.com:57400",

@@ -270,8 +270,29 @@ pub fn validate_target_endpoint(address: &str, tls: bool) -> Result<String, Stri
     let Some(authority) = uri.authority() else {
         return Err(format!("address {address:?} must be host:port"));
     };
-    if authority.as_str() != address || authority.host().is_empty() {
+    let host = authority.host();
+    if authority.as_str() != address || host.is_empty() {
         return Err(format!("address {address:?} must be host:port"));
+    }
+    if let Some(inner) = host.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        // `http::Uri` only checks bracket pairing, so validate the IPv6 literal
+        // explicitly. A raw `%zone` suffix (e.g. `[fe80::1%eth0]`) dials via
+        // `hyper-util`'s `GaiResolver` (`getaddrinfo`), so accept a non-empty
+        // zone after a single `%` and validate the IPv6 address before it.
+        let addr_part = match inner.split_once('%') {
+            Some((addr, zone)) if !zone.is_empty() && !zone.contains('%') => addr,
+            Some(_) => {
+                return Err(format!(
+                    "address {address:?}: IPv6 zone identifier must be non-empty"
+                ));
+            }
+            None => inner,
+        };
+        if addr_part.parse::<std::net::Ipv6Addr>().is_err() {
+            return Err(format!(
+                "address {address:?}: bracketed host {host:?} is not a valid IPv6 address"
+            ));
+        }
     }
     let Some(port) = authority.port_u16() else {
         return Err(format!("address {address:?} must include a valid port"));
@@ -1739,5 +1760,33 @@ mod tests {
         tls12_provider.kx_groups = vec![aws_lc_rs::kx_group::X25519];
         let (version, _group, _kind) = connect_to(Arc::new(tls12_provider), TLS12).await;
         assert_eq!(version, Some(ProtocolVersion::TLSv1_2));
+    }
+
+    #[test]
+    fn validate_target_endpoint_checks_bracketed_ipv6_and_zone() {
+        for bad in [
+            "[2001:db8::gg]:57400",
+            "[not-an-ip]:57400",
+            "[fe80::1%]:57400",
+            "[fe80::1%eth0%1]:57400",
+            "[2001:db8::gg%eth0]:57400",
+        ] {
+            assert!(
+                validate_target_endpoint(bad, false).is_err(),
+                "expected {bad:?} to be rejected"
+            );
+        }
+        assert_eq!(
+            validate_target_endpoint("[2001:db8::10]:57400", false).unwrap(),
+            "http://[2001:db8::10]:57400"
+        );
+        assert_eq!(
+            validate_target_endpoint("[fe80::1%eth0]:57400", false).unwrap(),
+            "http://[fe80::1%eth0]:57400"
+        );
+        assert_eq!(
+            validate_target_endpoint("[fe80::1%3]:57400", true).unwrap(),
+            "https://[fe80::1%3]:57400"
+        );
     }
 }
