@@ -462,6 +462,26 @@ async fn retained_member_that_never_returns_is_deleted_after_both_retentions() {
     rib_task.abort();
 }
 
+/// A member whose own routes are the last thing to lapse is deleted by the
+/// retention check that finds them gone, with no hold of ours left to wait
+/// for. Red proof: clearing the check time before the deletion leaves the
+/// member retained, and its slot used, until it reconnects.
+#[tokio::test(start_paused = true)]
+async fn retained_member_is_deleted_when_its_own_routes_lapse_last() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let peer = retained_member(&mut mgr, &rib_tx, THEIRS).await;
+
+    tokio::time::sleep(Duration::from_secs(121)).await;
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 0);
+    settle(&mut mgr).await;
+
+    assert!(mgr.retained_dynamic.is_empty());
+    assert_eq!(mgr.dynamic_peer_count, 0, "its slot is free");
+    loc_rib_count(&rib_tx).await;
+    assert!(!peer.is_live(), "its identity is released");
+    rib_task.abort();
+}
+
 /// LAN-2741's shape through the real path: an ORF-gated GR helper goes idle
 /// with nothing retained on our side, and reconnects. The helper may still
 /// hold our routes stale and drops them at our End-of-RIB, so the

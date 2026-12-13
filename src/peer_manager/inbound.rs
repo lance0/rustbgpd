@@ -206,10 +206,11 @@ impl PeerManager {
 impl PeerManager {
     /// Whether a dynamic member's Established session may accept an RFC 4724
     /// §4.2 graceful-restart reconnect. Static and interface-only neighbors
-    /// are always admitted here (their admission gates run separately). A
-    /// dynamic member must still be selected by its accepting range, with a
-    /// matching peer group, remote AS, eBGP mode, and listener auth/TTL
-    /// settings, outside a staged config transaction.
+    /// are always admitted here (their admission gates run separately). The
+    /// new session starts from the member's running settings, so its range
+    /// must still select it and a fresh accept must resolve to those
+    /// settings, outside a staged config transaction. Otherwise the old
+    /// session ends on its own and the next accept takes the current ones.
     fn dynamic_takeover_admitted(
         &self,
         peer_key: &PeerKey,
@@ -224,44 +225,72 @@ impl PeerManager {
         if self.config_snapshot_staged {
             return false;
         }
-        let Some(accepted) = managed.accepted_dynamic_range.as_ref() else {
-            return false;
-        };
         let Some(range) = self.match_dynamic_range(peer_key.address) else {
             return false;
         };
-        if range.accepted_attribution() != *accepted {
-            return false;
-        }
-        if range.remote_asn != 0 && range.remote_asn != managed.remote_asn {
+        if managed.accepted_dynamic_range.as_ref() != Some(&range.accepted_attribution())
+            || (range.remote_asn != 0 && range.remote_asn != managed.remote_asn)
+            || managed.tcp_ao_protected != range.tcp_ao.is_some()
+            || tcp_ao_protected.is_some_and(|protected| protected != managed.tcp_ao_protected)
+        {
             return false;
         }
         let Some(group) = self.current_config.peer_groups.get(&range.peer_group) else {
             return false;
         };
-        let ebgp_only = group.route_server_client == Some(true)
-            || group.role.is_some()
-            || group.next_hop_ownership.is_some()
-            || group.remove_private_as.is_some();
-        if ebgp_only && managed.remote_asn == self.local_asn {
+        let Ok(resolved) = self.current_config.resolve_dynamic_neighbor(
+            peer_key.address,
+            range.remote_asn,
+            &managed.description,
+            group,
+            &range.peer_group,
+            managed.rfc8212_external,
+        ) else {
+            return false;
+        };
+        let running = &managed.transport_config;
+        let mut fresh =
+            self.build_transport_config(&Self::peer_manager_config_from_resolved(resolved, false));
+        if fresh.peer.remote_asn_external && managed.remote_asn == self.local_asn {
             return false;
         }
-        if managed.tcp_ao_protected != range.tcp_ao.is_some() {
-            return false;
+        // Learned from the OPEN, or installed beside the group's settings.
+        fresh.peer.remote_asn = running.peer.remote_asn;
+        fresh.peer.remote_asn_external = running.peer.remote_asn_external;
+        fresh
+            .accepted_dynamic_range
+            .clone_from(&running.accepted_dynamic_range);
+        fresh
+            .dampening_admission
+            .clone_from(&running.dampening_admission);
+        fresh.tcp_ao.clone_from(&running.tcp_ao);
+        fresh
+            .local_forwarding_state
+            .clone_from(&running.local_forwarding_state);
+        fresh == *running
+    }
+
+    /// Take one ADR-0120 accept token for a source a dynamic range matched,
+    /// before any session is spawned for it. `false` when it is over its
+    /// rate and the connection is dropped.
+    fn admit_dynamic_accept(&mut self, peer_ip: std::net::IpAddr) -> bool {
+        let Some(admission) = self.inbound_admission.as_mut() else {
+            return true;
+        };
+        if admission.admit(peer_ip) {
+            return true;
         }
-        if let Some(protected) = tcp_ao_protected
-            && protected != managed.tcp_ao_protected
-        {
-            return false;
+        let suppressed = admission.should_log();
+        self.metrics
+            .record_inbound_connection_drop(InboundConnectionDropReason::RateLimited);
+        if let Some(suppressed) = suppressed {
+            warn!(
+                peer = %peer_ip,
+                suppressed,
+                "inbound accept rate exceeded for source aggregate, dropping connection"
+            );
         }
-        if managed.transport_config.md5_password != group.md5_password.clone().map(Into::into) {
-            return false;
-        }
-        let group_ttl_hops = group
-            .ttl_security
-            .unwrap_or(false)
-            .then(|| group.ttl_security_hops.unwrap_or(std::num::NonZeroU8::MIN));
-        managed.transport_config.ttl_security_hops == group_ttl_hops
+        false
     }
 
     pub(super) async fn accept_inbound(
@@ -521,20 +550,7 @@ impl PeerManager {
             // unconfigured-source classification but before any
             // session-spawn work. Static neighbors never reach this
             // arm, so a flapping configured peer is exempt by path.
-            if self.match_dynamic_range(peer_ip).is_some()
-                && let Some(admission) = self.inbound_admission.as_mut()
-                && !admission.admit(peer_ip)
-            {
-                let suppressed = admission.should_log();
-                self.metrics
-                    .record_inbound_connection_drop(InboundConnectionDropReason::RateLimited);
-                if let Some(suppressed) = suppressed {
-                    warn!(
-                        peer = %peer_ip,
-                        suppressed,
-                        "inbound accept rate exceeded for source aggregate, dropping connection"
-                    );
-                }
+            if self.match_dynamic_range(peer_ip).is_some() && !self.admit_dynamic_accept(peer_ip) {
                 return;
             }
             // Check dynamic peer limit; a retained identity already counts,
@@ -1026,7 +1042,13 @@ impl PeerManager {
                 // RFC 4724 §4.2: a restarting peer may reconnect before this
                 // side sees the old connection fail. The candidate reads the
                 // OPEN off this actor; its verdict decides whether the old
-                // session is closed as a graceful-restart loss.
+                // session is closed as a graceful-restart loss. For a dynamic
+                // member this is another dynamic accept.
+                if self.peers.get(&peer_key).is_some_and(|m| m.is_dynamic)
+                    && !self.admit_dynamic_accept(peer_ip)
+                {
+                    return;
+                }
                 info!(peer = %peer_addr, "inbound connection for established graceful-restart peer, reading its OPEN");
                 self.spawn_pending_inbound(
                     peer_key.clone(),
@@ -1111,7 +1133,7 @@ impl PeerManager {
     ) {
         let peer_addr = peer_key.address;
         let Some((primary_state, primary_notification_failures)) = self
-            .resolve_by_primary_state(&peer_key, peer_asn, graceful_restart)
+            .resolve_by_primary_state(&peer_key, graceful_restart)
             .await
         else {
             return;
@@ -1192,15 +1214,11 @@ impl PeerManager {
     fn can_take_over_established_primary(
         &self,
         peer_key: &PeerKey,
-        peer_asn: u32,
         graceful_restart: bool,
         primary: Option<&PeerSessionState>,
     ) -> bool {
         graceful_restart
             && primary.is_some_and(graceful_restart_negotiated)
-            && primary
-                .and_then(|state| state.peer_asn)
-                .is_none_or(|asn| asn == peer_asn)
             && self.peers.get(peer_key).is_some_and(|m| m.enabled)
             && self.dynamic_takeover_admitted(peer_key, None)
             && !self.bfd_withholding(&peer_key.address)
@@ -1213,7 +1231,6 @@ impl PeerManager {
     async fn resolve_by_primary_state(
         &mut self,
         peer_key: &PeerKey,
-        peer_asn: u32,
         graceful_restart: bool,
     ) -> Option<(SessionState, u32)> {
         let peer_addr = peer_key.address;
@@ -1283,7 +1300,6 @@ impl PeerManager {
             SessionState::Established
                 if self.can_take_over_established_primary(
                     peer_key,
-                    peer_asn,
                     graceful_restart,
                     primary.as_ref(),
                 ) =>
