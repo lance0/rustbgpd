@@ -801,6 +801,10 @@ provenance, not kernel-enforced exclusivity).
 
 ### Operational checks
 
+Replace the config atomically (write a temporary file, then rename it), or
+wait for the save to finish before reloading. The daemon rejects changes it
+detects during the read, but a paused writer can leave valid, incomplete TOML.
+
 ```sh
 systemctl status rustbgpd            # is it running?
 journalctl -u rustbgpd -f            # follow logs
@@ -1801,7 +1805,7 @@ processes is unsupported even when their configuration files differ.
 | `<absolute lexical config path>.commit-confirm-locator.json` | Confidential paths/digests and sole v3 pending boot authority; no raw TOML. Published last and checked before candidate contents. | Until durable unlink and parent sync make the transaction terminal |
 | `config-history/*` | Last 20 owner-private v2/v3 JSON rows for `rbgp config history`; newest is index 0. V2 retains secret-bearing TOML up to 10 MiB; larger accepted snapshots receive at-most-64-KiB metadata-only v3 rows without payloads or source rosters. V3 is permanently rollback-ineligible and independent of commit-confirm recovery. Retired TOML files are ignored and retained. V2 records hash but do not archive external sources and are rollback-eligible only when live sources exactly reproduce recorded provenance. | Yes |
 | `fib-owned.json` | FIB ownership receipt — which kernel routes the daemon installed (ADR-0061). Used to drain orphan installs on next start. | Yes |
-| `fib-owned.json.stale` | Evidence set aside from a FIB ownership receipt at startup. An unsupported (newer) version or a payload shape that contradicts its version renames the receipt here, and the daemon starts owning nothing. A changed `[[fib_tables]]` signature copies the receipt here instead and keeps the live `fib-owned.json`, so unchanged tables keep their owned routes. Diagnostic only; never read back. | Yes; replaced by the next one |
+| `fib-owned.json.stale` | At startup the daemon tries to rename an unreadable, malformed or unsupported FIB receipt here and starts owning nothing. For a changed `[[fib_tables]]` signature it copies the receipt here and keeps the live `fib-owned.json`, so unchanged tables keep their owned routes. Diagnostic only; never read back. | Yes; replaced by the next one |
 | `blackhole-owned.json` | Exact BLACKHOLE prefix authority. Mode `0600`; adoption and deletion require this receipt plus the kernel marker. | Yes |
 | `events.db`, `events.db-wal`, `events.db-shm`, `events.last_id`, `events.db.stale*` | Left behind by the removed durable event history. Current releases never open them; delete them after upgrading. Settle any pending commit-confirm with the previous release first (`rbgp config confirm` or `rbgp config abort`): a retained prior that still holds `[event_history]` stops the upgraded daemon at startup with "v3 commit-confirm boot authority is invalid or unavailable". To recover, reinstall the previous release and start it (its boot recovery restores the prior and ends the transaction), remove the section, then upgrade again. | Not used |
 | `crash/panic-*.toml` | Panic reports (message, location, thread, binary version, timestamp; never environment or arguments), written through a temporary file and renamed into place. Write-only; the newest 10 are kept, and `rbgp doctor` includes them in support bundles. An interrupted write can leave a `panic-*.toml.tmp` file, which retention and `rbgp doctor` ignore. | Yes |

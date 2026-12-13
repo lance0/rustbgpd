@@ -12238,6 +12238,9 @@ impl RibManager {
     ) -> HashSet<Prefix> {
         use std::cmp::Ordering;
 
+        if self.validation_walk.is_some() {
+            return self.recompute_best(affected);
+        }
         self.record_selection_input_changes(affected);
         let partial = self.unicast_release_partial();
         // Some(true): install the challenger directly (case 5).
@@ -12326,6 +12329,9 @@ impl RibManager {
         &mut self,
         affected: &HashSet<Prefix>,
     ) -> HashSet<Prefix> {
+        if self.validation_walk.is_some() {
+            return self.recompute_best(affected);
+        }
         self.record_selection_input_changes(affected);
         let partial = self.unicast_release_partial();
         let needs_full: HashSet<Prefix> = affected
@@ -12389,6 +12395,9 @@ impl RibManager {
         for prefix in affected {
             if RECORD_CANDIDATES {
                 self.loc_rib.record_registration_candidate_change(*prefix);
+            }
+            if self.validation_walk.is_some() {
+                self.refresh_validation_prefix(prefix);
             }
             let previous_best = self.loc_rib.get(prefix).map(BestSource::of);
             // Inner scope: `candidates` borrows the Adj-RIB-Ins and must be
