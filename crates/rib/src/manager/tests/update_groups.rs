@@ -6118,6 +6118,26 @@ async fn strict_next_hop_export_chain_disqualifies_grouping() {
     );
     assert_eq!(query_update_group(&tx, plain_b).await, group_a);
 
+    // Same set, two inputs. A source file containing a peer read in
+    // another policy does not disqualify the next-hop-only clients.
+    let addresses = "prefix-set clients { 10.0.0.0/8 le 32 }
+        policy by-peer { term t { if peer.address in clients { reject } } }
+        policy by-hop { term t { if route.next-hop in clients { reject } } }";
+    let mut by_hop = None;
+    for (last, name) in [(4, "by-peer"), (5, "by-hop"), (6, "by-hop")] {
+        let peer = peer_v4(Ipv4Addr::new(10, 0, 2, last));
+        let mut spec = PeerUpSpec::ibgp(peer);
+        spec.export_policy = Some(rpol_chain(addresses, name));
+        let _rx = peer_up(&tx, spec).await;
+        let group = query_update_group(&tx, peer).await;
+        if name == "by-peer" {
+            assert_eq!(group, "policy_peer_context");
+        } else {
+            assert!(group.starts_with("group:"), "{group}");
+            assert_eq!(&group, by_hop.get_or_insert_with(|| group.clone()));
+        }
+    }
+
     drop(tx);
     handle.await.unwrap();
 }

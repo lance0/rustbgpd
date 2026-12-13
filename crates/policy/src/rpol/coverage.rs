@@ -692,7 +692,7 @@ fn negated_optional(
             Some((noun, from, written))
         }
         Expr::In { field, .. } => match resolve_field(field) {
-            Ok(resolved @ Field::PathScalar(_)) => {
+            Ok(resolved @ (Field::PathScalar(_) | Field::NextHop | Field::PeerAddress)) => {
                 Some(("membership test", resolved, field.render()))
             }
             _ => None,

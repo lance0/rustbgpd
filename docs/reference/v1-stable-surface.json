@@ -628,6 +628,7 @@
       {"construct": "ast.test.with.without.prepend", "classification": "v1", "reason": "`with without prepend`"},
       {"construct": "ir.guard.true", "classification": "outside_v1", "reason": "internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed"},
       {"construct": "ir.guard.prefix-in-set", "classification": "outside_v1", "reason": "internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed"},
+      {"construct": "ir.guard.address-in-set", "classification": "outside_v1", "reason": "internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed"},
       {"construct": "ir.guard.prefix-eq", "classification": "outside_v1", "reason": "internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed"},
       {"construct": "ir.guard.prefix-ne", "classification": "outside_v1", "reason": "internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed"},
       {"construct": "ir.guard.community-contains", "classification": "outside_v1", "reason": "internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed"},

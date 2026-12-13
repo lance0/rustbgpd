@@ -1309,6 +1309,11 @@ pub(crate) fn render_expr(expr: &MatchExpr, tables: &CompiledChain) -> String {
 fn render_prec(expr: &MatchExpr, tables: &CompiledChain, min_binding: u8) -> String {
     let rendered = match expr {
         MatchExpr::True => "true".to_string(),
+        MatchExpr::AddressInSet(field, id) => format!(
+            "{} in {}",
+            field.as_str(),
+            set_label(&tables.prefix_set_names, id.0, "prefix-set")
+        ),
         MatchExpr::PrefixInSet(id) => format!(
             "route.prefix in {}",
             set_label(&tables.prefix_set_names, id.0, "prefix-set")
@@ -1501,6 +1506,7 @@ fn render_prec(expr: &MatchExpr, tables: &CompiledChain, min_binding: u8) -> Str
             let name = dataset_label(tables, *id);
             match probe {
                 crate::ir::DatasetProbe::Prefix => format!("route.prefix in {name}"),
+                crate::ir::DatasetProbe::Address(field) => format!("{} in {name}", field.as_str()),
                 crate::ir::DatasetProbe::AsPath(field) => format!("{} in {name}", field.as_str()),
                 crate::ir::DatasetProbe::OriginAs => format!("route.origin-as in {name}"),
                 crate::ir::DatasetProbe::PeerAs => format!("peer.asn in {name}"),
@@ -1616,8 +1622,21 @@ fn guard_note(
     pinned: &crate::eval::PinnedDatasets,
     ctx: &RouteContext<'_>,
 ) -> String {
-    use crate::ir::{AsPathField, DatasetProbe, OptionalField, ValueExpr, ValueField};
+    use crate::ir::{
+        AddressField, AsPathField, DatasetProbe, OptionalField, ValueExpr, ValueField,
+    };
     let mut note = String::new();
+    for field in [AddressField::NextHop, AddressField::Peer] {
+        if expr.any_node(&|node| matches!(node,
+            MatchExpr::AddressInSet(f, _) | MatchExpr::InDataset { probe: DatasetProbe::Address(f), .. } if *f == field
+        )) {
+            let _ = write!(note, " [{}=", field.as_str());
+            match field.read(ctx) {
+                Some(value) => { let _ = write!(note, "{value}]"); }
+                None => note.push_str("absent]"),
+            }
+        }
+    }
     for field in [AsPathField::First, AsPathField::UniqueLen] {
         let reads = |value: &ValueExpr| {
             value.any_node(
