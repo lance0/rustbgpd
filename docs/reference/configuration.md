@@ -5450,7 +5450,9 @@ recovery uses the persisted owned-state file, an unchanged signature for the
 row's `[[fib_tables]]` entry, and an exact live-kernel value match; if any of
 those checks fail, the row stays foreign. A state file with an unsupported
 (newer) version, or whose payload shape contradicts its version, is renamed to
-`fib-owned.json.stale` and nothing is owned. A changed table signature only
+`fib-owned.json.stale` and nothing is owned. If rustbgpd cannot read or parse
+a regular receipt file, it also tries to set the file aside under that name
+and starts with no owned routes. A changed table signature only
 drops that table's rows: the file is copied to `fib-owned.json.stale` as
 evidence and unchanged tables keep their owned routes. Each reconcile pass records the
 routes it is about to install or replace before it sends them to the

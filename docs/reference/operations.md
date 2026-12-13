@@ -3653,9 +3653,10 @@ rustbgpd preserves the row instead of overwriting or deleting it. After an
 ungraceful restart, rustbgpd only recovers rows that also appear in
 `<runtime_state_dir>/fib-owned.json`, belong to a table whose
 `[[fib_tables]]` signature is unchanged, and still have the exact kernel
-next-hop value the previous instance owned. An owned-state file with an
-unsupported (newer) version, or a payload whose shape contradicts its version,
-is renamed to `fib-owned.json.stale` and the daemon starts owning nothing. A
+next-hop value the previous instance owned. A regular owned-state file that
+cannot be read or parsed, has an unsupported (newer) version, or has a payload
+whose shape contradicts its version is renamed to `fib-owned.json.stale` and
+the daemon starts owning nothing. A
 changed `[[fib_tables]]` signature is handled per table: the receipt is copied
 (not renamed) to `fib-owned.json.stale`, only the changed table's rows drop
 out of ownership, and unchanged tables keep their owned routes. Rows of a
