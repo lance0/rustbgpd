@@ -3401,7 +3401,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             &mut self.dataplane,
                             &self.state.l3_owned,
                             op,
-                            l3_live.as_ref(),
+                            l3_live
+                                .as_ref()
+                                .expect("L3 apply requires the ownership census"),
                         )
                         .await
                         {
@@ -11293,9 +11295,6 @@ where
     }
 }
 
-/// ADR-0090 L3 all-active coordinator. Mirrors the L2 FDB-NHG
-/// ordering, but uses the L3 NHID tag ranges and a direct L3VXLAN
-/// FDB row keyed by ifindex rather than VNI/link-cache lookup.
 /// Apply a first Type 5 route install without replace semantics. An
 /// existing route is looked up once and either claimed (ours), withheld
 /// (another writer's), or retried if it disappeared before the read.
@@ -11303,15 +11302,21 @@ async fn apply_first_l3_route<D: Dataplane>(
     dataplane: &mut D,
     owned: &crate::l3_diff::L3OwnedState,
     op: &DataplaneOp,
-    live: Option<&crate::l3_adoption::L3AdoptionDump>,
+    live: &crate::l3_adoption::L3AdoptionDump,
 ) -> Result<Option<L3NhgApplyOutcome>, crate::error::DataplaneError> {
-    let (table_id, prefix) = match op {
+    let (vrf_id, table_id, prefix) = match op {
         DataplaneOp::AddRemoteIpRoute {
-            table_id, prefix, ..
+            vrf_id,
+            table_id,
+            prefix,
+            ..
         }
         | DataplaneOp::AddRemoteIpRouteEcmp {
-            table_id, prefix, ..
-        } => (*table_id, *prefix),
+            vrf_id,
+            table_id,
+            prefix,
+            ..
+        } => (*vrf_id, *table_id, *prefix),
         _ => return Ok(None),
     };
     if owned
@@ -11325,19 +11330,9 @@ async fn apply_first_l3_route<D: Dataplane>(
         if dataplane.add_missing_ip_route(op).await? {
             return Ok(Some(L3NhgApplyOutcome::Applied));
         }
-        let Some(live) = live else {
-            return Err(crate::error::DataplaneError::Other(
-                "L3 route exists but the ownership census is unavailable".to_owned(),
-            ));
-        };
         let mut found = crate::l3_adoption::L3AdoptionDump::default();
         found.vrf_ifindexes.clone_from(&live.vrf_ifindexes);
         let row = crate::l3_adoption::L3RowKey::Route((table_id, prefix));
-        let vrf_id = match op {
-            DataplaneOp::AddRemoteIpRoute { vrf_id, .. }
-            | DataplaneOp::AddRemoteIpRouteEcmp { vrf_id, .. } => *vrf_id,
-            _ => unreachable!(),
-        };
         let _ = dataplane.lookup_l3_row(vrf_id, row, &mut found).await?;
         if found.routes.contains_key(&(vrf_id, prefix)) {
             dataplane.apply(op).await?;
@@ -11354,6 +11349,9 @@ async fn apply_first_l3_route<D: Dataplane>(
     ))
 }
 
+/// ADR-0090 L3 all-active coordinator. Mirrors the L2 FDB-NHG
+/// ordering, but uses the L3 NHID tag ranges and a direct L3VXLAN
+/// FDB row keyed by ifindex rather than VNI/link-cache lookup.
 async fn apply_l3_nhg_op<D>(
     dataplane: &mut D,
     state: &mut ActorState,
@@ -15100,7 +15098,7 @@ mod l3_delete_bookkeeping_tests {
             &mut f.actor.dataplane,
             &f.actor.state.l3_owned,
             &first_route_op(prefix),
-            Some(&live),
+            &live,
         )
         .await
         .unwrap();
@@ -15130,7 +15128,7 @@ mod l3_delete_bookkeeping_tests {
             &mut f.actor.dataplane,
             &f.actor.state.l3_owned,
             &first_route_op(prefix),
-            Some(&live),
+            &live,
         )
         .await
         .unwrap();
@@ -15159,7 +15157,7 @@ mod l3_delete_bookkeeping_tests {
                     &mut f.actor.dataplane,
                     &f.actor.state.l3_owned,
                     &first_route_op(prefix),
-                    Some(&live),
+                    &live,
                 )
                 .await
                 .unwrap();

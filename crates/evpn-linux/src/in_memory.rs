@@ -192,6 +192,9 @@ struct State {
     remove_l3_fdb_nhg_row_failures: u32,
     add_nexthop_group_failures: u32,
     omit_l3_fdb_in_next_dump: BTreeSet<(u32, MacAddress)>,
+    /// `(table_id, prefix)` routes hidden from the next adoption census
+    /// while remaining in the simulated kernel.
+    omit_l3_routes_in_next_census: BTreeSet<(u32, EvpnIpPrefixValue)>,
     /// Keys whose VXLAN `self` leg is stripped from the next `dump_snapshot`
     /// while leaving the bridge-master leg and real kernel row intact
     /// (models a Linux `AF_BRIDGE` full dump skipping a live VXLAN row).
@@ -399,6 +402,7 @@ impl InMemoryDataplane {
                 remove_l3_fdb_nhg_row_failures: 0,
                 add_nexthop_group_failures: 0,
                 omit_l3_fdb_in_next_dump: BTreeSet::new(),
+                omit_l3_routes_in_next_census: BTreeSet::new(),
                 omit_remote_self_in_next_dump: BTreeSet::new(),
                 omit_remote_self_persistent: BTreeSet::new(),
                 omit_remote_fdb_in_next_dump: BTreeSet::new(),
@@ -1904,6 +1908,15 @@ impl InMemoryDataplane {
         links.extend(state.kernel.bridge_ports.values().map(|port| port.ifindex));
         out.complete_link_ifindexes = Some(links);
         collect_l3_routes(&state, ip_vrfs, &mut out);
+        let omitted_routes = std::mem::take(&mut state.omit_l3_routes_in_next_census);
+        if !omitted_routes.is_empty() {
+            out.routes
+                .retain(|(_, prefix), _| !omitted_routes.iter().any(|(_, p)| p == prefix));
+            out.foreign_routes
+                .retain(|(_, prefix)| !omitted_routes.iter().any(|(_, p)| p == prefix));
+            out.prior_table_routes
+                .retain(|key, _| !omitted_routes.contains(key));
+        }
         for (&(ifindex, next_hop), row) in &state.l3_neighbors {
             let Some(vrf_id) = managed.get(&ifindex).copied() else {
                 continue;
@@ -3380,6 +3393,16 @@ impl InMemoryHandle {
     /// Omit `(l3vxlan_ifindex, router_mac)` from the next full L3 census dump
     /// while leaving the row intact in the simulated kernel (modelling a Linux
     /// `AF_BRIDGE` dump that silently skips a live row without `NLM_F_DUMP_INTR`).
+    /// Hide a route from the next adoption census while leaving the
+    /// simulated kernel row in place, like a full read that skipped it.
+    pub fn omit_l3_route_from_next_census(&self, table_id: u32, prefix: EvpnIpPrefixValue) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .omit_l3_routes_in_next_census
+            .insert((table_id, prefix));
+    }
+
     pub fn omit_l3_vxlan_fdb_in_next_dump(&self, l3vxlan_ifindex: u32, router_mac: MacAddress) {
         self.state
             .lock()

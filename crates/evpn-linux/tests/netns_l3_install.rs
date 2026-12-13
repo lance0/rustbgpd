@@ -2566,7 +2566,7 @@ async fn route_dump_skip_decision() {
 /// read hid but the kernel still has is not overwritten. Covers IPv4 and
 /// IPv6, one path and several paths.
 #[tokio::test]
-async fn linux_reconcile_actor_first_install_does_not_replace_hidden_routes() {
+async fn linux_exclusive_create_keeps_hidden_routes() {
     if !netns_gate() {
         eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged L3 test");
         return;
@@ -2575,10 +2575,7 @@ async fn linux_reconcile_actor_first_install_does_not_replace_hidden_routes() {
         let ns = NetnsFixture::create("first-exclusive");
         let mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0xdd]);
         setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, mac);
-        run_inner(
-            &ns,
-            "linux_reconcile_actor_first_install_does_not_replace_hidden_routes",
-        );
+        run_inner(&ns, "linux_exclusive_create_keeps_hidden_routes");
         return;
     }
     let vrf_id = IpVrfId::new(L3VNI).unwrap();

@@ -142,7 +142,8 @@ issue #187) so reviewers can distinguish real stability from flake masking.
   `svd_fdb_vni`, `flood_list`, `svd_flood_list`,
   `managed_bridge`, `managed_vxlan`, `managed_svd_vxlan`, `managed_vlan_upper`,
   `managed_ready`, `link_carrier`, `bond_lacp`, `auto_lacp_daemon`, `core_isolation`,
-  `core_isolation_daemon`, `fast_external_failover`, `ac_gate`, `nexthop_raw`,
+  `core_isolation_daemon`, `fast_external_failover`, `first_install_exclusive`,
+  `ac_gate`, `nexthop_raw`,
   `foreign_state_l2`, `foreign_state_l2_dst`, `foreign_state_nhid`, `ra_discovery`, and
   `interface_only_neighbors`. Nine further
   L3 selectors run only when the job's `vrf-available` probe loads the `vrf`
@@ -157,8 +158,8 @@ issue #187) so reviewers can distinguish real stability from flake masking.
 
 The job always publishes a stable `netns-selector-receipt` JSON artifact and a
 concise job summary. A selector is recorded only after its harness invocation
-succeeds. The finalizer requires all 45 selectors when VRF is available; when
-VRF is unavailable it requires the 36 unconditional selectors and records the
+succeeds. The finalizer requires all 46 selectors when VRF is available; when
+VRF is unavailable it requires the 37 unconditional selectors and records the
 nine L3 omissions with reason `vrf_unavailable`. Missing, duplicate, or
 unexpected required selectors fail the job.
 

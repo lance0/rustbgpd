@@ -11900,6 +11900,125 @@ async fn l3_suppressed_prefix_does_not_block_group_fdb_repair_after_group_readd(
     h.shutdown().await;
 }
 
+fn first_install_table(prefixes: &[(EvpnIpPrefixValue, IpAddr)]) -> RemoteIpPrefixTable {
+    let mut table = RemoteIpPrefixTable::new();
+    for (prefix, next_hop) in prefixes {
+        table.insert_resolved(
+            l3_vrf_id(),
+            RemoteIpPrefixEntry::single(*prefix, *next_hop, l3_vrf_id().as_u32(), l3_router_mac()),
+        );
+    }
+    table
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_install_actor_keeps_hidden_foreign_route() {
+    let p1 = l3_prefix();
+    let p2 = EvpnIpPrefixValue::V4(Ipv4Prefix::new(std::net::Ipv4Addr::new(203, 0, 113, 1), 32));
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    h.handle
+        .pre_load_l3_route(L3_TABLE_ID, p1, L3_IFINDEX, ipa("10.0.0.9"), false);
+    h.handle.omit_l3_route_from_next_census(L3_TABLE_ID, p1);
+    h.intent_tx
+        .send(l3_intent(
+            1,
+            l3_ip_vrfs(),
+            first_install_table(&[(p1, ipa("10.0.0.2")), (p2, ipa("10.0.0.2"))]),
+        ))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 1).await;
+    assert!(report.foreign_state_counters.replaces_blocked >= 1);
+    let routes = h.handle.l3_routes();
+    assert_eq!(
+        routes.get(&(L3_TABLE_ID, p1)).map(|row| row.next_hop),
+        Some(ipa("10.0.0.9")),
+        "hidden foreign route was replaced"
+    );
+    assert_eq!(
+        routes.get(&(L3_TABLE_ID, p2)).map(|row| row.next_hop),
+        Some(ipa("10.0.0.2")),
+        "the other prefix in the pass must install"
+    );
+
+    // Known foreign: first read shows it, the next skips it.
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    h.handle
+        .pre_load_l3_route(L3_TABLE_ID, p1, L3_IFINDEX, ipa("10.0.0.9"), false);
+    let table = first_install_table(&[(p1, ipa("10.0.0.2"))]);
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    h.handle.omit_l3_route_from_next_census(L3_TABLE_ID, p1);
+    h.intent_tx.send(l3_intent(2, l3_ip_vrfs(), table)).unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        h.handle
+            .l3_routes()
+            .get(&(L3_TABLE_ID, p1))
+            .map(|row| row.next_hop),
+        Some(ipa("10.0.0.9"))
+    );
+
+    // The foreign route goes away; the next pass installs ours.
+    h.handle.force_remove_l3_route(L3_TABLE_ID, p1);
+    h.intent_tx
+        .send(l3_intent(
+            3,
+            l3_ip_vrfs(),
+            first_install_table(&[(p1, ipa("10.0.0.2"))]),
+        ))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert_eq!(
+        h.handle
+            .l3_routes()
+            .get(&(L3_TABLE_ID, p1))
+            .map(|row| row.next_hop),
+        Some(ipa("10.0.0.2"))
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_exclusive_create_reply_is_taken_over_next_pass() {
+    let p1 = l3_prefix();
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    h.handle.inject_lost_reply(
+        DataplaneOp::AddRemoteIpRoute {
+            vrf_id: l3_vrf_id(),
+            prefix: p1,
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex: L3_IFINDEX,
+            next_hop: ipa("10.0.0.2"),
+            router_mac: l3_router_mac(),
+        },
+        true,
+    );
+    let table = first_install_table(&[(p1, ipa("10.0.0.2"))]);
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    h.intent_tx.send(l3_intent(2, l3_ip_vrfs(), table)).unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(report.foreign_state_counters.replaces_blocked, 0);
+    assert_eq!(
+        h.handle
+            .l3_routes()
+            .get(&(L3_TABLE_ID, p1))
+            .map(|row| row.next_hop),
+        Some(ipa("10.0.0.2"))
+    );
+    h.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn l3_fdb_drift_lookup_error_schedules_retry_and_puts_failing_key_last() {
     const N: u32 = 200;

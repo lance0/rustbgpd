@@ -48,6 +48,7 @@ class ReceiptTest(unittest.TestCase):
                 "core_isolation",
                 "core_isolation_daemon",
                 "fast_external_failover",
+                "first_install_exclusive",
                 "ac_gate",
                 "nexthop_raw",
                 "foreign_state_l2",
