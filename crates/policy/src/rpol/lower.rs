@@ -534,7 +534,7 @@ impl<'a> Lowerer<'a> {
                         DiagnosticCode::Lower,
                         def.name.span,
                         reason,
-                        "this policy exceeds the remaining chain node budget",
+                        "this policy exceeds the remaining chain budget",
                     )
                 })?;
                 Ok(policy)

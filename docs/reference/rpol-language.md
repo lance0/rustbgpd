@@ -1189,7 +1189,11 @@ and evaluation enforce the following bounds:
   — and rejects chains whose cumulative static iterations exceed
   `MAX_EVAL_COST` before installation (loops over route attributes are
   data-dependent and are left to runtime fuel). The sum is the worst case:
-  loops in terms that exclude each other by their conditions both count.
+  loops in terms that exclude each other by their conditions both count, and
+  a loop counts at its full length even if its body always ends it early. A
+  reload checks the new `.rpol` file against the installed chains first, so
+  one reload that both enlarges a looped set and shortens its chain can be
+  refused; shorten the chain in a separate reload first.
   Staged entries also have no
   compile-time bound — loops stage one per iteration and chain members
   carry them forward — so this is the work the compile-time bound cannot
