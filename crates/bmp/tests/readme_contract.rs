@@ -79,6 +79,7 @@ fn architecture_lists_every_manager_event_input() {
         LocRibRouteMonitoring,
         LocRibStats,
         OutboundReplayBegin,
+        OutboundReplayReset,
         OutboundReplayComplete,
     );
     let actual = manager_rosters[0]

@@ -95,6 +95,10 @@ impl BmpReplay {
         self.is_valid()
     }
 
+    pub(crate) fn reset_started(&self) -> bool {
+        self.view_reset.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub(crate) fn acknowledge(&self, accepted: bool) {
         if !accepted {
             self.cancel();
@@ -120,6 +124,15 @@ pub enum BmpEvent {
         peer_info: BmpPeerInfo,
         /// Bounded operation cancellation and enrollment token.
         replay: std::sync::Arc<BmpReplay>,
+    },
+    /// Clear only the generations enrolled before the RIB accepted this replay.
+    OutboundReplayReset {
+        /// Target session identity.
+        peer_info: BmpPeerInfo,
+        /// The exact enrollment, canceled on peer replacement.
+        replay: std::sync::Arc<BmpReplay>,
+        /// One answer: at least one enrolled generation received both reset messages.
+        reply: tokio::sync::mpsc::Sender<bool>,
     },
     /// Terminal UPDATE `EoRs` after the replay's local writer completion fence.
     OutboundReplayComplete {

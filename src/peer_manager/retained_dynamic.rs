@@ -145,12 +145,89 @@ impl PeerManager {
         let Some(accepted) = managed.accepted_dynamic_range.clone() else {
             return false;
         };
-        if !(end.theirs || end.ours_for.is_some())
-            || managed.transport_config.rib_peer.get().is_none()
-        {
+        self.retain_dynamic_identity_inner(
+            peer,
+            accepted,
+            managed.transport_config.rib_peer.clone(),
+            managed.transport_config.neighbor_counters.clone(),
+            managed.remote_asn,
+            managed.transport_config.peer.hold_time,
+            last_session,
+            end,
+            retired,
+            false,
+        )
+    }
+
+    /// Record a retired Established dynamic primary's retention into the
+    /// single `retained_dynamic` owner after an RFC 4724 §4.2 takeover. The
+    /// record starts dormant (`check_at: None`) because the promoted candidate
+    /// is already live; if that candidate fails before Established,
+    /// [`Self::resume_retained_dynamic`] activates it without double-counting
+    /// the slot or counter block. When the old session reported no retention
+    /// (for example a zero peer Restart Time with no helper window), no record
+    /// is created.
+    pub(super) fn retain_dynamic_after_graceful_takeover(
+        &mut self,
+        peer: &PeerKey,
+        old_session_id: u64,
+        new_session_id: u64,
+        registration: &RibRegistrationState,
+        end: SessionEndRetention,
+    ) {
+        let Some(managed) = self.peers.get(peer) else {
+            return;
+        };
+        if !managed.is_dynamic || managed.session_id() != new_session_id {
+            return;
+        }
+        let accepted = managed.accepted_dynamic_range.clone();
+        let slot = managed.transport_config.rib_peer.clone();
+        let counters = managed.transport_config.neighbor_counters.clone();
+        let remote_asn = managed.remote_asn;
+        let hold_time = managed.transport_config.peer.hold_time;
+        // The retired primary had reached Established, so any older dormant
+        // retention from a previous reconnect cycle is superseded by its end.
+        self.remove_retained_dynamic(peer);
+        let Some(accepted) = accepted else {
+            return;
+        };
+        let last_session = registration.owner(old_session_id);
+        self.retain_dynamic_identity_inner(
+            peer,
+            accepted,
+            slot,
+            counters,
+            remote_asn,
+            hold_time,
+            last_session,
+            end,
+            (registration.clone(), old_session_id),
+            true,
+        );
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "shared retained-dynamic constructor for idle teardown and graceful takeover"
+    )]
+    fn retain_dynamic_identity_inner(
+        &mut self,
+        peer: &PeerKey,
+        accepted: AcceptedDynamicRange,
+        slot: RibPeerSlot,
+        counters: NeighborCounters,
+        remote_asn: u32,
+        hold_time: u16,
+        last_session: Option<u64>,
+        end: SessionEndRetention,
+        retired: (RibRegistrationState, u64),
+        dormant: bool,
+    ) -> bool {
+        if !(end.theirs || end.ours_for.is_some()) || slot.get().is_none() {
             return false;
         }
-        if !self.dynamic_range_admits(&accepted, managed.remote_asn) {
+        if !self.dynamic_range_admits(&accepted, remote_asn) {
             if !self.config_snapshot_staged {
                 return false;
             }
@@ -158,26 +235,33 @@ impl PeerManager {
             self.retention.admission_dirty = true;
         }
         let now = Instant::now();
-        let hold = Duration::from_secs(u64::from(managed.transport_config.peer.hold_time));
+        let hold = Duration::from_secs(u64::from(hold_time));
         let ours_until = end.ours_for.map(|window| now + window + hold);
+        let check_at = if dormant {
+            None
+        } else if end.theirs {
+            Some(now)
+        } else {
+            ours_until
+        };
         let mut retained = RetainedDynamicPeer {
-            slot: managed.transport_config.rib_peer.clone(),
+            slot,
             last_session,
             retired,
-            counters: managed.transport_config.neighbor_counters.clone(),
+            counters,
             accepted,
-            remote_asn: managed.remote_asn,
+            remote_asn,
             retained_at: now,
             theirs: end.theirs,
             theirs_until: None,
             ours_until,
             // Its routes need the RIB's answer; its hold of ours ends at a
-            // known time.
-            check_at: if end.theirs { Some(now) } else { ours_until },
+            // known time. Dormant records wait for their live reconnect.
+            check_at,
             logged: false,
             candidate: None,
         };
-        if !end.theirs {
+        if !dormant && !end.theirs {
             log_retained(peer, &mut retained, None);
         }
         self.retained_dynamic.insert(peer.clone(), retained);
@@ -640,12 +724,10 @@ impl PeerManager {
             let next = theirs_until.or(retained.ours_until.filter(|&until| now < until));
             if next.is_some() {
                 log_retained(&peer, retained, theirs_until);
-            }
-            retained.check_at = next;
-            if next.is_none() {
-                delete.push(peer);
-            } else {
+                retained.check_at = next;
                 publish.push(peer);
+            } else {
+                delete.push(peer);
             }
         }
         for peer in delete {

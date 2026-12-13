@@ -4473,7 +4473,8 @@ pub enum RibUpdate {
         families: Vec<(Afi, Safi)>,
         /// Metadata-only operation token; cancellation suppresses completion.
         replay: Arc<rustbgpd_bmp::BmpReplay>,
-        /// Acknowledges scheduling, not socket or collector completion.
+        /// Acknowledges scheduling, not socket or collector completion. Sent
+        /// before the first replayed table.
         reply: tokio::sync::oneshot::Sender<Result<(), RibCommandError>>,
     },
     /// Force re-emission of all currently-advertised routes to a peer

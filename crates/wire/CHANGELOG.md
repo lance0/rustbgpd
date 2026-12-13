@@ -5,8 +5,11 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
 
 ## Unreleased
 
-- `RtcNlri::matches` now returns false for a prefix length above 96 instead of
-  panicking on the subtraction.
+- `UpdateValidationOptions::allow_scoped_unspecified_link_local_next_hop` now
+  also accepts the 48-octet VPNv6 pair with an unspecified first address and
+  a link-local second address (RFC 4659 §3.2.1.1). The default remains strict.
+  Enable this only on scoped link-local sessions.
+
 - **Breaking (wire behavior):** `FlowSpec` numeric and bitmask operators now
   treat the first operator's AND bit as unset on decode and never emit it on
   encode, as RFC 8955 §4.2.1.1 and §4.2.1.2 require. `NumericMatch::and_bit`
@@ -39,6 +42,8 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   decoded directly into entries, short large-community lists deduplicate
   without a set, and the attribute vector is presized to eight entries
   (empty attribute blocks still allocate nothing). No public API change.
+- `RtcNlri::matches` now returns false for a prefix length above 96 instead of
+  panicking on the subtraction.
 
 ## 0.29.0 - 2026-12-11
 
