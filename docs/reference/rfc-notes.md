@@ -1090,7 +1090,7 @@ AFI (2 bytes) | SAFI (1) | NH-Len (1) | Next Hop (variable) | Reserved (1) | NLR
   capability 77 was negotiated, and imports the route with the link-local
   next hop on the session's interface; `::` is never stored or exported. A
   bare 16-byte `::`, `::` followed by a non-link-local address, the same form
-  on a global session, and other SAFIs stay invalid next hops
+  on a global session, and other SAFIs using the 32-byte form stay invalid
   (treat-as-withdraw); a next-hop length other than 16 or 32 still fails
   decoding.
 - RFC 2545 §3 includes the link-local only when the speaker shares a subnet
@@ -1107,7 +1107,15 @@ AFI (2 bytes) | SAFI (1) | NH-Len (1) | Next Hop (variable) | Reserved (1) | NLR
   RFC 8950 §4) follow the same rule: a reflected 32-octet labeled or 48-octet
   VPN next hop keeps its link-local half only toward a peer bound to the
   source's interface, and every other receiver gets the 16- or 24-octet
-  global form. FRR's default does the same for these families.
+  global form when a global address is present.
+- RFC 4659 §3.2.1.1 also permits a VPNv6 speaker with no global address to
+  send a 48-octet `[RD + ::, RD + link-local]` next hop with both RDs zero.
+  rustbgpd accepts this only over an interface-bound link-local session and
+  reflects both addresses unchanged only to a link-local peer on that same
+  interface. Other peers get no route (`exact_export_rejected` in export
+  explain). There is no global address to send alone, and rewriting the
+  next hop would move the label to a different speaker. A 24-octet `RD + ::`
+  or a non-link-local second address remains treat-as-withdraw.
 - NLRI: same prefix-length encoding as IPv4, but up to 128 bits (16 bytes
   of address data).
 - When `MP_REACH_NLRI` is present in an UPDATE, the body NEXT_HOP attribute
