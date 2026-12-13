@@ -1628,6 +1628,7 @@ impl PeerSession {
             m.statements = self.statement_trace_for(prefix, family, &m.result);
         }
         let _ = reply.send(Ok(super::import_decision_cache::ImportExplainReply {
+            established: self.fsm.state() == SessionState::Established,
             current_generation: generation,
             cache_enabled: self.import_explain_enabled,
             cache_size: self.import_decision_cache.capacity(),

@@ -356,7 +356,7 @@ async fn import_policy_filters_rpki_invalid_with_snapshot() {
             Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24))
         );
         assert_eq!(entry.reason, ImportRejectReason::PolicyReject);
-        assert_eq!(entry.rpki, rustbgpd_wire::RpkiValidation::Invalid);
+        assert_eq!(entry.rpki, Some(rustbgpd_wire::RpkiValidation::Invalid));
     }
 }
 

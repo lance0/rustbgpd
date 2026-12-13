@@ -1463,6 +1463,17 @@ async fn explain_reply_carries_cache_enabled_flag() {
             "reply must snapshot the session's own explain flag"
         );
         assert!(reply.matches.is_empty(), "nothing cached, nothing matched");
+        assert!(!reply.established);
+        enter_test_fsm_established(&mut session);
+        let (tx, rx) = oneshot::channel();
+        session.answer_explain_import_policy(
+            Afi::Ipv4,
+            Safi::Unicast,
+            Prefix::V4(v4_prefix(1)),
+            Some(7),
+            tx,
+        );
+        assert!(rx.await.unwrap().unwrap().established);
     }
 }
 

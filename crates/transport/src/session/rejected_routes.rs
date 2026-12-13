@@ -160,10 +160,10 @@ pub struct RejectedRouteEntry {
     /// Count of large communities dropped by the retention cap;
     /// 0 means `large_communities` is complete.
     pub large_communities_dropped: u32,
-    /// RPKI origin-validation state at rejection time.
-    pub rpki: RpkiValidation,
-    /// ASPA path-verification state at rejection time.
-    pub aspa: AspaValidation,
+    /// RPKI verdict, absent if a gate rejected the route before evaluation.
+    pub rpki: Option<RpkiValidation>,
+    /// ASPA verdict, absent if a gate rejected the route before evaluation.
+    pub aspa: Option<AspaValidation>,
     /// First proven ASPA `NotProviderPlus` hop at rejection time.
     pub aspa_invalid_hop: Option<AspaInvalidHop>,
     /// Wall-clock time of the rejection.
@@ -595,8 +595,8 @@ mod tests {
             communities_dropped: 0,
             large_communities: Vec::new(),
             large_communities_dropped: 0,
-            rpki: RpkiValidation::NotFound,
-            aspa: AspaValidation::Unknown,
+            rpki: Some(RpkiValidation::NotFound),
+            aspa: Some(AspaValidation::Unknown),
             aspa_invalid_hop: None,
             rejected_at: SystemTime::UNIX_EPOCH,
         }
@@ -974,8 +974,8 @@ mod tests {
                     communities_dropped: 0,
                     large_communities: Vec::new(),
                     large_communities_dropped: 0,
-                    rpki: RpkiValidation::NotFound,
-                    aspa: AspaValidation::Unknown,
+                    rpki: Some(RpkiValidation::NotFound),
+                    aspa: Some(AspaValidation::Unknown),
                     aspa_invalid_hop: None,
                     rejected_at: SystemTime::UNIX_EPOCH,
                 },
@@ -1021,8 +1021,8 @@ mod tests {
             communities_dropped: 0,
             large_communities: Vec::new(),
             large_communities_dropped: 0,
-            rpki: RpkiValidation::NotFound,
-            aspa: AspaValidation::Unknown,
+            rpki: Some(RpkiValidation::NotFound),
+            aspa: Some(AspaValidation::Unknown),
             aspa_invalid_hop: None,
             rejected_at: SystemTime::UNIX_EPOCH,
         };
