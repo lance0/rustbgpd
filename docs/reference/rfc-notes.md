@@ -1363,9 +1363,14 @@ fails, the routes stay stale until the restart timer or a later session's
 End-of-RIB, as for any graceful restart. While the old session's input waits
 for RIB admission, or while it is inside owned output work past the command
 deadline, the close is refused and the new connection is closed with Cease
-6/7; the peer retries. A `[[dynamic_neighbors]]` member keeps the plain
-§6.8 behavior: its reconnect is closed at accept, before its OPEN, and the
-old session ends on its own.
+6/7; the peer retries. A `[[dynamic_neighbors]]` member gets the same takeover
+while its accepting range still admits it (matching prefix, peer group, remote
+AS, eBGP mode, and listener authentication/TTL settings, outside a staged
+config transaction). Closing the old session carries its reported retention
+into the member's retained-dynamic record without adding a second slot or
+double-counting its counters, so a reconnect that fails before establishing
+keeps stale routes under the original restart timer, while an end that retains
+nothing creates no retained record.
 
 **Family handling:** ALL families from the peer's GR capability are retained
 as stale (not just those with `forwarding_preserved=true`). The

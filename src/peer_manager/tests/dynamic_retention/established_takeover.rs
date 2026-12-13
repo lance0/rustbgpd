@@ -1,0 +1,883 @@
+//! RFC 4724 §4.2 reconnect-while-Established tests for `[[dynamic_neighbors]]`
+//! members: single-owner retention, counter-block integrity, slot limits,
+//! admission checks, reloads/disable/rollback, collisions, late ends, and
+//! zero peer Restart Time.
+
+use super::*;
+use crate::peer_manager::tests::collision::{read_bgp_message, send_bgp_message};
+use rustbgpd_wire::{
+    Capability, GracefulRestartFamily, Ipv4UnicastMode, Message, OpenMessage, UpdateMessage,
+    decode_message, peek_message_length,
+};
+use tokio::io::AsyncReadExt;
+
+fn gauge_value(metrics: &BgpMetrics, family_name: &str) -> Option<f64> {
+    metrics
+        .registry()
+        .gather()
+        .into_iter()
+        .find(|family| family.name() == family_name)?
+        .get_metric()
+        .first()
+        .map(|metric| metric.get_gauge().get_value())
+}
+
+fn plain_open(asn: u32, router_id: Ipv4Addr) -> OpenMessage {
+    OpenMessage {
+        version: 4,
+        my_as: u16::try_from(asn).unwrap(),
+        hold_time: 90,
+        bgp_identifier: router_id,
+        capabilities: vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn },
+        ],
+    }
+}
+
+fn gr_open(asn: u32, router_id: Ipv4Addr, hold_time: u16, restart_time: u16) -> OpenMessage {
+    OpenMessage {
+        version: 4,
+        my_as: u16::try_from(asn).unwrap(),
+        hold_time,
+        bgp_identifier: router_id,
+        capabilities: vec![
+            Capability::MultiProtocol {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            Capability::FourOctetAs { asn },
+            Capability::GracefulRestart {
+                restart_state: false,
+                notification: true,
+                restart_time,
+                families: vec![GracefulRestartFamily {
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    forwarding_preserved: false,
+                }],
+            },
+        ],
+    }
+}
+
+fn end_of_rib() -> Message {
+    Message::Update(UpdateMessage::build(
+        &[],
+        &[],
+        &[],
+        true,
+        false,
+        Ipv4UnicastMode::Body,
+    ))
+}
+
+async fn establish_with(mgr: &mut PeerManager, client: &mut TcpStream, open: OpenMessage) {
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read_bgp_message(client, &mut buf))
+            .await
+            .expect("peer sends OPEN"),
+        Message::Open(_)
+    ));
+    send_bgp_message(client, &Message::Open(open)).await;
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read_bgp_message(client, &mut buf))
+            .await
+            .expect("peer sends KEEPALIVE"),
+        Message::Keepalive
+    ));
+    send_bgp_message(client, &Message::Keepalive).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !mgr.peers[&key(MEMBER)].handle().is_established() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("session establishes");
+    while let Ok(notice) = mgr.session_notify_rx.try_recv() {
+        mgr.handle_session_notification(notice).await;
+    }
+}
+
+pub(super) async fn read_to_close(stream: &mut TcpStream) -> Vec<Message> {
+    let mut buf = BytesMut::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match stream.read_buf(&mut buf).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+        }
+    })
+    .await
+    .expect("connection closes");
+    let mut messages = Vec::new();
+    while let Ok(Some(len)) = peek_message_length(&buf, rustbgpd_wire::MAX_MESSAGE_LEN) {
+        let len = usize::from(len);
+        if buf.len() < len {
+            break;
+        }
+        let mut frame = buf.split_to(len).freeze();
+        messages.push(decode_message(&mut frame, rustbgpd_wire::MAX_MESSAGE_LEN).unwrap());
+    }
+    messages
+}
+
+async fn wait_candidate_open(mgr: &mut PeerManager, candidate: u64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notice = mgr.session_notify_rx.recv().await.unwrap();
+            let done = matches!(
+                notice,
+                SessionNotification::OpenReceived { session_id, .. } if session_id == candidate
+            );
+            mgr.handle_session_notification(notice).await;
+            if done {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("candidate reports OPEN");
+}
+
+async fn wait_back_to_idle(mgr: &mut PeerManager, target: u64) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let notice = mgr.session_notify_rx.recv().await.unwrap();
+            let done = matches!(
+                notice,
+                SessionNotification::BackToIdle { session_id, .. } if session_id == target
+            );
+            mgr.handle_session_notification(notice).await;
+            if done {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("session reports BackToIdle");
+}
+
+/// Start an Established-takeover reconnect candidate and answer its OPEN.
+pub(super) async fn start_takeover(mgr: &mut PeerManager, open: OpenMessage) -> (TcpStream, u64) {
+    let mut new = accept_at(mgr, MEMBER).await;
+    let candidate = mgr.peers[&key(MEMBER)]
+        .pending_inbound
+        .as_ref()
+        .map(|pending| pending.session_id)
+        .expect("restarting dynamic member becomes a collision candidate");
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read_bgp_message(&mut new, &mut buf))
+            .await
+            .expect("candidate sends OPEN"),
+        Message::Open(_)
+    ));
+    send_bgp_message(&mut new, &Message::Open(open)).await;
+    wait_candidate_open(mgr, candidate).await;
+    (new, candidate)
+}
+
+fn assert_member_counts(mgr: &PeerManager, metrics: &BgpMetrics, flaps: u64, updates: u64) {
+    assert_eq!(mgr.dynamic_peer_count, 1);
+    assert_eq!(
+        gauge_value(metrics, "bgp_dynamic_neighbor_slots_used"),
+        Some(1.0)
+    );
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), flaps);
+    assert_eq!(
+        mgr.neighbor_counters[&key(MEMBER)].updates_received(),
+        updates
+    );
+}
+
+fn retention_gauge(metrics: &BgpMetrics) -> Option<f64> {
+    member_gauge(
+        metrics,
+        "bgp_dynamic_neighbor_retained_until_timestamp_seconds",
+    )
+}
+
+async fn open_and_drop_retained_reconnect(mgr: &mut PeerManager, open: OpenMessage) {
+    let mut stream = accept(mgr).await;
+    let session_id = mgr.peers[&key(MEMBER)].session_id();
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bgp_message(&mut stream, &mut buf)
+        )
+        .await
+        .unwrap(),
+        Message::Open(_)
+    ));
+    send_bgp_message(&mut stream, &Message::Open(open)).await;
+    wait_candidate_open(mgr, session_id).await;
+    drop(stream);
+    wait_back_to_idle(mgr, session_id).await;
+}
+
+/// Cases 1, 2, 4, and 8: at `dynamic_neighbor_limit = 1`, a member reconnects
+/// while Established (needs no second slot), fails before Established, a third
+/// connection arrives while retained (needs no second slot) and also fails, and
+/// when the original restart deadline lapses the routes are withdrawn and the
+/// member, slot, metrics, and counter block clean up to zero. Throughout every
+/// transition the counter block is never double-counted.
+#[tokio::test]
+async fn takeover_failure_third_reconnect_and_expiry_keep_exact_counters_and_slot() {
+    let (mut mgr, rib_tx, metrics, rib_task) = manager_sharing_metrics_with_rib();
+    mgr.dynamic_neighbor_limit = 1;
+    mgr.current_config
+        .peer_groups
+        .get_mut("ix-members")
+        .unwrap()
+        .gr_restart_time = Some(1);
+
+    let mut old = accept(&mut mgr).await;
+    let short_open = gr_open(MEMBER_ASN, Ipv4Addr::new(10, 0, 0, 2), 3, 2);
+    establish_with(&mut mgr, &mut old, short_open.clone()).await;
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .expect("resolved RIB handle");
+    announce_burst(&mut old, 1, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+    assert_member_counts(&mgr, &metrics, 0, 1);
+    assert_eq!(retention_gauge(&metrics), None);
+
+    // Takeover at limit = 1 needs no second slot; dormant retention keeps gauge clear.
+    let (second, second_id) = start_takeover(&mut mgr, short_open.clone()).await;
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), second_id);
+    assert_eq!(mgr.retained_dynamic[&key(MEMBER)].check_at, None);
+    assert_eq!(retention_gauge(&metrics), None);
+    assert_member_counts(&mgr, &metrics, 1, 1);
+    let (_, first_ret) = until_retention(&rib_tx, peer, |installed, ret| {
+        installed == 1 && ret.stale_routes == 1
+    })
+    .await;
+    let original_deadline = first_ret
+        .next_deadline
+        .expect("original restart timer armed");
+
+    // Candidate fails before Established -> enters idle retained_dynamic.
+    drop(second);
+    wait_back_to_idle(&mut mgr, second_id).await;
+    assert!(mgr.peers.is_empty());
+    assert!(mgr.retained_dynamic[&key(MEMBER)].check_at.is_some());
+    assert!(retention_gauge(&metrics).is_some());
+    assert_member_counts(&mgr, &metrics, 1, 1);
+    assert_eq!(
+        retention(&rib_tx, peer).await.next_deadline,
+        Some(original_deadline)
+    );
+
+    // Third connection arrives while retained at limit = 1 and also fails.
+    open_and_drop_retained_reconnect(&mut mgr, short_open).await;
+    assert!(mgr.peers.is_empty());
+    assert_member_counts(&mgr, &metrics, 1, 1);
+
+    // Original 2 s restart deadline expires in the RIB, then settle cleans up.
+    until_retention(&rib_tx, peer, |installed, ret| {
+        installed == 0 && ret.stale_routes == 0
+    })
+    .await;
+    let entry = mgr.retained_dynamic.get_mut(&key(MEMBER)).unwrap();
+    entry.ours_until = None;
+    entry.check_at = Some(tokio::time::Instant::now());
+    settle(&mut mgr).await;
+
+    assert!(mgr.retained_dynamic.is_empty());
+    assert_eq!(mgr.dynamic_peer_count, 0);
+    assert_eq!(
+        gauge_value(&metrics, "bgp_dynamic_neighbor_slots_used"),
+        Some(0.0)
+    );
+    assert_eq!(retention_gauge(&metrics), None);
+    assert!(!mgr.neighbor_counters.contains_key(&key(MEMBER)));
+    loc_rib_count(&rib_tx).await;
+    assert!(!peer.is_live(), "RIB identity released");
+    drop(old);
+    rib_task.abort();
+}
+
+/// Case 2 (success path): after takeover candidate fails before Established, a
+/// third connection arrives while retained, establishes, refreshes the route,
+/// and clears the stale mark with exact counters and one slot.
+#[tokio::test]
+async fn third_connection_after_failed_takeover_completes_restart() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    mgr.dynamic_neighbor_limit = 1;
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .unwrap();
+    announce_burst(&mut old, 1, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+
+    let (second, second_id) = start_takeover(&mut mgr, restarting_open(MEMBER_ASN)).await;
+    drop(second);
+    wait_back_to_idle(&mut mgr, second_id).await;
+    assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
+
+    let mut third = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut third).await;
+    assert_eq!(
+        mgr.peers[&key(MEMBER)].transport_config.rib_peer.get(),
+        Some(peer)
+    );
+    assert_eq!(mgr.dynamic_peer_count, 1);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 1);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].updates_received(), 1);
+
+    announce_burst(&mut third, 1, 1).await;
+    send_bgp_message(&mut third, &end_of_rib()).await;
+    until_retention(&rib_tx, peer, |installed, ret| {
+        installed == 1 && ret.stale_routes == 0
+    })
+    .await;
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].updates_received(), 2);
+
+    // Scenario B: a second takeover while this resumed session is Established
+    // supersedes the earlier dormant retention without losing or double-counting
+    // counters.
+    let (mut fourth, fourth_id) = start_takeover(&mut mgr, restarting_open(MEMBER_ASN)).await;
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), fourth_id);
+    assert_eq!(mgr.dynamic_peer_count, 1);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 2);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].updates_received(), 2);
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bgp_message(&mut fourth, &mut buf)
+        )
+        .await
+        .expect("fourth sends KEEPALIVE"),
+        Message::Keepalive
+    ));
+    drop(fourth);
+    wait_back_to_idle(&mut mgr, fourth_id).await;
+    assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 2);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].updates_received(), 2);
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 1);
+
+    drop(old);
+    drop(third);
+    rib_task.abort();
+}
+
+/// Case 1 (OPEN refused & hold timer):
+/// - An OPEN refused by the candidate (wrong AS, or our own AS on an eBGP-only
+///   range) drops the candidate and leaves the Established session untouched.
+/// - A promoted candidate whose hold timer expires enters idle retention under
+///   the original restart timer without double-counting counters.
+#[tokio::test]
+async fn takeover_open_refused_keeps_old_and_hold_timer_keeps_stale_routes() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    // Enable route_server_client (eBGP-only mode) on the dynamic peer group.
+    mgr.current_config
+        .peer_groups
+        .get_mut("ix-members")
+        .unwrap()
+        .route_server_client = Some(true);
+
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let old_session = mgr.peers[&key(MEMBER)].session_id();
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .unwrap();
+    announce_burst(&mut old, 1, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+
+    // OPEN from our own AS (65001) on an eBGP-only range is refused by the
+    // candidate's FSM (Bad Peer AS); the old session stays Established.
+    let mut bad_asn = accept_at(&mut mgr, MEMBER).await;
+    let bad_id = mgr.peers[&key(MEMBER)]
+        .pending_inbound
+        .as_ref()
+        .expect("candidate spawned")
+        .session_id;
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bgp_message(&mut bad_asn, &mut buf)
+        )
+        .await
+        .unwrap(),
+        Message::Open(_)
+    ));
+    send_bgp_message(&mut bad_asn, &Message::Open(restarting_open(65001))).await;
+    wait_back_to_idle(&mut mgr, bad_id).await;
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), old_session);
+    assert!(mgr.peers[&key(MEMBER)].handle().is_established());
+    assert!(mgr.retained_dynamic.is_empty());
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 0);
+    drop(bad_asn);
+
+    // Valid takeover with 3 s hold timer; peer never sends KEEPALIVE so the
+    // candidate's hold timer expires and sends Hold Timer Expired -> BackToIdle.
+    let (_stalled, stalled_id) = start_takeover(
+        &mut mgr,
+        gr_open(MEMBER_ASN, Ipv4Addr::new(10, 0, 0, 2), 3, 120),
+    )
+    .await;
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), stalled_id);
+    wait_back_to_idle(&mut mgr, stalled_id).await;
+
+    assert!(mgr.peers.is_empty());
+    assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
+    assert_eq!(mgr.dynamic_peer_count, 1);
+    assert_eq!(loc_rib_count(&rib_tx).await, 1);
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 1);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 1);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].updates_received(), 1);
+    drop(old);
+    rib_task.abort();
+}
+
+/// Case 3 + admission gates: deleting the range before accept or mid-takeover,
+/// staging a config snapshot, or a TCP-AO protection mismatch all refuse
+/// takeover and keep the Established session untouched.
+#[tokio::test]
+async fn takeover_respects_range_removal_and_admission_gates() {
+    // 3a: range removed before accept -> dropped before OPEN.
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let old_session = mgr.peers[&key(MEMBER)].session_id();
+    mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
+    let mut dropped = accept_at(&mut mgr, MEMBER).await;
+    assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
+    assert_eq!(read_to_close(&mut dropped).await.len(), 0);
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), old_session);
+    assert!(mgr.peers[&key(MEMBER)].handle().is_established());
+    drop(old);
+    rib_task.abort();
+
+    // 3b: range removed mid-takeover (after candidate spawned, before OPEN
+    // resolves) -> candidate closed with Cease 6/7, old session kept.
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let old_session = mgr.peers[&key(MEMBER)].session_id();
+    let mut mid = accept_at(&mut mgr, MEMBER).await;
+    let mid_id = mgr.peers[&key(MEMBER)]
+        .pending_inbound
+        .as_ref()
+        .expect("candidate spawned while range present")
+        .session_id;
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read_bgp_message(&mut mid, &mut buf))
+            .await
+            .unwrap(),
+        Message::Open(_)
+    ));
+    mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
+    send_bgp_message(&mut mid, &Message::Open(restarting_open(MEMBER_ASN))).await;
+    wait_candidate_open(&mut mgr, mid_id).await;
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), old_session);
+    assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
+    let sent = read_to_close(&mut mid).await;
+    assert!(
+        !sent.iter().any(|m| matches!(m, Message::Keepalive)),
+        "refused candidate must not send KEEPALIVE: {sent:?}"
+    );
+    drop(old);
+    rib_task.abort();
+
+    // 3c: staged config snapshot and TCP-AO protection mismatch block accept.
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    mgr.config_snapshot_staged = true;
+    let mut staged_conn = accept_at(&mut mgr, MEMBER).await;
+    assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
+    assert_eq!(read_to_close(&mut staged_conn).await.len(), 0);
+    mgr.config_snapshot_staged = false;
+
+    mgr.dynamic_ranges[0].tcp_ao = Some(rustbgpd_transport::TcpAoKeyring(Vec::new()));
+    let mut mismatch = accept_at(&mut mgr, MEMBER).await;
+    assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
+    assert_eq!(read_to_close(&mut mismatch).await.len(), 0);
+    drop(old);
+    rib_task.abort();
+}
+
+/// Case 3 (disable, post-promotion range removal, and rollback reap):
+/// disabling during takeover stops pending and primary; deleting the range
+/// after promotion or reaping via rollback cleans up the dormant retention.
+#[tokio::test]
+async fn takeover_respects_disable_post_promotion_removal_and_rollback() {
+    // Disabling during takeover closes the pending candidate and stops primary.
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let old_session = mgr.peers[&key(MEMBER)].session_id();
+    let _pending_stream = accept_at(&mut mgr, MEMBER).await;
+    assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_some());
+    mgr.disable_peer(key(MEMBER), None).await.unwrap();
+    assert!(!mgr.peers[&key(MEMBER)].enabled);
+    assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
+    let mut after_disable = accept_at(&mut mgr, MEMBER).await;
+    assert_eq!(read_to_close(&mut after_disable).await.len(), 0);
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), old_session);
+    drop(old);
+    rib_task.abort();
+
+    // Range removed AFTER promotion, then candidate fails -> deleted at next
+    // retention check, routes withdrawn, slot returns to 0.
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .unwrap();
+    announce_burst(&mut old, 1, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+    let (second, second_id) = start_takeover(&mut mgr, restarting_open(MEMBER_ASN)).await;
+    mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
+    drop(second);
+    wait_back_to_idle(&mut mgr, second_id).await;
+    settle(&mut mgr).await;
+    assert!(mgr.retained_dynamic.is_empty());
+    assert_eq!(mgr.dynamic_peer_count, 0);
+    until_retention(&rib_tx, peer, |installed, ret| {
+        installed == 0 && ret.stale_routes == 0
+    })
+    .await;
+    drop(old);
+    rib_task.abort();
+
+    // Config rollback reap after promotion cleans up dormant retention.
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .unwrap();
+    announce_burst(&mut old, 1, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+    let (_second, _second_id) = start_takeover(&mut mgr, restarting_open(MEMBER_ASN)).await;
+    assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
+    mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
+    assert_eq!(
+        mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await,
+        1
+    );
+    assert!(mgr.peers.is_empty());
+    assert!(mgr.retained_dynamic.is_empty());
+    assert_eq!(mgr.dynamic_peer_count, 0);
+    drop(old);
+    rib_task.abort();
+}
+
+/// Case 5: OPEN without GR (even with a higher router ID) is closed as a plain
+/// collision; OPEN with GR and a different router ID replaces the Established
+/// session as for static neighbors; a non-GR Established session drops the
+/// reconnect before its OPEN.
+#[tokio::test]
+async fn takeover_without_gr_and_with_different_router_id_matches_static() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let old_session = mgr.peers[&key(MEMBER)].session_id();
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .unwrap();
+    announce_burst(&mut old, 1, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+
+    // OPEN without GR (higher router ID 10.0.0.99) -> dropped, old kept.
+    let (mut no_gr, _) = start_takeover(
+        &mut mgr,
+        plain_open(MEMBER_ASN, Ipv4Addr::new(10, 0, 0, 99)),
+    )
+    .await;
+    let sent = read_to_close(&mut no_gr).await;
+    assert!(
+        !sent.iter().any(|m| matches!(m, Message::Keepalive)),
+        "no-GR candidate must not send KEEPALIVE: {sent:?}"
+    );
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), old_session);
+    assert!(mgr.retained_dynamic.is_empty());
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 0);
+
+    // OPEN with GR and a different router ID (lower than local 10.0.0.1) ->
+    // replaces Established session just like static neighbors.
+    let (mut other_stream, other_session_id) = start_takeover(
+        &mut mgr,
+        gr_open(MEMBER_ASN, Ipv4Addr::new(1, 1, 1, 1), 3, 120),
+    )
+    .await;
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), other_session_id);
+    assert_ne!(other_session_id, old_session);
+    assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bgp_message(&mut other_stream, &mut buf)
+        )
+        .await
+        .unwrap(),
+        Message::Keepalive
+    ));
+    drop(old);
+    drop(other_stream);
+    rib_task.abort();
+
+    // Non-GR Established dynamic session drops reconnect before its OPEN.
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_with(
+        &mut mgr,
+        &mut old,
+        plain_open(MEMBER_ASN, Ipv4Addr::new(10, 0, 0, 2)),
+    )
+    .await;
+    let old_session = mgr.peers[&key(MEMBER)].session_id();
+    let mut dropped = accept_at(&mut mgr, MEMBER).await;
+    assert!(mgr.peers[&key(MEMBER)].pending_inbound.is_none());
+    assert_eq!(read_to_close(&mut dropped).await.len(), 0);
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), old_session);
+    drop(old);
+    rib_task.abort();
+}
+
+/// Case 6: a late `BackToIdle` from the retired old session after the new
+/// session is Established is ignored as stale and does not disturb the new
+/// session or its routes.
+#[tokio::test]
+async fn late_old_session_back_to_idle_after_new_established_is_ignored() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let old_session = mgr.peers[&key(MEMBER)].session_id();
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .unwrap();
+    announce_burst(&mut old, 1, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+
+    let (mut new, new_id) = start_takeover(&mut mgr, restarting_open(MEMBER_ASN)).await;
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read_bgp_message(&mut new, &mut buf))
+            .await
+            .unwrap(),
+        Message::Keepalive
+    ));
+    send_bgp_message(&mut new, &Message::Keepalive).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !mgr.peers[&key(MEMBER)].handle().is_established() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("new session establishes");
+
+    // Inject a late BackToIdle for the retired old session.
+    mgr.handle_session_notification(SessionNotification::BackToIdle {
+        session_id: old_session,
+        role: SessionRole::Primary,
+        peer_addr: MEMBER,
+    })
+    .await;
+
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), new_id);
+    assert!(mgr.peers[&key(MEMBER)].handle().is_established());
+    assert_eq!(mgr.dynamic_peer_count, 1);
+    assert_eq!(loc_rib_count(&rib_tx).await, 1);
+    drop(old);
+    drop(new);
+    rib_task.abort();
+}
+
+/// Case 7 + Case 8: while the takeover candidate is pending, a second extra
+/// inbound connection is dropped; once the takeover candidate is promoted into
+/// `OpenConfirm`, a colliding third connection with a higher router ID replaces
+/// it cleanly, absorbs counters without double-counting, and if it then fails
+/// before Established the original session's retention still survives.
+#[tokio::test]
+async fn collision_during_takeover_and_in_open_confirm_preserves_retention_and_counters() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_restarting(&mut mgr, &mut old).await;
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .unwrap();
+    announce_burst(&mut old, 1, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+
+    // Extra inbound while candidate is already pending is dropped.
+    let mut second = accept_at(&mut mgr, MEMBER).await;
+    let second_id = mgr.peers[&key(MEMBER)]
+        .pending_inbound
+        .as_ref()
+        .expect("first candidate pending")
+        .session_id;
+    let mut extra = accept_at(&mut mgr, MEMBER).await;
+    assert_eq!(read_to_close(&mut extra).await.len(), 0);
+    assert_eq!(
+        mgr.peers[&key(MEMBER)]
+            .pending_inbound
+            .as_ref()
+            .unwrap()
+            .session_id,
+        second_id
+    );
+
+    // Promote second into OpenConfirm (do NOT send KEEPALIVE yet).
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bgp_message(&mut second, &mut buf)
+        )
+        .await
+        .unwrap(),
+        Message::Open(_)
+    ));
+    send_bgp_message(&mut second, &Message::Open(restarting_open(MEMBER_ASN))).await;
+    wait_candidate_open(&mut mgr, second_id).await;
+    assert_eq!(mgr.peers[&key(MEMBER)].session_id(), second_id);
+    let retained_at = mgr.retained_dynamic[&key(MEMBER)].retained_at;
+
+    // Colliding third connection arrives while second is in OpenConfirm.
+    // Remote router ID (10.0.0.2) > local router ID (10.0.0.1), so remote wins
+    // immediately on accept and replaces second via CollisionDump.
+    let mut third = accept_at(&mut mgr, MEMBER).await;
+    let third_id = mgr.peers[&key(MEMBER)].session_id();
+    assert_ne!(third_id, second_id);
+    assert_eq!(mgr.dynamic_peer_count, 1);
+
+    let mut third_buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            read_bgp_message(&mut third, &mut third_buf)
+        )
+        .await
+        .unwrap(),
+        Message::Open(_)
+    ));
+    send_bgp_message(&mut third, &Message::Open(restarting_open(MEMBER_ASN))).await;
+    wait_candidate_open(&mut mgr, third_id).await;
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 1);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].updates_received(), 1);
+
+    // Third also fails before Established: original session 1 retention stands
+    // and the retained RIB slot is restored.
+    drop(third);
+    wait_back_to_idle(&mut mgr, third_id).await;
+    assert!(mgr.peers.is_empty());
+    assert_eq!(mgr.rib_peer_of(&key(MEMBER)), peer);
+    assert_eq!(mgr.retained_dynamic[&key(MEMBER)].retained_at, retained_at);
+    assert_eq!(mgr.dynamic_peer_count, 1);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].flaps(), 1);
+    assert_eq!(mgr.neighbor_counters[&key(MEMBER)].updates_received(), 1);
+    assert_eq!(loc_rib_count(&rib_tx).await, 1);
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 1);
+    drop(old);
+    drop(second);
+    rib_task.abort();
+}
+
+/// Zero peer Restart Time: takeover must not assume retention when the retired
+/// primary reports nothing retained (`theirs: false, ours_for: None`), and
+/// when a real zero-Restart-Time peer fails its reconnect, settling confirms
+/// the RIB holds no stale routes.
+#[tokio::test]
+async fn zero_peer_restart_time_does_not_assume_retention() {
+    // Part A: when the retired session reports no retention at all (as under
+    // Restart Time 0 with no helper retention), retain_dynamic_after_graceful_takeover
+    // creates no retained_dynamic entry.
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_with(
+        &mut mgr,
+        &mut old,
+        gr_open(MEMBER_ASN, Ipv4Addr::new(10, 0, 0, 2), 3, 0),
+    )
+    .await;
+    let session_id = mgr.peers[&key(MEMBER)].session_id();
+    let registration = mgr.peers[&key(MEMBER)].handle().rib_registration_state();
+    mgr.retain_dynamic_after_graceful_takeover(
+        &key(MEMBER),
+        session_id,
+        session_id,
+        &registration,
+        HARD_RESET,
+    );
+    assert!(
+        mgr.retained_dynamic.is_empty(),
+        "zero-retention end must not create a retained_dynamic record"
+    );
+    drop(old);
+    rib_task.abort();
+
+    // Part B: real session with peer Restart Time = 0 and no LLGR. After
+    // takeover and candidate failure, the RIB holds 0 stale routes and settle
+    // clears `theirs`.
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let mut old = accept(&mut mgr).await;
+    establish_with(
+        &mut mgr,
+        &mut old,
+        gr_open(MEMBER_ASN, Ipv4Addr::new(10, 0, 0, 2), 3, 0),
+    )
+    .await;
+    let peer = mgr.peers[&key(MEMBER)]
+        .transport_config
+        .rib_peer
+        .get()
+        .unwrap();
+    announce_burst(&mut old, 1, 1).await;
+    until_retention(&rib_tx, peer, |installed, _| installed == 1).await;
+
+    let (second, second_id) = start_takeover(
+        &mut mgr,
+        gr_open(MEMBER_ASN, Ipv4Addr::new(10, 0, 0, 2), 3, 0),
+    )
+    .await;
+    drop(second);
+    wait_back_to_idle(&mut mgr, second_id).await;
+    until_retention(&rib_tx, peer, |installed, ret| {
+        installed == 0 && ret.stale_routes == 0
+    })
+    .await;
+    if let Some(retained) = mgr.retained_dynamic.get_mut(&key(MEMBER)) {
+        retained.ours_until = None;
+        retained.check_at = Some(tokio::time::Instant::now());
+    }
+    settle(&mut mgr).await;
+    assert!(mgr.retained_dynamic.is_empty());
+    assert_eq!(mgr.dynamic_peer_count, 0);
+    drop(old);
+    rib_task.abort();
+}
