@@ -146,19 +146,19 @@ impl AdminLinks {
     /// Read one link by ifindex; `Ok(None)` when no such link exists.
     ///
     /// # Errors
-    /// [`DataplaneError::Other`] on any other netlink failure, if the
-    /// connection ends first, or without an answer within 5 seconds. An event
-    /// flood can make the kernel drop the answer.
+    /// [`DataplaneError::Unconfirmed`] if the connection ends first or there is
+    /// no answer within 5 seconds, and [`DataplaneError::Other`] on any other
+    /// netlink failure. An event flood can make the kernel drop the answer.
     pub async fn get(&self, ifindex: u32) -> Result<Option<AdminLinkState>, DataplaneError> {
         let mut stream = self.handle.link().get().match_index(ifindex).execute();
         let Ok(answer) = tokio::time::timeout(LOOKUP_TIMEOUT, stream.try_next()).await else {
-            return Err(DataplaneError::Other(format!(
+            return Err(DataplaneError::Unconfirmed(format!(
                 "link {ifindex} read: no answer within {LOOKUP_TIMEOUT:?}"
             )));
         };
         match answer {
             Ok(Some(message)) => Ok(parse_link(&message)),
-            Ok(None) => Err(DataplaneError::Other(format!(
+            Ok(None) => Err(DataplaneError::Unconfirmed(format!(
                 "link {ifindex} read: the connection ended without an answer"
             ))),
             Err(rtnetlink::Error::NetlinkError(e)) if e.raw_code() == -libc::ENODEV => Ok(None),

@@ -1021,6 +1021,8 @@ impl Controller {
             match action {
                 MemberAction::Redown { entry, key } => {
                     if !self.redown(interface, &entry, key).await {
+                        // A lost answer is connection-wide; the next poll
+                        // retries after the dead connection is reopened.
                         break;
                     }
                 }
@@ -1044,6 +1046,8 @@ impl Controller {
                 }
                 MemberAction::TakeDown(entry) => {
                     if !self.take_down(entry).await {
+                        // A lost answer is connection-wide; the next poll
+                        // retries after the dead connection is reopened.
                         break;
                     }
                 }
@@ -1054,11 +1058,11 @@ impl Controller {
     /// Take an owned member that was re-enslaved during the hold down
     /// again. Its receipt entry already exists and matches.
     async fn redown(&mut self, interface: &str, entry: &OwnedLink, key: (u32, String)) -> bool {
-        let (result, ambiguous) = match self.fresh(&entry.link).await {
+        let (result, ambiguous, stop) = match self.fresh(&entry.link).await {
             Ok(Some((identity, false))) if identity == entry.link => {
                 // The dump saw it up, but it is already down now. No write is
                 // needed, and the success path ends both retry reasons.
-                (Ok(()), false)
+                (Ok(()), false, false)
             }
             Ok(Some((identity, true))) if identity == entry.link => {
                 let write = self
@@ -1068,10 +1072,17 @@ impl Controller {
                     .set_admin_up(entry.link.ifindex, false)
                     .await;
                 let ambiguous = matches!(&write, Err(DataplaneError::Unconfirmed(_)));
-                (write.map_err(|e| e.to_string()), ambiguous)
+                (write.map_err(|e| e.to_string()), ambiguous, ambiguous)
             }
-            Ok(_) => (Err("link changed before the write".to_string()), false),
-            Err(error) => (Err(error), true),
+            Ok(_) => (
+                Err("link changed before the write".to_string()),
+                false,
+                false,
+            ),
+            Err(error) => {
+                let stop = matches!(error, DataplaneError::Unconfirmed(_));
+                (Err(error.to_string()), false, stop)
+            }
         };
         match result {
             Ok(()) => {
@@ -1096,7 +1107,7 @@ impl Controller {
                         .insert(key);
                 }
                 self.fail(interface, &entry.link.name, &error);
-                !ambiguous
+                !stop
             }
         }
     }
@@ -1114,7 +1125,7 @@ impl Controller {
             return true;
         }
         let fresh = self.fresh(&entry.link).await;
-        let (result, ambiguous) = match fresh {
+        let (result, ambiguous, stop) = match fresh {
             Ok(Some((identity, true))) if identity == entry.link => {
                 let write = self
                     .links
@@ -1123,10 +1134,17 @@ impl Controller {
                     .set_admin_up(entry.link.ifindex, false)
                     .await;
                 let ambiguous = matches!(&write, Err(DataplaneError::Unconfirmed(_)));
-                (write.map_err(|e| e.to_string()), ambiguous)
+                (write.map_err(|e| e.to_string()), ambiguous, ambiguous)
             }
-            Ok(_) => (Err("link changed before the write".to_string()), false),
-            Err(error) => (Err(error), true),
+            Ok(_) => (
+                Err("link changed before the write".to_string()),
+                false,
+                false,
+            ),
+            Err(error) => {
+                let stop = matches!(error, DataplaneError::Unconfirmed(_));
+                (Err(error.to_string()), false, stop)
+            }
         };
         match result {
             Ok(()) => {
@@ -1155,7 +1173,7 @@ impl Controller {
                     self.persist();
                 }
                 self.fail(&entry.binding, &entry.link.name, &error);
-                !ambiguous
+                !stop
             }
         }
     }
@@ -1185,7 +1203,7 @@ impl Controller {
                         .map_err(|e| e.to_string()),
                     Ok(Some((identity, true))) if identity == entry.link => Ok(()),
                     Ok(_) => Err("link changed before the write".to_string()),
-                    Err(error) => Err(error),
+                    Err(error) => Err(error.to_string()),
                 };
                 match raised {
                     Ok(()) => {
@@ -1207,13 +1225,19 @@ impl Controller {
     }
 
     /// Re-read `link` (and its master) immediately before a write.
-    async fn fresh(&self, link: &LinkIdentity) -> Result<Option<(LinkIdentity, bool)>, String> {
-        let handle = self.links.as_ref().ok_or("netlink unavailable")?;
-        let Some(state) = handle.get(link.ifindex).await.map_err(|e| e.to_string())? else {
+    async fn fresh(
+        &self,
+        link: &LinkIdentity,
+    ) -> Result<Option<(LinkIdentity, bool)>, DataplaneError> {
+        let handle = self
+            .links
+            .as_ref()
+            .ok_or_else(|| DataplaneError::Other("netlink unavailable".to_string()))?;
+        let Some(state) = handle.get(link.ifindex).await? else {
             return Ok(None);
         };
         let master = match state.master {
-            Some(index) => handle.get(index).await.map_err(|e| e.to_string())?,
+            Some(index) => handle.get(index).await?,
             None => None,
         };
         Ok(Some((
