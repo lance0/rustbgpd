@@ -204,14 +204,12 @@ impl PeerManager {
 }
 
 impl PeerManager {
-    /// Whether a dynamic member's Established session may accept an RFC 4724
-    /// §4.2 graceful-restart reconnect. Static and interface-only neighbors
-    /// are always admitted here (their admission gates run separately). The
-    /// new session starts from the member's running settings, so its range
-    /// must still select it and a fresh accept must resolve to those
-    /// settings, outside a staged config transaction. Otherwise the old
-    /// session ends on its own and the next accept takes the current ones.
-    fn dynamic_takeover_admitted(
+    /// Whether the range that accepted a dynamic member still selects it for
+    /// an RFC 4724 §4.2 graceful-restart reconnect, outside a staged config
+    /// transaction. Static and interface-only neighbors are always admitted
+    /// here (their admission gates run separately). This is the whole check
+    /// at accept, ahead of the accept rate: it resolves no configuration.
+    fn dynamic_takeover_in_range(
         &self,
         peer_key: &PeerKey,
         tcp_ao_protected: Option<bool>,
@@ -228,13 +226,28 @@ impl PeerManager {
         let Some(range) = self.match_dynamic_range(peer_key.address) else {
             return false;
         };
-        if managed.accepted_dynamic_range.as_ref() != Some(&range.accepted_attribution())
-            || (range.remote_asn != 0 && range.remote_asn != managed.remote_asn)
-            || managed.tcp_ao_protected != range.tcp_ao.is_some()
-            || tcp_ao_protected.is_some_and(|protected| protected != managed.tcp_ao_protected)
-        {
+        managed.accepted_dynamic_range.as_ref() == Some(&range.accepted_attribution())
+            && (range.remote_asn == 0 || range.remote_asn == managed.remote_asn)
+            && managed.tcp_ao_protected == range.tcp_ao.is_some()
+            && tcp_ao_protected.is_none_or(|protected| protected == managed.tcp_ao_protected)
+    }
+
+    /// Whether a dynamic member's reconnect may become its session:
+    /// [`Self::dynamic_takeover_in_range`], and, since the new session starts
+    /// from the member's running settings, a fresh accept must resolve to
+    /// those settings. Otherwise the old session ends on its own and the next
+    /// accept takes the current ones. Compiles the group's policies, so it
+    /// runs at the reconnect's promotion, not at its accept.
+    fn dynamic_takeover_admitted(&self, peer_key: &PeerKey) -> bool {
+        if !self.dynamic_takeover_in_range(peer_key, None) {
             return false;
         }
+        let Some(managed) = self.peers.get(peer_key).filter(|m| m.is_dynamic) else {
+            return true;
+        };
+        let Some(range) = self.match_dynamic_range(peer_key.address) else {
+            return false;
+        };
         let Some(group) = self.current_config.peer_groups.get(&range.peer_group) else {
             return false;
         };
@@ -940,6 +953,7 @@ impl PeerManager {
                 return;
             }
         }
+        let remote_addr = peer_addr;
         let peer_addr = peer_key.address;
         if self.bfd_withholding(&peer_addr) {
             info!(peer = %peer_addr, "BFD — dropping inbound connection while BGP is held");
@@ -1004,6 +1018,18 @@ impl PeerManager {
                 // generation in the narrow query/notification race.
                 self.drain_ready_session_notifications(Some(&peer_key))
                     .await;
+                if !self.peers.contains_key(&peer_key) {
+                    // That notice retired a dynamic member, as the drain
+                    // ahead of this accept would have: the connection is a
+                    // new accept.
+                    return Box::pin(self.handle_inbound(
+                        stream,
+                        remote_addr,
+                        tcp_ao_info,
+                        tcp_ao_generation,
+                    ))
+                    .await;
+                }
                 if !self.peers.get(&peer_key).is_some_and(|managed| {
                     managed.enabled && managed.session_id() == queried_session_id
                 }) {
@@ -1037,13 +1063,14 @@ impl PeerManager {
                 if current_state
                     .as_ref()
                     .is_some_and(graceful_restart_negotiated)
-                    && self.dynamic_takeover_admitted(&peer_key, Some(tcp_ao_info.is_some())) =>
+                    && self.dynamic_takeover_in_range(&peer_key, Some(tcp_ao_info.is_some())) =>
             {
                 // RFC 4724 §4.2: a restarting peer may reconnect before this
                 // side sees the old connection fail. The candidate reads the
                 // OPEN off this actor; its verdict decides whether the old
                 // session is closed as a graceful-restart loss. For a dynamic
-                // member this is another dynamic accept.
+                // member this is another dynamic accept, and its OPEN also
+                // decides whether the member's settings are still current.
                 if self.peers.get(&peer_key).is_some_and(|m| m.is_dynamic)
                     && !self.admit_dynamic_accept(peer_ip)
                 {
@@ -1220,7 +1247,7 @@ impl PeerManager {
         graceful_restart
             && primary.is_some_and(graceful_restart_negotiated)
             && self.peers.get(peer_key).is_some_and(|m| m.enabled)
-            && self.dynamic_takeover_admitted(peer_key, None)
+            && self.dynamic_takeover_admitted(peer_key)
             && !self.bfd_withholding(&peer_key.address)
     }
 
@@ -1365,7 +1392,8 @@ impl PeerManager {
     /// Promote the pending candidate over a primary that has no connection,
     /// carrying the primary's NOTIFICATION streak. While the primary waits out
     /// an escalated NOTIFICATION reconnect wait the candidate is dropped
-    /// instead. Returns whether it was promoted.
+    /// instead, as is a dynamic member's restart reconnect that its range or
+    /// settings no longer admit. Returns whether it was promoted.
     pub(super) async fn promote_pending_inbound_unless_backoff(
         &mut self,
         peer_key: &PeerKey,
@@ -1394,11 +1422,26 @@ impl PeerManager {
             }
             return false;
         }
+        if self.restart_reconnect_pending(peer_key) && !self.dynamic_takeover_admitted(peer_key) {
+            info!(peer = %peer_key, "the member's range or settings changed while its reconnect was pending; dropping the reconnect");
+            self.drop_collision_candidate(peer_key, "unadmitted restart reconnect")
+                .await;
+            return false;
+        }
         self.promote_pending_inbound(
             peer_key,
             primary.map_or(0, |state| state.notification_idle_failures),
         )
         .await
+    }
+
+    /// Whether `peer_key`'s candidate was accepted to replace its Established
+    /// Graceful Restart session.
+    pub(super) fn restart_reconnect_pending(&self, peer_key: &PeerKey) -> bool {
+        self.peers
+            .get(peer_key)
+            .and_then(|managed| managed.pending_inbound.as_ref())
+            .is_some_and(|pending| pending.restart_reconnect)
     }
 
     /// Close the pending inbound candidate with Cease 6/7.
@@ -1697,7 +1740,10 @@ impl PeerManager {
         let _ = self
             .shutdown_handle_bounded(peer_key.address, context, old_handle)
             .await;
-        if matches!(retirement, PrimaryRetirement::GracefulRestart) {
+        let end_retention = end_retention.get();
+        // A primary that left Established by itself, before the promotion
+        // could close it, reported its end too.
+        if matches!(retirement, PrimaryRetirement::GracefulRestart) || end_retention.established {
             // Carry the retired dynamic primary's reported retention before
             // draining notifications: if the promoted candidate already went
             // idle while the old session closed, its BackToIdle resumes this
@@ -1707,7 +1753,7 @@ impl PeerManager {
                 old_session_id,
                 new_session_id,
                 &registration,
-                end_retention.get(),
+                end_retention,
             );
         }
         if let Some(managed) = self.peers.get(peer_key)
