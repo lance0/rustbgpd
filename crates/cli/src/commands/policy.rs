@@ -1979,6 +1979,8 @@ struct JsonImportExplainMatch {
     // statement trace (stale / withdrawn / evicted / not_seen /
     // cache_disabled / no_session, or a chain-less peer).
     statements: Vec<JsonImportExplainStatement>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    trace_superseded_by_dataset: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -2222,6 +2224,9 @@ pub async fn explain_import(
                     outln!("    mods:    {summary}")?;
                 }
             }
+            if m.trace_superseded_by_dataset {
+                outln!("    statements: superseded by a dataset change")?;
+            }
             for (i, s) in m.statements.iter().enumerate() {
                 if i == 0 {
                     outln!("    statements:")?;
@@ -2369,6 +2374,7 @@ fn match_to_json(m: &proto::ImportExplainMatch) -> JsonImportExplainMatch {
         evaluated_at_unix_ns: has_decision.then_some(m.evaluated_at_unix_ns),
         policy_generation: has_decision.then_some(m.policy_generation),
         statements: m.statements.iter().map(statement_to_json).collect(),
+        trace_superseded_by_dataset: m.trace_superseded_by_dataset,
     }
 }
 
@@ -2980,6 +2986,21 @@ mod tests {
     }
 
     #[test]
+    fn import_explain_dataset_change_keeps_the_decision_without_a_trace() {
+        let row = proto::ImportExplainMatch {
+            outcome: proto::ImportExplainOutcome::Deny as i32,
+            matched_policy: "customer".into(),
+            trace_superseded_by_dataset: true,
+            ..Default::default()
+        };
+        let json = serde_json::to_value(match_to_json(&row)).unwrap();
+        assert_eq!(json["trace_superseded_by_dataset"], true);
+        assert_eq!(json["outcome"], "deny");
+        assert_eq!(json["matched_policy"], "customer");
+        assert_eq!(json["statements"], serde_json::json!([]));
+    }
+
+    #[test]
     fn import_explain_json_covers_proto_fields() {
         let mut response = proto::ExplainImportPolicyResponse {
             peer_interface: Default::default(),
@@ -2991,6 +3012,7 @@ mod tests {
             cache_size: Some(u64::MAX),
             evictions_since_reset: Some(u64::MAX),
             matches: vec![proto::ImportExplainMatch {
+                trace_superseded_by_dataset: false,
                 peer_interface: Default::default(),
                 outcome: proto::ImportExplainOutcome::Permit as i32,
                 // Per-match identity repeats the response envelope in normal RPC

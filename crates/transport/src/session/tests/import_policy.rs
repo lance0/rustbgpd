@@ -961,6 +961,79 @@ async fn query_import_policy_term_hits_snapshots_without_counting() {
     );
 }
 
+#[tokio::test]
+async fn explain_does_not_attribute_a_cached_decision_to_a_new_dataset() {
+    use super::import_decision_cache::{CachedOutcome, LookupResult};
+    use rustbgpd_policy::{
+        NamedPolicy,
+        datasets::{DatasetBindings, DatasetHandle, DatasetKind},
+        rpol::{RpolFile, parse_dataset_text},
+        sets::SetStore,
+    };
+
+    let contents = |text| parse_dataset_text(text, DatasetKind::Asn).unwrap();
+    let handle = Arc::new(DatasetHandle::new(
+        "customers",
+        DatasetKind::Asn,
+        contents("65002\n"),
+    ));
+    let mut bindings = DatasetBindings::new();
+    bindings.insert(Arc::clone(&handle));
+    let compiled = RpolFile::parse(
+        "dataset asn-set customers\npolicy ingress { term listed { if route.origin-as in customers { reject } } term other { accept } }",
+    ).unwrap().compile_policy_bound("ingress", &[], &mut SetStore::new(), &bindings).unwrap().unwrap();
+    let chain = PolicyChain::from_named(vec![NamedPolicy::from_rpol(
+        "ingress".into(),
+        Arc::new(compiled),
+    )]);
+    let (mut session, _) =
+        retention_session_with_chain(Some(chain), |config| config.explain_enabled = true);
+    let prefix = v4_prefix(1);
+    let update = retention_update(&[prefix, v4_prefix(2)], &[]);
+    let explain = |session: &mut PeerSession| {
+        let (tx, mut rx) = oneshot::channel();
+        session.answer_explain_import_policy(
+            Afi::Ipv4,
+            Safi::Unicast,
+            Prefix::V4(prefix),
+            None,
+            tx,
+        );
+        rx.try_recv().unwrap().unwrap().matches.remove(0)
+    };
+    session.process_update(update.clone()).await;
+    assert_eq!(handle.refresh(contents("65002\n")), None);
+    let original = explain(&mut session);
+    assert_eq!(original.statements[0].term_name.as_deref(), Some("listed"));
+    assert!(!original.trace_superseded_by_dataset);
+    let LookupResult::Hit(first) = original.result else {
+        panic!("missing first decision")
+    };
+    let LookupResult::Hit(second) = session.import_decision_cache.lookup(
+        &retention_key(v4_prefix(2)),
+        session.import_policy_generation,
+    ) else {
+        panic!("missing sibling decision")
+    };
+    assert!(Arc::ptr_eq(&first.policy_context, &second.policy_context));
+    assert_eq!(&*first.policy_context.dataset_generations, &[1]);
+
+    handle.refresh(contents("65003\n")).unwrap();
+    let previous = explain(&mut session);
+    assert_eq!(previous.statements, []);
+    assert!(previous.trace_superseded_by_dataset);
+    let LookupResult::Hit(decision) = previous.result else {
+        panic!("chain generation is unchanged")
+    };
+    assert_eq!(decision.outcome, CachedOutcome::Deny);
+    assert_eq!(decision.matched_policy.as_deref(), Some("ingress"));
+
+    session.process_update(update).await;
+    let refreshed = explain(&mut session);
+    assert_eq!(refreshed.statements[0].term_name.as_deref(), Some("other"));
+    assert!(!refreshed.trace_superseded_by_dataset);
+}
+
 /// Statement-level explain (the ADR-0073 deferred enrichment): a
 /// current-generation Hit re-derives WHICH statement inside the matched
 /// chain decided, through the real command dispatch path. A

@@ -3276,6 +3276,7 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
             as_path_prepend: vec![],
         });
         let permit = |path_id: u32| server_proto::ImportExplainMatch {
+            trace_superseded_by_dataset: false,
             outcome: server_proto::ImportExplainOutcome::Permit as i32,
             peer_address: peer_address.clone(),
             peer_interface: peer_interface.clone(),
@@ -3309,6 +3310,7 @@ impl rustbgpd_api::proto::policy_service_server::PolicyService for MockPolicySer
             None => vec![
                 permit(1),
                 server_proto::ImportExplainMatch {
+                    trace_superseded_by_dataset: false,
                     outcome: server_proto::ImportExplainOutcome::Deny as i32,
                     peer_address: peer_address.clone(),
                     peer_interface: peer_interface.clone(),

@@ -1995,6 +1995,10 @@ message ImportExplainMatch {
   // neighbor; empty for a numbered one. peer_address stays a bare IP
   // literal.
   string peer_interface = 14;
+  // A referenced dataset changed without a chain install. The cached
+  // decision still applies to the old inputs; statements is empty rather
+  // than attributing it to terms selected by the new dataset.
+  bool trace_superseded_by_dataset = 15;
 }
 
 // One step of the statement-level import-chain trace: how a single

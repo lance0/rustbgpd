@@ -273,6 +273,7 @@ fn resolved_match_to_proto(
         prefix: prefix.to_string(),
         prefix_length,
         path_id: resolved.path_id,
+        trace_superseded_by_dataset: resolved.trace_superseded_by_dataset,
         afi_safi,
         matched_policy: String::new(),
         rpki_validation: String::new(),
@@ -1676,7 +1677,6 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         // never records decisions renders as CACHE_DISABLED; only an
         // enabled cache with no record is a genuine NOT_SEEN.
         let no_session = reply.is_none();
-        let cache_enabled = reply.as_ref().is_some_and(|r| r.cache_enabled);
         let (cache_size, evictions_since_reset) = match &reply {
             Some(r) if r.cache_enabled => (
                 Some(u64::try_from(r.cache_size).unwrap_or(u64::MAX)),
@@ -1707,7 +1707,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
         if matches.is_empty() {
             let outcome = if no_session {
                 proto::ImportExplainOutcome::NoSession
-            } else if cache_enabled {
+            } else if cache_size.is_some() {
                 proto::ImportExplainOutcome::NotSeen
             } else {
                 proto::ImportExplainOutcome::CacheDisabled
@@ -1722,6 +1722,7 @@ impl proto::policy_service_server::PolicyService for PolicyService {
                 req.afi_safi,
                 ResolvedMatch {
                     path_id: req.path_id.unwrap_or(0),
+                    trace_superseded_by_dataset: false,
                     result: LookupResult::NotSeen,
                     statements: Vec::new(),
                 },
@@ -3643,6 +3644,7 @@ mod tests {
         use std::time::SystemTime;
 
         let resolved = ResolvedMatch {
+            trace_superseded_by_dataset: false,
             path_id: 0,
             result: LookupResult::Hit(CachedDecision {
                 outcome: CachedOutcome::Permit,
@@ -3681,14 +3683,26 @@ mod tests {
                 },
             ],
         };
-        let m = resolved_match_to_proto(
-            "10.0.0.2",
-            &PeerKey::new("10.0.0.2".parse().unwrap(), None),
-            "192.0.2.0",
-            24,
-            proto::AddressFamily::Ipv4Unicast as i32,
-            resolved,
-        );
+        let render = |row| {
+            resolved_match_to_proto(
+                "10.0.0.2",
+                &PeerKey::new("10.0.0.2".parse().unwrap(), None),
+                "192.0.2.0",
+                24,
+                proto::AddressFamily::Ipv4Unicast as i32,
+                row,
+            )
+        };
+        let old = render(ResolvedMatch {
+            trace_superseded_by_dataset: true,
+            statements: vec![],
+            ..resolved.clone()
+        });
+        assert!(old.trace_superseded_by_dataset);
+        assert_eq!(old.outcome, proto::ImportExplainOutcome::Permit as i32);
+        assert_eq!(old.matched_policy, "edge-import");
+        assert_eq!(old.statements, []);
+        let m = render(resolved);
         assert_eq!(m.matched_policy, "edge-import");
         assert_eq!(m.statements.len(), 2);
         let matched = &m.statements[0];
@@ -4120,6 +4134,7 @@ mod tests {
         for matches in [
             Vec::new(),
             vec![ResolvedMatch {
+                trace_superseded_by_dataset: false,
                 path_id: 7,
                 result: LookupResult::NotSeen,
                 statements: Vec::new(),
@@ -4191,6 +4206,7 @@ mod tests {
                 cache_size: 4096,
                 evictions_since_reset: 995_000,
                 matches: vec![ResolvedMatch {
+                    trace_superseded_by_dataset: false,
                     path_id: 0,
                     result: LookupResult::Evicted,
                     statements: Vec::new(),

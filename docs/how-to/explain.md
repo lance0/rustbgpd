@@ -279,6 +279,11 @@ cached `deny` available to explain why the route was never accepted. If one
 UPDATE withdraws and announces the same prefix and path ID, explain shows
 the new decision.
 
+If you see `statements: superseded by a dataset change`, the peer has not
+yet supplied a new decision for this path since a policy dataset changed.
+The permit or deny and policy name still describe the earlier evaluation.
+JSON includes `trace_superseded_by_dataset: true` in this case.
+
 `cache_size` (default 4096) is **per session**, and both settings are
 global — there is no per-peer or per-group override. At the default
 size retention is **partial-table**: a peer announcing more than 4096
