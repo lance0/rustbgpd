@@ -131,6 +131,8 @@ impl InboundRibBackpressureCause {
 /// Paced RIB jobs whose fallbacks `bgp_rib_paced_fallback_total` counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PacedJob {
+    /// Updating unicast origin validation after a VRP cache change.
+    VrpValidation,
     /// A cold registration's first group table, built a page at a time.
     FirstGroupBuild,
     /// A per-client-best founder's first group table.
@@ -165,7 +167,8 @@ pub enum PacedJob {
 
 impl PacedJob {
     /// Every job label.
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
+        Self::VrpValidation,
         Self::FirstGroupBuild,
         Self::PerClientBestBuild,
         Self::ReloadBuild,
@@ -186,6 +189,7 @@ impl PacedJob {
     #[must_use]
     pub const fn as_str(self) -> &'static str {
         match self {
+            Self::VrpValidation => "vrp_validation",
             Self::FirstGroupBuild => "first_group_build",
             Self::PerClientBestBuild => "per_client_best_build",
             Self::ReloadBuild => "reload_build",

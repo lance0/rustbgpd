@@ -9173,8 +9173,11 @@ fn read_config_text(
     path: &Path,
 ) -> std::io::Result<(String, rustbgpd_policy::datasets::SourceFileTarget)> {
     let (mut file, target) = open_config_file(path)?;
+    let before = file.metadata()?;
     let mut bytes = Vec::new();
     rustbgpd_api::credential_file::read_bounded(&mut file, MAX_CONFIG_FILE_BYTES, &mut bytes)?;
+    let after = file.metadata()?;
+    rustbgpd_policy::datasets::check_unchanged_after_read(&before, &after, bytes.len())?;
     let text = String::from_utf8(bytes)
         .map_err(|error| std::io::Error::new(std::io::ErrorKind::InvalidData, error))?;
     Ok((text, target))

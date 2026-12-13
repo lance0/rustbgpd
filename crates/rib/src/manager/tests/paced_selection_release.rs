@@ -3,7 +3,7 @@
 use super::*;
 use crate::update::{RoutePage, RoutePageError, RoutePageVersion, RouteQueryFilter, RouteQueryKey};
 
-const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
+pub(in crate::manager) const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const TARGET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
 const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 const ROUTES: u32 = 2_049;
@@ -958,6 +958,142 @@ fn source_end_of_rib() -> RibUpdate {
         afi: FAMILY.0,
         safi: FAMILY.1,
     }
+}
+
+#[test]
+fn vrp_walk_keeps_even_a_small_release_behind_the_new_verdict() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+    let mut manager = gated_source(mpsc::channel(1).1);
+    let mut outbound = private_receiver(&mut manager, TARGET);
+    let key = Ipv4Prefix::new(Ipv4Addr::new(10, 0, 1, 0), 24);
+    let row = make_route_with_as_path(key, SOURCE, vec![65001]);
+    manager.handle_update(update(vec![row], vec![]));
+    drain_route_chunks(&mut manager);
+    manager.handle_rpki_cache_update(Arc::new(VrpTable::new(vec![])), None);
+    let vrp = VrpEntry {
+        prefix: key.addr.into(),
+        prefix_len: 24,
+        max_len: 24,
+        origin_asn: 65001,
+    };
+    let mut delta = vec![
+        VrpEntry {
+            prefix: Ipv4Addr::LOCALHOST.into(),
+            ..vrp.clone()
+        };
+        crate::loc_rib::REGISTRATION_PAGE_SIZE
+    ];
+    delta.push(vrp.clone());
+    manager.start_vrp_walk(Arc::new(VrpTable::new(vec![vrp])), Some(delta), None);
+    manager.handle_update(source_end_of_rib());
+    assert!(manager.selection_deferred(FAMILY));
+    assert!(outbound.try_recv().is_err());
+    while manager.advance_validation_walk() {}
+    assert!(manager.loc_rib.is_empty());
+    drain_unicast_release(&mut manager);
+    drain_resync_ticks(&mut manager);
+    let first = outbound.try_recv().unwrap();
+    assert_eq!(first.announce[0].validation_state, RpkiValidation::Valid);
+    assert_eq!(
+        manager
+            .loc_rib
+            .get(&Prefix::V4(key))
+            .unwrap()
+            .validation_state,
+        RpkiValidation::Valid
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn waiting_validation_permits_do_not_block_an_update_or_get_lost_at_eof() {
+    let (tx, rx) = mpsc::channel(4);
+    let mut m = gated_source(rx);
+    start_release(&mut m);
+    let gate = Arc::new(tokio::sync::Semaphore::new(2));
+    tx.try_send(RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+        delta: None,
+        admission: Some(gate.clone().try_acquire_owned().unwrap()),
+    })
+    .unwrap();
+    tx.try_send(RibUpdate::AspaTableUpdate {
+        table: Arc::new(rustbgpd_rpki::AspaTable::new(vec![])),
+        changed_customer_asns: None,
+        admission: Some(gate.clone().try_acquire_owned().unwrap()),
+    })
+    .unwrap();
+    let extra = make_indexed_route(ROUTES + 1, SOURCE);
+    let key = extra.prefix;
+    tx.try_send(update(vec![extra], vec![])).unwrap();
+    drop(tx);
+    let now = tokio::time::Instant::now();
+    let timer = ExpiryTimer::SelectionDeferral;
+    m.expiry_cutoffs
+        .observe(timer, Some(now), now, m.primary_backlog());
+    for left in (0..3).rev() {
+        assert!(m.drain_before_expiry(timer).await);
+        assert_eq!(m.expiry_cutoffs.remaining(timer), left);
+    }
+    // The charged UPDATE's own route chunk must finish before expiry.
+    assert!(m.drain_before_expiry(timer).await);
+    assert!(!m.drain_before_expiry(timer).await);
+    assert!(m.release_owns_selection());
+    assert!(m.ribs[&peer_v4(SOURCE)].get(&key, 0).is_some());
+    assert_eq!(gate.available_permits(), 0);
+    assert!(m.vrp_table.is_none() && m.aspa_table.is_none());
+    let m = Box::pin(m.run_actor()).await;
+    assert!(m.vrp_table.is_some() && m.aspa_table.is_some());
+    assert_eq!(gate.available_permits(), 2);
+    assert!(m.loc_rib.get(&key).is_some());
+}
+
+#[test]
+fn vrp_install_waits_for_older_release_selection_delivery_and_markers() {
+    let manager = release_before_snapshot(RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+        delta: None,
+        admission: None,
+    });
+    assert!(manager.vrp_table.is_some());
+}
+
+#[test]
+fn aspa_install_waits_for_older_release_selection_delivery_and_markers() {
+    let manager = release_before_snapshot(RibUpdate::AspaTableUpdate {
+        table: Arc::new(rustbgpd_rpki::AspaTable::new(vec![])),
+        changed_customer_asns: None,
+        admission: None,
+    });
+    assert!(manager.aspa_table.is_some());
+}
+
+fn release_before_snapshot(update: RibUpdate) -> RibManager {
+    let (tx, rx) = mpsc::channel(4);
+    let mut manager = gated_source(rx);
+    let mut outbound = private_receiver(&mut manager, TARGET);
+    let expected = start_release(&mut manager);
+    tx.try_send(update).unwrap();
+    let mut delivery = false;
+    let mut rows = BTreeSet::new();
+    let mut marker = false;
+    while manager.release_owns_selection() {
+        delivery |= manager.release_delivery_pending();
+        assert!(manager.try_recv_primary().is_none());
+        manager.advance_unicast_release();
+        if !manager.release_delivery_pending() {
+            manager.resync_dirty_peers_bounded();
+        }
+        while let Ok(u) = outbound.try_recv() {
+            apply(&mut rows, &u);
+            marker |= u.end_of_rib.contains(&FAMILY);
+        }
+    }
+    assert!(delivery);
+    assert_eq!(rows, expected);
+    assert!(marker);
+    assert!(manager.advance_validation_walk());
+    while manager.advance_validation_walk() {}
+    manager
 }
 
 fn drive_release(manager: &mut RibManager) -> ReleaseWork {
@@ -2174,4 +2310,168 @@ fn export_reevaluation_mid_selection_counts_as_the_eighth_discard() {
     let mut table = InitialTable::default();
     table.receive(&mut outbound);
     assert_eq!((table.rows, table.markers), (BTreeSet::from([key]), 1));
+}
+
+/// A staged release that a new waiter cancels ends without ending the
+/// walk, so a second update of the open kind must not leave its slot yet.
+#[test]
+fn a_canceled_stage_keeps_a_second_cache_update_behind_the_open_one() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+    let survivor = peer_v4(Ipv4Addr::new(203, 0, 113, 10));
+    let new_waiter = peer_v4(Ipv4Addr::new(203, 0, 113, 11));
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = held_families(rx, &[(survivor, FAMILY), (new_waiter, FAMILY)]);
+    let _surviving_session = gr_session(&mut manager, survivor, 11, FAMILY);
+    let _replacement = gr_session(&mut manager, survivor, 12, FAMILY);
+    register_test_peer(&mut manager, peer_v4(SOURCE), 1);
+    receive_held_rows(&mut manager, vec![]);
+    let all = |asn| VrpEntry {
+        prefix: Ipv4Addr::UNSPECIFIED.into(),
+        prefix_len: 0,
+        max_len: 32,
+        origin_asn: asn,
+    };
+    let table = |entries| Arc::new(VrpTable::new(entries));
+    let up = |table, delta| RibUpdate::RpkiCacheUpdate {
+        table,
+        delta,
+        admission: None,
+    };
+    let first = table(vec![all(65001)]);
+    let second = table(vec![
+        all(65001),
+        VrpEntry {
+            prefix_len: 32,
+            ..all(7)
+        },
+    ]);
+    manager.handle_update(up(first, None));
+    assert!(manager.validation_walk.is_some());
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: survivor,
+        session_id: 12,
+    });
+    assert!(manager.release_owns_selection() && manager.validation_walk.is_some());
+    let later = up(
+        Arc::clone(&second),
+        Some(vec![VrpEntry {
+            prefix_len: 32,
+            ..all(7)
+        }]),
+    );
+    tx.try_send(later).unwrap();
+    assert!(manager.try_recv_primary().is_none());
+    assert_eq!(manager.waiting_validation.len(), 1);
+    let _new = gr_session(&mut manager, new_waiter, 1, FAMILY);
+    assert!(!manager.release_owns_selection(), "the stage is canceled");
+    assert!(manager.validation_walk.is_some(), "the walk is still open");
+    while manager.advance_validation_walk() {}
+    assert!(manager.waiting_validation.is_empty());
+    assert!(Arc::ptr_eq(manager.vrp_table.as_ref().unwrap(), &second));
+    for rib in manager.ribs.values() {
+        for route in rib.iter() {
+            assert_eq!(
+                route.validation_state,
+                crate::manager::helpers::validate_route_rpki(route, &second, None),
+                "{}",
+                route.prefix
+            );
+        }
+    }
+}
+
+/// A collision stage waits behind a validation walk, then a new
+/// waiter joins. Its routes are still due, so the family stays held.
+fn stage_then_waiter(walk: bool) {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+    let survivor = peer_v4(Ipv4Addr::new(203, 0, 113, 10));
+    let new_waiter = peer_v4(Ipv4Addr::new(203, 0, 113, 11));
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = held_families(rx, &[(survivor, FAMILY), (new_waiter, FAMILY)]);
+    let _surviving_session = gr_session(&mut manager, survivor, 11, FAMILY);
+    let _replacement = gr_session(&mut manager, survivor, 12, FAMILY);
+    register_test_peer(&mut manager, peer_v4(SOURCE), 1);
+    receive_held_rows(&mut manager, vec![]);
+    if walk {
+        let table = Arc::new(VrpTable::new(vec![VrpEntry {
+            prefix: Ipv4Addr::UNSPECIFIED.into(),
+            prefix_len: 0,
+            max_len: 32,
+            origin_asn: 65001,
+        }]));
+        manager.handle_update(RibUpdate::RpkiCacheUpdate {
+            table,
+            delta: None,
+            admission: None,
+        });
+        assert!(manager.validation_walk.is_some());
+    }
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: survivor,
+        session_id: 12,
+    });
+    assert!(manager.release_owns_selection(), "staged");
+    let _new = gr_session(&mut manager, new_waiter, 1, FAMILY);
+    while manager.advance_validation_walk() {}
+    for _ in 0..ROUTES * 4 {
+        if !manager.unicast_release_runnable() {
+            break;
+        }
+        manager.advance_unicast_release();
+    }
+    assert_eq!(
+        (manager.selection_deferred(FAMILY), manager.loc_rib.len()),
+        (true, 0),
+        "selected before the new waiter sent its routes"
+    );
+}
+
+#[test]
+fn a_waiter_that_joins_a_staged_family_holds_it_again() {
+    stage_then_waiter(false);
+}
+#[test]
+fn a_waiter_that_joins_behind_a_validation_walk_holds_the_family_again() {
+    stage_then_waiter(true);
+}
+
+/// With no admission permit, a newer update of a kind can arrive after the
+/// release while the older one still waits for its turn.
+#[test]
+fn a_waiting_cache_update_keeps_its_place_before_a_newer_one() {
+    let (tx, rx) = mpsc::channel(8);
+    let mut manager = gated_source(rx);
+    start_release(&mut manager);
+    let table = || Arc::new(rustbgpd_rpki::AspaTable::new(vec![]));
+    let aspa = |table| RibUpdate::AspaTableUpdate {
+        table,
+        changed_customer_asns: None,
+        admission: None,
+    };
+    tx.try_send(RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(rustbgpd_rpki::VrpTable::new(vec![])),
+        delta: None,
+        admission: None,
+    })
+    .unwrap();
+    tx.try_send(aspa(table())).unwrap();
+    assert!(manager.try_recv_primary().is_none());
+    assert!(manager.try_recv_primary().is_none());
+    assert_eq!(manager.waiting_validation.len(), 2);
+    while manager.release_owns_selection() {
+        manager.advance_unicast_release();
+        while manager.process_next_route_chunk() {}
+    }
+    assert!(manager.advance_validation_walk(), "the VRP update starts");
+    let newest = table();
+    tx.try_send(aspa(Arc::clone(&newest))).unwrap();
+    assert!(
+        manager.try_recv_primary().is_none(),
+        "it passed the waiting update"
+    );
+    while manager.advance_validation_walk() {}
+    let next = manager.try_recv_primary().expect("the newest table");
+    manager.handle_update(next);
+    while manager.advance_validation_walk() {}
+    assert!(Arc::ptr_eq(manager.aspa_table.as_ref().unwrap(), &newest));
 }

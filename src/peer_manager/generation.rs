@@ -556,7 +556,11 @@ impl PeerManager {
                 )
                 .await
             {
-                OwnedHotUpdatePeerOutcome::Success => applied.hot_priors.push((prior, latch)),
+                OwnedHotUpdatePeerOutcome::Success => {
+                    applied.hot_priors.push((prior, latch));
+                    self.drain_operator_queries(OperatorReadAdmission::Served)
+                        .await;
+                }
                 OwnedHotUpdatePeerOutcome::RejectedNoEffect(error) => {
                     return self
                         .fail_reload_generation(
@@ -939,8 +943,20 @@ impl PeerManager {
         }
     }
 
+    fn unwind_read_admission(failures: &[String], reason: &'static str) -> OperatorReadAdmission {
+        if failures.is_empty() {
+            OperatorReadAdmission::Served
+        } else {
+            OperatorReadAdmission::Fenced { reason }
+        }
+    }
+
     /// Restore retained priors in reverse application order. Every step is
     /// attempted; the aggregated error names each one that failed.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "reload unwind restores each applied phase in reverse order and gates reads on prior errors"
+    )]
     async fn unwind_reload_generation(
         &mut self,
         mut applied: AppliedEffects,
@@ -989,7 +1005,16 @@ impl PeerManager {
             }
         }
         if let Some(priors) = applied.reshape_priors
-            && let Err(error) = self.restore_peer_reshape_priors(priors, None).await
+            && let Err(error) = self
+                .restore_peer_reshape_priors(
+                    priors,
+                    None,
+                    Self::unwind_read_admission(
+                        &failures,
+                        "a failed earlier restoration can leave neighbor state inconsistent",
+                    ),
+                )
+                .await
         {
             failures.push(error.to_string());
         }
@@ -1004,34 +1029,38 @@ impl PeerManager {
                 )
                 .await
             {
-                Ok(()) => self.restore_max_prefix_latch(&peer, latch),
+                Ok(()) => {
+                    self.restore_max_prefix_latch(&peer, latch);
+                    if failures.is_empty() {
+                        self.drain_operator_queries(OperatorReadAdmission::Served)
+                            .await;
+                    }
+                }
                 Err(error) => failures.push(format!("restore hot update {peer}: {error}")),
             }
         }
         if let Some(priors) = applied.policy_priors
-            && let Err(error) = self.restore_resolved_policy_snapshot(
-                priors,
-                false,
-                if failures.is_empty() {
-                    OperatorReadAdmission::Served
-                } else {
-                    OperatorReadAdmission::Fenced {
-                        reason: "a failed earlier restoration can leave session knobs and manager metadata inconsistent",
-                    }
-                },
-            ).await
+            && let Err(error) = self
+                .restore_resolved_policy_snapshot(
+                    priors,
+                    false,
+                    Self::unwind_read_admission(
+                        &failures,
+                        "a failed earlier restoration can leave session knobs and manager metadata inconsistent",
+                    ),
+                )
+                .await
         {
             failures.push(format!("restore policy chains: {}", error.message));
         }
         if let Err(error) = self
-            .refresh_dataset_generation_dependents(&applied.dataset_dependents, None,
-                if failures.is_empty() {
-                    OperatorReadAdmission::Served
-                } else {
-                    OperatorReadAdmission::Fenced {
-                        reason: "a failed earlier restoration can leave session or policy metadata inconsistent",
-                    }
-                },
+            .refresh_dataset_generation_dependents(
+                &applied.dataset_dependents,
+                None,
+                Self::unwind_read_admission(
+                    &failures,
+                    "a failed earlier restoration can leave session or policy metadata inconsistent",
+                ),
             )
             .await
         {

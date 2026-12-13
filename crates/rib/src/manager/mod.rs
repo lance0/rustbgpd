@@ -62,6 +62,7 @@ mod slice_timing;
 pub(crate) use slice_timing::record_work;
 mod source_departure;
 mod update_groups;
+mod vrp_validation;
 
 #[cfg(test)]
 mod tests;
@@ -989,7 +990,7 @@ pub struct RibManager {
     /// Cached ORR topology + per-vantage SPF state (RFC 9107), rebuilt
     /// by [`Self::recompute_orr`] at every BGP-LS mutation seam. Empty
     /// while `peer_orr_vantage` is empty (zero non-ORR cost).
-    orr: crate::orr::OrrState,
+    orr: Box<crate::orr::OrrState>,
     /// Topology built on demand for paged topology reads while no vantage
     /// cache exists, tagged with the table page version it was built under.
     /// Dropped when that version advances or the vantage cache takes over,
@@ -1235,6 +1236,9 @@ pub struct RibManager {
     local_as: Option<u32>,
     /// Current RPKI VRP table for origin validation. `None` = no RPKI data.
     vrp_table: Option<Arc<VrpTable>>,
+    validation_walk: Option<Box<vrp_validation::ValidationWalk>>,
+    /// One admitted snapshot per kind behind an older startup release.
+    waiting_validation: VecDeque<RibUpdate>,
     /// Current ASPA table for path verification. `None` = no ASPA data.
     aspa_table: Option<Arc<rustbgpd_rpki::AspaTable>>,
     route_events_tx: broadcast::Sender<Arc<RouteEvent>>,
@@ -1335,7 +1339,7 @@ pub struct RibManager {
     /// still reach the remaining receivers.
     pending_evpn_fanout: Option<distribution::PendingEvpnFanout>,
     /// Retained receive-side `FlowSpec` feasibility; empty when disabled.
-    flowspec_validation: flowspec_validation::ValidationState,
+    flowspec_validation: Box<flowspec_validation::ValidationState>,
     /// One explicit shared policy transition advanced by the actor itself.
     /// While present, only the dedicated type-narrow readiness lane may
     /// interleave; general queries, primary mutations, and timers remain
@@ -3502,7 +3506,7 @@ impl RibManager {
             peer_otc_blocked: HashMap::new(),
             pending_otc_blocked: HashMap::new(),
             peer_orr_vantage: HashMap::new(),
-            orr: crate::orr::OrrState::default(),
+            orr: Box::default(),
             orr_page_topology: None,
             #[cfg(test)]
             orr_page_topology_builds: 0,
@@ -3630,6 +3634,8 @@ impl RibManager {
             adj_rib_out_commit_stats: AdjRibOutCommitStats::default(),
             local_as: None,
             vrp_table: None,
+            validation_walk: None,
+            waiting_validation: VecDeque::new(),
             aspa_table: None,
             route_events_tx,
             fib_candidate_changes_tx: watch::channel(0).0,
@@ -3671,7 +3677,7 @@ impl RibManager {
             departure_units_this_turn: 0,
             dispatching_ingest_permits: smallvec::SmallVec::new(),
             pending_evpn_fanout: None,
-            flowspec_validation: flowspec_validation::ValidationState::default(),
+            flowspec_validation: Box::default(),
             pending_clean_policy_transition: None,
             authoritative_source_batch: None,
             post_commit_query_trace: None,
@@ -4665,13 +4671,10 @@ impl RibManager {
             | RibUpdate::PeerDeleted { .. }
             | RibUpdate::RebindPeer { .. }
             | RibUpdate::ExpireInjectionLeases { .. } => self.advance_all_route_pages(),
-            // Unicast origination and validation inputs: `FlowSpec`
-            // feasibility reacts only through its own selection.
+            // Cache updates advance at publication, only on changed pages.
             RibUpdate::InjectRoute { .. }
             | RibUpdate::InjectLeasedRoute { .. }
-            | RibUpdate::WithdrawInjected { .. }
-            | RibUpdate::RpkiCacheUpdate { .. }
-            | RibUpdate::AspaTableUpdate { .. } => self.advance_all_route_pages_except_flowspec(),
+            | RibUpdate::WithdrawInjected { .. } => self.advance_all_route_pages_except_flowspec(),
             // Even a no-op re-add advances, as unicast injection does.
             RibUpdate::InjectFlowSpec { .. }
             | RibUpdate::InjectLeasedFlowSpec { .. }
@@ -5655,6 +5658,17 @@ impl RibManager {
                 return None;
             }
         }
+        if self.validation_waits(&primary.update) {
+            // Count admission against due timers now. Keep the envelope
+            // (including its permit) off the FIFO until delivery finishes.
+            if self.release_owns_selection() && !self.validation_queued(&primary.update) {
+                self.charge_primary_admission();
+                self.waiting_validation.push_back(primary.update);
+            } else {
+                self.parked.put_classified(primary);
+            }
+            return None;
+        }
         self.charge_primary_admission();
         Some(primary)
     }
@@ -5763,6 +5777,16 @@ impl RibManager {
         // A retained session end was admitted before this deadline. Let it
         // replay before the expiry, as it ran first when it held the head.
         if self.seal_behind_retained_session_end() {
+            return true;
+        }
+        // The pre-deadline head still owns its FIFO position. Give the older
+        // release a page here, since a due timer precedes its normal turn.
+        if remaining > 0 && self.parked.head().is_some_and(|u| self.validation_waits(u)) {
+            if self.validation_walk.is_none() {
+                self.advance_unicast_release();
+                self.drain_readiness_queries(None);
+                tokio::task::yield_now().await;
+            }
             return true;
         }
         self.expiry_cutoffs.clear(timer);
@@ -5923,6 +5947,7 @@ impl RibManager {
             && self.parked.indexed_rows() == 0;
         if !self.traced_route_chunk() {
             let parked = self.first_group_deferred_intents.len();
+            let caches = self.waiting_validation.len();
             // A read-ahead that hashed rows or probed tables takes this
             // unit: it admits nothing and serves the queries below.
             let (update, read, fifo) = match self.take_overtake(RibInboundOvertakeSeam::Drain) {
@@ -5951,7 +5976,10 @@ impl RibManager {
                 {
                     self.traced_route_chunk();
                 }
-            } else if !read && parked == self.first_group_deferred_intents.len() {
+            } else if !read
+                && parked == self.first_group_deferred_intents.len()
+                && caches == self.waiting_validation.len()
+            {
                 return false;
             }
         }
@@ -7160,17 +7188,14 @@ impl RibManager {
                 delta,
                 admission,
             } => {
-                self.handle_rpki_cache_update(table, delta);
-                // Applied: the sender may queue its next table.
-                drop(admission);
+                self.start_vrp_walk(table, delta, admission);
             }
             RibUpdate::AspaTableUpdate {
                 table,
                 changed_customer_asns,
                 admission,
             } => {
-                self.handle_aspa_cache_update(table, changed_customer_asns);
-                drop(admission);
+                self.start_aspa_walk(table, changed_customer_asns, admission);
             }
             RibUpdate::InjectFlowSpec { route, reply } => self.handle_inject_flowspec(route, reply),
             RibUpdate::InjectLeasedFlowSpec {
@@ -8775,7 +8800,7 @@ impl RibManager {
             crate::orr::rebuild_growth::record("orr_signatures", reserved.3, signatures.capacity());
         }
         std::mem::replace(
-            &mut self.orr,
+            &mut *self.orr,
             crate::orr::OrrState {
                 topology,
                 spf,
@@ -9171,10 +9196,12 @@ impl RibManager {
                 // One bounded validation slice per ordinary actor turn, including
                 // under sustained primary traffic. Clean transitions above retain
                 // their existing ownership fence.
+                let validated_unicast = self.advance_validation_walk();
                 let validated_flowspec = self.process_flowspec_validation_chunk();
                 let retired_dampening =
                     self.dampening_history.retire(ROUTES_RECEIVED_CHUNK_SIZE) > 0;
-                let progressed = validated_flowspec || retired_dampening || released_read;
+                let progressed =
+                    validated_unicast || validated_flowspec || retired_dampening || released_read;
                 if progressed {
                     self.drain_readiness_queries(None);
                     self.drain_queries(QUERY_BUDGET_PER_CHUNK);
@@ -9526,7 +9553,7 @@ impl RibManager {
                 continue;
             }
 
-            if self.unicast_release_runnable() {
+            if self.validation_walk.is_none() && self.unicast_release_runnable() {
                 if (release_primary_due || self.marker_waits_for_distribution())
                     && self.drain_ready_updates().await
                 {
