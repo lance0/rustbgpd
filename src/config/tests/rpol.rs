@@ -1423,3 +1423,69 @@ fn chain_static_loop_fuel_rejects_four_members_and_permits_three() {
     .unwrap_err();
     assert_over_fuel(err, "SetGlobalImportChain");
 }
+
+#[test]
+fn policy_definition_names_reject_parentheses_with_and_without_rpol() {
+    // 1. Next to an `.rpol` template `customer-in(lp: u32)`: a TOML definition
+    // named `"customer-in(200)"` must be refused instead of shadowing the call.
+    let source = "policy customer-in(lp: u32) {\n  term set-lp { set local-pref lp\n accept }\n}\n";
+    let dir = rpol_config_dir(source, "\"customer-in(200)\"");
+    let mut with_rpol = load_dir(&dir).unwrap();
+    with_rpol.validate().expect("rpol call alone is valid");
+
+    let empty_def = NamedPolicyConfig {
+        default_action: "deny".to_string(),
+        statements: Vec::new(),
+    };
+    with_rpol
+        .policy
+        .definitions
+        .insert("customer-in(200)".to_string(), empty_def.clone());
+    let err = with_rpol.validate().unwrap_err();
+    assert!(
+        matches!(err, ConfigError::InvalidPolicyEntry { .. }),
+        "expected InvalidPolicyEntry with rpol, got {err:?}"
+    );
+    assert!(err.to_string().contains('('), "{err}");
+
+    // 2. Without any `.rpol` file at all: `(`, `)`, and call-shaped names are all refused.
+    let raw_toml = format!(
+        "{}\n[policy.definitions.\"customer-in(200)\"]\ndefault_action = \"deny\"\n",
+        valid_toml()
+    );
+    let err = parse(&raw_toml).unwrap_err();
+    assert!(
+        matches!(err, ConfigError::InvalidPolicyEntry { .. }),
+        "expected InvalidPolicyEntry from TOML without rpol, got {err:?}"
+    );
+    for bad_name in ["customer-in(200)", "open(only", "close)only"] {
+        let mut cfg = parse(valid_toml()).unwrap();
+        cfg.policy
+            .definitions
+            .insert(bad_name.to_string(), empty_def.clone());
+        let err = cfg.validate().unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidPolicyEntry { .. }),
+            "expected InvalidPolicyEntry for {bad_name:?}, got {err:?}"
+        );
+    }
+
+    // 3. API mutation (`SetPolicy`) goes through the same `parse_named_policy` check.
+    let mut api_cfg = parse(valid_toml()).unwrap();
+    let err = crate::policy_admin::apply_config_event(
+        &mut api_cfg,
+        &rustbgpd_api::peer_types::ConfigEvent::SetPolicy {
+            name: "customer-in(200)".to_string(),
+            definition: rustbgpd_api::peer_types::NamedPolicyDefinition {
+                default_action: "permit".to_string(),
+                statements: Vec::new(),
+            },
+            ack: None,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ConfigError::InvalidPolicyEntry { .. }),
+        "expected InvalidPolicyEntry from SetPolicy, got {err:?}"
+    );
+}
