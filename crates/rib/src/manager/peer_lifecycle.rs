@@ -1535,9 +1535,10 @@ impl RibManager {
         Some(match self.grouped_member_of(peer) {
             Some(gid) => self.pending_group_admitted.get(&peer).map_or_else(
                 || {
-                    self.group_ribs
-                        .get(&gid)
-                        .is_some_and(|group| group.adv_entry(peer, &prefix, path_id).is_some())
+                    self.group_ribs.get(&gid).is_some_and(|group| {
+                        self.grouped_member_unicast_entry(group, peer, &prefix, path_id)
+                            .is_some()
+                    })
                 },
                 |admitted| admitted.contains(&ExactExportKey::Unicast(prefix, path_id)),
             ),
