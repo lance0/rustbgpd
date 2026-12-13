@@ -2242,8 +2242,11 @@ UPDATE. A source route carrying `LLGR_STALE` (65535:6) counts as
 
 The same `page_version` on every page means the set of advertised rows and
 their route data did not change. It does not cover `stale` or `llgr_stale`:
-the daemon reads these flags when it builds each page. A change to either
-flag alone does not end a fenced `ListAdvertisedRoutes` walk with `ABORTED`.
+the daemon reads these flags when it builds each page, and a new flag value
+does not advance the version. The event that changed the flag can still
+advance it. Every received unicast announcement or withdrawal does, even an
+unchanged refresh, and then a fenced `ListAdvertisedRoutes` walk ends with
+`ABORTED`.
 
 The lookup follows the advertised source peer and NLRI, even if another
 peer now wins. An outbound Add-Path ID is not a received path ID. If that
