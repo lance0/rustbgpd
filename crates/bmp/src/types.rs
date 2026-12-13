@@ -115,6 +115,35 @@ impl BmpReplay {
     }
 }
 
+/// A Peer Up whose matching Peer Down can be lost on session abort.
+/// The event queue may be full, so eviction cannot use that queue.
+#[derive(Debug, Default)]
+pub struct BmpPeerEpoch {
+    abandoned: std::sync::atomic::AtomicBool,
+    wake: std::sync::OnceLock<Option<std::sync::Arc<tokio::sync::Notify>>>,
+}
+
+impl BmpPeerEpoch {
+    /// Invalidate just this Peer Up, never a successor on the same neighbor.
+    pub fn abandon(&self) {
+        self.abandoned
+            .store(true, std::sync::atomic::Ordering::Release);
+        // Either the manager registered first and gets the wake, or it
+        // observes the abandonment when it processes the queued Peer Up.
+        if let Some(wake) = self.wake.get_or_init(|| None) {
+            wake.notify_one();
+        }
+    }
+
+    pub(crate) fn register(&self, wake: &std::sync::Arc<tokio::sync::Notify>) {
+        self.wake.get_or_init(|| Some(wake.clone()));
+    }
+
+    pub(crate) fn abandoned(&self) -> bool {
+        self.abandoned.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// BMP event sent from transport to BMP manager.
 #[derive(Debug)]
 pub enum BmpEvent {
@@ -145,6 +174,8 @@ pub enum BmpEvent {
     },
     /// Peer session established.
     PeerUp {
+        /// Local cache lifetime, never encoded.
+        epoch: std::sync::Arc<BmpPeerEpoch>,
         /// Per-peer header data.
         peer_info: BmpPeerInfo,
         /// Raw local OPEN PDU bytes (including 19-byte BGP header).

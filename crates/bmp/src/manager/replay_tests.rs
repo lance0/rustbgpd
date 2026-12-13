@@ -38,6 +38,7 @@ fn manager(filters: &[(BmpMonitorFilter, BmpVersion)]) -> (BmpManager, Vec<mpsc:
 
 fn peer_up() -> BmpEvent {
     BmpEvent::PeerUp {
+        epoch: Arc::default(),
         peer_info: sample_peer_info(),
         local_open: Bytes::from_static(&[0xFF; 29]),
         remote_open: Bytes::from_static(&[0xFE; 29]),
@@ -384,6 +385,7 @@ async fn same_address_neighbors_keep_their_own_peer_up_and_replay() {
         unreachable!()
     };
     let second_up = BmpEvent::PeerUp {
+        epoch: Arc::default(),
         peer_info: second_info.clone(),
         local_open,
         remote_open,
