@@ -4215,6 +4215,7 @@ impl RibManager {
                             crate::manager::helpers::UNICAST_FAMILIES,
                             advertised,
                         );
+                        manager.refresh_outbound_gauges(member.peer);
                     }
                     flushed += batch;
                     if prepared.is_empty() || manager.poll_budget_spent(poll_start) {
@@ -9977,6 +9978,7 @@ impl RibManager {
                 crate::manager::helpers::UNICAST_FAMILIES,
                 advertised,
             );
+            self.refresh_outbound_gauges(peer);
         }
         receipt.member_emit_state_us = receipt
             .member_emit_state_us

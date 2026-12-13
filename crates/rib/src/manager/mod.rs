@@ -1316,6 +1316,8 @@ pub struct RibManager {
     actor_turn_check: Option<fn(&RibManager)>,
     #[cfg(test)]
     marker_retry_test_hook: Option<Arc<dyn Fn(&'static str) + Send + Sync>>,
+    #[cfg(test)]
+    test_replay_slots_after_accept: Option<usize>,
     #[cfg(feature = "bench-internals")]
     group_capture_observer: Option<bench_support::GroupCaptureObserver>,
     /// Runs synchronously at the start of every applied primary update.
@@ -3665,6 +3667,8 @@ impl RibManager {
             actor_turn_check: None,
             #[cfg(test)]
             marker_retry_test_hook: None,
+            #[cfg(test)]
+            test_replay_slots_after_accept: None,
             #[cfg(test)]
             test_primary_update_hook: None,
             #[cfg(feature = "bench-internals")]
@@ -7503,22 +7507,86 @@ impl RibManager {
         if self.peer_unexportable.is_empty() {
             return;
         }
+        // The liveness probe reads the route tables only, so the overlay can
+        // leave the manager for the pass.
+        let overlay = std::mem::take(&mut self.peer_unexportable);
+        // A FlowSpec, BGP-LS or RT-Constrain identity missing at path id 0
+        // is confirmed gone by walking that family's rows in every
+        // Adj-RIB-In, so the whole prune (walk and overlay cleanup) takes
+        // the readiness lane when one is present. Nested sections reuse the
+        // outer owner.
+        if overlay.values().flatten().any(|key| {
+            matches!(
+                key,
+                ExactExportKey::FlowSpec(_) | ExactExportKey::BgpLs(_) | ExactExportKey::Rtc(_)
+            )
+        }) {
+            self.with_ingest_readiness(|manager| manager.prune_overlay_rejections(overlay));
+        } else {
+            self.prune_overlay_rejections(overlay);
+        }
+    }
+
+    fn prune_overlay_rejections(&mut self, mut overlay: HashMap<PeerId, HashSet<ExactExportKey>>) {
         let readiness = self.replacement_readiness.clone();
         let checkpoint = || {
             replacement_readiness_checkpoint_at(&readiness, "exact_rejection_retirement", false);
         };
         #[cfg(test)]
         let reads = std::cell::Cell::new(0_u64);
-        // The liveness probe reads the route tables only, so the overlay can
-        // leave the manager for the pass.
-        let mut overlay = std::mem::take(&mut self.peer_unexportable);
+        let mut live = self.resolve_unindexed_export_liveness(overlay.values().flatten());
+        overlay.retain(|peer, rejected| {
+            checkpoint();
+            rejected.retain(|key| {
+                checkpoint();
+                let keep = match live.entry(key.nlri_identity()) {
+                    std::collections::hash_map::Entry::Occupied(probed) => *probed.get(),
+                    std::collections::hash_map::Entry::Vacant(unprobed) => {
+                        #[cfg(test)]
+                        reads.set(reads.get() + 1);
+                        let is_live = self.exact_export_nlri_is_live(unprobed.key(), &mut || {
+                            #[cfg(test)]
+                            reads.set(reads.get() + 1);
+                            checkpoint();
+                        });
+                        *unprobed.insert(is_live)
+                    }
+                } || self.peer_owes_proofless_grouped_withdrawal(*peer, key);
+                if !keep {
+                    self.adjust_group_rejection(*peer, key, false, None);
+                    self.unicast_release.rejections.record(*peer, key, false);
+                }
+                keep
+            });
+            if rejected.is_empty() {
+                self.clear_group_rejections(*peer);
+            }
+            !rejected.is_empty()
+        });
+        self.peer_unexportable = overlay;
+        #[cfg(test)]
+        {
+            self.test_exact_export_liveness_reads += reads.get();
+        }
+    }
+
+    /// Resolve liveness for unindexed families (`FlowSpec`, BGP-LS,
+    /// RT-Constrain): probe each distinct identity at path id 0 first, then
+    /// settle all path-0 misses in one walk per affected family under the
+    /// readiness lane.
+    fn resolve_unindexed_export_liveness<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'a ExactExportKey>,
+    ) -> HashMap<ExactExportKey, bool> {
+        let readiness = self.replacement_readiness.clone();
+        let checkpoint = || {
+            replacement_readiness_checkpoint_at(&readiness, "exact_rejection_retirement", false);
+        };
+        #[cfg(test)]
+        let reads = std::cell::Cell::new(0_u64);
         let mut live = HashMap::new();
-        // FlowSpec, BGP-LS and RT-Constrain have no per-NLRI index. Look each
-        // distinct identity up by key at path id 0 first; the ones that miss
-        // are dead or stored under another path id, and one walk of the
-        // family's rows settles all of them together.
         let mut unresolved = [false; 3];
-        for key in overlay.values().flatten() {
+        for key in keys {
             let family = match key {
                 ExactExportKey::FlowSpec(_) => 0,
                 ExactExportKey::BgpLs(_) => 1,
@@ -7558,39 +7626,11 @@ impl RibManager {
                 });
             });
         }
-        overlay.retain(|peer, rejected| {
-            checkpoint();
-            rejected.retain(|key| {
-                checkpoint();
-                let keep = match live.entry(key.nlri_identity()) {
-                    std::collections::hash_map::Entry::Occupied(probed) => *probed.get(),
-                    std::collections::hash_map::Entry::Vacant(unprobed) => {
-                        #[cfg(test)]
-                        reads.set(reads.get() + 1);
-                        let is_live = self.exact_export_nlri_is_live(unprobed.key(), &mut || {
-                            #[cfg(test)]
-                            reads.set(reads.get() + 1);
-                            checkpoint();
-                        });
-                        *unprobed.insert(is_live)
-                    }
-                };
-                if !keep {
-                    self.adjust_group_rejection(*peer, key, false, None);
-                    self.unicast_release.rejections.record(*peer, key, false);
-                }
-                keep
-            });
-            if rejected.is_empty() {
-                self.clear_group_rejections(*peer);
-            }
-            !rejected.is_empty()
-        });
-        self.peer_unexportable = overlay;
         #[cfg(test)]
         {
             self.test_exact_export_liveness_reads += reads.get();
         }
+        live
     }
 
     /// Walk the requested families whose received NLRI cannot be looked up
@@ -7814,26 +7854,27 @@ impl RibManager {
         mut withdrawn: HashSet<ExactExportKey>,
         mut rejected_withdrawn: HashSet<ExactExportKey>,
     ) {
+        let mut live = self.resolve_unindexed_export_liveness(&rejected_withdrawn);
         let readiness = self.replacement_readiness.clone();
         let mut checkpoint = || {
             replacement_readiness_checkpoint_at(&readiness, "exact_rejection_retirement", false);
         };
         #[cfg(test)]
         let reads = std::cell::Cell::new(0_u64);
-        let mut live = rejected_withdrawn
-            .iter()
-            .filter(|key| {
-                checkpoint();
+        for key in &rejected_withdrawn {
+            if live.contains_key(key) {
+                continue;
+            }
+            checkpoint();
+            #[cfg(test)]
+            reads.set(reads.get() + 1);
+            let is_live = self.exact_export_nlri_is_live(key, &mut || {
                 #[cfg(test)]
                 reads.set(reads.get() + 1);
-                self.exact_export_nlri_is_live(key, &mut || {
-                    #[cfg(test)]
-                    reads.set(reads.get() + 1);
-                    checkpoint();
-                })
-            })
-            .cloned()
-            .collect::<HashSet<_>>();
+                checkpoint();
+            });
+            live.insert(key.clone(), is_live);
+        }
         #[cfg(test)]
         {
             self.test_exact_export_liveness_reads += reads.get();
@@ -7844,7 +7885,9 @@ impl RibManager {
             rejected.retain(|key| {
                 checkpoint();
                 let identity = key.nlri_identity();
-                let keep = !rejected_withdrawn.contains(&identity) || live.contains(&identity);
+                let keep = !rejected_withdrawn.contains(&identity)
+                    || live.get(&identity).copied().unwrap_or(false)
+                    || self.peer_owes_proofless_grouped_withdrawal(*peer, key);
                 if !keep {
                     self.adjust_group_rejection(*peer, key, false, None);
                     self.unicast_release.rejections.record(*peer, key, false);
@@ -7857,9 +7900,51 @@ impl RibManager {
             !rejected.is_empty()
         });
         self.peer_unexportable = overlay;
-        retire_hash_set(&mut live, &mut checkpoint);
+        for _ in live.drain() {
+            checkpoint();
+        }
+        drop(live);
         retire_hash_set(&mut rejected_withdrawn, &mut checkpoint);
         retire_hash_set(&mut withdrawn, &mut checkpoint);
+    }
+
+    /// True while a dirty peer without an admitted-key proof still owes a
+    /// candidate withdrawal for `key` from shared group tombstones or regroup
+    /// residue. Keeping `peer_unexportable` until that resync runs lets
+    /// `try_send_and_commit_outbound_update` suppress a spurious wire
+    /// withdrawal for a route the peer never received and then retire the
+    /// record cleanly.
+    fn peer_owes_proofless_grouped_withdrawal(&self, peer: PeerId, key: &ExactExportKey) -> bool {
+        if self.pending_group_admitted.contains_key(&peer)
+            || (!self.dirty_peers.contains(&peer) && self.group_recovery_fallback(peer).is_none())
+        {
+            return false;
+        }
+        match key {
+            ExactExportKey::Unicast(prefix, path_id) => {
+                let k = (*prefix, *path_id);
+                self.grouped_member_of(peer)
+                    .and_then(|gid| self.group_ribs.get(&gid))
+                    .is_some_and(|g| g.dirty_members.contains(&peer) && g.tombstones.contains(&k))
+                    || self
+                        .pending_extra_withdraws
+                        .get(&peer)
+                        .is_some_and(|e| e.unicast.contains(&k))
+            }
+            ExactExportKey::Vpn(vpn_key) => {
+                let k = vpn_key.nlri_key;
+                self.vpn_grouped_member_of(peer)
+                    .and_then(|gid| self.group_ribs.get(&gid))
+                    .is_some_and(|g| {
+                        g.dirty_members.contains(&peer) && g.vpn_tombstones.contains(&k)
+                    })
+                    || self
+                        .pending_extra_withdraws
+                        .get(&peer)
+                        .is_some_and(|e| e.vpn.contains(&k))
+            }
+            _ => false,
+        }
     }
 
     /// Interned scope of the active session registered at `peer`, from the

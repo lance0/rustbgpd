@@ -2,12 +2,12 @@
 //! decoded output. No refusal keys are seeded into the RIB.
 use super::*;
 
-fn adjusted_policy() -> PolicyChain {
+fn adjusted_policy(tag: u32) -> PolicyChain {
     let entries = [0, 1]
         .map(|i| {
             let mut st = retention_statement(Some(Prefix::V4(v4_prefix(i))), PolicyAction::Permit);
-            st.modifications.communities_add.push(NEW);
-            if i == 0 {
+            st.modifications.communities_add.push(tag);
+            if i == 0 || tag == OLD {
                 st.modifications.set_next_hop =
                     Some(rustbgpd_policy::NextHopAction::Specific(SOURCE.into()));
             }
@@ -89,22 +89,41 @@ async fn send_input(primary: &mpsc::Sender<RibUpdate>, announced: Vec<Route>, wi
         .unwrap();
 }
 
-async fn change_policy(primary: &mpsc::Sender<RibUpdate>, peers: [PeerId; 2], restore: bool) {
+async fn change_policy(
+    primary: &mpsc::Sender<RibUpdate>,
+    peers: [PeerId; 2],
+    restore: bool,
+    clean: bool,
+) {
     let previous = group(primary, peers[0]).await.unwrap();
     assert!(previous.starts_with("group:"));
     assert_eq!(group(primary, peers[1]).await.unwrap(), previous);
     let next = if restore {
         policy(OLD)
     } else {
-        adjusted_policy()
+        adjusted_policy(NEW)
     };
-    let replacements = peers
+    let replacements: Vec<_> = peers
         .map(|peer| PeerExportPolicyReplacement {
             original_registration: None,
             peer,
             export_policy: Some(next.clone()),
         })
         .into();
+    if clean {
+        let (reply, result) = oneshot::channel();
+        primary
+            .try_send(RibUpdate::ReplacePeerExportPolicies {
+                preparation: None,
+                replacements: replacements.clone(),
+                reply,
+            })
+            .unwrap();
+        assert_eq!(
+            result.await.unwrap().unwrap(),
+            rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        );
+    }
     if restore {
         let (reply, response) = oneshot::channel();
         primary
@@ -212,7 +231,7 @@ async fn exercise_receiver_history() {
             "{peer}: missing native refusal: {counters:?}"
         );
     }
-    change_policy(&primary, peers, false).await;
+    change_policy(&primary, peers, false, false).await;
     assert_phase(
         &primary,
         &mut members,
@@ -225,8 +244,105 @@ async fn exercise_receiver_history() {
     .await;
     send_input(&primary, vec![], true).await;
     assert_phase(&primary, &mut members, &mut states, &[], &[0], NEW, &[1]).await;
-    change_policy(&primary, peers, true).await;
+    change_policy(&primary, peers, true, false).await;
     assert_phase(&primary, &mut members, &mut states, &[1], &[], OLD, &[1]).await;
     drop((primary, query, members));
     actor.await.unwrap();
+}
+
+// The old chain supplies an IPv4 next hop on both rows. Removing the rewrite
+// on row 1 must withdraw it from just the last member, not close its writer.
+async fn member_refusal(rs: bool, clean: bool) {
+    let (tx, rx) = mpsc::channel(16);
+    let (query, queries) = mpsc::channel(8);
+    let metrics = BgpMetrics::new();
+    let actor =
+        tokio::spawn(rustbgpd_rib::RibManager::new(rx, queries, None, None, metrics.clone()).run());
+    let limited = if rs {
+        connected_stream_pair().await
+    } else {
+        super::super::super::next_hop::connected_ipv6_stream_pair().await
+    };
+    let mut members = [
+        Member::with_profile(
+            &tx,
+            2,
+            rs,
+            rs,
+            connected_stream_pair().await,
+            adjusted_policy(OLD),
+        )
+        .await,
+        Member::with_profile(&tx, 3, rs, false, limited, adjusted_policy(OLD)).await,
+    ];
+    let peers = members
+        .each_ref()
+        .map(|m| PeerId::from_addr(m.session.peer_ip));
+    register_test_source(&tx, PeerId::from_ipv4(SOURCE), 0).await;
+    let routes = |asn| {
+        let mut row = make_sourced_route(SOURCE, v4_prefix(1), asn);
+        if rs {
+            row.next_hop = "2001:db8::9".parse().unwrap();
+            AttrSet::edit(&mut row.attributes, |a| {
+                a.retain(|p| !matches!(p, PathAttribute::NextHop(_)));
+            });
+        }
+        vec![make_sourced_route(SOURCE, v4_prefix(0), asn), row]
+    };
+    send_input(&tx, routes(65009), false).await;
+    dirty_prestage::settle(&tx, 2).await;
+    capture(&mut members, OLD, None).await;
+    change_policy(&tx, peers, false, clean).await;
+    // The refused receiver may get its own repair after the batch reply.
+    let repair = next_export(&mut members[1].exports).await;
+    members[1].session.test_drain_outbound(repair).await;
+    for reload in [true, false] {
+        if !reload {
+            send_input(&tx, routes(65010), false).await;
+            dirty_prestage::settle(&tx, 2).await;
+        }
+        for (i, member) in members.iter_mut().enumerate() {
+            let delta = member.read_delta().await;
+            let expected = [v4_prefix(0), v4_prefix(1)];
+            assert_eq!(
+                delta.announce.keys().copied().collect::<Vec<_>>(),
+                expected[..2 - i]
+            );
+            let removed = (reload && i == 1).then(|| v4_prefix(1));
+            assert_eq!(delta.withdraw, removed.into_iter().collect());
+            for attrs in delta.announce.values() {
+                assert!(attrs.contains(&PathAttribute::Communities(vec![NEW])));
+            }
+        }
+    }
+    let reason = if rs {
+        "ipv4_requires_extended_next_hop"
+    } else {
+        "missing_ipv4_next_hop"
+    };
+    let counters = counter_samples(&metrics, "bgp_exact_export_rejections_total");
+    assert!(
+        counters
+            .iter()
+            .any(|(labels, n)| labels["peer"] == peers[1].addr().to_string()
+                && labels["reason"] == reason
+                && *n > 0.0),
+        "{counters:?}"
+    );
+    drop((members, tx, query));
+    actor.await.unwrap();
+}
+
+#[tokio::test]
+async fn reload_refuses_missing_local_ipv4_only_for_the_last_member() {
+    for clean in [true, false] {
+        Box::pin(member_refusal(false, clean)).await;
+    }
+}
+
+#[tokio::test]
+async fn reload_refuses_missing_extended_next_hop_only_for_the_last_member() {
+    for clean in [true, false] {
+        Box::pin(member_refusal(true, clean)).await;
+    }
 }

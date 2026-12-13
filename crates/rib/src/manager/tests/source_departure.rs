@@ -973,6 +973,83 @@ fn fixture(
     (tx, manager, receivers, no_exports)
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_fifo_update_at_the_limit_during_departure_recovers_without_more_input() {
+    use super::outbound_prefix_limits::{
+        apply, limit_config, outbound_limit_actor_samples, prepare,
+    };
+
+    let target = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    // A one-page departure admits the next FIFO head before sending
+    // withdrawals. With multiple pages the first page frees slots first.
+    for (members, rows, cap, recovers) in [
+        (1, 16, Some(16), false), // synchronous
+        (32, 16, None, false),
+        (32, 16, Some(17), false),
+        (32, 512, Some(512), false),
+        (32, 16, Some(16), true),
+    ] {
+        let (tx, mut manager, mut receivers, _no_exports) = fixture(Shape::Grouped, members, rows);
+        if let Some(limit) = cap {
+            prepare(
+                &mut manager,
+                1,
+                limit_config(&[(target, Some(limit), None)], &[]),
+            )
+            .unwrap();
+            apply(&mut manager, 1, true).unwrap();
+        }
+        WINNER_DURING_DEPARTURE.set(false);
+        SAW_DEPARTURE.set(false);
+        manager.actor_turn_check = Some(observe_winner);
+        tx.try_send(down(SOURCE)).unwrap();
+        tx.try_send(announce(OTHER, probe_prefix())).unwrap();
+        let actor = tokio::spawn(manager.run_actor());
+        // Keep the sender open but silent. Recovery cannot depend on a
+        // query, another route event or the actor shutting down.
+        let mut stream = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut left = rows as usize;
+            let mut received = false;
+            while left != 0 || !received {
+                let update = delivered(receivers[0].recv().await.unwrap());
+                left -= update.unicast_withdrawals().count();
+                received |= !update.announce.is_empty();
+                stream.push(update);
+            }
+        })
+        .await
+        .expect("B's route and all A withdrawals must arrive without a nudge");
+        drop(tx);
+        let end = actor.await.unwrap();
+        while let Ok(update) = receivers[0].try_recv() {
+            stream.push(delivered(update));
+        }
+        assert_eq!(SAW_DEPARTURE.get(), members > 1);
+        assert_eq!(WINNER_DURING_DEPARTURE.get(), members > 1);
+        let early = assert_departed(&stream, Shape::Grouped, rows);
+        assert_eq!(early, members > 1 && !recovers);
+        if let Some(sibling) = receivers.get_mut(1) {
+            // Only the capped receiver waits. Its group mate gets B
+            // before the last withdrawal, with no duplicate on recovery.
+            let updates: Vec<_> = std::iter::from_fn(|| sibling.try_recv().ok()).collect();
+            assert!(assert_departed(&updates, Shape::Grouped, rows));
+        }
+        let blocked = counter_metric_value(
+            &end.metrics,
+            "bgp_outbound_prefix_blocked_total",
+            &[("family", "ipv4_unicast"), ("peer", &target.label())],
+        );
+        assert_eq!(blocked, f64::from(recovers));
+        assert_eq!(
+            outbound_limit_actor_samples(&end.metrics)["recovery"],
+            u64::from(recovers)
+        );
+        assert!(!end.outbound_blocking(target, Afi::Ipv4));
+        assert!(!end.outbound_limit_recovery_pending());
+    }
+}
+
 fn probe_applied(manager: &RibManager) -> bool {
     manager
         .loc_rib
