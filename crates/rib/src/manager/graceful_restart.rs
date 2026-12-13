@@ -1921,6 +1921,5 @@ impl RibManager {
             self.finish_route_refresh(peer, afi, safi, true);
             self.republish_gr_stale_routes_if_moved(peer, stale_before);
         }
-        self.prune_exact_export_rejections();
     }
 }

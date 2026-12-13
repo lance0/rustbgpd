@@ -614,18 +614,98 @@ async fn enhanced_only_unknown_subtype_restarts_the_hold_timer() {
     );
 }
 
-/// Wire reproduction: real `PeerSession` + real `ExactExportEncoder`
-/// + real `RibManager::run()` + decoded wire `UPDATE`s. A source with Extended
-/// Messages (65535B) and Enhanced Route Refresh sends an oversized route `R`
-/// (>4096B) that a classic 4096B private receiver cannot encode, then sweeps `R`
-/// with wire `BoRR` + `EoRR`.
+/// Wire regression: real `PeerSession` + real `SessionExportEncoder` +
+/// real `RibManager::run()` + decoded wire `UPDATE`s. After an oversized route
+/// `R` (>4096B) is swept by wire `BoRR` + `EoRR`, the refusal record is retired
+/// so re-arrival of oversized `R` (from the same or another neighbor) increments
+/// `bgp_exact_export_rejections_total` again, while a smaller `R` announces
+/// cleanly with no withdrawals.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
-    reason = "exercises real 65535B source, 4096B receiver, second neighbor, and wire BoRR/EoRR sweeps"
+    reason = "wires real 65535B sources, 4096B receiver, and wire BoRR/EoRR sweeps"
 )]
-async fn eorr_real_encoder_wire_repro() {
+async fn eorr_retires_exact_export_rejection_for_wire_rearrival() {
     use rustbgpd_wire::PathAttribute;
+
+    async fn register_wire_peer(
+        rib_tx: &mpsc::Sender<RibUpdate>,
+        ip: Ipv4Addr,
+        asn: u32,
+        extended: bool,
+        private_orf: bool,
+    ) -> (PeerSession, TcpStream, mpsc::Receiver<OutboundRouteUpdate>) {
+        let family = (Afi::Ipv4, Safi::Unicast);
+        let (mut session, server, _unused_rib, _bmp) = refresh_session(extended, extended).await;
+        session.rib_tx = rib_tx.clone();
+        session.config.remote_addr = std::net::SocketAddr::from((ip, 179));
+        session.peer_ip = std::net::IpAddr::V4(ip);
+        session.config.rib_peer = crate::config::RibPeerSlot::default();
+        session.config.peer.remote_asn = asn;
+        if extended {
+            session.read_buf.set_max_message_len(65_535);
+        }
+        let mut neg = (*session.negotiated.clone().unwrap()).clone();
+        neg.peer_asn = asn;
+        neg.peer_extended_message = extended;
+        neg.peer_enhanced_route_refresh = extended;
+        neg.peer_route_refresh = true;
+        neg.negotiated_orf_recv = if private_orf { vec![family] } else { vec![] };
+        install_test_negotiated_session(&mut session, neg);
+        let peer = session.rib_peer();
+        let sid = session.session_identity.id;
+        let (out_tx, out_rx) = mpsc::channel(64);
+        if private_orf {
+            session.publish_export_profile();
+            rib_tx
+                .send(RibUpdate::SetPeerExportEncoder {
+                    peer,
+                    session_id: sid,
+                    encoder: session.export_encoder.clone(),
+                })
+                .await
+                .unwrap();
+        }
+        rib_tx
+            .send(RibUpdate::PeerUp {
+                supersedes: None,
+                peer,
+                session_id: sid,
+                peer_asn: asn,
+                peer_router_id: ip,
+                outbound_tx: out_tx,
+                export_policy: None,
+                sendable_families: vec![family],
+                is_ebgp: true,
+                route_reflector_client: false,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: vec![],
+                add_path_send_max: 0,
+                negotiated_orf_recv: if private_orf { vec![family] } else { vec![] },
+                negotiated_llgr_families: vec![],
+            })
+            .await
+            .unwrap();
+        if private_orf {
+            let (reply, done) = oneshot::channel();
+            rib_tx
+                .send(RibUpdate::PeerOrfUpdate {
+                    peer,
+                    session_id: sid,
+                    afi: family.0,
+                    safi: family.1,
+                    when: WhenToRefresh::Immediate,
+                    groups: vec![],
+                    reply,
+                })
+                .await
+                .unwrap();
+            done.await.unwrap().unwrap();
+        }
+        (session, server, out_rx)
+    }
 
     async fn drain_rx_updates(
         session: &mut PeerSession,
@@ -669,111 +749,10 @@ async fn eorr_real_encoder_wire_repro() {
             .map_or(0.0, |f| {
                 f.get_metric()
                     .iter()
-                    .map(|metric| metric.get_counter().get_value())
+                    .map(|s| s.get_counter().get_value())
                     .sum()
             })
     };
-
-    // Source session: Extended Messages (65535B) + Enhanced Route Refresh (remote ASN 65002).
-    let (mut src_session, _src_server, _unused_src_rib, _src_bmp) =
-        refresh_session(true, true).await;
-    src_session.rib_tx = rib_tx.clone();
-    src_session.read_buf.set_max_message_len(65_535);
-    let mut src_neg = (*src_session.negotiated.clone().unwrap()).clone();
-    src_neg.peer_extended_message = true;
-    src_neg.peer_enhanced_route_refresh = true;
-    src_neg.peer_route_refresh = true;
-    install_test_negotiated_session(&mut src_session, src_neg);
-    let src_peer = src_session.rib_peer();
-    let src_sid = src_session.session_identity.id;
-    let (src_out_tx, _src_out_rx) = mpsc::channel(16);
-    rib_tx
-        .send(RibUpdate::PeerUp {
-            supersedes: None,
-            peer: src_peer,
-            session_id: src_sid,
-            peer_asn: 65002,
-            peer_router_id: Ipv4Addr::new(10, 0, 0, 1),
-            outbound_tx: src_out_tx,
-            export_policy: None,
-            sendable_families: vec![family],
-            is_ebgp: true,
-            route_reflector_client: false,
-            orr_vantage: None,
-            per_client_best: false,
-            interpret_rfc1997: true,
-            add_path_send_families: vec![],
-            add_path_send_max: 0,
-            negotiated_orf_recv: vec![],
-            negotiated_llgr_families: vec![],
-        })
-        .await
-        .unwrap();
-
-    // Private receiver session: classic 4096B max message (no Extended Messages),
-    // distinct IP/ASN (65003) and negotiated_orf_recv so it owns its own export table.
-    let (mut rx_session, mut rx_server, _unused_rx_rib, _rx_bmp) =
-        refresh_session(false, false).await;
-    rx_session.rib_tx = rib_tx.clone();
-    rx_session.config.remote_addr = std::net::SocketAddr::from((Ipv4Addr::new(10, 0, 0, 22), 179));
-    rx_session.peer_ip = std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 22));
-    rx_session.config.rib_peer = crate::config::RibPeerSlot::default();
-    rx_session.config.peer.remote_asn = 65003;
-    let mut rx_neg = (*rx_session.negotiated.clone().unwrap()).clone();
-    rx_neg.peer_asn = 65003;
-    rx_neg.peer_extended_message = false;
-    rx_neg.negotiated_orf_recv = vec![family];
-    install_test_negotiated_session(&mut rx_session, rx_neg);
-    let rx_peer = rx_session.rib_peer();
-    assert_ne!(rx_peer, src_peer);
-    let rx_sid = rx_session.session_identity.id;
-    rx_session.publish_export_profile();
-    let (rx_out_tx, mut rx_out_rx) = mpsc::channel(64);
-    rib_tx
-        .send(RibUpdate::SetPeerExportEncoder {
-            peer: rx_peer,
-            session_id: rx_sid,
-            encoder: rx_session.export_encoder.clone(),
-        })
-        .await
-        .unwrap();
-    rib_tx
-        .send(RibUpdate::PeerUp {
-            supersedes: None,
-            peer: rx_peer,
-            session_id: rx_sid,
-            peer_asn: 65003,
-            peer_router_id: Ipv4Addr::new(10, 0, 0, 22),
-            outbound_tx: rx_out_tx,
-            export_policy: None,
-            sendable_families: vec![family],
-            is_ebgp: true,
-            route_reflector_client: false,
-            orr_vantage: None,
-            per_client_best: false,
-            interpret_rfc1997: true,
-            add_path_send_families: vec![],
-            add_path_send_max: 0,
-            negotiated_orf_recv: vec![family],
-            negotiated_llgr_families: vec![],
-        })
-        .await
-        .unwrap();
-    let (orf_reply, orf_done) = oneshot::channel();
-    rib_tx
-        .send(RibUpdate::PeerOrfUpdate {
-            peer: rx_peer,
-            session_id: rx_sid,
-            afi: family.0,
-            safi: family.1,
-            when: WhenToRefresh::Immediate,
-            groups: vec![],
-            reply: orf_reply,
-        })
-        .await
-        .unwrap();
-    orf_done.await.unwrap().unwrap();
-
     let sync_rib = |tx: &mpsc::Sender<RibUpdate>| {
         let tx = tx.clone();
         async move {
@@ -784,38 +763,24 @@ async fn eorr_real_encoder_wire_repro() {
             done.await.unwrap()
         }
     };
-
-    // Drain receiver initial EoR.
-    assert_eq!(sync_rib(&rib_tx).await, 0);
-    while let Ok(u) = rx_out_rx.try_recv() {
-        rx_session.send_route_update(u);
-    }
-    rx_session.enqueue_bulk(&Message::Keepalive).unwrap();
-    loop {
-        if matches!(
-            read_single_bgp_message(&mut rx_server).await,
-            Message::Keepalive
-        ) {
-            break;
-        }
-    }
-
-    let make_wire_update = |src_asn: u32, next_hop: Ipv4Addr, oversized: bool| -> Message {
+    let feed = |session: &mut PeerSession, msg: &Message| {
+        let encoded = rustbgpd_wire::encode_message_with_limit(msg, 65_535).unwrap();
+        session.read_buf.buf.extend_from_slice(&encoded);
+    };
+    let wire_update = |asn: u32, nh: Ipv4Addr, oversized: bool| -> Message {
         let mut attrs = vec![
             PathAttribute::Origin(rustbgpd_wire::Origin::Igp),
             PathAttribute::AsPath(rustbgpd_wire::AsPath {
-                segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![src_asn])],
+                segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![asn])],
             }),
-            PathAttribute::NextHop(next_hop),
+            PathAttribute::NextHop(nh),
         ];
         if oversized {
-            // 1100 standard communities = 4400B -> valid in 65535B Extended
-            // Message, rejected by classic 4096B receiver encoder.
             attrs.push(PathAttribute::Communities(
                 (0..1100_u32).map(|i| 0xFDE9_0000 | i).collect(),
             ));
         }
-        let upd = rustbgpd_wire::UpdateMessage::build(
+        Message::Update(rustbgpd_wire::UpdateMessage::build(
             &[rustbgpd_wire::Ipv4NlriEntry {
                 path_id: 0,
                 prefix: p_r,
@@ -825,181 +790,89 @@ async fn eorr_real_encoder_wire_repro() {
             true,
             false,
             rustbgpd_wire::Ipv4UnicastMode::Body,
-        );
-        Message::Update(upd)
+        ))
     };
 
-    let feed_src = |session: &mut PeerSession, msg: &Message| {
-        let encoded = rustbgpd_wire::encode_message_with_limit(msg, 65_535).unwrap();
-        session.read_buf.buf.extend_from_slice(&encoded);
-    };
+    let (mut src_session, _s1, _o1) =
+        register_wire_peer(&rib_tx, Ipv4Addr::new(10, 0, 0, 11), 65002, true, false).await;
+    let (mut other_session, _s2, _o2) =
+        register_wire_peer(&rib_tx, Ipv4Addr::new(10, 0, 0, 44), 65004, true, false).await;
+    let (mut rx_session, mut rx_server, mut rx_out_rx) =
+        register_wire_peer(&rib_tx, Ipv4Addr::new(10, 0, 0, 22), 65003, false, true).await;
 
-    // Step 1: source sends oversized R -> rejected by receiver's real 4096B encoder.
-    feed_src(
-        &mut src_session,
-        &make_wire_update(65002, Ipv4Addr::new(10, 0, 0, 1), true),
-    );
-    src_session.process_read_buffer().await;
-    assert_eq!(sync_rib(&rib_tx).await, 1);
-    let (ann1, wdr1) = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
-    assert!(ann1.is_empty() && wdr1.is_empty(), "oversized R rejected");
-    assert_eq!(metric_count(&metrics), 1.0);
-
-    // Step 2: source sends wire BoRR, omits R, sends wire EoRR.
-    feed_src(
-        &mut src_session,
-        &Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(
-            family.0,
-            family.1,
-            RouteRefreshSubtype::BoRR,
-        )),
-    );
-    feed_src(
-        &mut src_session,
-        &Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(
-            family.0,
-            family.1,
-            RouteRefreshSubtype::EoRR,
-        )),
-    );
-    src_session.process_read_buffer().await;
-    assert_eq!(sync_rib(&rib_tx).await, 0, "EoRR swept R from Loc-RIB");
-    let (ann2, wdr2) = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
-    assert!(ann2.is_empty() && wdr2.is_empty());
-
-    // Step 3a: source sends oversized R again -> leftover record suppresses
-    // bgp_exact_export_rejections_total (stays 1.0 instead of incrementing to 2.0).
-    feed_src(
-        &mut src_session,
-        &make_wire_update(65002, Ipv4Addr::new(10, 0, 0, 1), true),
-    );
-    src_session.process_read_buffer().await;
-    assert_eq!(sync_rib(&rib_tx).await, 1);
-    let (ann3, wdr3) = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
-    let metric_after_return = metric_count(&metrics);
-    assert!(ann3.is_empty() && wdr3.is_empty());
-    assert_eq!(
-        metric_after_return, 1.0,
-        "repro: leftover peer_unexportable record suppresses rejection counter on re-arrival"
-    );
-
-    // Step 3b: sweep again, then another neighbor (ASN 65004) sends oversized R ->
-    // same suppression on counter (still 1.0) and no wrong UPDATE.
-    let (mut other_session, _other_server, _unused_other_rib, _other_bmp) =
-        refresh_session(true, true).await;
-    other_session.rib_tx = rib_tx.clone();
-    other_session.config.remote_addr =
-        std::net::SocketAddr::from((Ipv4Addr::new(10, 0, 0, 44), 179));
-    other_session.peer_ip = std::net::IpAddr::V4(Ipv4Addr::new(10, 0, 0, 44));
-    other_session.config.rib_peer = crate::config::RibPeerSlot::default();
-    other_session.config.peer.remote_asn = 65004;
-    other_session.read_buf.set_max_message_len(65_535);
-    let mut other_neg = (*other_session.negotiated.clone().unwrap()).clone();
-    other_neg.peer_asn = 65004;
-    other_neg.peer_extended_message = true;
-    other_neg.peer_enhanced_route_refresh = true;
-    other_neg.peer_route_refresh = true;
-    install_test_negotiated_session(&mut other_session, other_neg);
-    let other_peer = other_session.rib_peer();
-    assert_ne!(other_peer, src_peer);
-    assert_ne!(other_peer, rx_peer);
-    let other_sid = other_session.session_identity.id;
-    let (other_out_tx, _other_out_rx) = mpsc::channel(16);
-    rib_tx
-        .send(RibUpdate::PeerUp {
-            supersedes: None,
-            peer: other_peer,
-            session_id: other_sid,
-            peer_asn: 65004,
-            peer_router_id: Ipv4Addr::new(10, 0, 0, 44),
-            outbound_tx: other_out_tx,
-            export_policy: None,
-            sendable_families: vec![family],
-            is_ebgp: true,
-            route_reflector_client: false,
-            orr_vantage: None,
-            per_client_best: false,
-            interpret_rfc1997: true,
-            add_path_send_families: vec![],
-            add_path_send_max: 0,
-            negotiated_orf_recv: vec![],
-            negotiated_llgr_families: vec![],
-        })
-        .await
-        .unwrap();
-
-    feed_src(
-        &mut src_session,
-        &Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(
-            family.0,
-            family.1,
-            RouteRefreshSubtype::BoRR,
-        )),
-    );
-    feed_src(
-        &mut src_session,
-        &Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(
-            family.0,
-            family.1,
-            RouteRefreshSubtype::EoRR,
-        )),
-    );
-    src_session.process_read_buffer().await;
-    assert_eq!(sync_rib(&rib_tx).await, 0);
-    let (ann3b_sweep, wdr3b_sweep) =
-        drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
-    assert!(ann3b_sweep.is_empty() && wdr3b_sweep.is_empty());
-
-    feed_src(
-        &mut other_session,
-        &make_wire_update(65004, Ipv4Addr::new(10, 0, 0, 44), true),
-    );
-    other_session.process_read_buffer().await;
-    assert_eq!(sync_rib(&rib_tx).await, 1);
-    let (ann_other_big, wdr_other_big) =
-        drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
-    assert!(ann_other_big.is_empty() && wdr_other_big.is_empty());
-    assert_eq!(
-        metric_count(&metrics),
-        1.0,
-        "repro: another neighbor's oversized R also fails to increment rejection counter"
-    );
-
-    // Step 3c: second neighbor withdraws R via EoRR, then sends smaller (exportable) R ->
-    // announces R cleanly with no wrong UPDATE.
-    feed_src(
-        &mut other_session,
-        &Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(
-            family.0,
-            family.1,
-            RouteRefreshSubtype::BoRR,
-        )),
-    );
-    feed_src(
-        &mut other_session,
-        &Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(
-            family.0,
-            family.1,
-            RouteRefreshSubtype::EoRR,
-        )),
-    );
-    other_session.process_read_buffer().await;
+    // Drain receiver's initial EoR.
     assert_eq!(sync_rib(&rib_tx).await, 0);
     let _ = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
 
-    feed_src(
+    let sweep_wire = async |session: &mut PeerSession| {
+        for sub in [RouteRefreshSubtype::BoRR, RouteRefreshSubtype::EoRR] {
+            feed(
+                session,
+                &Message::RouteRefresh(RouteRefreshMessage::new_with_subtype(
+                    family.0, family.1, sub,
+                )),
+            );
+        }
+        session.process_read_buffer().await;
+    };
+
+    // 1. Source sends oversized R -> rejected by 4096B encoder, counter = 1.0.
+    feed(
+        &mut src_session,
+        &wire_update(65002, Ipv4Addr::new(10, 0, 0, 11), true),
+    );
+    src_session.process_read_buffer().await;
+    assert_eq!(sync_rib(&rib_tx).await, 1);
+    let (ann, wdr) = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
+    assert!(ann.is_empty() && wdr.is_empty());
+    assert_eq!(metric_count(&metrics), 1.0);
+
+    // 2. Wire BoRR + EoRR sweeps R; re-arrival from same source counts again (= 2.0).
+    sweep_wire(&mut src_session).await;
+    assert_eq!(sync_rib(&rib_tx).await, 0);
+    let (ann, wdr) = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
+    assert!(ann.is_empty() && wdr.is_empty());
+
+    feed(
+        &mut src_session,
+        &wire_update(65002, Ipv4Addr::new(10, 0, 0, 11), true),
+    );
+    src_session.process_read_buffer().await;
+    assert_eq!(sync_rib(&rib_tx).await, 1);
+    let (ann, wdr) = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
+    assert!(ann.is_empty() && wdr.is_empty());
+    assert_eq!(metric_count(&metrics), 2.0);
+
+    // 3. Sweep again; another neighbor sends oversized R -> counts again (= 3.0).
+    sweep_wire(&mut src_session).await;
+    assert_eq!(sync_rib(&rib_tx).await, 0);
+    let _ = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
+
+    feed(
         &mut other_session,
-        &make_wire_update(65004, Ipv4Addr::new(10, 0, 0, 44), false),
+        &wire_update(65004, Ipv4Addr::new(10, 0, 0, 44), true),
     );
     other_session.process_read_buffer().await;
     assert_eq!(sync_rib(&rib_tx).await, 1);
-    let (ann4, wdr4) = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
-    assert_eq!(ann4, vec![p_r]);
-    assert_eq!(wdr4, [] as [Ipv4Prefix; 0]);
+    let (ann, wdr) = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
+    assert!(ann.is_empty() && wdr.is_empty());
+    assert_eq!(metric_count(&metrics), 3.0);
 
-    drop(rib_tx);
-    drop(src_session);
-    drop(other_session);
-    drop(rx_session);
+    // 4. Sweep again; smaller exportable R announces cleanly with no withdrawals.
+    sweep_wire(&mut other_session).await;
+    assert_eq!(sync_rib(&rib_tx).await, 0);
+    let _ = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
+
+    feed(
+        &mut other_session,
+        &wire_update(65004, Ipv4Addr::new(10, 0, 0, 44), false),
+    );
+    other_session.process_read_buffer().await;
+    assert_eq!(sync_rib(&rib_tx).await, 1);
+    let (ann, wdr) = drain_rx_updates(&mut rx_session, &mut rx_out_rx, &mut rx_server).await;
+    assert_eq!(ann, vec![p_r]);
+    assert_eq!(wdr, [] as [Ipv4Prefix; 0]);
+
+    drop((rib_tx, src_session, other_session, rx_session));
     manager.await.unwrap();
 }

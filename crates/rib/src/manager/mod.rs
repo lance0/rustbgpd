@@ -7574,7 +7574,7 @@ impl RibManager {
                         });
                         *unprobed.insert(is_live)
                     }
-                };
+                } || self.peer_owes_proofless_grouped_withdrawal(*peer, key);
                 if !keep {
                     self.adjust_group_rejection(*peer, key, false, None);
                     self.unicast_release.rejections.record(*peer, key, false);
@@ -7844,7 +7844,9 @@ impl RibManager {
             rejected.retain(|key| {
                 checkpoint();
                 let identity = key.nlri_identity();
-                let keep = !rejected_withdrawn.contains(&identity) || live.contains(&identity);
+                let keep = !rejected_withdrawn.contains(&identity)
+                    || live.contains(&identity)
+                    || self.peer_owes_proofless_grouped_withdrawal(*peer, key);
                 if !keep {
                     self.adjust_group_rejection(*peer, key, false, None);
                     self.unicast_release.rejections.record(*peer, key, false);
@@ -7860,6 +7862,67 @@ impl RibManager {
         retire_hash_set(&mut live, &mut checkpoint);
         retire_hash_set(&mut rejected_withdrawn, &mut checkpoint);
         retire_hash_set(&mut withdrawn, &mut checkpoint);
+    }
+
+    /// True while a dirty peer without an admitted-key proof still owes a
+    /// candidate withdrawal for `key` from shared group tombstones or regroup
+    /// residue. Keeping `peer_unexportable` until that resync runs lets
+    /// `try_send_and_commit_outbound_update` suppress a spurious wire
+    /// withdrawal for a route the peer never received and then retire the
+    /// record cleanly.
+    fn peer_owes_proofless_grouped_withdrawal(&self, peer: PeerId, key: &ExactExportKey) -> bool {
+        if self.pending_group_admitted.contains_key(&peer)
+            || (!self.dirty_peers.contains(&peer) && self.group_recovery_fallback(peer).is_none())
+        {
+            return false;
+        }
+        match key {
+            ExactExportKey::Unicast(prefix, path_id) => {
+                let k = (*prefix, *path_id);
+                if let Some(gid) = self.grouped_member_of(peer) {
+                    self.group_ribs.get(&gid).is_some_and(|group| {
+                        group.dirty_members.contains(&peer) && group.tombstones.contains(&k)
+                    }) || self
+                        .pending_extra_withdraws
+                        .get(&peer)
+                        .is_some_and(|extras| extras.unicast.contains(&k))
+                        || self
+                            .pending_regroup_baseline
+                            .get(&peer)
+                            .is_some_and(|base| base.unicast.contains_key(&k))
+                } else {
+                    self.group_recovery_fallback(peer).is_some()
+                        && self
+                            .pending_extra_withdraws
+                            .get(&peer)
+                            .is_some_and(|extras| extras.unicast.contains(&k))
+                }
+            }
+            ExactExportKey::Vpn(vpn_key) => {
+                let nlri_key = vpn_key.nlri_key;
+                if let Some(gid) = self.vpn_grouped_member_of(peer) {
+                    self.group_ribs.get(&gid).is_some_and(|group| {
+                        group.dirty_members.contains(&peer)
+                            && group.vpn_tombstones.contains(&nlri_key)
+                    }) || self
+                        .pending_extra_withdraws
+                        .get(&peer)
+                        .is_some_and(|extras| extras.vpn.contains(&nlri_key))
+                        || self
+                            .pending_regroup_baseline
+                            .get(&peer)
+                            .is_some_and(|base| base.vpn.contains_key(&nlri_key))
+                } else {
+                    self.grouped_member_of(peer).is_none()
+                        && self.group_recovery_fallback(peer).is_some()
+                        && self
+                            .pending_extra_withdraws
+                            .get(&peer)
+                            .is_some_and(|extras| extras.vpn.contains(&nlri_key))
+                }
+            }
+            _ => false,
+        }
     }
 
     /// Interned scope of the active session registered at `peer`, from the
