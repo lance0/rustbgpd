@@ -4,7 +4,7 @@ use std::fmt;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr};
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -2091,7 +2091,9 @@ impl SessionEndRetentionState {
 /// whether the RIB admitted a `PeerUp` from it.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct EstablishedPublication {
-    established: Arc<AtomicBool>,
+    // Publish the collision rule and Established together. Two loads could
+    // pair a new GR connection with the previous connection's verdict.
+    state: Arc<AtomicU8>,
     end_retention: SessionEndRetentionState,
     registration: RibRegistrationState,
 }
@@ -2301,9 +2303,9 @@ impl RibRegistrationState {
 }
 
 impl EstablishedPublication {
-    fn get(&self) -> bool {
-        self.established.load(Ordering::Acquire)
-    }
+    const DOWN: u8 = 0;
+    const ESTABLISHED: u8 = 1;
+    const ESTABLISHED_GR: u8 = 2;
 
     fn end_retention(&self) -> SessionEndRetention {
         self.end_retention.get()
@@ -2348,8 +2350,15 @@ impl EstablishedPublisher {
         &self.0.registration
     }
 
-    pub(crate) fn publish(&self, established: bool) {
-        self.0.established.store(established, Ordering::Release);
+    pub(crate) fn publish(&self, established: bool, graceful_restart: bool) {
+        let state = if !established {
+            EstablishedPublication::DOWN
+        } else if graceful_restart {
+            EstablishedPublication::ESTABLISHED_GR
+        } else {
+            EstablishedPublication::ESTABLISHED
+        };
+        self.0.state.store(state, Ordering::Release);
     }
 
     pub(crate) fn publish_end_retention(&self, retention: SessionEndRetention) {
@@ -2380,7 +2389,7 @@ impl EstablishedPublisher {
 impl Drop for EstablishedPublisher {
     /// A stopped, aborted or panicked actor is not Established.
     fn drop(&mut self) {
-        self.publish(false);
+        self.publish(false, false);
     }
 }
 
@@ -4385,7 +4394,14 @@ impl PeerHandle {
     /// [`Self::from_parts`] always read false.
     #[must_use]
     pub fn is_established(&self) -> bool {
-        self.established.get()
+        self.established.state.load(Ordering::Acquire) != EstablishedPublication::DOWN
+    }
+
+    /// An Established session that cannot admit an RFC 4724 reconnect.
+    /// A negative answer is not proof that the session is down.
+    #[must_use]
+    pub fn established_without_graceful_restart(&self) -> bool {
+        self.established.state.load(Ordering::Acquire) == EstablishedPublication::ESTABLISHED
     }
 
     /// Handle to this session's [`SessionEndRetention`] publication, kept
