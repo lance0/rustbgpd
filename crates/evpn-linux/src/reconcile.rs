@@ -3000,6 +3000,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let mut restored: BTreeMap<IpVrfId, RestoredL3> = BTreeMap::new();
             let mut neighbor_lookups = LookupBudget::default();
             let mut neighbors_waiting = false;
+            // Routes skipped this pass because a prerequisite is missing or
+            // failed; the per-route skip logs are debug, this is the summary.
+            let mut waiting_routes = 0_usize;
+            let mut first_waiting_route = None;
             for op in l3_ops_to_apply {
                 self.state.progress.checkpoint();
                 let l3_key = l3_op_key(op);
@@ -3304,6 +3308,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     self.state.l3_neighbors_tried.insert(row, l3_now_ms);
                 }
                 if let crate::dataplane::DataplaneOp::AddRemoteIpRoute {
+                    prefix,
                     l3vxlan_ifindex,
                     next_hop,
                     router_mac,
@@ -3315,7 +3320,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     let fdb_failed = failed_fdb_keys.contains(&(*l3vxlan_ifindex, *router_mac));
                     if neigh_failed || fdb_failed {
                         if restore.is_none() {
-                            tracing::warn!(
+                            waiting_routes += 1;
+                            first_waiting_route.get_or_insert_with(|| format!("{prefix:?}"));
+                            tracing::debug!(
                                 ?op,
                                 neigh_failed,
                                 fdb_failed,
@@ -3346,7 +3353,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     let group_missing = self.state.l3_groups.route_group(&route) != Some(group_key);
                     if neigh_failed || group_failed || group_missing {
                         if restore.is_none() {
-                            tracing::warn!(
+                            waiting_routes += 1;
+                            first_waiting_route.get_or_insert_with(|| format!("{prefix:?}"));
+                            tracing::debug!(
                                 ?op,
                                 neigh_failed,
                                 group_failed,
@@ -3604,6 +3613,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             }
 
+            if let Some(example) = first_waiting_route {
+                tracing::warn!(
+                    routes = waiting_routes,
+                    example,
+                    "routes wait for a missing or failed L3 nexthop; retrying"
+                );
+            }
             if l3_plan.restores.is_empty() {
                 self.state.l3_repair_errors.clear();
             }

@@ -9,6 +9,7 @@ use super::super::eor_hold::EorHold;
 use super::super::outbound_owing::OwedFamily;
 use super::*;
 use crate::outbound_credit::CHUNK_ROWS;
+use crate::route::FlowSpecKey;
 
 const SOURCE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
@@ -1181,13 +1182,32 @@ fn credit_rule(safi: Safi, index: u8, terms: usize) -> FlowSpecRoute {
     rule
 }
 
+/// The rules `updates` announce and withdraw, in order.
+fn flowspec_sent(updates: &[OutboundRouteUpdate]) -> (Vec<FlowSpecKey>, Vec<FlowSpecKey>) {
+    (
+        updates
+            .iter()
+            .flat_map(|update| &update.flowspec_announce)
+            .map(FlowSpecRoute::selection_key)
+            .collect(),
+        updates
+            .iter()
+            .flat_map(|update| update.flowspec_withdraw.iter().cloned())
+            .collect(),
+    )
+}
+
+/// The source never reads, so it owes the family too and stands before the
+/// receiver in the drain's ring. A tick whose poll budget ends at the source
+/// leaves the receiver to the next one, so recovery is driven to idle.
 #[test]
 fn flowspec_credit_owes_at_the_rule_weight_and_resumes_on_partial_refund() {
     for safi in [Safi::FlowSpec, Safi::FlowSpecVpn] {
         for (terms, admitted) in [(32, 2), (0, 12), (256, 1), (1024, 1)] {
             let family = (Afi::Ipv4, safi);
             let mut manager = manager(12);
-            let _source = up(&mut manager, peer_v4(SOURCE), vec![family]);
+            let source = peer_v4(SOURCE);
+            let source_rx = up(&mut manager, source, vec![family]);
             let peer = peer_v4(Ipv4Addr::new(10, 0, 12, 2));
             let mut rx = up(&mut manager, peer, vec![family]);
             send_all(&mut rx);
@@ -1215,21 +1235,25 @@ fn flowspec_credit_owes_at_the_rule_weight_and_resumes_on_partial_refund() {
                 manager.resync_dirty_peers_bounded();
                 assert!(rx.is_empty(), "no recovery while the charge is held");
                 drop(queued.remove(0));
-                manager.resync_dirty_peers_bounded();
-                let recovered = send_all(&mut rx);
-                if withdraw {
-                    assert!(recovered.iter().any(|u| u.flowspec_withdraw.contains(&key)));
+                let source_queued = source_rx.len();
+                drain_resync_ticks(&mut manager);
+                let once = if withdraw {
+                    (vec![], vec![key])
                 } else {
-                    assert!(
-                        recovered
-                            .iter()
-                            .flat_map(|u| &u.flowspec_announce)
-                            .any(|r| r.selection_key() == key)
-                    );
-                }
+                    (vec![key], vec![])
+                };
+                assert_eq!(flowspec_sent(&send_all(&mut rx)), once);
                 assert!(!manager.owes(peer, family));
+                assert!(manager.dirty_peers.is_empty());
+                assert!(manager.owes(source, family));
+                assert_eq!(
+                    source_rx.len(),
+                    source_queued,
+                    "the source's credit is spent"
+                );
                 drop(queued);
-                assert_eq!(manager.outbound_credit_rows(peer), 0);
+                let credit = manager.outbound_credit_handle(peer);
+                assert_eq!((credit.rows(), credit.units()), (0, 0));
             }
         }
     }
@@ -1332,14 +1356,111 @@ fn a_tick_for_one_receiver_sends_nothing_to_another_with_spent_weight() {
     assert!((gauge("bgp_rib_outbound_credit_rows") - 4.0).abs() < f64::EPSILON);
     assert!((gauge("bgp_rib_outbound_credit_units") - 24.0).abs() < f64::EPSILON);
 
+    let owed = || {
+        (
+            vec![credit_rule(Safi::FlowSpec, 2, 32).selection_key()],
+            vec![],
+        )
+    };
     assert_eq!(send_all(&mut reading_rx).len(), 2);
     assert!(manager.owing_tick_due());
-    manager.resync_dirty_peers_bounded();
-    assert_eq!(send_all(&mut reading_rx).len(), 1);
+    // The stopped receiver is first in the ring and may end a tick's poll
+    // budget alone.
+    drain_resync_ticks(&mut manager);
+    assert_eq!(flowspec_sent(&send_all(&mut reading_rx)), owed());
     assert!(stopped_rx.is_empty(), "spent credit holds the owed family");
+    assert!(manager.owes(stopped, family) && !manager.owes(reading, family));
+    assert!(!manager.owing_tick_due(), "only spent credit is left");
     drop(queued);
-    manager.resync_dirty_peers_bounded();
-    assert_eq!(send_all(&mut stopped_rx).len(), 1);
+    drain_resync_ticks(&mut manager);
+    assert_eq!(flowspec_sent(&send_all(&mut stopped_rx)), owed());
+    assert!(!manager.resync_tick_pending(), "nothing is owed or dirty");
+    for peer in [stopped, reading] {
+        let credit = manager.outbound_credit_handle(peer);
+        assert_eq!((credit.rows(), credit.units()), (0, 0));
+    }
+}
+
+/// With a zero poll budget every tick ends after one owing receiver, and the
+/// first in the ring keeps its credit spent. The actor's own timer must
+/// carry the drain on to the next receiver: nothing else wakes it, and no
+/// further credit returns. Red when owed keys do not keep the timer armed,
+/// or when each tick restarts at the spent receiver.
+#[tokio::test(start_paused = true)]
+async fn a_paused_flowspec_drain_resumes_on_the_actor_timer_alone() {
+    let family = (Afi::Ipv4, Safi::FlowSpec);
+    let (tx, rx) = mpsc::channel(64);
+    let mut manager = manager(12);
+    manager.rx = rx;
+    manager.flush_poll_budget = Duration::ZERO;
+    let metrics = manager.metrics.clone();
+    let cleared = || {
+        counter_metric_value(
+            &metrics,
+            "bgp_rib_dirty_resync_total",
+            &[("outcome", "cleared")],
+        )
+    };
+    let [stopped, reading] = [5, 6].map(|host| peer_v4(Ipv4Addr::new(10, 0, 12, host)));
+    let mut source_rx = up(&mut manager, peer_v4(SOURCE), vec![family]);
+    let mut stopped_rx = up(&mut manager, stopped, vec![family]);
+    let mut reading_rx = up(&mut manager, reading, vec![family]);
+    send_all(&mut stopped_rx);
+    send_all(&mut reading_rx);
+    let credits = [stopped, reading].map(|peer| manager.outbound_credit_handle(peer));
+    let actor = tokio::spawn(manager.run());
+    let rules = [0, 1, 2].map(|index| credit_rule(Safi::FlowSpec, index, 32));
+    let keys = rules.each_ref().map(FlowSpecRoute::selection_key);
+    let mut spent = Vec::new();
+
+    for withdraw in [false, true] {
+        for rule in &rules {
+            tx.send(discard_rule_received(rule, withdraw))
+                .await
+                .unwrap();
+            actor_barrier(&tx).await;
+            send_all(&mut source_rx);
+        }
+        // Two rules spend the credit; the third is owed.
+        spent.extend(held(&mut stopped_rx));
+        assert_eq!(send_all(&mut reading_rx).len(), 2, "withdraw={withdraw}");
+        let refunded = tokio::time::Instant::now();
+        let owed = tokio::time::timeout(Duration::from_millis(50), reading_rx.recv())
+            .await
+            .expect("the actor's timer resumes the paused drain")
+            .unwrap();
+        assert!(
+            refunded.elapsed() >= 2 * DIRTY_RESYNC_BACKLOG_INTERVAL,
+            "the first tick paused at the stopped receiver"
+        );
+        let once = if withdraw {
+            (vec![], vec![keys[2].clone()])
+        } else {
+            (vec![keys[2].clone()], vec![])
+        };
+        assert_eq!(flowspec_sent(&[delivered(owed)]), once);
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        assert!(reading_rx.is_empty(), "the owed rule is sent once");
+        assert!(stopped_rx.is_empty(), "spent credit holds the owed family");
+        assert!(cleared() < 0.5, "the stopped receiver still owes");
+    }
+
+    // The stopped receiver reads last: the two rules it holds are withdrawn
+    // and the third, gone before it was sent, never reaches it.
+    assert_eq!(flowspec_sent(&spent), (keys[..2].to_vec(), vec![]));
+    drop(spent);
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let (announced, mut withdrawn) = flowspec_sent(&send_all(&mut stopped_rx));
+    withdrawn.sort_by_key(|key| keys.iter().position(|known| known == key));
+    assert_eq!((announced, withdrawn), (vec![], keys[..2].to_vec()));
+    // The timer disarms only with no owed family and no dirty peer.
+    assert!((cleared() - 1.0).abs() < f64::EPSILON);
+    assert!(reading_rx.is_empty() && source_rx.is_empty());
+    for credit in credits {
+        assert_eq!((credit.rows(), credit.units()), (0, 0));
+    }
+    drop(tx);
+    actor.await.unwrap();
 }
 
 /// The weight's edges: 128 heap bytes cost one unit, the next component or
@@ -4666,7 +4787,12 @@ fn refresh_full_receiver(manager: &mut RibManager, peer: PeerId) {
 }
 
 fn receive_discard_rule(manager: &mut RibManager, rule: &FlowSpecRoute, withdraw: bool) {
-    manager.handle_update(RibUpdate::RoutesReceived {
+    manager.handle_update(discard_rule_received(rule, withdraw));
+    drain_route_chunks(manager);
+}
+
+fn discard_rule_received(rule: &FlowSpecRoute, withdraw: bool) -> RibUpdate {
+    RibUpdate::RoutesReceived {
         peer: peer_v4(SOURCE),
         session_id: 0,
         announced: vec![],
@@ -4680,8 +4806,7 @@ fn receive_discard_rule(manager: &mut RibManager, rule: &FlowSpecRoute, withdraw
         evpn_announced: vec![],
         evpn_withdrawn: vec![],
         validated_with: None,
-    });
-    drain_route_chunks(manager);
+    }
 }
 
 /// A received discard withdrawn behind a full writer is re-received under

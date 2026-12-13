@@ -990,7 +990,7 @@ pub struct RibManager {
     /// Cached ORR topology + per-vantage SPF state (RFC 9107), rebuilt
     /// by [`Self::recompute_orr`] at every BGP-LS mutation seam. Empty
     /// while `peer_orr_vantage` is empty (zero non-ORR cost).
-    orr: crate::orr::OrrState,
+    orr: Box<crate::orr::OrrState>,
     /// Topology built on demand for paged topology reads while no vantage
     /// cache exists, tagged with the table page version it was built under.
     /// Dropped when that version advances or the vantage cache takes over,
@@ -1130,6 +1130,9 @@ pub struct RibManager {
     /// LLGR-stale: the ORIGINAL Long-Lived Stale Time bounds total
     /// retention, so a reconnect-then-down never restarts the timer.
     llgr_stale_deadlines: retention_deadlines::RetentionDeadlines<(PeerId, Afi, Safi)>,
+    /// Original LLST expired during replay. Fresh routes remain usable, but
+    /// another reset before synchronization must withdraw them (RFC 9494 §4.2).
+    llgr_expired_before_sync: HashMap<PeerId, HashSet<(Afi, Safi)>>,
     /// Configured per-peer LLGR parameters, stored on `PeerGracefulRestart`.
     llgr_peer_config: HashMap<PeerId, LlgrPeerConfig>,
     /// Maximum Add-Path paths per prefix per peer (0 = single-best only).
@@ -1336,7 +1339,7 @@ pub struct RibManager {
     /// still reach the remaining receivers.
     pending_evpn_fanout: Option<distribution::PendingEvpnFanout>,
     /// Retained receive-side `FlowSpec` feasibility; empty when disabled.
-    flowspec_validation: flowspec_validation::ValidationState,
+    flowspec_validation: Box<flowspec_validation::ValidationState>,
     /// One explicit shared policy transition advanced by the actor itself.
     /// While present, only the dedicated type-narrow readiness lane may
     /// interleave; general queries, primary mutations, and timers remain
@@ -3503,7 +3506,7 @@ impl RibManager {
             peer_otc_blocked: HashMap::new(),
             pending_otc_blocked: HashMap::new(),
             peer_orr_vantage: HashMap::new(),
-            orr: crate::orr::OrrState::default(),
+            orr: Box::default(),
             orr_page_topology: None,
             #[cfg(test)]
             orr_page_topology_builds: 0,
@@ -3545,6 +3548,7 @@ impl RibManager {
             gr_stale_timers: HashMap::new(),
             llgr_peers: HashMap::new(),
             llgr_stale_deadlines: retention_deadlines::RetentionDeadlines::default(),
+            llgr_expired_before_sync: HashMap::new(),
             llgr_peer_config: HashMap::new(),
             peer_add_path_send_max: HashMap::new(),
             peer_add_path_send_limits: HashMap::new(),
@@ -3673,7 +3677,7 @@ impl RibManager {
             departure_units_this_turn: 0,
             dispatching_ingest_permits: smallvec::SmallVec::new(),
             pending_evpn_fanout: None,
-            flowspec_validation: flowspec_validation::ValidationState::default(),
+            flowspec_validation: Box::default(),
             pending_clean_policy_transition: None,
             authoritative_source_batch: None,
             post_commit_query_trace: None,
@@ -8796,7 +8800,7 @@ impl RibManager {
             crate::orr::rebuild_growth::record("orr_signatures", reserved.3, signatures.capacity());
         }
         std::mem::replace(
-            &mut self.orr,
+            &mut *self.orr,
             crate::orr::OrrState {
                 topology,
                 spf,

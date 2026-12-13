@@ -2172,6 +2172,7 @@ impl PeerManager {
                 rustbgpd_transport::ImportPolicyInstall::Change,
                 after_policy_step,
                 window,
+                OperatorReadAdmission::Served,
             )
             .await
         {
@@ -2213,13 +2214,15 @@ impl PeerManager {
     /// `after_policy_step` states that the same edit already installed a policy
     /// on this session, so its limits can no longer be refused without effect.
     /// `window` is the retry allowance the owning operation shares across its
-    /// peers.
+    /// peers. `operator_reads` governs whether operator reads may be answered
+    /// while pacing an IPv6 next-hop unlock against the RIB.
     pub(super) async fn hot_update_peer_in_place(
         &mut self,
         config: PeerManagerNeighborConfig,
         install: rustbgpd_transport::ImportPolicyInstall,
         after_policy_step: bool,
         window: &mut super::policy::CleanStateQueryWindow,
+        operator_reads: OperatorReadAdmission,
     ) -> Result<(), PeerLifecycleError> {
         let peer = PeerKey::new(config.address, config.interface.clone());
         #[cfg(test)]
@@ -2283,7 +2286,8 @@ impl PeerManager {
         // Before the first effect, so no half-applied neighbor waits.
         let previous_unlock = window.ipv6_unlocked.take_if(|_| unlocks_ipv6);
         if let Some(previous) = previous_unlock {
-            self.pace_ipv6_unlock(previous, window).await;
+            self.pace_ipv6_unlock(previous, window, operator_reads)
+                .await;
         }
 
         // Policy first: the live-policy seam compensates its own failures.
@@ -4101,11 +4105,13 @@ impl PeerManager {
     ///
     /// The whole edit shares one [`super::RIB_BATCH_REPLY_TIMEOUT`] of wall
     /// time from its first wait, reads served meanwhile included; past it, the
-    /// remaining tables queue at once.
+    /// remaining tables queue at once. Readiness probes stay served throughout;
+    /// ordinary operator reads follow `operator_reads`.
     async fn pace_ipv6_unlock(
         &mut self,
         peer: PeerId,
         window: &mut super::policy::CleanStateQueryWindow,
+        operator_reads: OperatorReadAdmission,
     ) {
         let now = tokio::time::Instant::now();
         let ends = *window
@@ -4131,10 +4137,7 @@ impl PeerManager {
                 () = turn => true,
             }
         };
-        if !self
-            .await_with_readiness(bounded, OperatorReadAdmission::Served)
-            .await
-        {
+        if !self.await_with_readiness(bounded, operator_reads).await {
             warn!(
                 "the RIB is slow: the edit's remaining neighbors no longer wait for each other's \
                  IPv6 table"

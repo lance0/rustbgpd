@@ -2903,6 +2903,14 @@ capability does not list it. There is no per-family LLGR switch (see
 [RFC notes](rfc-notes.md#rfc-9494-5--per-afisafi-configuration)).
 
 The effective LLGR stale time is `min(local llgr_stale_time, peer's per-family minimum)`.
+If that timer expires during replay, rustbgpd removes unrefreshed routes.
+Refreshed routes stay usable, but another reset before the family synchronizes
+(End-of-RIB or expiry of the applicable selection deferral timer) withdraws
+them immediately instead of starting a new retention period.
+If the session drops before synchronization and is still down when the
+original timer expires, rustbgpd withdraws all remaining stale routes of
+that family, including routes refreshed during the interrupted replay.
+Other families keep their own deadlines.
 
 ```toml
 [[neighbors]]

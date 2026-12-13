@@ -8639,13 +8639,19 @@ impl PeerManager {
             OwnedCatalogMutationOutcome::Success => return outcome,
             _ if priors.is_empty() => return outcome,
             OwnedCatalogMutationOutcome::CompensationAmbiguous(error) => {
-                self.restore_interface_only_policies(priors).await;
+                let reads = OperatorReadAdmission::Fenced {
+                    reason: "an ambiguous peer-group edit can leave a numbered member's session and stored settings disagreeing",
+                };
+                self.restore_interface_only_policies(priors, reads).await;
                 return OwnedCatalogMutationOutcome::CompensationAmbiguous(error);
             }
             OwnedCatalogMutationOutcome::RejectedNoEffect(error)
             | OwnedCatalogMutationOutcome::FullyCompensated(error) => error,
         };
-        if self.restore_interface_only_policies(priors).await {
+        if self
+            .restore_interface_only_policies(priors, OperatorReadAdmission::Served)
+            .await
+        {
             OwnedCatalogMutationOutcome::FullyCompensated(error)
         } else {
             OwnedCatalogMutationOutcome::CompensationAmbiguous(error)
@@ -8730,6 +8736,7 @@ impl PeerManager {
                     rustbgpd_transport::ImportPolicyInstall::Change,
                     false,
                     &mut window,
+                    OperatorReadAdmission::Served,
                 )
                 .await
             else {
@@ -8749,20 +8756,26 @@ impl PeerManager {
             let mut failures = Vec::new();
             for (prior, latch) in applied.into_iter().rev() {
                 let restored = PeerKey::new(prior.address, prior.interface.clone());
+                let step_reads = if failures.is_empty() {
+                    undo_reads
+                } else {
+                    OperatorReadAdmission::Fenced {
+                        reason: "a failed earlier peer-group restore can leave neighbor state inconsistent",
+                    }
+                };
                 match self
                     .hot_update_peer_in_place(
                         prior,
                         rustbgpd_transport::ImportPolicyInstall::Restore,
                         false,
                         &mut window,
+                        step_reads,
                     )
                     .await
                 {
                     Ok(()) => {
                         self.restore_max_prefix_latch(&restored, latch);
-                        if failures.is_empty() {
-                            self.drain_operator_queries(undo_reads).await;
-                        }
+                        self.drain_operator_queries(step_reads).await;
                     }
                     Err(restore_error) => failures.push(format!("{restored}: {restore_error}")),
                 }
