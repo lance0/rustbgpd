@@ -6989,15 +6989,7 @@ impl RibManager {
                 families,
                 replay,
                 reply,
-            } => {
-                let result = self.handle_replay_peer_outbound(peer, session_id, families, &replay);
-                if result.is_err() {
-                    replay.cancel();
-                }
-                if reply.send(result).is_err() {
-                    replay.cancel();
-                }
-            }
+            } => self.handle_replay_peer_outbound(peer, session_id, families, &replay, reply),
             RibUpdate::RefreshPeerOutbound { peer, reply } => {
                 self.handle_refresh_peer_outbound(peer, reply);
             }
