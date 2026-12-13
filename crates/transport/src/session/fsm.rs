@@ -1532,6 +1532,7 @@ impl PeerSession {
                             rustbgpd_wire::Capability::GracefulRestart { .. }
                         )
                     });
+                    let peer_restart_time = neg.peer_restart_time;
                     let peer_gr_families = neg
                         .peer_gr_families
                         .iter()
@@ -1631,6 +1632,7 @@ impl PeerSession {
                         session_id: self.session_identity.id,
                         peer_restart_state,
                         peer_gr_helper,
+                        peer_restart_time,
                         peer_gr_families,
                         peer_enhanced_refresh,
                         peer_llgr_families,
@@ -1812,25 +1814,24 @@ impl PeerSession {
                         let restart_time = neg
                             .peer_restart_time
                             .min(self.config.gr_peer_restart_time_max);
-                        let gr = neg.peer_gr_capable && restart_time > 0;
-                        if (gr
-                            || (neg.peer_llgr_capable
-                                && self.config.llgr_stale_time > 0
-                                && neg.peer_llgr_families.iter().any(|f| f.stale_time > 0)))
+                        let listed: Vec<(Afi, Safi)> = neg
+                            .peer_gr_families
+                            .iter()
+                            .map(|f| (f.afi, f.safi))
+                            .collect();
+                        let (gr_families, llgr_only) = rustbgpd_rib::update::retention_phases(
+                            restart_time,
+                            listed,
+                            &neg.peer_llgr_families,
+                            self.config.llgr_stale_time,
+                        );
+                        if (!gr_families.is_empty() || !llgr_only.is_empty())
                             && self.config.peer.graceful_restart
                             && (!self.notification_teardown || neg.peer_notification_gr)
                             && !self.received_hard_reset
                             && !self.sent_hard_reset
                             && !self.suppress_gr_retention
                         {
-                            let gr_families = if gr {
-                                neg.peer_gr_families
-                                    .iter()
-                                    .map(|f| (f.afi, f.safi))
-                                    .collect()
-                            } else {
-                                Vec::new()
-                            };
                             Some(RibUpdate::PeerGracefulRestart {
                                 peer: self.rib_peer(),
                                 session_id: self.session_identity.id,

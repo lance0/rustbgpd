@@ -713,7 +713,6 @@ impl RibManager {
         self.drop_evpn_feed_receipts(peer, None);
         self.retire_displaced_policy_writer(peer);
         self.live_sessions.remove(&peer);
-        self.retention_owner.remove(&peer);
         let mut private = super::private_departure::PrivateTables::default();
         if pace_departure {
             if let Some(history) = self.policy_filtered_routes.remove(&peer) {
@@ -723,30 +722,7 @@ impl RibManager {
             self.clear_policy_filtered_routes_for_peer(peer);
         }
         let successor = self.label_successor(peer);
-        if self.gr_peers.remove(&peer).is_some() {
-            self.gr_stale_deadlines.remove(&peer);
-            self.gr_stale_timers.remove(&peer);
-            self.llgr_peer_config.remove(&peer);
-            info!(%peer, "peer down during graceful restart — aborting GR");
-            self.clear_gr_gauges(peer, successor);
-        }
-
-        if self.llgr_peers.remove(&peer).is_some() {
-            // The LLGR config survives GR→LLGR promotion (handle_peer_up
-            // reads it on re-establishment), so an LLGR abort must drop it
-            // here — the GR arm above won't fire for a peer already
-            // promoted out of gr_peers.
-            self.llgr_peer_config.remove(&peer);
-            info!(%peer, "peer down during LLGR — aborting LLGR");
-            self.clear_gr_gauges(peer, successor);
-        }
-        // Per-family LLGR deadlines can outlive both maps above (they
-        // survive re-establishment while routes remain LLGR-stale); a full
-        // teardown ends retention outright, and with it the retention
-        // series those deadlines kept active.
-        if self.llgr_stale_deadlines.remove_peer(peer) {
-            self.clear_gr_gauges(peer, successor);
-        }
+        self.abort_retention(peer, successor);
         // A superseded handle's own GR state may already be gone (its timer
         // expired while its deletion waited): the label shows the
         // successor's, whatever this handle held.
@@ -778,6 +754,36 @@ impl RibManager {
         self.set_peer_group(peer, None);
         self.peer_bgp_id.remove(&peer);
         self.peer_is_rr_client.remove(&peer);
+    }
+
+    /// End `peer`'s GR and LLGR retention state and series. The caller
+    /// removes the routes.
+    fn abort_retention(&mut self, peer: PeerId, successor: Option<PeerId>) {
+        self.retention_owner.remove(&peer);
+        if self.gr_peers.remove(&peer).is_some() {
+            self.gr_stale_deadlines.remove(&peer);
+            self.gr_stale_timers.remove(&peer);
+            self.llgr_peer_config.remove(&peer);
+            info!(%peer, "peer down during graceful restart — aborting GR");
+            self.clear_gr_gauges(peer, successor);
+        }
+
+        if self.llgr_peers.remove(&peer).is_some() {
+            // The LLGR config survives GR→LLGR promotion (handle_peer_up
+            // reads it on re-establishment), so an LLGR abort must drop it
+            // here — the GR arm above won't fire for a peer already
+            // promoted out of gr_peers.
+            self.llgr_peer_config.remove(&peer);
+            info!(%peer, "peer down during LLGR — aborting LLGR");
+            self.clear_gr_gauges(peer, successor);
+        }
+        // Per-family LLGR deadlines can outlive both maps above (they
+        // survive re-establishment while routes remain LLGR-stale); a full
+        // teardown ends retention outright, and with it the retention
+        // series those deadlines kept active.
+        if self.llgr_stale_deadlines.remove_peer(peer) {
+            self.clear_gr_gauges(peer, successor);
+        }
     }
 
     /// An installed predecessor is still a receiver of the synchronous
@@ -2550,6 +2556,32 @@ impl RibManager {
             if let Some(previous_session_id) = self.current_session_id(peer) {
                 self.carry_helper_stale_exempt(peer, previous_session_id);
             }
+            let retired_context = self
+                .live_sessions
+                .get(&peer)
+                .filter(|_| retires_registered)
+                .and_then(|sessions| {
+                    sessions
+                        .iter()
+                        .find(|record| Some(record.session_id) == supersedes)
+                })
+                .and_then(|record| record.gr_context.clone());
+            // The decision its own end applies, which may arrive later and
+            // be discarded. With nothing to retain that end is a `PeerDown`.
+            let phases = retired_context.as_ref().map(|context| {
+                crate::update::retention_phases(
+                    context.peer_restart_time,
+                    context.peer_gr_families.clone(),
+                    &context.peer_llgr_families,
+                    context.local_llgr_stale_time,
+                )
+            });
+            if phases
+                .as_ref()
+                .is_some_and(|(gr, llgr_only)| gr.is_empty() && llgr_only.is_empty())
+            {
+                self.abort_retention(peer, self.label_successor(peer));
+            }
             if !self.gr_peers.contains_key(&peer) && !self.llgr_peers.contains_key(&peer) {
                 private = self.clear_replaced_input(peer);
             } else if retires_registered {
@@ -2557,64 +2589,40 @@ impl RibManager {
                 // LLGR-stale routes (RFC 9494 §4.2). Deduplicated: a family
                 // marked twice would be deleted.
                 // A completed family is absent from the EoR waiters, but the
-                // retired session's OPEN still covers its fresh routes. As in
-                // `handle_peer_graceful_restart`, a family listed only in its
-                // LLGR capability enters the LLGR phase at once.
+                // retired session's OPEN still covers its fresh routes.
                 let mut llgr_only: Vec<(Afi, Safi)> = Vec::new();
                 let mut llgr_config = None;
-                if let Some(context) = self
-                    .live_sessions
-                    .get(&peer)
-                    .and_then(|sessions| {
-                        sessions
-                            .iter()
-                            .find(|record| Some(record.session_id) == supersedes)
-                    })
-                    .and_then(|record| record.gr_context.as_ref())
-                {
-                    let llgr = self.llgr_peers.get(&peer);
-                    for family in &context.peer_gr_families {
-                        if !llgr.is_some_and(|awaiting| awaiting.contains(family)) {
-                            self.gr_peers.entry(peer).or_default().insert(*family);
-                        }
-                    }
-                    if context.local_llgr_stale_time > 0 {
-                        for listed in &context.peer_llgr_families {
-                            let family = (listed.afi, listed.safi);
-                            if listed.stale_time > 0
-                                && !context.peer_gr_families.contains(&family)
-                                && !llgr_only.contains(&family)
-                            {
-                                llgr_only.push(family);
-                            }
-                        }
-                    }
-                    if !llgr_only.is_empty() {
-                        llgr_config = Some(super::helpers::LlgrPeerConfig {
-                            peer_llgr_capable: true,
-                            peer_llgr_families: context.peer_llgr_families.clone(),
-                            local_llgr_stale_time: context.local_llgr_stale_time,
-                            stale_routes_time: self
-                                .gr_stale_timers
+                if let (Some(context), Some((gr, skips_gr))) = (retired_context, phases) {
+                    let stale_routes_time = self
+                        .gr_stale_timers
+                        .get(&peer)
+                        .map(|timer| timer.seconds)
+                        .or_else(|| {
+                            self.llgr_peer_config
                                 .get(&peer)
-                                .map(|timer| timer.seconds)
-                                .or_else(|| {
-                                    self.llgr_peer_config
-                                        .get(&peer)
-                                        .map(|config| config.stale_routes_time)
-                                })
-                                .unwrap_or(360),
-                        });
-                    }
-                }
-                if !llgr_only.is_empty()
-                    && let Some(awaiting) = self.gr_peers.get_mut(&peer)
-                {
-                    awaiting.retain(|family| !llgr_only.contains(family));
+                                .map(|config| config.stale_routes_time)
+                        })
+                        .unwrap_or(360);
+                    let llgr = self.llgr_peers.get(&peer);
+                    let awaiting = self.gr_peers.entry(peer).or_default();
+                    awaiting.retain(|family| gr.contains(family));
+                    awaiting.extend(
+                        gr.into_iter()
+                            .filter(|family| llgr.is_none_or(|llgr| !llgr.contains(family))),
+                    );
                     if awaiting.is_empty() {
                         self.gr_peers.remove(&peer);
                         self.gr_stale_deadlines.remove(&peer);
                         self.gr_stale_timers.remove(&peer);
+                    }
+                    llgr_only = skips_gr;
+                    if !llgr_only.is_empty() {
+                        llgr_config = Some(super::helpers::LlgrPeerConfig {
+                            peer_llgr_capable: true,
+                            peer_llgr_families: context.peer_llgr_families,
+                            local_llgr_stale_time: context.local_llgr_stale_time,
+                            stale_routes_time,
+                        });
                     }
                 }
                 let mut retained: Vec<(Afi, Safi)> = Vec::new();

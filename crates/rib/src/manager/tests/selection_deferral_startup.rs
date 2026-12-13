@@ -165,6 +165,7 @@ fn connect(
         session_id,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: if waiter { families.to_vec() } else { vec![] },
         peer_enhanced_refresh: false,
         peer_llgr_families: vec![],

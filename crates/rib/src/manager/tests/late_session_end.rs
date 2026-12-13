@@ -795,6 +795,7 @@ fn reconnect_context(
         session_id,
         peer_restart_state: true,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: gr_families,
         peer_enhanced_refresh: false,
         peer_llgr_families: llgr,
@@ -1330,4 +1331,115 @@ fn llgr_only_pending_family_retained_in_both_orders() {
         in_order, superseded,
         "pending LLGR-only family: in-order {in_order:?} vs superseded {superseded:?}"
     );
+}
+
+/// Session 2 reconnects during retention with an OPEN that lists IPv4 and a
+/// zero Restart Time, refreshes only route 2, and is replaced by session 3.
+/// Its end arrives before or after the replacement's `PeerUp`. Session 1
+/// retains IPv4 by a positive Restart Time when LLGR does not list it.
+async fn zero_restart_time_replaced(
+    families: Vec<rustbgpd_wire::LlgrFamily>,
+    superseded_first: bool,
+) -> RibManager {
+    let llgr_v4 = families.iter().any(|family| family.afi == Afi::Ipv4);
+    let end = |session_id, zero: bool| {
+        let mut end = llgr_restart_end(session_id);
+        if let RibUpdate::PeerGracefulRestart {
+            restart_time,
+            peer_llgr_capable,
+            peer_llgr_families,
+            ..
+        } = &mut end
+        {
+            if zero {
+                *restart_time = 0;
+            }
+            *peer_llgr_capable = !families.is_empty();
+            peer_llgr_families.clone_from(&families);
+        }
+        end
+    };
+    let context = |session_id| {
+        let mut context = reconnect_context(session_id, vec![DUAL_STACK[0]], families.clone());
+        if let RibUpdate::SetPeerGracefulRestartContext {
+            peer_restart_time, ..
+        } = &mut context
+        {
+            *peer_restart_time = 0;
+        }
+        context
+    };
+    let mut manager = test_manager();
+    peer_up(&mut manager, 1);
+    announce(&mut manager, 1, 1);
+    manager.handle_update(end(1, llgr_v4));
+    tokio::time::advance(Duration::from_secs(5)).await;
+    manager.handle_update(context(2));
+    peer_up_superseding(&mut manager, 2, Some(1));
+    announce(&mut manager, 2, 2);
+    assert!(held(&manager, 1).is_some());
+    manager.handle_update(context(3));
+    if superseded_first {
+        peer_up_superseding(&mut manager, 3, Some(2));
+        manager.handle_update(RibUpdate::LateSessionEnd(Box::new(end(2, true))));
+        assert!(discarded(&manager, 1));
+    } else {
+        manager.handle_update(end(2, true));
+        peer_up_superseding(&mut manager, 3, Some(2));
+    }
+    manager
+}
+
+/// A zero Restart Time skips the GR phase (RFC 9494 §4.2) whether the
+/// replaced session's end arrives before or after the replacement.
+/// Mutation-red: rebuilding the retention from the listed families alone
+/// leaves route 2 GR-stale past the original LLGR deadline.
+#[tokio::test(start_paused = true)]
+async fn zero_restart_time_enters_llgr_in_both_orders() {
+    for superseded_first in [false, true] {
+        let start = tokio::time::Instant::now();
+        let mut manager = zero_restart_time_replaced(llgr_both(), superseded_first).await;
+        for octet in [1, 2] {
+            assert!(
+                held(&manager, octet).is_some_and(|(_, llgr, selected)| llgr && selected),
+                "route {octet}, superseded first: {superseded_first}"
+            );
+        }
+        let deadline = start + Duration::from_hours(1);
+        assert_eq!(
+            manager.llgr_stale_deadlines[&(peer(), Afi::Ipv4, Safi::Unicast)],
+            deadline
+        );
+        manager.sweep_expired_llgr_stale(deadline);
+        assert_eq!((held(&manager, 1), held(&manager, 2)), (None, None));
+    }
+}
+
+/// Without an LLGR period for IPv4 its routes go in either order, and with
+/// no LLGR at all no retention state or series outlives the replaced session.
+/// Mutation-red: as above, keeping IPv4 a GR waiter beside an LLGR-only
+/// IPv6, or withdrawing the routes without ending the retention, which
+/// leaves `bgp_gr_active` set.
+#[tokio::test(start_paused = true)]
+async fn zero_restart_time_without_llgr_retains_nothing_in_both_orders() {
+    for superseded_first in [false, true] {
+        let manager = zero_restart_time_replaced(llgr_both()[1..].to_vec(), superseded_first).await;
+        assert_eq!((held(&manager, 1), held(&manager, 2)), (None, None));
+        assert!(manager.loc_rib.get(&v4(2)).is_none());
+
+        let mut manager = zero_restart_time_replaced(vec![], superseded_first).await;
+        assert_eq!(
+            retention(&manager),
+            (0, 0, false),
+            "superseded first: {superseded_first}"
+        );
+        assert!(manager.loc_rib.get(&v4(2)).is_none());
+        assert_eq!(live(&manager), [3]);
+        assert_eq!(manager.next_gr_deadline(), None);
+        assert_eq!(manager.next_llgr_deadline(), None);
+        assert!(manager.retention_owner.is_empty());
+        let label = peer().label();
+        let active = gauge_metric_value(&manager.metrics, "bgp_gr_active", &[("peer", &label)]);
+        assert!(active.abs() < f64::EPSILON);
+    }
 }

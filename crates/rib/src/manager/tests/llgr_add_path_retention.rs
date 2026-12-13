@@ -91,6 +91,7 @@ async fn llgr_add_path_cycle_diagnostic() {
                 session_id,
                 peer_restart_state: true,
                 peer_gr_helper: true,
+                peer_restart_time: 120,
                 peer_gr_families: vec![family],
                 peer_enhanced_refresh: false,
                 peer_llgr_families: llgr_families.clone(),

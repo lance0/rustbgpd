@@ -1094,6 +1094,7 @@ impl Harness {
                 session_id,
                 peer_restart_state: restarted,
                 peer_gr_helper: config.gr,
+                peer_restart_time: 120,
                 peer_gr_families: if config.gr { families.clone() } else { vec![] },
                 peer_enhanced_refresh: config.enhanced,
                 peer_llgr_families: vec![],

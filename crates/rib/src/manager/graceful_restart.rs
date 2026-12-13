@@ -371,30 +371,16 @@ impl RibManager {
         info!(%peer, restart_time, stale_routes_time, llgr_stale_time, "peer entered graceful restart");
         self.retention_owner.insert(peer, session_id);
 
-        // RFC 9494 §4.2: a family in the LLGR capability but not in the GR
-        // capability has a Restart Time of zero. It is retained and enters
-        // the LLGR phase at once instead of being withdrawn.
-        // `retained` is deduplicated: marking a family stale twice would
-        // treat its routes as left over from a previous restart and delete
-        // them without the N bit (RFC 4724 §4.2).
+        // Families that skip the GR phase are retained too, and enter the
+        // LLGR phase at once (RFC 9494 §4.2).
         let llgr_active = peer_llgr_capable && llgr_stale_time > 0;
-        // A family with a zero Long-Lived Stale Time has no LLGR period, and
-        // with no GR entry either, nothing retains it (RFC 9494 §4.2).
-        let llgr_listed = peer_llgr_families
-            .iter()
-            .filter(|f| llgr_active && f.stale_time > 0)
-            .map(|f| (f.afi, f.safi));
-        let mut retained: Vec<(Afi, Safi)> = Vec::new();
-        for family in gr_families.iter().copied().chain(llgr_listed) {
-            if !retained.contains(&family) {
-                retained.push(family);
-            }
-        }
-        let llgr_only: Vec<(Afi, Safi)> = retained
-            .iter()
-            .copied()
-            .filter(|family| !gr_families.contains(family))
-            .collect();
+        let (gr_families, llgr_only) = crate::update::retention_phases(
+            restart_time,
+            gr_families,
+            &peer_llgr_families,
+            if llgr_active { llgr_stale_time } else { 0 },
+        );
+        let retained: Vec<(Afi, Safi)> = gr_families.iter().chain(&llgr_only).copied().collect();
 
         let original_rows = self.with_selection_readiness(|manager| {
             manager.mark_gr_retention_with_readiness(peer, &retained, peer_notification_gr)

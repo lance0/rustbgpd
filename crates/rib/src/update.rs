@@ -3104,6 +3104,45 @@ pub struct EvpnSessionsSync {
 #[cfg(feature = "bench-internals")]
 type BenchCreditAcknowledgement = std::sync::Mutex<std::sync::mpsc::Receiver<Result<(), String>>>;
 
+/// Families in one phase of [`retention_phases`], each once.
+pub type RetainedFamilies = Vec<(Afi, Safi)>;
+
+/// Split the families a lost session retains into those that enter the
+/// Graceful Restart phase and those that skip it for the LLGR phase.
+///
+/// RFC 9494 §4.2: a family outside the Graceful Restart capability has a
+/// Restart Time of zero, and a zero Restart Time skips the GR phase for the
+/// listed families too. Only a family with a positive Long-Lived Stale Time
+/// on both sides then has a period left. Both lists empty means the end is
+/// an ordinary one. Each family appears once: marking it stale twice would
+/// delete its routes as left over from a previous restart.
+#[must_use]
+pub fn retention_phases(
+    restart_time: u16,
+    gr_families: Vec<(Afi, Safi)>,
+    llgr_families: &[rustbgpd_wire::LlgrFamily],
+    local_llgr_stale_time: u32,
+) -> (RetainedFamilies, RetainedFamilies) {
+    let mut gr = Vec::new();
+    if restart_time > 0 {
+        for family in gr_families {
+            if !gr.contains(&family) {
+                gr.push(family);
+            }
+        }
+    }
+    let mut llgr = Vec::new();
+    if local_llgr_stale_time > 0 {
+        for listed in llgr_families {
+            let family = (listed.afi, listed.safi);
+            if listed.stale_time > 0 && !gr.contains(&family) && !llgr.contains(&family) {
+                llgr.push(family);
+            }
+        }
+    }
+    (gr, llgr)
+}
+
 /// Messages sent from peer sessions to the RIB manager.
 pub enum RibUpdate {
     /// Final configured-owner publication on the primary mutation lane.
@@ -3539,6 +3578,10 @@ pub enum RibUpdate {
         /// The peer's OPEN carried a Graceful Restart capability, including
         /// a helper-only capability that lists no family (RFC 4724 §3).
         peer_gr_helper: bool,
+        /// Restart Time in the peer's GR capability (seconds). Zero skips
+        /// the GR phase when this session is lost; the listed families
+        /// still count as listed.
+        peer_restart_time: u16,
         /// Negotiated families present in the peer's GR capability.
         peer_gr_families: Vec<(Afi, Safi)>,
         /// Peer negotiated both basic and enhanced route refresh (RFC 7313), so a
@@ -3932,7 +3975,8 @@ pub enum RibUpdate {
         restart_time: u16,
         /// Our configured stale routes time (seconds).
         stale_routes_time: u64,
-        /// All families from the peer's Graceful Restart capability.
+        /// Families from the peer's Graceful Restart capability. With a zero
+        /// `restart_time` none of them has a GR phase ([`retention_phases`]).
         gr_families: Vec<(Afi, Safi)>,
         /// Both speakers exchanged the RFC 8538 N bit on the ending session.
         peer_notification_gr: bool,

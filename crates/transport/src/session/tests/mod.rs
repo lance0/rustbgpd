@@ -2302,30 +2302,32 @@ async fn real_establishment_shares_fsm_arc_until_transport_finishes_teardown() {
 }
 
 #[tokio::test]
-async fn failback_refresh_context_requires_basic_and_enhanced_capabilities() {
+async fn restart_context_carries_refresh_and_restart_time() {
     for basic in [false, true] {
         for enhanced in [false, true] {
             let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
             let mut negotiated = negotiated_session(65002, false);
             negotiated.peer_route_refresh = basic;
             negotiated.peer_enhanced_route_refresh = enhanced;
+            negotiated.peer_restart_time = 17;
             session
                 .execute_actions(vec![Action::SessionEstablished(Box::new(negotiated))])
                 .await;
             let context = std::iter::from_fn(|| rib_rx.try_recv().ok()).find_map(|update| {
                 if let RibUpdate::SetPeerGracefulRestartContext {
                     peer_enhanced_refresh,
+                    peer_restart_time,
                     ..
                 } = update
                 {
-                    Some(peer_enhanced_refresh)
+                    Some((peer_enhanced_refresh, peer_restart_time))
                 } else {
                     None
                 }
             });
             assert_eq!(
                 context,
-                Some(basic && enhanced),
+                Some((basic && enhanced, 17)),
                 "basic={basic}, enhanced={enhanced}"
             );
         }

@@ -2566,6 +2566,8 @@ struct PeerSelectionDeferralContext {
     /// The OPEN carried a Graceful Restart capability, even one listing no
     /// family (helper-only, RFC 4724 §3): the peer retains our routes.
     peer_gr_helper: bool,
+    /// Zero skips the GR phase when the session is lost (RFC 9494 §4.2).
+    peer_restart_time: u16,
     peer_gr_families: Vec<(Afi, Safi)>,
     /// Peer negotiated both basic and enhanced route refresh (RFC 7313). Collision
     /// failback only arms a `BoRR`/`EoRR` convergence wait when the
@@ -6471,6 +6473,7 @@ impl RibManager {
                 session_id,
                 peer_restart_state,
                 peer_gr_helper,
+                peer_restart_time,
                 peer_gr_families,
                 peer_enhanced_refresh,
                 peer_llgr_families,
@@ -6481,6 +6484,7 @@ impl RibManager {
                     PeerSelectionDeferralContext {
                         peer_restart_state,
                         peer_gr_helper,
+                        peer_restart_time,
                         peer_gr_families,
                         peer_enhanced_refresh,
                         peer_llgr_families,
@@ -7111,22 +7115,26 @@ impl RibManager {
                 session_id,
                 restart_time,
                 stale_routes_time,
-                mut gr_families,
+                gr_families,
                 peer_notification_gr,
                 peer_llgr_capable,
                 peer_llgr_families,
                 llgr_stale_time,
             } => {
-                // Direct RIB senders can supply the original OPEN list.
-                // A zero timer would let an already queued PeerUp extend GR.
+                // Transport sends `PeerDown` for an end that retains nothing.
+                // A direct sender's zero timer would let an already queued
+                // `PeerUp` extend GR.
                 if restart_time == 0 {
-                    if !peer_llgr_capable
-                        || llgr_stale_time == 0
-                        || !peer_llgr_families.iter().any(|f| f.stale_time > 0)
-                    {
+                    let local = if peer_llgr_capable {
+                        llgr_stale_time
+                    } else {
+                        0
+                    };
+                    let (_, llgr_only) =
+                        crate::update::retention_phases(0, vec![], &peer_llgr_families, local);
+                    if llgr_only.is_empty() {
                         return self.dispatch_peer_down(peer, session_id);
                     }
-                    gr_families.clear();
                 }
                 let page_versions = self.route_page_versions_snapshot();
                 if self.handle_peer_graceful_restart(

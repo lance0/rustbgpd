@@ -729,6 +729,7 @@ async fn source_session_up(
             session_id,
             peer_restart_state,
             peer_gr_helper: true,
+            peer_restart_time: 120,
             peer_gr_families: gr_families,
             peer_enhanced_refresh: true,
             peer_llgr_families: Vec::new(),
