@@ -4,6 +4,7 @@ use super::v2::hex_digest;
 use serde::{Deserialize, Serialize};
 use std::io;
 
+pub(super) const ATTRIBUTED_VERSION: u32 = 5;
 pub(super) const MAX_ENVELOPE: usize = 64 * 1024;
 pub(super) const MAX_SUMMARY: usize = 4 * 1024;
 pub(super) const REASON: &str = "normalized_toml_exceeds_v2_payload_limit";
@@ -21,6 +22,8 @@ pub(crate) struct Envelope {
     pub(crate) source_sha256: [u8; 32],
     pub(crate) summary: String,
     pub(crate) metadata_only_reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) principal: Option<String>,
 }
 
 pub(super) fn from_snapshot(
@@ -47,14 +50,19 @@ pub(super) fn from_snapshot(
         source_sha256: snapshot.source_sha256(),
         summary,
         metadata_only_reason: REASON.to_string(),
+        principal: None,
     };
     validate(&envelope)?;
     Ok(envelope)
 }
 
 fn validate(envelope: &Envelope) -> io::Result<()> {
-    if envelope.version != 3
-        || envelope.normalized_toml_bytes <= super::v2::MAX_TOML as u64
+    if !super::valid_principal(
+        envelope.version,
+        3,
+        ATTRIBUTED_VERSION,
+        envelope.principal.as_deref(),
+    ) || envelope.normalized_toml_bytes <= super::v2::MAX_TOML as u64
         || envelope.metadata_only_reason != REASON
     {
         return Err(invalid("invalid metadata-only config history envelope"));
@@ -140,7 +148,7 @@ mod tests {
 
     fn sample() -> Envelope {
         Envelope {
-            version: 3, sequence: 7, timestamp_unix_seconds: 9,
+            version: 3, principal: None, sequence: 7, timestamp_unix_seconds: 9,
             normalized_toml_bytes: super::super::v2::MAX_TOML as u64 + 1,
             sha256: [0x11; 32], source_sha256: [0x22; 32],
             summary: "asn 65001, router-id 192.0.2.1, 0 neighbor(s), 0 dynamic range(s), 0 fib table(s), 0 policy definition(s)".into(),

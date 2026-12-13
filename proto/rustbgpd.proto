@@ -182,12 +182,8 @@ service ConfigService {
   // secret-bearing config cannot silently boot as-is.
   rpc GetEffectiveConfig(GetEffectiveConfigRequest) returns (GetEffectiveConfigResponse);
 
-  // List the daemon's bounded v2 config history (newest row first; index 0 may
-  // be recorded or unreadable). Retired TOML rows are ignored and retained. The response
-  // carries timestamps, verified hashes, provenance status, and one-line
-  // summaries only — never config document contents. Every verified row hashes
-  // normalized TOML; v2 rows also hash the canonical accepted .rpol/dataset
-  // source identity, but do not archive those external bytes.
+  // List bounded config history, newest first. Retired TOML rows are ignored.
+  // Returns metadata including the recorded principal, never config documents.
   rpc ListConfigHistory(ListConfigHistoryRequest) returns (ListConfigHistoryResponse);
 
   // Read-only, redacted rollback plan for a retained history row. Resolves and
@@ -196,7 +192,7 @@ service ConfigService {
   // does not reserve the numeric index for a subsequent rollback. Outside v1.
   rpc PreviewConfigRollback(PreviewConfigRollbackRequest) returns (ConfigTransactionPlanResponse);
 
-  // Roll back to a provenance-verified v2 row (index >= 1). The daemon
+  // Roll back to a provenance-verified payload row (index >= 1). The daemon
   // resolves it server-side and routes it through the exact same transaction
   // executor as ApplyConfigTransaction — same plan/impact classification,
   // receipts, and optional confirmed-commit window. Unreadable rows and
@@ -243,6 +239,10 @@ message ConfigHistoryEntry {
   uint64 normalized_toml_bytes = 7;
   // Metadata-only rows retain no rollback payload. Empty for other statuses.
   string metadata_only_reason = 8;
+  // Resolved transaction caller. Present but empty for a local or automatic
+  // change; absent if not recorded (including older rows) or unreadable.
+  // A boot row records what the daemon loaded, not who wrote the file.
+  optional string principal = 9;
 }
 
 message ListConfigHistoryResponse {

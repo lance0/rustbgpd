@@ -76,7 +76,7 @@ async fn plan_exits_zero_noop_two_committable_three_rejected() {
         )
         .await;
         let document: serde_json::Value = serde_json::from_slice(&versioned.stdout).unwrap();
-        assert_eq!(document["format_version"], "1.5");
+        assert_eq!(document["format_version"], "1.6");
         versioned.stdout = serde_json::to_vec(&document["data"]).unwrap();
         assert_json_status(&versioned, code, label);
     }
@@ -443,7 +443,13 @@ async fn remaining_config_documents_preserve_plain_and_versioned_payloads() {
         match command[1] {
             "confirm" => assert_eq!(payload["confirmation"]["confirm_id"], "process-confirm"),
             "abort" => assert_eq!(payload["runtime_snapshot_token"], "kv1:rollback:3"),
-            "history" => assert_eq!(payload["entries"].as_array().unwrap().len(), 2),
+            "history" => {
+                assert_eq!(payload["entries"].as_array().unwrap().len(), 2);
+                // The newest row names who committed it; the older row
+                // predates stored principals, so the field is absent.
+                assert_eq!(payload["entries"][0]["principal"], "ops@example");
+                assert!(payload["entries"][1]["principal"].is_null());
+            }
             "effective" => assert_eq!(
                 payload,
                 serde_json::json!({
@@ -464,7 +470,7 @@ async fn remaining_config_documents_preserve_plain_and_versioned_payloads() {
         assert!(versioned.stderr.is_empty(), "{command:?}: {versioned:?}");
         assert_eq!(
             serde_json::from_slice::<serde_json::Value>(&versioned.stdout).unwrap(),
-            serde_json::json!({"format": "rbgp-json", "format_version": "1.5", "data": payload})
+            serde_json::json!({"format": "rbgp-json", "format_version": "1.6", "data": payload})
         );
     }
 

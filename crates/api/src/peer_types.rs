@@ -2770,6 +2770,8 @@ pub enum ConfigEvent {
     ConfigTransactionCommitted {
         /// Complete candidate TOML to parse, validate, and persist.
         candidate_toml: String,
+        /// Authenticated caller, or the empty label for a timer rollback.
+        principal: Option<std::sync::Arc<str>>,
         /// Optional persistence acknowledgement.
         ack: Option<ConfigPersistAck>,
     },
