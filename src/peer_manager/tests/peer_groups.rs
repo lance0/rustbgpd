@@ -93,7 +93,7 @@ async fn dynamic_local_as_refuses_remove_private_as_group_edit() {
 }
 
 #[tokio::test]
-async fn dynamic_hot_edit_does_not_enable_private_as_removal_before_external_open() {
+async fn dynamic_hot_edit_leaves_private_as_removal_to_negotiated_export() {
     use rustbgpd_transport::RemovePrivateAs;
     let mut mgr = dynamic_test_manager();
     let addr = "127.0.0.91".parse().unwrap();
@@ -113,17 +113,17 @@ async fn dynamic_hot_edit_does_not_enable_private_as_removal_before_external_ope
         .get_mut("ix-members")
         .unwrap()
         .remove_private_as = Some("all".into());
-    for (asn, expected) in [
-        (0, RemovePrivateAs::Disabled),
-        (65001, RemovePrivateAs::Disabled),
-        (65002, RemovePrivateAs::All),
-    ] {
+    for asn in [0, 65001, 65002] {
         let live = mgr.peers.get_mut(&key(addr)).unwrap();
         live.remote_asn = asn;
         live.transport_config.peer.remote_asn = asn;
         live.rfc8212_external = true;
         let cohort = mgr.peer_group_hot_cohort(&next, "ix-members", &[]).unwrap();
-        assert_eq!(cohort[0].0.remove_private_as, expected, "learned AS {asn}");
+        assert_eq!(
+            cohort[0].0.remove_private_as,
+            RemovePrivateAs::All,
+            "learned AS {asn}"
+        );
     }
 }
 

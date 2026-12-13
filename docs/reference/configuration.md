@@ -2400,6 +2400,10 @@ ASNs. An OPEN with the local ASN gets **Bad Peer AS**. Without these
 settings the wildcard still accepts the local ASN. A nonzero `remote_asn`
 always requires an exact match.
 
+Adding `role`, `route_server_client = true`, or `next_hop_ownership` to a
+wildcard group through SIGHUP or `SetPeerGroup` leaves existing same-AS
+sessions up. The new OPEN check refuses them on their next connection.
+
 The range keeps its wildcard, but each session uses the ASN learned from
 the peer's OPEN. Peer snapshots, gRPC state, BMP peer state, and RIB peer-up
 metadata therefore report the learned ASN rather than the sentinel `0`.
@@ -3351,9 +3355,6 @@ Three modes are available:
 `remove_private_as` is only valid for eBGP neighbors. Config validation
 rejects it on iBGP peers. Route server client peers skip private AS
 removal (they already skip AS_PATH manipulation).
-A hot peer-group edit cannot change an existing session's OPEN check.
-If an unrestricted dynamic peer has the local ASN or has not yet supplied
-an ASN, enabling `remove_private_as` takes effect on the next connection.
 
 See [ADR-0045](../adr/0045-private-as-removal.md).
 

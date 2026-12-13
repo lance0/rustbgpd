@@ -1772,6 +1772,7 @@ impl PeerManager {
         if managed.is_dynamic && managed.remote_asn == 0 {
             managed.remote_asn = peer_asn;
             managed.transport_config.peer.remote_asn = peer_asn;
+            managed.transport_config.peer.remote_asn_external = false;
         } else if managed.transport_config.peer.remote_asn_external
             && managed.remote_asn != peer_asn
         {
