@@ -3494,3 +3494,72 @@ async fn an_overdue_founder_applies_the_parked_general_head_before_the_younger_r
         "the read was served before the founder finished"
     );
 }
+
+/// Shut down in the middle of a cold first build of a group's table: no waiting
+/// command, a session command waiting, and a build whose founder writer is
+/// discarded.
+#[tokio::test(start_paused = true)]
+async fn shutdown_during_the_first_group_build() {
+    use crate::manager::tests::{ShutdownSignal, run_shutdown};
+    for rows in [2_049, 4_097] {
+        for case in ["no_waiting_command", "waiting_command", "discarded_writer"] {
+            for signal in [ShutdownSignal::ChannelClose, ShutdownSignal::BeginClose] {
+                let (manager, _primary, mut receivers) = cold_build_with_policy_members(rows, 2);
+                assert!(manager.first_group_build.is_some(), "the build must run");
+                let mut waiting_reply = None;
+                let prelude = match case {
+                    "waiting_command" => {
+                        let (reply, response) = oneshot::channel();
+                        waiting_reply = Some(response);
+                        vec![RibUpdate::ReplacePeerExportPolicy {
+                            expected_registration: None,
+                            peer: receiver(2),
+                            export_policy: None,
+                            reply,
+                        }]
+                    }
+                    "discarded_writer" => {
+                        // The founder's writer is gone: the build has no owner.
+                        drop(receivers.pop().expect("founder writer"));
+                        vec![]
+                    }
+                    _ => vec![],
+                };
+                let end = run_shutdown(manager, signal, prelude);
+                assert!(end.manager.first_group_build.is_none(), "{case} {signal:?}");
+                if let Some(mut response) = waiting_reply {
+                    assert!(
+                        response.try_recv().is_ok(),
+                        "the waiting policy command is answered"
+                    );
+                }
+                let markers: usize = receivers
+                    .iter_mut()
+                    .map(|rx| {
+                        let mut markers = 0;
+                        while let Ok(page) = rx.try_recv() {
+                            markers += page.end_of_rib.len();
+                        }
+                        markers
+                    })
+                    .sum();
+                let table = end
+                    .manager
+                    .group_ribs
+                    .values()
+                    .map(|group| group.table.len())
+                    .max()
+                    .unwrap_or(0);
+                let expected_markers = usize::from(case != "discarded_writer") * 2;
+                assert_eq!(
+                    markers, expected_markers,
+                    "rows={rows} {case} {signal:?}: marker count"
+                );
+                assert!(
+                    markers == 0 || table >= usize::from(rows),
+                    "rows={rows} {case} {signal:?}: markers with an incomplete table ({table})"
+                );
+            }
+        }
+    }
+}

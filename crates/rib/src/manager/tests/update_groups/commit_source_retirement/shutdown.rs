@@ -20,11 +20,6 @@ async fn shutdown_during_source_retirement() {
                 end.manager.outbound_closing,
                 matches!(signal, ShutdownSignal::BeginClose)
             );
-            eprintln!(
-                "rows={rows} {signal:?} polls={} work={:?}",
-                end.polls,
-                crate::manager::tests::nonzero_work(&end.work)
-            );
         }
     }
 }
@@ -43,11 +38,6 @@ async fn channel_close_and_begin_close_during_destination_prestage() {
             assert!(end.manager.pending_destination_prestage.is_none());
             let result = response.try_recv().expect("the destination reply");
             assert!(result.is_ok(), "rows={rows} {signal:?}: {result:?}");
-            eprintln!(
-                "rows={rows} {signal:?} polls={} work={:?}",
-                end.polls,
-                crate::manager::tests::nonzero_work(&end.work)
-            );
         }
     }
 }
@@ -66,11 +56,6 @@ async fn channel_close_and_begin_close_during_clean_reload() {
             assert!(end.manager.pending_clean_policy_transition.is_none());
             let result = response.try_recv().expect("the transition reply");
             assert!(result.is_ok(), "rows={rows} {signal:?}: {result:?}");
-            eprintln!(
-                "rows={rows} {signal:?} polls={} work={:?}",
-                end.polls,
-                crate::manager::tests::nonzero_work(&end.work)
-            );
         }
     }
 }
@@ -89,11 +74,6 @@ async fn shutdown_with_a_closed_prestage_reply() {
             let end = run_shutdown(manager, signal, vec![]);
             assert!(end.manager.pending_destination_prestage.is_none());
             assert!(end.manager.prestaged_inventory.is_none());
-            eprintln!(
-                "rows={rows} {signal:?} polls={} work={:?}",
-                end.polls,
-                crate::manager::tests::nonzero_work(&end.work)
-            );
         }
     }
 }

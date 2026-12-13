@@ -2558,7 +2558,7 @@ fn an_empty_owning_iterator_still_brackets_its_drop_with_forced_checkpoints() {
 /// finishes before the actor exits, for both a closed channel and `BeginClose`.
 #[tokio::test(start_paused = true)]
 async fn shutdown_during_source_departure() {
-    use crate::manager::tests::{ShutdownSignal, nonzero_work, run_shutdown};
+    use crate::manager::tests::{ShutdownSignal, run_shutdown};
     for rows in [16, 128] {
         for signal in [ShutdownSignal::ChannelClose, ShutdownSignal::BeginClose] {
             let (_tx, manager, mut receivers, _no_exports) = fixture(Shape::Grouped, 2, rows);
@@ -2571,11 +2571,6 @@ async fn shutdown_during_source_departure() {
                 }
                 assert_eq!(withdrawn, rows as usize, "every source row is withdrawn");
             }
-            eprintln!(
-                "rows={rows} {signal:?} polls={} work={:?}",
-                end.polls,
-                nonzero_work(&end.work)
-            );
         }
     }
 }

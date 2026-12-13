@@ -623,11 +623,12 @@ async fn queued_changes_to_admitted_keys_hide_the_group_view_until_sent() {
     assert_eq!(explained.route_peer, Some(peer_v4(OTHER)));
 }
 
-/// Close the actor while a paced member replay is ready, rewinding, or being
-/// resynced. The replay still finishes its table and sends one End-of-RIB.
+/// Close the actor while a paced member replay is ready, rewinding, being
+/// resynced, or paused behind a full writer. The actor exits without finishing
+/// the table and sends no End-of-RIB.
 #[tokio::test(start_paused = true)]
 async fn shutdown_during_a_paced_member_replay() {
-    use crate::manager::tests::{ShutdownSignal, nonzero_work, run_shutdown};
+    use crate::manager::tests::{ShutdownSignal, run_shutdown};
     for rows in [2_048, 4_096] {
         for (label, rewind, capacity) in [
             ("ready", false, 64),
@@ -698,12 +699,6 @@ async fn shutdown_during_a_paced_member_replay() {
                     markers,
                     usize::from(complete),
                     "rows={rows} {label} {signal:?}"
-                );
-                eprintln!(
-                    "rows={rows} {label} {signal:?} complete={complete} rows_sent={} polls={} work={:?}",
-                    actual.len(),
-                    end.polls,
-                    nonzero_work(&end.work)
                 );
             }
         }

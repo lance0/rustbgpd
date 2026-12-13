@@ -2071,13 +2071,3 @@ pub(in crate::manager) fn run_shutdown(
     }
     panic!("the actor did not finish within {MAX_TURNS} polls");
 }
-
-/// The nonzero slice-timing stages, for the report and test diagnostics.
-pub(in crate::manager) fn nonzero_work(
-    work: &BTreeMap<&'static str, usize>,
-) -> Vec<(&'static str, usize)> {
-    work.iter()
-        .filter(|(_, count)| **count > 0)
-        .map(|(stage, count)| (*stage, *count))
-        .collect()
-}
