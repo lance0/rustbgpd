@@ -344,22 +344,26 @@ struct EventsSnapshot {
 #[derive(Debug, Serialize, Clone, PartialEq, Eq)]
 struct BfdSnapshot {
     peer_address: String,
+    peer_interface: String,
     state: String,
     diagnostic: String,
     strict: bool,
     /// `None` is serialized as JSON null so a bundle never silently conflates
     /// an unknown cause with a known non-AdminDown cause.
     remote_administrative_down: Option<bool>,
+    multihop: bool,
 }
 
 impl From<&BfdSession> for BfdSnapshot {
     fn from(session: &BfdSession) -> Self {
         Self {
             peer_address: session.peer_address.clone(),
+            peer_interface: session.peer_interface.clone(),
             state: bfd_state_label(session.state).to_string(),
             diagnostic: session.diagnostic.clone(),
             strict: session.strict,
             remote_administrative_down: session.remote_administrative_down,
+            multihop: session.multihop,
         }
     }
 }
@@ -584,10 +588,12 @@ fn bfd_check(session: &BfdSnapshot) -> Check {
             "BFD session state is unknown".to_string(),
         ),
     };
+    let mut peer = session.peer_address.clone();
+    crate::commands::neighbor::scope_address(&mut peer, &session.peer_interface);
     Check {
-        name: format!("peer.{}.bfd", session.peer_address),
+        name: format!("peer.{peer}.bfd"),
         status,
-        detail: format!("neighbor {}: {verdict}", session.peer_address),
+        detail: format!("neighbor {peer}: {verdict}"),
     }
 }
 
@@ -6062,10 +6068,12 @@ address = "192.0.2.1"
 
         let remote_disabled = BfdSnapshot {
             peer_address: "192.0.2.1".to_string(),
+            peer_interface: String::new(),
             state: "down".to_string(),
             diagnostic: "none".to_string(),
             strict: true,
             remote_administrative_down: Some(true),
+            multihop: false,
         };
         let check = bfd_check(&remote_disabled);
         assert_eq!(check.status, CheckStatus::Warn);
@@ -6094,6 +6102,34 @@ address = "192.0.2.1"
             ..unknown_healthy
         };
         assert_eq!(bfd_check(&impossible_healthy).status, CheckStatus::Warn);
+    }
+
+    /// A link-local BFD check is named like its session check; a global
+    /// address keeps the exact unscoped name.
+    #[test]
+    fn bfd_checks_scope_link_local_peers() {
+        let link_local = BfdSnapshot {
+            peer_address: "fe80::1".to_string(),
+            peer_interface: "eth0".to_string(),
+            state: "up".to_string(),
+            diagnostic: "none".to_string(),
+            strict: false,
+            remote_administrative_down: Some(false),
+            multihop: false,
+        };
+        let check = bfd_check(&link_local);
+        assert_eq!(check.name, "peer.fe80::1%eth0.bfd");
+        assert!(check.detail.starts_with("neighbor fe80::1%eth0:"));
+        let value = serde_json::to_value(&link_local).unwrap();
+        assert_eq!(value["peer_interface"], "eth0");
+        assert_eq!(value["multihop"], false);
+
+        let global = BfdSnapshot {
+            peer_address: "192.0.2.1".to_string(),
+            peer_interface: String::new(),
+            ..link_local
+        };
+        assert_eq!(bfd_check(&global).name, "peer.192.0.2.1.bfd");
     }
 
     fn json_type(value: &serde_json::Value) -> &'static str {

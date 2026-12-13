@@ -11900,6 +11900,222 @@ async fn l3_suppressed_prefix_does_not_block_group_fdb_repair_after_group_readd(
     h.shutdown().await;
 }
 
+fn first_install_table(prefixes: &[(EvpnIpPrefixValue, IpAddr)]) -> RemoteIpPrefixTable {
+    let mut table = RemoteIpPrefixTable::new();
+    for (prefix, next_hop) in prefixes {
+        table.insert_resolved(
+            l3_vrf_id(),
+            RemoteIpPrefixEntry::single(*prefix, *next_hop, l3_vrf_id().as_u32(), l3_router_mac()),
+        );
+    }
+    table
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_install_actor_keeps_hidden_foreign_route() {
+    let p1 = l3_prefix();
+    let p2 = EvpnIpPrefixValue::V4(Ipv4Prefix::new(std::net::Ipv4Addr::new(203, 0, 113, 1), 32));
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    h.handle
+        .pre_load_l3_route(L3_TABLE_ID, p1, L3_IFINDEX, ipa("10.0.0.9"), false);
+    h.handle.omit_l3_route_from_next_census(L3_TABLE_ID, p1);
+    h.intent_tx
+        .send(l3_intent(
+            1,
+            l3_ip_vrfs(),
+            first_install_table(&[(p1, ipa("10.0.0.2")), (p2, ipa("10.0.0.2"))]),
+        ))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 1).await;
+    assert!(report.foreign_state_counters.replaces_blocked >= 1);
+    let routes = h.handle.l3_routes();
+    assert_eq!(
+        routes.get(&(L3_TABLE_ID, p1)).map(|row| row.next_hop),
+        Some(ipa("10.0.0.9")),
+        "hidden foreign route was replaced"
+    );
+    assert_eq!(
+        routes.get(&(L3_TABLE_ID, p2)).map(|row| row.next_hop),
+        Some(ipa("10.0.0.2")),
+        "the other prefix in the pass must install"
+    );
+
+    // Known foreign: first read shows it, the next skips it.
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    h.handle
+        .pre_load_l3_route(L3_TABLE_ID, p1, L3_IFINDEX, ipa("10.0.0.9"), false);
+    let table = first_install_table(&[(p1, ipa("10.0.0.2"))]);
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), table.clone()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    h.handle.omit_l3_route_from_next_census(L3_TABLE_ID, p1);
+    h.intent_tx.send(l3_intent(2, l3_ip_vrfs(), table)).unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        h.handle
+            .l3_routes()
+            .get(&(L3_TABLE_ID, p1))
+            .map(|row| row.next_hop),
+        Some(ipa("10.0.0.9"))
+    );
+
+    // The foreign route goes away; the next pass installs ours.
+    h.handle.force_remove_l3_route(L3_TABLE_ID, p1);
+    h.intent_tx
+        .send(l3_intent(
+            3,
+            l3_ip_vrfs(),
+            first_install_table(&[(p1, ipa("10.0.0.2"))]),
+        ))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 3).await;
+    assert_eq!(
+        h.handle
+            .l3_routes()
+            .get(&(L3_TABLE_ID, p1))
+            .map(|row| row.next_hop),
+        Some(ipa("10.0.0.2"))
+    );
+    h.intent_tx
+        .send(l3_intent(4, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 4).await;
+    assert!(
+        !h.handle.l3_routes().contains_key(&(L3_TABLE_ID, p1)),
+        "the receipt must authorize a withdrawal"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_install_actor_retries_unproven_conflicts() {
+    let p1 = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+        std::net::Ipv4Addr::new(198, 51, 100, 1),
+        32,
+    ));
+    let p2 = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+        std::net::Ipv4Addr::new(198, 51, 100, 2),
+        32,
+    ));
+    let p3 = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+        std::net::Ipv4Addr::new(198, 51, 100, 3),
+        32,
+    ));
+    let free = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
+        std::net::Ipv4Addr::new(198, 51, 100, 4),
+        32,
+    ));
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    for prefix in [p1, p2, p3] {
+        h.handle
+            .pre_load_l3_route(L3_TABLE_ID, prefix, L3_IFINDEX, ipa("10.0.0.9"), true);
+        h.handle.omit_l3_route_from_next_census(L3_TABLE_ID, prefix);
+    }
+    h.handle
+        .set_l3_row_lookup_hanging([p1, p2, p3].map(|prefix| {
+            rustbgpd_evpn_linux::l3_adoption::L3RowKey::Route((L3_TABLE_ID, prefix))
+        }));
+    let table = first_install_table(&[
+        (p1, ipa("10.0.0.2")),
+        (p2, ipa("10.0.0.2")),
+        (p3, ipa("10.0.0.2")),
+        (free, ipa("10.0.0.2")),
+    ]);
+    h.intent_tx.send(l3_intent(1, l3_ip_vrfs(), table)).unwrap();
+    let report = tokio::time::timeout(Duration::from_secs(10), h.report_rx.recv())
+        .await
+        .expect("one unanswered lookup must still finish the pass")
+        .expect("report channel open");
+    // The actor may run its scheduled retry before the test observes the
+    // report; count distinct route keys looked up before the budget closed.
+    let looked_up: std::collections::BTreeSet<_> = h.handle.l3_row_lookups().into_iter().collect();
+    assert_eq!(looked_up.len(), 1, "one unanswered conflict route");
+    assert_eq!(
+        report.foreign_state_counters.replaces_blocked, 0,
+        "an unproven conflict is not a foreign row"
+    );
+    assert_eq!(
+        h.handle
+            .l3_routes()
+            .get(&(L3_TABLE_ID, free))
+            .map(|row| row.next_hop),
+        Some(ipa("10.0.0.2")),
+        "the conflict-free route must install in the same pass"
+    );
+    for prefix in [p1, p2, p3] {
+        assert_eq!(
+            h.handle
+                .l3_routes()
+                .get(&(L3_TABLE_ID, prefix))
+                .map(|row| row.next_hop),
+            Some(ipa("10.0.0.9")),
+            "an unproven conflict is left alone"
+        );
+    }
+
+    h.handle.set_l3_row_lookup_hanging(Vec::new());
+    let mut retried = false;
+    for _ in 0..4 {
+        let _ = next_periodic_report(&mut h).await;
+        let routes = h.handle.l3_routes();
+        if [p1, p2, p3].iter().all(|prefix| {
+            routes.get(&(L3_TABLE_ID, *prefix)).map(|row| row.next_hop) == Some(ipa("10.0.0.2"))
+        }) {
+            retried = true;
+            break;
+        }
+    }
+    assert!(
+        retried,
+        "the retry pass must install all three without a new intent"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lost_exclusive_create_reply_is_taken_over_next_pass() {
+    let p1 = l3_prefix();
+    let mut h = Harness::spawn(ReconcileActorConfig::for_tests());
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    // The lost-reply write landed: the kernel has our marked route, but no
+    // ownership receipt survived. Hide it from the census so the create gets
+    // EEXIST and the keyed lookup must take it over.
+    h.handle
+        .pre_load_l3_route(L3_TABLE_ID, p1, L3_IFINDEX, ipa("10.0.0.2"), true);
+    h.handle.omit_l3_route_from_next_census(L3_TABLE_ID, p1);
+    let table = first_install_table(&[(p1, ipa("10.0.0.2"))]);
+    h.intent_tx.send(l3_intent(1, l3_ip_vrfs(), table)).unwrap();
+    let _ = wait_for_generation(&mut h, 1).await;
+    assert!(
+        !h.handle.l3_row_lookups().is_empty(),
+        "the pass must reach the EEXIST lookup"
+    );
+    assert_eq!(
+        h.handle
+            .l3_routes()
+            .get(&(L3_TABLE_ID, p1))
+            .map(|row| row.next_hop),
+        Some(ipa("10.0.0.2"))
+    );
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let _ = wait_for_generation(&mut h, 2).await;
+    assert!(
+        !h.handle.l3_routes().contains_key(&(L3_TABLE_ID, p1)),
+        "the receipt must authorize a withdrawal"
+    );
+    h.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn l3_fdb_drift_lookup_error_schedules_retry_and_puts_failing_key_last() {
     const N: u32 = 200;

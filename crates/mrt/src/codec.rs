@@ -853,9 +853,9 @@ fn encode_evpn_route_rib_entry(
 /// attribute per wire-encoder call, so the wire encoder's own check cannot
 /// see a duplicate across them.
 ///
-/// A block that cannot be walked faithfully is skipped, not judged: an entry
-/// over `u16::MAX` bytes may hold an attribute whose length the wire encoder
-/// narrowed, and the caller's length check rejects it as `FieldTooLarge`.
+/// An entry over `u16::MAX` bytes is skipped, not judged: each attribute was
+/// encoded, but together they exceed the entry's length field, and the
+/// caller's length check rejects it as `FieldTooLarge`.
 fn debug_assert_unique_attribute_types(attrs: &[u8]) {
     if !cfg!(debug_assertions) || attrs.len() > usize::from(u16::MAX) {
         return;
@@ -990,11 +990,23 @@ fn encode_mrt_mp_reach(
 fn encode_prefix_bytes(buf: &mut EncodeBuffer<'_>, prefix: &Prefix) -> Result<(), EncodeError> {
     match prefix {
         Prefix::V4(v4) => {
+            if v4.len > 32 {
+                return Err(EncodeError::FieldTooLarge {
+                    field: "IPv4 prefix length",
+                    value: usize::from(v4.len),
+                });
+            }
             buf.push(v4.len)?;
             let byte_len = usize::from(v4.len).div_ceil(8);
             buf.extend_from_slice(&v4.addr.octets()[..byte_len])?;
         }
         Prefix::V6(v6) => {
+            if v6.len > 128 {
+                return Err(EncodeError::FieldTooLarge {
+                    field: "IPv6 prefix length",
+                    value: usize::from(v6.len),
+                });
+            }
             buf.push(v6.len)?;
             let byte_len = usize::from(v6.len).div_ceil(8);
             buf.extend_from_slice(&v6.addr.octets()[..byte_len])?;
@@ -3740,24 +3752,30 @@ mod tests {
 
     #[test]
     fn oversized_attribute_returns_field_too_large_instead_of_guard_panic() {
-        // The wire encoder narrows a > u16::MAX payload length, so the
-        // encoded block is not walkable; the length check must decide.
-        let oversized = PathAttribute::Unknown(rustbgpd_wire::RawAttribute {
+        // Two valid attributes whose combined encoded length exceeds u16::MAX
+        // exercise the MRT RIB entry attribute-length guard; a single > u16::MAX
+        // attribute is already rejected by the wire encoder.
+        let part_a = PathAttribute::Unknown(rustbgpd_wire::RawAttribute {
             flags: 0xc0,
             type_code: 99,
-            data: bytes::Bytes::from(vec![0; usize::from(u16::MAX) + 5]),
+            data: bytes::Bytes::from(vec![0; 35_000]),
+        });
+        let part_b = PathAttribute::Unknown(rustbgpd_wire::RawAttribute {
+            flags: 0xc0,
+            type_code: 100,
+            data: bytes::Bytes::from(vec![0; 35_000]),
         });
         let mut route = make_route(
             Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 8)),
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
             IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)),
         );
-        route.attributes = AttrSet::new(vec![oversized.clone()]);
+        route.attributes = AttrSet::new(vec![part_a.clone(), part_b.clone()]);
         let entry = RibEntry {
             peer_index: 0,
             originated_time: 0,
             path_id: 0,
-            attributes: vec![oversized],
+            attributes: vec![part_a, part_b],
         };
         let mut route_bytes = Vec::new();
         let mut entry_bytes = Vec::new();
@@ -3783,6 +3801,32 @@ mod tests {
                 })
             ));
         }
+
+        let single_oversized = PathAttribute::Unknown(rustbgpd_wire::RawAttribute {
+            flags: 0xc0,
+            type_code: 99,
+            data: bytes::Bytes::from(vec![0; usize::from(u16::MAX) + 5]),
+        });
+        let entry = RibEntry {
+            peer_index: 0,
+            originated_time: 0,
+            path_id: 0,
+            attributes: vec![single_oversized],
+        };
+        let mut single_bytes = Vec::new();
+        assert!(matches!(
+            encode_rib_entry(
+                &mut EncodeBuffer::new(&mut single_bytes, None),
+                &entry,
+                false,
+            ),
+            Err(EncodeError::AttributeEncode(
+                WireEncodeError::ValueOutOfRange {
+                    field: "attribute length",
+                    ..
+                }
+            ))
+        ));
     }
 
     /// Compatibility pin: a snapshot of ordinary (one neighbor per address)
@@ -4518,5 +4562,27 @@ mod tests {
 
         drop(tx);
         actor.await.unwrap();
+    }
+
+    #[test]
+    fn encode_rib_entries_rejects_oversized_prefix_len() {
+        let v4 = Prefix::V4(Ipv4Prefix {
+            addr: Ipv4Addr::new(192, 0, 2, 0),
+            len: 33,
+        });
+        let v6 = Prefix::V6(Ipv6Prefix {
+            addr: "2001:db8::".parse().unwrap(),
+            len: 129,
+        });
+        for prefix in [v4, v6] {
+            let mut buf = Vec::new();
+            let err = encode_rib_entries(&mut buf, 1, 0, &prefix, &[])
+                .expect_err("oversized prefix length must return Err");
+            assert!(
+                matches!(err, EncodeError::FieldTooLarge { .. }),
+                "{prefix:?}: {err:?}"
+            );
+            assert!(buf.is_empty(), "buffer must be restored on error");
+        }
     }
 }

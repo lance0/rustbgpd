@@ -902,7 +902,8 @@ mod tests {
                                 synced: true,
                             });
                         }
-                        RibUpdate::QueryEvpnRoutes { reply, .. } => {
+                        RibUpdate::QueryEvpnRoutes { reply, .. }
+                        | RibUpdate::QueryEvpnRemoteMacs { reply } => {
                             let _ = reply.send(Vec::new());
                         }
                         RibUpdate::InjectEvpn { route, reply, .. } => {

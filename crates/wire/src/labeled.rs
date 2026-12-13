@@ -104,8 +104,15 @@ impl LabeledNlri {
                 value: self.family().to_string(),
             });
         }
+        let prefix_len = self.prefix.prefix_len();
+        if prefix_len > family.max_prefix_len() {
+            return Err(EncodeError::ValueOutOfRange {
+                field: "labeled-unicast prefix length",
+                value: prefix_len.to_string(),
+            });
+        }
         validate_label_stack(&self.labels)?;
-        let total_bits = total_labeled_nlri_bits(self.labels.len(), self.prefix.prefix_len());
+        let total_bits = total_labeled_nlri_bits(self.labels.len(), prefix_len);
         if total_bits > u16::from(u8::MAX) {
             return Err(EncodeError::ValueOutOfRange {
                 field: "labeled-unicast NLRI length bits",
@@ -262,9 +269,17 @@ pub fn encode_labeled_withdraw_nlri(
                 value: entry.family().to_string(),
             });
         }
+        let prefix_len = entry.prefix.prefix_len();
+        if prefix_len > family.max_prefix_len() {
+            buf.truncate(start_len);
+            return Err(EncodeError::ValueOutOfRange {
+                field: "labeled-unicast prefix length",
+                value: prefix_len.to_string(),
+            });
+        }
         // One compatibility field + prefix always fits in u8:
         // 24 + at most 128 = 152 bits.
-        let total_bits = MPLS_LABEL_ENTRY_BITS + entry.prefix.prefix_len();
+        let total_bits = MPLS_LABEL_ENTRY_BITS + prefix_len;
         buf.push(total_bits);
         buf.extend_from_slice(&VPN_WITHDRAW_COMPATIBILITY);
         push_prefix_octets(&entry.prefix, buf);

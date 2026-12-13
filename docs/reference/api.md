@@ -1603,14 +1603,20 @@ traffic, because the reset clears the entire cached peer inventory.
 Eligible collectors have a `monitor` list that includes `rib_out_post` and
 omits `rib_in_pre` (for example `monitor = ["rib_out_post"]`; the default
 `["rib_in_pre"]` is not eligible).
-Before replay, each receives a monitoring-only Peer Down (reason 5) followed
-by the current Peer Up, clearing its previous peer inventory. The BGP session
+Enrollment selects connected collectors without clearing their inventory.
+Once the RIB accepts the replay, each still-connected enrolled collector
+receives a monitoring-only Peer Down (reason 5) followed by the current Peer
+Up, clearing its previous peer inventory before replay rows. The BGP session
 stays established. Mixed inbound/outbound collectors are excluded because
-this operation cannot rebuild their inbound inventory. After enrollment,
-ordinary initial-table and peer-refresh unicast EoRs are not mirrored for the
-rest of this BGP writer generation, including for collectors excluded from
-enrollment. The actual BGP EoRs are still sent. Further complete BMP boundaries require
-another explicit replay; a new BGP session restores ordinary EoR mirroring.
+this operation cannot rebuild their inbound inventory.
+
+While the RIB decides, BMP copies of ordinary initial-table and peer-refresh
+unicast EoRs wait with the routes. If the RIB refuses within the deadline,
+collectors receive those copies in wire order and ordinary mirroring continues.
+If the RIB accepts or the session loses the answer, BMP omits ordinary EoRs
+for the rest of this BGP session, even for collectors excluded from enrollment.
+A later refusal does not lift that restriction. Only another successful replay
+can mark completion until the peer reconnects. BGP EoRs still go to the peer.
 
 The response contains only `scheduled`. A true value confirms admission for
 scheduling; it does not confirm completion, collector receipt, or remote BGP
@@ -1634,14 +1640,22 @@ no eligible connected `rib_out_post` collector,
 or an export gate that prevents complete replay return `FAILED_PRECONDITION`.
 A replay that runs out of its five-second budget returns `INTERNAL`.
 
-A failure before the monitoring reset leaves the collector's view unchanged.
-That includes a RIB queue that stays full for the whole budget, a collector
-that is not eligible, and another active replay. After the reset, the replay
-can still fail: the RIB can refuse it, for example while an End-of-RIB is
-withheld, or answer too late. The collector's view of this neighbor is then
-empty until a replay succeeds or a new BGP session starts. The error says the
-view may be empty whenever the daemon cannot rule that out, which includes
-every timeout. Repeat the replay.
+A RIB refusal, for example while an End-of-RIB is withheld or the outbound
+queue is full, leaves the collector's inventory intact. The session does not
+request a reset if its wait for the RIB times out. A timeout at the RPC
+caller can still race an accepted reset, and a reset can fail after Peer
+Down. **Repeat the replay after a timeout or an error that says the view may
+be empty.** Until a replay succeeds or a new session starts, ordinary traffic
+alone does not prove a complete view.
+
+Only the BMP copies wait for the RIB's answer. After the writer sends the
+replay End-of-RIBs, later BGP UPDATEs continue even if the BMP reset has
+not answered. Their copies wait behind the replay's terminal BMP markers.
+On refusal or timeout before reset, the collector still
+sees those UPDATEs in order as live traffic, without a terminal replay EoR.
+If half of the BMP event queue, which all neighbors share, is in use while a
+copy waits, the session cancels the replay and releases its copies so that
+other neighbors keep room.
 
 Later writer, peer, or collector generation failures suppress terminal BMP
 completion for affected streams. Absence of terminal BMP EoRs is incomplete
@@ -2009,9 +2023,11 @@ removed mid-walk stops appearing, and a row added mid-walk appears only if it
 sorts after the cursor. An advertised walk whose destination session drops
 ends with an empty final page. Because rows added ahead of the cursor are
 returned, a walk can take more pages than its first `total_count` implies
-while routes keep arriving. Every page reports `page_version`; the same value on every page means the
-walked view did not change during the walk. Unicast route pages keep their
-version fence by default and walk live only with `live_paging`
+while routes keep arriving. Every page reports `page_version`. The same
+value on every page means the rows and their route data did not change,
+except for the live restart flags in advertised views described below.
+Unicast route pages keep their version fence by default and walk live
+only with `live_paging`
 ([Pagination](#pagination)); `ListFlowSpecRoutes` keeps its fence and returns
 `ABORTED` instead.
 
@@ -2219,6 +2235,28 @@ distinguishes selection from the legacy winner-oriented query. Unknown source
 identity returns `NOT_FOUND`; a source selector without negotiated unicast
 Add-Path send returns `FAILED_PRECONDITION`. `source` is mutually exclusive
 with `rd` and `labeled`.
+
+**Restart flags in advertised views.** For unicast, VPN, labeled unicast,
+EVPN, FlowSpec (including VPN FlowSpec), RT-Constrain and BGP-LS, `stale`
+and `llgr_stale` describe the source at the time of the read. The route
+and its exported attributes still describe what the daemon last committed
+to the destination. An unchanged refresh can clear `stale` without another
+UPDATE. A source route carrying `LLGR_STALE` (65535:6) counts as
+`llgr_stale` even when export policy removes that community.
+
+The same `page_version` on every page means the set of advertised rows and
+their route data did not change. It does not cover `stale` or `llgr_stale`:
+the daemon reads these flags when it builds each page, and a new flag value
+does not advance the version. The event that changed the flag can still
+advance it. Every received unicast announcement or withdrawal does, even an
+unchanged refresh, and then a fenced `ListAdvertisedRoutes` walk ends with
+`ABORTED`.
+
+The lookup follows the advertised source peer and NLRI, even if another
+peer now wins. An outbound Add-Path ID is not a received path ID. If that
+source has several paths, the view uses their flags only when all agree.
+If they disagree or no source path remains, the view keeps the flags from
+the last committed advertisement.
 
 Unicast explain and `ListAdvertisedRoutes` return `FAILED_PRECONDITION` while
 the daemon does not know which routes a peer holds. The listing's message is
@@ -2662,12 +2700,8 @@ the rules injected through `InjectionService`; see the
 `ReceivedFlowSpecRouteEntry`) reports `stale: true` while retained during a
 source peer's RFC 4724 Graceful Restart window and `llgr_stale: true` while
 retained in the RFC 9494 Long-Lived Graceful Restart stale phase; both clear
-once the peer refreshes the rule. In the advertised view, FlowSpec distribution
-commits the updated best route without an identical-attribute skip, so an
-advertised FlowSpec row reports `stale: true` as soon as the source peer enters
-GR and `llgr_stale: true` after LLGR promotion (unlike an already-advertised
-EVPN row, which keeps what was sent on the wire during GR until `LLGR_STALE`
-triggers re-advertisement).
+once the peer refreshes the rule. In advertised views a rule that arrived
+with `LLGR_STALE` also reports `llgr_stale: true`.
 
 Received mode returns `received_routes` and sets `received_view: true`, even
 when empty; ordinary mode leaves both unset. An empty received view for an
@@ -2965,8 +2999,9 @@ as it is now (a live walk, not a snapshot). An empty page for an address that na
 no known peer returns `NOT_FOUND`
 ([unknown peers](#unknown-peers-in-peer-scoped-views)). Tokens expire on daemon restart.
 `page_version` is conservative across peers and families in the same table
-class: the same value on every page means the walk saw no change, while a
-different one can come from an unrelated mutation. Types 3/4, attribute
+class: the same value on every page means the walk saw no change to route
+data, but does not cover live advertised restart flags. A different value
+can come from an unrelated mutation. Types 3/4, attribute
 changes, retained-route lifecycle changes, and peer teardown participate.
 
 Each page scans the selected table: O(table size × log page size) work and
@@ -3037,13 +3072,12 @@ source peer's RFC 4724 Graceful Restart window and `llgr_stale: true` (field
 across `ListBestEvpnRoutes`, `ListReceivedEvpnRoutes`,
 `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, and EVPN route events. In the
 selected and received views both clear once the peer refreshes the route.
-`ListAdvertisedEvpnRoutes` shows each row as it was when last sent, and a
-change of stale state alone does not re-send a route. An already-advertised
-row therefore stays `stale: false` during GR, and updates to
-`llgr_stale: true` on LLGR promotion, when the added `LLGR_STALE` community
-triggers a re-advertisement. A row first advertised during GR, for example to
-a peer that joined then, keeps `stale: true` after a refresh with unchanged
-attributes, until the route is next re-sent or withdrawn.
+`ListAdvertisedEvpnRoutes` and the advertised row in `ExplainEvpnRoute`
+also track the source flags. For example, a peer that joins during GR can
+see `stale: true` clear after an unchanged refresh without another UPDATE.
+LLGR promotion still triggers re-advertisement even when export policy
+removes `LLGR_STALE`. A route that arrived with that community also reports
+`llgr_stale: true` in the advertised view.
 
 ### Explain an exact EVPN route
 

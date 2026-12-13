@@ -70,6 +70,7 @@ class ReceiptTest(unittest.TestCase):
                 "l3_foreign_route_cycle",
                 "l3_router_mac_fdb_drift",
                 "route_dump_skip_decision",
+                "first_install_exclusive",
             ),
         )
 

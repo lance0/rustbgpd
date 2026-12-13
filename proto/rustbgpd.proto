@@ -3274,7 +3274,8 @@ enum FibRouteState {
   FIB_ROUTE_STATE_FAILED = 3;
   // Linux returned the family-specific route-level unreachable errno for an
   // Add/Replace target made entirely of unscoped, same-family, non-link-local
-  // next hops.
+  // next hops, or ENETDOWN for a target containing a scoped IPv6 link-local
+  // next hop on a down interface.
   FIB_ROUTE_STATE_UNRESOLVED = 4;
 }
 
@@ -3462,9 +3463,11 @@ message Route {
   // True while this route is retained as stale during a peer graceful
   // restart (RFC 4724). Mirrors the per-family route entries
   // (VpnRouteEntry etc.), which have always carried these flags.
+  // Live in advertised views: page_version does not fence this flag.
   bool stale = 19;
   // True while this route is in the RFC 9494 long-lived graceful
   // restart stale phase.
+  // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 20;
   // RFC 4271 AGGREGATOR path attribute. Absent when the route does not
   // carry the attribute.
@@ -4642,9 +4645,11 @@ message FlowSpecRouteEntry {
   repeated string route_targets = 14;
   // True while this route is retained as stale during a peer graceful
   // restart (RFC 4724).
+  // Live in advertised views: page_version does not fence this flag.
   bool stale = 15;
   // True while this route is in the RFC 9494 long-lived graceful
   // restart stale phase.
+  // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 16;
 }
 
@@ -5146,9 +5151,11 @@ message EvpnRouteEntry {
   EvpnSmetView smet = 18;
   // True while this route is retained as stale during a peer graceful
   // restart (RFC 4724).
+  // Live in advertised views: page_version does not fence this flag.
   bool stale = 19;
   // True while this route is in the RFC 9494 long-lived graceful
   // restart stale phase.
+  // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 20;
 }
 
@@ -5346,7 +5353,9 @@ message BgpLsRouteEntry {
   repeated uint32 as_path = 10;
   repeated uint32 communities = 11;
   repeated uint64 extended_communities = 12;
+  // Live in advertised views: page_version does not fence this flag.
   bool stale = 13;
+  // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 14;
   uint32 path_id = 15;
   // Raw BGP-LS Attribute path attribute payload (type 29), when present.
@@ -5376,7 +5385,9 @@ message VpnRouteEntry {
   // "OV_VALID", or "0x" plus 16 hex digits when the short text would not
   // parse back to the same value.
   repeated string extended_communities = 10;
+  // Live in advertised views: page_version does not fence this flag.
   bool stale = 11;
+  // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 12;
   uint32 path_id = 13;
   // Present only when the retained route has a Prefix-SID path attribute.
@@ -5402,7 +5413,9 @@ message LabeledRouteEntry {
   // "OV_VALID", or "0x" plus 16 hex digits when the short text would not
   // parse back to the same value.
   repeated string extended_communities = 8;
+  // Live in advertised views: page_version does not fence this flag.
   bool stale = 9;
+  // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 10;
   uint32 path_id = 11;
 }
@@ -5426,7 +5439,9 @@ message RtcRouteEntry {
   repeated uint32 as_path = 7;
   // Standard communities as "high:low" strings.
   repeated string communities = 8;
+  // Live in advertised views: page_version does not fence this flag.
   bool stale = 9;
+  // Live in advertised views: page_version does not fence this flag.
   bool llgr_stale = 10;
   uint32 path_id = 11;
 }

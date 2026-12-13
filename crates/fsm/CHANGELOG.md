@@ -3,6 +3,15 @@
 This changelog covers the independently published `rustbgpd-fsm` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
+## Unreleased
+
+- `PeerConfig::new` now initializes `families` to
+  `vec![(Afi::Ipv4, Safi::Unicast)]`, matching its documentation for an
+  IPv4-unicast eBGP peer so OPEN negotiation succeeds out of the box.
+  `PeerConfig::default` keeps `families` empty and documents that callers must
+  populate `families` before opening a session. No Rust type or function
+  signature changed.
+
 ## 0.16.0 - 2026-12-11
 
 - **Breaking:** `Event` and `Action` now carry wire 0.29 messages. Upgrade

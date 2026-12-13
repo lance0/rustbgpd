@@ -866,11 +866,12 @@ fn router_id_only_change_refreshes_storage_and_replay_without_an_ordinary_event(
 }
 
 #[test]
-fn gr_llgr_transitions_refresh_flags_and_link_local_metadata_without_ordinary_events() {
+fn gr_llgr_transitions_refresh_flags_and_link_local_metadata_and_reannounce_llgr_changes() {
     let (mut manager, member, gid, _output) = fixture();
     let mut original = received(100);
     original.next_hop = "2001:db8::10".parse().unwrap();
     stage(&mut manager, gid, &original);
+    let mut prev_llgr = original.is_llgr_stale;
     for (gr, llgr, companion) in [
         (true, false, Some("fe80::10".parse::<Ipv6Addr>().unwrap())),
         (false, true, Some("fe80::20".parse::<Ipv6Addr>().unwrap())),
@@ -880,7 +881,10 @@ fn gr_llgr_transitions_refresh_flags_and_link_local_metadata_without_ordinary_ev
         updated.is_stale = gr;
         updated.is_llgr_stale = llgr;
         updated.link_local_next_hop = companion;
-        assert!(evpn_routes_equal(&original, &updated));
+        assert_eq!(
+            evpn_routes_equal(&original, &updated),
+            llgr == original.is_llgr_stale
+        );
         let staged = stage(&mut manager, gid, &updated);
         assert_eq!(staged.deltas.len(), 1);
         let stored = manager.group_ribs[&gid]
@@ -898,7 +902,14 @@ fn gr_llgr_transitions_refresh_flags_and_link_local_metadata_without_ordinary_ev
         assert_eq!(replay.is_llgr_stale, llgr);
         assert_eq!(replay.link_local_next_hop, companion);
         let ordinary = events(&manager, gid, &staged, member, None, None);
-        assert!(ordinary.0.is_empty() && ordinary.1.is_empty());
+        if llgr == prev_llgr {
+            assert!(ordinary.0.is_empty() && ordinary.1.is_empty());
+        } else {
+            assert_eq!(ordinary.0.len(), 1);
+            assert_eq!(ordinary.0[0].is_llgr_stale, llgr);
+            assert_eq!(ordinary.1, Vec::new());
+        }
+        prev_llgr = llgr;
     }
 }
 

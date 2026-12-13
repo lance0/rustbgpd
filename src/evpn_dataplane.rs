@@ -3087,6 +3087,53 @@ mod tests {
         handle.shutdown().await;
     }
 
+    #[tokio::test]
+    async fn old_vtep_gateway_is_not_remote_even_if_only_the_owner_changed() {
+        use rustbgpd_rib::LocalEvpnOrigin;
+        let (tx, rx) = mpsc::channel(8);
+        let (_queries, query_rx) = mpsc::channel(8);
+        tokio::spawn(
+            rustbgpd_rib::RibManager::new(rx, query_rx, None, None, BgpMetrics::new()).run(),
+        );
+        let mut route = evpn_macip_route(100, 1, "10.0.0.2", None);
+        route.peer = PeerId::LOCAL;
+        route.origin_type = rustbgpd_rib::route::RouteOrigin::Local;
+        let instances = local_instance_table(100, None);
+        let mut generation = None;
+        for origin in [LocalEvpnOrigin::Api, LocalEvpnOrigin::NativeSvi] {
+            let (reply, accepted) = tokio::sync::oneshot::channel();
+            tx.send(RibUpdate::InjectEvpn {
+                route: route.clone(),
+                origin,
+                reply,
+            })
+            .await
+            .unwrap();
+            accepted.await.unwrap().unwrap();
+            let snapshot = query_evpn_dataplane_routes(&tx, None).await.unwrap();
+            let rows = snapshot.routes.unwrap();
+            let projected = rows.iter().find_map(|row| {
+                project_one(
+                    row,
+                    &instances,
+                    &BTreeSet::new(),
+                    &empty_sa_index(),
+                    &no_bias(),
+                )
+            });
+            assert_eq!(
+                projected.map(|r| r.next_hop),
+                (origin == LocalEvpnOrigin::Api).then_some(route.next_hop)
+            );
+            assert_ne!(
+                generation,
+                Some(snapshot.generation),
+                "owner change must invalidate cached intent"
+            );
+            generation = Some(snapshot.generation);
+        }
+    }
+
     #[test]
     fn project_one_picks_macip_with_mobility_seq() {
         let route = evpn_macip_route(100, 1, "10.0.0.2", Some(7));

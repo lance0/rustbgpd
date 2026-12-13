@@ -547,6 +547,7 @@ fn kernel_route_drift_wakes(
                     .prefix
                     .is_some_and(|prefix| owned.contains_key(&prefix))
         }
+        KernelRouteEventKind::LinkUp => false,
     }
 }
 
@@ -3767,6 +3768,7 @@ pub(super) mod tests {
             table_id,
             metric: 0,
             prefix,
+            oif: None,
             protocol_is_bgp,
             route_type,
         }

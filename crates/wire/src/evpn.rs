@@ -1483,16 +1483,31 @@ fn encode_type5_body(r: &EvpnIpPrefixRoute, out: &mut Vec<u8>) -> Result<(), Enc
     // alone, so any fallback encoding (e.g. UNSPECIFIED in the prefix
     // family) would round-trip as a silently different route with no
     // way to detect the corruption — refuse to encode instead.
-    out.extend_from_slice(&r.rd.0);
-    out.extend_from_slice(&r.esi.0);
-    out.extend_from_slice(&r.ethernet_tag.0.to_be_bytes());
     match (r.prefix, r.gateway) {
         (EvpnIpPrefixValue::V4(p), IpAddr::V4(gw)) => {
+            if p.len > 32 {
+                return Err(EncodeError::ValueOutOfRange {
+                    field: "EVPN Type 5 IPv4 prefix length",
+                    value: p.len.to_string(),
+                });
+            }
+            out.extend_from_slice(&r.rd.0);
+            out.extend_from_slice(&r.esi.0);
+            out.extend_from_slice(&r.ethernet_tag.0.to_be_bytes());
             out.push(p.len);
             out.extend_from_slice(&p.addr.octets());
             out.extend_from_slice(&gw.octets());
         }
         (EvpnIpPrefixValue::V6(p), IpAddr::V6(gw)) => {
+            if p.len > 128 {
+                return Err(EncodeError::ValueOutOfRange {
+                    field: "EVPN Type 5 IPv6 prefix length",
+                    value: p.len.to_string(),
+                });
+            }
+            out.extend_from_slice(&r.rd.0);
+            out.extend_from_slice(&r.esi.0);
+            out.extend_from_slice(&r.ethernet_tag.0.to_be_bytes());
             out.push(p.len);
             out.extend_from_slice(&p.addr.octets());
             out.extend_from_slice(&gw.octets());
@@ -1543,8 +1558,17 @@ fn encode_type6_body(r: &EvpnSmet, out: &mut Vec<u8>) -> Result<(), EncodeError>
 /// address family differs from its prefix, an EAD-per-ES route whose
 /// ethernet tag is not `MAX_ET`, or an EAD-per-EVI route whose ethernet
 /// tag is `MAX_ET`, or a Type 6 source/group family or wildcard mismatch.
-/// `buf` may hold a partial encoding after an error and must be discarded.
+/// `buf` is left unchanged on error.
 pub fn encode_evpn_nlri(routes: &[EvpnRoute], buf: &mut Vec<u8>) -> Result<(), EncodeError> {
+    let start = buf.len();
+    if let Err(err) = encode_evpn_nlri_inner(routes, buf) {
+        buf.truncate(start);
+        return Err(err);
+    }
+    Ok(())
+}
+
+fn encode_evpn_nlri_inner(routes: &[EvpnRoute], buf: &mut Vec<u8>) -> Result<(), EncodeError> {
     for route in routes {
         let route_type = route.route_type();
         let len_placeholder = buf.len();
