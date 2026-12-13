@@ -107,8 +107,26 @@ boundaries; each finding carries its error message.
     origin-validation states (non-transitive opaque, type `0x43`
     sub-type `0x00`, state in the last octet), matched and
     added/removed by exact wire value.
+  - Link bandwidth: `LB:65000:125000000` writes **non-transitive**
+    `0x4004` ([RFC 10005 §2](https://www.rfc-editor.org/rfc/rfc10005#section-2)).
+    The ASN must fit in 16 bits; for a larger ASN use `AS_TRANS` (23456).
+    The rate is an unsigned 64-bit integer in **bytes per second**, including
+    zero. It rounds to the nearest wire value (IEEE 754 binary32, ties to
+    even), so `LB:1:16777216` and `LB:1:16777217` are the same community.
+    Weighted ECMP reads both types, but `LB:` does **not** match or remove
+    a neighbor's transitive `0x0004` value. Use its raw bytes instead:
+    `0x0004fde84cee6b28` for the transitive form of the example above.
+  - Color: `COLOR:100` writes type `0x030b`, zero flags and a 32-bit
+    unsigned color ([RFC 9012 §4.3](https://www.rfc-editor.org/rfc/rfc9012#section-4.3)).
+    Policy compares all eight octets, not just the color number. To select
+    a value with other flags, use its raw bytes.
+  - Raw extended community: `0x` followed by exactly 16 hex digits in wire
+    order, as in `rbgp` output. `0x030b000000000064` and `COLOR:100` give
+    the same exact match, set member and action. `fmt` keeps the spelling
+    you wrote. A raw RT or RO probe selects one encoding; as with typed
+    RT/RO actions, adding or removing uses the decoded administrator pair.
   - Community pattern, valid only as a `community-set` or dataset member:
-    a standard, large or extended literal whose fields may also be `*`,
+    a standard, large, RT or RO literal whose fields may also be `*`,
     an inclusive range `a..b`, or `PRIVATE_AS` — `65000:*`, `*:666`,
     `65000:100..199`, `PRIVATE_AS:*`, `65000:1..9:*`, `RT:65000:*` (see
     "Sets"). A pattern is one token: `65000:*` and `65000 : *` differ.
@@ -139,7 +157,7 @@ has a known type and every operator a fixed signature.
 | community value | standard community literals (`65000:1`), `for c in route.communities`, `community` parameters, `let` bindings of these | compared with `==`/`!=` against another community value, probed against community-sets (standard members only), added or removed; no arithmetic, no asn-set probe, and never equal to an ASN or an integer |
 | prefix | prefix literals | `route.prefix` |
 | community (3 kinds) | community literals | community lists, sets, actions |
-| as-path | — (matched, never named) | `route.as-path` |
+| as-path | — (matched, never named) | `route.as-path`, compared with `matches`, `contains` or `in <as-path-set>` |
 | rpki-state | `valid`, `invalid`, `not-found` | `route.rpki` |
 | aspa-state | `valid`, `invalid`, `unknown` | `route.aspa` |
 | route-type | `local`, `internal`, `external` | `route.route-type` |
@@ -164,12 +182,13 @@ extended-community actions;
 prefix-set NAME { PREFIX [ge N] [le N], ... }
 community-set NAME { COMMUNITY-LITERAL, ... }
 asn-set NAME { ASN | ASN..ASN | PRIVATE_AS, ... }
+as-path-set NAME { "AS-PATH-REGEX", ... }
 ```
 
 Set names share one namespace across kinds and with datasets: a
-prefix-set, community-set, asn-set or dataset with the same name as
-another is a compile error naming both, because an `in` reference could
-not tell which to probe.
+prefix-set, community-set, asn-set, as-path-set or dataset with the same
+name as another is a compile error naming both, because an `in`
+reference could not tell which to probe.
 
 - `ge`/`le` bounds are per member, with the same semantics as the
   TOML frontend (and Cisco/Juniper prefix lists): the candidate is
@@ -202,11 +221,11 @@ not tell which to probe.
   binary search of the ranges when the set has any. Like strict
   next-hop, this is an `.rpol`-only surface: the TOML frontend has no
   equivalent.
+- AS-path sets hold AS-path regex **strings** and are probed by
+  `route.as-path in NAME`; each distinct set compiles to one shared
+  indexed matcher (see "AS-path regex sets" below).
 - Sets are content-interned: identical sets (in any member order)
   share one indexed structure across all policies.
-- There is no `as-path-set` in V1 — inline
-  `route.as-path matches "regex"` covers the need (deliberately
-  deferred; the regex engine is the existing Cisco-style matcher).
 
 ### Community patterns
 
@@ -329,6 +348,54 @@ policy customer-origins {
     term rest { reject }
 }
 ```
+
+### AS-path regex sets
+
+Use `route.as-path in NAME` to match any expression in a named list.
+`as-path-set` starts a declaration only at the top level. It remains
+legal as a policy or set name.
+
+```rpol
+as-path-set transit-loops {
+    "_64512_",                  # any hop is AS 64512
+    "_(64513|64514)_",          # any hop is one of two ASNs
+    "^65010_"                   # the path starts at 65010
+}
+
+policy drop-transit-loops {
+    term loop { if route.as-path in transit-loops { reject } }
+    term rest { accept }
+}
+
+test drops-a-path-through-a-private-asn {
+    route { prefix 192.0.2.0/24; as-path "65100 64512 64500" }
+    expect drop-transit-loops == reject
+}
+
+test keeps-a-clean-path {
+    route { prefix 192.0.2.0/24; as-path "65100 64500" }
+    expect drop-transit-loops == accept
+}
+```
+
+Members use the same regex dialect as `route.as-path matches`.
+`_` matches the start or end of the path, a space or either brace of an
+`AS_SET`. Each expression has its own flags and capture names. An empty
+set matches nothing. Reordering members or repeating a pattern does not
+change the set. Explain shows the first match in lexicographic order.
+
+One declaration accepts up to 512 quoted expressions and 64 KiB of
+unescaped pattern text, counted before deduplication. A combined matcher
+can still exceed the regex engine's 10 MiB compiled-size limit. In that
+case the compiler reports the set name. Use simpler expressions or
+split the set. There are no typed members, set parameters of this kind
+or file-backed AS-path datasets.
+
+For a plain list of origins or first ASNs, prefer an `asn-set` with
+`route.origin-as in NAME` or `route.as-path.first in NAME`. These
+probes avoid rendering the path. A combined regex for many `_N_`
+expressions can use more memory than individual token matches. Neither
+position check is a substitute for matching an ASN **anywhere** in a path.
 
 ## Datasets — external set content
 
@@ -719,6 +786,7 @@ group. Comparisons: `==`, `!=`, `>=`, `<=`.
 | `route.communities.len >= 100` | number of standard communities on the route (`route.large-communities.len` and `route.ext-communities.len` likewise; 0 when the attribute is absent); route-context-only, so it never disqualifies update-group sharing |
 | `route.as-path contains 65001` | boundary-anchored ASN presence (sugar for `matches "_65001_"`) |
 | `route.as-path matches "^65010"` | Cisco/Quagga-style regex; `_` is a boundary anchor |
+| `route.as-path in transit-loops` | an as-path-set member matches the rendered path (one indexed `RegexSet` probe; see "AS-path regex sets") |
 | `route.origin-as == 64500` | origin AS — the last ASN of the rightmost non-empty `AS_SEQUENCE` (`==`/`!=` only) |
 | `route.origin-as in customers` | asn-set membership (one hash probe, plus a binary search of the set's ranges) |
 | `peer.asn in customers` | evaluation-peer ASN against the same asn-sets |
@@ -1581,7 +1649,7 @@ to the loop term, like any loop body.
 | `remove community *` / `remove large-community *:*:*` / `remove ext-community *` | every arrived community of that kind, except that `remove community *` keeps well-known communities (see below) |
 | `remove community in scrub` / `remove community not in allow` | every arrived community of that kind that is (or, with `not in`, is not) a member of the community-set; `large-community` and `ext-community` likewise (see below) |
 | `remove any-community in twins` | every arrived community, of any kind, that is a member of a set that mixes kinds (`in` only) |
-| `add ext-community RT:65001:100` / `remove ...` | extended communities (RT/RO, or well-known: `add ext-community OV_INVALID`) |
+| `add ext-community RT:65001:100` / `remove ...` | extended communities (`RT:`, `RO:`, `OV_*`, `LB:`, `COLOR:` or eight raw octets in hex) |
 | `prepend as <asn> <count>` | prepend `<count>` copies of `<asn>` (ASN: 1–4294967295; count: literal 1–255); prepends accumulate, each later one to the left, up to 255 ASNs per route (see below) |
 | `prepend as self\|peer\|origin\|path-first <count>` | prepend a computed ASN (see below) |
 
@@ -1716,11 +1784,10 @@ test scrubbed {
   (2-octet AS, 4-octet AS, IPv4 administrator, transitive or not), and keeps
   every other extended community: BGP encapsulation (RFC 9012), color, EVPN
   types such as Router's MAC and ES-Import, link bandwidth, origin-validation
-  state and opaque or experimental values. A set can name only RT, RO and
-  origin-validation values, so without this rule an allow-list of route
-  targets would strip the encapsulation, color and EVPN communities that EVPN
-  reflection and SR-TE steering depend on. `remove ext-community in SET`
-  removes whatever the set names, the origin-validation state included.
+  state and opaque or experimental values. This keeps a route-target
+  allow-list from stripping communities needed for EVPN reflection and
+  SR-TE steering. `remove ext-community in SET` removes whatever the set
+  names, including exact link bandwidth, color and raw values.
 - **The set** must be a `community-set` whose members are all of the
   action's kind, with at least one: a member of another kind could never be
   removed, `in` with none would remove nothing and `not in` every value, and
@@ -2241,7 +2308,7 @@ no-op: no chain reinstall, no Route Refresh.
 ## Grammar sketch
 
 ```text
-file        := (import-decl | dataset-decl | prefix-set-def | community-set-def | asn-set-def | fn-def | policy-def | test-def)*
+file        := (import-decl | dataset-decl | prefix-set-def | community-set-def | asn-set-def | as-path-set-def | fn-def | policy-def | test-def)*
 import-decl := "import" STRING                    # contextual `import`
 dataset-decl := "dataset" ("prefix-set" | "asn-set" | "community-set") IDENT   # contextual `dataset`
 prefix-set-def    := "prefix-set" IDENT "{" [prefix-entry ("," prefix-entry)*] "}"
@@ -2250,6 +2317,7 @@ community-set-def := "community-set" IDENT "{" [community-member ("," community-
 community-member  := community | COMMUNITY-PATTERN   # `65000:*`, `65000:1..9:*`, `RT:65000:*`
 asn-set-def       := "asn-set" IDENT "{" [asn-member ("," asn-member)*] "}"
 asn-member        := INT | ASN-RANGE | "PRIVATE_AS"   # `64500`, `64496..64511`
+as-path-set-def   := "as-path-set" IDENT "{" [STRING ("," STRING)*] "}"   # contextual; AS-path regexes
 fn-def      := "fn" IDENT "(" [param ("," param)*] ")" "->" "u32"
                "{" fn-let* value "}"               # contextual `fn`
 fn-let      := "let" IDENT "=" value [";"]
@@ -2794,6 +2862,7 @@ and the
 | `as-path neighbor-is '65001'` | `route.as-path.first == 65001` |
 | `as-path unique-length ge 5` | `route.as-path.unique-len >= 5` (one hop per `AS_SET`) |
 | `as-path in (ios-regex '...')` | `route.as-path matches "..."` |
+| `as-path-set NAME` of `ios-regex` entries, `as-path in NAME` | `as-path-set NAME { "...", "..." }`, `route.as-path in NAME` (translate each expression to the `matches` dialect) |
 | `community matches-any NAME` | `route.communities in NAME` |
 | `community-set` elements `65000:*`, `65000:[100..199]`, `private-as:*` | `community-set NAME { 65000:*, 65000:100..199, PRIVATE_AS:* }` (see [Community patterns](#community-patterns)) |
 | `validation-state is invalid` | `route.rpki == invalid` |
@@ -2804,6 +2873,8 @@ and the
 | `delete community all` | `remove community *` |
 | `delete community in NAME` / `delete community not in NAME` | `remove community in NAME` / `remove community not in NAME` (well-known values: see [Removing by set membership](#removing-by-set-membership)) |
 | `delete extcommunity rt in NAME` / `delete extcommunity rt not in NAME` | `remove ext-community in NAME` / `remove ext-community not in NAME`; `not in` acts on route targets and route origins only, so other extended communities stay |
+| `extcommunity-set bandwidth` | `community-set rates { LB:65000:125000000 }` (bytes/s, non-transitive; use raw hex for transitive) |
+| `extcommunity-set opaque` (color) | `community-set colors { COLOR:100 }` (zero flags); use `0x` and 16 hex digits for other opaque values |
 | `prepend as-path 65000 3` | `prepend as 65000 3` |
 | `set next-hop self` | `set next-hop self` |
 | `pass` followed by the policy end | `accept`, or nothing when no `default-action reject` is declared |
@@ -3407,6 +3478,9 @@ settles these cases:
 | `ast.literal.route-target-ipv4` | v1 | Route Target literal with an IPv4 administrator, `RT:192.0.2.1:7` |
 | `ast.literal.route-origin-ipv4` | v1 | Route Origin literal with an IPv4 administrator, `RO:192.0.2.1:7` |
 | `ast.literal.well-known-ext` | v1 | `OV_VALID`/`OV_NOT_FOUND`/`OV_INVALID` literal |
+| `ast.literal.link-bandwidth` | v1 | `LB:asn:bytes-per-second` literal |
+| `ast.literal.color` | v1 | `COLOR:n` literal |
+| `ast.literal.raw-ext` | v1 | `0x` plus 16 hex digits literal |
 | `ast.action.prepend` | v1 | `prepend as <asn\|parameter> <count>` |
 | `ast.action.let` | v1 | immutable `let` binding |
 | `ast.action.break` | v1 | `break` out of a loop |
@@ -3508,6 +3582,7 @@ settles these cases:
 | `ast.decl.prefix-set.ge-le` | v1 | prefix-set entry `ge`/`le` bounds |
 | `ast.decl.community-set` | v1 | `community-set` definition |
 | `ast.decl.asn-set` | v1 | `asn-set` definition |
+| `ast.decl.as-path-set` | v1 | `as-path-set` definition |
 | `ast.decl.dataset.prefix-set` | v1 | `dataset prefix-set` declaration |
 | `ast.decl.dataset.asn-set` | v1 | `dataset asn-set` declaration |
 | `ast.decl.dataset.community-set` | v1 | `dataset community-set` declaration |
@@ -3519,6 +3594,9 @@ settles these cases:
 | `ast.set.community.route-target` | v1 | `RT:` member |
 | `ast.set.community.route-origin` | v1 | `RO:` member |
 | `ast.set.community.well-known-ext` | v1 | `OV_VALID`/`OV_NOT_FOUND`/`OV_INVALID` member |
+| `ast.set.community.link-bandwidth` | v1 | `LB:asn:bytes-per-second` member |
+| `ast.set.community.color` | v1 | `COLOR:n` member |
+| `ast.set.community.raw-ext` | v1 | `0x` plus 16 hex digits member |
 | `ast.set.pattern.standard` | v1 | standard community pattern, `65000:*` |
 | `ast.set.pattern.large` | v1 | large community pattern, `65000:1:*` |
 | `ast.set.pattern.route-target` | v1 | `RT:` pattern |
@@ -3574,6 +3652,7 @@ settles these cases:
 | `ir.guard.community-in-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.community-kind-in-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.as-path-matches` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
+| `ir.guard.as-path-matches-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.as-path-len` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.origin-as-eq` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.origin-as-ne` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
@@ -3643,7 +3722,7 @@ settles these cases:
 No `while` and no unbounded iteration of any kind — `for`
 iterates finite sources only, capped and fuel-metered. No
 user-defined types, no maps (safety is total by construction —
-ADR-0096 Decision 2). No `as-path-set`. `if` nests at most four levels
+ADR-0096 Decision 2). `if` nests at most four levels
 deep (use `else if` or split the term; joining conditions with `&&` works
 only where no operand can fail closed, since `&&` operands may evaluate in
 either order). No

@@ -30,6 +30,7 @@ fn tables() -> CompiledChain {
         prefix_set_names: vec![Some("customers".to_string())],
         community_set_names: vec![Some("cust-tags".to_string())],
         asn_set_names: vec![Some("cust-asns".to_string())],
+        as_path_set_names: vec![Some("transit".to_string())],
         ..CompiledChain::empty()
     }
 }
@@ -99,6 +100,10 @@ fn every_node_type_renders_its_golden_form() {
         (
             MatchExpr::AsPathMatches(crate::ir::RegexId(0)),
             "route.as-path matches \"_65010_\"",
+        ),
+        (
+            MatchExpr::AsPathMatchesSet(SetId(0)),
+            "route.as-path in transit",
         ),
         (MatchExpr::AsPathLen(Cmp::Ge(3)), "route.as-path.len >= 3"),
         (MatchExpr::OriginAsEq(64500), "route.origin-as == 64500"),

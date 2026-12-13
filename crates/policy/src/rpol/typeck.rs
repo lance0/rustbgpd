@@ -405,6 +405,11 @@ fn typecheck_inner(file: &SourceFile) -> Vec<Diagnostic> {
             file.asn_sets
                 .iter()
                 .map(|s| ("asn-set", &s.name, None, Some(s))),
+        )
+        .chain(
+            file.as_path_sets
+                .iter()
+                .map(|s| ("as-path-set", &s.name, None, None)),
         );
     for (kind, name, community, asn) in named {
         // First definition wins, as the linear lookups did; a name defined
@@ -732,7 +737,13 @@ impl<'a> Checker<'a> {
                     .iter()
                     .map(|s| ("community-set", &s.name)),
             )
-            .chain(self.file.asn_sets.iter().map(|s| ("asn-set", &s.name)));
+            .chain(self.file.asn_sets.iter().map(|s| ("asn-set", &s.name)))
+            .chain(
+                self.file
+                    .as_path_sets
+                    .iter()
+                    .map(|s| ("as-path-set", &s.name)),
+            );
         let mut seen: HashMap<&str, (&'static str, Span)> = HashMap::new();
         for (kind, name) in sets {
             match seen.get(name.node.as_str()) {
@@ -766,6 +777,11 @@ impl<'a> Checker<'a> {
             self.file.community_sets.iter().map(|s| &s.name),
         );
         self.duplicate_check("asn-set", self.file.asn_sets.iter().map(|s| &s.name));
+        self.duplicate_check(
+            "as-path-set",
+            self.file.as_path_sets.iter().map(|s| &s.name),
+        );
+        self.check_as_path_sets();
         self.cross_kind_set_check();
         // Functions get their own namespace (LAN-304): duplicates are
         // errors; sharing a name with a set or policy is allowed —
@@ -808,6 +824,12 @@ impl<'a> Checker<'a> {
                     .map(|s| ("community-set", &s.name)),
             )
             .chain(self.file.asn_sets.iter().map(|s| ("asn-set", &s.name)))
+            .chain(
+                self.file
+                    .as_path_sets
+                    .iter()
+                    .map(|s| ("as-path-set", &s.name)),
+            )
             .chain(self.file.datasets.iter().map(|d| ("dataset", &d.name)));
         for (kind, name) in set_names {
             self.check_community_name(kind, name);
@@ -822,6 +844,62 @@ impl<'a> Checker<'a> {
                 ),
                 "dataset budget exceeded",
             ));
+        }
+    }
+
+    fn check_as_path_sets(&mut self) {
+        const MAX_MEMBERS: usize = 512;
+        const MAX_BYTES: usize = 64 * 1024;
+        let mut store = crate::sets::SetStore::new();
+        for def in &self.file.as_path_sets {
+            if self.full() {
+                break;
+            }
+            if def.entries.len() > MAX_MEMBERS
+                || def.entries.iter().map(|e| e.node.len()).sum::<usize>() > MAX_BYTES
+            {
+                self.push_diag(Diagnostic::coded(
+                    DiagnosticCode::Typecheck, def.name.span,
+                    format!("as-path-set `{}` exceeds the limit of {MAX_MEMBERS} members or {MAX_BYTES} pattern bytes", def.name.node),
+                    "limits apply before deduplication",
+                ));
+                continue;
+            }
+            let patterns = def.entries.iter().map(|e| e.node.clone()).collect();
+            match store.compile_as_path_set(patterns) {
+                Ok(set) => {
+                    let _ = def.compiled.set(set);
+                }
+                Err(error) => {
+                    // Only pay for individual compilation when the combined
+                    // matcher failed. Report every bad literal at its own span.
+                    let before = self.diags.len();
+                    for entry in &def.entries {
+                        if self.full() {
+                            return;
+                        }
+                        if let Err(reason) = AsPathRegex::new(&entry.node) {
+                            self.push_diag(Diagnostic::coded(
+                                DiagnosticCode::Typecheck,
+                                entry.span,
+                                reason,
+                                "regex does not compile",
+                            ));
+                        }
+                    }
+                    if self.diags.len() == before {
+                        self.push_diag(Diagnostic::coded(
+                            DiagnosticCode::Typecheck,
+                            def.name.span,
+                            format!(
+                                "cannot compile combined as-path-set `{}`: {error}",
+                                def.name.node
+                            ),
+                            "reduce the number or complexity of the expressions",
+                        ));
+                    }
+                }
+            }
         }
     }
 
@@ -1136,7 +1214,10 @@ impl<'a> Checker<'a> {
             // name with a set would make that position ambiguous.
             if ty.set_kind().is_some()
                 && let Some((kind, span)) = self.symbol_def_of(&param.node)
-                && matches!(kind, "prefix-set" | "community-set" | "asn-set" | "dataset")
+                && matches!(
+                    kind,
+                    "prefix-set" | "community-set" | "asn-set" | "as-path-set" | "dataset"
+                )
             {
                 self.push_diag(
                     Diagnostic::coded(
@@ -2482,32 +2563,7 @@ impl<'a> Checker<'a> {
                     *span,
                 );
             }
-            Expr::In { field, set } => {
-                if let Some(ty) = scope.typed_param(&set.node) {
-                    let wanted: &[ParamType] = match resolve_field(field) {
-                        Ok(Field::Prefix | Field::NextHop | Field::PeerAddress) => {
-                            &[ParamType::PrefixSet]
-                        }
-                        Ok(
-                            Field::Communities
-                            | Field::LargeCommunities
-                            | Field::ExtCommunities
-                            | Field::AnyCommunity,
-                        ) => &[ParamType::CommunitySet],
-                        Ok(Field::OriginAs | Field::PeerAsn | Field::PathScalar(_)) => {
-                            &[ParamType::AsnSet]
-                        }
-                        _ => &[],
-                    };
-                    if wanted.is_empty() {
-                        self.check_in(field, set);
-                    } else {
-                        self.check_set_param(set, ty, wanted);
-                    }
-                } else {
-                    self.check_in(field, set);
-                }
-            }
+            Expr::In { field, set } => self.check_in(field, set, scope),
             // LAN-303: `<binding> in <set>` — an ASN against an asn-set,
             // or a community against a community-set's standard members.
             Expr::IdentIn { ident, set } => {
@@ -3270,7 +3326,7 @@ impl<'a> Checker<'a> {
         true
     }
 
-    fn check_in(&mut self, field: &FieldPath, set: &Spanned<String>) {
+    fn check_in(&mut self, field: &FieldPath, set: &Spanned<String>, scope: &Scope<'_>) {
         let resolved = match resolve_field(field) {
             Ok(resolved) => resolved,
             Err(diag) => {
@@ -3281,16 +3337,15 @@ impl<'a> Checker<'a> {
         // LAN-305: a dataset reference resolves like a set of its
         // declared kind; a wrong-kind dataset is the same class of
         // error as a wrong-kind set.
-        let expected_kind = match resolved {
-            Field::Prefix | Field::NextHop | Field::PeerAddress => Some(DatasetKind::Prefix),
-            Field::Communities
-            | Field::LargeCommunities
-            | Field::ExtCommunities
-            | Field::AnyCommunity => Some(DatasetKind::Community),
-            Field::OriginAs | Field::PeerAsn | Field::PathScalar(_) => Some(DatasetKind::Asn),
-            _ => None,
-        };
-        if let (Some(expected), Some(decl)) = (expected_kind, self.dataset_of(&set.node)) {
+        let param = membership_param(resolved);
+        if let (Some(wanted), Some(ty)) = (param, scope.typed_param(&set.node)) {
+            self.check_set_param(set, ty, &[wanted]);
+            return;
+        }
+        if let (Some(expected), Some(decl)) = (
+            param.and_then(ParamType::set_kind),
+            self.dataset_of(&set.node),
+        ) {
             if decl.kind != expected {
                 self.push_diag(
                     Diagnostic::coded(
@@ -3347,6 +3402,12 @@ impl<'a> Checker<'a> {
                     );
                 }
             }
+            Field::AsPath => self.check_set_reference(
+                set,
+                "as-path-set",
+                "`route.as-path in` needs an as-path-set",
+                self.file.as_path_sets.iter().map(|s| &s.name),
+            ),
             Field::OriginAs | Field::PeerAsn | Field::PathScalar(_) => self.check_set_reference(
                 set,
                 "asn-set",
@@ -3367,7 +3428,7 @@ impl<'a> Checker<'a> {
                 .with_note(
                     "`in` works on route.prefix / route.next-hop / peer.address (prefix-sets), community lists \
                      (community-sets), and route.origin-as / peer.asn / route.as-path.first / \
-                     route.as-path.unique-len (asn-sets)",
+                     route.as-path.unique-len (asn-sets), or route.as-path (as-path-sets)",
                 ),
             ),
         }
@@ -5383,6 +5444,20 @@ pub(super) fn community_attributes(
             CommunityAttribute::Extended,
             CommunityAttribute::Large,
         ],
+    }
+}
+
+/// Set parameters and datasets support the same membership probes.
+/// A named AS-path regex set is a source declaration only.
+fn membership_param(field: Field) -> Option<ParamType> {
+    match field {
+        Field::Prefix | Field::NextHop | Field::PeerAddress => Some(ParamType::PrefixSet),
+        Field::Communities
+        | Field::LargeCommunities
+        | Field::ExtCommunities
+        | Field::AnyCommunity => Some(ParamType::CommunitySet),
+        Field::OriginAs | Field::PeerAsn | Field::PathScalar(_) => Some(ParamType::AsnSet),
+        _ => None,
     }
 }
 

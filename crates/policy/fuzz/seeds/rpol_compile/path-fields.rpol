@@ -1,6 +1,9 @@
 asn-set edges { 64500 }
+as-path-set repeats { "^64500_64500$", "_64501_" }
 policy p(a: asn-set) {
     term t { if route.as-path.first in a { set med route.as-path.unique-len + 1; accept } }
     term rest { reject }
 }
 test repeated { route { as-path "64500 64500" } expect p(edges) == accept with med 2 }
+policy guard { term deny { if route.as-path in repeats { reject } } }
+test blocked { route { as-path "64500 64500" } expect guard == reject }

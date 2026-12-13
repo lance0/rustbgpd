@@ -26,7 +26,7 @@ use crate::ir::{
     Cmp, CommunitySetRef, CompiledChain, CompiledPolicy, DatasetId, DatasetSlot, ForEachNode,
     LoopSource, MatchExpr, PolicySource, RegexId, SetId, Term, TermAction,
 };
-use crate::sets::{AsnSet, CommunitySet, PrefixSet, SetStore};
+use crate::sets::{AsPathSet, AsnSet, CommunitySet, PrefixSet, SetStore};
 
 /// Maximum structural IR nodes in a configured chain (ADR-0103 Decision 3).
 /// This bounds chain size, independently of per-policy evaluation cost and
@@ -348,13 +348,7 @@ fn remap_terms(terms: &[Term], donor: &CompiledChain, sets: &mut ChainSets) -> V
             action: match &term.action {
                 TermAction::ForEach(node) => TermAction::ForEach(Box::new(ForEachNode {
                     source: match &node.source {
-                        LoopSource::AsnSet(id) => {
-                            let index = id.0 as usize;
-                            LoopSource::AsnSet(sets.asn_set_id(
-                                donor.asn_sets[index].clone(),
-                                donor.asn_set_names.get(index).cloned().flatten(),
-                            ))
-                        }
+                        LoopSource::AsnSet(id) => LoopSource::AsnSet(sets.remap_asns(donor, *id)),
                         other => *other,
                     },
                     slot: node.slot,
@@ -421,40 +415,15 @@ fn remap_expr(expr: &MatchExpr, donor: &CompiledChain, sets: &mut ChainSets) -> 
             )
         }
         MatchExpr::AsPathInSet(field, id) => {
-            let index = id.0 as usize;
-            MatchExpr::AsPathInSet(
-                *field,
-                sets.asn_set_id(
-                    donor.asn_sets[index].clone(),
-                    donor.asn_set_names.get(index).cloned().flatten(),
-                ),
-            )
+            MatchExpr::AsPathInSet(*field, sets.remap_asns(donor, *id))
         }
-        MatchExpr::OriginAsInSet(id) => {
-            let index = id.0 as usize;
-            MatchExpr::OriginAsInSet(sets.asn_set_id(
-                donor.asn_sets[index].clone(),
-                donor.asn_set_names.get(index).cloned().flatten(),
-            ))
-        }
-        MatchExpr::PeerAsInSet(id) => {
-            let index = id.0 as usize;
-            MatchExpr::PeerAsInSet(sets.asn_set_id(
-                donor.asn_sets[index].clone(),
-                donor.asn_set_names.get(index).cloned().flatten(),
-            ))
-        }
-        MatchExpr::LocalInAsnSet { slot, name, set } => {
-            let index = set.0 as usize;
-            MatchExpr::LocalInAsnSet {
-                slot: *slot,
-                name: name.clone(),
-                set: sets.asn_set_id(
-                    donor.asn_sets[index].clone(),
-                    donor.asn_set_names.get(index).cloned().flatten(),
-                ),
-            }
-        }
+        MatchExpr::OriginAsInSet(id) => MatchExpr::OriginAsInSet(sets.remap_asns(donor, *id)),
+        MatchExpr::PeerAsInSet(id) => MatchExpr::PeerAsInSet(sets.remap_asns(donor, *id)),
+        MatchExpr::LocalInAsnSet { slot, name, set } => MatchExpr::LocalInAsnSet {
+            slot: *slot,
+            name: name.clone(),
+            set: sets.remap_asns(donor, *set),
+        },
         MatchExpr::LocalInCommunitySet { slot, name, set } => {
             let index = set.0 as usize;
             MatchExpr::LocalInCommunitySet {
@@ -465,6 +434,9 @@ fn remap_expr(expr: &MatchExpr, donor: &CompiledChain, sets: &mut ChainSets) -> 
                     donor.community_set_names.get(index).cloned().flatten(),
                 ),
             }
+        }
+        MatchExpr::AsPathMatchesSet(id) => {
+            MatchExpr::AsPathMatchesSet(sets.remap_paths(donor, *id))
         }
         MatchExpr::AsPathMatches(id) => {
             MatchExpr::AsPathMatches(sets.regex_id(donor.as_path_regexes[id.0 as usize].clone()))
@@ -592,6 +564,8 @@ struct ChainSets {
     prefix_sets: Vec<Arc<PrefixSet>>,
     community_sets: Vec<Arc<CommunitySet>>,
     asn_sets: Vec<Arc<AsnSet>>,
+    as_path_sets: Vec<Arc<AsPathSet>>,
+    as_path_set_names: Vec<Option<String>>,
     as_path_regexes: Vec<Arc<AsPathRegex>>,
     prefix_set_names: Vec<Option<String>>,
     community_set_names: Vec<Option<String>>,
@@ -606,6 +580,8 @@ impl ChainSets {
             prefix_sets: self.prefix_sets,
             community_sets: self.community_sets,
             asn_sets: self.asn_sets,
+            as_path_sets: self.as_path_sets,
+            as_path_set_names: self.as_path_set_names,
             as_path_regexes: self.as_path_regexes,
             prefix_set_names: self.prefix_set_names,
             community_set_names: self.community_set_names,
@@ -641,15 +617,36 @@ impl ChainSets {
         SetId(u32::try_from(index).expect("set table fits u32"))
     }
 
-    fn asn_set_id(&mut self, set: Arc<AsnSet>, name: Option<String>) -> SetId {
+    fn remap_asns(&mut self, donor: &CompiledChain, id: SetId) -> SetId {
+        let source = id.0 as usize;
+        let set = &donor.asn_sets[source];
         let index = self
             .asn_sets
             .iter()
-            .position(|existing| Arc::ptr_eq(existing, &set))
+            .position(|existing| Arc::ptr_eq(existing, set))
             .unwrap_or_else(|| {
-                self.asn_sets.push(set);
-                self.asn_set_names.push(name);
+                self.asn_sets.push(Arc::clone(set));
+                self.asn_set_names
+                    .push(donor.asn_set_names.get(source).cloned().flatten());
                 self.asn_sets.len() - 1
+            });
+        SetId(u32::try_from(index).expect("set table fits u32"))
+    }
+
+    fn remap_paths(&mut self, donor: &CompiledChain, id: SetId) -> SetId {
+        let source = id.0 as usize;
+        let set = &donor.as_path_sets[source];
+        let name = donor.as_path_set_names.get(source).and_then(Option::as_ref);
+        // Aliases share the matcher but retain their own names for explain.
+        let index = self
+            .as_path_sets
+            .iter()
+            .zip(&self.as_path_set_names)
+            .position(|(existing, label)| Arc::ptr_eq(existing, set) && label.as_ref() == name)
+            .unwrap_or_else(|| {
+                self.as_path_sets.push(Arc::clone(set));
+                self.as_path_set_names.push(name.cloned());
+                self.as_path_sets.len() - 1
             });
         SetId(u32::try_from(index).expect("set table fits u32"))
     }

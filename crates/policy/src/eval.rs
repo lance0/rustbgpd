@@ -1197,7 +1197,7 @@ pub(crate) fn exec_remove_communities_in_set(
     };
     // `not in` scrubs route targets and route origins only: every other
     // extended type (encapsulation, color, EVPN, link bandwidth, origin
-    // validation) stays, as a set cannot name most of them.
+    // validation) stays even when the set includes exact wire values.
     let keep_extended = |value: rustbgpd_wire::ExtendedCommunity| {
         if negate && value.route_target().is_none() && value.route_origin().is_none() {
             true
@@ -2646,6 +2646,9 @@ impl CompiledChain {
             MatchExpr::CommunityInSet(id) => self.community_sets[id.0 as usize].matches(ctx),
             MatchExpr::CommunityKindInSet(id, kind) => {
                 self.community_sets[id.0 as usize].matches_kind(ctx, *kind)
+            }
+            MatchExpr::AsPathMatchesSet(id) => {
+                self.as_path_sets[id.0 as usize].is_match(ctx.as_path_str)
             }
             MatchExpr::AsPathMatches(id) => {
                 self.as_path_regexes[id.0 as usize].is_match(ctx.as_path_str)

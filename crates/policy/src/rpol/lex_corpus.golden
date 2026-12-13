@@ -23,6 +23,7 @@ crates/policy/fuzz/seeds/rpol_compile/lan-303-nested-loops.rpol 73 c1c340439b5b0
 crates/policy/fuzz/seeds/rpol_compile/lan-304-fn-depth.rpol 90 f9b81fce97322f56
 crates/policy/fuzz/seeds/rpol_compile/lan-304-fn-errors.rpol 101 12a6ab0c6a84d5fb
 crates/policy/fuzz/seeds/rpol_compile/lan-304-functions.rpol 107 7ac8fed44a40c1a0
+crates/policy/fuzz/seeds/rpol_compile/path-fields.rpol 100 e342f87445a022c3
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy-lp150.rpol 279 578fa400706dd56c
 crates/policy/fuzz/seeds/rpol_compile/rustbgpd-m80-policy.rpol 279 578fa400706dd56c
 docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol 48 faf50c281c6045e3

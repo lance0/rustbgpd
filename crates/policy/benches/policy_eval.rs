@@ -957,11 +957,52 @@ fn bench_rpol_reload_equality(c: &mut Criterion) {
     group.finish();
 }
 
+/// Same already-rendered path and decision; vary only how many guards the
+/// evaluator must visit. Compilation and rendering are outside the sample.
+fn bench_as_path_set(c: &mut Criterion) {
+    use rustbgpd_policy::rpol::compile_rpol;
+    let mut group = c.benchmark_group("as_path_set");
+    for n in [1, 8, 64, 512] {
+        let patterns: Vec<_> = (0..n).map(|i| format!(r#""_{}$""#, 64500 + i)).collect();
+        let members = patterns.join(", ");
+        let terms: String = patterns
+            .iter()
+            .enumerate()
+            .map(|(i, p)| format!("term t{i} {{ if route.as-path matches {p} {{ reject }} }}\n"))
+            .collect();
+        let individual = format!("policy p {{ {terms} }}");
+        let combined = format!(
+            "as-path-set paths {{ {members} }} policy p {{ term t {{ if route.as-path in paths {{ reject }} }} }}"
+        );
+        for (label, source) in [("terms", individual), ("set", combined)] {
+            let chain = compile_rpol(&source, &mut SetStore::new()).unwrap();
+            for (case, last) in [("first", 64500), ("last", 64499 + n), ("miss", 64496)] {
+                let path = format!("64497 64498 {last}");
+                let ctx = predicate_ctx(
+                    matching_prefix(),
+                    &[],
+                    &path,
+                    IpAddr::V4(Ipv4Addr::LOCALHOST),
+                );
+                assert_eq!(
+                    chain.evaluate(&ctx).action == PolicyAction::Deny,
+                    case != "miss"
+                );
+                group.bench_function(BenchmarkId::new(format!("{label}/{case}"), n), |b| {
+                    b.iter(|| chain.evaluate(std::hint::black_box(&ctx)));
+                });
+            }
+        }
+    }
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_policy_eval,
     bench_policy_predicate_eval,
     bench_set_heavy,
+    bench_as_path_set,
     bench_community_set,
     bench_value_expr,
     bench_loop_eval,

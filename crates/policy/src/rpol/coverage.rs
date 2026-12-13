@@ -100,7 +100,7 @@ pub struct PolicyCoverage {
 /// A static lint's category — stable machine-readable labels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LintKind {
-    /// A `prefix-set`/`community-set`/`asn-set` no policy references.
+    /// A named set no policy references.
     UnusedSet,
     /// A `dataset` declaration no policy probes.
     UnusedDataset,
@@ -761,6 +761,11 @@ pub(super) fn lints(file: &SourceFile) -> Vec<Lint> {
                 .map(|d| (&d.name.node, d.name.span)),
         )
         .chain(file.asn_sets.iter().map(|d| (&d.name.node, d.name.span)))
+        .chain(
+            file.as_path_sets
+                .iter()
+                .map(|d| (&d.name.node, d.name.span)),
+        )
     {
         if !refs.sets.contains(name.as_str()) {
             out.push(Lint {

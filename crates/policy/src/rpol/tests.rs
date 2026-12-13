@@ -1518,6 +1518,189 @@ fn end_to_end_adr_example_evaluation() {
     assert_eq!(chain.evaluate(&normal).action, PolicyAction::Deny);
 }
 
+mod as_path_sets {
+    use super::*;
+
+    fn policy(members: &str) -> String {
+        format!(
+            "as-path-set transit {{ {members} }}
+                 policy p {{ term t {{ if route.as-path in transit {{ reject }} }} }}"
+        )
+    }
+
+    #[test]
+    fn recovery_stops_at_contextual_set_declarations() {
+        let source = "asn-set bad { nope } as-path-set paths { \"_64500_\" } \
+            dataset asn-set members policy p { term t { if route.as-path in paths \
+            && route.origin-as in members { reject } } }";
+        let (diags, rendered) = diagnostics_of(source);
+        assert_eq!(diags.len(), 1, "{rendered}");
+        assert!(!rendered.contains("unknown"), "{rendered}");
+    }
+
+    #[test]
+    fn independent_pattern_scopes_match_inline_including_comments_and_captures() {
+        let patterns = [
+            "(?P<hop>^64500_)",
+            "(?P<hop>_64501$)",
+            "(?x) ^64502$ # trailing comment",
+            "_64503_",
+        ];
+        let members = patterns.map(|p| format!("\"{p}\"")).join(", ");
+        let compiled = compile_ok(&policy(&members));
+        let inline = patterns.map(|p| crate::AsPathRegex::new(p).unwrap());
+        assert!(compiled.requires_as_path_string());
+        assert!(!compiled.requires_as_path_asns());
+        let empty = compile_ok(&policy(""));
+        for (path, matched) in [
+            ("64500 65500", true),
+            ("65500 64501", true),
+            ("64502", true),
+            ("64504 {64503 64505}", true),
+            ("64504 {64505 64503}", true),
+            ("64504 164503", false),
+            ("64502 64505", false),
+            ("", false),
+        ] {
+            let ctx = RouteContext {
+                as_path_str: path,
+                ..route_ctx(v4(10, 0, 0, 0, 8), &[], RpkiValidation::NotFound)
+            };
+            assert_eq!(
+                compiled.evaluate(&ctx).action == PolicyAction::Deny,
+                matched,
+                "{path}"
+            );
+            assert_eq!(inline.iter().any(|r| r.is_match(path)), matched);
+            assert_eq!(empty.evaluate(&ctx).action, PolicyAction::Permit);
+        }
+    }
+
+    #[test]
+    fn splicing_preserves_aliases_and_checkpoint_identity_includes_members() {
+        let mut store = SetStore::new();
+        let first = compile_rpol(&policy(r#""_64500_", "^64500""#), &mut store).unwrap();
+        let second = compile_rpol(&policy(r#""^64500", "_64500_", "^64500""#), &mut store).unwrap();
+        assert!(Arc::ptr_eq(&first.as_path_sets[0], &second.as_path_sets[0]));
+        let wrap = |c| {
+            crate::PolicyChain::from_named(vec![crate::NamedPolicy::from_rpol(
+                "p".into(),
+                Arc::new(c),
+            )])
+        };
+        let key = |c| wrap(c).warm_checkpoint_identity_v1().unwrap();
+        assert_eq!(key(first.clone()), key(second));
+        assert_ne!(key(first), key(compile_ok(&policy(r#""_64501_""#))));
+        let source = r#"
+            as-path-set never { "^999$" }
+            as-path-set a { "_64500_", "^64500" }
+            as-path-set b { "^64500", "_64500_" }
+            policy p {
+                term one { if route.as-path in a && peer.asn == 1 { reject } }
+                term two { if route.as-path in b { add community 65000:1; accept } }
+                term rest { reject }
+            }"#;
+        let chain = wrap(compile_ok(source));
+        let tables = chain.compiled();
+        assert_eq!(
+            tables.as_path_set_names,
+            [Some("a".into()), Some("b".into())]
+        );
+        assert!(Arc::ptr_eq(
+            &tables.as_path_sets[0],
+            &tables.as_path_sets[1]
+        ));
+        assert!(chain.requires_as_path_string());
+        assert!(chain.modifies_source_control_communities());
+        assert!(!chain.modifies_extended_communities());
+        let ctx = RouteContext {
+            as_path_str: "64500 1",
+            ..route_ctx(v4(10, 0, 0, 0, 8), &[], RpkiValidation::NotFound)
+        };
+        let result = chain.compiled().evaluate(&ctx);
+        assert_eq!(result.action, PolicyAction::Permit);
+        assert_eq!(result.modifications.communities_add, [(65000 << 16) | 1]);
+        let trace = crate::explain_chain_statements(Some(&chain), &ctx);
+        assert_eq!(trace.action, result.action);
+        assert!(
+            trace.steps[0].matched_conditions[0]
+                .contains(r#"route.as-path in b [matches "^64500"]"#)
+        );
+    }
+
+    #[test]
+    fn contextual_names_format_coverage_and_unused_lint() {
+        let source = r#"as-path-set as-path-set{"^64500$","_64501_",}
+            as-path-set unused {}
+            policy as-path-set {term t{if route.as-path in as-path-set {reject}}}
+            test hit {route {as-path "64500"} expect as-path-set == reject}
+            test miss {route {as-path "64502"} expect as-path-set == accept}"#;
+        let formatted = super::super::format_rpol(source).unwrap();
+        assert_eq!(super::super::format_rpol(&formatted).unwrap(), formatted);
+        assert_eq!(compile_ok(&formatted), compile_ok(source));
+        let file = RpolFile::parse(&formatted).unwrap();
+        let (report, coverage) = file.run_tests_with_coverage();
+        assert!(report.all_passed(), "{:?}", report.failures);
+        let term = &coverage.policies[0].terms[0];
+        assert_eq!((term.evaluated, term.matched), (2, 1));
+        let lints = file.lints();
+        assert_eq!(lints.len(), 1, "{lints:?}");
+        assert!(lints[0].message.contains("unused"));
+    }
+
+    #[test]
+    fn invalid_members_point_to_their_own_literals_and_names_cannot_shadow_sets() {
+        let source = policy(r#""[", "ok", "(""#);
+        let diags = diagnostics_of(&source).0;
+        let bad: Vec<_> = diags
+            .0
+            .iter()
+            .map(|d| &source[d.labels[0].0.range()])
+            .collect();
+        assert_eq!(bad, [r#""[""#, r#""(""#]);
+        for (source, reason) in [
+            ("as-path-set x {} as-path-set x {}", "duplicate as-path-set"),
+            ("asn-set x {} as-path-set x {}", "collides"),
+            ("dataset asn-set x as-path-set x {}", "collides"),
+            (
+                "as-path-set x {} policy p(x: asn-set) { term t { accept } }",
+                "has the name",
+            ),
+            (
+                "asn-set x {} policy p { term t { if route.as-path in x { accept } } }",
+                "unknown as-path-set",
+            ),
+            ("as-path-set x { 64500 }", "quoted AS-path regex"),
+        ] {
+            let (_, text) = diagnostics_of(source);
+            assert!(text.contains(reason), "{text}");
+        }
+    }
+
+    #[test]
+    fn member_and_source_limits_precede_dedup_and_compiled_size_is_bounded() {
+        let repeated = |n| policy(&vec![r#""x""#; n].join(","));
+        let bytes = |n: usize| policy(&format!("\"(?x)#{}\"", "x".repeat(n - 5)));
+        for allowed in [repeated(512), bytes(65536)] {
+            assert_eq!(compile_ok(&allowed).as_path_sets[0].patterns().len(), 1);
+        }
+        for refused in [repeated(513), bytes(65537)] {
+            assert!(diagnostics_of(&refused).1.contains("exceeds the limit"));
+        }
+        let big = (0..512)
+            .map(|n| format!(r#""^{n} [0-9]{{500}}$""#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let (diags, _) = diagnostics_of(&policy(&big));
+        assert_eq!(diags.len(), 1);
+        assert!(
+            diags.0[0]
+                .message
+                .contains("combined as-path-set `transit`")
+        );
+    }
+}
+
 #[test]
 fn as_path_and_peer_predicates_lower_and_evaluate() {
     let chain = compile_ok(
@@ -2330,6 +2513,118 @@ fn reasonable_apply_composition_stays_clean_and_evaluates_flat() {
         .expect("spawn")
         .join()
         .expect("bounded compile + flat evaluation must not overflow");
+}
+
+#[test]
+fn extended_literals_round_trip_on_wire_and_match_the_same_octets() {
+    use rustbgpd_wire::attribute::{decode_path_attributes, encode_path_attributes};
+
+    for (literal, raw) in [
+        ("LB:65000:125000000", 0x4004_fde8_4cee_6b28_u64),
+        ("LB:0:0", 0x4004_0000_0000_0000),
+        // Halfway between consecutive binary32 values: round to even in both directions.
+        ("LB:1:16777217", 0x4004_0001_4b80_0000),
+        ("LB:1:16777219", 0x4004_0001_4b80_0002),
+        ("LB:65535:18446744073709551615", 0x4004_ffff_5f80_0000),
+        ("COLOR:100", 0x030b_0000_0000_0064),
+        ("COLOR:4294967295", 0x030b_0000_ffff_ffff),
+        ("0x8899AAbbCCddEEff", 0x8899_aabb_ccdd_eeff),
+    ] {
+        let source = format!(
+            "policy p {{ term hit {{ if route.ext-communities has {literal} {{ remove ext-community {literal}; accept }} }} term miss {{ add ext-community {literal}; accept }} }}"
+        );
+        let chain = compile_ok(&source);
+        let mut attrs = vec![];
+        crate::engine::apply_modifications(
+            &mut attrs,
+            &chain.evaluate(&absent_ctx()).modifications,
+        );
+        let mut bytes = vec![];
+        encode_path_attributes(&attrs, &mut bytes, true, false).unwrap();
+        assert_eq!(&bytes[3..], &raw.to_be_bytes(), "{literal}");
+        let mut decoded = decode_path_attributes(&bytes, true, &[]).unwrap();
+        assert_eq!(decoded, attrs);
+        let hit = chain.evaluate(&RouteContext {
+            extended_communities: decoded[0].extended_communities().unwrap(),
+            ..absent_ctx()
+        });
+        crate::engine::apply_modifications(&mut decoded, &hit.modifications);
+        assert!(decoded.is_empty(), "{literal}");
+    }
+}
+
+#[test]
+fn extended_literals_reject_overflow_wrong_lengths_and_patterns() {
+    for (text, reason) in [
+        ("LB:65536:1", "AS_TRANS (23456)"),
+        ("LB:1:18446744073709551616", "u64"),
+        ("COLOR:4294967296", "u32"),
+        ("0x0123456789abcde", "16 hex digits"),
+        ("0x0123456789abcdef0", "16 hex digits"),
+    ] {
+        let (_, message) = diagnostics_of(&format!("community-set s {{ {text} }}"));
+        assert!(message.contains(reason), "{message}");
+    }
+    for text in [
+        "LB:1:*",
+        "LB:1:-1",
+        "LB:1:1.5",
+        "COLOR:*",
+        "0x0123456789abcdefz",
+        "EXT:0123456789abcdef",
+    ] {
+        diagnostics_of(&format!("community-set s {{ {text} }}"));
+    }
+}
+
+#[test]
+fn extended_literals_fmt_and_explain_keep_exact_guards() {
+    let source = "community-set tags{COLOR:100,LB:65000:16777217}\n\
+        policy p{term t{if route.ext-communities in tags && route.ext-communities has COLOR:100 && route.ext-communities has 0x02020000fde80001 {accept}}term rest{reject}}";
+    let formatted = super::format_rpol(source).unwrap();
+    assert_eq!(super::format_rpol(&formatted).unwrap(), formatted);
+    let hex = formatted
+        .replace("COLOR:100", "0x030b000000000064")
+        .replace("LB:65000:16777217", "0x4004fde84b800000");
+    let compiled = compile_ok(source);
+    assert_eq!(compiled, compile_ok(&formatted));
+    assert_eq!(compiled, compile_ok(&super::format_rpol(&hex).unwrap()));
+    let chain = crate::PolicyChain::from_named(vec![crate::NamedPolicy::from_rpol(
+        "p".into(),
+        Arc::new(compiled),
+    )]);
+    let values =
+        [0x030b_0000_0000_0064, 0x0202_0000_fde8_0001].map(rustbgpd_wire::ExtendedCommunity::new);
+    let trace = crate::explain_chain_statements(
+        Some(&chain),
+        &RouteContext {
+            extended_communities: &values,
+            ..absent_ctx()
+        },
+    );
+    assert_eq!(trace.action, PolicyAction::Permit);
+    let terms = trace.steps[0].term_traces.join("\n");
+    for guard in ["has 0x030b000000000064", "has 0x02020000fde80001"] {
+        assert!(terms.contains(guard), "{terms}");
+    }
+}
+
+#[test]
+fn extended_literals_scrub_only_selected_values() {
+    let source = r"
+community-set remove-tags { RT:65000:*, LB:1:0, COLOR:100 }
+community-set allow { 0x0002fde800000001 }
+policy scrub { term t { remove ext-community in remove-tags; remove community *; accept } }
+policy keep { term t { remove ext-community not in allow; accept } }
+test exact {
+    route { ext-communities [LB:1:0, 0x0004000100000000, COLOR:100, 0x030b000100000064, RT:65000:1, RT:65001:1] }
+    expect scrub == accept with only removes ext-community LB:1:0, removes ext-community COLOR:100,
+        removes ext-community RT:65000:1, not removed ext-community 0x0004000100000000,
+        not removed ext-community 0x030b000100000064
+    expect keep == accept with only removes ext-community RT:65001:1
+}";
+    let report = run_rpol_tests(source).expect("compiles");
+    assert!(report.all_passed(), "{:?}", report.failures);
 }
 
 // ── RFC 8097 origin-validation-state well-known names (OV_*) ──────

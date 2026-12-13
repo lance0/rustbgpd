@@ -3555,7 +3555,7 @@ impl PeerManager {
                 {
                     return None;
                 }
-                reply_rx.await.ok()?.ok()
+                reply_rx.await.ok()
             };
             self.operator_read_seam = super::OperatorReadSeam::Prestage;
             let prepared = self
@@ -3573,10 +3573,20 @@ impl PeerManager {
                 );
                 context.preparation_timed_out = true;
             }
+            let outcome = match prepared.flatten() {
+                // A timeout can drop an already queued success. The RIB
+                // can't see that loss. Settle this batch before any session
+                // can refuse the change and skip the cohort altogether.
+                None => {
+                    self.discard_prepared_export_destination(targets[0], preparation)
+                        .await;
+                    None
+                }
+                Some(answer) => answer.ok(),
+            };
             // Consume a queued task exit before capturing the first session
             // handle. The preceding RIB wait served reads, not session events.
             self.serve_walk_events(&mut context.forward).await;
-            let outcome = prepared.flatten();
             if let Some(release) = release
                 && outcome == Some(rustbgpd_rib::update::DestinationPreparation::InventoryRejected)
             {

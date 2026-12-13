@@ -1161,6 +1161,118 @@ impl RealRib {
     }
 }
 
+// Complete the real preparation before losing its acknowledgement. A
+// refusal at the first session then prevents any cohort from adopting it.
+#[tokio::test(start_paused = true)]
+async fn timed_out_prepare_cannot_export_a_previous_dataset_generation() {
+    Box::pin(check_unanswered_prepare(true)).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropped_prepare_cannot_export_a_previous_dataset_generation() {
+    Box::pin(check_unanswered_prepare(false)).await;
+}
+
+async fn check_unanswered_prepare(timeout: bool) {
+    use rustbgpd_policy::{datasets::DatasetData, sets::AsnSet};
+
+    let mut rig = RealRib::start_with(PAIR.map(|p| member(p, MOVED, false, true)).to_vec()).await;
+    let (candidate, _) = rig.candidate(20);
+    let targets: Vec<_> = candidate
+        .resolved_neighbors()
+        .unwrap()
+        .into_iter()
+        .map(|resolved| ResolvedPeerPolicy {
+            address: resolved.transport_config.remote_addr.ip(),
+            interface: None,
+            import_policy: None,
+            export_policy: resolved.export_policy,
+        })
+        .collect();
+    let target = targets[0].export_policy.clone().unwrap();
+    rig.harness.counters[&targets[0].address]
+        .reject_export_updates
+        .store(1, Ordering::SeqCst);
+    let (relay, mut rx) = mpsc::channel(8);
+    let rib = std::mem::replace(&mut rig.harness.mgr.rib_tx, relay);
+    let observer = tokio::spawn(async move {
+        let Some(RibUpdate::PrepareExportPolicyDestination {
+            peer,
+            preparation,
+            export_policy,
+            mut reply,
+        }) = rx.recv().await
+        else {
+            panic!("expected preparation")
+        };
+        let (confirmed, completed) = oneshot::channel();
+        rib.send(RibUpdate::PrepareExportPolicyDestination {
+            peer,
+            preparation,
+            export_policy,
+            reply: confirmed,
+        })
+        .await
+        .unwrap();
+        completed.await.unwrap().unwrap();
+        if timeout {
+            reply.closed().await;
+        }
+        drop(reply);
+        while let Some(update) = rx.recv().await {
+            assert!(!matches!(
+                update,
+                RibUpdate::ReplacePeerExportPolicies { .. }
+            ));
+            rib.send(update).await.unwrap();
+        }
+    });
+    let error = rig
+        .harness
+        .mgr
+        .apply_resolved_policy_snapshot(targets)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("injected export-policy apply failure"),
+        "{error}"
+    );
+    rig.harness.mgr.rib_tx = rig.rib_tx.clone();
+    observer.await.unwrap();
+
+    // The new client is the first on the candidate policy. It must get
+    // exactly the newly permitted prefix, not the one from Prepare.
+    rig.live
+        .refresh(DatasetData::Asn(AsnSet::new([64999])))
+        .unwrap();
+    let peer = PeerId::from_addr(addr(SLOW));
+    rig.rib_tx
+        .send(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id: 77,
+            encoder: Arc::new(crate::test_support::AnyExport),
+        })
+        .await
+        .unwrap();
+    let (up, outbound) = generation_peer_up(peer, 77, Some(target));
+    rig.rib_tx.send(up).await.unwrap();
+    rig.clients.insert(
+        addr(SLOW),
+        Client {
+            outbound,
+            routes: BTreeMap::new(),
+            sent: BTreeSet::new(),
+        },
+    );
+    rig.read_clients().await;
+    assert_eq!(
+        rig.clients[&addr(SLOW)].sent,
+        BTreeSet::from([(CANDIDATE_ONLY, Some(20))]),
+        "timeout={timeout}"
+    );
+    rig.shutdown().await;
+}
+
 fn assert_no_differences(case: &str, wrong: &[String]) {
     println!("RESULT: {case}: differences {wrong:?}");
     assert!(
