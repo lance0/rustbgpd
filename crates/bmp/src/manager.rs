@@ -416,6 +416,7 @@ impl BmpManager {
     fn encode_event(event: &BmpEvent, version: BmpVersion) -> Bytes {
         match event {
             BmpEvent::OutboundReplayBegin { .. }
+            | BmpEvent::OutboundReplayReset { .. }
             | BmpEvent::OutboundReplayComplete { .. }
             | BmpEvent::LocRibRouteMonitoring { .. }
             | BmpEvent::LocRibStats { .. } => {
@@ -659,36 +660,74 @@ impl BmpManager {
         }
     }
 
+    fn enroll_outbound_replay(&mut self, peer: u64, replay: &Arc<crate::BmpReplay>) {
+        let active = self
+            .outbound_replays
+            .get(&peer)
+            .is_some_and(|(old, _)| old.is_valid());
+        // enumerate, filtering, and retention preserve ordered collector indices.
+        let collectors: Vec<_> = self
+            .collectors
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, collector)| {
+                if collector.filter.rib_out_post
+                    && !collector.filter.rib_in_pre
+                    && let CollectorPhase::Active { generation, .. } = collector.phase
+                {
+                    Some((idx, generation))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let accepted = replay.is_valid()
+            && !active
+            && self.peer_up_cache.contains_key(&peer)
+            && !collectors.is_empty();
+        if accepted {
+            self.outbound_replays
+                .insert(peer, (Arc::clone(replay), collectors));
+        }
+        replay.acknowledge(accepted);
+    }
+
+    fn retain_active_collectors(&self, collectors: &mut Vec<(usize, u64)>) {
+        collectors.retain(|&(idx, generation)| {
+            matches!(
+                self.collectors[idx].phase,
+                CollectorPhase::Active { generation: current, .. } if current == generation
+            )
+        });
+    }
+
     async fn handle_outbound_replay_event(&mut self, event: &BmpEvent) {
         match event {
             BmpEvent::OutboundReplayBegin { peer_info, replay } => {
+                self.enroll_outbound_replay(peer_info.neighbor, replay);
+            }
+            BmpEvent::OutboundReplayReset {
+                peer_info,
+                replay,
+                reply,
+            } => {
                 let peer = peer_info.neighbor;
-                let active = self
+                let Some((current, _)) = self.outbound_replays.get(&peer) else {
+                    let _ = reply.try_send(false);
+                    return;
+                };
+                if !Arc::ptr_eq(current, replay) || !replay.is_valid() || replay.reset_started() {
+                    let _ = reply.try_send(false);
+                    return;
+                }
+                let (_, mut collectors) = self
                     .outbound_replays
-                    .get(&peer)
-                    .is_some_and(|(old, _)| old.is_valid());
-                // enumerate, filtering, and retention preserve ordered collector indices.
-                let mut collectors: Vec<_> = self
-                    .collectors
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, collector)| {
-                        if collector.filter.rib_out_post
-                            && !collector.filter.rib_in_pre
-                            && let CollectorPhase::Active { generation, .. } = collector.phase
-                        {
-                            Some((idx, generation))
-                        } else {
-                            None
-                        }
-                    })
-                    .collect();
-                let mut accepted = replay.is_valid()
-                    && !active
-                    && self.peer_up_cache.contains_key(&peer)
-                    && !collectors.is_empty()
-                    // Last: from here the operator may be told of a reset.
-                    && replay.begin_view_reset();
+                    .remove(&peer)
+                    .expect("matched enrollment");
+                // A reconnect between enrollment and admission belongs to neither
+                // the reset nor the completion, even at the same collector index.
+                self.retain_active_collectors(&mut collectors);
+                let mut accepted = !collectors.is_empty() && replay.begin_view_reset();
                 if accepted {
                     let cached = self.peer_up_cache[&peer].1.clone();
                     let mut down_info = peer_info.clone();
@@ -708,17 +747,16 @@ impl BmpManager {
                         |version| cached[version.idx()].clone(),
                     )
                     .await;
-                    collectors.retain(|&(idx, generation)| matches!(
-                        self.collectors[idx].phase,
-                        CollectorPhase::Active { generation: current, .. } if current == generation
-                    ));
+                    self.retain_active_collectors(&mut collectors);
                     accepted = replay.is_valid() && !collectors.is_empty();
                     if accepted {
                         self.outbound_replays
                             .insert(peer, (Arc::clone(replay), collectors));
                     }
                 }
-                replay.acknowledge(accepted);
+                if reply.try_send(accepted).is_err() || !accepted {
+                    replay.cancel();
+                }
             }
             BmpEvent::OutboundReplayComplete {
                 peer_info,
@@ -730,7 +768,7 @@ impl BmpManager {
                     .outbound_replays
                     .get(&peer)
                     .is_some_and(|(current, _)| Arc::ptr_eq(current, replay));
-                if !matches {
+                if !matches || !replay.reset_started() {
                     return;
                 }
                 let (_, enrolled) = self
@@ -764,7 +802,9 @@ impl BmpManager {
 
     async fn handle_event(&mut self, event: &BmpEvent) {
         match event {
-            BmpEvent::OutboundReplayBegin { .. } | BmpEvent::OutboundReplayComplete { .. } => {
+            BmpEvent::OutboundReplayBegin { .. }
+            | BmpEvent::OutboundReplayReset { .. }
+            | BmpEvent::OutboundReplayComplete { .. } => {
                 self.handle_outbound_replay_event(event).await;
             }
             BmpEvent::LocRibRouteMonitoring { .. } | BmpEvent::LocRibStats { .. } => {

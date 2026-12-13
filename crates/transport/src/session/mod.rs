@@ -3075,6 +3075,29 @@ impl PeerSession {
                 .record_bmp_source_drop(&self.peer_label, "channel_full");
             return;
         }
+        // The wire send has already succeeded. Only the mirror waits for
+        // admission, charged to the same bounded BMP source queue as usual.
+        if matches!(&event, BmpEvent::RouteMonitoring { peer_info, .. } if peer_info.is_rib_out)
+            && let Some(pending) = &mut self.pending_replay
+            && matches!(pending.scheduling, Some(replay::Scheduling::Rib(_)))
+        {
+            match tx.clone().try_reserve_owned() {
+                Ok(permit) => {
+                    pending.mirrors.push((permit, event));
+                    if tx.capacity() == 0 {
+                        // No slot left for Reset. Stop scheduling and release
+                        // every live UPDATE, including the last, in FIFO order.
+                        self.finish_outbound_replay(replay::ReplayProgress::Scheduled(Err(
+                            crate::PeerCommandError::ReplayUnavailable(
+                                "BMP replay queue full; retry".into(),
+                            ),
+                        )));
+                    }
+                    return;
+                }
+                Err(_) => self.cancel_outbound_replay(),
+            }
+        }
         let is_route_monitoring = matches!(event, BmpEvent::RouteMonitoring { .. });
         if let Err(e) = tx.try_send(event) {
             let reason = match e {
@@ -3108,6 +3131,7 @@ impl PeerSession {
             return;
         };
         if matches!(event, BmpEvent::PeerDown { .. }) {
+            self.cancel_outbound_replay();
             self.bmp_stream_diverged = false;
             self.metrics
                 .set_bmp_stream_diverged(&self.peer_label, false);
@@ -3202,6 +3226,7 @@ impl PeerSession {
     /// later, it could follow a successor's Peer Up, so a full channel
     /// drops it, counted, as [`Self::abandon_bmp_peer_down`] does.
     fn close_bmp_epoch(&mut self) {
+        self.pending_replay = None; // Release mirrors before a final Peer Down.
         let Some(tx) = self.bmp_tx.as_ref() else {
             return;
         };

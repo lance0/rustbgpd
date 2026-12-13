@@ -1603,10 +1603,12 @@ traffic, because the reset clears the entire cached peer inventory.
 Eligible collectors have a `monitor` list that includes `rib_out_post` and
 omits `rib_in_pre` (for example `monitor = ["rib_out_post"]`; the default
 `["rib_in_pre"]` is not eligible).
-Before replay, each receives a monitoring-only Peer Down (reason 5) followed
-by the current Peer Up, clearing its previous peer inventory. The BGP session
+Enrollment selects connected collectors without clearing their inventory.
+Once the RIB accepts the replay, each still-connected enrolled collector
+receives a monitoring-only Peer Down (reason 5) followed by the current Peer
+Up, clearing its previous peer inventory before replay rows. The BGP session
 stays established. Mixed inbound/outbound collectors are excluded because
-this operation cannot rebuild their inbound inventory. After enrollment,
+this operation cannot rebuild their inbound inventory. After submission to the RIB,
 ordinary initial-table and peer-refresh unicast EoRs are not mirrored for the
 rest of this BGP writer generation, including for collectors excluded from
 enrollment. The actual BGP EoRs are still sent. Further complete BMP boundaries require
@@ -1634,14 +1636,19 @@ no eligible connected `rib_out_post` collector,
 or an export gate that prevents complete replay return `FAILED_PRECONDITION`.
 A replay that runs out of its five-second budget returns `INTERNAL`.
 
-A failure before the monitoring reset leaves the collector's view unchanged.
-That includes a RIB queue that stays full for the whole budget, a collector
-that is not eligible, and another active replay. After the reset, the replay
-can still fail: the RIB can refuse it, for example while an End-of-RIB is
-withheld, or answer too late. The collector's view of this neighbor is then
-empty until a replay succeeds or a new BGP session starts. The error says the
-view may be empty whenever the daemon cannot rule that out, which includes
-every timeout. Repeat the replay.
+A RIB refusal, for example while an End-of-RIB is withheld or the outbound
+queue is full, leaves the collector's inventory intact. The session does not
+request a reset if its wait for the RIB times out. A timeout at the RPC
+caller can still race an accepted reset, and a reset can fail after Peer
+Down. **Repeat the replay after a timeout or an error that says the view may
+be empty.** Until a replay succeeds or a new session starts, ordinary traffic
+alone does not prove a complete view.
+
+Only the BMP copies wait for the RIB's answer. BGP sends continue, even if
+the answer is lost. On refusal or timeout before reset, the collector still
+sees those UPDATEs in order as live traffic, without a terminal replay EoR.
+If those copies fill the BMP event queue, the session cancels the replay and
+releases them rather than waiting for space.
 
 Later writer, peer, or collector generation failures suppress terminal BMP
 completion for affected streams. Absence of terminal BMP EoRs is incomplete
