@@ -368,6 +368,9 @@ impl LocRib {
                     || old.path_id != new_best.path_id
                     || old.peer_router_id != new_best.peer_router_id
                     || old.attributes != new_best.attributes
+                    // FlowSpec validation reads the received path of the best
+                    // route, which can change under equal stored attributes.
+                    || old.received_as_path != new_best.received_as_path
             });
             if changed {
                 if let Some(scans) = &mut self.registration_scans {
@@ -4186,6 +4189,7 @@ mod tests {
             is_stale: false,
             is_llgr_stale: false,
             path_id: 0,
+            received_as_path: None,
         }
     }
 

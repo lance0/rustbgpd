@@ -523,7 +523,11 @@ async fn policy_command_behind_the_commit_runs_after_the_source_retires() {
                     committed.await.unwrap().unwrap(),
                     crate::update::ExportPolicyCohortOutcome::Committed
                 );
-                assert_eq!(response.await.unwrap(), Ok(()), "{next:?}");
+                assert_eq!(
+                    response.await.unwrap(),
+                    Ok(crate::update::DestinationPreparation::Staged),
+                    "{next:?}"
+                );
             }
             Next::Authoritative => {
                 let (reply, response) = oneshot::channel();
@@ -607,7 +611,10 @@ async fn session_end_behind_the_commit_does_not_seal_the_queue_for_the_retiremen
         committed.await.unwrap().unwrap(),
         crate::update::ExportPolicyCohortOutcome::Committed
     );
-    assert_eq!(prepared.await.unwrap(), Ok(()));
+    assert_eq!(
+        prepared.await.unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
     let manager = finish_actor(tx, actor).await;
     assert_eq!(
         source_retirement_fallbacks(&manager, "clean_transition"),
@@ -698,7 +705,10 @@ async fn intents_retained_behind_a_slot_retirement_follow_a_new_retiring_source(
         committed.await.unwrap().unwrap(),
         crate::update::ExportPolicyCohortOutcome::Committed
     );
-    assert_eq!(prepared.await.unwrap(), Ok(()));
+    assert_eq!(
+        prepared.await.unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
     let manager = finish_actor(tx, actor).await;
     assert_eq!(source_retirement_fallbacks(&manager, "slot_busy"), 0.0);
     assert_eq!(

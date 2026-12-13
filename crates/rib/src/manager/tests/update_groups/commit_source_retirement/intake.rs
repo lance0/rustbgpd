@@ -5,7 +5,10 @@ use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 fn prepare(
     peer: PeerId,
     policy: &PolicyChain,
-) -> (RibUpdate, oneshot::Receiver<Result<(), String>>) {
+) -> (
+    RibUpdate,
+    oneshot::Receiver<Result<crate::update::DestinationPreparation, String>>,
+) {
     let (reply, response) = oneshot::channel();
     (
         RibUpdate::PrepareExportPolicyDestination {
@@ -140,7 +143,9 @@ async fn check_retirement_polls(following: FollowingPolicy, members: usize, rows
         );
         spent += slots;
         let completed = match following {
-            FollowingPolicy::Prepare => prepared.try_recv().map(|r| r.unwrap()),
+            FollowingPolicy::Prepare => prepared.try_recv().map(|r| {
+                r.unwrap();
+            }),
             FollowingPolicy::Apply | FollowingPolicy::Restore => applied
                 .try_recv()
                 .map(|r| assert_eq!(r.unwrap().applied, 1)),

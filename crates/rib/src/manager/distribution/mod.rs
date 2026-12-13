@@ -1373,7 +1373,8 @@ pub(super) struct DestinationPrestage {
     prefixes: Vec<Prefix>,
     cursor: usize,
     memo: ExportMemo,
-    reply: Option<tokio::sync::oneshot::Sender<Result<(), String>>>,
+    reply:
+        Option<tokio::sync::oneshot::Sender<Result<crate::update::DestinationPreparation, String>>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -10354,7 +10355,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         export_policy: Option<&PolicyChain>,
-        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+        reply: tokio::sync::oneshot::Sender<Result<crate::update::DestinationPreparation, String>>,
     ) {
         self.handle_update(crate::update::RibUpdate::PrepareExportPolicyDestination {
             preparation: None,
@@ -10372,7 +10373,7 @@ impl RibManager {
         preparation: Option<std::num::NonZeroU64>,
         peer: PeerId,
         export_policy: Option<&PolicyChain>,
-        reply: tokio::sync::oneshot::Sender<Result<(), String>>,
+        reply: tokio::sync::oneshot::Sender<Result<crate::update::DestinationPreparation, String>>,
     ) {
         if reply.is_closed() {
             return;
@@ -10439,22 +10440,20 @@ impl RibManager {
             }
             manager.prepared_clean_batch = None;
             manager.retire_prestaged_transition_inventory();
-            if handed_off {
-                // The private builder already reconciled this complete destination.
-                // Retain the memberless table for the cohort or an explicit discard.
-                manager.prepared_clean_batch = preparation;
-                manager.prepared_destination = Some(destination);
-                manager.reclaim_unused_update_group_policies();
-                if reply.send(Ok(())).is_err() {
-                    manager.discard_prepared_export_destination();
-                }
-                return None;
-            }
-            let Some(table) =
+            let table = if handed_off {
+                // The private builder staged this whole table but compared no row.
+                // Prove the pair before the caller may promote its sessions.
+                manager.begin_prestaged_transition_inventory(source, destination);
+                Some(PrestageTable::Built)
+            } else {
                 manager.begin_prestage_table(source, destination, peer, export_policy)
-            else {
+            };
+            let Some(table) = table else {
                 manager.reclaim_unused_update_group_policies();
-                return Some((reply, Ok(())));
+                return Some((
+                    reply,
+                    Err("occupied destination failed inventory checks".into()),
+                ));
             };
             manager.pending_destination_prestage = Some(DestinationPrestage {
                 preparation,
@@ -10615,6 +10614,7 @@ impl RibManager {
 
     /// Advance unfenced staging or its optional inventory between ordinary route batches.
     pub(super) fn advance_destination_prestage(&mut self) {
+        use crate::update::DestinationPreparation;
         if self.retire_abandoned_destination_prestage() {
             return;
         }
@@ -10646,6 +10646,12 @@ impl RibManager {
             let poll_start = std::time::Instant::now();
             loop {
                 checkpoint();
+                // No inventory means the pair failed the same admission
+                // predicate used at commit. Otherwise stop at the first bad row.
+                let rejected = manager
+                    .prestaged_inventory
+                    .as_ref()
+                    .is_none_or(|i| !i.failed.is_empty());
                 if prestage.table == PrestageTable::Building {
                     if !manager.stage_policy_destination_page(
                         prestage.destination,
@@ -10666,9 +10672,14 @@ impl RibManager {
                         prestage.source,
                         prestage.destination,
                     );
-                } else if !prestage.inventory_complete {
+                } else if !rejected && !prestage.inventory_complete {
                     prestage.inventory_complete = manager.extend_prestaged_transition_inventory();
-                } else if manager.extend_prestaged_transition_probe(prestage.peer) {
+                } else if rejected || manager.extend_prestaged_transition_probe(prestage.peer) {
+                    let result = if rejected {
+                        DestinationPreparation::InventoryRejected
+                    } else {
+                        DestinationPreparation::Staged
+                    };
                     debug!(
                         destination = prestage.destination,
                         prefixes = manager.loc_rib.len(),
@@ -10680,7 +10691,7 @@ impl RibManager {
                     manager.prepared_clean_batch = prestage.preparation;
                     manager.prepared_destination = prestage.owned_destination();
                     manager.replacement_checkpoint(true);
-                    return prestage.reply.take();
+                    return prestage.reply.take().map(|reply| (reply, result));
                 }
                 if manager.poll_budget_spent(poll_start) {
                     manager.pending_destination_prestage = Some(prestage);
@@ -10688,8 +10699,8 @@ impl RibManager {
                 }
             }
         });
-        if let Some(reply) = reply
-            && reply.send(Ok(())).is_err()
+        if let Some((reply, result)) = reply
+            && reply.send(Ok(result)).is_err()
         {
             self.discard_prepared_export_destination();
         }

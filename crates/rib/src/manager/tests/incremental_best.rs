@@ -332,6 +332,155 @@ fn prefix_of(index: u8) -> Prefix {
     Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 100 + index, 0, 0), 16))
 }
 
+/// Import policy can turn a new received path into the same stored
+/// attributes. The Loc-RIB must take the new received path, because
+/// `FlowSpec` validation reads it there, but no receiver is sent the
+/// unchanged route again, whichever export body serves it.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of receivers covers every unicast export body against the same three inputs"
+)]
+fn a_received_path_only_change_moves_the_best_route_without_an_update() {
+    let (_tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let topology_peer = Ipv4Addr::new(10, 9, 9, 9);
+    register_test_peer(&mut manager, peer_v4(topology_peer), 0);
+    manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+        session_id: 0,
+        peer: peer_v4(topology_peer),
+        announced: crate::orr::fixtures::square_topology(topology_peer),
+        withdrawn: vec![],
+    });
+    // A term that matches on the receiver keeps it out of update groups.
+    let per_peer_policy = super::update_groups_oracle::peer_context_permit_chain();
+    let unicast_vpn = vec![FAMILY, (Afi::Ipv4, Safi::MplsVpn)];
+    let mut receivers = Vec::new();
+    for (name, octet, grouped, add_path, per_client_best, policy, families, vantage) in [
+        ("group a", 30, true, 0, false, None, vec![FAMILY], None),
+        ("group b", 31, true, 0, false, None, vec![FAMILY], None),
+        (
+            "private",
+            32,
+            false,
+            0,
+            false,
+            Some(per_peer_policy),
+            vec![FAMILY],
+            None,
+        ),
+        ("add-path", 33, false, 2, false, None, vec![FAMILY], None),
+        (
+            "client-best group",
+            34,
+            true,
+            0,
+            true,
+            None,
+            vec![FAMILY],
+            None,
+        ),
+        (
+            "client-best private",
+            35,
+            false,
+            0,
+            true,
+            None,
+            unicast_vpn,
+            None,
+        ),
+        (
+            "orr",
+            36,
+            false,
+            0,
+            false,
+            None,
+            vec![FAMILY],
+            Some(vantage_at_node_a()),
+        ),
+    ] {
+        let peer = peer_v4(Ipv4Addr::new(192, 0, 2, octet));
+        let (outbound_tx, mut out) = mpsc::channel(16);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            per_client_best,
+            interpret_rfc1997: true,
+            session_id: 0,
+            peer,
+            peer_asn: 65000,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx,
+            export_policy: policy,
+            sendable_families: families,
+            is_ebgp: vantage.is_none(),
+            route_reflector_client: vantage.is_some(),
+            orr_vantage: vantage,
+            add_path_send_families: if add_path > 0 {
+                add_path_limits([FAMILY], add_path)
+            } else {
+                vec![]
+            },
+            add_path_send_max: add_path,
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        });
+        assert_eq!(manager.grouped_member_of(peer).is_some(), grouped, "{name}");
+        while out.try_recv().is_ok() {}
+        receivers.push((name, out));
+    }
+    assert!(manager.orr.spf.contains_key(&vantage_at_node_a()));
+
+    let received = |asns: &[u32]| {
+        Some(Arc::new(Some(AsPath {
+            segments: vec![AsPathSegment::AsSequence(asns.to_vec())],
+        })))
+    };
+    let mut announce = |manager: &mut RibManager, route: &Route| -> Vec<(&str, usize)> {
+        manager.enqueue_routes_received(
+            route.peer,
+            vec![route.clone()],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            None,
+        );
+        drain_route_chunks(manager);
+        receivers
+            .iter_mut()
+            .map(|(name, out)| {
+                let mut rows = 0;
+                while let Ok(update) = out.try_recv() {
+                    rows += update.announce.len() + update.unicast_withdrawals().count();
+                }
+                (*name, rows)
+            })
+            .collect()
+    };
+
+    let mut best = build_route(0, 0, 0, 1, Instant::now());
+    best.received_as_path = received(&[65010]);
+    let sent = announce(&mut manager, &best);
+    assert!(sent.iter().all(|&(_, rows)| rows == 1), "{sent:?}");
+    // A losing candidate, so the multipath bodies hold more than one row.
+    announce(&mut manager, &build_route(1, 0, 0, 0, Instant::now()));
+
+    best.received_as_path = received(&[65020]);
+    let sent = announce(&mut manager, &best);
+    let installed = manager.loc_rib.get(&best.prefix).unwrap();
+    assert_eq!(installed.peer, best.peer);
+    assert_eq!(installed.received_as_path, best.received_as_path);
+    assert!(sent.iter().all(|&(_, rows)| rows == 0), "{sent:?}");
+
+    // Control: a stored change still reaches every receiver.
+    best.attributes = build_route(0, 0, 0, 3, Instant::now()).attributes;
+    let sent = announce(&mut manager, &best);
+    assert!(sent.iter().all(|&(_, rows)| rows == 1), "{sent:?}");
+}
+
 /// Deterministic route for (peer, prefix, `path_id`, variant). `variant`
 /// selects the attribute payload; it deliberately does NOT depend on
 /// `path_id`, so one peer announcing the same variant on two path IDs

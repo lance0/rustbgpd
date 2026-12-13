@@ -737,8 +737,8 @@ pub(crate) struct PeerSession {
     /// bound (which also requests one route refresh so the peer replays what
     /// was withheld).
     max_prefix_blocking: [bool; MaxPrefixScope::ALL.len()],
-    /// Set when `Block` withholds a unicast announcement that passed import
-    /// policy; cleared only on session reset. Such a route is in neither the
+    /// Set when `Block` withholds a unicast announcement, including a
+    /// rejection; cleared only on session reset. Such a route is in neither the
     /// accepted set nor the rejected-route store, so the pre-policy
     /// Adj-RIB-In count is unknown until the session restarts.
     unicast_announcement_withheld: bool,
@@ -1812,10 +1812,21 @@ impl PeerSession {
     /// take a net-new slot beyond a full bound. A prefix already accepted
     /// (attribute change, new Add-Path identity) always passes; a prefix
     /// blocked by its accepted-route bound is still a received rejection.
-    fn block_over_limit_announcements(&mut self, announced: &mut Vec<Route>) {
+    fn block_over_limit_announcements(
+        &mut self,
+        announced: &mut Vec<Route>,
+        withdrawn: &mut Vec<(Prefix, u32)>,
+    ) {
         if !self.blocks_over_limit() || announced.is_empty() {
             return;
         }
+        let mut append = Self::withdrawal_batch(withdrawn);
+        let mut withhold = |session: &mut Self, route: &Route| {
+            session.unicast_announcement_withheld = true;
+            if session.rib_may_retain((prefix_afi(route.prefix), Safi::Unicast)) {
+                append((route.prefix, route.path_id), false);
+            }
+        };
         let mut kept = Vec::with_capacity(announced.len());
         let mut reserved = HashSet::new();
         let mut reserved_accepted = [0_usize; 2];
@@ -1835,7 +1846,7 @@ impl PeerSession {
                 && !self.received_slot_available(prefix, reserved_received[family_index])
             {
                 self.note_max_prefix_block(received_scope);
-                self.unicast_announcement_withheld = true;
+                withhold(self, &route);
                 continue;
             }
             let (usage, bound) = self.max_prefix_scope_usage(accepted_scope);
@@ -1844,7 +1855,7 @@ impl PeerSession {
             }) {
                 self.note_max_prefix_block(accepted_scope);
                 self.remember_rejected_path(prefix, route.path_id);
-                self.unicast_announcement_withheld = true;
+                withhold(self, &route);
                 continue;
             }
             reserved.insert(prefix);
@@ -2252,12 +2263,11 @@ impl PeerSession {
     }
 
     /// Record one unicast announcement this session rejected before or in
-    /// import policy. Mirrors [`Self::remember_known_path`]; a no-op unless
-    /// the family's received-prefix bound is active. Returns
-    /// `true` when the identity was new.
+    /// import policy. Return false only when the received limit withheld it.
+    /// Repeated rejects and families without a limit still update retention.
     fn remember_rejected_path(&mut self, prefix: Prefix, path_id: u32) -> bool {
         if !self.tracks_received(prefix) {
-            return false;
+            return true;
         }
         if self.blocks_over_limit()
             && !self.has_accepted_identity(prefix)
@@ -2268,23 +2278,20 @@ impl PeerSession {
                 Prefix::V4(_) => MaxPrefixScope::Ipv4Received,
                 Prefix::V6(_) => MaxPrefixScope::Ipv6Received,
             });
+            self.unicast_announcement_withheld = true;
             return false;
         }
         self.refresh_accounting_replay_rejected(prefix, path_id);
         if !self.receives_add_path_for_prefix(prefix) {
-            let inserted = self.rejected_plain_prefixes.insert(prefix);
-            if inserted {
+            if self.rejected_plain_prefixes.insert(prefix) {
                 self.count_rejected_only(prefix, true);
             }
-            return inserted;
-        }
-        if !self.rejected_paths.insert((prefix, path_id)) {
-            return false;
-        }
-        let refcount = self.rejected_prefix_refcounts.entry(prefix).or_insert(0);
-        *refcount += 1;
-        if *refcount == 1 {
-            self.count_rejected_only(prefix, true);
+        } else if self.rejected_paths.insert((prefix, path_id)) {
+            let refcount = self.rejected_prefix_refcounts.entry(prefix).or_insert(0);
+            *refcount += 1;
+            if *refcount == 1 {
+                self.count_rejected_only(prefix, true);
+            }
         }
         true
     }

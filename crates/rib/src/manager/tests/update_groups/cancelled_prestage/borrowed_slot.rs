@@ -32,7 +32,10 @@ fn borrowed_walk_does_not_defer_a_cold_first_member_registration() {
     while manager.pending_destination_prestage.is_some() {
         manager.advance_destination_prestage();
     }
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
 
     // Publication registers the founder and emits its own table only. The
     // borrowed proof is not its table and must not be retired with it.

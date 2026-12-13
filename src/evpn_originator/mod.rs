@@ -808,7 +808,7 @@ impl OriginatorState {
     fn is_mac_ip_advertising(&self, vni: EvpnInstanceId, mac: MacAddress) -> bool {
         self.mac_ip_originators
             .get(&vni)
-            .is_some_and(|orig| orig.outstanding_keys().any(|(k, _)| k.mac == mac))
+            .is_some_and(|orig| orig.outstanding_keys_for_mac(mac).next().is_some())
     }
 
     /// Whether the kernel still reports any live `(MAC, IP)` binding

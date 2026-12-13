@@ -615,6 +615,9 @@ pub struct FlowSpecRoute {
     pub is_llgr_stale: bool,
     /// Add-Path path identifier (RFC 7911). 0 = no Add-Path.
     pub path_id: u32,
+    /// Received `AS_PATH` when import policy changed the stored path.
+    /// Shared with the unicast routes from the same UPDATE.
+    pub received_as_path: Option<Arc<Option<AsPath>>>,
 }
 
 /// Family-complete `FlowSpec` selection and advertised-state identity.
@@ -1269,6 +1272,15 @@ impl RtcRibRoute {
 }
 
 impl FlowSpecRoute {
+    /// Path received before import policy, for initial and revalidation.
+    #[must_use]
+    pub fn validation_as_path(&self) -> Option<&AsPath> {
+        match &self.received_as_path {
+            Some(received) => received.as_ref().as_ref(),
+            None => self.as_path(),
+        }
+    }
+
     /// Selection / Adj-RIB-Out identity, preserving AFI even when the rule has
     /// no destination-prefix component.
     #[must_use]
@@ -1315,6 +1327,7 @@ impl FlowSpecRoute {
             is_stale,
             is_llgr_stale,
             path_id,
+            received_as_path: _,
         } = self;
         *peer == other.peer
             && *path_id == other.path_id
@@ -1992,5 +2005,22 @@ mod tests {
             make_rtc_route(100, 0).afi_safi(),
             (Afi::Ipv4, Safi::RtConstrain)
         );
+    }
+
+    #[test]
+    fn flowspec_same_advertisement_ignores_the_received_path() {
+        let mut route = crate::test_support::make_flowspec_route(Ipv4Addr::new(198, 51, 100, 1));
+        let mut with_received = route.clone();
+        with_received.received_as_path = Some(Arc::new(Some(rustbgpd_wire::AsPath {
+            segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![65001])],
+        })));
+        assert!(
+            with_received.same_advertisement(&route),
+            "receive-only provenance is not part of the advertised UPDATE"
+        );
+        route.attributes = AttrSet::new(vec![PathAttribute::AsPath(rustbgpd_wire::AsPath {
+            segments: vec![rustbgpd_wire::AsPathSegment::AsSequence(vec![65002])],
+        })]);
+        assert!(!with_received.same_advertisement(&route));
     }
 }

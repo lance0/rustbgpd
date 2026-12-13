@@ -1158,19 +1158,18 @@ RELOADSTALL_RS_CONTROL_TAG_SHARE=0.7 RELOADSTALL_CYCLE_QUIESCE_SECS=1 \
 
 ### Heterogeneous export shape and actor-turn record (all additive)
 
-The daemon batches only the largest group of changed peers that share one
-export-policy pair; every other changed peer is applied one at a time, each a
-full-table resync, inside the reload's one forward RIB budget. The default
-mixed shape has a single changed pair, so that per-peer walk stays empty.
+The phase log counts the initial cohort and the remainder separately.
+The remainder can itself contain whole-pair clean transitions. The default
+mixed shape has a single changed pair and no remainder.
 
 - `GEN_EXPORT_PAIRS=G` (generator, mixed mode only, `1..=changed_peers`) splits
   the changed peers into `G` contiguous groups; the first `changed % G` groups
   get one extra peer. Group 0 keeps the global `member-out`; group `k >= 1`
   gets a per-neighbor `member-out-k` chain that adds the generation marker plus
   the constant community `65401:k`; with `GEN_FILTER_COUNT`, generation B
-  rejects the named set in every pair chain. The daemon batches group 0
-  (`ceil(changed / G)` peers, when at least 2) and walks the other
-  `changed - ceil(changed / G)` one at a time. `G = changed` is the distinct
+  rejects the named set in every pair chain. Group 0 is the initial cohort
+  (`ceil(changed / G)` peers, when at least 2). The remaining groups run
+  serially, each eligible for its own preparation. `G = changed` is the distinct
   shape: no cohort, every changed peer in the walk. Seven pairs at 700 changed
   peers give cohort 100 and remainder 600. `G` absent or 1 emits the historical
   files byte for byte.

@@ -191,6 +191,13 @@ impl PeerManager {
             )));
         };
         self.current_config
+            .validate_dynamic_peer_modes(&prefix, remote_asn, group)
+            .map_err(|reason| {
+                DynamicRangeError::Invalid(format!(
+                    "dynamic range {prefix:?} via peer_group {peer_group:?}: {reason}"
+                ))
+            })?;
+        self.current_config
             .validate_dynamic_route_flap_dampening(remote_asn, group)
             .map_err(|reason| {
                 DynamicRangeError::Invalid(format!(

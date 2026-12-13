@@ -3224,6 +3224,7 @@ impl PeerManager {
                     self.reap_retired_policy_routes(&prior);
                 }
                 self.config_snapshot_staged = false;
+                self.reconcile_stale_dynamic_max_prefix_restarts();
                 let result = boxed(|| self.commit_import_retention()).await;
                 let _ = reply.send(result.map_err(|failure| failure.code));
             }
@@ -3758,7 +3759,7 @@ impl PeerManager {
             let evpn_recovery_retry_at = self.evpn_recovery_retry_at;
             let link_check_retry_at = self.link_check.retry_at;
             let bfd_scope_retry_at = self.bfd_scope_deadline();
-            let max_prefix_restart_deadline = self.next_max_prefix_restart_deadline;
+            let max_prefix_restart_deadline = self.max_prefix_restart_wake();
             let conditional_retry_at = self.conditional_reconcile_retry.map(|(at, _)| at);
             let unnumbered_retry_at = self.unnumbered_retry_at();
             if self.retention.admission_dirty && !self.config_snapshot_staged {
@@ -3976,7 +3977,6 @@ impl PeerManager {
                                     self.dynamic_ranges =
                                         Self::parse_dynamic_ranges(&self.current_config);
                                     self.retention.admission_dirty = true;
-                                    self.reconcile_stale_dynamic_max_prefix_restarts();
                                     self.config_snapshot_staged = true;
                                     self.staged_policy_routes_prior = Some(policy_routes_prior);
                                     self.metrics.record_policy_generation_loaded();
@@ -3994,7 +3994,6 @@ impl PeerManager {
                             self.replace_current_config(*rollback.previous);
                             self.dynamic_ranges = Self::parse_dynamic_ranges(&self.current_config);
                             self.retention.admission_dirty = true;
-                            self.reconcile_stale_dynamic_max_prefix_restarts();
                             self.dynamic_neighbor_limit =
                                 self.current_config.effective_dynamic_neighbor_limit();
                             self.metrics.set_dynamic_neighbor_capacity(

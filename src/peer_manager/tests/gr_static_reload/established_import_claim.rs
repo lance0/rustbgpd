@@ -281,6 +281,68 @@ async fn committed_admitted_refresh_without_replay_completion_withdraws_on_drop(
     fixture.rib_task.abort();
 }
 
+/// An honor change commits one neighbor at a time. Once a neighbor took the
+/// new chain, a drop must withdraw the rows its old chain accepted, even while
+/// the change still waits for another neighbor's RIB step.
+#[tokio::test]
+async fn honor_change_withdraws_on_a_drop_while_it_waits_for_another_neighbor() {
+    for blackhole in [false, true] {
+        let (mut fixture, source) = established_rows().await;
+        let mgr = &mut fixture.mgr;
+        let _ = install_import_recording_peer_at(mgr, &key(MEMBER), true, 0, None);
+        // The walk follows the table's order, which is random per table: move
+        // both neighbors to a new one until the source comes first.
+        while mgr.peers.keys().next() != Some(&key(SOURCE)) {
+            let neighbors = mgr.peers.drain();
+            mgr.peers = PeerTable::new(&mgr.current_config);
+            for (neighbor, managed) in neighbors {
+                mgr.peers.insert(neighbor, managed);
+            }
+        }
+        assert_eq!(mgr.peers.len(), 2);
+        let held = key(MEMBER);
+        mgr.peers.get_mut(&held).unwrap().pending_export_apply = true;
+        let held = mgr.rib_peer_of(&held);
+
+        let (manager_tx, mut manager_rx) = mpsc::channel(64);
+        mgr.rib_tx = manager_tx;
+        let real = fixture.rib_tx.clone();
+        let (reached_tx, reached) = oneshot::channel();
+        let relay = tokio::spawn(async move {
+            let mut reached_tx = Some(reached_tx);
+            while let Some(update) = manager_rx.recv().await {
+                match update {
+                    RibUpdate::ReplacePeerExportPolicy { peer, reply, .. } if peer == held => {
+                        let _ = reached_tx.take().unwrap().send(reply);
+                    }
+                    other => real.send(other).await.unwrap(),
+                }
+            }
+        });
+
+        let walk = async {
+            if blackhole {
+                let enabled = !mgr.current_config.global.honor_blackhole;
+                mgr.set_honor_blackhole(enabled, None).await
+            } else {
+                let enabled = !mgr.current_config.global.honor_graceful_shutdown;
+                mgr.set_honor_graceful_shutdown(enabled, None).await
+            }
+        };
+        let observe = async {
+            let reply = reached.await.expect("the walk reaches the held neighbor");
+            assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
+            drop(source);
+            await_loc_rib_count(&fixture.rib_tx, 0).await;
+            reply.send(Ok(())).unwrap();
+        };
+        let (walked, ()) = tokio::join!(walk, observe);
+        walked.expect("every neighbor took the change");
+        relay.abort();
+        fixture.rib_task.abort();
+    }
+}
+
 async fn assert_drop_withdraws(fixture: &mut RetainedRows, source: TcpStream) {
     let id = fixture.mgr.peers[&key(SOURCE)].session_id();
     drop(source);

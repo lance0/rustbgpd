@@ -976,3 +976,137 @@ async fn active_peer_count_matches_session_state_across_lifecycle() {
     assert_counts(&mgr, 0, "b deleted").await;
     drop((stream_a, stream_b));
 }
+
+/// The manager can still see the wildcard before OPEN or after the
+/// session establishes with its lifecycle notifications queued.
+#[tokio::test]
+async fn hot_remove_private_as_reaches_an_external_session() {
+    for established in [true, false] {
+        let (_tx, rx) = mpsc::channel(16);
+        let (rib_tx, mut rib_rx) = mpsc::channel(64);
+        let mut mgr = PeerManager::new_with_config(
+            rx,
+            mpsc::channel(1).1,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            None,
+            None,
+            BgpMetrics::new(),
+            rib_tx,
+            None,
+            None,
+            make_dynamic_manager_config(),
+        );
+        let rib = tokio::spawn(async move { while rib_rx.recv().await.is_some() {} });
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let (client, accepted) = tokio::join!(
+            TcpStream::connect(listener.local_addr().unwrap()),
+            listener.accept()
+        );
+        let (mut client, (server, remote)) = (client.unwrap(), accepted.unwrap());
+        mgr.accept_inbound(server, remote, None, None).await;
+        let peer = key(remote.ip());
+        assert!(mgr.peers[&peer].is_dynamic);
+        if established {
+            establish_real_session(&mgr, &mut client).await;
+        }
+        assert_eq!(mgr.peers[&peer].remote_asn, 0, "nothing learned yet");
+
+        let mut definition = crate::policy_admin::config_peer_group_to_api(
+            &mgr.current_config.peer_groups["ix-members"],
+        );
+        definition.remove_private_as = Some("all".into());
+        mgr.apply_peer_group_change(
+            rustbgpd_api::peer_types::ConfigEvent::SetPeerGroup {
+                name: "ix-members".into(),
+                definition,
+                ack: None,
+            },
+            Vec::new(),
+        )
+        .await
+        .expect("the edit reports success");
+
+        if !established {
+            establish_real_session(&mgr, &mut client).await;
+        }
+        mgr.drain_ready_session_lifecycle_notifications();
+        mgr.drain_ready_session_notifications(None).await;
+        assert_eq!(mgr.peers[&peer].remote_asn, 65002, "a real eBGP session");
+        assert_eq!(
+            mgr.peers[&peer].transport_config.remove_private_as,
+            rustbgpd_transport::RemovePrivateAs::All,
+            "established before the edit: {established}"
+        );
+        rib.abort();
+    }
+}
+
+/// Collision candidates must match the original OPEN, not just the range.
+#[tokio::test]
+async fn learned_external_member_keeps_its_asn_pinned() {
+    use rustbgpd_wire::{Capability, OpenMessage};
+    let mut mgr = dynamic_test_manager();
+    mgr.current_config
+        .peer_groups
+        .get_mut("ix-members")
+        .unwrap()
+        .route_server_client = Some(true);
+    let addr: IpAddr = "127.0.0.91".parse().unwrap();
+    let (handle, _caps) = recording_runtime_config_handle();
+    insert_test_dynamic_managed_peer(
+        &mut mgr,
+        addr,
+        91,
+        handle,
+        true,
+        "127.0.0.0".parse().unwrap(),
+        8,
+        "ix-members",
+    );
+    let resolved = mgr
+        .current_config
+        .resolve_dynamic_neighbor(
+            addr,
+            0,
+            "ix",
+            &mgr.current_config.peer_groups["ix-members"],
+            "ix-members",
+            false,
+        )
+        .unwrap();
+    {
+        let managed = mgr.peers.get_mut(&key(addr)).unwrap();
+        managed.remote_asn = 0;
+        managed.transport_config = resolved.transport_config;
+    }
+    mgr.register_session(91, &key(addr));
+    let learned = |peer_asn| SessionLifecycleNotification::StateChanged {
+        session_id: 91,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: addr,
+        peer_asn: Some(peer_asn),
+        old: SessionState::OpenSent,
+        new: SessionState::OpenConfirm,
+        teardown_cause: None,
+    };
+    mgr.handle_session_lifecycle_notification(&learned(65002));
+    let open = OpenMessage {
+        version: 4,
+        my_as: 65003,
+        hold_time: 90,
+        bgp_identifier: Ipv4Addr::new(10, 0, 0, 3),
+        capabilities: vec![Capability::FourOctetAs { asn: 65003 }],
+    };
+    let config = &mgr.peers[&key(addr)].transport_config.peer;
+    assert!(
+        rustbgpd_fsm::negotiation::validate_open(&open, config).is_err(),
+        "AS 65003 accepted as a candidate of AS 65002"
+    );
+    let same_as = OpenMessage {
+        my_as: 65002,
+        capabilities: vec![Capability::FourOctetAs { asn: 65002 }],
+        ..open
+    };
+    rustbgpd_fsm::negotiation::validate_open(&same_as, config).unwrap();
+}

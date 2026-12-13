@@ -317,6 +317,164 @@ async fn family_limit_warning_reports_once_and_keeps_accepting() {
     }
 }
 
+fn enable_replay(session: &mut PeerSession, family: PrefixLimitFamily) {
+    let (afi, safi) = family.afi_safi();
+    let n = Arc::make_mut(session.negotiated.as_mut().unwrap());
+    n.peer_restart_state = true;
+    n.peer_gr_capable = true;
+    n.peer_gr_families
+        .push(rustbgpd_wire::GracefulRestartFamily {
+            afi,
+            safi,
+            forwarding_preserved: true,
+        });
+}
+
+#[tokio::test]
+async fn gr_replay_flowspec_deny_withdraws_only_before_family_eor() {
+    let family = PrefixLimitFamily::Ipv4Flowspec;
+    let (mut session, mut rx) = make_test_session_with_rib(65001, 65002);
+    install_family_session(&mut session, family, false);
+    enable_replay(&mut session, family);
+    session.install_import_policy(Some(PolicyChain::new(vec![Policy {
+        entries: vec![],
+        default_action: PolicyAction::Deny,
+    }])));
+    session.process_update(announce(family, &[2])).await;
+    let RibUpdate::RoutesReceived {
+        flowspec_withdrawn, ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected a FlowSpec withdrawal");
+    };
+    assert_eq!(
+        flowspec_withdrawn,
+        [FlowSpecKey {
+            afi: Afi::Ipv4,
+            rd: None,
+            rule: family_flowspec_rule(2),
+        }]
+    );
+    session.received_eor_families.insert(family.afi_safi());
+    session.process_update(announce(family, &[2])).await;
+    assert!(matches!(
+        rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+}
+
+#[tokio::test]
+async fn gr_replay_family_block_withdraws_the_unadmitted_key_once() {
+    let family = PrefixLimitFamily::Ipv4Flowspec;
+    let config = family_config(family, 1, MaxPrefixAction::Block);
+    let (mut session, mut rx, _notify, _wire) = notifying_session(config).await;
+    install_family_session(&mut session, family, false);
+    enable_replay(&mut session, family);
+    session.process_update(announce(family, &[1, 2, 2])).await;
+    let RibUpdate::RoutesReceived {
+        flowspec_announced,
+        flowspec_withdrawn,
+        ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected FlowSpec delivery");
+    };
+    assert_eq!(flowspec_announced.len(), 1);
+    assert_eq!(family_usage(&session, family), 1);
+    assert_eq!(
+        flowspec_withdrawn,
+        [FlowSpecKey {
+            afi: Afi::Ipv4,
+            rd: None,
+            rule: family_flowspec_rule(2),
+        }]
+    );
+}
+
+#[tokio::test]
+async fn gr_replay_vpn_path_block_preserves_the_admitted_sibling() {
+    let family = PrefixLimitFamily::L3vpnIpv4;
+    let config = mode_config(MaxPrefixAction::Block);
+    let (mut session, mut rx, _notify, _wire) = notifying_session(config).await;
+    install_family_session(&mut session, family, true);
+    enable_replay(&mut session, family);
+    session.config.peer.paths_limit_receive_max = 1;
+    session
+        .process_update(family_update(family, &[(1, 1), (1, 2)], &[], true))
+        .await;
+    let RibUpdate::VpnRoutesReceived {
+        announced,
+        withdrawn,
+        ..
+    } = rx.try_recv().unwrap()
+    else {
+        panic!("expected VPN delivery");
+    };
+    assert_eq!(announced.len(), 1);
+    let mut key = announced[0].key();
+    assert_eq!(key.path_id, 1);
+    key.path_id = 2;
+    assert_eq!(withdrawn, [key]);
+}
+
+/// Mutant: a family whose withheld keys do not reach its withdrawals keeps the
+/// previous connection's stale path until End-of-RIB.
+#[tokio::test]
+async fn gr_replay_block_withdraws_withheld_keys_of_every_family() {
+    for family in PrefixLimitFamily::ALL {
+        let labeled_or_vpn = matches!(family.afi_safi().1, Safi::MplsVpn | Safi::LabeledUnicast);
+        for path_cap in [false, true] {
+            if path_cap && !labeled_or_vpn {
+                continue;
+            }
+            let config = if path_cap {
+                mode_config(MaxPrefixAction::Block)
+            } else {
+                family_config(family, 1, MaxPrefixAction::Block)
+            };
+            let (mut session, mut rx, _notify, _wire) = notifying_session(config).await;
+            install_family_session(&mut session, family, path_cap);
+            enable_replay(&mut session, family);
+            let update = if path_cap {
+                session.config.peer.paths_limit_receive_max = 1;
+                family_update(family, &[(1, 1), (1, 2)], &[], true)
+            } else {
+                announce(family, &[1, 2])
+            };
+            session.process_update(update).await;
+            let counts = match rx.try_recv().unwrap() {
+                RibUpdate::RoutesReceived {
+                    flowspec_announced,
+                    flowspec_withdrawn,
+                    evpn_announced,
+                    evpn_withdrawn,
+                    ..
+                } => (
+                    flowspec_announced.len() + evpn_announced.len(),
+                    flowspec_withdrawn.len() + evpn_withdrawn.len(),
+                ),
+                RibUpdate::VpnRoutesReceived {
+                    announced,
+                    withdrawn,
+                    ..
+                } => (announced.len(), withdrawn.len()),
+                RibUpdate::LabeledRoutesReceived {
+                    announced,
+                    withdrawn,
+                    ..
+                } => (announced.len(), withdrawn.len()),
+                RibUpdate::RtcRoutesReceived {
+                    announced,
+                    withdrawn,
+                    ..
+                } => (announced.len(), withdrawn.len()),
+                _ => panic!("{family:?}: expected a route delivery"),
+            };
+            assert_eq!(counts, (1, 1), "{family:?} path_cap={path_cap}");
+        }
+    }
+}
+
 /// Mutant: skipping the family admission seam installs the over-limit route
 /// (usage 3, delivered to the RIB); blocking already-accepted identities drops
 /// the attribute change; never ending the episode sends no ROUTE-REFRESH.

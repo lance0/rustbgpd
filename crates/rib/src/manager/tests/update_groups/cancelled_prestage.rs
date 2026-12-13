@@ -151,7 +151,8 @@ async fn abandoned_optional_walk_retires_while_updates_and_a_cold_join_progress(
 
 struct CloseOnSnapshot {
     inner: Arc<dyn crate::update::ExactExportEncoder>,
-    receiver: Mutex<Option<oneshot::Receiver<Result<(), String>>>>,
+    receiver:
+        Mutex<Option<oneshot::Receiver<Result<crate::update::DestinationPreparation, String>>>>,
 }
 
 impl crate::update::ExactExportEncoder for CloseOnSnapshot {
@@ -710,7 +711,10 @@ fn stale_settlement_of_a_superseded_preparation_keeps_the_new_proof() {
         while manager.pending_destination_prestage.is_some() {
             manager.advance_destination_prestage();
         }
-        assert_eq!(prepared.try_recv().unwrap(), Ok(()));
+        assert_eq!(
+            prepared.try_recv().unwrap(),
+            Ok(crate::update::DestinationPreparation::Staged)
+        );
         assert_eq!(manager.prepared_clean_batch, Some(batch));
     }
 }

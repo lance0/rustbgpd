@@ -68,6 +68,18 @@ impl Command {
     }
 }
 
+/// Finish the founder's private table, then the comparison a waiting Prepare
+/// runs on it before it answers.
+pub(super) fn compare_handed_off_destination(manager: &mut RibManager) {
+    while manager.first_group_build.is_some() {
+        manager.advance_first_group_build();
+    }
+    assert!(manager.pending_destination_prestage.is_some());
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+}
+
 fn acknowledge_founders_destination(manager: &mut RibManager, peer: PeerId) {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
@@ -76,10 +88,11 @@ fn acknowledge_founders_destination(manager: &mut RibManager, peer: PeerId) {
         export_policy: None,
         reply,
     });
-    while manager.first_group_build.is_some() {
-        manager.advance_first_group_build();
-    }
-    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    compare_handed_off_destination(manager);
+    assert_eq!(
+        response.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
     assert!(manager.paced_policy_destination.is_some());
     assert_eq!(
         manager.paced_policy_destination,
@@ -674,10 +687,11 @@ async fn queued_distinct_policy_allows_old_policy_update_during_paced_prepare_re
         export_policy: None,
         reply,
     });
-    while manager.first_group_build.is_some() {
-        manager.advance_first_group_build();
-    }
-    assert_eq!(prepared.try_recv().unwrap(), Ok(()));
+    compare_handed_off_destination(&mut manager);
+    assert_eq!(
+        prepared.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
     let held = manager.paced_policy_destination.unwrap();
     assert_eq!(manager.group_ribs[&held].table.len(), ROWS as usize);
     let old = manager.grouped_member_of(members[0]).unwrap();
@@ -739,4 +753,211 @@ async fn queued_distinct_policy_allows_old_policy_update_during_paced_prepare_re
         assert_ne!(manager.grouped_member_of(*peer), Some(old));
     }
     assert_eq!(manager.grouped_member_of(members[2]), Some(old));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Settle {
+    Batch,
+    Discard,
+    Cancel,
+    OtherPolicy,
+    Join,
+}
+
+const HANDED_OFF_BATCH: std::num::NonZeroU64 = std::num::NonZeroU64::new(7).unwrap();
+
+type Prepared = oneshot::Receiver<Result<crate::update::DestinationPreparation, String>>;
+
+/// A permit-all first-member build that has just handed its table to a
+/// waiting Prepare for the first member.
+fn hand_off_founders_table(
+    old: &PolicyChain,
+) -> (
+    RibManager,
+    Vec<PeerId>,
+    Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+    Prepared,
+) {
+    let (mut manager, members, mut receivers) =
+        direct_clean_transition_manager_with_policy(old, 2, 0, None);
+    manager.outbound_row_credit_override = None;
+    distribute_direct_routes(&mut manager, OVERLAP_SOURCE, (0..2050).map(overlap_prefix));
+    for receiver in &mut receivers {
+        while receiver.try_recv().map(delivered).is_ok() {}
+    }
+    manager.first_group_build_min_routes = 1;
+    receivers.push(join_overlap_founder(&mut manager, 1));
+    let (reply, response) = oneshot::channel();
+    manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: Some(HANDED_OFF_BATCH),
+        peer: members[0],
+        export_policy: None,
+        reply,
+    });
+    while manager.first_group_build.is_some() {
+        manager.advance_first_group_build();
+    }
+    (manager, members, receivers, response)
+}
+
+fn replace_exports(
+    manager: &mut RibManager,
+    members: &[PeerId],
+    policy: Option<&PolicyChain>,
+) -> oneshot::Receiver<Result<Vec<PeerId>, crate::update::RibCommandError>> {
+    let (reply, result) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: members
+            .iter()
+            .map(|&peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
+                peer,
+                export_policy: policy.cloned(),
+            })
+            .collect(),
+        reply,
+    });
+    result
+}
+
+impl Settle {
+    fn run(
+        self,
+        manager: &mut RibManager,
+        members: &[PeerId],
+        gid: usize,
+        mut response: Prepared,
+        case: &str,
+    ) {
+        let source = manager.grouped_member_of(members[0]).unwrap();
+        let mut expected = Some(source);
+        match self {
+            Self::Batch => {
+                let mut result = replace_exports(manager, members, None);
+                assert_eq!(result.try_recv().unwrap(), Ok(Vec::new()), "{case}");
+                let receipt = manager.authoritative_transition_receipts.last().unwrap();
+                assert_eq!(receipt.destination_adoptions, 1, "{case}");
+                assert_eq!(receipt.destination_builds, 0, "{case}");
+                expected = Some(gid);
+            }
+            Self::Discard => {
+                manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
+                    prepared_batch: Some(HANDED_OFF_BATCH),
+                    peer: members[0],
+                    export_policy: None,
+                });
+            }
+            Self::Cancel => {
+                drop(response);
+                manager.advance_destination_prestage();
+            }
+            Self::OtherPolicy => {
+                let policy = community_chain(0xfde8_2421);
+                let mut result = replace_exports(manager, members, Some(&policy));
+                assert!(manager.pending_destination_prestage.is_none(), "{case}");
+                assert_eq!(
+                    response.try_recv().unwrap_err(),
+                    oneshot::error::TryRecvError::Closed,
+                    "{case}"
+                );
+                assert!(!manager.group_ribs.contains_key(&gid), "{case}");
+                commit_source_retirement::drain_retirement(manager);
+                let intent = manager.take_first_group_deferred_intent().unwrap();
+                manager.handle_update(intent);
+                while manager.accepted_reload_build() {
+                    manager.advance_first_group_build();
+                }
+                assert_eq!(result.try_recv().unwrap(), Ok(Vec::new()), "{case}");
+                expected = None;
+            }
+            Self::Join => {
+                let (reply, mut result) = oneshot::channel();
+                manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+                    expected_registration: None,
+                    peer: members[1],
+                    export_policy: None,
+                    reply,
+                });
+                result.try_recv().unwrap().unwrap();
+                assert!(response.try_recv().unwrap().is_err(), "{case}");
+                assert_eq!(manager.grouped_member_of(members[1]), Some(gid), "{case}");
+                assert_eq!(manager.group_ribs[&gid].table.len(), 2050, "{case}");
+            }
+        }
+        if expected.is_some() {
+            assert_eq!(manager.grouped_member_of(members[0]), expected, "{case}");
+        }
+    }
+}
+
+/// `Staged` lets the caller switch every session before the RIB commits, so
+/// a handed-off table must first be compared with the source like any other.
+fn assert_handed_off_table_is_compared(blocked: bool, settle: Settle) {
+    let case = format!("blocked={blocked} settle={settle:?}");
+    let (old, answer) = if blocked {
+        (
+            deny_prefixes_chain(&[Prefix::V4(overlap_prefix(3))]),
+            crate::update::DestinationPreparation::InventoryRejected,
+        )
+    } else {
+        (
+            community_chain(OVERLAP_TAG),
+            crate::update::DestinationPreparation::Staged,
+        )
+    };
+    let (mut manager, members, mut receivers, mut response) = hand_off_founders_table(&old);
+    let gid = manager.paced_policy_destination.expect("handed-off table");
+    assert_eq!(manager.group_ribs[&gid].table.len(), 2050, "{case}");
+    assert_eq!(
+        response.try_recv().unwrap_err(),
+        oneshot::error::TryRecvError::Empty,
+        "{case}: no answer before the comparison"
+    );
+    if matches!(settle, Settle::Batch | Settle::Discard) {
+        compare_handed_off_destination(&mut manager);
+        assert_eq!(response.try_recv().unwrap(), Ok(answer), "{case}");
+        assert_eq!(manager.prepared_destination, Some(gid), "{case}");
+        assert_eq!(
+            manager.prepared_clean_batch,
+            Some(HANDED_OFF_BATCH),
+            "{case}"
+        );
+    }
+    settle.run(&mut manager, &members, gid, response, &case);
+
+    commit_source_retirement::drain_retirement(&mut manager);
+    assert!(manager.pending_destination_prestage.is_none(), "{case}");
+    assert!(manager.prestaged_inventory.is_none(), "{case}");
+    assert!(manager.paced_policy_destination.is_none(), "{case}");
+    assert!(manager.prepared_destination.is_none(), "{case}");
+    for group in manager.group_ribs.values() {
+        assert!(group.inventory_log.is_none(), "{case}");
+        assert!(!group.members.is_empty(), "{case}");
+    }
+
+    // The founder still gets its whole table from whoever owns the slot now.
+    for _ in 0..64 {
+        manager.advance_pending_initial_registration();
+        commit_source_retirement::drain_retirement(&mut manager);
+    }
+    let mut rows = 0;
+    while let Ok(update) = receivers[2].try_recv().map(delivered) {
+        rows += update.announce.len();
+    }
+    assert_eq!(rows, 2050, "{case}");
+}
+
+#[test]
+fn handed_off_table_is_compared_before_prepare_answers() {
+    for blocked in [true, false] {
+        for settle in [
+            Settle::Batch,
+            Settle::Discard,
+            Settle::Cancel,
+            Settle::OtherPolicy,
+            Settle::Join,
+        ] {
+            assert_handed_off_table_is_compared(blocked, settle);
+        }
+    }
 }

@@ -500,6 +500,29 @@ impl PeerManager {
             .min();
     }
 
+    /// A dynamic neighbor's due restart is checked against `current_config`,
+    /// which a rollback may replace while a transaction is staged. It waits
+    /// for the commit or restore.
+    fn max_prefix_restart_waits(&self, peer: &PeerKey) -> bool {
+        self.config_snapshot_staged
+            && self
+                .peers
+                .get(peer)
+                .is_some_and(|managed| managed.is_dynamic)
+    }
+
+    /// When the run loop next handles due restarts, without the waiting ones.
+    pub(super) fn max_prefix_restart_wake(&self) -> Option<tokio::time::Instant> {
+        if !self.config_snapshot_staged {
+            return self.next_max_prefix_restart_deadline;
+        }
+        self.max_prefix_latches
+            .iter()
+            .filter(|(peer, _)| !self.max_prefix_restart_waits(peer))
+            .filter_map(|(_, latch)| latch.deadline)
+            .min()
+    }
+
     pub(super) fn install_max_prefix_latch(
         &mut self,
         peer: PeerKey,
@@ -738,6 +761,7 @@ impl PeerManager {
         let mut due: Vec<(PeerKey, u64)> = self
             .max_prefix_latches
             .iter()
+            .filter(|(peer, _)| !self.max_prefix_restart_waits(peer))
             .filter_map(|(peer, latch)| {
                 latch
                     .deadline

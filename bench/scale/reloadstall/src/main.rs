@@ -870,10 +870,8 @@ fn actor_row(window: &ActorWindow, outcome: &str, phase: &PhaseFields) -> String
     )
 }
 
-/// Changed peers the daemon batches as one cohort and applies one at a time
-/// for `RELOADSTALL_EXPORT_PAIRS=G` contiguous quotient/remainder groups:
-/// only the largest group (`ceil(changed / G)`) is batched, and only when it
-/// has at least two peers.
+/// Initial cohort and remainder for `RELOADSTALL_EXPORT_PAIRS=G` contiguous
+/// quotient/remainder groups. Later clean transitions count in the remainder.
 fn export_split(changed: u32, pairs: u32) -> (u32, u32) {
     let cohort = changed.div_ceil(pairs);
     let cohort = if cohort >= 2 { cohort } else { 0 };
