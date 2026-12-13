@@ -451,18 +451,19 @@ impl RibManager {
         (!self.pending_initial_registrations.is_empty()
             && self.initial_member_replays.slot_wait
                 != Some(self.pending_initial_registrations.len()))
-            || self.founder_cleanup_due()
+            || self.founder_cleanup_due(false)
     }
 
     // Completing the last registration returns before the end-of-walk
     // sweep. Give it its own turn, but never poll a busy retirement slot
     // or wake a queue of replay waiters that still claim all their tables.
-    pub(super) fn founder_cleanup_due(&self) -> bool {
+    // A busy walk that passed the whole queue (`walked`) sweeps as well.
+    pub(super) fn founder_cleanup_due(&self, walked: bool) -> bool {
         !self.initial_member_replays.founder_groups.is_empty()
-            && (self.pending_initial_registrations.is_empty()
+            && (walked
+                || self.pending_initial_registrations.is_empty()
                 || self.initial_member_replays.founder_retry)
-            && self.first_group_build.is_none()
-            && !self.optional_destination_retirement_active()
+            && self.first_group_slot_available()
     }
 
     pub(super) fn set_registration_slot_wait(&mut self, waiting: bool) {

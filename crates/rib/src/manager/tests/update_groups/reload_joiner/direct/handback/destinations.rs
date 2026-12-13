@@ -240,6 +240,54 @@ async fn waiting_destination_retires_after_policy_change() {
     exact(&[feeds.pop().unwrap()], &table.wire(OLD, None), &[peer]);
 }
 
+/// An optional preparation owns its table and the one retirement slot. An
+/// unclaimed table waits for it, and is not retired while it is that table.
+#[tokio::test(start_paused = true)]
+async fn an_unclaimed_destination_waits_for_an_optional_preparation() {
+    for same in [true, false] {
+        let (mut m, mut feeds, table, waiting, gid) = waiting_destination(1);
+        m.handle_update(RibUpdate::SetPeerSessionExportPolicy {
+            peer: waiting.peer,
+            session_id: 0,
+            export_policy: Some(table.policies[0].clone()),
+        });
+        let mover = feeds[0].peer;
+        feeds.push(waiting);
+        let target = if same {
+            table.policies[1].clone()
+        } else {
+            community_chain(77)
+        };
+        let (reply, mut prepared) = oneshot::channel();
+        m.begin_destination_prestage(mover, Some(&target), reply);
+        assert_eq!(m.prestaging_destination(gid), same);
+        // The actor alternates registration with the preparation's pages.
+        for turn in 0..512 {
+            feeds.iter_mut().for_each(Feed::read);
+            if turn % 2 == 0 && m.registration_runnable() {
+                m.advance_pending_initial_registration();
+            } else if m.pending_destination_prestage.is_some() {
+                m.advance_destination_prestage();
+            }
+            assert!(!m.optional_destination_retirement_active());
+        }
+        prepared.try_recv().unwrap().expect("prepared");
+        let destination = m.prepared_destination.expect("owns its table");
+        assert_eq!(destination == gid, same);
+        assert!(m.group_ribs.contains_key(&destination));
+        assert!(m.group_ribs.contains_key(&gid));
+        assert!(!m.registration_runnable(), "polls a busy slot");
+        m.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
+            peer: mover,
+            export_policy: Some(target),
+            prepared_batch: None,
+        });
+        drain_destinations(&mut m, &mut feeds);
+        assert!(m.group_ribs.values().all(|group| !group.members.is_empty()));
+        assert!(!m.registration_runnable());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_waiting_founders_published_table_survives_an_unrelated_refusal() {
     use crate::manager::peer_lifecycle::MAX_JOIN_COHORT;
