@@ -2739,6 +2739,31 @@ const SESSION_SWEEP_SITES: &[(&str, usize, &str)] = &[
         "each deleted peer's pending-then-primary stop chain",
     ),
     (
+        "lifecycle.rs::start_enabled_peer",
+        1,
+        "enable: Start admission on the existing primary, 500 ms",
+    ),
+    (
+        "lifecycle.rs::disable_peer",
+        1,
+        "disable: Stop admission after candidate retirement, 500 ms",
+    ),
+    (
+        "lifecycle.rs::reset_peer",
+        1,
+        "administrative reset admission after candidate retirement, 500 ms",
+    ),
+    (
+        "lifecycle.rs::soft_reset_in_reporting_delivery",
+        1,
+        "SoftResetTarget::send, 500 ms per family, including the on-wire reply",
+    ),
+    (
+        "policy.rs::apply_runtime_policies_for_peer_key",
+        2,
+        "individual import and export installs, each 500 ms for admission and acknowledgement",
+    ),
+    (
         "lifecycle.rs::set_graceful_shutdown",
         1,
         "the graceful-shutdown toggles of every targeted peer",
@@ -2801,63 +2826,65 @@ fn session_sweep_call_sites_are_listed() {
     );
 }
 
-/// A session wait that existed before this inventory and has not been
-/// classified as an owned future or a bounded direct wait. Its count is
-/// pinned, so another bare wait in the same function still fails the guard.
-const PREDATES_SESSION_INVENTORY: &str = "predates the session-wait inventory; not yet classified as an owned future or a bounded \
-     direct wait";
-
 /// Functions with more session-command calls than wait-helper calls, the
-/// number left over, and why each is not an unserved actor wait. While the
+/// number left over, and the enclosing wait or direct bound. While the
 /// actor awaits a session command bare it serves no readiness query, and a
 /// session that is slow to answer costs the whole command deadline.
 const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "dampening_control.rs::disable_dampening_capacity",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "direct abort and join of the pending candidate, not a command: cancellation \
+         completes at the next suspension, with no wall-clock bound",
     ),
     (
         "inbound.rs::spawn_pending_inbound",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "direct Start admission to the new candidate's empty queue, bounded by 500 ms",
     ),
-    ("inbound.rs::handle_inbound", 1, PREDATES_SESSION_INVENTORY),
+    (
+        "inbound.rs::handle_inbound",
+        1,
+        "direct 100 ms primary state query to decide whether to accept or contest an inbound",
+    ),
     (
         "inbound.rs::resolve_by_primary_state",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "resolve_collision directly queries the primary after the candidate's OPEN, 100 ms",
     ),
     (
         "inbound.rs::claim_pending_inbound",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "direct promotion claim after candidate sync, 500 ms including acknowledgement",
     ),
     // Two alternative conditional retirements; one runs per call.
     (
         "inbound.rs::retire_primary_for_promotion",
         2,
-        PREDATES_SESSION_INVENTORY,
+        "direct collision dump or graceful-restart close: 500 ms to withdraw an unclaimed \
+         command; a claimed command replies in the claiming turn",
     ),
     (
         "inbound.rs::sync_promotion_candidate",
         4,
-        PREDATES_SESSION_INVENTORY,
+        "direct before claim: import, export, graceful shutdown, runtime config in order, \
+         each 500 ms including reply (2 s total)",
     ),
     (
         "inbound.rs::activate_promoted_max_prefix_metrics",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "finish_inbound_promotion directly waits for metric activation after retirement, 500 ms",
     ),
     (
         "inbound.rs::replace_with_inbound",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "direct StartInbound admission to the new primary's empty queue, bounded by 500 ms",
     ),
     (
         "lifecycle.rs::send_max_prefix_start_before",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "handle_due_max_prefix_restarts joins all Start sends under await_with_readiness \
+         with one shared 500 ms deadline",
     ),
     (
         "lifecycle.rs::stop_and_shutdown_handle_until",
@@ -2869,12 +2896,12 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "lifecycle.rs::provision_new_peer_session",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "direct Start admission to a newly provisioned peer's empty queue, bounded by 500 ms",
     ),
     (
         "lifecycle.rs::sync_owned_session_metrics",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "a configured or dynamic add directly awaits metric activation, 500 ms including reply",
     ),
     (
         "lifecycle.rs::shutdown_handle_until_owned",
@@ -2885,22 +2912,26 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "lifecycle.rs::hot_update_peer_in_place",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "direct runtime-knob install after any policy step, 500 ms including reply",
     ),
-    (
-        "lifecycle.rs::start_enabled_peer",
-        1,
-        PREDATES_SESSION_INVENTORY,
-    ),
-    ("lifecycle.rs::disable_peer", 1, PREDATES_SESSION_INVENTORY),
-    ("lifecycle.rs::reset_peer", 1, PREDATES_SESSION_INVENTORY),
     (
         "lifecycle.rs::request_outbound_refresh",
         1,
         "not a session: starts the detached outbound refresher",
     ),
-    ("lifecycle.rs::send", 1, PREDATES_SESSION_INVENTORY),
-    ("mod.rs::dispatch_command", 3, PREDATES_SESSION_INVENTORY),
+    (
+        "lifecycle.rs::send",
+        1,
+        "owned SoftResetTarget: soft_reset_in_reporting_delivery uses await_session_sweep, \
+         policy retry and validation fan-out use readiness waits; 500 ms per family or \
+         the caller's shorter remaining budget",
+    ),
+    (
+        "mod.rs::dispatch_command",
+        3,
+        "direct ExplainImportPolicy or ListRejectedRoutes query, 500 ms including reply; \
+         shutdown is the unnumbered discovery actor, not a peer command",
+    ),
     (
         "notifications.rs::wait",
         2,
@@ -2923,12 +2954,8 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "policy.rs::try_apply_export_only_policy_cohort",
         3,
-        PREDATES_SESSION_INVENTORY,
-    ),
-    (
-        "policy.rs::apply_runtime_policies_for_peer_key",
-        2,
-        PREDATES_SESSION_INVENTORY,
+        "owned installs and restores: hot_apply_session_policy uses await_with_readiness_budget \
+         with 500 ms of actor attention per operation",
     ),
     (
         "retained_dynamic.rs::check_due_retained_dynamic",
@@ -2940,58 +2967,64 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
     (
         "rotation.rs::apply_to_session",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "apply_tcp_ao_add_only directly visits sessions serially, 500 ms send + 500 ms reply each",
     ),
     (
         "rotation.rs::preflight_session",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "preflight_tcp_ao_add_only directly visits sessions serially, 500 ms send + 500 ms reply each",
     ),
     (
         "rotation.rs::preflight_selection_session",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "preflight_tcp_ao_selection directly joins the cohort, 500 ms send + 500 ms reply",
     ),
     (
         "rotation.rs::apply_selection_session",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "apply_tcp_ao_selection directly joins the apply phase, 500 ms send + 500 ms reply",
     ),
     (
         "rotation.rs::observe_selection_session",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "apply_tcp_ao_selection directly joins observations, 500 ms send + 500 ms reply",
     ),
     (
         "rotation.rs::commit_selection_session",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "apply_tcp_ao_selection directly joins commits, 500 ms send + 500 ms reply",
     ),
     (
         "rotation.rs::preflight_delete_session",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "preflight_tcp_ao_delete directly joins the cohort, 500 ms send + 500 ms reply",
     ),
     (
         "rotation.rs::apply_delete_session",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "apply_tcp_ao_delete directly joins deletes, 500 ms send + 500 ms reply",
     ),
     (
         "snapshot.rs::collect_session_states",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "list_peers and the BMP tick join concurrent state queries with one 100 ms deadline",
     ),
     (
         "snapshot.rs::query_warm_checkpoint_capture",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "shutdown capture joins concurrent tasks directly, 100 ms per task from its start; \
+         answer_warm_checkpoint_capture cancels the whole capture on caller drop",
     ),
-    ("snapshot.rs::get_peer_info", 1, PREDATES_SESSION_INVENTORY),
+    (
+        "snapshot.rs::get_peer_info",
+        1,
+        "GetPeerState directly queries one session, 100 ms for admission and reply",
+    ),
     (
         "snapshot.rs::detach_list_peers",
         1,
-        PREDATES_SESSION_INVENTORY,
+        "immediate try_reserve_owned and permit send; complete_detached_list_peers waits \
+         off the actor under the snapshot's shared 100 ms deadline",
     ),
     (
         "unnumbered.rs::wait",
@@ -3098,7 +3131,7 @@ fn bare_session_wait_fns(file: &str, source: &str, commands: &[String]) -> BTree
 
 /// A session command awaited outside `await_session_sweep` (or another wait
 /// helper) must be listed in `BARE_SESSION_WAIT_FNS` with its count and the
-/// reason it is not an unserved actor wait. Stale entries fail too.
+/// enclosing wait or direct bound. Stale entries fail too.
 #[test]
 fn bare_session_waits_are_listed_with_a_reason() {
     let commands = session_command_names();
@@ -3114,7 +3147,7 @@ fn bare_session_waits_are_listed_with_a_reason() {
         found, listed,
         "a peer-manager function awaits a session command without serving readiness (left: \
          found in the source, right: BARE_SESSION_WAIT_FNS); run the wait under \
-         await_session_sweep, or list it with the reason it cannot hold the actor"
+         await_session_sweep, or list it with its caller and bound"
     );
 }
 
