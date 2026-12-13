@@ -845,12 +845,7 @@ impl RibManager {
             .is_some_and(super::selection_deferral::SelectionDeferral::may_hold)
         {
             Some(PacedFallbackCause::SelectionRelease)
-        } else if self.outbound_limit_configured() {
-            Some(PacedFallbackCause::PrefixLimit)
-        } else if !rib.only_unicast_retirement()
-            || self.conditional_advertisements.any_defined()
-            || self.flowspec_validation_enabled()
-        {
+        } else if !rib.only_unicast_retirement() {
             Some(PacedFallbackCause::IneligibleShape)
         } else {
             None
@@ -908,8 +903,9 @@ impl RibManager {
             crate::manager::helpers::FLOWSPEC_FAMILIES,
             flowspec,
         );
-        // These jobs observe selection across prefixes. Retain their atomic
-        // teardown ordering while the ordinary unicast path selects by page.
+        // A selection hold or a non-unicast table still needs the atomic
+        // teardown; unicast selection, limits, conditional advertisement and
+        // FlowSpec validation select and deliver by page.
         let input_refused = if pace_departure
             && rib.needs_paged_unicast_retirement(super::ROUTES_RECEIVED_CHUNK_SIZE)
         {

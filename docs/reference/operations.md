@@ -2365,15 +2365,14 @@ members without a build does not count. A paged build that starts and
 then stops early counts its cancellation cause instead.
 
 For `source_departure`, a non-GR source with more than 1,024 physical unicast
-slots normally retires its input in pages. `slot_busy` means another
-departure owns the cursor. `selection_release` means selection deferral may
-hold a family, and `prefix_limit` means an outbound prefix limit is
-configured. `ineligible_shape` covers other route families (including
-retained EVPN, VPN or labeled storage), configured conditional advertisements,
-or enabled FlowSpec validation. These causes count synchronous input
-selection. Receiver delivery can still run in pages. If the detached input
-was refused, its subsequent receiver delivery adds no second departure
-count. Deletion, failover, session replacement, GR entry and stale-route expiry count
+slots retires its input in pages, including when an outbound prefix limit is
+configured, a conditional advertisement is defined, or RFC 9117 FlowSpec
+validation is enabled. `slot_busy` means another departure owns the cursor.
+`selection_release` means selection deferral may hold a family.
+`ineligible_shape` covers other route families (including retained EVPN, VPN
+or labeled storage). These causes count synchronous input selection. If the
+detached input was refused, its subsequent receiver delivery adds no second
+departure count. Deletion, failover, session replacement, GR entry and stale-route expiry count
 `ineligible_shape` when they synchronously remove routes. GR-to-LLGR
 promotion that retains every route and cleanup of an empty peer add zero.
 

@@ -401,7 +401,7 @@ async fn gr_terminal_purge_counts_the_refusal_that_keeps_it_synchronous() {
     m.handle_update(down(SOURCE));
     drain_source_departure(&mut m);
     assert!(m.ribs.is_empty(), "the retained purge is terminal");
-    assert_paced_fallbacks(&m.metrics, &[("source_departure", "prefix_limit", 1.0)]);
+    assert_paced_fallbacks(&m.metrics, &[]);
 }
 
 /// A registered session keeps the existing GR teardown: its own `PeerDown`
