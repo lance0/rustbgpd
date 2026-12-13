@@ -1481,8 +1481,13 @@ pub(crate) async fn apply_remote_self(
             fdb_request.write_neighbour(FdbWrite::Replace, msg).await
         }
         SelfLegAction::Delete(from) => {
-            let mut msg =
-                build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni, false);
+            let mut msg = build_remove_fdb_message(
+                target.ifindex,
+                mac,
+                vlan,
+                target.source_vni,
+                NeighbourFlags::Own,
+            );
             // A group row is deleted by MAC. The read above confirmed its group.
             if let SelfTarget::Vtep(dst) = from {
                 msg.attributes
@@ -1584,14 +1589,29 @@ async fn remove_remote_fdb(
             return Ok(());
         }
     }
-    let msg = build_remove_fdb_message(
-        target.ifindex,
-        mac,
-        vlan,
-        target.source_vni,
-        row.is_none_or(|row| row.flags.master),
-    );
+    let Some(row) = row else {
+        // Neither leg is present: the row is already gone.
+        return Ok(());
+    };
+    let Some(flags) = remove_fdb_flags(row) else {
+        return Ok(());
+    };
+    let msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni, flags);
     fdb_request.write_neighbour(FdbWrite::Delete, msg).await
+}
+
+/// Flags for the legs a live row actually has. A bridge-only leftover
+/// names only the bridge leg; naming SELF too would delete the bridge row
+/// and then fail on the absent VXLAN row.
+fn remove_fdb_flags(row: &KernelFdbEntry) -> Option<NeighbourFlags> {
+    let mut flags = NeighbourFlags::empty();
+    if row.flags.self_flag {
+        flags |= NeighbourFlags::Own;
+    }
+    if row.flags.master {
+        flags |= NeighbourFlags::Controller;
+    }
+    (!flags.is_empty()).then_some(flags)
 }
 
 /// Build the `RTM_DELNEIGH` message for the row [`build_remote_fdb_message`]
@@ -1603,16 +1623,13 @@ fn build_remove_fdb_message(
     mac: MacAddress,
     vlan: Option<u16>,
     source_vni: Option<EvpnInstanceId>,
-    master: bool,
+    flags: NeighbourFlags,
 ) -> NeighbourMessage {
     let mut msg = NeighbourMessage::default();
     msg.header.family = AddressFamily::Bridge;
     msg.header.ifindex = vxlan_ifindex;
     msg.header.kind = RouteType::Unspec;
-    msg.header.flags = NeighbourFlags::Own;
-    if master {
-        msg.header.flags |= NeighbourFlags::Controller;
-    }
+    msg.header.flags = flags;
     msg.attributes
         .push(NeighbourAttribute::LinkLayerAddress(mac.octets().to_vec()));
     if let Some(vlan) = vlan {
@@ -1662,13 +1679,10 @@ pub(crate) async fn reap_remote_fdb(
     } else {
         None
     };
-    let mut msg = build_remove_fdb_message(
-        target.ifindex,
-        mac,
-        vlan,
-        source_vni,
-        dst.is_none() || row.flags.master,
-    );
+    let Some(flags) = remove_fdb_flags(row) else {
+        return Ok(ReapOutcome::Replaced);
+    };
+    let mut msg = build_remove_fdb_message(target.ifindex, mac, vlan, source_vni, flags);
     if let Some(dst) = dst {
         msg.attributes
             .push(NeighbourAttribute::Destination(match dst {
@@ -3506,6 +3520,36 @@ mod tests {
         );
         assert!(report2.failed.is_empty(), "{:?}", report2.failed);
         count
+    }
+
+    /// A delete names only the legs the live row has.
+    #[test]
+    fn remove_flags_follow_the_legs_present() {
+        let row = |self_flag: bool, master: bool| crate::snapshot::KernelFdbEntry {
+            mac: MacAddress::new([0x02, 0, 0, 0, 0, 1]),
+            vlan: Some(10),
+            dst: self_flag.then(|| "10.0.0.2".parse().unwrap()),
+            nh_id: None,
+            protocol: None,
+            flags: crate::snapshot::KernelFdbFlags {
+                master,
+                self_flag,
+                ..Default::default()
+            },
+        };
+        assert_eq!(
+            remove_fdb_flags(&row(true, true)),
+            Some(NeighbourFlags::Own | NeighbourFlags::Controller)
+        );
+        assert_eq!(
+            remove_fdb_flags(&row(true, false)),
+            Some(NeighbourFlags::Own)
+        );
+        assert_eq!(
+            remove_fdb_flags(&row(false, true)),
+            Some(NeighbourFlags::Controller)
+        );
+        assert_eq!(remove_fdb_flags(&row(false, false)), None);
     }
 
     /// One withdrawal reads its bridge key and VXLAN self leg once each;
