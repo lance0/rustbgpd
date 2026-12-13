@@ -1307,6 +1307,11 @@ Use `N_PEERS=20 TOTAL_PREFIXES=11440 CHANGED_PEERS=16` for preparation, and
 pass `20 11440 5720 16 0 4` to the checker. This mode supports an equal family
 split and permit-set-preserving export changes. It owns the stage and final
 evidence hooks; do not supply other commands for those hooks.
+The watcher waits for stage requests and final evidence while the harness
+is alive. The matrix caps the whole membership run at 900 seconds plus
+`CONTROL_SECS` plus `RELOADS × (600 + RELOADSTALL_CYCLE_QUIESCE_SECS)`
+seconds (default quiesce: 20 seconds). This does not extend the join or
+evidence acknowledgement deadlines.
 
 The matrix retains its host mutex, two quiet-host samples, per-family exact
 wire inventories, continuous churn overlap, zero-failure health/RIB probes,
