@@ -150,6 +150,38 @@ async fn assert_abandoned_session_silent(queued_up: bool) {
 }
 
 #[tokio::test]
+async fn abandoned_session_cannot_complete_replay_before_eviction() {
+    let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);
+    let up = peer_up();
+    let BmpEvent::PeerUp { epoch, .. } = &up else {
+        unreachable!()
+    };
+    manager.handle_event(&up).await;
+    let (replay, enrolled) = BmpReplay::new(Duration::from_secs(5));
+    begin(&mut manager, &replay).await;
+    assert!(enrolled.await.unwrap());
+    assert!(reset(&mut manager, &replay).await);
+    for kind in [3, 2, 3] {
+        assert_eq!(receivers[0].try_recv().unwrap()[5], kind);
+    }
+
+    // The completion beats the eviction wake, just like the queued route.
+    epoch.abandon();
+    manager
+        .handle_event(&BmpEvent::RouteMonitoring {
+            peer_info: outbound_info(),
+            update_pdu: Bytes::from_static(&[0xAA; 23]),
+        })
+        .await;
+    assert!(replay.is_valid());
+    complete(&mut manager, &replay).await;
+    assert_eq!(
+        receivers[0].try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+}
+
+#[tokio::test]
 async fn explicit_replay_cannot_reset_a_replaced_or_ended_session() {
     for replacement in [false, true] {
         let (mut manager, mut receivers) = manager(&[(outbound_filter(), BmpVersion::V3)]);

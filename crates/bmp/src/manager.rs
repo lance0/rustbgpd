@@ -786,7 +786,7 @@ impl BmpManager {
                     .outbound_replays
                     .remove(&peer)
                     .expect("matched replay exists");
-                if !replay.is_valid() {
+                if !replay.is_valid() || !self.has_live_peer(peer) {
                     return;
                 }
                 let eligible: Vec<_> = enrolled
@@ -796,7 +796,7 @@ impl BmpManager {
                     })
                     .collect();
                 for pdu in end_of_rib {
-                    if !replay.is_valid() {
+                    if !replay.is_valid() || !self.has_live_peer(peer) {
                         return;
                     }
                     self.fan_out_filtered(
