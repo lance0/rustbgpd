@@ -1020,21 +1020,23 @@ impl PeerManager {
         }
         for (prior, latch) in applied.hot_priors.into_iter().rev() {
             let peer = PeerKey::new(prior.address, prior.interface.clone());
+            let step_reads = Self::unwind_read_admission(
+                &failures,
+                "a failed earlier restoration can leave neighbor state inconsistent",
+            );
             match self
                 .hot_update_peer_in_place(
                     prior,
                     rustbgpd_transport::ImportPolicyInstall::Restore,
                     false,
                     &mut applied.hot_window,
+                    step_reads,
                 )
                 .await
             {
                 Ok(()) => {
                     self.restore_max_prefix_latch(&peer, latch);
-                    if failures.is_empty() {
-                        self.drain_operator_queries(OperatorReadAdmission::Served)
-                            .await;
-                    }
+                    self.drain_operator_queries(step_reads).await;
                 }
                 Err(error) => failures.push(format!("restore hot update {peer}: {error}")),
             }
