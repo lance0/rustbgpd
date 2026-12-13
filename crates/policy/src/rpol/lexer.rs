@@ -30,8 +30,10 @@ use super::diag::{Diagnostic, DiagnosticCode, MAX_DIAGNOSTICS, Span};
 #[logos(skip(r"#[^\n]*", allow_greedy = true))]
 pub enum Tok {
     // ── literals (order/priority matters — see module docs) ────────
-    /// `RT:65001:100`, `RO:192.0.2.1:5` — extended-community literal.
+    /// Extended-community literals. Only the complete colon forms take
+    /// precedence over identifiers, so `LB` and `COLOR` remain names.
     #[regex(r"(RT|RO):([0-9]+|[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+):[0-9]+")]
+    #[regex(r"LB:[0-9]+:[0-9]+|COLOR:[0-9]+|0x[0-9a-fA-F]+")]
     ExtCommunityLit,
     /// `65000:*:*` — exact global-admin large-community removal wildcard.
     #[regex(r"[0-9]+:\*:\*")]
