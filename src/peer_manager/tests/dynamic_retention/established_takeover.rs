@@ -1139,6 +1139,221 @@ async fn pending_reconnect() -> PendingReconnect {
     }
 }
 
+/// Read our OPEN but leave the peer's OPEN outstanding.
+async fn read_first_open(client: &mut TcpStream) {
+    let mut buf = BytesMut::new();
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), read_bgp_message(client, &mut buf))
+            .await
+            .expect("session sends OPEN"),
+        Message::Open(_)
+    ));
+}
+
+#[tokio::test]
+async fn pre_open_close_releases_one_slot_without_refunding_the_accept() {
+    let (mut mgr, _rib_tx, metrics, rib_task) = manager_sharing_metrics_with_rib();
+    mgr.dynamic_neighbor_limit = 1;
+    mgr.inbound_admission = crate::peer_manager::admission::InboundAdmission::from_config(
+        &crate::config::InboundAdmissionConfig {
+            enabled: true,
+            rate_per_minute: 1,
+            burst: 2,
+            ..crate::config::InboundAdmissionConfig::default()
+        },
+    );
+    for _ in 0..2 {
+        let mut client = accept(&mut mgr).await;
+        read_first_open(&mut client).await;
+        assert_eq!(mgr.dynamic_peer_count, 1);
+        drop(client);
+        let end = next_notice(&mut mgr, |n| {
+            matches!(n, SessionNotification::BackToIdle { .. })
+        })
+        .await;
+        // Delay the manager: the session itself must not schedule a dial.
+        let state = mgr.peers[&key(MEMBER)]
+            .handle()
+            .query_state()
+            .await
+            .unwrap();
+        assert_eq!(state.fsm_state, SessionState::Idle);
+        assert_eq!(state.reconnect_in_secs, 0);
+        mgr.handle_session_notification(end).await;
+        assert!(mgr.peers.is_empty() && mgr.retained_dynamic.is_empty());
+        assert_eq!(mgr.dynamic_peer_count, 0);
+        assert_eq!(
+            gauge_value(&metrics, "bgp_dynamic_neighbor_slots_used"),
+            Some(0.0)
+        );
+    }
+    let mut over = accept_at(&mut mgr, MEMBER).await;
+    assert_eq!(read_to_close(&mut over).await.len(), 0);
+    assert_eq!(inbound_drop_metric(&metrics, "rate_limited"), Some(1.0));
+    assert_eq!(mgr.dynamic_peer_count, 0);
+    rib_task.abort();
+}
+
+#[tokio::test]
+async fn pre_open_close_of_a_retained_reconnect_keeps_the_original_deadline() {
+    let (mut mgr, rib_tx, rib_task) = manager_with_rib();
+    let peer = retained_member(&mut mgr, &rib_tx, THEIRS).await;
+    let before = retention(&rib_tx, peer).await;
+    let mut client = accept(&mut mgr).await;
+    read_first_open(&mut client).await;
+    drop_until_idle(&mut mgr, client).await;
+    settle(&mut mgr).await;
+    assert_eq!(mgr.dynamic_peer_count, 1);
+    let after = retention(&rib_tx, peer).await;
+    assert_eq!(after.stale_routes, 3);
+    assert_eq!(after.next_deadline, before.next_deadline);
+    assert_eq!(mgr.next_retained_dynamic_check(), before.next_deadline);
+
+    tokio::time::pause();
+    tokio::time::sleep_until(before.next_deadline.unwrap() + Duration::from_secs(1)).await;
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 0);
+    settle(&mut mgr).await;
+    assert!(mgr.retained_dynamic.is_empty());
+    assert_eq!(mgr.dynamic_peer_count, 0);
+    rib_task.abort();
+}
+
+async fn candidate_loss_at_promotion(close_first: bool) {
+    let PendingReconnect {
+        mut mgr,
+        rib_tx,
+        rib_task,
+        old,
+        old_id,
+        mut new,
+        candidate,
+        peer,
+    } = pending_reconnect().await;
+    read_first_open(&mut new).await;
+    drop(old);
+    let end = next_notice(&mut mgr, |n| {
+        matches!(n, SessionNotification::BackToIdle { session_id, .. } if *session_id == old_id)
+    }).await;
+    let (_, before) = until_retention(&rib_tx, peer, |_, ret| ret.stale_routes == 1).await;
+    if close_first {
+        drop(new);
+        let pending = mgr.peers[&key(MEMBER)].pending_inbound.as_ref().unwrap();
+        let registration = pending.handle.rib_registration_state();
+        wait_for_tcp_loss(&pending.handle).await;
+        // Hold the notice back: the claim itself must reject a connection
+        // lost after the manager's last notification drain.
+        let late = mgr.session_notify_rx.try_recv();
+        mgr.handle_session_notification(end).await;
+        assert!(!registration.promotion_committed());
+        mgr.handle_session_notification(late.unwrap()).await;
+    } else {
+        mgr.handle_session_notification(end).await;
+        assert_eq!(mgr.peers[&key(MEMBER)].session_id(), candidate);
+        drop_until_idle(&mut mgr, new).await;
+    }
+    assert!(mgr.peers.is_empty());
+    settle(&mut mgr).await;
+    let after = retention(&rib_tx, peer).await;
+    assert_eq!(after.stale_routes, 1);
+    assert_eq!(after.next_deadline, before.next_deadline);
+    assert_eq!(mgr.next_retained_dynamic_check(), before.next_deadline);
+    assert_eq!(mgr.dynamic_peer_count, 1);
+    let deadline = before.next_deadline.unwrap();
+    let last = mgr.retained_dynamic[&key(MEMBER)]
+        .ours_until
+        .unwrap_or(deadline)
+        .max(deadline);
+    tokio::time::pause();
+    tokio::time::sleep_until(last + Duration::from_secs(1)).await;
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 0);
+    settle(&mut mgr).await;
+    assert_eq!(mgr.dynamic_peer_count, 0);
+    rib_task.abort();
+}
+
+#[tokio::test]
+async fn pre_open_close_before_promotion_refuses_the_claim() {
+    Box::pin(candidate_loss_at_promotion(true)).await;
+}
+
+#[tokio::test]
+async fn pre_open_close_after_promotion_returns_to_retention() {
+    Box::pin(candidate_loss_at_promotion(false)).await;
+}
+
+#[tokio::test]
+async fn pre_open_hold_expiry_releases_the_dynamic_slot_without_a_dial() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    let mut client = accept(&mut mgr).await;
+    read_first_open(&mut client).await;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_secs(241)).await;
+    let end = next_notice(&mut mgr, |n| {
+        matches!(n, SessionNotification::BackToIdle { .. })
+    })
+    .await;
+    let state = mgr.peers[&key(MEMBER)]
+        .handle()
+        .query_state()
+        .await
+        .unwrap();
+    assert_eq!(state.reconnect_in_secs, 0);
+    mgr.handle_session_notification(end).await;
+    assert_eq!(mgr.dynamic_peer_count, 0);
+    rib_task.abort();
+}
+
+#[tokio::test]
+async fn pre_open_close_reopens_the_candidate_slot_but_static_primary_retries() {
+    let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
+    // Start the configured peer on a real accepted socket, without dialing.
+    mgr.add_peer_with_admin_state(make_config(MEMBER, MEMBER_ASN), false, false)
+        .await
+        .unwrap();
+    mgr.peers.get_mut(&key(MEMBER)).unwrap().enabled = true;
+    let mut primary = accept_at(&mut mgr, MEMBER).await;
+    read_first_open(&mut primary).await;
+    let id = mgr.peers[&key(MEMBER)].session_id();
+    let mut candidate = accept_at(&mut mgr, MEMBER).await;
+    read_first_open(&mut candidate).await;
+    let pending = mgr.peers[&key(MEMBER)].pending_inbound.as_ref().unwrap();
+    let first = pending.session_id;
+    drop(candidate);
+    wait_for_tcp_loss(&pending.handle).await;
+    while let Ok(notice) = mgr.session_notify_rx.try_recv() {
+        mgr.handle_session_notification(notice).await;
+    }
+    let mut retry = accept_at(&mut mgr, MEMBER).await;
+    let owner = &mgr.peers[&key(MEMBER)];
+    let next = owner.pending_inbound.as_ref().unwrap().session_id;
+    assert_ne!(next, first);
+    assert_eq!(owner.session_id(), id);
+    read_first_open(&mut retry).await;
+    drop(retry);
+    wait_back_to_idle(&mut mgr, next).await;
+    drop(primary);
+    assert_eq!(
+        wait_for_tcp_loss(mgr.peers[&key(MEMBER)].handle()).await,
+        SessionState::Active
+    );
+    assert_eq!(mgr.dynamic_peer_count, 0);
+    rib_task.abort();
+}
+
+async fn wait_for_tcp_loss(handle: &PeerHandle) -> SessionState {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let state = handle.query_state().await.unwrap().fsm_state;
+            if state != SessionState::OpenSent {
+                return state;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the session processes the close")
+}
+
 /// Take notices off the channel, unhandled, up to the one `wanted` names.
 async fn next_notice(
     mgr: &mut PeerManager,

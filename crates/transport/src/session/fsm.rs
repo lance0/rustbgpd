@@ -1397,6 +1397,22 @@ impl PeerSession {
                         return follow_up;
                     }
 
+                    // RFC 4271 sends OpenSent to Active on TCP loss. A dynamic
+                    // member or an unclaimed collision candidate owns only this
+                    // socket. Stop in the same turn to cancel ConnectRetry and
+                    // publish BackToIdle before a claim can succeed. A claimed
+                    // static candidate inherits the primary's retry duty.
+                    if old == SessionState::OpenSent
+                        && matches!(new, SessionState::Active | SessionState::Idle)
+                        && (self.config.accepted_dynamic_range.is_some()
+                            || matches!(self.collision_hold, CollisionHold::Armed))
+                    {
+                        self.stop_requested = true;
+                        if new == SessionState::Active {
+                            follow_up.push(Event::ManualStop { reason: None });
+                        }
+                    }
+
                     // Auto-restart: when the FSM falls back to Idle after
                     // a connection failure (not operator-initiated), start
                     // a deferred reconnect timer. This avoids a hot loop
