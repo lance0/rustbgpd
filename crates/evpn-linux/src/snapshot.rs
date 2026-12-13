@@ -691,6 +691,24 @@ impl KernelFdbEntry {
             .or(self.dst.map(SelfTarget::Vtep))
     }
 
+    /// Whether this row is the one a withdrawal expected at `dst` or
+    /// `nh_id`. A destination caller never owns a nexthop-group row, and a
+    /// group caller never owns a destination row; a row with neither is a
+    /// bridge-only leftover.
+    #[must_use]
+    pub(crate) fn matches_removal(&self, dst: Option<IpAddr>, nh_id: Option<u32>) -> bool {
+        match (dst, nh_id) {
+            (Some(want), None) => {
+                self.nh_id.is_none() && self.dst.is_none_or(|found| found == want)
+            }
+            (None, Some(want)) => {
+                self.dst.is_none() && self.nh_id.is_none_or(|found| found == want)
+            }
+            (None, None) => self.dst.is_none() && self.nh_id.is_none(),
+            (Some(_), Some(_)) => false,
+        }
+    }
+
     /// `true` when this row forwards through something other than
     /// `nh_id` (`None` is a plain row). A lone bridge-master leg names
     /// nothing and never differs.
