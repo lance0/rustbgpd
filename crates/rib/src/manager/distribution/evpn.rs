@@ -316,8 +316,8 @@ impl RibManager {
     /// Selection semantics match `stage_flowspec_rules`: for each key, if the
     /// `LocRib` has a best route, decide whether to advertise it to this peer
     /// based on RFC 4456 iBGP split-horizon and export policy. Reflection
-    /// uses the same `should_suppress_ibgp_inner` helper with a synthetic
-    /// placeholder `Route` carrying the EVPN route's peer metadata.
+    /// uses the same `should_suppress_ibgp_inner` helper with the EVPN
+    /// route's peer and origin type.
     ///
     /// Policy sees the actual IP prefix for Type 5 and `None` for Types 1–4;
     /// RT / community matching uses the existing `RouteContext` fields.
@@ -616,8 +616,8 @@ impl RibManager {
                 || "destination differs from route source".to_string(),
             );
 
-            // Split-horizon / RR suppression check via a synthetic Route that
-            // carries only the fields should_suppress_ibgp_inner reads.
+            // Split-horizon / RR suppression reads only the route's source
+            // and origin type.
             if should_suppress_ibgp_inner(
                 best.peer,
                 best.origin_type,

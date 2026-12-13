@@ -585,8 +585,8 @@ impl RibManager {
         ) {
             return Some("llgr_stale_suppressed");
         }
-        // Reuse the existing iBGP split-horizon / RR check. Only
-        // origin_type/peer/peer_router_id are relevant here.
+        // Reuse the existing iBGP split-horizon / RR check with the rule's
+        // source and origin type.
         should_suppress_ibgp_inner(
             best.peer,
             best.origin_type,

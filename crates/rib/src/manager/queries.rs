@@ -4960,6 +4960,7 @@ impl RibManager {
             rpki_adj_rib_in_post,
         });
     }
+
     /// Answer `NeighborService`'s aggregate read in one actor turn.  Keep this
     /// adjacent to the individual count/counter handlers so their semantics
     /// cannot drift: the aggregate is deliberately their one-turn projection,
