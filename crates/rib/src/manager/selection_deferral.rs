@@ -506,6 +506,11 @@ pub(super) struct SelectionDeferral {
     unbound_interfaces: HashMap<Arc<str>, Vec<(Afi, Safi)>>,
 }
 
+/// Blocking-waiter counts per active family, valid for one immutable view and
+/// built at its first live row.
+pub(super) type WaiterCounts =
+    smallvec::SmallVec<[((Afi, Safi), u64); rustbgpd_wire::CONFIGURED_FAMILIES.len()]>;
+
 impl SelectionDeferral {
     fn blocking_waiters(gate: &FamilyGate) -> usize {
         #[cfg(test)]
@@ -711,10 +716,27 @@ impl SelectionDeferral {
             .then_some(self.deadline)
     }
 
+    #[cfg(any(test, feature = "bench-internals"))]
     pub(super) fn peer_snapshot(
         &self,
         peer: PeerId,
     ) -> Vec<crate::update::SelectionDeferralPeerFamilyState> {
+        self.peer_snapshot_with_counts(peer, &mut WaiterCounts::new())
+    }
+
+    pub(super) fn peer_snapshot_with_counts(
+        &self,
+        peer: PeerId,
+        counts: &mut WaiterCounts,
+    ) -> Vec<crate::update::SelectionDeferralPeerFamilyState> {
+        if counts.is_empty() {
+            counts.extend(self.active.iter().map(|(&family, gate)| {
+                (
+                    family,
+                    u64::try_from(Self::blocking_waiters(gate)).unwrap_or(u64::MAX),
+                )
+            }));
+        }
         let now = tokio::time::Instant::now();
         let remaining_millis =
             u64::try_from(self.deadline.saturating_duration_since(now).as_millis())
@@ -735,7 +757,11 @@ impl SelectionDeferral {
                 active: gate.armed,
                 waiter_state: waiter_state.to_string(),
                 waiter_session_id,
-                blocking_waiters: u64::try_from(Self::blocking_waiters(gate)).unwrap_or(u64::MAX),
+                blocking_waiters: counts
+                    .iter()
+                    .find(|(family, _)| *family == (afi, safi))
+                    .map(|&(_, count)| count)
+                    .expect("count built for every active family"),
                 remaining_millis: if gate.armed { remaining_millis } else { 0 },
                 release_reason: String::new(),
             });
