@@ -192,9 +192,10 @@ The refresh answer is still one staged outbound unit (`refresh_markers` plus
 
 - A family that still owes its first End-of-RIB stages no BoRR, EoRR or
   End-of-RIB; the markers are emitted only after that first marker.
-- For an Enhanced Route Refresh peer whose first End-of-RIB was already sent,
-  the refresh response carries BoRR and EoRR and no second End-of-RIB, also
-  when the refresh's convergence End-of-RIB is already queued.
+- After a family's first End-of-RIB, the RIB still stages a trailing
+  End-of-RIB with the refresh markers. Transport sends that End-of-RIB only
+  to peers without Enhanced Route Refresh; the others get `BoRR` and `EoRR`
+  and no second End-of-RIB.
 - EVPN may split the unit: a sealed complete feed removes the EVPN EoRR and
   End-of-RIB from the shared unit, and `send_evpn_refresh_markers` sends them
   after the flood.
