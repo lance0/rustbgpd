@@ -1501,6 +1501,226 @@ async fn flushed_group_mac(table: &EvpnInstanceTable, vlan: &str) {
     actor.stop().await;
 }
 
+/// Another controller's nexthop group on the same MAC survives our
+/// withdrawal; the expected group is not guessed from a destination.
+#[tokio::test]
+async fn another_controllers_nexthop_group_is_preserved_on_withdrawal() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    let test_name = "another_controllers_nexthop_group_is_preserved_on_withdrawal";
+    let (table, shared) = match std::env::var("RUSTBGPD_NETNS_INNER").as_deref() {
+        Ok("fixed") => (fixed_vni_table(), false),
+        Ok("shared") => (table_with_svd_instances(), true),
+        _ => {
+            for (case, setup) in [
+                ("fixed", setup_fixed_vni_topology as fn(&NetnsFixture)),
+                ("shared", setup_svd_topology),
+            ] {
+                let ns = NetnsFixture::create(case);
+                setup(&ns);
+                let status = Command::new("ip")
+                    .args(["netns", "exec", &ns.name])
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", "--nocapture", test_name])
+                    .env("RUSTBGPD_NETNS_INNER", case)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{case}");
+            }
+            return;
+        }
+    };
+    let src_vni = if shared { "src_vni 100" } else { "" };
+    let mut actor = Actor::start(&table).await;
+    let plain = mac(0x93);
+    let source = mac(0x94);
+    let single = |dst| RemoteMacEntry {
+        alias_vtep_ips: vec![],
+        alias_group_key: None,
+        ..alias_entry(dst, dst, 1)
+    };
+    actor
+        .want_entries([
+            (plain, single("127.0.0.40")),
+            (source, alias_entry("127.0.0.41", "127.0.0.42", 9)),
+        ])
+        .await;
+    let row = self_row(source).expect("source group row");
+    let group = row
+        .split("nhid ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("group id");
+    let show = run("ip", &["nexthop", "show", "id", group]);
+    let show = String::from_utf8(show.stdout).unwrap();
+    let members = show
+        .split("group ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .expect("group members");
+    let other = "424242";
+    run(
+        "ip",
+        &["nexthop", "add", "id", other, "fdb", "group", members],
+    );
+    bridge(&format!(
+        "fdb del {plain} dev vxlan0 self dst 127.0.0.40 {src_vni}"
+    ));
+    bridge(&format!(
+        "fdb add {plain} dev vxlan0 self nhid {other} {src_vni} extern_learn permanent"
+    ));
+    let before = rows_of(plain);
+    assert!(before.iter().any(|row| row.contains(other)), "{before:?}");
+    actor
+        .want_entries([(source, alias_entry("127.0.0.41", "127.0.0.42", 9))])
+        .await;
+    actor.stop().await;
+    assert_eq!(rows_of(plain), before, "replacement group was deleted");
+    let _ = run("ip", &["nexthop", "del", "id", other]);
+}
+
+/// A single-destination MAC withdrawn while its VXLAN device is detached
+/// loses its VXLAN row once the device is back; a wanted MAC is complete.
+#[tokio::test]
+async fn withdrawn_single_dst_row_of_a_detached_device_is_removed_when_it_is_back() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    let test_name = "withdrawn_single_dst_row_of_a_detached_device_is_removed_when_it_is_back";
+    const MAPPING: &str = "bridge vlan add vid 10 dev vxlan0 tunnel_info id 100";
+    const ATTACH: &str = "ip link set vxlan0 master brvlan";
+    const DETACH: &str = "ip link set vxlan0 nomaster";
+    let (table, detach, attach) = match std::env::var("RUSTBGPD_NETNS_INNER").as_deref() {
+        Ok("fixed") => (fixed_vni_table(), DETACH, vec![ATTACH]),
+        Ok("shared") => (
+            table_with_svd_instances(),
+            DETACH,
+            vec![
+                ATTACH,
+                "bridge link set dev vxlan0 vlan_tunnel on",
+                "bridge vlan add vid 10 dev vxlan0",
+                MAPPING,
+            ],
+        ),
+        _ => {
+            for (case, setup) in [
+                ("fixed", setup_fixed_vni_topology as fn(&NetnsFixture)),
+                ("shared", setup_svd_topology),
+            ] {
+                let ns = NetnsFixture::create(case);
+                setup(&ns);
+                let status = Command::new("ip")
+                    .args(["netns", "exec", &ns.name])
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", "--nocapture", test_name])
+                    .env("RUSTBGPD_NETNS_INNER", case)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{case}");
+            }
+            return;
+        }
+    };
+    let sh = |line: &str| {
+        let (cmd, args) = line.split_once(' ').unwrap();
+        run(cmd, &args.split(' ').collect::<Vec<_>>());
+    };
+    let (gone, kept) = (mac(0x81), mac(0x82));
+    let check = std::time::Duration::from_secs(2);
+    let cfg = ReconcileActorConfig {
+        periodic_dump: check,
+        ..ReconcileActorConfig::for_tests()
+    };
+    let mut actor = Actor::start_with(&table, cfg).await;
+    actor
+        .want(&[(gone, "127.0.0.20"), (kept, "127.0.0.21")])
+        .await;
+    let complete = rows_of(kept).len();
+    assert!(complete >= 2, "{:?}", rows_of(kept));
+
+    sh(detach);
+    actor.want(&[(kept, "127.0.0.21")]).await;
+    tokio::time::sleep(check * 2).await;
+    assert!(self_row(gone).is_some(), "{:?}", rows_of(gone));
+    assert!(self_row(kept).is_some(), "{:?}", rows_of(kept));
+
+    attach.into_iter().for_each(sh);
+    let back = std::time::Instant::now();
+    while !rows_of(gone).is_empty() {
+        assert!(back.elapsed() < check * 2, "{:?}", rows_of(gone));
+        tokio::time::sleep(check / 20).await;
+    }
+    assert_eq!(rows_of(kept).len(), complete, "{:?}", rows_of(kept));
+    actor.stop().await;
+}
+
+/// Another controller's marked VTEP at the same MAC survives our withdrawal;
+/// our own row still goes when its VTEP moved and then withdrew.
+#[tokio::test]
+async fn another_controllers_vtep_is_preserved_on_withdrawal() {
+    if !netns_gate() {
+        eprintln!("skipping: set EVPN_LINUX_NETNS=1 to run privileged netns test");
+        return;
+    }
+    let test_name = "another_controllers_vtep_is_preserved_on_withdrawal";
+    let (table, shared) = match std::env::var("RUSTBGPD_NETNS_INNER").as_deref() {
+        Ok("fixed") => (fixed_vni_table(), false),
+        Ok("shared") => (table_with_svd_instances(), true),
+        _ => {
+            for (case, setup) in [
+                ("fixed", setup_fixed_vni_topology as fn(&NetnsFixture)),
+                ("shared", setup_svd_topology),
+            ] {
+                let ns = NetnsFixture::create(case);
+                setup(&ns);
+                let status = Command::new("ip")
+                    .args(["netns", "exec", &ns.name])
+                    .arg(std::env::current_exe().unwrap())
+                    .args(["--exact", "--nocapture", test_name])
+                    .env("RUSTBGPD_NETNS_INNER", case)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "{case}");
+            }
+            return;
+        }
+    };
+    let src_vni = if shared { "src_vni 100" } else { "" };
+    let mut actor = Actor::start(&table).await;
+    let replaced = mac(0x91);
+    let moved = mac(0x92);
+    actor
+        .want(&[(replaced, "127.0.0.30"), (moved, "127.0.0.31")])
+        .await;
+    bridge(&format!(
+        "fdb replace {replaced} dev vxlan0 self dst 127.0.0.32 {src_vni} extern_learn permanent"
+    ));
+    let before = rows_of(replaced);
+    assert!(
+        before.iter().any(|row| row.contains("127.0.0.32")),
+        "{before:?}"
+    );
+    actor.want(&[(moved, "127.0.0.31")]).await;
+    assert_eq!(rows_of(replaced), before, "replacement was deleted");
+    actor.want(&[(moved, "127.0.0.33")]).await;
+    assert!(
+        self_row(moved).is_some_and(|row| row.contains("127.0.0.33")),
+        "{:?}",
+        rows_of(moved)
+    );
+    actor.want(&[]).await;
+    assert!(rows_of(moved).is_empty(), "{:?}", rows_of(moved));
+    actor.stop().await;
+    assert_eq!(
+        rows_of(replaced),
+        before,
+        "replacement was deleted at shutdown"
+    );
+}
+
 /// The VXLAN device leaves its bridge, or loses the VLAN mapping of the VNI,
 /// and a MAC on a nexthop group is withdrawn meanwhile. Its VXLAN row stays in
 /// the kernel until the device is back, and no longer than one drift check

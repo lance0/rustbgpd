@@ -433,7 +433,10 @@ line-numbered error; there are no partially-loaded snapshots.
 **Produce snapshots atomically**: write to a temporary file on the
 same filesystem, then `rename(2)` over the target (`mv -f tmp final`)
 — the daemon reads the file on refresh and must never see a torn
-write. A cron job shape:
+write. The daemon refuses a file whose size or modification time
+changes while it is read (`changed while reading; retry after the save
+finishes`), but it cannot notice a writer that pauses during the whole
+read, so atomic rename remains required. A cron job shape:
 
 ```sh
 fetch-customers > /var/lib/rustbgpd/datasets/.customers.list.tmp \

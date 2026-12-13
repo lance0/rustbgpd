@@ -2243,9 +2243,11 @@ route after this daemon has advertised the peer a host route learned from
 another neighbor in that family. Routes the peer learns over its other BGP
 sessions play no part. In those cases the RIB holds the new RTBH route for that
 peer until selection deferral releases, then sends it with the peer's resync.
-The peer never receives a wrong route; it receives the RTBH route late. Changes
-to an RTBH route the peer already received are not held. `gr_restart_time`
-bounds selection deferral, not the resync that follows. The
+The peer receives the new RTBH route late. Changes to an RTBH route the peer
+already received do not wait for selection to resume. If the writer was full,
+the RIB retries the latest attributes when the writer drains, even if recovery
+proof was refused after the change. `gr_restart_time` bounds selection
+deferral, not the resync that follows. The
 `peer.<scoped-address>.outbound_resync` doctor warning names these cases while
 the fallback and an active selection deferral in a unicast family the peer
 negotiated coincide.

@@ -7429,10 +7429,9 @@ impl RibManager {
                 held_admission_partial || !announce.is_empty() || !vpn_announce.is_empty(),
             );
         }
-        if held_admission_partial {
-            // This proofless envelope admitted these rows: their retained
-            // change candidates are satisfied on this writer's wire. Keys the
-            // envelope did not admit keep their candidate for the next retry.
+        if held_admission_partial || held_proof_reserved {
+            // A held writer can catch up with or without its original proof.
+            // Retire only the changes this envelope actually admitted.
             if let Some(mut extras) = self.pending_extra_withdraws.remove(&peer) {
                 let mut changed = false;
                 for route in announce.iter() {
@@ -11845,8 +11844,9 @@ impl RibManager {
     /// A forced replay (including graceful shutdown) or changed provenance
     /// requires a send even if the stored body compares equal. Private
     /// writers can compare bodies and next-hop actions. Grouped writers
-    /// replay a live delta, or a missed delta retained for this key in
-    /// [`Self::pending_extra_withdraws`]; an idle retry needs neither.
+    /// replay a live delta, a missed delta retained for this key in
+    /// [`Self::pending_extra_withdraws`], or a difference from their regroup
+    /// baseline; an idle retry has none of these.
     fn refusal_present_update_needed(
         &self,
         peer: PeerId,
@@ -11878,10 +11878,17 @@ impl RibManager {
             if staged_change {
                 return true;
             }
+            let key = (route.prefix, route.path_id);
             return self
                 .pending_extra_withdraws
                 .get(&peer)
-                .is_some_and(|extras| extras.unicast.contains(&(route.prefix, route.path_id)));
+                .is_some_and(|extras| extras.unicast.contains(&key))
+                // A regroup baseline holds the body this writer has, and the
+                // resync announces only the keys whose body differs from it.
+                || self
+                    .pending_regroup_baseline
+                    .get(&peer)
+                    .is_some_and(|base| base.unicast.contains_key(&key));
         }
         self.adj_ribs_out.get(&peer).is_none_or(|rib| {
             rib.get(&route.prefix, route.path_id).is_none_or(|stored| {
