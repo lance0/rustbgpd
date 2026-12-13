@@ -14938,6 +14938,60 @@ mod l3_delete_bookkeeping_tests {
         );
     }
 
+    #[tokio::test]
+    async fn pending_lookup_spares_static_copy_next_to_lone_bridge() {
+        let mut f = fixture();
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0, 0, 0, 0, 1]);
+        let lone = crate::snapshot::KernelFdbEntry {
+            mac,
+            vlan: None,
+            dst: None,
+            nh_id: None,
+            protocol: None,
+            flags: crate::snapshot::KernelFdbFlags {
+                extern_learn: true,
+                master: true,
+                ..Default::default()
+            },
+        };
+        f.handle.pre_load_fdb(vni, lone.clone());
+        let copy = crate::snapshot::KernelFdbEntry {
+            mac,
+            vlan: Some(1),
+            dst: None,
+            nh_id: None,
+            protocol: None,
+            flags: crate::snapshot::KernelFdbFlags {
+                extern_learn: true,
+                noarp: true,
+                master: true,
+                ..Default::default()
+            },
+        };
+        f.actor.state.pending_fdb_attempt = Some(PendingFdbAttempt::Op(
+            crate::dataplane::DataplaneOp::UpdateRemoteFdb {
+                vni,
+                mac,
+                vlan: None,
+                dst: "10.0.0.2".parse().unwrap(),
+            },
+        ));
+        let mut snapshot = KernelSnapshot::new();
+        snapshot.insert_fdb(vni, copy.clone());
+        snapshot.vlan_copies.insert((vni, mac, 1));
+        f.actor
+            .confirm_pending_fdb_attempt(&mut snapshot)
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot.find_fdb_in_vlan(vni, mac, Some(1)),
+            Some(&copy),
+            "a static copy next to a lone bridge row must stay"
+        );
+        assert!(snapshot.vlan_copies.contains(&(vni, mac, 1)));
+    }
+
     fn vrf() -> IpVrfId {
         IpVrfId::new(101).unwrap()
     }

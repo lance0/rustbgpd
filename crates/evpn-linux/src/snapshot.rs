@@ -1026,9 +1026,7 @@ impl KernelSnapshot {
             .is_some_and(|row| row.self_target().is_none());
         for vlan in self.copied_vlans(vni, mac).collect::<Vec<_>>() {
             let row = self.find_fdb_in_vlan(vni, mac, Some(vlan));
-            if row.is_some_and(|row| {
-                row.flags.is_static_or_permanent() && (lone || !row.is_extern_learned())
-            }) {
+            if lone && row.is_some_and(|row| row.flags.is_static_or_permanent()) {
                 continue;
             }
             self.vlan_copies.remove(&(vni, mac, vlan));
