@@ -1729,7 +1729,9 @@ of whether their last installed policy had a chain. In `both` mode, complete
 export rows precede the retained import rows. The CLI prints
 `Partial import stats` and the missing neighbors; its JSON includes
 `incomplete_peer_addresses`, scoped (`fe80::1%eth0`) for a link-local
-neighbor, only when nonempty.
+neighbor, only when nonempty. The marker requires both `rbgp` and the daemon
+on 0.86 or later; with mixed versions it is missing, so an incomplete result
+looks complete.
 
 Using `allow_partial` with a peer filter or the export direction (including
 the empty default direction) returns `INVALID_ARGUMENT` before backend work.

@@ -366,6 +366,50 @@ links. The stop is graceful and withdraws the daemon's routes from its peers.
 `/var/lib/rustbgpd` and the `rustbgpd` user are kept; `purge` also deletes
 `/etc/rustbgpd/config.toml` on Debian and Ubuntu.
 
+### Switching from a tarball install to the package
+
+Install the package first; these steps run afterward, and the old daemon keeps
+running until the final restart.
+
+The tarball install puts `rustbgpd.service` and `rustbgpd@.service` in
+`/etc/systemd/system`, and binaries in `/usr/local/bin`. The package ships a
+unit in `/lib/systemd/system` (`/usr/lib/systemd/system` on merged-`/usr`
+systems) with binaries in `/usr/bin`; systemd prefers the `/etc` unit, so an
+installed package can keep starting the old binary.
+
+On Debian or Ubuntu, keep the existing configuration when dpkg asks (answer
+`N`, the default). Without a terminal, for example under Ansible, `dpkg`
+prompts on stdin and fails with "end of file on stdin at conffile prompt"; use
+`sudo apt-get install -o Dpkg::Options::=--force-confold ./rustbgpd_..._amd64.deb`
+or `sudo dpkg --force-confold -i ./rustbgpd_..._amd64.deb`. The package writes
+the new example as `config.toml.dpkg-dist` (Fedora: `config.toml.rpmnew`).
+
+Remove the tarball units, binaries, and manual pages, keeping the drop-in
+directory and configuration:
+
+```bash
+sudo rm -f /etc/systemd/system/rustbgpd.service /etc/systemd/system/rustbgpd@.service
+sudo rm -f /usr/local/bin/rustbgpd /usr/local/bin/rbgp \
+  /usr/local/bin/rs-config-render /usr/local/bin/birdwatcher-adapter
+sudo rm -f /usr/local/share/man/man1/rbgp.1 /usr/local/share/man/man8/rustbgpd.8
+# Keep /etc/systemd/system/rustbgpd.service.d/, but check it for /usr/local/bin paths.
+sudo systemctl daemon-reload
+# After deleting the unit, is-enabled still reports "enabled" while the symlink points at the deleted file.
+if systemctl is-enabled --quiet rustbgpd; then sudo systemctl reenable rustbgpd; fi
+systemctl show -P FragmentPath rustbgpd
+sudo -u rustbgpd /usr/bin/rustbgpd --check --strict /etc/rustbgpd/config.toml
+sudo systemctl restart rustbgpd
+# For each configured template instance:
+# sudo systemctl restart rustbgpd@<handle>
+```
+
+`FragmentPath` must name the package unit under `/lib/systemd/system` or
+`/usr/lib/systemd/system`. `reenable` replaces the stale
+`multi-user.target.wants` link; on a disabled service it would enable it, so
+only run it when `is-enabled` succeeds. Compare the running and package
+versions with the [upgrade runbook](#upgrade) before considering the switch
+complete.
+
 ### Verifying release artifacts
 
 Each architecture has a `checksums-<arch>.txt` manifest covering its
