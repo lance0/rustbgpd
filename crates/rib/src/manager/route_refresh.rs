@@ -1154,9 +1154,6 @@ impl RibManager {
                         .entry(family)
                         .or_default()
                         .insert(peer);
-                    if suppress_eor {
-                        self.pending_refresh_suppress_eor.insert((peer, family));
-                    }
                     debug!(%peer, ?afi, ?safi, "route-refresh response deferred behind RFC 4724 convergence gate");
                     return FamilyReplayOutcome::Deferred;
                 }
@@ -2787,16 +2784,22 @@ impl RibManager {
     }
 
     /// Owe `peer` the answer to its ROUTE-REFRESH for `family`, keeping
-    /// whether it must carry no End-of-RIB of its own.
+    /// whether it must carry no End-of-RIB of its own. Merging a plain refresh
+    /// (`!suppress_eor`) after the initial End-of-RIB is out restores the
+    /// trailing End-of-RIB for non-ERR peers.
     pub(super) fn defer_refresh_answer(
         &mut self,
         peer: PeerId,
         family: (Afi, Safi),
         suppress_eor: bool,
     ) {
-        self.pending_refresh.entry(peer).or_default().insert(family);
-        if suppress_eor {
-            self.pending_refresh_suppress_eor.insert((peer, family));
+        let newly_queued = self.pending_refresh.entry(peer).or_default().insert(family);
+        if newly_queued {
+            if suppress_eor {
+                self.pending_refresh_suppress_eor.insert((peer, family));
+            }
+        } else if !suppress_eor && !self.eor.owes(peer, family) {
+            self.pending_refresh_suppress_eor.remove(&(peer, family));
         }
     }
 

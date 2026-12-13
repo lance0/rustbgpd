@@ -1692,12 +1692,14 @@ separate from control-plane-only families advertising F=1.
 - The initial advertisement for an ORF-negotiated family is gated until the
   peer's first plain ROUTE-REFRESH or `IMMEDIATE` ORF for that family. `DEFER`
   installs state without lifting the gate and waits for a later immediate or
-  plain refresh to sweep advertisements and withdrawals. For a registered peer,
-  an `IMMEDIATE` ORF update answers only the requested family through the shared
-  refresh path (without re-sending other families), emitting `BoRR` and `EoRR`
-  for Enhanced Route Refresh peers once the family's initial End-of-RIB has been
-  sent and keeping the routes-only response without a trailing End-of-RIB for
-  peers without Enhanced Route Refresh.
+  plain refresh to sweep advertisements and withdrawals. Once the family's
+  initial End-of-RIB has been sent and no selection hold applies, a registered
+  peer's `IMMEDIATE` ORF update answers only the requested family through the
+  shared refresh path (without re-sending other families), emitting `BoRR` and
+  `EoRR` for Enhanced Route Refresh peers and keeping the routes-only response
+  without a trailing End-of-RIB for peers without Enhanced Route Refresh.
+  Before the initial End-of-RIB or under a selection hold, the existing
+  forced-resync path handles the update without `BoRR` or `EoRR`.
 - A non-GR peer gets an empty End-of-RIB for a gated family at once, and a
   withheld family's empty End-of-RIB is never held for the peer's refresh. A
   marker held by GR or selection deferral, or by replay grace when a family

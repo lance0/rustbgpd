@@ -1059,4 +1059,125 @@ async fn immediate_orf_refresh_brackets_err_without_altering_initial_or_legacy_w
         ],
         "IMMEDIATE ORF refresh after initial EoR must emit BoRR, Withdraw(P2), Announce(P1), EoRR"
     );
+
+    // Control 5: merged plain ROUTE-REFRESH + IMMEDIATE ORF while an earlier
+    // refresh holds the outbound operation latch, in BOTH orders, for BOTH
+    // ERR and non-ERR peers. Non-ERR peers must keep their trailing EoR; ERR
+    // peers get one BoRR/EoRR bracket with the latest filter.
+    for enhanced in [true, false] {
+        for plain_first in [true, false] {
+            let mut h = OrfErrWireHarness::start(enhanced, true).await;
+            assert_eq!(h.drain_wire_events().await, vec![]);
+            let first = h
+                .send_inbound(&prefix_orf_rr(
+                    WhenToRefresh::Immediate,
+                    vec![
+                        AddressPrefixOrf {
+                            action: OrfAction::Add,
+                            match_: OrfMatch::Permit,
+                            sequence: 10,
+                            min_len: 0,
+                            max_len: 32,
+                            prefix: Some(Prefix::V4(p1)),
+                        },
+                        AddressPrefixOrf {
+                            action: OrfAction::Add,
+                            match_: OrfMatch::Permit,
+                            sequence: 20,
+                            min_len: 0,
+                            max_len: 32,
+                            prefix: Some(Prefix::V4(p2)),
+                        },
+                    ],
+                ))
+                .await;
+            assert_eq!(
+                first,
+                vec![WireEvent::Announce(vec![p1, p2]), WireEvent::EoR]
+            );
+
+            // Start one whole-table refresh and keep its envelope undrained in
+            // `out_rx` so `outbound_operation_live` defers the merged pair.
+            let encoded_plain = rustbgpd_wire::encode_message(&plain_rr).unwrap();
+            let encoded_imm = rustbgpd_wire::encode_message(&prefix_orf_rr(
+                WhenToRefresh::Immediate,
+                vec![
+                    AddressPrefixOrf {
+                        action: OrfAction::RemoveAll,
+                        match_: OrfMatch::Permit,
+                        sequence: 0,
+                        min_len: 0,
+                        max_len: 0,
+                        prefix: None,
+                    },
+                    AddressPrefixOrf {
+                        action: OrfAction::Add,
+                        match_: OrfMatch::Permit,
+                        sequence: 10,
+                        min_len: 0,
+                        max_len: 32,
+                        prefix: Some(Prefix::V4(p1)),
+                    },
+                ],
+            ))
+            .unwrap();
+            h.session.read_buf.buf.extend_from_slice(&encoded_plain);
+            h.session.process_read_buffer().await;
+            let (reply, done) = oneshot::channel();
+            h.rib_tx
+                .send(RibUpdate::QueryLocRibCount { reply })
+                .await
+                .unwrap();
+            let _ = done.await.unwrap();
+
+            // Queue both requests while the first refresh's latch is still held.
+            if plain_first {
+                h.session.read_buf.buf.extend_from_slice(&encoded_plain);
+                h.session.process_read_buffer().await;
+                h.session.read_buf.buf.extend_from_slice(&encoded_imm);
+                h.session.process_read_buffer().await;
+            } else {
+                h.session.read_buf.buf.extend_from_slice(&encoded_imm);
+                h.session.process_read_buffer().await;
+                h.session.read_buf.buf.extend_from_slice(&encoded_plain);
+                h.session.process_read_buffer().await;
+            }
+            let (reply, done) = oneshot::channel();
+            h.rib_tx
+                .send(RibUpdate::QueryLocRibCount { reply })
+                .await
+                .unwrap();
+            let _ = done.await.unwrap();
+
+            // Pop and discard the blocking first refresh envelope (releasing
+            // its latch), then wait for the single merged deferred answer.
+            let blocking = h.out_rx.try_recv().expect("blocking first refresh");
+            drop(blocking);
+            let merged = tokio::time::timeout(Duration::from_secs(2), h.out_rx.recv())
+                .await
+                .expect("merged deferred refresh arrived")
+                .expect("outbound channel open");
+            h.session.send_route_update(merged);
+            let wire = h.drain_wire_events().await;
+            let expected = if enhanced {
+                vec![
+                    WireEvent::BoRR(family.0, family.1),
+                    WireEvent::Withdraw(vec![p2]),
+                    WireEvent::Announce(vec![p1]),
+                    WireEvent::EoRR(family.0, family.1),
+                ]
+            } else {
+                vec![
+                    WireEvent::Withdraw(vec![p2]),
+                    WireEvent::Announce(vec![p1]),
+                    WireEvent::EoR,
+                ]
+            };
+            assert_eq!(
+                wire, expected,
+                "enhanced={enhanced}, plain_first={plain_first}: merged wire mismatch"
+            );
+            h.shutdown().await;
+        }
+    }
 }

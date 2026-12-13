@@ -1882,11 +1882,9 @@ impl RibManager {
             if self.take_selection_refresh(peer, family)
                 && self.refresh_waits_for_registration(peer)
             {
-                let suppress_eor =
-                    owed_at_release || self.pending_refresh_suppress_eor.remove(&(peer, family));
                 // A live session can request a refresh before its sender
                 // is installed. Its registration will wake the pending reply.
-                self.defer_refresh_answer(peer, family, suppress_eor);
+                self.defer_refresh_answer(peer, family, owed_at_release);
             }
             return;
         }
@@ -1966,8 +1964,6 @@ impl RibManager {
         if !self.take_selection_refresh(peer, family) {
             return;
         }
-        let suppress_eor =
-            suppress_eor || self.pending_refresh_suppress_eor.remove(&(peer, family));
         if self.dirty_peers.contains(&peer) {
             self.defer_refresh_answer(peer, family, suppress_eor);
         } else {
@@ -2003,8 +1999,7 @@ impl RibManager {
             let orf_gated = self
                 .peer_orf_pending
                 .get(&peer)
-                .is_some_and(|gated| gated.contains(&family))
-                || self.eor.behind_orf_table(peer, family);
+                .is_some_and(|gated| gated.contains(&family));
             if !orf_gated
                 && self.owing_peer_in_scope(peer)
                 && self.owing_family_in_scope(peer, owed)

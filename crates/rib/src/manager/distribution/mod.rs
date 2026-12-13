@@ -11225,22 +11225,6 @@ impl RibManager {
         // must not start advertising a family the peer has not asked for.
         let lifts_gate = when == WhenToRefresh::Immediate;
         if lifts_gate {
-            // Preserve the ORF-table End-of-RIB hold before lifting the gate
-            // so the refresh answer below (now or after selection release)
-            // still knows the held initial End-of-RIB follows its table.
-            if registered
-                && self.eor.owes(peer, family)
-                && self
-                    .peer_orf_pending
-                    .get(&peer)
-                    .is_some_and(|gated| gated.contains(&family))
-                && self
-                    .peer_sendable_families
-                    .get(&peer)
-                    .is_some_and(|sendable| sendable.contains(&family))
-            {
-                self.owe_eor_behind_orf_table(peer, family);
-            }
             self.lift_orf_gate(peer, family);
         }
         self.reap_empty_orf_filter(peer, family);
@@ -11253,55 +11237,43 @@ impl RibManager {
         }
         // A deferred sender has no advertised inventory to resync. Its initial
         // dump reads the installed filter and gate when registration completes.
-        if registered && lifts_gate {
-            // RFC 7313 §3.2: an IMMEDIATE ORF update is a normal route refresh
-            // request for this single family, so answer it through the shared
-            // refresh path (BoRR/EoRR after initial EoR, no legacy trailing EoR
-            // for non-ERR peers, and family-scoped replay).
-            let refresh_outcome = self.send_route_refresh_response_inner(
+        if registered
+            && lifts_gate
+            && !self.eor.owes(peer, family)
+            && !self.selection_peer_convergence_held(peer, family)
+        {
+            // RFC 7313 §3.2: once the family's initial End-of-RIB is out and
+            // no selection hold applies, an IMMEDIATE ORF update is a normal
+            // route refresh request for this single family. Answer it through
+            // the shared refresh path (BoRR/EoRR for ERR peers, no trailing
+            // End-of-RIB for legacy peers, and other families untouched).
+            let _ = self.send_route_refresh_response_inner(
                 peer,
                 afi,
                 safi,
                 super::route_refresh::FamilyReplayKind::PeerRefresh { suppress_eor: true },
             );
-            // Inside a selection hold, ordinary routes and the full refresh
-            // answer wait for selection release, but lifting the ORF gate still
-            // unlocks selection-exempt local/RTBH advertisements and stale
-            // helper withdrawals for this family.
-            if refresh_outcome == super::route_refresh::FamilyReplayOutcome::Deferred
-                && self.selection_peer_convergence_held(peer, family)
-            {
-                let mut local_prefixes: HashSet<Prefix> = self
-                    .ribs
-                    .get(&super::helpers::LOCAL_PEER)
-                    .into_iter()
-                    .flat_map(crate::adj_rib_in::AdjRibIn::iter)
-                    .map(|r| r.prefix)
-                    .filter(|p| super::helpers::prefix_family(p) == family)
-                    .collect();
-                if let Some(rib_out) = self.adj_ribs_out.get(&peer) {
-                    local_prefixes.extend(
-                        rib_out
-                            .iter()
-                            .filter(|r| {
-                                r.peer == super::helpers::LOCAL_PEER
-                                    && super::helpers::prefix_family(&r.prefix) == family
-                            })
-                            .map(|r| r.prefix),
-                    );
-                }
-                if !local_prefixes.is_empty() {
-                    self.distribute_changes_to_targets(&local_prefixes, &HashSet::from([peer]));
-                } else if self.helper_stale_exempt.contains_key(&peer) {
-                    self.flush_peer_helper_stale_exempt(peer);
-                }
+        } else if registered && (reset || lifts_gate) {
+            // If this peer's EoR for the family was withheld at `PeerUp`
+            // (GR restarter + §6 gate, see `send_initial_table`), the forced
+            // resync below is the gated flood: end the family's ORF table
+            // hold and mark the peer dirty so the resync piggybacks the EoR
+            // behind the flooded routes (or sends it standalone when the
+            // filter yields no routes). A reset without IMMEDIATE leaves
+            // the gate up, so the hold stays put and rides the later plain
+            // ROUTE-REFRESH or IMMEDIATE update that actually advertises
+            // the family.
+            let gated_flood = lifts_gate && self.eor.behind_orf_table(peer, family);
+            if gated_flood {
+                self.mark_outbound_dirty(peer);
             }
-        } else if registered && reset {
-            // Malformed DEFER or unknown When-to-refresh reset the filter
-            // without lifting the RFC 5291 §6 gate.
             self.set_selection_partial_caught_up(peer, false);
             self.force_outbound_peers.insert(peer);
             self.refresh_eor_retry(peer);
+            if gated_flood {
+                // The forced resync is now owed, so it holds the marker.
+                self.release_eor_orf_table(peer, [family], EorTrigger::Release);
+            }
             self.distribute_scoped_resync([peer], HashMap::new(), true);
         }
         let _ = reply.send(outcome);
@@ -14916,22 +14888,11 @@ impl RibManager {
                     let common_recovery_fallback = is_dirty
                         && member_of.is_none()
                         && self.group_recovery_fallback(peer).is_some();
-                    let mut orf_gated = self
+                    let orf_gated = self
                         .peer_orf_pending
                         .get(&peer)
                         .cloned()
                         .unwrap_or_default();
-                    if RELEASING {
-                        // A family whose initial EoR is held behind a deferred
-                        // ORF refresh is delivered whole by `finish_selection_refresh`;
-                        // skip the release fan-out so its rows are not sent twice.
-                        for afi in [Afi::Ipv4, Afi::Ipv6] {
-                            let family = (afi, Safi::Unicast);
-                            if self.eor.behind_orf_table(peer, family) {
-                                orf_gated.insert(family);
-                            }
-                        }
-                    }
                     let loc_rib = &self.loc_rib;
                     let loc_rib_len = loc_rib.len();
                     let target_series = self.peer_series(peer);

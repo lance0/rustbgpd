@@ -297,7 +297,6 @@ impl RibManager {
                     .peer_orf_pending
                     .get(&peer)
                     .is_some_and(|held| held.contains(&family))
-                && !self.eor.behind_orf_table(peer, family)
             {
                 self.unicast_release.late_joins[index].insert(LateJoin::Ready(peer));
                 pending = true;
@@ -670,7 +669,6 @@ impl RibManager {
                 .peer_orf_pending
                 .get(&peer)
                 .is_some_and(|held| held.contains(&family))
-            && !self.eor.behind_orf_table(peer, family)
         {
             self.owe_whole_family(peer, owed);
         }
