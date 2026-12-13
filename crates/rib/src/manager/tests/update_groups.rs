@@ -16496,9 +16496,9 @@ fn batched_policy_withdraw_follows_a_refusal_record_cleared_by_a_later_send() {
     });
     while manager.process_next_route_chunk() {}
     assert_eq!(
-        drain_unicast_announcements(&mut member_rx),
-        HashSet::from([withheld_prefix]),
-        "the now-encodable route reaches the member"
+        refusal_events(&mut member_rx),
+        vec![('a', withheld_prefix)],
+        "the now-encodable route reaches the member as an announcement, not a withdrawal"
     );
     assert!(
         !manager
@@ -16506,11 +16506,6 @@ fn batched_policy_withdraw_follows_a_refusal_record_cleared_by_a_later_send() {
             .get(&member)
             .is_some_and(|keys| keys.contains(&withheld_key)),
         "a successful send retires the refusal record"
-    );
-    assert_eq!(
-        drain_unicast_withdrawals(&mut member_rx),
-        vec![],
-        "the attribute update is an announcement, not a withdrawal"
     );
     assert_eq!(
         drain_unicast_announcements(&mut sibling_rx),
