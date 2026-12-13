@@ -157,7 +157,7 @@ has a known type and every operator a fixed signature.
 | community value | standard community literals (`65000:1`), `for c in route.communities`, `community` parameters, `let` bindings of these | compared with `==`/`!=` against another community value, probed against community-sets (standard members only), added or removed; no arithmetic, no asn-set probe, and never equal to an ASN or an integer |
 | prefix | prefix literals | `route.prefix` |
 | community (3 kinds) | community literals | community lists, sets, actions |
-| as-path | — (matched, never named) | `route.as-path` |
+| as-path | — (matched, never named) | `route.as-path`, compared with `matches`, `contains` or `in <as-path-set>` |
 | rpki-state | `valid`, `invalid`, `not-found` | `route.rpki` |
 | aspa-state | `valid`, `invalid`, `unknown` | `route.aspa` |
 | route-type | `local`, `internal`, `external` | `route.route-type` |
@@ -182,12 +182,13 @@ extended-community actions;
 prefix-set NAME { PREFIX [ge N] [le N], ... }
 community-set NAME { COMMUNITY-LITERAL, ... }
 asn-set NAME { ASN | ASN..ASN | PRIVATE_AS, ... }
+as-path-set NAME { "AS-PATH-REGEX", ... }
 ```
 
 Set names share one namespace across kinds and with datasets: a
-prefix-set, community-set, asn-set or dataset with the same name as
-another is a compile error naming both, because an `in` reference could
-not tell which to probe.
+prefix-set, community-set, asn-set, as-path-set or dataset with the same
+name as another is a compile error naming both, because an `in`
+reference could not tell which to probe.
 
 - `ge`/`le` bounds are per member, with the same semantics as the
   TOML frontend (and Cisco/Juniper prefix lists): the candidate is
@@ -220,11 +221,11 @@ not tell which to probe.
   binary search of the ranges when the set has any. Like strict
   next-hop, this is an `.rpol`-only surface: the TOML frontend has no
   equivalent.
+- AS-path sets hold AS-path regex **strings** and are probed by
+  `route.as-path in NAME`; each distinct set compiles to one shared
+  indexed matcher (see "AS-path regex sets" below).
 - Sets are content-interned: identical sets (in any member order)
   share one indexed structure across all policies.
-- There is no `as-path-set` in V1 — inline
-  `route.as-path matches "regex"` covers the need (deliberately
-  deferred; the regex engine is the existing Cisco-style matcher).
 
 ### Community patterns
 
@@ -347,6 +348,54 @@ policy customer-origins {
     term rest { reject }
 }
 ```
+
+### AS-path regex sets
+
+Use `route.as-path in NAME` to match any expression in a named list.
+`as-path-set` starts a declaration only at the top level. It remains
+legal as a policy or set name.
+
+```rpol
+as-path-set transit-loops {
+    "_64512_",                  # any hop is AS 64512
+    "_(64513|64514)_",          # any hop is one of two ASNs
+    "^65010_"                   # the path starts at 65010
+}
+
+policy drop-transit-loops {
+    term loop { if route.as-path in transit-loops { reject } }
+    term rest { accept }
+}
+
+test drops-a-path-through-a-private-asn {
+    route { prefix 192.0.2.0/24; as-path "65100 64512 64500" }
+    expect drop-transit-loops == reject
+}
+
+test keeps-a-clean-path {
+    route { prefix 192.0.2.0/24; as-path "65100 64500" }
+    expect drop-transit-loops == accept
+}
+```
+
+Members use the same regex dialect as `route.as-path matches`.
+`_` matches the start or end of the path, a space or either brace of an
+`AS_SET`. Each expression has its own flags and capture names. An empty
+set matches nothing. Reordering members or repeating a pattern does not
+change the set. Explain shows the first match in lexicographic order.
+
+One declaration accepts up to 512 quoted expressions and 64 KiB of
+unescaped pattern text, counted before deduplication. A combined matcher
+can still exceed the regex engine's 10 MiB compiled-size limit. In that
+case the compiler reports the set name. Use simpler expressions or
+split the set. There are no typed members, set parameters of this kind
+or file-backed AS-path datasets.
+
+For a plain list of origins or first ASNs, prefer an `asn-set` with
+`route.origin-as in NAME` or `route.as-path.first in NAME`. These
+probes avoid rendering the path. A combined regex for many `_N_`
+expressions can use more memory than individual token matches. Neither
+position check is a substitute for matching an ASN **anywhere** in a path.
 
 ## Datasets — external set content
 
@@ -737,6 +786,7 @@ group. Comparisons: `==`, `!=`, `>=`, `<=`.
 | `route.communities.len >= 100` | number of standard communities on the route (`route.large-communities.len` and `route.ext-communities.len` likewise; 0 when the attribute is absent); route-context-only, so it never disqualifies update-group sharing |
 | `route.as-path contains 65001` | boundary-anchored ASN presence (sugar for `matches "_65001_"`) |
 | `route.as-path matches "^65010"` | Cisco/Quagga-style regex; `_` is a boundary anchor |
+| `route.as-path in transit-loops` | an as-path-set member matches the rendered path (one indexed `RegexSet` probe; see "AS-path regex sets") |
 | `route.origin-as == 64500` | origin AS — the last ASN of the rightmost non-empty `AS_SEQUENCE` (`==`/`!=` only) |
 | `route.origin-as in customers` | asn-set membership (one hash probe, plus a binary search of the set's ranges) |
 | `peer.asn in customers` | evaluation-peer ASN against the same asn-sets |
@@ -2258,7 +2308,7 @@ no-op: no chain reinstall, no Route Refresh.
 ## Grammar sketch
 
 ```text
-file        := (import-decl | dataset-decl | prefix-set-def | community-set-def | asn-set-def | fn-def | policy-def | test-def)*
+file        := (import-decl | dataset-decl | prefix-set-def | community-set-def | asn-set-def | as-path-set-def | fn-def | policy-def | test-def)*
 import-decl := "import" STRING                    # contextual `import`
 dataset-decl := "dataset" ("prefix-set" | "asn-set" | "community-set") IDENT   # contextual `dataset`
 prefix-set-def    := "prefix-set" IDENT "{" [prefix-entry ("," prefix-entry)*] "}"
@@ -2267,6 +2317,7 @@ community-set-def := "community-set" IDENT "{" [community-member ("," community-
 community-member  := community | COMMUNITY-PATTERN   # `65000:*`, `65000:1..9:*`, `RT:65000:*`
 asn-set-def       := "asn-set" IDENT "{" [asn-member ("," asn-member)*] "}"
 asn-member        := INT | ASN-RANGE | "PRIVATE_AS"   # `64500`, `64496..64511`
+as-path-set-def   := "as-path-set" IDENT "{" [STRING ("," STRING)*] "}"   # contextual; AS-path regexes
 fn-def      := "fn" IDENT "(" [param ("," param)*] ")" "->" "u32"
                "{" fn-let* value "}"               # contextual `fn`
 fn-let      := "let" IDENT "=" value [";"]
@@ -2811,6 +2862,7 @@ and the
 | `as-path neighbor-is '65001'` | `route.as-path.first == 65001` |
 | `as-path unique-length ge 5` | `route.as-path.unique-len >= 5` (one hop per `AS_SET`) |
 | `as-path in (ios-regex '...')` | `route.as-path matches "..."` |
+| `as-path-set NAME` of `ios-regex` entries, `as-path in NAME` | `as-path-set NAME { "...", "..." }`, `route.as-path in NAME` (translate each expression to the `matches` dialect) |
 | `community matches-any NAME` | `route.communities in NAME` |
 | `community-set` elements `65000:*`, `65000:[100..199]`, `private-as:*` | `community-set NAME { 65000:*, 65000:100..199, PRIVATE_AS:* }` (see [Community patterns](#community-patterns)) |
 | `validation-state is invalid` | `route.rpki == invalid` |
@@ -3530,6 +3582,7 @@ settles these cases:
 | `ast.decl.prefix-set.ge-le` | v1 | prefix-set entry `ge`/`le` bounds |
 | `ast.decl.community-set` | v1 | `community-set` definition |
 | `ast.decl.asn-set` | v1 | `asn-set` definition |
+| `ast.decl.as-path-set` | v1 | `as-path-set` definition |
 | `ast.decl.dataset.prefix-set` | v1 | `dataset prefix-set` declaration |
 | `ast.decl.dataset.asn-set` | v1 | `dataset asn-set` declaration |
 | `ast.decl.dataset.community-set` | v1 | `dataset community-set` declaration |
@@ -3599,6 +3652,7 @@ settles these cases:
 | `ir.guard.community-in-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.community-kind-in-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.as-path-matches` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
+| `ir.guard.as-path-matches-set` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.as-path-len` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.origin-as-eq` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
 | `ir.guard.origin-as-ne` | outside_v1 | internal compiled form; decisions that reach it are pinned through the source constructs that lower to it, and it may be split, merged or renamed |
@@ -3668,7 +3722,7 @@ settles these cases:
 No `while` and no unbounded iteration of any kind — `for`
 iterates finite sources only, capped and fuel-metered. No
 user-defined types, no maps (safety is total by construction —
-ADR-0096 Decision 2). No `as-path-set`. `if` nests at most four levels
+ADR-0096 Decision 2). `if` nests at most four levels
 deep (use `else if` or split the term; joining conditions with `&&` works
 only where no operand can fail closed, since `&&` operands may evaluate in
 either order). No

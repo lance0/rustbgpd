@@ -262,6 +262,7 @@ fn group_style(head_kind: Tok, head_text: &str, ctx: Ctx) -> (Ctx, bool) {
         Tok::PrefixSetKw | Tok::CommunitySetKw | Tok::AsnSetKw => (Ctx::CommaList, true),
         Tok::RouteKw | Tok::PeerKw if ctx == Ctx::Test => (Ctx::FieldList, true),
         Tok::Ident if head_text == "dataset" && ctx == Ctx::Test => (Ctx::CommaList, true),
+        Tok::Ident if head_text == "as-path-set" && ctx == Ctx::Top => (Ctx::CommaList, true),
         // `for` and `fn` bodies always expand (canon: the docs never
         // inline them); unknown heads expand defensively.
         _ => (Ctx::Body, false),
@@ -393,6 +394,7 @@ fn is_starter(children: &[Node<'_>], i: usize, ctx: Ctx, prev: Tok, expr_head: b
             Tok::PrefixSetKw | Tok::CommunitySetKw | Tok::AsnSetKw => prev != Tok::Colon,
             Tok::Ident => match *text {
                 "import" => peek_kind(children, i, 1) == Some(Tok::Str),
+                "as-path-set" => peek_is_ident(children, i, 1),
                 "fn" => {
                     peek_is_ident(children, i, 1) && peek_kind(children, i, 2) == Some(Tok::LParen)
                 }
