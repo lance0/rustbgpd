@@ -176,8 +176,8 @@ peer-wide forced resync. Enhanced Route Refresh peers receive `BoRR ->
 withdrawals / announcements -> EoRR` for that family only; non-ERR peers keep a
 routes-only response without a trailing End-of-RIB; and other families of the
 peer are not re-sent. If a plain refresh merges with a waiting `IMMEDIATE`
-refresh while the peer's writer is full, the merged answer keeps the plain
-refresh's trailing End-of-RIB for non-ERR peers. Before the family's initial
+refresh while a plain refresh is waiting, the merged or direct answer keeps the
+plain refresh's trailing End-of-RIB for non-ERR peers. Before the family's initial
 End-of-RIB (including during ORF gate lift, `gr_eor_grace_time`, or selection
 deferral) and on malformed/unknown ORF resets, the existing forced-resync path
 remains unchanged so paced initial release and pre-EoR filter updates behave as

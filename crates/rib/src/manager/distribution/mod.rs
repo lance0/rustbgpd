@@ -11246,12 +11246,20 @@ impl RibManager {
             // no selection hold applies, an IMMEDIATE ORF update is a normal
             // route refresh request for this single family. Answer it through
             // the shared refresh path (BoRR/EoRR for ERR peers, no trailing
-            // End-of-RIB for legacy peers, and other families untouched).
+            // End-of-RIB for legacy peers unless a plain refresh is already
+            // waiting for this family, and other families untouched).
+            let plain_refresh_waiting = self
+                .pending_refresh
+                .get(&peer)
+                .is_some_and(|families| families.contains(&family))
+                && !self.pending_refresh_suppress_eor.contains(&(peer, family));
             let _ = self.send_route_refresh_response_inner(
                 peer,
                 afi,
                 safi,
-                super::route_refresh::FamilyReplayKind::PeerRefresh { suppress_eor: true },
+                super::route_refresh::FamilyReplayKind::PeerRefresh {
+                    suppress_eor: !plain_refresh_waiting,
+                },
             );
         } else if registered && (reset || lifts_gate) {
             // If this peer's EoR for the family was withheld at `PeerUp`

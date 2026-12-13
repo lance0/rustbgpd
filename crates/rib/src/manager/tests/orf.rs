@@ -3893,3 +3893,159 @@ fn immediate_orf_merged_with_plain_refresh_keeps_trailing_eor_in_both_orders() {
         assert!(!manager.pending_refresh_suppress_eor.contains(&(peer, v4)));
     }
 }
+
+/// If a plain ROUTE-REFRESH was queued while the writer was full, the writer
+/// drains, and an IMMEDIATE ORF arrives before the resync tick (so the
+/// IMMEDIATE is answered directly and retires the queued entry), the answer
+/// keeps the queued plain refresh's trailing End-of-RIB for non-ERR peers and
+/// `BoRR`/`EoRR` for ERR peers. When only an IMMEDIATE was queued and another
+/// IMMEDIATE is answered directly, no End-of-RIB is emitted.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers queued plain refresh (ERR and non-ERR) and queued IMMEDIATE followed by direct IMMEDIATE"
+)]
+fn immediate_orf_answered_directly_after_queued_plain_refresh_keeps_eor() {
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let v4 = (Afi::Ipv4, Safi::Unicast);
+    let v4_markers = vec![
+        (v4.0, v4.1, RouteRefreshSubtype::BoRR),
+        (v4.0, v4.1, RouteRefreshSubtype::EoRR),
+    ];
+
+    // (1) Plain refresh queued while writer full -> writer drains -> IMMEDIATE
+    // answered directly before resync tick -> carries trailing EoR and BoRR/EoRR.
+    for enhanced in [true, false] {
+        let (mut manager, out_tx, mut out_rx, p1, p2, _v6) =
+            seeded_multi_family_orf_manager(peer, 4);
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer,
+            session_id: 7,
+            peer_restart_state: false,
+            peer_gr_helper: false,
+            peer_restart_time: 0,
+            peer_gr_families: vec![],
+            peer_enhanced_refresh: enhanced,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        manager.handle_update(RibUpdate::RouteRefreshRequest {
+            queued: Arc::default(),
+            peer,
+            session_id: 7,
+            afi: v4.0,
+            safi: v4.1,
+        });
+        assert!(manager.pending_refresh[&peer].contains(&v4));
+        assert!(!manager.pending_refresh_suppress_eor.contains(&(peer, v4)));
+
+        // Writer drains BEFORE any resync tick runs.
+        while out_rx.try_recv().is_ok() {}
+
+        // IMMEDIATE ORF arrives and is answered directly, clearing the queued plain request.
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+        )
+        .unwrap();
+        let mut updates = Vec::new();
+        for _ in 0..4 {
+            while let Ok(u) = out_rx.try_recv().map(delivered) {
+                updates.push(u);
+            }
+            manager.resync_dirty_peers_bounded();
+        }
+        assert_eq!(
+            updates.len(),
+            1,
+            "enhanced={enhanced}: single direct answer"
+        );
+        assert_eq!(
+            updates[0].refresh_markers, v4_markers,
+            "enhanced={enhanced}"
+        );
+        assert_eq!(
+            updates[0].end_of_rib,
+            vec![v4],
+            "enhanced={enhanced}: direct answer keeps queued plain refresh's EoR"
+        );
+        assert_eq!(
+            updates[0]
+                .announce
+                .iter()
+                .map(|r| r.prefix)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p1)]
+        );
+        assert_eq!(
+            updates[0]
+                .unicast_withdrawals()
+                .map(|(p, _)| *p)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p2)]
+        );
+        assert!(!manager.pending_refresh.contains_key(&peer));
+        assert!(!manager.pending_refresh_suppress_eor.contains(&(peer, v4)));
+    }
+
+    // (2) Only an IMMEDIATE queued while writer full -> writer drains -> second
+    // IMMEDIATE answered directly before resync tick -> still no trailing EoR.
+    {
+        let (mut manager, out_tx, mut out_rx, p1, p2, _v6) =
+            seeded_multi_family_orf_manager(peer, 4);
+        while out_tx.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p2)]],
+        )
+        .unwrap();
+        assert!(manager.pending_refresh[&peer].contains(&v4));
+        assert!(manager.pending_refresh_suppress_eor.contains(&(peer, v4)));
+
+        while out_rx.try_recv().is_ok() {}
+
+        push_orf_groups(
+            &mut manager,
+            peer,
+            WhenToRefresh::Immediate,
+            vec![vec![orf_remove_all(), orf_permit(10, 0, 32, p1)]],
+        )
+        .unwrap();
+        let mut updates = Vec::new();
+        for _ in 0..4 {
+            while let Ok(u) = out_rx.try_recv().map(delivered) {
+                updates.push(u);
+            }
+            manager.resync_dirty_peers_bounded();
+        }
+        assert_eq!(updates.len(), 1);
+        assert_eq!(updates[0].refresh_markers, v4_markers);
+        assert_eq!(
+            updates[0].end_of_rib,
+            [] as [(Afi, Safi); 0],
+            "two IMMEDIATE ORFs with no plain refresh must emit no EoR"
+        );
+        assert_eq!(
+            updates[0]
+                .announce
+                .iter()
+                .map(|r| r.prefix)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p1)]
+        );
+        assert_eq!(
+            updates[0]
+                .unicast_withdrawals()
+                .map(|(p, _)| *p)
+                .collect::<Vec<_>>(),
+            vec![Prefix::V4(p2)]
+        );
+        assert!(!manager.pending_refresh.contains_key(&peer));
+        assert!(!manager.pending_refresh_suppress_eor.contains(&(peer, v4)));
+    }
+}
