@@ -668,15 +668,15 @@ resolved.
   [explicit outbound replay](api.md#replay-one-peers-unicast-routes-with-terminal-eors)
   can create a new outbound boundary for eligible collectors. It reannounces
   routes on the live BGP session; require terminal BMP EoRs, not just a
-  successful scheduling response. An individual Route Monitoring event lost
-  to BMP-channel saturation cannot be recovered from history, so the
-  daemon guarantees such a loss is collector-detectable, never silent:
-  per-peer `PeerUp`/`PeerDown` delivery from sessions to the BMP
-  manager is reliable, and a Route Monitoring event dropped on a full
-  session→manager channel (counted in `bmp_source_drops_total`) forces
-  a synthetic `PeerDown`/`PeerUp` peer-state reset on the stream so
-  collectors discard the now-incomplete view and rebuild from live
-  traffic. The per-collector fan-out queue remains non-blocking
+  successful scheduling response. If the BMP queue fills before the first
+  Peer Up, collectors can see a normal Peer Up followed by an incomplete
+  table. No Peer Down warns them about the skipped updates. A session that
+  ends before Peer Up reaches the queue is invisible to collectors. Monitor
+  `bmp_source_drops_total` for losses and `bmp_stream_diverged` for a pending
+  Peer Up or reset. A lost route mirror **after** Peer Up triggers a synthetic
+  Peer Down/Peer Up reset so collectors discard the incomplete live view.
+  See [rebuilding the view](operations.md#bmp-collector-unreachable).
+  The per-collector fan-out queue remains non-blocking
   (`bmp_collector_drops_total`); a full or closed queue automatically fences
   only that collector generation. The client closes TCP without BMP
   Termination and retries after one second, which per RFC 7854 discards all

@@ -307,6 +307,12 @@ impl PeerSession {
             )));
             return;
         };
+        if self.bmp_peer_up_pending() {
+            let _ = response.send(Err(PeerCommandError::ReplayUnavailable(
+                "BMP Peer Up pending; retry after the monitoring queue drains".into(),
+            )));
+            return;
+        }
         let (replay, enrolled) = BmpReplay::new(REPLAY_TIMEOUT);
         let deadline = tokio::time::Instant::now() + REPLAY_TIMEOUT;
         let mut peer_info = self.build_bmp_peer_info();
