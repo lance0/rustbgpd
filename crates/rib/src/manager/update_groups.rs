@@ -4274,11 +4274,7 @@ impl RibManager {
             unicast,
         );
         super::helpers::set_adj_rib_out_prefixes(&series, super::helpers::L3VPN_FAMILIES, vpn);
-        if self.outbound_prefix_limits.contains_key(&peer) {
-            self.refresh_outbound_limit_gauges(peer);
-        } else {
-            self.refresh_outbound_usage_gauges(peer);
-        }
+        self.refresh_outbound_gauges(peer);
         self.recover_outbound_limit_headroom(peer);
     }
 
