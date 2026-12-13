@@ -3991,6 +3991,7 @@ async fn evpn_sessions_synced_waits_for_selection_deferral_release() {
                 session_id: 1,
                 peer_restart_state: false,
                 peer_gr_helper: true,
+                peer_restart_time: 120,
                 peer_gr_families: evpn_sendable(),
                 peer_enhanced_refresh: true,
                 peer_llgr_families: Vec::new(),

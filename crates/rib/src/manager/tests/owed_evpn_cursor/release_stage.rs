@@ -12,6 +12,7 @@ fn waiter_up(manager: &mut RibManager, address: Ipv4Addr, session_id: u64) -> Re
         session_id,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![EVPN],
         peer_enhanced_refresh: true,
         peer_llgr_families: vec![],

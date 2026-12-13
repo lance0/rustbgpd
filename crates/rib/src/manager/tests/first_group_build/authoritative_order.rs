@@ -299,6 +299,20 @@ async fn departure_before_queued_restore_gets_not_found_and_rejoin_uses_new_sess
 }
 
 #[tokio::test]
+async fn validation_cannot_publish_inside_an_accepted_reload() {
+    let mut reload = Reload::new();
+    reload
+        .manager
+        .start_vrp_walk(Arc::new(rustbgpd_rpki::VrpTable::new(vec![])), None, None);
+    let _reply = reload.forward();
+    let marker = reload.accept();
+    assert!(reload.manager.accepted_reload_build());
+    assert!(!reload.manager.advance_validation_walk());
+    let (m, _) = reload.finish(marker).await;
+    assert!(m.validation_walk.is_none());
+}
+
+#[tokio::test]
 async fn rpki_refresh_behind_accepted_reload_revalidates_a_staged_prefix() {
     use rustbgpd_rpki::{VrpEntry, VrpTable};
 

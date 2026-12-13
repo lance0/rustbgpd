@@ -440,7 +440,7 @@ impl AcceptedConfigSnapshot {
         prior: &Self,
         live_bindings: &rustbgpd_policy::datasets::DatasetBindings,
     ) -> Result<Self, String> {
-        Self::load_captured(path, Some(prior), Some(live_bindings), || {})
+        Self::load_captured(path, Some(prior), Some(live_bindings), || {}, || {})
     }
 
     fn load_with_hook(
@@ -452,6 +452,7 @@ impl AcceptedConfigSnapshot {
             path,
             prior,
             prior.map(|snapshot| &snapshot.config.policy.dataset_bindings),
+            || {},
             after_capture,
         )
     }
@@ -460,24 +461,34 @@ impl AcceptedConfigSnapshot {
         path: &Path,
         prior: Option<&Self>,
         live_bindings: Option<&rustbgpd_policy::datasets::DatasetBindings>,
+        after_read: impl FnOnce(),
         after_capture: impl FnOnce(),
     ) -> Result<Self, String> {
-        // Stat the open file before reading it, so the mtime describes these
-        // bytes even if the operator saves again (in place or by rename)
-        // while the load or the reload that follows is still running.
+        // Check the same open file on both sides of the read. A valid TOML
+        // prefix can omit neighbors while an in-place save is in progress.
+        // Leave ctime out: a rename over the path, a chmod or a
+        // hard link changes it too, while the open file stays complete.
         let (bytes, read_mtime, source_file_target) = super::open_config_file(path)
             .and_then(|(mut file, target)| {
-                let mtime = file
-                    .metadata()
-                    .and_then(|meta| meta.modified())
-                    .ok()
-                    .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok());
+                let before = file.metadata()?;
+                let modified = before.modified()?;
                 let mut bytes = Vec::new();
                 rustbgpd_api::credential_file::read_bounded(
                     &mut file,
                     super::MAX_CONFIG_FILE_BYTES,
                     &mut bytes,
                 )?;
+                after_read();
+                let after = file.metadata()?;
+                let changed = before.len() != after.len()
+                    || after.len() != bytes.len() as u64
+                    || modified != after.modified()?;
+                if changed {
+                    return Err(std::io::Error::other(
+                        "changed while reading; retry after the save finishes",
+                    ));
+                }
+                let mtime = modified.duration_since(std::time::UNIX_EPOCH).ok();
                 Ok((bytes, mtime, target))
             })
             .map_err(|error| format!("error: failed to read {}: {error}", path.display()))?;
@@ -1486,6 +1497,67 @@ log_format = "json"
             after.manifest.datasets[0].sha256
         );
         assert_ne!(before.source_sha256, after.source_sha256);
+    }
+
+    #[test]
+    fn config_changed_during_read_rejects_a_valid_prefix() {
+        use std::io::Write as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let prior = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        // The second case rewrites bytes in place, so only the mtime moves.
+        for append in [true, false] {
+            let error = AcceptedConfigSnapshot::load_captured(
+                &path,
+                Some(&prior),
+                Some(&prior.config.policy.dataset_bindings),
+                || {
+                    let mut file = fs::OpenOptions::new()
+                        .write(true)
+                        .append(append)
+                        .open(&path)
+                        .unwrap();
+                    if append {
+                        writeln!(file, "\n# rest of save").unwrap();
+                    } else {
+                        let bytes = fs::read(&path).unwrap();
+                        file.write_all(&bytes).unwrap();
+                        file.set_modified(std::time::UNIX_EPOCH).unwrap();
+                    }
+                },
+                || {},
+            )
+            .err()
+            .expect("must not accept an incomplete save");
+            assert!(
+                error.contains("changed while reading; retry after the save finishes"),
+                "append={append}: {error}"
+            );
+        }
+        AcceptedConfigSnapshot::load(&path, Some(&prior)).expect("complete save loads");
+    }
+
+    #[test]
+    fn config_replaced_by_rename_during_read_keeps_the_complete_old_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = fixture(dir.path());
+        let prior = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        let replacement = dir.path().join("replacement.toml");
+        let mut text = fs::read_to_string(&path).unwrap();
+        text.push_str("\n# next generation\n");
+        fs::write(&replacement, text).unwrap();
+        let during = AcceptedConfigSnapshot::load_captured(
+            &path,
+            None,
+            None,
+            || fs::rename(&replacement, &path).unwrap(),
+            || {},
+        )
+        .expect("a rename leaves the open file complete");
+        assert_eq!(during.read_sha256, prior.read_sha256);
+        let next = AcceptedConfigSnapshot::load(&path, None).unwrap();
+        assert_ne!(next.read_sha256, prior.read_sha256);
     }
 
     #[test]

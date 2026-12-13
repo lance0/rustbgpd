@@ -2051,6 +2051,7 @@ impl RibManager {
                 session_id,
                 peer_restart_state: false,
                 peer_gr_helper: true,
+                peer_restart_time: 120,
                 peer_gr_families: gate_families.to_vec(),
                 peer_enhanced_refresh: true,
                 peer_llgr_families: Vec::new(),
@@ -2794,7 +2795,7 @@ impl RibManager {
     /// its query seams or Tokio yields.
     pub fn bench_drain_primary_updates(&mut self) {
         loop {
-            if self.process_next_route_chunk() {
+            if self.process_next_route_chunk() || self.advance_validation_walk() {
                 continue;
             }
             let Some(update) = self.try_recv_primary() else {

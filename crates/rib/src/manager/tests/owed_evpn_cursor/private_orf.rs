@@ -61,6 +61,7 @@ fn reconnect_with_ipv4_orf(manager: &mut RibManager, peer: PeerId) -> Receiver {
         session_id: 1,
         peer_restart_state: false,
         peer_gr_helper: true,
+        peer_restart_time: 120,
         peer_gr_families: vec![V4],
         peer_enhanced_refresh: false,
         peer_llgr_families: vec![],
