@@ -1799,6 +1799,86 @@ fn operator_replay_sends_the_owed_marker_as_an_ordinary_envelope() {
     );
 }
 
+/// An accepted replay reserves all six slots. Artificially lose the
+/// reservation after IPv4 absorption or after both absorptions. No replay
+/// terminal can certify the partial result.
+fn interrupted_replay(slots: usize) {
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    let families = vec![V4, V6];
+    let mut manager = manager(8);
+    let mut source = up(&mut manager, peer_v4(SOURCE), families.clone());
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 28, 2));
+    let mut rx = up_session(&mut manager, peer, 0, families.clone(), 6);
+    send_all(&mut rx);
+    let charge = crate::OutboundCharge::new(&manager.outbound_credit_handle(peer), 8);
+    let mut v6 = route(1, 0);
+    v6.prefix = typed_prefix(Afi::Ipv6, 1);
+    v6.next_hop = "2001:db8::1".parse().unwrap();
+    received(&mut manager, vec![route(0, 0), v6], vec![], vec![], vec![]);
+    send_all(&mut source);
+    for &family in &families {
+        assert_eq!(owed(&manager, peer, family), 1);
+        manager.owe_eor(peer, family);
+    }
+    drop(charge);
+
+    // Exercise the production fallback rather than the test-only assertion
+    // that rejects leaving a free marker for the tick.
+    manager.eor.allow_unsettled = true;
+    manager.test_replay_slots_after_accept = Some(slots);
+    let (token, _enrolled) = rustbgpd_bmp::BmpReplay::new(Duration::from_secs(5));
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplayPeerOutbound {
+        peer,
+        session_id: 0,
+        families,
+        replay: Arc::clone(&token),
+        reply,
+    });
+    response
+        .try_recv()
+        .unwrap()
+        .expect("accepted before failure");
+    assert!(!token.is_valid(), "publication failed");
+    let sent = send_all(&mut rx);
+    assert!(sent.iter().all(|update| update.replay.is_none()));
+    assert_eq!(sent[0].announce[0].prefix, route_prefix(0));
+    assert_eq!(manager.owes(peer, V6), slots == 1);
+    if slots == 2 {
+        assert_eq!(sent[1].announce[0].prefix, typed_prefix(Afi::Ipv6, 1));
+    }
+    assert!(sent.iter().all(|update| update.end_of_rib.is_empty()));
+    assert_eq!(manager.eor_pending(peer), HashSet::from([V4, V6]));
+    assert!(manager.eor_retry_ready(peer, V4));
+    assert_eq!(manager.eor_retry_ready(peer, V6), slots == 2);
+    assert!(manager.marker_retry_pending());
+
+    manager.retry_eor_markers_bounded();
+    let sent = send_all(&mut rx);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].replay.is_none());
+    let expected = if slots == 1 { vec![V4] } else { vec![V4, V6] };
+    assert_eq!(sent[0].end_of_rib.len(), expected.len());
+    for family in expected {
+        assert!(sent[0].end_of_rib.contains(&family));
+        assert!(!manager.eor.owes(peer, family));
+    }
+    assert_eq!(manager.eor.owes(peer, V6), slots == 1);
+    manager.retry_eor_markers_bounded();
+    assert!(send_all(&mut rx).is_empty(), "no second marker");
+    assert_eq!(manager.eor.unsettled_tick_finds, slots);
+}
+
+#[test]
+fn replay_interrupt_during_second_absorption() {
+    interrupted_replay(1);
+}
+
+#[test]
+fn replay_interrupt_during_first_table() {
+    interrupted_replay(2);
+}
+
 /// A marker waits only for its family's owed key, and a release cannot
 /// absorb the key while the receiver's last operation is live. The source
 /// then withdraws the route: the key was never sent, so it is cancelled,
