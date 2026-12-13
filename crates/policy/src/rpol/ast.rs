@@ -76,6 +76,10 @@ impl CommunitySetIndex {
             };
             index.first[kind].get_or_insert(member);
             index.has_rt_or_ro |= match &entry.node {
+                CommunityMember::Exact(CommunityMatch::ExactExt(raw)) => {
+                    let ec = rustbgpd_wire::ExtendedCommunity::new(*raw);
+                    ec.route_target().is_some() || ec.route_origin().is_some()
+                }
                 CommunityMember::Exact(cm) => matches!(
                     cm,
                     CommunityMatch::RouteTarget { .. } | CommunityMatch::RouteOrigin { .. }
@@ -332,10 +336,7 @@ pub enum CommunityLit {
         /// IPv4 address (selects the type 0x01 wire encoding).
         ipv4_admin: bool,
     },
-    /// A well-known extended community by raw 8-byte value —
-    /// `OV_VALID` / `OV_NOT_FOUND` / `OV_INVALID` (RFC 8097
-    /// origin-validation state). The name is resolved at parse time;
-    /// matching and add/remove operate on the exact wire value.
+    /// Exact wire value of an `OV_*`, `LB:`, `COLOR:` or `0x` literal.
     ExtRaw(u64),
 }
 
@@ -347,7 +348,7 @@ pub enum CommunityKind {
     Standard,
     /// Large (RFC 8092).
     Large,
-    /// Extended (RFC 4360 RT/RO).
+    /// Extended (eight wire octets).
     Ext,
     /// Every kind: `remove any-community in S` only (LAN-2794), the
     /// kind-agnostic removal for a set that mixes kinds.

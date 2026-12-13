@@ -4745,6 +4745,14 @@ local administrator. Thus `RT:65535:70000` is valid, while
 `RT:65536:70000` and `RT:192.0.2.1:70000` are rejected. Match expressions
 remain encoding-agnostic across the three forms.
 
+[`.rpol` literals](rpol-language.md#lexical-structure) also accept
+`LB:65000:125000000` (non-transitive link bandwidth), `COLOR:100` (zero
+flags) and `0x` followed by 16 hex digits in wire order. These are not
+TOML policy strings. The integer bytes/s value rounds to single precision,
+so nearby rates can name the same community. Weighted ECMP can use both
+forms, but `LB:` matches only the non-transitive form; match the transitive
+form by its raw value, e.g. `0x0004fde84cee6b28` for the rate above.
+
 ### AS_PATH regex
 
 The `match_as_path` field accepts regular expressions with the Cisco/Quagga `_`

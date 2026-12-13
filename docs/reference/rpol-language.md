@@ -107,8 +107,26 @@ boundaries; each finding carries its error message.
     origin-validation states (non-transitive opaque, type `0x43`
     sub-type `0x00`, state in the last octet), matched and
     added/removed by exact wire value.
+  - Link bandwidth: `LB:65000:125000000` writes **non-transitive**
+    `0x4004` ([RFC 10005 §2](https://www.rfc-editor.org/rfc/rfc10005#section-2)).
+    The ASN must fit in 16 bits; for a larger ASN use `AS_TRANS` (23456).
+    The rate is an unsigned 64-bit integer in **bytes per second**, including
+    zero. It rounds to the nearest wire value (IEEE 754 binary32, ties to
+    even), so `LB:1:16777216` and `LB:1:16777217` are the same community.
+    Weighted ECMP reads both types, but `LB:` does **not** match or remove
+    a neighbor's transitive `0x0004` value. Use its raw bytes instead:
+    `0x0004fde84cee6b28` for the transitive form of the example above.
+  - Color: `COLOR:100` writes type `0x030b`, zero flags and a 32-bit
+    unsigned color ([RFC 9012 §4.3](https://www.rfc-editor.org/rfc/rfc9012#section-4.3)).
+    Policy compares all eight octets, not just the color number. To select
+    a value with other flags, use its raw bytes.
+  - Raw extended community: `0x` followed by exactly 16 hex digits in wire
+    order, as in `rbgp` output. `0x030b000000000064` and `COLOR:100` give
+    the same exact match, set member and action. `fmt` keeps the spelling
+    you wrote. A raw RT or RO probe selects one encoding; as with typed
+    RT/RO actions, adding or removing uses the decoded administrator pair.
   - Community pattern, valid only as a `community-set` or dataset member:
-    a standard, large or extended literal whose fields may also be `*`,
+    a standard, large, RT or RO literal whose fields may also be `*`,
     an inclusive range `a..b`, or `PRIVATE_AS` — `65000:*`, `*:666`,
     `65000:100..199`, `PRIVATE_AS:*`, `65000:1..9:*`, `RT:65000:*` (see
     "Sets"). A pattern is one token: `65000:*` and `65000 : *` differ.
@@ -1581,7 +1599,7 @@ to the loop term, like any loop body.
 | `remove community *` / `remove large-community *:*:*` / `remove ext-community *` | every arrived community of that kind, except that `remove community *` keeps well-known communities (see below) |
 | `remove community in scrub` / `remove community not in allow` | every arrived community of that kind that is (or, with `not in`, is not) a member of the community-set; `large-community` and `ext-community` likewise (see below) |
 | `remove any-community in twins` | every arrived community, of any kind, that is a member of a set that mixes kinds (`in` only) |
-| `add ext-community RT:65001:100` / `remove ...` | extended communities (RT/RO, or well-known: `add ext-community OV_INVALID`) |
+| `add ext-community RT:65001:100` / `remove ...` | extended communities (`RT:`, `RO:`, `OV_*`, `LB:`, `COLOR:` or eight raw octets in hex) |
 | `prepend as <asn> <count>` | prepend `<count>` copies of `<asn>` (ASN: 1–4294967295; count: literal 1–255); prepends accumulate, each later one to the left, up to 255 ASNs per route (see below) |
 | `prepend as self\|peer\|origin\|path-first <count>` | prepend a computed ASN (see below) |
 
@@ -1716,11 +1734,10 @@ test scrubbed {
   (2-octet AS, 4-octet AS, IPv4 administrator, transitive or not), and keeps
   every other extended community: BGP encapsulation (RFC 9012), color, EVPN
   types such as Router's MAC and ES-Import, link bandwidth, origin-validation
-  state and opaque or experimental values. A set can name only RT, RO and
-  origin-validation values, so without this rule an allow-list of route
-  targets would strip the encapsulation, color and EVPN communities that EVPN
-  reflection and SR-TE steering depend on. `remove ext-community in SET`
-  removes whatever the set names, the origin-validation state included.
+  state and opaque or experimental values. This keeps a route-target
+  allow-list from stripping communities needed for EVPN reflection and
+  SR-TE steering. `remove ext-community in SET` removes whatever the set
+  names, including exact link bandwidth, color and raw values.
 - **The set** must be a `community-set` whose members are all of the
   action's kind, with at least one: a member of another kind could never be
   removed, `in` with none would remove nothing and `not in` every value, and
@@ -2804,6 +2821,8 @@ and the
 | `delete community all` | `remove community *` |
 | `delete community in NAME` / `delete community not in NAME` | `remove community in NAME` / `remove community not in NAME` (well-known values: see [Removing by set membership](#removing-by-set-membership)) |
 | `delete extcommunity rt in NAME` / `delete extcommunity rt not in NAME` | `remove ext-community in NAME` / `remove ext-community not in NAME`; `not in` acts on route targets and route origins only, so other extended communities stay |
+| `extcommunity-set bandwidth` | `community-set rates { LB:65000:125000000 }` (bytes/s, non-transitive; use raw hex for transitive) |
+| `extcommunity-set opaque` (color) | `community-set colors { COLOR:100 }` (zero flags); use `0x` and 16 hex digits for other opaque values |
 | `prepend as-path 65000 3` | `prepend as 65000 3` |
 | `set next-hop self` | `set next-hop self` |
 | `pass` followed by the policy end | `accept`, or nothing when no `default-action reject` is declared |
@@ -3407,6 +3426,9 @@ settles these cases:
 | `ast.literal.route-target-ipv4` | v1 | Route Target literal with an IPv4 administrator, `RT:192.0.2.1:7` |
 | `ast.literal.route-origin-ipv4` | v1 | Route Origin literal with an IPv4 administrator, `RO:192.0.2.1:7` |
 | `ast.literal.well-known-ext` | v1 | `OV_VALID`/`OV_NOT_FOUND`/`OV_INVALID` literal |
+| `ast.literal.link-bandwidth` | v1 | `LB:asn:bytes-per-second` literal |
+| `ast.literal.color` | v1 | `COLOR:n` literal |
+| `ast.literal.raw-ext` | v1 | `0x` plus 16 hex digits literal |
 | `ast.action.prepend` | v1 | `prepend as <asn\|parameter> <count>` |
 | `ast.action.let` | v1 | immutable `let` binding |
 | `ast.action.break` | v1 | `break` out of a loop |
@@ -3519,6 +3541,9 @@ settles these cases:
 | `ast.set.community.route-target` | v1 | `RT:` member |
 | `ast.set.community.route-origin` | v1 | `RO:` member |
 | `ast.set.community.well-known-ext` | v1 | `OV_VALID`/`OV_NOT_FOUND`/`OV_INVALID` member |
+| `ast.set.community.link-bandwidth` | v1 | `LB:asn:bytes-per-second` member |
+| `ast.set.community.color` | v1 | `COLOR:n` member |
+| `ast.set.community.raw-ext` | v1 | `0x` plus 16 hex digits member |
 | `ast.set.pattern.standard` | v1 | standard community pattern, `65000:*` |
 | `ast.set.pattern.large` | v1 | large community pattern, `65000:1:*` |
 | `ast.set.pattern.route-target` | v1 | `RT:` pattern |
