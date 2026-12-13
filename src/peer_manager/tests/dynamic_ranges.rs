@@ -56,6 +56,37 @@ fn add_dynamic_range_appends_and_is_matchable() {
 }
 
 #[test]
+fn add_dynamic_range_refuses_ebgp_only_modes_before_mutation() {
+    for fields in [
+        "route_server_client = true",
+        "role = \"peer\"",
+        "remove_private_as = \"all\"",
+    ] {
+        let mut mgr = dynamic_test_manager();
+        let group = toml::from_str(fields).unwrap();
+        mgr.current_config
+            .peer_groups
+            .insert("external".into(), group);
+        let before = mgr.current_config.dynamic_neighbors.clone();
+        let prefix = "10.9.0.0/24";
+        let err = mgr
+            .add_dynamic_range(prefix.into(), "external".into(), 65001, None)
+            .unwrap_err();
+        assert!(
+            matches!(err, rustbgpd_api::peer_types::DynamicRangeError::Invalid(ref reason) if reason.contains("eBGP")),
+            "{err:?}"
+        );
+        assert_eq!(mgr.current_config.dynamic_neighbors, before);
+        assert!(
+            mgr.match_dynamic_range("10.9.0.1".parse().unwrap())
+                .is_none()
+        );
+        mgr.add_dynamic_range(prefix.into(), "external".into(), 0, None)
+            .unwrap();
+    }
+}
+
+#[test]
 fn add_dynamic_range_refuses_effective_dampening_before_mutation() {
     for global_default in [false, true] {
         let mut mgr = dynamic_test_manager();

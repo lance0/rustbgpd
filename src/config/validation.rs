@@ -147,6 +147,7 @@ struct EffectivePeerModes {
     route_server_client: bool,
     per_client_best: bool,
     next_hop_ownership: bool,
+    remove_private_as: bool,
     role: bool,
     strict_role: bool,
 }
@@ -181,6 +182,8 @@ impl EffectivePeerModes {
                 .next_hop_ownership
                 .or_else(|| group.and_then(|g| g.next_hop_ownership))
                 .is_some(),
+            remove_private_as: neighbor.remove_private_as.is_some()
+                || group.is_some_and(|g| g.remove_private_as.is_some()),
             role: neighbor
                 .role
                 .or_else(|| group.and_then(|g| g.role))
@@ -203,6 +206,7 @@ impl EffectivePeerModes {
             route_server_client: group.route_server_client.unwrap_or(false),
             per_client_best: group.per_client_best.unwrap_or(false),
             next_hop_ownership: group.next_hop_ownership.is_some(),
+            remove_private_as: group.remove_private_as.is_some(),
             role: group.role.is_some(),
             strict_role: group.strict_role.unwrap_or(false),
         }
@@ -395,6 +399,7 @@ fn validate_local_ipv6_nexthop(value: &str) -> Result<(), ConfigError> {
 enum PeerModeViolation {
     RouteReflector(String),
     RouteServer(String),
+    RemovePrivateAs(String),
     Neighbor { field: &'static str, reason: String },
 }
 
@@ -403,6 +408,7 @@ impl PeerModeViolation {
         match self {
             Self::RouteReflector(reason) => ConfigError::InvalidRrConfig { reason },
             Self::RouteServer(reason) => ConfigError::InvalidRouteServerConfig { reason },
+            Self::RemovePrivateAs(reason) => ConfigError::InvalidRemovePrivateAs { reason },
             Self::Neighbor { field, reason } => ConfigError::InvalidNeighborConfig {
                 address: address.to_string(),
                 field: field.to_string(),
@@ -415,6 +421,7 @@ impl PeerModeViolation {
         match self {
             Self::RouteReflector(reason)
             | Self::RouteServer(reason)
+            | Self::RemovePrivateAs(reason)
             | Self::Neighbor { reason, .. } => reason,
         }
     }
@@ -490,10 +497,31 @@ fn validate_effective_peer_modes(
             ),
         });
     }
+    if modes.remove_private_as && modes.remote_asn == local_asn {
+        return Err(PeerModeViolation::RemovePrivateAs(format!(
+            "remove_private_as requires eBGP (remote_asn {} == local asn {local_asn})",
+            modes.remote_asn
+        )));
+    }
     Ok(())
 }
 
 impl Config {
+    pub(crate) fn validate_dynamic_peer_modes(
+        &self,
+        prefix: &str,
+        remote_asn: u32,
+        group: &PeerGroupConfig,
+    ) -> Result<(), String> {
+        validate_effective_peer_modes(
+            EffectivePeerModes::for_dynamic(remote_asn, group),
+            self.global.asn,
+            &self.global.router_id,
+            prefix,
+        )
+        .map_err(PeerModeViolation::reason)
+    }
+
     /// Refuse effective dynamic-peer enablement until received-route hooks exist.
     /// Shared by config validation and runtime range admission before mutation.
     pub(crate) fn validate_dynamic_route_flap_dampening(
@@ -1259,6 +1287,9 @@ impl Config {
                 return Err(ConfigError::InvalidSlowPeerThreshold { value });
             }
 
+            if let Some(mode) = neighbor.remove_private_as.as_deref() {
+                validate_remove_private_as_mode(mode, None)?;
+            }
             let modes = EffectivePeerModes::try_for_neighbor(neighbor, group, self.global.asn)
                 .map_err(|reason| ConfigError::InvalidOrrVantage {
                     reason: format!("neighbor {}: {reason}", neighbor.label()),
@@ -1319,22 +1350,6 @@ impl Config {
                         field: "discard_path_attributes".to_string(),
                         reason: "discard_path_attributes requires route_server_client = true"
                             .to_string(),
-                    });
-                }
-            }
-
-            if let Some(mode) = neighbor
-                .remove_private_as
-                .as_deref()
-                .or_else(|| group.and_then(|g| g.remove_private_as.as_deref()))
-            {
-                validate_remove_private_as_mode(mode, None)?;
-                if remote_asn == self.global.asn {
-                    return Err(ConfigError::InvalidRemovePrivateAs {
-                        reason: format!(
-                            "remove_private_as requires eBGP (remote_asn {} == local asn {})",
-                            neighbor.remote_asn, self.global.asn
-                        ),
                     });
                 }
             }
@@ -1766,21 +1781,13 @@ impl Config {
                 });
             };
 
-            let dynamic_modes = EffectivePeerModes::for_dynamic(dn.remote_asn, group);
-            validate_effective_peer_modes(
-                dynamic_modes,
-                self.global.asn,
-                &self.global.router_id,
-                &dn.prefix,
-            )
-            .map_err(|violation| ConfigError::InvalidDynamicNeighbor {
-                reason: format!(
-                    "dynamic_neighbors[{i}] prefix {:?} via peer_group {:?}: {}",
-                    dn.prefix,
-                    dn.peer_group,
-                    violation.reason()
-                ),
-            })?;
+            self.validate_dynamic_peer_modes(&dn.prefix, dn.remote_asn, group)
+                .map_err(|reason| ConfigError::InvalidDynamicNeighbor {
+                    reason: format!(
+                        "dynamic_neighbors[{i}] prefix {:?} via peer_group {:?}: {reason}",
+                        dn.prefix, dn.peer_group
+                    ),
+                })?;
             self.validate_dynamic_route_flap_dampening(dn.remote_asn, group)
                 .map_err(|reason| ConfigError::InvalidDynamicNeighbor {
                     reason: format!(
@@ -1792,7 +1799,7 @@ impl Config {
                 .discard_path_attributes
                 .as_ref()
                 .is_some_and(|codes| !codes.is_empty())
-                && !dynamic_modes.route_server_client
+                && !group.route_server_client.unwrap_or(false)
             {
                 return Err(ConfigError::InvalidDynamicNeighbor {
                     reason: format!(

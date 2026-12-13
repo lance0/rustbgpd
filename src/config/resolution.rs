@@ -1534,14 +1534,24 @@ impl Config {
         addr: IpAddr,
         remote_asn: u32,
         description: &str,
-        _group: &PeerGroupConfig,
+        group: &PeerGroupConfig,
         peer_group_name: &str,
         external_pinned: bool,
     ) -> Result<ResolvedNeighbor, ConfigError> {
         // Build a synthetic Neighbor that references the peer group.
         // All fields come from the group via the normal resolution path.
-        let neighbor =
+        let mut neighbor =
             Self::synthetic_dynamic_neighbor(addr, remote_asn, description, peer_group_name);
+        // Only wildcard ranges need an OPEN-time eBGP check. A fixed ASN
+        // must still match exactly, even when the group requires eBGP.
+        if remote_asn == 0
+            && (group.route_server_client == Some(true)
+                || group.role.is_some()
+                || group.next_hop_ownership.is_some()
+                || group.remove_private_as.is_some())
+        {
+            neighbor.remote_asn = super::RemoteAsn::External;
+        }
         self.resolve_neighbor_pinned(&neighbor, external_pinned)
     }
 

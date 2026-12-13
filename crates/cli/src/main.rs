@@ -1394,7 +1394,7 @@ enum DynamicNeighborAction {
         /// Peer group the dynamic peers inherit
         #[arg(long)]
         peer_group: String,
-        /// Expected remote ASN (0 = accept any ASN from OPEN)
+        /// Expected remote ASN (0 = wildcard; eBGP-only groups exclude the local ASN)
         #[arg(long = "remote-asn", default_value_t = 0)]
         asn: u32,
         /// Optional description
