@@ -639,6 +639,7 @@ async fn linux_dataplane_programs_remote_mac_with_extern_learn() {
         vni: vni(),
         mac: test_mac,
         vlan: None,
+        dst: Some(dst),
     })
     .await
     .expect("RemoveRemoteFdb");
@@ -744,6 +745,7 @@ async fn linux_dataplane_programs_vlan_scoped_remote_mac_add_remove_inner() {
         vni: EvpnInstanceId::new(100).unwrap(),
         mac: shared_mac,
         vlan: Some(10),
+        dst: Some(dst_vlan10.parse().unwrap()),
     })
     .await
     .expect("RemoveRemoteFdb vlan 10");
@@ -761,6 +763,7 @@ async fn linux_dataplane_programs_vlan_scoped_remote_mac_add_remove_inner() {
         vni: EvpnInstanceId::new(200).unwrap(),
         mac: shared_mac,
         vlan: Some(20),
+        dst: Some(dst_vlan20.parse().unwrap()),
     })
     .await
     .expect("RemoveRemoteFdb vlan 20");

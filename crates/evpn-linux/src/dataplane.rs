@@ -111,6 +111,13 @@ pub enum DataplaneOp {
         /// Keeps VLAN-aware deletes scoped to the configured bridge
         /// VLAN instead of matching another VLAN's row.
         vlan: Option<u16>,
+        /// Last VTEP destination this daemon wrote for the row. The
+        /// implementation reads the live row first and leaves it alone
+        /// when it points at a different destination. A write whose reply
+        /// was lost blocks the next FDB pass until a snapshot settles it,
+        /// so this is the settled value when the operation is emitted.
+        /// `None` when no destination was ever recorded.
+        dst: Option<IpAddr>,
     },
     /// Append one remote VTEP to the instance's all-zero-MAC
     /// ingress-replication entry on its VXLAN port (`bridge fdb append

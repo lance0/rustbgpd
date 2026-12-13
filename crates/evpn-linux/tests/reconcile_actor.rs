@@ -9042,6 +9042,7 @@ async fn peer_sync_overlay_remove_failure_defers_add_and_retries() {
             vni: vni(100),
             mac: mac(1),
             vlan: None,
+            dst: Some("10.0.0.2".parse().unwrap()),
         }));
     h.intent_tx.send(peer_sync_intent(1)).unwrap();
     let first = wait_for_generation(&mut h, 1).await;
@@ -9844,6 +9845,7 @@ mod fdb_request_recovery {
                 vni: vni(100),
                 mac: mac(1),
                 vlan: None,
+                dst: Some("10.0.0.2".parse().unwrap()),
             },
             true,
         );
@@ -10004,6 +10006,7 @@ mod fdb_request_recovery {
                 vni: vni(100),
                 mac: mac(1),
                 vlan: None,
+                dst: Some("10.0.0.2".parse().unwrap()),
             },
             false,
         );
@@ -10042,6 +10045,7 @@ mod fdb_request_recovery {
                     vni: vni(100),
                     mac: mac(1),
                     vlan: None,
+                    dst: Some("10.0.0.2".parse().unwrap()),
                 },
                 false,
             );

@@ -418,7 +418,7 @@ fn fdb_attempt_outcome(
             Some(row) if unproven_master_only(row) && prior(*vni, *mac, *vlan).is_some() => Retry,
             Some(_) => Replaced,
         },
-        DataplaneOp::RemoveRemoteFdb { vni, mac, vlan } => {
+        DataplaneOp::RemoveRemoteFdb { vni, mac, vlan, .. } => {
             let prior = prior(*vni, *mac, *vlan)
                 .map(Some)
                 .or_else(|| state.adopted_fdb.get(&(*vni, *vlan, *mac)).copied());
@@ -619,7 +619,7 @@ fn remote_fdb_key(op: &DataplaneOp) -> Option<FdbVlanKey> {
     match op {
         DataplaneOp::AddRemoteFdb { vni, mac, vlan, .. }
         | DataplaneOp::UpdateRemoteFdb { vni, mac, vlan, .. }
-        | DataplaneOp::RemoveRemoteFdb { vni, mac, vlan }
+        | DataplaneOp::RemoveRemoteFdb { vni, mac, vlan, .. }
         | DataplaneOp::InstallFdbNhg { vni, mac, vlan, .. }
         | DataplaneOp::RemoveFdbNhg { vni, mac, vlan, .. } => Some((*vni, *vlan, *mac)),
         _ => None,
@@ -6695,6 +6695,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                                 vni,
                                 mac,
                                 vlan,
+                                dst,
                             }));
                     }
                     return true;
@@ -7237,7 +7238,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         // ours.
                         !on_group && self.state.owned.record_withdrawn(*vni, *mac).is_some()
                     }
-                    DataplaneOp::RemoveRemoteFdb { vni, mac, vlan } => {
+                    DataplaneOp::RemoveRemoteFdb { vni, mac, vlan, .. } => {
                         let single_dst = self.state.owned.get(*vni, *mac).is_some_and(|entry| {
                             matches!(entry.kind, OwnedEntryKind::SingleDst { .. })
                         });
@@ -7448,7 +7449,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 let seq = desired.get(*vni, *mac).and_then(|e| e.mobility_sequence);
                 self.record_full_fdb(*vni, *mac, OwnedEntry::single_dst_in_vlan(*dst, seq, *vlan));
             }
-            DataplaneOp::RemoveRemoteFdb { vni, mac, vlan }
+            DataplaneOp::RemoveRemoteFdb { vni, mac, vlan, .. }
             | DataplaneOp::RemoveFdbNhg { vni, mac, vlan, .. } => {
                 self.state.adopted_fdb.remove(&(*vni, *vlan, *mac));
                 self.state.owned.record_withdrawn(*vni, *mac);
@@ -8010,7 +8011,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             return;
         }
         let op = match kind {
-            OwnedEntryKind::SingleDst { .. } => DataplaneOp::RemoveRemoteFdb { vni, mac, vlan },
+            OwnedEntryKind::SingleDst { dst, .. } => DataplaneOp::RemoveRemoteFdb {
+                vni,
+                mac,
+                vlan,
+                dst: Some(dst),
+            },
             OwnedEntryKind::FdbNhg { group_key } => DataplaneOp::RemoveFdbNhg {
                 vni,
                 mac,

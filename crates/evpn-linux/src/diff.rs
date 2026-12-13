@@ -356,7 +356,7 @@ pub fn compute_diff(
             continue;
         }
         match owned.kind {
-            OwnedEntryKind::SingleDst { .. } => {
+            OwnedEntryKind::SingleDst { dst, .. } => {
                 // Existing single-dst delete: check kernel snapshot,
                 // emit RemoveRemoteFdb only if the kernel still has
                 // *our* row. Interface flap / manual `bridge fdb del`
@@ -372,6 +372,7 @@ pub fn compute_diff(
                             vni,
                             mac,
                             vlan: owned.vlan,
+                            dst: Some(dst),
                         });
                     }
                     Some(_) => {
@@ -586,8 +587,13 @@ fn peer_sync_pass(
         // A marked single-dst row adopted at startup must convert immediately,
         // without waiting for the orphan-reap grace. Untracked NHG rows need
         // their group ownership path and must not use single-dst removal.
-        if adopted_overlay.is_some() {
-            deletes.push(DataplaneOp::RemoveRemoteFdb { vni, mac, vlan });
+        if let Some(row) = adopted_overlay {
+            deletes.push(DataplaneOp::RemoveRemoteFdb {
+                vni,
+                mac,
+                vlan,
+                dst: row.dst,
+            });
         }
         creates.push(DataplaneOp::AddPeerSyncFdb {
             vni,
@@ -767,11 +773,14 @@ fn emit_single_dst_pass(
             return;
         }
         match owned.kind {
-            OwnedEntryKind::SingleDst { .. } => conversions.push(DataplaneOp::RemoveRemoteFdb {
-                vni,
-                mac,
-                vlan: owned.vlan,
-            }),
+            OwnedEntryKind::SingleDst { dst, .. } => {
+                conversions.push(DataplaneOp::RemoveRemoteFdb {
+                    vni,
+                    mac,
+                    vlan: owned.vlan,
+                    dst: Some(dst),
+                });
+            }
             OwnedEntryKind::FdbNhg { group_key } => conversions.push(DataplaneOp::RemoveFdbNhg {
                 vni,
                 mac,
@@ -816,7 +825,12 @@ fn emit_single_dst_pass(
             .find_fdb_in_vlan(vni, mac, vlan)
             .is_some_and(|row| row.nh_id.is_some() && row.nh_id != tracked)
         {
-            conversions.push(DataplaneOp::RemoveRemoteFdb { vni, mac, vlan });
+            conversions.push(DataplaneOp::RemoveRemoteFdb {
+                vni,
+                mac,
+                vlan,
+                dst: None,
+            });
         }
         conversions.push(DataplaneOp::AddRemoteFdb {
             vni,
@@ -1083,11 +1097,14 @@ fn emit_fdb_nhg_vlan_conversion(
         return false;
     }
     match owned.kind {
-        OwnedEntryKind::SingleDst { .. } => conversions.push(DataplaneOp::RemoveRemoteFdb {
-            vni,
-            mac,
-            vlan: owned.vlan,
-        }),
+        OwnedEntryKind::SingleDst { dst, .. } => {
+            conversions.push(DataplaneOp::RemoveRemoteFdb {
+                vni,
+                mac,
+                vlan: owned.vlan,
+                dst: Some(dst),
+            });
+        }
         OwnedEntryKind::FdbNhg { group_key } => conversions.push(DataplaneOp::RemoveFdbNhg {
             vni,
             mac,
@@ -1162,6 +1179,7 @@ fn handle_existing_kernel_entry(
                 vni,
                 mac,
                 vlan: desired_vlan,
+                dst: Some(kernel_entry.dst.unwrap_or(desired_dst)),
             });
             conversions.push(DataplaneOp::AddRemoteFdb {
                 vni,
@@ -1771,6 +1789,7 @@ mod tests {
                 vni: vni(100),
                 mac: mac(1),
                 vlan: None,
+                dst: Some(ip("10.0.0.2")),
             }]
         );
     }
@@ -1805,6 +1824,7 @@ mod tests {
                 vni: vni(100),
                 mac: mac(1),
                 vlan: None,
+                dst: Some(ip("10.0.0.2")),
             }]
         );
     }
@@ -2170,6 +2190,7 @@ mod tests {
                     vni: vni(100),
                     mac: mac(1),
                     vlan: Some(20),
+                    dst: Some(ip("10.0.0.2")),
                 },
                 DataplaneOp::AddRemoteFdb {
                     vni: vni(100),
@@ -3816,6 +3837,7 @@ mod tests {
                     vni: vni(100),
                     mac: mac(1),
                     vlan: None,
+                    dst: Some(ip("10.0.0.2")),
                 },
                 DataplaneOp::AddRemoteFdb {
                     vni: vni(100),

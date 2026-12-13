@@ -353,6 +353,7 @@ async fn managed_svd_vxlan_create_adopt_and_reap_round_trip_inner() {
         vni: EvpnInstanceId::new(101).unwrap(),
         mac: test_mac,
         vlan: Some(11),
+        dst: Some("127.0.0.20".parse().unwrap()),
     })
     .await
     .expect("withdraw compressed interior binding FDB");

@@ -583,8 +583,13 @@ impl Dataplane for InMemoryDataplane {
         } else if !current() {
             Ok(crate::ReapOutcome::Deferred)
         } else {
-            self.apply_inner(&DataplaneOp::RemoveRemoteFdb { vni, mac, vlan })
-                .map(|()| crate::ReapOutcome::Removed)
+            self.apply_inner(&DataplaneOp::RemoveRemoteFdb {
+                vni,
+                mac,
+                vlan,
+                dst,
+            })
+            .map(|()| crate::ReapOutcome::Removed)
         };
         async move {
             if let Some(wait) = silent {
@@ -1097,7 +1102,7 @@ impl InMemoryDataplane {
                     },
                 );
             }
-            DataplaneOp::RemoveRemoteFdb { vni, mac, vlan } => {
+            DataplaneOp::RemoveRemoteFdb { vni, mac, vlan, .. } => {
                 state.kernel.remove_fdb_in_vlan(*vni, *mac, *vlan);
             }
             DataplaneOp::AddFloodFdb { vni, dst } => {
@@ -3715,6 +3720,7 @@ mod tests {
             vni: vni(100),
             mac: mac(1),
             vlan: None,
+            dst: Some("10.0.0.2".parse().unwrap()),
         };
         dp.apply(&op_rem).await.unwrap();
         assert!(!h.kernel_has_fdb(vni(100), mac(1)));
