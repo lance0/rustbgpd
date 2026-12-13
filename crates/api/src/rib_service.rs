@@ -12645,7 +12645,6 @@ mod tests {
     async fn assert_stale_flag_views(
         phase: &'static str,
         expected: (bool, bool),
-        expected_evpn_adv: (bool, bool),
         src_ip: IpAddr,
         dst_ip: IpAddr,
         svc: &RibService,
@@ -12736,7 +12735,7 @@ mod tests {
         assert_eq!(evpn_adv.routes.len(), 1, "{phase}: evpn adv len");
         assert_eq!(
             (evpn_adv.routes[0].stale, evpn_adv.routes[0].llgr_stale),
-            expected_evpn_adv,
+            expected,
             "{phase}: evpn adv flags"
         );
 
@@ -12781,7 +12780,7 @@ mod tests {
         );
         assert_eq!(
             (advertised.stale, advertised.llgr_stale),
-            expected_evpn_adv,
+            expected,
             "{phase}: explain export advertised flags"
         );
     }
@@ -12976,15 +12975,7 @@ mod tests {
         );
 
         // Phase 1: Fresh routes.
-        assert_stale_flag_views(
-            "fresh",
-            (false, false),
-            (false, false),
-            src_ip,
-            dst_ip,
-            &svc,
-        )
-        .await;
+        assert_stale_flag_views("fresh", (false, false), src_ip, dst_ip, &svc).await;
         let initial_evt = crate::event_service::convert::evpn_event_to_bgp_event(
             &evpn_events.recv().await.unwrap(),
         );
@@ -12995,8 +12986,6 @@ mod tests {
         assert_eq!((evt_route.stale, evt_route.llgr_stale), (false, false));
 
         // Phase 2: Peer enters Graceful Restart -> GR stale = true, llgr_stale = false.
-        // EVPN advertised row stays as originally sent (wire attributes unchanged during GR,
-        // matching unicast routes_equal_for_target).
         tx.send(RibUpdate::PeerGracefulRestart {
             peer: src_peer,
             session_id: 1,
@@ -13023,15 +13012,7 @@ mod tests {
         })
         .await
         .unwrap();
-        assert_stale_flag_views(
-            "gr-stale",
-            (true, false),
-            (false, false),
-            src_ip,
-            dst_ip,
-            &svc,
-        )
-        .await;
+        assert_stale_flag_views("gr-stale", (true, false), src_ip, dst_ip, &svc).await;
         let gr_evt = crate::event_service::convert::evpn_event_to_bgp_event(
             &evpn_events.recv().await.unwrap(),
         );
@@ -13053,15 +13034,7 @@ mod tests {
         };
         let evt_route = evpn_payload.route.as_ref().unwrap();
         assert_eq!((evt_route.stale, evt_route.llgr_stale), (false, true));
-        assert_stale_flag_views(
-            "llgr-stale",
-            (false, true),
-            (false, true),
-            src_ip,
-            dst_ip,
-            &svc,
-        )
-        .await;
+        assert_stale_flag_views("llgr-stale", (false, true), src_ip, dst_ip, &svc).await;
 
         // Phase 4: Peer reconnects, refreshes routes, and sends End-of-RIB -> both false.
         let (src_out_tx2, _src_out_rx2) = mpsc::channel(32);
@@ -13111,15 +13084,7 @@ mod tests {
         };
         let evt_route = evpn_payload.route.as_ref().unwrap();
         assert_eq!((evt_route.stale, evt_route.llgr_stale), (false, false));
-        assert_stale_flag_views(
-            "refreshed",
-            (false, false),
-            (false, false),
-            src_ip,
-            dst_ip,
-            &svc,
-        )
-        .await;
+        assert_stale_flag_views("refreshed", (false, false), src_ip, dst_ip, &svc).await;
 
         drop(query_tx);
         drop(tx);

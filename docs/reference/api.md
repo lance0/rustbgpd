@@ -2220,6 +2220,20 @@ identity returns `NOT_FOUND`; a source selector without negotiated unicast
 Add-Path send returns `FAILED_PRECONDITION`. `source` is mutually exclusive
 with `rd` and `labeled`.
 
+**Restart flags in advertised views.** For unicast, VPN, labeled unicast,
+EVPN, FlowSpec (including VPN FlowSpec), RT-Constrain and BGP-LS, `stale`
+and `llgr_stale` describe the source at the time of the read. The route
+and its exported attributes still describe what the daemon last committed
+to the destination. An unchanged refresh can clear `stale` without another
+UPDATE. A source route carrying `LLGR_STALE` (65535:6) counts as
+`llgr_stale` even when export policy removes that community.
+
+The lookup follows the advertised source peer and NLRI, even if another
+peer now wins. An outbound Add-Path ID is not a received path ID. If that
+source has several paths, the view uses their flags only when all agree.
+If they disagree or no source path remains, the view keeps the flags from
+the last committed advertisement.
+
 Unicast explain and `ListAdvertisedRoutes` return `FAILED_PRECONDITION` while
 the daemon does not know which routes a peer holds. The listing's message is
 `advertised routes are unavailable until outbound resynchronization
@@ -2662,14 +2676,8 @@ the rules injected through `InjectionService`; see the
 `ReceivedFlowSpecRouteEntry`) reports `stale: true` while retained during a
 source peer's RFC 4724 Graceful Restart window and `llgr_stale: true` while
 retained in the RFC 9494 Long-Lived Graceful Restart stale phase; both clear
-once the peer refreshes the rule. In the advertised view, FlowSpec distribution
-commits the updated best route without an identical-attribute skip, so an
-advertised FlowSpec row reports `stale: true` as soon as the source peer enters
-GR and `llgr_stale: true` after LLGR promotion (unlike an already-advertised
-EVPN row, which keeps what was sent on the wire during GR until LLGR promotion
-triggers re-advertisement). In every family's advertised view, `llgr_stale` is
-also true for a route that arrived already carrying the `LLGR_STALE` community,
-even when export policy removes it: the peer is still sent a stale route.
+once the peer refreshes the rule. In advertised views a rule that arrived
+with `LLGR_STALE` also reports `llgr_stale: true`.
 
 Received mode returns `received_routes` and sets `received_view: true`, even
 when empty; ordinary mode leaves both unset. An empty received view for an
@@ -3039,15 +3047,12 @@ source peer's RFC 4724 Graceful Restart window and `llgr_stale: true` (field
 across `ListBestEvpnRoutes`, `ListReceivedEvpnRoutes`,
 `ListAdvertisedEvpnRoutes`, `ExplainEvpnRoute`, and EVPN route events. In the
 selected and received views both clear once the peer refreshes the route.
-`ListAdvertisedEvpnRoutes` shows each row as it was when last sent, and a
-change of GR stale state alone does not re-send a route. An already-advertised
-row therefore stays `stale: false` during GR, and updates to
-`llgr_stale: true` on LLGR promotion, which triggers a re-advertisement even
-when export policy removes the added `LLGR_STALE` community. The advertised
-view also reports `llgr_stale: true` for a route that arrived already carrying
-that community. A row first advertised during GR, for example to
-a peer that joined then, keeps `stale: true` after a refresh with unchanged
-attributes, until the route is next re-sent or withdrawn.
+`ListAdvertisedEvpnRoutes` and the advertised row in `ExplainEvpnRoute`
+also track the source flags. For example, a peer that joins during GR can
+see `stale: true` clear after an unchanged refresh without another UPDATE.
+LLGR promotion still triggers re-advertisement even when export policy
+removes `LLGR_STALE`. A route that arrived with that community also reports
+`llgr_stale: true` in the advertised view.
 
 ### Explain an exact EVPN route
 
