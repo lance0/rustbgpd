@@ -853,9 +853,9 @@ fn encode_evpn_route_rib_entry(
 /// attribute per wire-encoder call, so the wire encoder's own check cannot
 /// see a duplicate across them.
 ///
-/// A block that cannot be walked faithfully is skipped, not judged: an entry
-/// over `u16::MAX` bytes may hold an attribute whose length the wire encoder
-/// refused, and the caller's length check rejects it as `FieldTooLarge`.
+/// An entry over `u16::MAX` bytes is skipped, not judged: each attribute was
+/// encoded, but together they exceed the entry's length field, and the
+/// caller's length check rejects it as `FieldTooLarge`.
 fn debug_assert_unique_attribute_types(attrs: &[u8]) {
     if !cfg!(debug_assertions) || attrs.len() > usize::from(u16::MAX) {
         return;
