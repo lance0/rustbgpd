@@ -3377,3 +3377,211 @@ fn explain_best_path_add_path_ranks_match_the_outbound_prefix_limit() {
     assert!(!held.is_empty(), "the admitted prefix keeps its slots");
     assert_eq!(explained, held);
 }
+
+fn dual_sendable() -> Vec<(Afi, Safi)> {
+    vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)]
+}
+
+struct StatFleet {
+    manager: RibManager,
+    member: PeerId,
+    sibling: PeerId,
+    member_rx: mpsc::Receiver<OutboundRouteUpdate>,
+    sibling_rx: mpsc::Receiver<OutboundRouteUpdate>,
+}
+
+/// A dual-stack grouped fleet: `member` may carry a unicast cap, `sibling`
+/// never does. Both sources feed three routes per family through the
+/// production receive path.
+fn stat_fleet(v4: Option<u32>, v6: Option<u32>, ungrouped: bool) -> StatFleet {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.test_force_ungrouped = ungrouped;
+    let member = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
+    let sibling = peer_v4(Ipv4Addr::new(10, 113, 0, 2));
+    let member_rx = register_peer_with_families(&mut manager, member, &dual_sendable());
+    let sibling_rx = register_peer_with_families(&mut manager, sibling, &dual_sendable());
+    if v4.is_some() || v6.is_some() {
+        install(&mut manager, 1, limit_config(&[(member, v4, v6)], &[]));
+    }
+    let source_v4 = Ipv4Addr::new(192, 0, 2, 113);
+    announce(
+        &mut manager,
+        peer_v4(source_v4),
+        source_routes(source_v4, &[1, 2, 3]),
+    );
+    let source_v6 = Ipv6Addr::new(0x2001, 0xdb8, 0, 0x113, 0, 0, 0, 1);
+    announce(
+        &mut manager,
+        PeerId::from_addr(std::net::IpAddr::V6(source_v6)),
+        source_v6_routes(source_v6, &[1, 2, 3]),
+    );
+    StatFleet {
+        manager,
+        member,
+        sibling,
+        member_rx,
+        sibling_rx,
+    }
+}
+
+fn sent_families(prefixes: &HashSet<Prefix>) -> (usize, usize) {
+    (
+        prefixes
+            .iter()
+            .filter(|prefix| matches!(prefix, Prefix::V4(_)))
+            .count(),
+        prefixes
+            .iter()
+            .filter(|prefix| matches!(prefix, Prefix::V6(_)))
+            .count(),
+    )
+}
+
+fn bmp_stat17(manager: &mut RibManager, peer: PeerId) -> (u64, u64) {
+    (
+        super::exportability::bmp_advertised(manager, peer, (Afi::Ipv4, Safi::Unicast)),
+        super::exportability::bmp_advertised(manager, peer, (Afi::Ipv6, Safi::Unicast)),
+    )
+}
+
+fn advertised_count_query(manager: &mut RibManager, peer: PeerId) -> usize {
+    let (reply, mut count) = oneshot::channel();
+    manager.handle_update(RibUpdate::QueryAdvertisedCount { peer, reply });
+    count.try_recv().unwrap()
+}
+
+/// The four operator-facing numbers for one member must agree with the
+/// outbound messages that member actually received: BMP statistic 17 (per
+/// family), the listed advertised routes, the advertised count, and the
+/// limit's own usage row.
+fn assert_queries_match_wire(
+    fleet: &mut StatFleet,
+    label: &str,
+) -> (HashSet<Prefix>, HashSet<Prefix>) {
+    let member_sent = wire_prefixes(&mut fleet.member_rx);
+    let sibling_sent = wire_prefixes(&mut fleet.sibling_rx);
+    let (member_v4, member_v6) = sent_families(&member_sent);
+    let (sibling_v4, sibling_v6) = sent_families(&sibling_sent);
+
+    assert_eq!(
+        bmp_stat17(&mut fleet.manager, fleet.member),
+        (member_v4 as u64, member_v6 as u64),
+        "{label}: BMP stat 17 must match the decoded outbound messages"
+    );
+    assert_eq!(
+        bmp_stat17(&mut fleet.manager, fleet.sibling),
+        (sibling_v4 as u64, sibling_v6 as u64),
+        "{label}: an unlimited sibling reports its own decoded messages"
+    );
+    assert_eq!(
+        advertised_prefixes(&mut fleet.manager, fleet.member),
+        member_sent,
+        "{label}: listed advertised routes"
+    );
+    assert_eq!(
+        advertised_count_query(&mut fleet.manager, fleet.member),
+        member_sent.len(),
+        "{label}: advertised count"
+    );
+    assert_eq!(
+        usize::try_from(ipv4_row(&fleet.manager, fleet.member).usage).unwrap(),
+        member_v4,
+        "{label}: IPv4 limit usage"
+    );
+    assert_eq!(
+        usize::try_from(family_row(&fleet.manager, fleet.member, "ipv6_unicast").usage).unwrap(),
+        member_v6,
+        "{label}: IPv6 limit usage"
+    );
+    (member_sent, sibling_sent)
+}
+
+/// A limited grouped member's BMP statistic 17 must be its admitted
+/// projection, not the shared group table that still stages the withheld
+/// routes. Controls cover an unlimited sibling, a cap below usage, no cap,
+/// and an ungrouped peer; the IPv6-only cap pins the family-slot mapping.
+#[test]
+fn bmp_stat17_matches_decoded_wire_for_limited_grouped_members() {
+    let mut fleet = stat_fleet(Some(2), None, false);
+    assert!(fleet.manager.grouped_member_of(fleet.member).is_some());
+    let (member, sibling) = assert_queries_match_wire(&mut fleet, "ipv4-limited");
+    assert_eq!(sent_families(&member), (2, 3));
+    assert_eq!(sent_families(&sibling), (3, 3));
+    assert_eq!(ipv4_row(&fleet.manager, fleet.member).limit, Some(2));
+    assert!(ipv4_row(&fleet.manager, fleet.member).blocking);
+
+    let mut fleet = stat_fleet(None, Some(1), false);
+    let (member, _) = assert_queries_match_wire(&mut fleet, "ipv6-limited");
+    assert_eq!(sent_families(&member), (3, 1));
+
+    let mut fleet = stat_fleet(Some(5), None, false);
+    let (member, _) = assert_queries_match_wire(&mut fleet, "below-limit");
+    assert_eq!(sent_families(&member), (3, 3));
+
+    let mut fleet = stat_fleet(None, None, false);
+    let (member, _) = assert_queries_match_wire(&mut fleet, "no-limit");
+    assert_eq!(sent_families(&member), (3, 3));
+
+    let mut fleet = stat_fleet(Some(2), None, true);
+    assert!(fleet.manager.grouped_member_of(fleet.member).is_none());
+    let (member, _) = assert_queries_match_wire(&mut fleet, "ungrouped");
+    assert_eq!(sent_families(&member), (2, 3));
+}
+
+/// The saved admission proof branch reports the proof's own counts, so it
+/// stays exact for a limited member and must not take the limited-family
+/// substitution applied to the shared-table branch.
+#[test]
+fn bmp_stat17_uses_saved_admission_proof_for_limited_grouped_member() {
+    let mut fleet = stat_fleet(Some(2), None, false);
+    let member_sent = wire_prefixes(&mut fleet.member_rx);
+    assert_eq!(sent_families(&member_sent), (2, 3));
+    let mut checkpoint = |_: bool| {};
+    fleet
+        .manager
+        .pending_group_admitted
+        .begin_capture_with_checkpoint(fleet.member, &mut checkpoint)
+        .expect("the member's proof starts capturing");
+    for prefix in &member_sent {
+        fleet
+            .manager
+            .pending_group_admitted
+            .push_capture(
+                fleet.member,
+                crate::manager::update_groups::admitted_recovery::Key::Unicast(*prefix, 0),
+            )
+            .expect("the admitted key is captured");
+    }
+    fleet
+        .manager
+        .pending_group_admitted
+        .seal_capture(fleet.member)
+        .expect("the proof seals");
+    let session = fleet.manager.outbound_session_ids[&fleet.member];
+    let record = fleet
+        .manager
+        .newest_live_session_mut(fleet.member, session)
+        .expect("registration left a live session");
+    record.selection_initial_pending = true;
+    record.selection_initial_admitted = [2, 3, 0, 0, 2, 3, 0, 0];
+    record.selection_initial_admitted_valid = true;
+    assert_eq!(
+        fleet.manager.initial_group_admitted_counts(fleet.member),
+        Some([2, 3, 0, 0, 2, 3, 0, 0])
+    );
+
+    assert_eq!(
+        bmp_stat17(&mut fleet.manager, fleet.member),
+        (2, 3),
+        "a saved admission proof stays the reported truth"
+    );
+    assert_eq!(
+        advertised_count_query(&mut fleet.manager, fleet.member),
+        member_sent.len()
+    );
+    assert_eq!(
+        advertised_prefixes(&mut fleet.manager, fleet.member),
+        member_sent
+    );
+}

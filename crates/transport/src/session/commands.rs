@@ -1478,6 +1478,7 @@ impl PeerSession {
                     peer_enhanced_route_refresh: negotiated.peer_enhanced_route_refresh,
                     peer_extended_message: negotiated.peer_extended_message,
                     outbound_max_message_bytes: self.outbound_max_message_len(),
+                    notification_graceful_restart: negotiated.peer_notification_gr,
                     graceful_restart,
                 })
             })
@@ -1801,11 +1802,17 @@ impl PeerSession {
                     install: ImportPolicyInstall::Change,
                     reply,
                     ..
-                }
-                | PeerCommand::UpdateGracefulShutdown { reply, .. }
-                    if !fleet_paced =>
-                {
+                } if !fleet_paced => {
                     let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
+                    return ControlFlow::Continue(());
+                }
+                PeerCommand::UpdateGracefulShutdown { ticket, reply, .. } if !fleet_paced => {
+                    // Claim synchronously before replying so a caller whose
+                    // deadline passed after this refusal receives the refusal
+                    // without waiting on anything asynchronous.
+                    if ticket.claim() {
+                        let _ = reply.send(Err(PeerCommandError::PendingRibAdmission));
+                    }
                     return ControlFlow::Continue(());
                 }
                 PeerCommand::ApplyTcpAoAddOnly { reply, .. }
@@ -2416,11 +2423,19 @@ impl PeerSession {
                 let _ = reply.send(());
                 ControlFlow::Continue(())
             }
-            PeerCommand::UpdateGracefulShutdown { enabled, reply } => {
+            PeerCommand::UpdateGracefulShutdown { ticket, .. } if !ticket.claim() => {
+                info!(
+                    peer = %self.peer_label,
+                    "graceful-shutdown update withdrawn by its caller; ignoring it"
+                );
+                ControlFlow::Continue(())
+            }
+            PeerCommand::UpdateGracefulShutdown { enabled, reply, .. } => {
                 // Idempotent: re-setting to the same value is a no-op.
-                // The toggle takes effect for the next outbound update;
-                // RFC 8326 §5 expects the operator to follow this with
-                // a re-advertise so peers see the tagged routes.
+                // The ticket was claimed synchronously in the guard above and
+                // no `.await` lies between claim and reply, so a caller whose
+                // deadline passed after the claim receives this reply promptly
+                // and still queues `RefreshPeerOutbound`.
                 self.advertise_graceful_shutdown = enabled;
                 self.publish_export_profile();
                 info!(

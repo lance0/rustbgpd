@@ -5579,14 +5579,15 @@ exit. On a terminal, `rbgp shutdown` names the endpoint and asks `[y/N]`
 first; `-y`/`--yes` skips the prompt. Non-interactive runs never prompt.
 
 What a neighbor does with rustbgpd's routes during the restart depends on what
-it negotiated. With RFC 8538 notification graceful restart, it keeps them as stale. They go
-away if the session is not back within the advertised restart time. Once it is
-back, the neighbor replaces them as rustbgpd sends its routes again and removes
-the rest at End-of-RIB, or when its own stale-route timer ends. Every
-other neighbor removes them at once, even if it supports plain graceful
-restart (RFC 4724), and `R=1` on the next start can't bring them back. Move
-traffic away from those neighbors first, with
-[`rbgp gshut`](#rfc-8326-graceful-shutdown-community-planned-maintenance) or a
+it negotiated. With RFC 8538 notification graceful restart, it keeps them as
+stale. They go away if the session is not back within the advertised restart
+time. Once it is back, the neighbor replaces them as rustbgpd sends its routes
+again and removes the rest at End-of-RIB, or when its own stale-route timer
+ends. Every other neighbor removes them at once, even if it supports plain
+graceful restart (RFC 4724), and `R=1` on the next start can't bring them
+back. `rbgp neighbor <addr>` shows `Notification GR: true` for the neighbors
+that keep the routes. Before the restart, move traffic away from the neighbors
+that show `Notification GR: false`, with [`rbgp gshut`](#rfc-8326-graceful-shutdown-community-planned-maintenance) or a
 drained route-server pair.
 
 ### RFC 8326 graceful-shutdown community (planned maintenance)
@@ -5642,18 +5643,19 @@ all-peers toggle:
   as a new peer with no graceful-shutdown intent; re-run `rbgp gshut --all`
   after it reconnects.
 
-The command returns once every live session has accepted the toggle (a
-session that could not is reported as a failure; it picks the toggle up when
-it next starts). The re-emission of routes already in `AdjRibOut`, which puts
-the change on the wire without waiting for an unrelated RIB event, follows in
-the background: one peer at a time, each after the RIB finished the previous
-one, so the peers' own route updates are not held behind every replay. A reload
-or `SetPeerGroup` that changes `remove_private_as` or `local_ipv6_nexthop`
-queues its peers' re-emission on the same queue once each session accepts the
-new value. Each time that queue empties the daemon logs `forced outbound
-refreshes complete` with `refreshed`, `skipped` (peers not Established) and
-`failed` counts; a failed refresh also logs a warning naming the peer.
-Receiver-side verification is still required to prove delivery.
+The command returns once every live session has accepted the toggle. A session
+that times out keeps its setting and is reported as a failure; run the command
+again to apply it now, otherwise the neighbor gets it when its session is set
+up again. The re-emission of routes already in `AdjRibOut`, which puts the
+change on the wire without waiting for an unrelated RIB event, follows in the
+background: one peer at a time, each after the RIB finished the previous one,
+so the peers' own route updates are not held behind every replay. A reload or
+`SetPeerGroup` that changes `remove_private_as` or `local_ipv6_nexthop` queues
+its peers' re-emission on the same queue once each session accepts the new
+value. Each time that queue empties the daemon logs `forced outbound refreshes
+complete` with `refreshed`, `skipped` (peers not Established) and `failed`
+counts; a failed refresh also logs a warning naming the peer. Receiver-side
+verification is still required to prove delivery.
 
 `rbgp neighbor <peer>` always reports the local desired state as
 `GShut Advertise Intent: true|false|unknown`; `unknown` means the CLI is

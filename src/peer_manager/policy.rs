@@ -6696,7 +6696,7 @@ impl PeerManager {
 
         // Capture the *prior* import policy before clobbering so we
         // can decide at the end whether to issue a Route Refresh.
-        // `update_import_policy_timeout` only swaps the policy
+        // `update_import_policy_with` only swaps the policy
         // reference for *future* inbound UPDATEs — routes already in
         // AdjRibIn were accepted under the old policy and stay there
         // until the peer re-advertises. Without an automatic refresh
@@ -6731,13 +6731,8 @@ impl PeerManager {
             return Ok(());
         }
 
-        // Bounded deadlines on the per-peer session round-trips. Without
-        // them a back-pressured peer parks the peer-manager actor here,
-        // which then can't service `ListPeers` (or any other command), so
-        // a `GetHealth` RPC issued during the reload would wedge for as
-        // long as the back-pressure lasts. Same wedge class fixed by
-        // `query_state_timeout` for the read path; this closes the
-        // hot-apply path.
+        // Keep each install's wall-clock deadline. Serve readiness, but
+        // fence operator reads until the corresponding bookkeeping settles.
         //
         // Hot-apply to the session FIRST and defer advancing
         // `managed.import_policy` / `managed.export_policy` until the
@@ -6769,16 +6764,18 @@ impl PeerManager {
             if let Some(w) = work.as_deref_mut() {
                 w.import.unchanged = false;
             }
-            handle
-                .update_import_policy_timeout(
-                    import_policy.clone(),
-                    install,
-                    PEER_POLICY_UPDATE_TIMEOUT,
-                )
-                .await
+            let commands = handle.commands_sender();
+            self.await_session_sweep(rustbgpd_transport::PeerHandle::update_import_policy_with(
+                commands,
+                import_policy.clone(),
+                install,
+                PEER_POLICY_UPDATE_TIMEOUT,
+            ))
+            .await
         } else {
             Ok(())
         };
+        let managed = self.peers.get_mut(&peer_key).expect("owned policy update");
         if let Err(error) = &import_apply_result
             && refused_unchanged(install, &import_apply_result)
         {
@@ -6818,22 +6815,24 @@ impl PeerManager {
         let retention_claim = import_changed
             && install == rustbgpd_transport::ImportPolicyInstall::Change
             && !import_apply_failed;
-        let session_id = self.peers[&peer_key].session_id();
-        let (handle, managed) = self
-            .peers
-            .get_mut_with_handle(&peer_key)
-            .expect("the owned policy update retains its managed peer");
+        let managed = &self.peers[&peer_key];
+        let session_id = managed.session_id();
         // Freeze the session's target before sending the install. Looking it
         // up by address afterwards cannot identify which neighbor accepted C.
         let installed_peer = managed.transport_config.rib_peer.current(address);
+        let commands = managed.handle().commands_sender();
 
         let export_apply_result = if export_changed {
-            handle
-                .update_export_policy_timeout(export_policy.clone(), PEER_POLICY_UPDATE_TIMEOUT)
-                .await
+            self.await_session_sweep(rustbgpd_transport::PeerHandle::update_export_policy_with(
+                commands.clone(),
+                export_policy.clone(),
+                PEER_POLICY_UPDATE_TIMEOUT,
+            ))
+            .await
         } else {
             Ok(())
         };
+        let managed = self.peers.get_mut(&peer_key).expect("owned policy update");
         if export_changed && let Some(w) = work.as_deref_mut() {
             w.export.unchanged = false;
         }
@@ -6853,7 +6852,6 @@ impl PeerManager {
             false
         };
 
-        let commands = handle.commands_sender();
         let state_reads = if import_apply_failed || export_apply_failed {
             OperatorReadAdmission::Fenced {
                 reason: "a failed session apply must retain its retry intent before reads resume",

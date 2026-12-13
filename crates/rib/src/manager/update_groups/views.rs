@@ -1082,6 +1082,37 @@ impl RibManager {
             *count = count.saturating_sub(u64::try_from(rejected[slot]).unwrap_or(u64::MAX));
         }
         counts.retain(|(_, count)| *count != 0);
+        // The shared table still stages routes an outbound prefix limit
+        // withheld from this member, so its raw intent overstates what that
+        // member was sent. Substitute the enforcement definition for each
+        // limited unicast family. `outbound_family_usage` reaches this
+        // function only for unlimited families, so the substitution cannot
+        // recurse.
+        let limited = self.outbound_prefix_limits.get(&peer).map(|limits| {
+            [Afi::Ipv4, Afi::Ipv6].map(|afi| {
+                limits
+                    .family(afi)
+                    .is_some_and(|family| family.limit.is_some())
+            })
+        });
+        if let Some(limited) = limited {
+            for (slot, afi) in [Afi::Ipv4, Afi::Ipv6].into_iter().enumerate() {
+                if !limited[slot] {
+                    continue;
+                }
+                let usage =
+                    u64::try_from(self.outbound_family_usage(peer, afi, true)).unwrap_or(u64::MAX);
+                if let Some((_, count)) = counts
+                    .iter_mut()
+                    .find(|((counted, safi), _)| *counted == afi && *safi == Safi::Unicast)
+                {
+                    *count = usage;
+                } else if usage != 0 {
+                    counts.push(((afi, Safi::Unicast), usage));
+                }
+            }
+            counts.retain(|(_, count)| *count != 0);
+        }
         Some(counts)
     }
 }
