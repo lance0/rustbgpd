@@ -1228,10 +1228,11 @@ mod tests {
         clippy::type_complexity,
         reason = "the table spells every observed/expected/desired axis in one place"
     )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the table spells every observed/expected/desired axis in one place"
+    )]
     fn plan_self_leg_table_matches_the_documented_post_conditions() {
-        let a = Some(target(2));
-        let b = Some(target(3));
-        let group = Some(SelfTarget::Group(7));
         #[derive(Debug)]
         enum Want {
             Done,
@@ -1241,6 +1242,9 @@ mod tests {
             Conflict,
             Other,
         }
+        let a = Some(target(2));
+        let b = Some(target(3));
+        let group = Some(SelfTarget::Group(7));
         let cases: Vec<(
             &str,
             Option<KernelFdbEntry>,
@@ -1378,21 +1382,22 @@ mod tests {
         for (name, observed, expected, desired, want) in cases {
             let actual = plan_self_leg(vni(), mac(), observed.as_ref(), expected, desired);
             match (want, actual) {
-                (Want::Done, Ok(SelfLegAction::Done)) => {}
-                (Want::Create(expected), Ok(SelfLegAction::Create(actual))) => {
-                    assert_eq!(actual, expected, "{name}");
-                }
-                (Want::Replace(expected), Ok(SelfLegAction::Replace(actual))) => {
-                    assert_eq!(actual, expected, "{name}");
-                }
-                (Want::Delete(expected), Ok(SelfLegAction::Delete(actual))) => {
-                    assert_eq!(actual, expected, "{name}");
-                }
-                (
+                (Want::Done, Ok(SelfLegAction::Done))
+                | (
                     Want::Conflict,
                     Err(crate::dataplane::DataplaneError::LocalMacConflict { .. }),
-                ) => {}
-                (Want::Other, Err(crate::dataplane::DataplaneError::Other(_))) => {}
+                )
+                | (Want::Other, Err(crate::dataplane::DataplaneError::Other(_))) => {}
+                (
+                    Want::Create(expected) | Want::Replace(expected) | Want::Delete(expected),
+                    Ok(
+                        SelfLegAction::Create(actual)
+                        | SelfLegAction::Replace(actual)
+                        | SelfLegAction::Delete(actual),
+                    ),
+                ) => {
+                    assert_eq!(actual, expected, "{name}");
+                }
                 (want, actual) => panic!("{name}: want {want:?}, got {actual:?}"),
             }
         }
