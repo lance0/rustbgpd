@@ -4753,6 +4753,7 @@ impl RibManager {
             | RibUpdate::SubscribeEvpnRouteEvents { .. }
             | RibUpdate::QueryEvpnRouteEventHistory { .. }
             | RibUpdate::QueryEvpnRoutes { .. }
+            | RibUpdate::QueryEvpnRemoteMacs { .. }
             | RibUpdate::QueryEvpnRoutesPage { .. }
             | RibUpdate::QueryEvpnDataplaneRoutes { .. }
             | RibUpdate::QueryEvpnSessionsSynced { .. }
@@ -7331,6 +7332,13 @@ impl RibManager {
                     ));
                 }
             }
+            RibUpdate::QueryEvpnRemoteMacs { reply } => {
+                let rows = self.loc_rib.iter_evpn().filter(|route| {
+                    matches!(route.route, rustbgpd_wire::EvpnRoute::MacIp(_))
+                        && !self.native_mac(route)
+                });
+                queries::send_filtered_rows(rows, None, reply);
+            }
             RibUpdate::QueryEvpnRoutes { filter, reply } => {
                 queries::send_filtered_rows(self.loc_rib.iter_evpn(), filter.as_ref(), reply);
             }
@@ -7435,7 +7443,9 @@ impl RibManager {
                         .saturating_add(self.loc_rib.evpn_len());
                 }
                 let routes = collect_evpn_dataplane_routes(
-                    self.loc_rib.iter_evpn(),
+                    self.loc_rib
+                        .iter_evpn()
+                        .filter(|route| !self.native_mac(route)),
                     known_generation,
                     self.evpn_dataplane_generation,
                     self.loc_rib.evpn_len(),

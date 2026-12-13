@@ -4733,6 +4733,13 @@ pub enum RibUpdate {
         srv6_argument_companion: Option<EvpnRouteKey>,
         reply: oneshot::Sender<ExplainEvpnRoute>,
     },
+    /// Type 2 best paths for the MAC originator. Excludes the daemon's
+    /// own MACs by owner, even during a change of local VTEP address.
+    /// API-injected routes still participate in remote-site detection.
+    QueryEvpnRemoteMacs {
+        /// Response channel.
+        reply: oneshot::Sender<Vec<EvpnRibRoute>>,
+    },
     /// Query EVPN routes from the Loc-RIB (RFC 7432).
     QueryEvpnRoutes {
         /// Row filter evaluated inside the RIB task; `None` copies every row.
@@ -5308,6 +5315,7 @@ impl RibUpdate {
             | Self::QueryReceivedFlowSpecRoutesPage { .. }
             | Self::ExplainEvpnRoute { .. }
             | Self::QueryEvpnRoutes { .. }
+            | Self::QueryEvpnRemoteMacs { .. }
             | Self::QueryEvpnSessionsSynced { .. }
             | Self::QueryEvpnEsSnapshot { .. }
             | Self::QueryEvpnRoutesPage { .. }

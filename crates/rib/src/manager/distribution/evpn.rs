@@ -141,6 +141,14 @@ impl RibManager {
             .map_or(LocalEvpnOrigin::Native, |entry| entry.origin)
     }
 
+    /// Only the selected local path has an owner in the local Adj-RIB-In.
+    /// A remote winner at the same key must still reach both consumers.
+    pub(in crate::manager) fn native_mac(&self, route: &crate::route::EvpnRibRoute) -> bool {
+        route.peer == LOCAL_PEER
+            && matches!(route.route, rustbgpd_wire::EvpnRoute::MacIp(_))
+            && self.local_evpn_owner(&route.key()).is_native()
+    }
+
     /// Record the owner, keeping an entry only when it says more than
     /// "`Native`, nothing displaced".
     fn set_local_evpn_owner(&mut self, key: rustbgpd_wire::EvpnRouteKey, entry: LocalEvpnOwner) {
@@ -201,7 +209,20 @@ impl RibManager {
         debug!(?key, ?origin, "injected local EVPN route");
         let mut evpn_affected = HashSet::new();
         evpn_affected.insert(key);
+        let generation = self.evpn_dataplane_generation;
         self.recompute_and_distribute_evpn(&evpn_affected);
+        // An API-to-native takeover can change the remote MAC projection
+        // without changing any BGP attribute. No wire update is needed.
+        if owner == Some(LocalEvpnOrigin::Api)
+            && origin.is_native()
+            && self.evpn_dataplane_generation == generation
+            && self
+                .loc_rib
+                .get_evpn(&key)
+                .is_some_and(|r| self.native_mac(r))
+        {
+            self.evpn_dataplane_generation = generation.wrapping_add(1);
+        }
         self.defer_attr_gc(usize::from(replaced));
         self.sync_attr_intern_gauge();
         let _ = reply.send(Ok(()));
