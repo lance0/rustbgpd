@@ -791,6 +791,25 @@ async fn private_departure_arms_a_sweep_without_postponing_an_earlier_one() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn private_departure_during_a_sweep_revisits_earlier_shards() {
+    let (mut manager, _tx) = at_private_seam();
+    let held = super::super::attr_intern::paged::populate(&mut manager, 32_000);
+    manager.defer_attr_gc(4_096);
+    manager.gc_attr_intern_on_timer();
+    drop(held);
+    while manager.source_departure.is_some() {
+        manager.advance_source_departure();
+    }
+    for _ in 0..32 {
+        if manager.attr_intern_gc_deadline.is_none() {
+            break;
+        }
+        manager.gc_attr_intern_on_timer();
+    }
+    assert_eq!(manager.attr_intern.len(), 0);
+}
+
 /// The finish event follows the peer's own routes, not its outbound cleanup.
 #[tokio::test(start_paused = true)]
 async fn departure_finish_event_depends_on_input_and_not_on_private_table_size() {

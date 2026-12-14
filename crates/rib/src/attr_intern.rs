@@ -7,7 +7,8 @@
 //! but stored one copy *per peer* when many peers carry the same set —
 //! the common route-reflector / route-server reality (reflection
 //! preserves `NEXT_HOP`, so dual-fed clients advertise byte-identical
-//! attribute vectors).
+//! attribute vectors). A split table is reclaimed one shard per actor turn
+//! for large callers; small or unsplit tables keep the immediate full sweep.
 //!
 //! Ownership makes this lock-free: the manager task is the only writer,
 //! so the table is a plain field threaded by `&mut` — no `Mutex`, no
@@ -22,11 +23,6 @@
 //! `Arc`'s reference count *is* the refcount; there is no separate bookkeeping
 //! to drift out of sync.
 use crate::adj_rib_out::{RetirementCheckpoint, RetirementProgress};
-
-//
-// The gc pass remains an O(table) sweep. Receive-path frequency is bounded,
-// but each sweep still visits the global table. Revisit incremental sweeping
-// if a single large-table sweep exceeds the actor work budget.
 
 use std::sync::Arc;
 
@@ -44,6 +40,14 @@ pub struct AttrInternTable {
     /// Whole-table sweeps run, for work-count tests.
     #[cfg(test)]
     pub(crate) sweeps: usize,
+    /// Zero between rounds. A single table splits only once, before any
+    /// page can be outstanding; later grows never move keys across shards.
+    gc_cursor: usize,
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static GC_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 impl AttrInternTable {
@@ -92,11 +96,41 @@ impl AttrInternTable {
         {
             self.sweeps += 1;
         }
+        self.gc_cursor = 0;
         self.set.retain(|a, ()| {
             checkpoint.checkpoint(RetirementProgress::Progress);
+            #[cfg(test)]
+            GC_VISITS.set(GC_VISITS.get() + 1);
             Arc::strong_count(a) > 1
         });
         checkpoint.checkpoint(RetirementProgress::Boundary);
+    }
+
+    /// Retire a single shard. Return true after the last one.
+    pub(crate) fn sweep_gc_page(&mut self) -> bool {
+        #[cfg(test)]
+        {
+            self.sweeps += usize::from(self.gc_cursor == 0);
+        }
+        let shards = self.set.shards_mut();
+        shards[self.gc_cursor].retain(|(a, ())| {
+            #[cfg(test)]
+            GC_VISITS.set(GC_VISITS.get() + 1);
+            Arc::strong_count(a) > 1
+        });
+        self.gc_cursor += 1;
+        if self.gc_cursor == shards.len() {
+            self.gc_cursor = 0;
+        }
+        self.gc_cursor == 0
+    }
+
+    pub(crate) fn gc_split(&self) -> bool {
+        self.set.shards().len() > 1
+    }
+
+    pub(crate) fn gc_round_active(&self) -> bool {
+        self.gc_cursor != 0
     }
 
     /// Number of unique interned attribute sets.

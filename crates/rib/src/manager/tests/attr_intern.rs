@@ -1,6 +1,8 @@
 use super::*;
 use crate::test_support::peer_v4;
 
+pub(super) mod paged;
+
 #[test]
 fn evpn_withdraw_gcs_attr_intern_under_mac_mobility() {
     // Regression: RFC 7432 §7.7 MAC Mobility re-advertises the SAME EVPN route
