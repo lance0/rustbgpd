@@ -957,6 +957,45 @@ async fn failed_multi_peer_import_apply_keeps_gr_retained_routes() {
     fixture.rib_task.abort();
 }
 
+#[tokio::test]
+async fn conflicting_import_targets_cannot_spend_the_same_down_proof_twice() {
+    let mut fixture = retained_source().await;
+    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(REFUSING), false, 1, None);
+    let target = |address, policy| ResolvedPeerPolicy {
+        address,
+        interface: None,
+        import_policy: Some(policy),
+        export_policy: None,
+    };
+    let failure = fixture
+        .mgr
+        .apply_resolved_policy_snapshot_classified(
+            vec![
+                target(SOURCE, deny_policy_chain()),
+                target(SOURCE, distinct_deny_policy_chain(2)),
+                target(REFUSING, deny_policy_chain()),
+            ],
+            false,
+        )
+        .await
+        .expect_err("two different import chains for one peer");
+    assert_retention_and_advertisement_unchanged(&mut fixture).await;
+    assert_eq!(failure.kind, PolicySnapshotFailureKind::RejectedNoEffect);
+
+    // Absent dynamic peers are skipped and have no proof to consume.
+    let absent = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10));
+    let priors = fixture
+        .mgr
+        .apply_resolved_policy_snapshot(vec![
+            target(absent, deny_policy_chain()),
+            target(absent, distinct_deny_policy_chain(2)),
+        ])
+        .await
+        .unwrap();
+    assert!(priors.is_empty());
+    fixture.rib_task.abort();
+}
+
 async fn assert_retention_and_advertisement_unchanged(fixture: &mut Retained) {
     assert_eq!(
         peer_retention(&fixture.rib_tx, fixture.source_peer)

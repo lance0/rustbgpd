@@ -2504,10 +2504,27 @@ impl PeerManager {
         context.forward = LazyRibBudget::default();
         let total_targets = targets.len();
         let cohort_selection_started = Instant::now();
-        let mut seen = BTreeSet::new();
-        let has_duplicate = targets
-            .iter()
-            .any(|target| !seen.insert(PeerKey::new(target.address, target.interface.clone())));
+        let mut imports = BTreeMap::new();
+        for target in &targets {
+            let key = PeerKey::new(target.address, target.interface.clone());
+            // A continuously down session has one proof for the entire edit.
+            // Restoring C -> B would consume it before B -> A. Export-only
+            // steps and repeated installs of the same import chain are safe.
+            if let Some(previous) = imports.insert(key, &target.import_policy)
+                && !restore
+                && previous != &target.import_policy
+            {
+                let peer = PeerKey::new(target.address, target.interface.clone());
+                if self.peers.contains_key(&peer) {
+                    return Err(PolicySnapshotFailure::rejected_code(
+                        RuntimeConfigPolicyFailureCode::PreflightRejected,
+                        format!("{peer}: conflicting import chains in one policy change"),
+                    ));
+                }
+            }
+        }
+        let has_duplicate = imports.len() != total_targets;
+        drop(imports);
         if has_duplicate {
             // More than one candidate for a peer: a preflight observation
             // does not identify the incoming chain of each individual step.
