@@ -146,6 +146,31 @@ pub(super) struct ValidationState {
 }
 
 impl ValidationState {
+    /// One lookup per source unless it has stored nonzero path IDs.
+    fn retained_paths<'a>(
+        key: &FlowSpecKey,
+        ribs: &'a HashMap<PeerId, AdjRibIn>,
+        checkpoint: &impl Fn(),
+    ) -> Vec<&'a FlowSpecRoute> {
+        let single = key.route_key(0);
+        let mut paths = Vec::new();
+        for rib in ribs.values() {
+            checkpoint();
+            if rib.flowspec_add_path_seen() {
+                paths.extend(
+                    rib.iter_flowspec()
+                        .inspect(|_| checkpoint())
+                        .filter(|route| {
+                            route.afi == key.afi && route.rd == key.rd && route.rule == key.rule
+                        }),
+                );
+            } else if let Some(row) = rib.get_flowspec(&single) {
+                paths.push(row);
+            }
+        }
+        paths
+    }
+
     pub(super) fn selection_candidates<'a>(
         &self,
         key: &FlowSpecKey,
@@ -156,27 +181,7 @@ impl ValidationState {
         // VPN keys never enter the validation index (ADR-0146), so their
         // candidates come straight from the Adj-RIBs-In, as without RFC 9117.
         if self.local_as.is_none() || key.rd.is_some() {
-            // A rib that never stored a non-zero Add-Path ID holds at most
-            // one row of the rule, under path ID 0: one keyed lookup. Only a
-            // rib that did is filtered row by row.
-            let single = key.route_key(0);
-            return ribs
-                .values()
-                .inspect(|_| checkpoint())
-                .flat_map(|rib| {
-                    let (rows, row) = if rib.flowspec_add_path_seen() {
-                        let rows = rib.iter_flowspec().inspect(move |_| checkpoint()).filter(
-                            move |route| {
-                                route.afi == key.afi && route.rd == key.rd && route.rule == key.rule
-                            },
-                        );
-                        (Some(rows), None)
-                    } else {
-                        (None, rib.get_flowspec(&single))
-                    };
-                    rows.into_iter().flatten().chain(row)
-                })
-                .collect();
+            return Self::retained_paths(key, ribs, checkpoint);
         }
         self.candidates
             .get(key)
@@ -258,36 +263,16 @@ impl ValidationState {
         if self.local_as.is_none() || affected.is_empty() {
             return;
         }
-        // RFC 9117 validation covers SAFI 133 only (ADR-0146): a VPN rule
-        // (SAFI 134) is never checked against the default unicast table, so
-        // its key never enters the index.
-        let mut groups: HashMap<_, Vec<&FlowSpecRoute>> = affected
-            .iter()
-            .inspect(|_| checkpoint())
-            .filter(|key| key.rd.is_none())
-            .map(|key| ((key.afi, &key.rule), Vec::new()))
-            .collect();
-        if groups.is_empty() {
-            // A batch of VPN rules alone has nothing to inventory.
-            return;
-        }
-        for route in ribs
-            .values()
-            .inspect(|_| checkpoint())
-            .flat_map(AdjRibIn::iter_flowspec)
-            .inspect(|_| checkpoint())
-            .filter(|route| route.rd.is_none())
-        {
-            if let Some(rows) = groups.get_mut(&(route.afi, &route.rule)) {
-                rows.push(route);
+        let retired = if affected.len() == 1 {
+            let key = affected.iter().next().expect("one affected rule");
+            if key.rd.is_some() {
+                return;
             }
-        }
-        let mut retired = false;
-        for key in affected.iter().filter(|key| key.rd.is_none()) {
-            checkpoint();
-            let rows = groups.remove(&(key.afi, &key.rule)).unwrap_or_default();
-            retired |= self.sync_rule(key, &rows, loc, checkpoint);
-        }
+            let rows = Self::retained_paths(key, ribs, checkpoint);
+            self.sync_rule(key, &rows, loc, checkpoint)
+        } else {
+            self.sync_batch(affected, ribs, loc, checkpoint)
+        };
         if retired {
             // Retirement is also batch-scoped: a multi-rule withdrawal must
             // not walk every queued candidate once per removed rule.
@@ -306,6 +291,46 @@ impl ValidationState {
                 self.active = None;
             }
         }
+    }
+
+    fn sync_batch(
+        &mut self,
+        affected: &HashSet<FlowSpecKey>,
+        ribs: &HashMap<PeerId, AdjRibIn>,
+        loc: &LocRib,
+        checkpoint: &impl Fn(),
+    ) -> bool {
+        // RFC 9117 validation covers SAFI 133 only (ADR-0146): a VPN rule
+        // (SAFI 134) is never checked against the default unicast table, so
+        // its key never enters the index.
+        let mut groups: HashMap<_, Vec<&FlowSpecRoute>> = affected
+            .iter()
+            .inspect(|_| checkpoint())
+            .filter(|key| key.rd.is_none())
+            .map(|key| ((key.afi, &key.rule), Vec::new()))
+            .collect();
+        if groups.is_empty() {
+            // A batch of VPN rules alone has nothing to inventory.
+            return false;
+        }
+        for route in ribs
+            .values()
+            .inspect(|_| checkpoint())
+            .flat_map(AdjRibIn::iter_flowspec)
+            .inspect(|_| checkpoint())
+            .filter(|route| route.rd.is_none())
+        {
+            if let Some(rows) = groups.get_mut(&(route.afi, &route.rule)) {
+                rows.push(route);
+            }
+        }
+        let mut retired = false;
+        for key in affected.iter().filter(|key| key.rd.is_none()) {
+            checkpoint();
+            let rows = groups.remove(&(key.afi, &key.rule)).unwrap_or_default();
+            retired |= self.sync_rule(key, &rows, loc, checkpoint);
+        }
+        retired
     }
 
     /// Reconcile retained `FlowSpec` mutations at the existing selection seam.
@@ -1548,6 +1573,29 @@ mod tests {
         assert_eq!(read(&manager, &flow.selection_key()), (vec![0], 1));
         assert_eq!(read(&manager, &missing), (vec![], 1));
 
+        // RFC 9117 must inventory the same paths without walking the other
+        // 500 rules unless the source has stored Add-Path.
+        let inventory = |manager: &RibManager| {
+            let mut state = ValidationState {
+                local_as: Some(65000),
+                ..ValidationState::default()
+            };
+            let visits = Cell::new(0);
+            let key = flow.selection_key();
+            state.sync_rules(
+                &HashSet::from([key.clone()]),
+                &manager.ribs,
+                &manager.loc_rib,
+                &|| visits.set(visits.get() + 1),
+            );
+            let mut paths: Vec<_> = state.candidates[&key].keys().map(|(_, id)| *id).collect();
+            paths.sort_unstable();
+            (paths, visits.get())
+        };
+        let (paths, visits) = inventory(&manager);
+        assert_eq!(paths, [0]);
+        assert!(visits < 10, "{visits} inventory visits for one path");
+
         let mut second = flow.clone();
         second.path_id = 7;
         manager
@@ -1561,6 +1609,7 @@ mod tests {
             "one peer plus every retained row"
         );
         assert_eq!(read(&manager, &missing), (vec![], 503));
+        assert_eq!(inventory(&manager).0, [0, 7]);
     }
 
     #[test]

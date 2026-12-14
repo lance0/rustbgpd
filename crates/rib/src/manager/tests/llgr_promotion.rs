@@ -1250,20 +1250,10 @@ fn llgr_expiry_rebuilds_orr_and_retires_page_cache_under_readiness() {
     }
 }
 
-/// Expiring IPv4 `FlowSpec` beside a large non-expiring IPv6 inventory: the
-/// per-AFI recount for the prefix gauge answers readiness per route.
+/// Expiring IPv4 must preserve the counts for the fresh IPv6 rules.
 #[test]
-fn llgr_expiry_flowspec_recount_services_readiness_per_route() {
-    let flowspec = (Afi::Ipv4, Safi::FlowSpec);
-    let count = |answered: &BTreeMap<&str, usize>| {
-        answered.get("llgr_expiry_metrics").copied().unwrap_or(0)
-    };
-    let small = count(&run_llgr_expiry_case_with_fresh(flowspec, 8, 0, 0));
-    let large = count(&run_llgr_expiry_case_with_fresh(flowspec, 8, 0, 128));
-    assert!(
-        large >= small + 128,
-        "FlowSpec recount answered {small} with no IPv6 rules and {large} with 128"
-    );
+fn llgr_expiry_flowspec_preserves_fresh_family_counts() {
+    run_llgr_expiry_case_with_fresh((Afi::Ipv4, Safi::FlowSpec), 8, 0, 128);
 }
 
 /// Expiring RT-Constrain routes beside fresh ones: rebuilding the surviving

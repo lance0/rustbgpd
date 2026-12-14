@@ -744,7 +744,7 @@ impl RibManager {
                 &self.metrics,
                 &peer.label(),
                 crate::manager::helpers::FLOWSPEC_FAMILIES,
-                rib.flowspec_lens_with_checkpoint(&mut inventory),
+                rib.flowspec_lens(),
             );
             self.metrics
                 .set_rib_prefixes(&peer.label(), "l2vpn_evpn", gauge_val(rib.evpn_len()));
@@ -1025,7 +1025,7 @@ impl RibManager {
                     &self.metrics,
                     peer_label,
                     crate::manager::helpers::FLOWSPEC_FAMILIES,
-                    rib.flowspec_lens_with_checkpoint(&mut inventory),
+                    rib.flowspec_lens(),
                 );
             }
             rib_len = rib.unicast_lens();
@@ -1692,24 +1692,15 @@ impl RibManager {
             self.attr_intern.gc_with_checkpoint(&mut cleanup);
             self.metrics
                 .set_rib_attr_intern_global_size(gauge_val(self.attr_intern.len()));
-            // FlowSpec counts have no maintained per-AFI counter; recount
-            // only when this expiry removed FlowSpec routes.
-            if !fs_affected.is_empty() {
-                let mut metrics = || {
-                    super::replacement_readiness_checkpoint_at(
-                        &readiness,
-                        "llgr_expiry_metrics",
-                        false,
-                    );
-                };
-                if let Some(peer_label) = &peer_label {
-                    crate::manager::helpers::set_rib_prefixes(
-                        &self.metrics,
-                        peer_label,
-                        crate::manager::helpers::FLOWSPEC_FAMILIES,
-                        rib.flowspec_lens_with_checkpoint(&mut metrics),
-                    );
-                }
+            if !fs_affected.is_empty()
+                && let Some(peer_label) = &peer_label
+            {
+                crate::manager::helpers::set_rib_prefixes(
+                    &self.metrics,
+                    peer_label,
+                    crate::manager::helpers::FLOWSPEC_FAMILIES,
+                    rib.flowspec_lens(),
+                );
             }
             rib_len = rib.unicast_lens();
             evpn_len = rib.evpn_len();
