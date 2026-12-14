@@ -273,7 +273,7 @@ fn build_remote_view_drops_self_nh_routes() {
         evpn_macip_route(100, 0xAA, "10.0.0.2", Some(5), false),
         evpn_macip_route(100, 0xAA, "10.0.0.1", Some(10), false), // self-NH
     ];
-    let (view, _) = build_remote_views(&t, &routes, &BTreeMap::new());
+    let (view, _, _) = build_remote_views(&t, &routes, &BTreeMap::new());
     let v = view.get(&(vni(100), mac(0xAA))).expect("view present");
     assert_eq!(v.next_hop, ipa("10.0.0.2"));
     assert_eq!(v.mobility_sequence, Some(5));
@@ -290,7 +290,7 @@ fn build_remote_view_carries_sticky_bit() {
         Some(3),
         /* sticky */ true,
     )];
-    let (view, _) = build_remote_views(&t, &routes, &BTreeMap::new());
+    let (view, _, _) = build_remote_views(&t, &routes, &BTreeMap::new());
     let v = view.get(&(vni(100), mac(0xAA))).expect("view present");
     assert!(v.sticky);
 }
@@ -315,7 +315,7 @@ fn build_remote_view_skips_non_macip_routes() {
         is_stale: false,
         is_llgr_stale: false,
     };
-    let (view, mac_ip_view) = build_remote_views(&t, &[imet], &BTreeMap::new());
+    let (view, mac_ip_view, _) = build_remote_views(&t, &[imet], &BTreeMap::new());
     assert!(view.is_empty());
     assert!(mac_ip_view.is_empty());
 }
@@ -7921,7 +7921,7 @@ fn build_remote_views_drops_same_segment_routes_and_carries_esi() {
     ];
 
     let segments = BTreeMap::from([(vni(100), segment_esi(1))]);
-    let (mac_view, mac_ip_view) = build_remote_views(&t, &routes, &segments);
+    let (mac_view, mac_ip_view, _) = build_remote_views(&t, &routes, &segments);
     let v = mac_view
         .get(&(vni(100), mac(0xAA)))
         .expect("other-segment contender survives");
@@ -7938,7 +7938,7 @@ fn build_remote_views_drops_same_segment_routes_and_carries_esi() {
     );
 
     // Single-homed VNI: the segment-1 route is an ordinary contender and wins on sequence.
-    let (mac_view, mac_ip_view) = build_remote_views(&t, &routes, &BTreeMap::new());
+    let (mac_view, mac_ip_view, _) = build_remote_views(&t, &routes, &BTreeMap::new());
     assert_eq!(mac_view[&(vni(100), mac(0xAA))].esi, segment_esi(1));
     assert_eq!(
         mac_ip_view[&(vni(100), mac(0xAA), ipa("192.0.2.10"))].esi,
@@ -8035,6 +8035,161 @@ async fn duplicate_ip_rebind_counts_once_and_never_changes_routing_actions() {
         );
         assert!(enabled.state.active_duplicate_mac_quarantines.is_empty());
     }
+}
+
+fn sticky_warnings() -> (
+    tracing::subscriber::DefaultGuard,
+    impl Fn() -> Vec<serde_json::Value>,
+) {
+    let log = tempfile::NamedTempFile::new().unwrap();
+    let writer = log.reopen().unwrap();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || writer.try_clone().unwrap())
+        .finish();
+    let guard = tracing::subscriber::set_default(subscriber);
+    tracing::callsite::rebuild_interest_cache();
+    (guard, move || {
+        std::fs::read_to_string(log.path())
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str::<serde_json::Value>(line).unwrap())
+            .filter(|event| {
+                event["level"] == "WARN" && event["fields"]["message"] == "EVPN sticky MAC conflict"
+            })
+            .map(|mut event| event["fields"].take())
+            .collect()
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn sticky_conflict_warns_on_either_edge_not_on_moves_or_binding_changes() {
+    for remote_first in [true, false] {
+        let (_guard, warnings) = sticky_warnings();
+        let sticky = evpn_macip_route(100, 0xaa, "10.0.0.2", Some(0), true);
+        let mut h = PeerSyncHarness::new(BTreeMap::new(), vec![sticky.clone()]);
+        if remote_first {
+            h.repoll().await;
+        }
+        h.observe(ip_added_aa()).await;
+        assert!(warnings().is_empty(), "pending IP is not a local FDB learn");
+        h.observe(learned_aa()).await;
+        assert_eq!(warnings().len(), usize::from(remote_first));
+        assert!(h.advertised.lock().await.contains_key(&macip_key_with(
+            100,
+            0xaa,
+            Some("192.0.2.10")
+        )));
+        h.repoll().await;
+        assert_eq!(warnings().len(), 1);
+        assert_eq!(warnings()[0]["mac"], mac(0xaa).to_string());
+        tokio::time::advance(rustbgpd_telemetry::LOG_THROTTLE_INTERVAL).await;
+        h.observe(learned_aa()).await;
+        h.observe(LocalMacObservation::Learned {
+            vni: vni(100),
+            mac: mac(0xaa),
+            ifindex: 42,
+        })
+        .await;
+        h.routes_tx.send_replace(vec![evpn_macip_route_with_ip(
+            100,
+            0xaa,
+            Some("192.0.2.99"),
+            "10.0.0.3",
+            Some(2),
+            true,
+        )]);
+        h.repoll().await;
+        assert_eq!(warnings().len(), 1);
+        h.routes_tx.send_replace(Vec::new());
+        h.repoll().await;
+        h.routes_tx.send_replace(vec![sticky]);
+        h.repoll().await;
+        assert_eq!(warnings().len(), 2);
+        tokio::time::advance(rustbgpd_telemetry::LOG_THROTTLE_INTERVAL).await;
+        h.observe(LocalMacObservation::Aged {
+            vni: vni(100),
+            mac: mac(0xaa),
+        })
+        .await;
+        h.observe(learned_aa()).await;
+        assert_eq!(warnings().len(), 3);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn sticky_conflict_needs_a_fresh_import_not_necessarily_the_mobility_winner() {
+    let (_guard, warnings) = sticky_warnings();
+    let mut inst = local_instance(100);
+    inst.sticky_macs.insert(mac(0xaa));
+    let mut h = PeerSyncHarness::with_instances(instance_table_with(inst), BTreeMap::new(), vec![]);
+    h.observe(learned_aa()).await;
+    let sticky = evpn_macip_route(100, 0xaa, "10.0.0.2", Some(0), true);
+    let mut gr = sticky.clone();
+    gr.is_stale = true;
+    let mut llgr = sticky.clone();
+    llgr.is_llgr_stale = true;
+    let mut received = sticky.clone();
+    AttrSet::edit(&mut received.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![
+            rustbgpd_wire::COMMUNITY_LLGR_STALE,
+        ]));
+    });
+    for row in [
+        gr,
+        llgr,
+        received,
+        evpn_macip_route(100, 0xaa, "10.0.0.1", Some(0), true),
+        evpn_macip_route(100, 0xaa, "10.0.0.2", Some(0), false),
+    ] {
+        h.routes_tx.send_replace(vec![row]);
+        h.repoll().await;
+        assert_eq!(warnings(), [] as [serde_json::Value; 0]);
+    }
+    let mut higher = evpn_macip_route(100, 0xaa, "10.0.0.3", Some(12), false);
+    if let EvpnRoute::MacIp(route) = &mut higher.route {
+        route.rd = rd(65001, 100);
+    }
+    h.routes_tx.send_replace(vec![higher, sticky]);
+    h.repoll().await;
+    assert_eq!(warnings().len(), 1);
+    assert_eq!(
+        h.state.remote_mac_view[&(vni(100), mac(0xaa))].mobility_sequence,
+        Some(12)
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn sticky_conflict_is_scoped_by_vni_and_throttled_across_macs() {
+    let (_guard, warnings) = sticky_warnings();
+    let mut h = PeerSyncHarness::with_instances(
+        instance_table_many(&[100, 200]),
+        BTreeMap::new(),
+        (1..=100)
+            .map(|m| evpn_macip_route(200, m, "10.0.0.2", Some(0), true))
+            .collect(),
+    );
+    h.repoll().await;
+    for v in [100, 200] {
+        for m in 1..=100 {
+            h.observe(LocalMacObservation::Learned {
+                vni: vni(v),
+                mac: mac(m),
+                ifindex: 10,
+            })
+            .await;
+        }
+        assert_eq!(warnings().len(), usize::from(v == 200));
+    }
+    assert_eq!(warnings()[0]["vni"], 200);
+    tokio::time::advance(rustbgpd_telemetry::LOG_THROTTLE_INTERVAL).await;
+    h.repoll().await;
+    h.routes_tx
+        .send_replace(vec![evpn_macip_route(100, 1, "10.0.0.2", Some(0), true)]);
+    h.repoll().await;
+    assert_eq!(warnings().len(), 2);
+    assert_eq!(warnings()[1]["vni"], 100);
+    assert_eq!(warnings()[1]["suppressed"], 99);
 }
 
 #[tokio::test]

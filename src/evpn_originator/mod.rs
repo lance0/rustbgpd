@@ -547,6 +547,7 @@ pub fn spawn_with_quarantine(
 /// `(VNI, MAC)`, derived by polling the RIB. Diffs against the prior
 /// snapshot drive `on_remote_changed` callbacks.
 type RemoteMacViewMap = BTreeMap<(EvpnInstanceId, MacAddress), RemoteMacView>;
+type RemoteStickyMacs = BTreeSet<(EvpnInstanceId, MacAddress)>;
 
 /// Same shape as [`RemoteMacViewMap`] but for MAC+IP Type 2 routes —
 /// keyed by `(VNI, MAC, IP)` because RFC 9135 §7.2.3 makes MAC-only
@@ -594,6 +595,9 @@ struct OriginatorState {
     ip_owners: BTreeMap<(EvpnInstanceId, IpAddr), MacAddress>,
     /// Cached MAC-only contender map.
     remote_mac_view: RemoteMacViewMap,
+    /// Fresh remote sticky claims across all bindings, not just mobility winners.
+    remote_sticky: RemoteStickyMacs,
+    sticky_conflict_log: rustbgpd_telemetry::LogThrottle,
     /// Cached MAC+IP contender map.
     remote_mac_ip_view: RemoteMacIpViewMap,
     /// Current admitted remote IP owners, carrying each MAC's effective sequence.
@@ -638,6 +642,27 @@ struct OriginatorState {
 }
 
 impl OriginatorState {
+    /// RFC 7432 §15.2: either side can create the conflict. Relearning a MAC
+    /// (including on a different port) does not start a new one.
+    fn record_local_mac(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        ifindex: u32,
+    ) -> Option<u32> {
+        let prior = self.local_macs.entry(vni).or_default().insert(mac, ifindex);
+        if prior.is_none() && self.remote_sticky.contains(&(vni, mac)) {
+            self.warn_sticky_conflict(vni, mac);
+        }
+        prior
+    }
+
+    fn warn_sticky_conflict(&mut self, vni: EvpnInstanceId, mac: MacAddress) {
+        if let Some(suppressed) = self.sticky_conflict_log.should_log() {
+            warn!(vni = vni.as_u32(), %mac, suppressed, "EVPN sticky MAC conflict");
+        }
+    }
+
     /// Build a fresh state bundle for a given instance set.
     fn new(
         instances: &EvpnInstanceTable,
@@ -657,6 +682,8 @@ impl OriginatorState {
             live_mac_ip: BTreeMap::new(),
             ip_owners: BTreeMap::new(),
             remote_mac_view: BTreeMap::new(),
+            remote_sticky: BTreeSet::new(),
+            sticky_conflict_log: rustbgpd_telemetry::LogThrottle::default(),
             remote_mac_ip_view: BTreeMap::new(),
             remote_ip_owners: BTreeMap::new(),
             local_ip_owner_sequences: BTreeMap::new(),

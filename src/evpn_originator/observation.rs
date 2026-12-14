@@ -385,11 +385,7 @@ pub(super) async fn process_observation_batch(
 fn handle_observation_while_drained(obs: &LocalMacObservation, state: &mut OriginatorState) {
     match *obs {
         LocalMacObservation::Learned { vni, mac, ifindex } => {
-            state
-                .local_macs
-                .entry(vni)
-                .or_default()
-                .insert(mac, ifindex);
+            state.record_local_mac(vni, mac, ifindex);
             // Drain pending IP bindings straight into the live cache —
             // the live handler would have advertised MAC+IP for them;
             // the undrain replay will.
@@ -517,11 +513,7 @@ pub(super) async fn handle_learned(
         debug!(?vni, ?mac, "Learned for unknown VNI — dropping");
         return;
     };
-    let prior_ifindex = state
-        .local_macs
-        .entry(vni)
-        .or_default()
-        .insert(mac, ifindex);
+    let prior_ifindex = state.record_local_mac(vni, mac, ifindex);
     let sticky = sticky_for(instances, vni, mac);
 
     // Drain any pending IP bindings for this MAC. Their presence
