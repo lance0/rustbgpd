@@ -1316,6 +1316,7 @@ where
     for drop in &plan.drops {
         metrics.record_fib_route_rejected(drop_reason(drop));
     }
+    let prior_keys = owned.routes.len();
     let outcome = apply_plan(
         config,
         fib,
@@ -1329,7 +1330,16 @@ where
         shutdown,
     )
     .await;
-    if outcome.owned_changed || outcome.write_ahead_persisted || in_flight_resolved {
+    // A new key is recorded verbatim before Add. Only if every op was
+    // acknowledged AND grew the map is that publication already final.
+    // A repair Add can instead carry an alternate, and an unconfirmed
+    // request can grow the map without an acknowledgement.
+    let already_durable = outcome.write_ahead_persisted
+        && outcome.confirmed_adds == plan.ops.len()
+        && owned.routes.len() == prior_keys + plan.ops.len();
+    if in_flight_resolved
+        || (!already_durable && (outcome.owned_changed || outcome.write_ahead_persisted))
+    {
         // This cleanup drops unattempted targets from the batch receipt. If
         // the process stops before it runs, or publication fails and the
         // batch receipt survives, restart may claim a matching BGP row that
@@ -1502,9 +1512,9 @@ struct ApplyPlanOutcome {
     failures: Vec<FibRuntimeStatus>,
     failed_keys: BTreeSet<FibRouteKey>,
     owned_changed: bool,
-    /// The write-ahead record reached disk, so the file now carries targets
-    /// that must be rewritten from the post-apply owned state.
+    /// A published batch may need cleanup even if no operation succeeded.
     write_ahead_persisted: bool,
+    confirmed_adds: usize,
 }
 
 #[expect(
@@ -1619,6 +1629,7 @@ where
                 unresolved.routes.remove(&route.key);
                 match op {
                     FibOp::Add(route) => {
+                        outcome.confirmed_adds += 1;
                         metrics.record_fib_route_installed();
                         emit_fib_event(
                             event_tx,
@@ -6614,6 +6625,67 @@ metric = 200
 
         assert_eq!(statuses[0].state, FibRuntimeState::Installed);
         assert_eq!(load_owned_state(&config), owned);
+    }
+
+    #[tokio::test]
+    async fn confirmed_new_keys_keep_the_write_ahead_file_but_repairs_must_settle() {
+        use std::os::unix::fs::MetadataExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let mut config = config();
+        config.owned_state_path = Some(path.clone());
+        // Keep the inode alive so a second rename cannot reuse its number.
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let capture = path.clone();
+        let mut fib = FakeFib {
+            on_apply: Some(Box::new(move |_| {
+                tx.send(std::fs::File::open(&capture).unwrap()).unwrap();
+            })),
+            ..FakeFib::default()
+        };
+        let mut owned = FibOwnedState::default();
+        let routes = |hop| vec![route(v4(24), hop), route(v4(25), ip("192.0.2.2"))];
+        reconcile_config_for_test(
+            config.clone(),
+            rib_with_routes(routes(ip("192.0.2.1"))),
+            &mut fib,
+            &mut owned,
+        )
+        .await;
+        assert_eq!(owned.routes.len(), 2);
+        assert_eq!(load_owned_state(&config), owned);
+        for _ in 0..2 {
+            let at_apply = rx.try_recv().unwrap();
+            assert_eq!(
+                at_apply.metadata().unwrap().ino(),
+                path.metadata().unwrap().ino(),
+                "replaced a complete write-ahead file"
+            );
+        }
+
+        // A missing kernel row also produces Add. With a changed next hop
+        // the first file records both targets; only the second is final.
+        fib.kernel.routes.clear();
+        fib.applied.clear();
+        reconcile_config_for_test(
+            config.clone(),
+            rib_with_routes(routes(ip("192.0.2.9"))),
+            &mut fib,
+            &mut owned,
+        )
+        .await;
+        assert!(matches!(
+            fib.applied.as_slice(),
+            [FibOp::Add(_), FibOp::Add(_)]
+        ));
+        let at_apply = rx.try_recv().unwrap();
+        assert_ne!(
+            at_apply.metadata().unwrap().ino(),
+            path.metadata().unwrap().ino()
+        );
+        assert_eq!(load_owned_state(&config), owned);
+        assert!(owned.in_flight.is_empty());
     }
 
     #[tokio::test]
