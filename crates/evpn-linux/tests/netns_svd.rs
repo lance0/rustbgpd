@@ -1543,7 +1543,6 @@ async fn another_controllers_nexthop_group_is_preserved_on_withdrawal() {
         }
     };
     let src_vni = if shared { "src_vni 100" } else { "" };
-    let mut actor = Actor::start(&table).await;
     let plain = mac(0x93);
     let source = mac(0x94);
     let single = |dst| RemoteMacEntry {
@@ -1551,13 +1550,45 @@ async fn another_controllers_nexthop_group_is_preserved_on_withdrawal() {
         alias_group_key: None,
         ..alias_entry(dst, dst, 1)
     };
-    actor
-        .want_entries([
-            (plain, single("127.0.0.40")),
-            (source, alias_entry("127.0.0.41", "127.0.0.42", 9)),
-        ])
-        .await;
-    let row = self_row(source).expect("source group row");
+    let intent = |generation, want_plain| {
+        let mut remote = RemoteMacTable::builder();
+        if want_plain {
+            remote
+                .insert(vni(100), plain, single("127.0.0.40"))
+                .unwrap();
+        }
+        remote
+            .insert(vni(100), source, alias_entry("127.0.0.41", "127.0.0.42", 9))
+            .unwrap();
+        Arc::new(DataplaneIntent {
+            generation,
+            instances: Arc::new(table.clone()),
+            remote_macs: Arc::new(remote.build()),
+            ..DataplaneIntent::empty()
+        })
+    };
+
+    // Hold the only report slot. The initial pass can install both rows,
+    // but no drift wake can start another wanted pass before withdrawal.
+    let dp = LinuxDataplane::connect().await.unwrap();
+    let (intents, rx) = tokio::sync::watch::channel(intent(1, true));
+    let (tx, mut reports) = tokio::sync::mpsc::channel(1);
+    let gate = tx.clone().try_reserve_owned().unwrap();
+    let stop = tokio_util::sync::CancellationToken::new();
+    let actor = ReconcileActor::new(ReconcileActorConfig::for_tests(), dp, rx, tx, stop.clone());
+    let task = tokio::spawn(actor.run());
+    let row = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if self_row(plain).is_some_and(|row| row.contains("dst 127.0.0.40"))
+                && let Some(row) = self_row(source)
+            {
+                break row;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("initial destination and group not installed");
     let group = row
         .split("nhid ")
         .nth(1)
@@ -1583,11 +1614,18 @@ async fn another_controllers_nexthop_group_is_preserved_on_withdrawal() {
     ));
     let before = rows_of(plain);
     assert!(before.iter().any(|row| row.contains(other)), "{before:?}");
-    actor
-        .want_entries([(source, alias_entry("127.0.0.41", "127.0.0.42", 9))])
-        .await;
-    actor.stop().await;
-    assert_eq!(rows_of(plain), before, "replacement group was deleted");
+    intents.send(intent(2, false)).unwrap();
+    drop(gate);
+    for generation in [1, 2] {
+        let report = wait_for_generation(&mut reports, generation).await;
+        assert_eq!(report.intent_generation, generation);
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+    }
+    assert_eq!(rows_of(plain), before, "withdrawal deleted the replacement");
+    stop.cancel();
+    drop(reports);
+    task.await.unwrap();
+    assert_eq!(rows_of(plain), before, "shutdown deleted the replacement");
     let _ = run("ip", &["nexthop", "del", "id", other]);
 }
 
