@@ -679,6 +679,45 @@ async fn next_hop_refusal_warns_once_per_session_and_family() {
 }
 
 #[test]
+fn reused_session_id_with_a_new_writer_rearms_the_next_hop_warning() {
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let mut manager = test_manager();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let _guard = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: events.clone(),
+    }
+    .scoped();
+    tracing::callsite::rebuild_interest_cache();
+    // A new channel can replace the previous writer before its PeerDown.
+    for start in [0, 2] {
+        let encoder = MockExactExportEncoder::accepting(7);
+        manager.handle_update(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id: 7,
+            encoder: encoder.clone(),
+        });
+        let (tx, _rx) = mpsc::channel(16);
+        manager.handle_update(registration_with_sender(peer, 7, tx));
+        events.lock().unwrap().clear();
+        refused_rows(
+            &mut manager,
+            peer,
+            &encoder,
+            ExactExportError::new(
+                ExactExportErrorCode::Ipv4RequiresExtendedNextHop,
+                "requires Extended Next Hop",
+            ),
+            Afi::Ipv4,
+            start..start + 2,
+        );
+        let warnings = events.lock().unwrap();
+        assert_eq!(warnings.len(), 1, "writer starting at {start}");
+        assert_eq!(warnings[0].0["family"], "ipv4_unicast");
+    }
+}
+
+#[test]
 fn individual_export_errors_still_warn_per_route() {
     let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
     let mut manager = test_manager();
