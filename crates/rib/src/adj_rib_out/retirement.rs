@@ -188,6 +188,32 @@ pub(crate) struct RetiringAdjRibOut {
     cursor: BucketCursor,
 }
 
+impl AdjRibOut {
+    /// A group has exactly one VPN slot (path ID zero) per NLRI.
+    pub(crate) fn retire_group_vpn_row(
+        &mut self,
+        cursor: &mut BucketCursor,
+        budget: &mut usize,
+    ) -> Option<(rustbgpd_wire::VpnRouteKey, crate::PeerId)> {
+        let (key, route) = cursor.next(&mut self.vpn_routes, budget)?;
+        self.vpn_key_path_ids.remove(&key.nlri_key);
+        Some((key.nlri_key, route.peer))
+    }
+
+    pub(crate) fn retire_group_vpn_log(&mut self, budget: &mut usize) -> bool {
+        retire_field(&mut self.vpn_key_log, budget, |log, b| log.retire(b))
+    }
+}
+
+impl VpnKeyLog {
+    fn retire(&mut self, budget: &mut usize) -> bool {
+        let count = (*budget).min(self.entries.len());
+        self.entries.truncate(self.entries.len() - count);
+        *budget -= count;
+        self.entries.is_empty()
+    }
+}
+
 impl RetiringAdjRibOut {
     pub(crate) fn new(rib: AdjRibOut) -> Self {
         Self {
@@ -253,12 +279,7 @@ impl RetiringAdjRibOut {
                 .cursor
                 .release(&mut self.labeled_paths, budget, checkpoint)
             && retire_owned_iter(&mut self.rtc, budget, checkpoint)
-            && retire_field(&mut self.vpn_key_log, budget, |log, b| {
-                let count = (*b).min(log.entries.len());
-                log.entries.truncate(log.entries.len() - count);
-                *b -= count;
-                log.entries.is_empty()
-            })
+            && retire_field(&mut self.vpn_key_log, budget, |log, b| log.retire(b))
     }
 }
 

@@ -158,9 +158,7 @@ impl RsFallback {
     }
 
     pub(in crate::manager) fn retire_first_pcb_rows(&mut self, budget: &mut usize) -> bool {
-        Arc::get_mut(&mut self.rows)
-            .expect("unpublished fallback is privately owned")
-            .retire_first_pcb_rows(budget)
+        Arc::get_mut(&mut self.rows).is_none_or(|rows| rows.retire_first_pcb_rows(budget))
     }
 
     pub(super) fn has_next_hop_actions(&self) -> bool {

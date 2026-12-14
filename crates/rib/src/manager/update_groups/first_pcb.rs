@@ -11,7 +11,7 @@ use crate::manager::distribution::release_pcb::PreparedPcb;
 pub(in crate::manager) struct FirstPcbCommit {
     old: Preparation,
     new: Preparation,
-    displaced: Option<RsFallback>,
+    pub(super) displaced: Option<RsFallback>,
 }
 
 impl FirstPcbCommit {
