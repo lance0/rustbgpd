@@ -57,6 +57,7 @@ mod peer_manager;
 mod policy_admin;
 mod ra_discovery;
 mod reload;
+mod route_event_window;
 mod runtime_probe;
 #[cfg(all(test, target_os = "linux"))]
 #[path = "../crates/evpn-linux/src/linux/scripted_socket.rs"]

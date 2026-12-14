@@ -33,6 +33,9 @@ use crate::PinnedRuntimeStateDirectory;
 use crate::kernel_route_notify::{
     KernelRouteEvent, KernelRouteEventKind, KernelRouteType, recv_kernel_route_event,
 };
+#[cfg(test)]
+use crate::route_event_window::ROUTE_EVENT_DEBOUNCE;
+use crate::route_event_window::RouteEventWindow;
 use owned_state::OwnershipState;
 
 /// Linux `RT_TABLE_MAIN` — the only table this actor writes (the
@@ -40,7 +43,6 @@ use owned_state::OwnershipState;
 const RT_TABLE_MAIN: u32 = 254;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
-const ROUTE_EVENT_DEBOUNCE: Duration = Duration::from_millis(200);
 const RIB_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const PLANNING_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -406,6 +408,11 @@ async fn run_loop<F>(
 ) where
     F: BlackholeFib,
 {
+    enum Notice {
+        Route(Option<()>),
+        Kernel(Option<KernelRouteEvent>),
+    }
+
     let mut state = ReconcilerState::new(
         config,
         tokio::time::Instant::now() + adoption_reap_deferral(),
@@ -414,12 +421,12 @@ async fn run_loop<F>(
     let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
-    let mut event_debounce = Box::pin(tokio::time::sleep(ROUTE_EVENT_DEBOUNCE));
-    let mut route_event_dirty = false;
+    let mut window = RouteEventWindow::new();
     let mut limit_wake = Box::pin(tokio::time::sleep(Duration::from_hours(8760)));
 
     let mut route_events = subscribe_route_events(&rib_tx).await;
     let mut kernel_route_events = fib.take_kernel_route_events();
+    let started = tokio::time::Instant::now();
     reconcile_once(
         config,
         &rib_query_tx,
@@ -429,6 +436,7 @@ async fn run_loop<F>(
         &mut state,
     )
     .await;
+    window.completed(started);
     if let Some(wake) = state.limits.next_wake {
         limit_wake.as_mut().reset(non_spinning_limit_wake(wake));
     }
@@ -445,64 +453,45 @@ async fn run_loop<F>(
                 status_tx.send_replace(Vec::new());
                 return;
             }
-            _ = interval.tick() => {
-                reconcile_once(config, &rib_query_tx, &mut fib, &metrics, &status_tx, &mut state).await;
-                if let Some(wake) = state.limits.next_wake {
-                    limit_wake
-                        .as_mut()
-                        .reset(non_spinning_limit_wake(wake));
+            _ = interval.tick() => {}
+            () = &mut limit_wake, if state.limits.next_wake.is_some() => {}
+            () = window.ready() => {}
+            notice = async {
+                tokio::select! {
+                    event = recv_route_event(&mut route_events) => Notice::Route(event),
+                    drift = recv_kernel_route_event(&mut kernel_route_events) => Notice::Kernel(drift),
                 }
-            }
-            () = &mut limit_wake, if state.limits.next_wake.is_some() => {
-                reconcile_once(config, &rib_query_tx, &mut fib, &metrics, &status_tx, &mut state).await;
-                limit_wake.as_mut().reset(state.limits.next_wake.map_or_else(
-                    || tokio::time::Instant::now() + Duration::from_hours(8760),
-                    non_spinning_limit_wake,
-                ));
-            }
-            () = &mut event_debounce, if route_event_dirty => {
-                route_event_dirty = false;
-                reconcile_once(config, &rib_query_tx, &mut fib, &metrics, &status_tx, &mut state).await;
-                if let Some(wake) = state.limits.next_wake {
-                    limit_wake
-                        .as_mut()
-                        .reset(non_spinning_limit_wake(wake));
-                }
-            }
-            maybe_event = recv_route_event(&mut route_events) => {
-                match maybe_event {
-                    Some(()) => {
-                        route_event_dirty = true;
-                        event_debounce
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + ROUTE_EVENT_DEBOUNCE);
-                    }
-                    None => {
-                        route_events = subscribe_route_events(&rib_tx).await;
-                    }
-                }
-            }
-            maybe_drift = recv_kernel_route_event(&mut kernel_route_events) => {
-                match maybe_drift {
-                    Some(event) => {
+            } => {
+                match notice {
+                    Notice::Route(Some(())) => window.changed(),
+                    Notice::Route(None) => route_events = subscribe_route_events(&rib_tx).await,
+                    Notice::Kernel(None) => kernel_route_events = None,
+                    Notice::Kernel(Some(event)) => {
                         if kernel_route_drift_wakes(&event, &state.owned) {
                             debug!(
                                 prefix = event.prefix.map(tracing::field::display),
-                                "kernel route drift on the BLACKHOLE discard surface; \
-                                 coalesced reconcile follows"
+                                "kernel route drift on the BLACKHOLE discard surface; coalesced reconcile follows"
                             );
-                            route_event_dirty = true;
-                            event_debounce
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + ROUTE_EVENT_DEBOUNCE);
+                            window.changed();
                         }
                     }
-                    // Notification stream closed (connection teardown);
-                    // retire the arm — the periodic backstop still
-                    // repairs kernel drift, as before eventing.
-                    None => kernel_route_events = None,
                 }
+                continue;
             }
+        }
+        let started = tokio::time::Instant::now();
+        reconcile_once(
+            config,
+            &rib_query_tx,
+            &mut fib,
+            &metrics,
+            &status_tx,
+            &mut state,
+        )
+        .await;
+        window.completed(started);
+        if let Some(wake) = state.limits.next_wake {
+            limit_wake.as_mut().reset(non_spinning_limit_wake(wake));
         }
     }
 }
@@ -3633,7 +3622,7 @@ pub(super) mod tests {
         assert!(fib.requests.is_some(), "the retired socket was reopened");
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn route_events_are_debounced_before_rib_query() {
         let prefix = v4(32);
         let (rib_tx, query_count, events_tx) = rib_with_events(vec![route(
@@ -3663,35 +3652,12 @@ pub(super) mod tests {
             .await;
         });
 
-        for _ in 0..20 {
-            if events_tx.receiver_count() > 0 && query_count.load(Ordering::SeqCst) == 1 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            query_count.load(Ordering::SeqCst),
-            1,
-            "startup should perform exactly one initial RIB query"
-        );
-
-        for _ in 0..5 {
-            events_tx.send(Arc::new(route_event(prefix))).unwrap();
-        }
-        tokio::task::yield_now().await;
-        assert_eq!(
-            query_count.load(Ordering::SeqCst),
-            1,
-            "route events should mark the actor dirty without querying immediately"
-        );
-
-        tokio::time::sleep(ROUTE_EVENT_DEBOUNCE + Duration::from_millis(50)).await;
-        tokio::task::yield_now().await;
-        assert_eq!(
-            query_count.load(Ordering::SeqCst),
-            2,
-            "a burst of route events should coalesce into one follow-up RIB query"
-        );
+        crate::test_support::check_route_event_window(
+            &events_tx,
+            Arc::new(route_event(prefix)),
+            &query_count,
+        )
+        .await;
 
         shutdown.cancel();
         task.await.unwrap();
