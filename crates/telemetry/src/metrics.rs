@@ -2772,8 +2772,8 @@ impl BgpMetrics {
             Opts::new(
                 "bgp_rib_inbound_overtake_total",
                 "Small unicast UPDATEs the RIB admitted ahead of other sessions' \
-                 queued bring-up, teardown and route messages, by the seam that \
-                 admitted them.",
+                 queued bring-up, teardown and route messages or, on large tables, \
+                 unicast refresh requests, by the seam that admitted them.",
             ),
             &["seam"],
         )

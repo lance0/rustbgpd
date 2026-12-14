@@ -117,6 +117,40 @@ async fn read_ahead_counts_the_refresh_run_once_for_successive_candidates() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn small_table_stops_lookahead_at_the_request_before_hashing_routes() {
+    let (tx, mut m, _) = fleet(17, 0);
+    tx.try_send(rows(source(0), 0, 572)).unwrap();
+    tx.try_send(refresh(client(1))).unwrap();
+    for i in 1..=16 {
+        tx.try_send(rows(source(i), u32::from(i) * 1_000, 572))
+            .unwrap();
+    }
+    tx.try_send(rows(OTHER, 900_000, 1)).unwrap();
+    let result = m.take_overtake(RibInboundOvertakeSeam::Receive);
+    assert_eq!((m.parked.indexed_rows(), m.parked.len()), (0, 2));
+    assert!(matches!(result, Overtake::Keep));
+    assert_eq!(m.rx.len(), 17);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_returned_request_still_fences_a_cached_candidate_on_departure() {
+    let (tx, mut m, _) = fleet(1, 0);
+    seed(&mut m, TABLE);
+    tx.try_send(refresh(client(1))).unwrap();
+    tx.try_send(rows(OTHER, TABLE, 1)).unwrap();
+    let departure = RibInboundOvertakeSeam::Departure;
+    assert!(matches!(m.take_overtake(departure), Overtake::Keep));
+    assert!(m.parked.candidate().is_some());
+    let held = m.parked.take_classified().unwrap();
+    m.parked.put_classified(held);
+    assert!(matches!(m.take_overtake(departure), Overtake::Keep));
+    assert!(matches!(
+        m.take_overtake(RibInboundOvertakeSeam::Receive),
+        Overtake::Admit(_)
+    ));
+}
+
+#[tokio::test(start_paused = true)]
 async fn size_session_and_prefix_fences_apply_across_a_refresh() {
     let (tx, mut m, log) = fleet(2, 0);
     seed(&mut m, TABLE - 1);

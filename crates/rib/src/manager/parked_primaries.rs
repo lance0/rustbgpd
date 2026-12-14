@@ -666,11 +666,13 @@ impl ParkedPrimaries {
     /// message is only counted, and its rows are hashed when a small UPDATE
     /// from a session with nothing parked arrives behind it. Nothing is read
     /// while the head is itself a small UPDATE, which is not worth passing.
-    /// `live` says whether a session is registered now.
+    /// `live` says whether a session is registered now. On small tables a
+    /// refresh stops the search before we hash any routes on its account.
     pub(super) fn read_ahead(
         &mut self,
         rx: &mut mpsc::Receiver<RibUpdate>,
         ribs: &HashMap<PeerId, AdjRibIn>,
+        large_table: bool,
         live: &impl Fn(PeerId, u64) -> bool,
     ) -> usize {
         self.peek(rx);
@@ -683,8 +685,11 @@ impl ParkedPrimaries {
         }
         // A previously admitted owner can return a head while a candidate
         // waits. Restore the head's counts before checking which lane applies.
-        if self.candidate.is_some() {
+        if self.candidate.is_some() || self.tail_pending {
             self.count_parked(1, live);
+            if !large_table && self.crosses_refresh() {
+                return 0;
+            }
         }
         let (mut messages, mut work) = (0, 0);
         while self.candidate.is_none()
@@ -702,7 +707,7 @@ impl ParkedPrimaries {
             }
             self.count_parked(0, live);
             if self.ahead.barriers > 0
-                || (self.crosses_refresh() && self.ahead.session_changes != 0)
+                || (self.crosses_refresh() && (!large_table || self.ahead.session_changes != 0))
                 || self.ahead.parked_rows >= PARK_ROW_LIMIT
             {
                 break;

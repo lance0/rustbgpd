@@ -1184,10 +1184,12 @@ async fn parked_and_hashed_rows_stay_within_their_caps() {
         .unwrap();
     tx.try_send(rows(OTHER, 900_000, 1)).unwrap();
     for _ in 0..4 {
-        let work =
-            manager
-                .parked
-                .read_ahead(&mut manager.rx, &manager.ribs, &|_: PeerId, _: u64| false);
+        let work = manager.parked.read_ahead(
+            &mut manager.rx,
+            &manager.ribs,
+            false,
+            &|_: PeerId, _: u64| false,
+        );
         assert_eq!(work, 0, "nothing that could pass has arrived");
     }
     assert_eq!(
@@ -1207,10 +1209,12 @@ async fn parked_and_hashed_rows_stay_within_their_caps() {
     assert!(manager.parked.take().is_some());
     let mut seams = 0;
     while manager.parked.candidate().is_none() {
-        let work =
-            manager
-                .parked
-                .read_ahead(&mut manager.rx, &manager.ribs, &|_: PeerId, _: u64| false);
+        let work = manager.parked.read_ahead(
+            &mut manager.rx,
+            &manager.ribs,
+            false,
+            &|_: PeerId, _: u64| false,
+        );
         assert!(
             (1..=INSPECT_WORK_PER_SEAM).contains(&work),
             "{work} hashes in one seam"
@@ -1245,9 +1249,12 @@ async fn a_queue_exactly_at_the_row_cap_is_not_read_past() {
         .unwrap();
     tx.try_send(rows(OTHER, 900_000, 1)).unwrap();
     for _ in 0..8 {
-        manager
-            .parked
-            .read_ahead(&mut manager.rx, &manager.ribs, &|_: PeerId, _: u64| false);
+        manager.parked.read_ahead(
+            &mut manager.rx,
+            &manager.ribs,
+            false,
+            &|_: PeerId, _: u64| false,
+        );
     }
     assert_eq!(manager.parked.len(), usize::from(tables) + 1);
     assert_eq!(manager.parked.parked_rows(), PARK_ROW_LIMIT);
@@ -1482,7 +1489,7 @@ async fn counting_parked_messages_is_linear_in_the_messages_read() {
     let noop = |_: PeerId, _: u64| false;
     manager
         .parked
-        .read_ahead(&mut manager.rx, &manager.ribs, &noop);
+        .read_ahead(&mut manager.rx, &manager.ribs, false, &noop);
     assert_eq!(manager.parked.len(), INSPECT_MESSAGES_PER_SEAM + 1);
     let visits = take_count_visits();
     assert!(
@@ -1495,7 +1502,7 @@ async fn counting_parked_messages_is_linear_in_the_messages_read() {
     tx.try_send(rows(OTHER, 900_000, 1)).unwrap();
     manager
         .parked
-        .read_ahead(&mut manager.rx, &manager.ribs, &noop);
+        .read_ahead(&mut manager.rx, &manager.ribs, false, &noop);
     assert!(manager.parked.candidate().is_some());
     assert!(take_count_visits() <= 3);
 }
@@ -1521,12 +1528,12 @@ async fn table_probes_are_reserved_within_the_seam_budget() {
     let noop = |_: PeerId, _: u64| false;
     let first = manager
         .parked
-        .read_ahead(&mut manager.rx, &manager.ribs, &noop);
+        .read_ahead(&mut manager.rx, &manager.ribs, false, &noop);
     assert_eq!(first, INSPECT_WORK_PER_SEAM, "the hashes fill the seam");
     assert!(manager.parked.candidate().is_none(), "the probes wait");
     let second = manager
         .parked
-        .read_ahead(&mut manager.rx, &manager.ribs, &noop);
+        .read_ahead(&mut manager.rx, &manager.ribs, false, &noop);
     assert_eq!(second, usize::from(ends) * OVERTAKE_ROWS);
     assert!(manager.parked.candidate().is_some());
 }
