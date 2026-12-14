@@ -1,5 +1,8 @@
 ### Fixed
 
+- A client that changes or leaves an update group during a restart hold now
+  receives the new export policy's route attributes. This includes moves caused
+  by slow-peer isolation, a peer-specific policy or a conditional advertisement.
 - During a restart hold, a client over its sent-route record budget no longer
   keeps routes denied by a new export policy: mixed updates can wait through
   the remaining selection window (default 120 seconds) and the paged sweep,

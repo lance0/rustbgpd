@@ -55,16 +55,16 @@ impl RibManager {
     }
 
     /// Whether a regroup snapshot of a group member is wire state. The group
-    /// table advances before the send, so a dirty member, or a member whose
-    /// successor recorded a recovery fallback while still owing its held
-    /// initial dump and with no captured proof, has a snapshot of intent
-    /// rather than what it was sent. A private member's Adj-RIB-Out commits
-    /// only after its send.
+    /// table advances before the send. Even a clean member can still owe
+    /// CURRENT: the admitted keys prove presence, not the new attributes.
+    /// If the page hands back to resync, comparing against that table would
+    /// suppress the very updates it owes. Private Adj-RIB-Out commits on send.
     fn regroup_baseline_is_actual(&self, peer: PeerId, group_source: bool) -> bool {
         if !group_source {
             return true;
         }
         !(self.dirty_peers.contains(&peer)
+            || self.held_policy_pending(peer)
             || (self.group_recovery_fallback(peer).is_some()
                 && self.retain_initial_group_admitted(peer)
                 && self.pending_group_admitted.get(&peer).is_none()))
@@ -552,9 +552,9 @@ impl RibManager {
                 // (over-announce, the plain-dirty safe direction;
                 // announces are idempotent). Applies to both grouped and
                 // per-peer destinations: neither gets a baseline /
-                // seeded Adj-RIB-Out to suppress against. A clean member
-                // whose refused successor still owes its held initial dump
-                // and has no proof is in the same position.
+                // seeded Adj-RIB-Out to suppress against. The same goes for
+                // unfinished policy pages and a refused successor still
+                // owing its held initial dump without proof.
                 (Some(base), _) if prev_gid.is_some() && !baseline_actual => {
                     let previous = self.pending_regroup_baseline.remove(&peer);
                     if let Some(prev) = &previous {

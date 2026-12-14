@@ -3304,8 +3304,7 @@ impl RibManager {
             families
                 .iter()
                 .all(|family| !self.selection_deferred(*family))
-        }) && (!self.held_policy_queue_active()
-            || (0..2).all(|index| self.held_policy_page(peer, index).is_none()));
+        }) && !self.held_policy_pending(peer);
         let current_session = self.outbound_session_ids.get(&peer).copied();
         // Members of a per-client-best group are excluded from the ADR-0105
         // narrow fast path outright: their denials can change runner-up

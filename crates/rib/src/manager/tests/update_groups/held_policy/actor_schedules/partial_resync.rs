@@ -22,7 +22,7 @@ fn extra(held: Family, n: u32) -> Route {
 // The oracle is the two writers, not the group's (already changed) table.
 struct Case {
     fleet: BatchedPcbFleet,
-    wire: [HashSet<(Prefix, u32)>; 2],
+    wire: [Wire; 2],
     expected: HashSet<(Prefix, u32)>,
     held: Family,
     denied: Prefix,
@@ -61,9 +61,15 @@ impl Case {
         let peer = fleet.members[0];
         fleet.manager.owe_eor(peer, held);
         replace(&mut fleet.manager, &[peer], &next);
-        let wire = clients.map(|client| client.routes.into_keys().collect::<HashSet<_>>());
+        let wire = clients.map(|client| {
+            client
+                .routes
+                .into_iter()
+                .map(|(k, (_, tags))| (k, tags))
+                .collect::<Wire>()
+        });
         let mut case = Self {
-            expected: wire[1].clone(),
+            expected: wire[1].keys().copied().collect(),
             fleet,
             wire,
             held,
@@ -74,7 +80,7 @@ impl Case {
             waiter_rx: rx,
         };
         case.read();
-        assert!(case.wire[0].contains(&(denied, 0)));
+        assert!(case.wire[0].contains_key(&(denied, 0)));
         assert!(matches!(
             case.fleet
                 .manager
@@ -93,23 +99,14 @@ impl Case {
         }
         for (i, wire) in self.wire.iter_mut().enumerate() {
             while let Ok(update) = self.fleet.receivers[i].try_recv().map(delivered) {
-                for &key in update.unicast_withdrawals() {
+                observe(wire, &update, |announce, p, id| {
                     if i == 0 {
-                        self.events.push((false, key.0));
-                    }
-                    if i == 0 && key == (self.denied, 0) {
-                        self.withdrawals += 1;
-                    }
-                    wire.remove(&key);
-                }
-                for row in update.announce.iter() {
-                    if Some(row.peer) != update.announce_source_exclusion {
-                        if i == 0 {
-                            self.events.push((true, row.prefix));
+                        self.events.push((announce, p));
+                        if !announce && (p, id) == (self.denied, 0) {
+                            self.withdrawals += 1;
                         }
-                        wire.insert((row.prefix, row.path_id));
                     }
-                }
+                });
                 if i == 0 {
                     self.markers += update
                         .end_of_rib
@@ -141,8 +138,8 @@ impl Case {
         let key = (added.prefix, 0);
         let mut case = Self::start(held, rows, &[held], Some(added.prefix));
         case.change(vec![added], &[]);
-        assert!(!case.wire[0].contains(&key));
-        assert!(case.wire[1].contains(&key));
+        assert!(!case.wire[0].contains_key(&key));
+        assert!(case.wire[1].contains_key(&key));
         assert!(case.fleet.manager.dirty_peers.is_empty());
         case
     }
@@ -195,10 +192,11 @@ impl Case {
     }
 
     fn finish(self, permit: bool) -> Vec<(bool, Prefix)> {
-        self.finish_except(permit, None)
+        self.finish_except(permit.then_some(OLD), None)
     }
 
-    fn finish_except(mut self, permit: bool, second: Option<Prefix>) -> Vec<(bool, Prefix)> {
+    fn finish_except(mut self, tag: Option<u32>, second: Option<Prefix>) -> Vec<(bool, Prefix)> {
+        let permit = tag.is_some();
         // A policy reversal *after* release may legitimately follow a
         // withdrawal. Only a reversal inside the hold must be seamless.
         let kept_during_hold = permit && self.fleet.manager.selection_deferred(self.held);
@@ -227,14 +225,20 @@ impl Case {
             m.unicast_release_runnable()
         );
         assert!(m.dirty_peers.is_empty());
-        assert_eq!(self.wire[1], self.expected, "unaffected sibling");
+        let check = |wire: &Wire, keys: &HashSet<_>, tags: &[u32]| {
+            assert_eq!(wire.len(), keys.len());
+            for key in keys {
+                assert_eq!(wire.get(key).map(Vec::as_slice), Some(tags), "{key:?}");
+            }
+        };
+        check(&self.wire[1], &self.expected, &[OLD]);
         if !permit {
             self.expected.remove(&(self.denied, 0));
         }
         if let Some(other) = second {
             assert!(self.expected.remove(&(other, 0)));
         }
-        assert_eq!(self.wire[0], self.expected, "moved member");
+        check(&self.wire[0], &self.expected, tag.as_slice());
         assert_eq!(self.markers, 1);
         if kept_during_hold {
             assert_eq!(self.withdrawals, 0, "re-permitted route must not flap");
@@ -298,7 +302,7 @@ fn standalone_withdrawal_passes_while_parked() {
     let a = Prefix::V4(case.fleet.shared_prefix);
     assert!(!case.fleet.manager.resync_tick_pending());
     case.change(vec![], &[a]);
-    assert!(!case.wire[0].contains(&(a, 0)));
+    assert!(!case.wire[0].contains_key(&(a, 0)));
     assert!(
         case.fleet
             .manager
@@ -322,9 +326,9 @@ fn mixed_refusal_pays_both_duties_once_after_the_sweep() {
         .pending_group_admitted
         .set_test_peer_limit(0);
     case.retry();
-    assert!(!case.wire[1].contains(&(a, 0)));
-    assert!(case.wire[0].contains(&(a, 0)));
-    assert!(!case.wire[0].contains(&(p, 0)));
+    assert!(!case.wire[1].contains_key(&(a, 0)));
+    assert!(case.wire[0].contains_key(&(a, 0)));
+    assert!(!case.wire[0].contains_key(&(p, 0)));
     let events = case.finish(false);
     for event in [(false, a), (true, p)] {
         assert_eq!(events.iter().filter(|&&e| e == event).count(), 1);
@@ -343,7 +347,7 @@ fn later_delta_on_a_dirty_parked_member_stays_owed() {
     let row = extra(FAMILY, 1);
     let p = row.prefix;
     case.change(vec![row], &[]);
-    assert!(!case.wire[0].contains(&(p, 0)));
+    assert!(!case.wire[0].contains_key(&(p, 0)));
     assert!(!case.fleet.manager.dirty_unit_due(case.fleet.members[0]));
     case.finish(false);
 }
@@ -377,7 +381,7 @@ fn budget_freed_then_explicit_send_or_second_policy_move_on_a_limited_member() {
         }
         case.read();
         if !permit {
-            assert!(case.wire[0].contains(&(extra(FAMILY, 0).prefix, 0)));
+            assert!(case.wire[0].contains_key(&(extra(FAMILY, 0).prefix, 0)));
         }
         case.finish(permit);
     }
@@ -528,7 +532,10 @@ fn refused_second_cohort_move_preserves_earlier_withdrawals() {
                 };
                 case.complete_move(&final_policy);
             }
-            case.finish(permit ^ third);
+            case.finish_except(
+                (permit ^ third).then_some(if third { CHANGED } else { NEW }),
+                None,
+            );
         }
     }
 }
@@ -577,9 +584,9 @@ fn second_cohort_handback_keeps_the_first_sweep_on_the_source_until_retry() {
         assert!(m.held_policy_retry_parked(peer));
         case.check_no_dirty_attempts();
         for key in [first, second] {
-            assert!(case.wire[0].contains(&(key, 0)));
+            assert!(case.wire[0].contains_key(&(key, 0)));
         }
-        let events = case.finish_except(false, Some(second));
+        let events = case.finish_except(None, Some(second));
         for key in [first, second] {
             assert_eq!(events.iter().filter(|&&e| e == (false, key)).count(), 1);
         }

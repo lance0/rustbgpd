@@ -50,6 +50,10 @@ impl RibManager {
         }
     }
 
+    pub(in crate::manager) fn held_policy_pending(&self, peer: PeerId) -> bool {
+        self.held_policy_queue_active() && (0..2).any(|i| self.held_policy_page(peer, i).is_some())
+    }
+
     // The old policy's withdrawn keys may no longer exist anywhere else.
     // Selection can already be open while this member still owes its sweep.
     pub(super) fn held_policy_needs_old(&self, peer: PeerId) -> bool {

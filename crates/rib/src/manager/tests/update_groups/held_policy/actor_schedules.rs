@@ -2,6 +2,7 @@ use super::*;
 use std::pin::Pin;
 use std::task::{Context, Waker};
 
+mod attributes;
 mod partial_resync;
 
 const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 54);
@@ -12,6 +13,26 @@ const ROWS: u32 = 1_032; // one full OLD page and a tail
 const POLLS: usize = 512;
 const CHANGED: u32 = 0x0001_0002;
 type Output = mpsc::Receiver<OutboundRouteUpdate>;
+type Wire = HashMap<(Prefix, u32), Vec<u32>>;
+
+fn observe(
+    wire: &mut Wire,
+    update: &OutboundRouteUpdate,
+    mut event: impl FnMut(bool, Prefix, u32),
+) {
+    for &(p, id) in update.unicast_withdrawals() {
+        wire.remove(&(p, id));
+        event(false, p, id);
+    }
+    for row in update
+        .announce
+        .iter()
+        .filter(|r| Some(r.peer) != update.announce_source_exclusion)
+    {
+        wire.insert((row.prefix, row.path_id), row.communities().to_vec());
+        event(true, row.prefix, row.path_id);
+    }
+}
 
 fn input(announced: Vec<Route>, withdrawn: &[Prefix]) -> RibUpdate {
     RibUpdate::RoutesReceived {
