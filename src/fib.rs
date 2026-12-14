@@ -648,7 +648,6 @@ pub(crate) fn project_fib_intent_with_peer_groups(
 struct FibProjectionState {
     table: FibTableConfig,
     intent: FibIntent,
-    table_routes: BTreeMap<FibRouteKey, FibRoute>,
     table_frozen: bool,
     route_limit_drops: RouteLimitDropCounters,
 }
@@ -668,7 +667,6 @@ impl FibIntentBuilder {
                 .map(|table| FibProjectionState {
                     table,
                     intent: FibIntent::default(),
-                    table_routes: BTreeMap::new(),
                     table_frozen: false,
                     route_limit_drops: RouteLimitDropCounters::default(),
                 })
@@ -753,23 +751,23 @@ impl FibIntentBuilder {
                     prefix: route.prefix,
                 };
                 if let Some(limit) = table.table.max_routes {
-                    let projected_len = state.table_routes.len()
-                        + usize::from(!state.table_routes.contains_key(&key));
+                    let projected_len = state.intent.routes.len()
+                        + usize::from(!state.intent.routes.contains_key(&key));
                     if state.table_frozen || projected_len > limit as usize {
                         if !state.table_frozen {
                             state.table_frozen = true;
                             state.intent.frozen_tables.insert(table.key);
-                            for projected in state.table_routes.values() {
+                            for projected in std::mem::take(&mut state.intent.routes).into_values()
+                            {
                                 state.intent.frozen_eligible_keys.insert(projected.key);
                                 push_route_limit_drop(
                                     &mut state.intent,
                                     table.name,
-                                    projected,
+                                    &projected,
                                     limit,
                                     &mut state.route_limit_drops,
                                 );
                             }
-                            state.table_routes.clear();
                         }
                         state.intent.frozen_eligible_keys.insert(key);
                         push_route_limit_drop_for_route(
@@ -797,7 +795,7 @@ impl FibIntentBuilder {
                     origin_type: route.origin_type,
                     path_id: route.path_id,
                 };
-                state.table_routes.insert(key, projected);
+                state.intent.routes.insert(key, projected);
             }
         }
         deadline.is_none_or(|deadline| tokio::time::Instant::now() < deadline)
@@ -812,10 +810,14 @@ impl FibIntentBuilder {
                     state.route_limit_drops.sampled,
                     state.route_limit_drops.total,
                 );
-            } else {
-                state.intent.routes.extend(state.table_routes);
             }
-            intent.routes.extend(state.intent.routes);
+            // Move the first nonempty tree intact. Extending an empty map
+            // would reinsert every route from the page walk.
+            if intent.routes.is_empty() {
+                intent.routes = state.intent.routes;
+            } else {
+                intent.routes.extend(state.intent.routes);
+            }
             intent.drops.extend(state.intent.drops);
             intent.frozen_tables.extend(state.intent.frozen_tables);
             intent
@@ -1640,6 +1642,35 @@ mod tests {
                 ..
             } if table_name == "edge"
         )));
+    }
+
+    #[test]
+    fn freezing_one_table_across_pages_keeps_the_other_projection() {
+        let mut limited = table("limited", 1000, 200, &["ipv4_unicast"]);
+        limited.max_routes = Some(1);
+        let open = table("open", 1001, 200, &["ipv4_unicast"]);
+        let candidates = candidates(vec![
+            route(v4_prefix(2, 24), ip("203.0.113.1"), RouteOrigin::Ebgp, 0),
+            route(v4_prefix(3, 24), ip("203.0.113.2"), RouteOrigin::Ebgp, 0),
+            route(v4_prefix(4, 24), ip("203.0.113.3"), RouteOrigin::Ebgp, 0),
+        ]);
+        let expected = project_fib_intent(std::slice::from_ref(&open), &candidates);
+        for tables in [[limited.clone(), open.clone()], [open, limited]] {
+            let mut builder = FibIntentBuilder::new(&tables, &BTreeMap::new());
+            for page in candidates.chunks(1) {
+                builder.push(page);
+            }
+            let intent = builder.finish();
+            assert_eq!(intent.routes, expected.routes);
+            assert_eq!(intent.drops.len(), 3);
+            assert_eq!(intent.frozen_eligible_keys.len(), 3);
+            assert!(
+                intent
+                    .frozen_eligible_keys
+                    .iter()
+                    .all(|k| k.table_id == 1000)
+            );
+        }
     }
 
     #[test]
