@@ -444,6 +444,37 @@ async fn gr_output_cleanup_fences_reconnect_before_next_loss() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn terminal_disconnect_before_eor_pages_last_receivers_table() {
+    let (mut manager, tx) = restart_with_input(restart_member(0));
+    drain_source_departure(&mut manager);
+    let (out, mut fresh) = mpsc::channel(64);
+    manager.handle_update(test_peer_up(member(0), 2, out));
+    settle(&mut manager, std::slice::from_mut(&mut fresh));
+    let gid = manager.grouped_member_of(member(0)).unwrap();
+    // The shared table also holds this member's own input, suppressed on its wire.
+    assert_eq!(manager.group_ribs[&gid].table.len(), 4097);
+    assert!(manager.gr_peers.contains_key(&member(0)));
+    tx.try_send(down_member(0, 2)).unwrap();
+    drop(tx);
+    take_retired_work();
+    let mut actor = Box::pin(manager.run_actor());
+    let mut total = 0;
+    let end = poll_fn(|cx| {
+        let state = actor.as_mut().poll(cx);
+        let work = take_retired_work();
+        assert!(work <= REGISTRATION_PAGE_SIZE);
+        total += work;
+        state
+    })
+    .await;
+    assert!(!end.group_ribs.contains_key(&gid));
+    assert!(!end.gr_peers.contains_key(&member(0)));
+    assert!(end.loc_rib.get(&Prefix::V4(probe_prefix())).is_none());
+    assert_eq!(end.loc_rib.len(), 4096);
+    assert!(total >= 4096, "only {total} entries charged to retirement");
+}
+
+#[tokio::test(start_paused = true)]
 async fn gr_and_llgr_expiry_wait_for_the_ended_writers_pages() {
     for llgr in [false, true] {
         let end = if llgr {

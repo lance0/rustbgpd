@@ -2992,7 +2992,7 @@ async fn duplicate_gr_family_is_retained_not_deleted() {
     assert!(v4.is_stale);
 }
 
-fn gr_gauges(manager: &RibManager, peer: PeerId) -> (f64, f64) {
+pub(super) fn gr_gauges(manager: &RibManager, peer: PeerId) -> (f64, f64) {
     let label = peer.to_string();
     let labels = [("peer", label.as_str())];
     (
