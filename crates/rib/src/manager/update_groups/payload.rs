@@ -807,10 +807,9 @@ impl GroupStageOutput {
     }
 
     /// Whether the shared announcement plus transport-side own-source
-    /// exclusion is exactly this member's source-flip result. This covers a
-    /// cold-table announce whose only exception is the newly staged route's
-    /// source: the member must see nothing for that slot, and no displaced
-    /// advertisement or exception lane is owed.
+    /// exclusion is exactly this member's source-flip result. On a cold
+    /// announce or a plain same-source replacement the source sees nothing
+    /// for that slot: it has no displaced advertisement or lane to resolve.
     pub(in crate::manager) fn shared_applies_with_source_exclusion(&self, member: PeerId) -> bool {
         !self.source_exclusion_unsafe.contains(&member)
     }
@@ -1033,7 +1032,12 @@ impl GroupStageOutput {
                     self.exceptions.insert(prior.route.peer);
                     self.source_exclusion_unsafe.insert(prior.route.peer);
                 }
-                if delta.old_source.is_some() || delta.lane.is_some() {
+                // A true source flip can owe a withdrawal. A per-client-best
+                // prior or new lane can also change the source's own view.
+                if delta.old_source.is_some_and(|old| old != route.peer)
+                    || delta.prior.is_some()
+                    || delta.lane.is_some()
+                {
                     self.source_exclusion_unsafe.insert(route.peer);
                 }
                 *self.shared_source_counts.entry(route.peer).or_default() += 1;
