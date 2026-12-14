@@ -1393,7 +1393,7 @@ chain, etc.).
 | Dynamic-neighbor add/delete via gRPC | Config file (atomic write) | Serialized with SIGHUP reload; the RPC waits for persistence acknowledgement and rolls the matcher back if the write is rejected |
 | GR restart marker | `<runtime_state_dir>/gr-restart.toml` | On coordinated shutdown |
 | Optional shutdown warm checkpoint | `<runtime_state_dir>/warm-bundle-v1/` | On coordinated shutdown when `warm_cache_checkpoint_on_shutdown = true`; owner-private post-import-policy Adj-RIB-In snapshot and manifest, never restored on boot |
-| General FIB owned-state | `<runtime_state_dir>/fib-owned.json` | Before a reconcile pass sends route installs or replacements to the kernel, and after each ADR-0061 FIB apply/drain; written with file and directory fsync |
+| General FIB owned-state | `<runtime_state_dir>/fib-owned.json` | Records new targets before kernel writes. A batch that only adds new keys and receives every acknowledgement needs no second write. Other ownership changes and batch cleanup persist after apply or drain (ADR-0061). Each publication syncs the file and directory. |
 | MRT dump files | `[mrt] output_dir` | On periodic timer or `TriggerMrtDump` |
 | gRPC UDS socket | `<runtime_state_dir>/grpc.sock` | Daemon lifetime |
 
