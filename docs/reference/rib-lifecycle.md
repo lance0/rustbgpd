@@ -1208,12 +1208,19 @@ retires in pages as well. Ordinary route reads, session changes, and End-of-RIB
 stay ordered behind the departure.
 
 Both ordinary teardown and entry into graceful restart detach the receiver's
-private advertised routes and pending regroup baseline. Ordinary teardown also
-detaches its export-policy denial history; graceful restart leaves that history
-in place. Detached rows become inaccessible immediately. Graceful restart keeps
-the source's eligible input routes stale. If freeing its output takes another
-poll, the same departure job holds session changes (including reconnect),
-End-of-RIB and ordinary route reads until cleanup finishes.
+private advertised routes, pending regroup baseline, OTC records and exact
+export rejections. If the receiver was the last member of a single-best unicast
+group, the same job frees the shared table, including its OTC records.
+Per-client-best tables and groups staging VPN or EVPN routes still retire in one
+turn, as does output replaced during collision or failover. So does all of this
+output when a reconnected receiver ends without a restart while its retention
+window is still open, or when a graceful-restart end leaves no family to retain.
+
+Detached rows become inaccessible immediately. Ordinary teardown also frees
+export-policy denial history. Graceful restart keeps that history and marks
+eligible input routes stale. Restart timers run during cleanup, but the RIB
+processes expiry, reconnects, End-of-RIB and ordinary route reads only after
+cleanup finishes.
 
 Small teardowns can finish in the same poll. Across all sessions, the actor
 releases at most 1,024 entries per poll from those tables, including

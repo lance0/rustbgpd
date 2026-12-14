@@ -1064,9 +1064,9 @@ fn condition_rescan_answers_readiness_at_every_visited_row() {
 }
 
 /// A customer-role session (RFC 9234) behind `routes` OTC-carrying routes
-/// from another source goes down, so its teardown turn releases one
-/// egress-denied entry per blocked prefix.
-fn otc_blocked_member_teardown(routes: u16) -> CountedTurn {
+/// from another source releases one egress-denied entry per blocked prefix.
+/// Replacement clears the old writer synchronously; disconnects can page.
+fn otc_blocked_member_teardown(routes: u16, replace: bool) -> CountedTurn {
     let (mut manager, readiness_tx) = readiness_manager();
     let source = peer_v4(SOURCE);
     register_test_peer(&mut manager, source, 0);
@@ -1106,15 +1106,25 @@ fn otc_blocked_member_teardown(routes: u16) -> CountedTurn {
         "one egress-denied entry per prefix"
     );
 
+    let (next, _rx) = mpsc::channel(16);
     let turn = counted_turn(
         &mut manager,
         readiness_tx,
         crate::manager::OTC_BLOCKED_RELEASE,
         |manager| {
-            manager.handle_update(RibUpdate::PeerDown {
-                peer: member,
-                session_id: 1,
-            });
+            if replace {
+                manager.handle_update(super::lifecycle::test_peer_up(member, 2, next));
+                assert_eq!(manager.current_session_id(member), Some(2));
+                assert!(manager.source_departure.is_none());
+            } else {
+                manager.handle_update(RibUpdate::PeerDown {
+                    peer: member,
+                    session_id: 1,
+                });
+            }
+            while manager.source_departure.is_some() {
+                manager.advance_source_departure();
+            }
         },
     );
     assert!(!manager.peer_otc_blocked.contains_key(&member));
@@ -1127,12 +1137,12 @@ fn otc_blocked_member_teardown(routes: u16) -> CountedTurn {
 /// released one at a time, answering readiness at each of them.
 #[test]
 fn otc_blocked_teardown_answers_readiness_while_releasing_denied_entries() {
-    for routes in [256_u16, 1024] {
-        let turn = otc_blocked_member_teardown(routes);
+    for (routes, replace) in [(256_u16, false), (1024, false), (1024, true)] {
+        let turn = otc_blocked_member_teardown(routes, replace);
         let rows = usize::from(routes);
         assert!(
-            turn.visited >= 2 * rows,
-            "{routes}: the release checkpoints around every entry: {turn:?}"
+            turn.visited >= rows,
+            "{routes} replace={replace}: missing per-entry checkpoints: {turn:?}"
         );
         assert!(
             turn.answered >= rows,

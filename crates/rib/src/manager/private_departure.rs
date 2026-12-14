@@ -5,13 +5,13 @@ mod readiness;
 mod tests;
 
 use readiness::PageReadiness;
-use std::collections::{BTreeMap, VecDeque, hash_map, hash_set};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque, hash_map, hash_set};
 
 use rustbgpd_policy::NextHopAction;
 use rustbgpd_wire::{Prefix, VpnRouteKey};
 
-use super::update_groups::RegroupBaseline;
-use super::{PolicyFilteredBucket, PolicyFilteredRouteKey, RibManager};
+use super::update_groups::{GroupRibOut, OptionalGroupRetirement, RegroupBaseline};
+use super::{ExactExportKey, PeerId, PolicyFilteredBucket, PolicyFilteredRouteKey, RibManager};
 use crate::adj_rib_out::{
     AdjRibOut, ClassifiedCheckpoint, RetirementCheckpoint, RetirementProgress, RetiringAdjRibOut,
     retire_owned_iter,
@@ -24,10 +24,35 @@ pub(super) struct PrivateTables(VecDeque<Table>, PageReadiness);
 enum Table {
     Outbound(Box<RetiringAdjRibOut>),
     Regroup(Box<RegroupMaps>),
+    Blocked(Option<hash_map::IntoIter<Prefix, HashSet<u32>>>),
+    Pending(Option<hash_map::IntoIter<(Prefix, u32), Route>>),
+    Rejections(PeerId, hash_set::IntoIter<ExactExportKey>),
+    Group(Box<DepartingGroup>),
     Denials {
         prefixes: BTreeMap<Prefix, PolicyFilteredBucket>,
         paths: Option<hash_set::IntoIter<PolicyFilteredRouteKey>>,
     },
+}
+
+struct DepartingGroup {
+    blocked: Option<hash_map::IntoIter<Prefix, Route>>,
+    withdrawn: BTreeSet<(Prefix, u32)>,
+    table: OptionalGroupRetirement,
+}
+
+impl DepartingGroup {
+    fn retire(&mut self, budget: &mut usize, checkpoint: &mut impl RetirementCheckpoint) -> bool {
+        while *budget > 0 && self.withdrawn.pop_last().is_some() {
+            *budget -= 1;
+            checkpoint.checkpoint(RetirementProgress::Progress);
+        }
+        self.withdrawn.is_empty()
+            && retire_owned_iter(&mut self.blocked, budget, checkpoint)
+            && self.table.retire_page_with(budget, &mut || {
+                checkpoint.checkpoint(RetirementProgress::Progress);
+            })
+            && *budget != 0
+    }
 }
 
 struct RegroupMaps {
@@ -47,6 +72,31 @@ impl PrivateTables {
             unicast: Some(table.unicast.into_iter()),
             next_hops: Some(table.next_hop_overrides.into_iter()),
             vpn: Some(table.vpn.into_iter()),
+        })));
+    }
+
+    pub(super) fn add_otc(
+        &mut self,
+        blocked: Option<HashMap<Prefix, HashSet<u32>>>,
+        pending: Option<HashMap<(Prefix, u32), Route>>,
+    ) {
+        if let Some(map) = blocked {
+            self.0.push_back(Table::Blocked(Some(map.into_iter())));
+        }
+        if let Some(map) = pending {
+            self.0.push_back(Table::Pending(Some(map.into_iter())));
+        }
+    }
+
+    pub(super) fn add_rejections(&mut self, peer: PeerId, keys: HashSet<ExactExportKey>) {
+        self.0.push_back(Table::Rejections(peer, keys.into_iter()));
+    }
+
+    pub(super) fn add_group(&mut self, mut group: GroupRibOut, withdrawn: BTreeSet<(Prefix, u32)>) {
+        self.0.push_back(Table::Group(Box::new(DepartingGroup {
+            blocked: group.take_ordinary_otc(),
+            withdrawn,
+            table: OptionalGroupRetirement::with_refusal(group, None),
         })));
     }
 
@@ -93,17 +143,23 @@ impl PrivateTables {
             Table::Outbound(_) => "peer_adj_out_retirement",
             Table::Regroup(_) => "peer_regroup_retirement",
             Table::Denials { .. } => "policy_filtered_history_cleanup",
+            Table::Blocked(_) | Table::Pending(_) => super::OTC_BLOCKED_RELEASE,
+            Table::Rejections(..) => "exact_rejection_retirement",
+            Table::Group(_) => "retirement",
         };
         #[cfg(feature = "bench-internals")]
         let sample = super::bench_support::retirement_begin(|| (table.route_rows(), 0));
         let done = self.1.run(manager, |manager| {
             #[cfg(test)]
             if let Some(observer) = &manager.replacement_readiness_test_hook {
-                observer(match table {
-                    Table::Outbound(_) => "peer_adj_out_retirement_before",
-                    Table::Regroup(_) => "peer_regroup_retirement_before",
-                    Table::Denials { .. } => "policy_filtered_history_cleanup_before",
-                });
+                // Only distinct span markers here. The boundary checkpoint
+                // below already reports the stage and serves its query.
+                match table {
+                    Table::Outbound(_) => observer("peer_adj_out_retirement_before"),
+                    Table::Regroup(_) => observer("peer_regroup_retirement_before"),
+                    Table::Denials { .. } => observer("policy_filtered_history_cleanup_before"),
+                    _ => {}
+                }
             }
             let mut checkpoint = ClassifiedCheckpoint(|progress| {
                 super::replacement_readiness_cleanup_checkpoint(
@@ -120,6 +176,22 @@ impl PrivateTables {
                         && retire_owned_iter(&mut maps.next_hops, budget, &mut checkpoint)
                         && retire_owned_iter(&mut maps.vpn, budget, &mut checkpoint)
                 }
+                Table::Blocked(entries) => retire_owned_iter(entries, budget, &mut checkpoint),
+                Table::Pending(entries) => retire_owned_iter(entries, budget, &mut checkpoint),
+                Table::Rejections(peer, keys) => {
+                    // Reconnect and selection release are fenced until the
+                    // secondary index no longer names the old registration.
+                    for key in keys.by_ref().take(*budget) {
+                        manager
+                            .unicast_release
+                            .rejections
+                            .record(*peer, &key, false);
+                        *budget -= 1;
+                        checkpoint.checkpoint(RetirementProgress::Progress);
+                    }
+                    *budget != 0
+                }
+                Table::Group(group) => group.retire(budget, &mut checkpoint),
                 Table::Denials { prefixes, paths } => loop {
                     if !retire_owned_iter(paths, budget, &mut checkpoint) {
                         break false;
@@ -144,22 +216,27 @@ impl PrivateTables {
             if let Some(phase) = match table {
                 Table::Outbound(_) => Some(2),
                 Table::Regroup(_) => Some(3),
-                Table::Denials { .. } => None,
+                _ => None,
             } {
                 super::bench_support::retirement_page_end(phase, sample, table.route_rows(), done);
             }
             #[cfg(test)]
             if let Some(observer) = &manager.replacement_readiness_test_hook {
-                observer(match table {
-                    Table::Outbound(_) => "peer_adj_out_retirement_after",
-                    Table::Regroup(_) => "peer_regroup_retirement_after",
-                    Table::Denials { .. } => "policy_filtered_history_cleanup_after",
-                });
+                match table {
+                    Table::Outbound(_) => observer("peer_adj_out_retirement_after"),
+                    Table::Regroup(_) => observer("peer_regroup_retirement_after"),
+                    Table::Denials { .. } => observer("policy_filtered_history_cleanup_after"),
+                    _ => {}
+                }
             }
             manager.replacement_checkpoint(true);
             done
         });
         if done {
+            // Those cursors leave one unit for the backing storage here.
+            if matches!(table, Table::Group(_) | Table::Rejections(..)) {
+                *budget -= 1;
+            }
             self.0.pop_front();
         }
     }
@@ -169,6 +246,14 @@ impl Table {
     fn visible_entries(&self) -> usize {
         match self {
             Self::Denials { prefixes, .. } => prefixes.len(),
+            Self::Blocked(rows) => rows.as_ref().map_or(0, ExactSizeIterator::len),
+            Self::Pending(rows) => rows.as_ref().map_or(0, ExactSizeIterator::len),
+            Self::Rejections(_, rows) => rows.len(),
+            Self::Group(group) => {
+                group.withdrawn.len()
+                    + group.blocked.as_ref().map_or(0, ExactSizeIterator::len)
+                    + group.table.visible_entries()
+            }
             Self::Regroup(maps) => {
                 self.route_rows() + maps.next_hops.as_ref().map_or(0, ExactSizeIterator::len)
             }
@@ -183,7 +268,7 @@ impl Table {
                 maps.unicast.as_ref().map_or(0, ExactSizeIterator::len)
                     + maps.vpn.as_ref().map_or(0, ExactSizeIterator::len)
             }
-            Self::Denials { .. } => 0,
+            _ => 0,
         }
     }
 }
