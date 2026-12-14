@@ -1,6 +1,131 @@
 use super::*;
 use rustbgpd_rib::AttrSet;
 
+#[tokio::test]
+async fn typed_probe_builds_once_per_uniform_run_and_checks_every_row() {
+    use super::outbound::{SLICE_PROBE, SliceProbePoint};
+    use rustbgpd_rib::{ExactExportCandidate as Candidate, ExactExportSnapshot};
+
+    let (session, _rib) = make_test_session_with_rib(65001, 65002);
+    let profile = session.publish_export_profile();
+    let evpn = make_smet_route(2);
+    let vpn = make_vpn_rib_route(100);
+    for count in [8_u8, 32] {
+        let mut evpns = vec![evpn.clone(); usize::from(count)];
+        let mut vpns = vec![vpn.clone(); usize::from(count)];
+        for ((route, vpn), index) in evpns.iter_mut().zip(&mut vpns).zip(0..count) {
+            let EvpnRoute::Smet(smet) = &mut route.route else {
+                unreachable!()
+            };
+            smet.originator_ip = Ipv4Addr::new(192, 0, 2, index).into();
+            vpn.nlri.prefix = VpnPrefix::v4(Ipv4Addr::new(10, 0, index, 0), 24).unwrap();
+        }
+        let candidates = evpns
+            .iter()
+            .map(Candidate::Evpn)
+            .chain(vpns.iter().map(Candidate::Vpn))
+            .collect::<Vec<_>>();
+        let prepares = std::rc::Rc::new(std::cell::Cell::new(0));
+        let observed = prepares.clone();
+        SLICE_PROBE.replace(Some(Box::new(move |point| {
+            if point == SliceProbePoint::Prepare {
+                observed.set(observed.get() + 1);
+            }
+        })));
+        let mut fixed = 0;
+        profile.probe_announcements_with_checkpoint(&[], &mut || fixed += 1);
+        let mut checkpoints = 0;
+        let results = profile.probe_announcements_with_checkpoint(&candidates, &mut || {
+            checkpoints += 1;
+        });
+        SLICE_PROBE.replace(None);
+        assert_eq!(results.len(), candidates.len());
+        assert!(results.iter().all(Result::is_ok));
+        assert_eq!(checkpoints - fixed, candidates.len());
+        assert_eq!(prepares.get(), 2);
+    }
+}
+
+#[tokio::test]
+async fn typed_probe_checks_vpnv6_scope_even_with_add_path() {
+    use rustbgpd_rib::{ExactExportCandidate as Candidate, ExactExportSnapshot};
+
+    let (mut session, _rib) = make_test_session_with_rib(65001, 65002);
+    let mut negotiated = negotiated_session(65002, false);
+    let family = (Afi::Ipv6, Safi::MplsVpn);
+    negotiated.negotiated_families = vec![family];
+    negotiated
+        .add_path_families
+        .insert(family, AddPathMode::Send);
+    install_test_negotiated_session(&mut session, negotiated);
+    let profile = session.publish_export_profile();
+    let mut vpn = make_vpn_rib_route(100);
+    vpn.nlri.prefix = VpnPrefix::v6("2001:db8:1::".parse().unwrap(), 64).unwrap();
+    vpn.next_hop = "2001:db8::1".parse().unwrap();
+    vpn.link_local_next_hop = Some("fe80::1".parse().unwrap());
+    let mut path = vpn.clone();
+    path.path_id = 123;
+    let mut missing = path.clone();
+    missing.next_hop = Ipv6Addr::UNSPECIFIED.into();
+    let batch = [&vpn, &path, &missing, &path].map(Candidate::Vpn);
+    let scalar = batch.map(|row| ExactExportSnapshot::probe_announcement(profile.as_ref(), row));
+    assert!(scalar[0].is_ok());
+    assert!(scalar[2].is_err());
+    assert_eq!(profile.probe_announcements(&batch), scalar);
+}
+
+#[tokio::test]
+async fn typed_probe_rechecks_nlri_and_export_inputs_after_a_hit() {
+    use rustbgpd_rib::{ExactExportCandidate as Candidate, ExactExportSnapshot};
+
+    let (session, _rib) = make_test_session_with_rib(65001, 65002);
+    let profile = session.publish_export_profile();
+    let evpn = make_smet_route(2);
+    let mut changed = evpn.clone();
+    let EvpnRoute::Smet(smet) = &mut changed.route else {
+        unreachable!()
+    };
+    smet.source_ip = None;
+    let mut invalid = evpn.clone();
+    let EvpnRoute::Smet(smet) = &mut invalid.route else {
+        unreachable!()
+    };
+    smet.group_ip = None;
+    let mut stale = evpn.clone();
+    stale.is_llgr_stale = true;
+    let mut v6 = evpn.clone();
+    v6.next_hop = "2001:db8::1".parse().unwrap();
+    let vpn = make_vpn_rib_route(100);
+    let mut other = vpn.clone();
+    other.nlri.prefix = VpnPrefix::v4(Ipv4Addr::LOCALHOST, 32).unwrap();
+    other.nlri.labels[0] = MplsLabelEntry::try_new(200, 0, true).unwrap();
+    let mut broken = vpn.clone();
+    broken.nlri.labels[0].bottom_of_stack = false;
+    let mut multiple = vpn.clone();
+    multiple.nlri.labels.push(vpn.nlri.labels[0]);
+    let mut wrong_hop = vpn.clone();
+    wrong_hop.next_hop = v6.next_hop;
+    let mut distinct = vpn.clone();
+    distinct.attributes = AttrSet::new(vec![PathAttribute::Origin(Origin::Igp)]);
+    let candidates = [&evpn, &evpn, &invalid, &evpn, &changed, &stale, &evpn, &v6]
+        .map(Candidate::Evpn)
+        .into_iter()
+        .chain(
+            [
+                &vpn, &vpn, &broken, &vpn, &multiple, &vpn, &wrong_hop, &vpn, &distinct, &vpn,
+                &other,
+            ]
+            .map(Candidate::Vpn),
+        )
+        .collect::<Vec<_>>();
+    let expected = candidates
+        .iter()
+        .map(|&row| ExactExportSnapshot::probe_announcement(profile.as_ref(), row))
+        .collect::<Vec<_>>();
+    assert_eq!(expected.iter().filter(|r| r.is_err()).count(), 4);
+    assert_eq!(profile.probe_announcements(&candidates), expected);
+}
+
 /// Inject a mismatch at the handoff, not an input rejected by the RIB.
 /// The writer must not certify the incomplete table in this or a later envelope.
 fn committed_error(inject: impl FnOnce(&mut PeerSession, &mut OutboundRouteUpdate)) {

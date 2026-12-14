@@ -24,6 +24,11 @@
 //! `ipv6_shared_arc` are 10,000-entry same-attribute groups that split into
 //! several UPDATEs each slice.
 //!
+//! `typed_exact_export` measures the RIB's exact announcement probe, not
+//! the sender. Reuse the admission routes to compare one source attribute
+//! allocation with a distinct MED per row. Batches and snapshot are built
+//! outside the timed loop.
+//!
 //!   cargo bench -p rustbgpd-transport --features bench-internals --bench outbound_encode
 
 use rustbgpd_rib::PeerId;
@@ -33,8 +38,10 @@ use std::sync::Arc;
 
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use rustbgpd_rib::AttrSet;
-use rustbgpd_rib::{EvpnRibRoute, OutboundRouteUpdate, Route, RouteOrigin, VpnRibRoute};
-use rustbgpd_transport::{OutboundEncodeBench, OutboundGroupBench};
+use rustbgpd_rib::{
+    EvpnRibRoute, ExactExportCandidate, OutboundRouteUpdate, Route, RouteOrigin, VpnRibRoute,
+};
+use rustbgpd_transport::{OutboundEncodeBench, OutboundGroupBench, fanout_bench_export_encoder};
 use rustbgpd_wire::{
     Afi, AsPath, AsPathSegment, EthernetSegmentIdentifier, EthernetTagId, EvpnIpPrefixRoute,
     EvpnIpPrefixValue, EvpnRoute, Ipv4Prefix, Ipv6Prefix, MplsLabel, MplsLabelEntry, Origin,
@@ -282,6 +289,42 @@ fn vpn_routes(count: u32, shape: &str) -> Arc<Vec<VpnRibRoute>> {
         .into()
 }
 
+fn typed_exact_export(c: &mut Criterion) {
+    let mut group = c.benchmark_group("typed_exact_export");
+    let snapshot = fanout_bench_export_encoder().snapshot();
+    group.throughput(Throughput::Elements(64));
+    for shape in ["shared_arc", "distinct_values"] {
+        let evpn = evpn_routes(64, shape);
+        let vpn = vpn_routes(64, shape);
+        for (family, candidates) in [
+            (
+                "evpn",
+                evpn.iter()
+                    .map(ExactExportCandidate::Evpn)
+                    .collect::<Vec<_>>(),
+            ),
+            (
+                "vpn",
+                vpn.iter()
+                    .map(ExactExportCandidate::Vpn)
+                    .collect::<Vec<_>>(),
+            ),
+        ] {
+            let results = snapshot.probe_announcements(&candidates);
+            assert_eq!(results.len(), candidates.len());
+            for (candidate, result) in candidates.iter().zip(results) {
+                let result = result.expect("typed route must be encodable");
+                assert!(result.encoded_len > 19 && result.encoded_len <= result.max_len);
+                assert_eq!(result, snapshot.probe_announcement(*candidate).unwrap());
+            }
+            group.bench_function(format!("{family}_{shape}"), |b| {
+                b.iter(|| snapshot.probe_announcements(black_box(&candidates)));
+            });
+        }
+    }
+    group.finish();
+}
+
 fn family_admission(c: &mut Criterion) {
     let mut group = c.benchmark_group("outbound_admission");
     group.throughput(Throughput::Elements(10_000));
@@ -431,6 +474,7 @@ fn run_benches(c: &mut Criterion) {
     bench(c);
     admission(c);
     family_admission(c);
+    typed_exact_export(c);
     failover(c);
 }
 
