@@ -1863,8 +1863,9 @@ reason about than negotiating around a value that is known to be wrong.
 
 ### Experimental Paths-Limit
 
-Capability code 76 implements the tuple format from the expired
-`draft-abraitis-idr-addpath-paths-limit-04`. Each AFI/SAFI receiver preference
+Capability code 76 implements the tuple format from the active IDR WG draft
+`draft-ietf-idr-addpath-paths-limit-01`; rustbgpd implements the capability
+and tuple format, not the new Cease subcode. Each AFI/SAFI receiver preference
 is applied only to the matching negotiated Add-Path send direction. This is an
 experimental interoperability feature, not an adopted IETF standard.
 rustbgpd caps what it sends at the peer's advertised limit. Each sendable

@@ -73,7 +73,7 @@ pub mod capability_code {
     pub const EXTENDED_MESSAGE: u8 = 6;
     /// RFC 7911: Add-Path.
     pub const ADD_PATH: u8 = 69;
-    /// Experimental Paths-Limit capability (draft-abraitis-idr-addpath-paths-limit-04).
+    /// Experimental Paths-Limit capability (draft-ietf-idr-addpath-paths-limit-01).
     pub const PATHS_LIMIT: u8 = 76;
     /// draft-ietf-idr-linklocal-capability-06: Link-Local Next Hop.
     pub const LINK_LOCAL_NEXT_HOP: u8 = 77;

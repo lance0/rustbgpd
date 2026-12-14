@@ -174,7 +174,7 @@ pub struct AddPathFamily {
 }
 
 /// Per-family receiver preference carried by the experimental Paths-Limit
-/// capability (draft-abraitis-idr-addpath-paths-limit-04).
+/// capability (draft-ietf-idr-addpath-paths-limit-01).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PathsLimitFamily {
     /// Address family.
@@ -555,7 +555,7 @@ impl Capability {
                 }
             }
             capability_code::PATHS_LIMIT => {
-                // draft-04: repeated AFI(2) + SAFI(1) + receive-limit(2) tuples.
+                // draft-01: repeated AFI(2) + SAFI(1) + receive-limit(2) tuples.
                 if !usize::from(length).is_multiple_of(5) {
                     let data = buf.copy_to_bytes(usize::from(length));
                     return Ok(Capability::Unknown { code, data });
@@ -574,7 +574,7 @@ impl Capability {
                     if let (Some(afi), Some(safi)) =
                         (Afi::from_u16(afi_raw), Safi::from_u8(safi_raw))
                     {
-                        // A zero limit has no meaning and is ignored by draft-04.
+                        // A zero limit has no meaning and is ignored by draft-01.
                         if receive_limit != 0
                             && !families.iter().any(|entry: &PathsLimitFamily| {
                                 entry.afi == afi && entry.safi == safi
