@@ -110,13 +110,16 @@ fn changed_source(manager: &mut RibManager, peer: PeerId, prefix: u8) {
     send_routes(manager, peer, vec![route], vec![]);
 }
 
-/// Announce one row from the fixture source, tagged with `communities`.
-fn tagged_row(manager: &mut RibManager, index: u32, communities: Vec<u32>) {
+fn tagged_route(index: u32, communities: Vec<u32>) -> Route {
     let mut route = make_route_with_lp(row(index), OVERLAP_SOURCE, 100);
     let mut attributes: Vec<PathAttribute> = route.attributes.iter().cloned().collect();
     attributes.push(PathAttribute::Communities(communities));
     route.attributes = AttrSet::new(attributes);
-    churn_fixture_source(manager, vec![route], vec![]);
+    route
+}
+
+fn tagged_row(manager: &mut RibManager, index: u32, communities: Vec<u32>) {
+    churn_fixture_source(manager, vec![tagged_route(index, communities)], vec![]);
 }
 
 fn rejected_identities(manager: &RibManager, peer: PeerId) -> HashSet<PolicyFilteredRouteKey> {
@@ -270,6 +273,13 @@ fn stable_denial_keeps_target_history_and_replays_named_counters_after_source_ch
     let new = policy(NEW, 3, "export");
     let (mut manager, peers, _writers) =
         direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
+    // Keep a large unchanged denial set beside the row that becomes the
+    // receiver's own. Only that receiver must lose one history row and hit.
+    let extra = 1024;
+    let routes = (12..12 + extra)
+        .map(|index| tagged_route(index, vec![DENY]))
+        .collect();
+    churn_fixture_source(&mut manager, routes, vec![]);
     complete_prestage(&mut manager, peers[0], &new);
     changed_source(&mut manager, peers[0], 3);
     changed_source(&mut manager, peers[1], 4);
@@ -305,7 +315,16 @@ fn stable_denial_keeps_target_history_and_replays_named_counters_after_source_ch
                 target_peer: peer,
             }])
         };
-        assert_eq!(rejected_identities(&manager, peer), expected);
+        let mut history = rejected_identities(&manager, peer);
+        for index in 12..12 + extra {
+            assert!(history.remove(&PolicyFilteredRouteKey {
+                prefix: Prefix::V4(row(index)),
+                path_id: 0,
+                source_peer: peer_v4(OVERLAP_SOURCE),
+                target_peer: peer,
+            }));
+        }
+        assert_eq!(history, expected);
         let (reply, mut result) = oneshot::channel();
         manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
             peer,
@@ -329,7 +348,10 @@ fn stable_denial_keeps_target_history_and_replays_named_counters_after_source_ch
         };
         assert!(explain.reasons.iter().any(|reason| reason.code == gate));
         let (denials, permits) = counts(&manager, peer);
-        assert_eq!(denials - before[i].0, if i == 0 { 0.0 } else { 1.0 });
+        assert_eq!(
+            denials - before[i].0,
+            f64::from(extra) + if i == 0 { 0.0 } else { 1.0 }
+        );
         assert_eq!(permits - before[i].1, if i == 1 { 10.0 } else { 11.0 });
     }
     assert_eq!(
@@ -497,10 +519,10 @@ fn stable_denial_refuses_a_verdict_that_changes_after_preparation() {
     });
 }
 
-/// Ordinary denial storage refuses at 57 entries, when its hash table grows
-/// past 64 buckets. A paged build leaves an ordered index with the full limit.
+/// Crossing the former limit must not force a handoff, even on the return
+/// trip after the ordered source has been replaced by a hashed table.
 #[tokio::test]
-async fn stable_denial_limit_is_64_ordered_entries_or_hash_buckets() {
+async fn stable_denial_accepts_both_layouts_past_the_old_limit() {
     use crate::manager::first_group_build::authoritative_reload_build_pages;
 
     // A shape that the paged build accepts: one guard, then one tag.
@@ -513,13 +535,7 @@ async fn stable_denial_limit_is_64_ordered_entries_or_hash_buckets() {
         PolicyChain::from_named(chain.policies)
     };
     let (first, old, new) = (chain(OLD - 1), chain(OLD), chain(NEW));
-    let refused = Err(PacedFallbackCause::InventoryRejected);
-    for (ordered, denials, expected) in [
-        (false, 56, Ok(())),
-        (false, 57, refused),
-        (true, 64, Ok(())),
-        (true, 65, refused),
-    ] {
+    for (ordered, denials) in [(false, 56), (false, 57), (true, 64), (true, 65)] {
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&first, 4, 0, None, Some(RS_ASN));
         let routes = (0..80).map(|index| {
@@ -550,20 +566,47 @@ async fn stable_denial_limit_is_64_ordered_entries_or_hash_buckets() {
         discard(&mut writers);
         prepare_table(&mut manager, peers[0], &new);
         let case = format!("ordered {ordered}, {denials} denials");
-        assert_eq!(transition(&mut manager, &peers, &new), expected, "{case}");
+        assert_eq!(transition(&mut manager, &peers, &new), Ok(()), "{case}");
         for (peer, writer) in peers.iter().zip(&mut writers) {
             let history = rejected_identities(&manager, *peer).len();
             assert_eq!(history, denials as usize, "{case}");
             let sent: usize = envelopes(writer).iter().map(|update| update.0.len()).sum();
-            let rows = if expected.is_ok() { 80 - denials } else { 0 };
-            assert_eq!(sent, rows as usize, "{case}");
+            assert_eq!(sent, 80 - denials as usize, "{case}");
         }
-        if ordered && expected.is_ok() {
+        if ordered {
             // The commit left its members on an ordinary table.
             drain_retirement(&mut manager);
             prepare_table(&mut manager, peers[0], &old);
-            assert_eq!(transition(&mut manager, &peers, &old), refused, "{case}");
+            assert_eq!(transition(&mut manager, &peers, &old), Ok(()), "{case}");
         }
+    }
+}
+
+#[test]
+fn stable_denial_over_the_limit_hands_off_before_any_writer_changes() {
+    let (old, new) = (policy(OLD, 3, "export"), policy(NEW, 3, "export"));
+    let (mut manager, peers, mut writers) =
+        direct_clean_transition_fixture(&old, 2, 12, None, Some(RS_ASN));
+    // Row 3 plus these rows exceeds even the ordered-table limit by one.
+    let routes = (12..12 + 16_384)
+        .map(|index| tagged_route(index, vec![DENY]))
+        .collect();
+    churn_fixture_source(&mut manager, routes, vec![]);
+    discard(&mut writers);
+    prepare_table(&mut manager, peers[0], &new);
+    assert_eq!(
+        transition(&mut manager, &peers, &new),
+        Err(PacedFallbackCause::InventoryRejected)
+    );
+    for writer in &mut writers {
+        assert_eq!(envelopes(writer), []);
+    }
+    authoritative(&mut manager, &peers, &new);
+    for (&peer, writer) in peers.iter().zip(&mut writers) {
+        assert_eq!(rejected_identities(&manager, peer).len(), 16_385);
+        let sent = envelopes(writer);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0[&(Prefix::V4(fixture_prefix(0)), 0)].3, [NEW]);
     }
 }
 

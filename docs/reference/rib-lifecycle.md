@@ -956,10 +956,10 @@ changed sessions to the RIB, which moves them by one of three paths.
   RT-Constrain, VPN or other private family, and no route blocked by a
   role's OTC check in either group. Both groups must filter the same routes
   for the same reasons (`stable_denials`). The check scans the smaller of
-  the two filtered-route tables, and only if it has at most 64 slots. In a
-  hashed table a slot is an allocated bucket, not a route: 64 buckets hold
-  up to 56 routes, and two tables that keep large allocations can be refused
-  with very few routes in them. So the path covers changes that alter attributes
+  the two filtered-route tables, up to 16,384 allocated hash buckets
+  (14,336 routes) or 16,384 ordered entries. If both tables retain larger
+  allocations, even a few remaining denials can cause a handoff. Two empty
+  tables need no scan. The path covers changes that alter attributes
   only; a change in what is filtered, or a check refused by that bound,
   takes one of the paths below. A poll works in strides of
   1,024 routes or eight

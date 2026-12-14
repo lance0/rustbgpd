@@ -417,8 +417,10 @@ fn clean_inventory_pair(old: &GroupRibOut, new: &GroupRibOut) -> bool {
 /// under the fence. Never walk a sparse table just because few denials remain.
 fn stable_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static str> {
     // One short proof per cohort. The other table is only probed by key.
-    // It counts ordered entries or hash buckets: 64 buckets hold 56 entries.
-    const SCAN_LIMIT: usize = 64;
+    // Count ordered entries or physical hash buckets, including empty ones.
+    // Keep each singleton lookup cheap independently of the outer walk.
+    const SCAN_LIMIT: usize = 16_384;
+    const PATH_CAPACITY_LIMIT: usize = 64;
     let old = &old.policy_filtered;
     let new = &new.policy_filtered;
     if old.len() != new.len() {
@@ -449,7 +451,7 @@ fn stable_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static s
         if paths.len() != 1 {
             return Err("denial has multiple or missing identities");
         }
-        if paths.capacity() > SCAN_LIMIT {
+        if paths.capacity() > PATH_CAPACITY_LIMIT {
             return Err("denial path bucket exceeds scan limit");
         }
         let (key, label) = paths.iter().next().expect("one denial identity");
