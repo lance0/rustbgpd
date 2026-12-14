@@ -1,6 +1,8 @@
 use super::*;
 use crate::test_support::peer_v4;
 
+pub(super) mod paged;
+
 #[test]
 fn evpn_withdraw_gcs_attr_intern_under_mac_mobility() {
     // Regression: RFC 7432 §7.7 MAC Mobility re-advertises the SAME EVPN route
@@ -106,7 +108,6 @@ fn handle_withdraw_evpn_gcs_attr_intern_for_injected_routes() {
         manager.handle_withdraw_evpn(key, crate::update::LocalEvpnOrigin::Native, reply_tx);
     }
 
-    manager.gc_attr_intern();
     let intern = manager.attr_intern.len();
     assert!(
         intern <= 1,
@@ -182,7 +183,6 @@ fn unicast_inject_replace_reclaims_attr_intern_after_loc_rib_recompute() {
         manager.handle_inject_route(route, reply_tx);
     }
 
-    manager.gc_attr_intern();
     assert_eq!(
         manager.loc_rib.get(&Prefix::V4(prefix)).map(|r| r.peer),
         Some(peer_v4(Ipv4Addr::new(10, 0, 0, 1)))
@@ -432,7 +432,6 @@ fn unicast_announce_replace_reclaims_attr_intern() {
         manager.process_announce_chunk(peer, vec![route], None);
     }
 
-    manager.gc_attr_intern();
     let intern = manager.attr_intern.len();
     assert_eq!(
         intern, 1,
@@ -473,7 +472,6 @@ fn bgpls_withdraw_reclaims_attr_intern_after_loc_rib_recompute() {
         0,
         "every churned BGP-LS route was withdrawn from the Adj-RIB-In"
     );
-    manager.gc_attr_intern();
     assert_eq!(
         manager.loc_rib.iter_bgpls().count(),
         0,
@@ -801,7 +799,6 @@ fn cross_peer_churn_keeps_global_intern_table_flat_and_teardown_reclaims() {
                 .collect();
             manager.process_announce_chunk(peer, routes, None);
         }
-        manager.gc_attr_intern();
         assert_eq!(
             manager.attr_intern.len(),
             usize::from(n),
@@ -1649,7 +1646,6 @@ fn evpn_export_interned_policy_output_reclaimed_after_withdrawal() {
     let keys = fixture.keys.clone();
     fixture.manager.process_evpn_withdraw_chunk(source, keys);
     for receiver in fixture.receivers {
-        fixture.manager.gc_attr_intern();
         assert_eq!(fixture.manager.adj_ribs_out[&receiver].evpn_len(), 0);
     }
     for weak in exported {
@@ -1789,14 +1785,12 @@ fn evpn_export_policy_replacements_keep_the_intern_table_steady() {
                 )
                 .unwrap();
         }
-        fixture.manager.gc_attr_intern();
         assert!(fixture.exported(0, 0).communities().contains(&community));
         assert!(
             previous.iter().all(|weak| weak.upgrade().is_none()),
             "generation {generation}: replaced export sets must be reclaimed"
         );
         // The inbound set and the one shared outcome.
-        fixture.manager.gc_attr_intern();
         assert_eq!(
             fixture.manager.attr_intern.len(),
             2,
@@ -1828,7 +1822,6 @@ fn evpn_export_sets_reclaimed_when_a_paced_withdrawal_completes() {
     );
     while fixture.manager.advance_evpn_fanout() {}
     for receiver in fixture.receivers {
-        fixture.manager.gc_attr_intern();
         assert_eq!(fixture.manager.adj_ribs_out[&receiver].evpn_len(), 0);
     }
     assert!(
@@ -1851,7 +1844,6 @@ fn evpn_export_sets_reclaimed_on_same_key_replacement() {
     fixture
         .manager
         .process_evpn_announce_chunk(source, Vec::from(routes));
-    fixture.manager.gc_attr_intern();
     assert_eq!(fixture.exported(0, 0).med_attr(), Some(7));
     assert!(
         exported.iter().all(|weak| weak.upgrade().is_none()),
@@ -2042,147 +2034,4 @@ fn evpn_export_repeated_processing_does_not_promote_receiver_unique_outcomes() {
             .process_evpn_withdraw_chunk(source, keys.clone());
         fixture.drain_outbound();
     }
-}
-
-fn paged_attr_fixture(n: u32) -> (RibManager, Vec<Option<Arc<AttrSet>>>) {
-    use rustbgpd_wire::{AsPath, AsPathSegment, Origin, PathAttribute};
-    let (_tx, rx) = mpsc::channel(8);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let mut held: Vec<Option<Arc<AttrSet>>> = Vec::with_capacity(n as usize);
-    let mut state = 0x9e37_79b9_u32;
-    for index in 0..n {
-        state ^= state << 13;
-        state ^= state >> 17;
-        state ^= state << 5;
-        let count = 3 + (index % 4);
-        let asns = (0..count)
-            .map(|k| 65_000 + index.wrapping_mul(7).wrapping_add(k))
-            .collect::<Vec<_>>();
-        let mut attrs = AttrSet::new(vec![
-            PathAttribute::Origin(Origin::Igp),
-            PathAttribute::AsPath(AsPath {
-                segments: vec![AsPathSegment::AsSequence(asns)],
-            }),
-            PathAttribute::NextHop(Ipv4Addr::from(0x0a00_0000 + index)),
-            PathAttribute::Communities(
-                (0..(2 + (index % 4)))
-                    .map(|k| 0x0100_0000 + index.wrapping_mul(5).wrapping_add(k))
-                    .collect(),
-            ),
-        ]);
-        manager.attr_intern.intern(&mut attrs);
-        held.push(Some(attrs));
-        let nuisance = Box::new([u64::from(state); 4]);
-        std::hint::black_box(&nuisance);
-    }
-    assert_eq!(manager.attr_intern.len(), n as usize);
-    (manager, held)
-}
-
-#[test]
-fn paged_attr_gc_visits_one_shard_per_limit_and_timer_call() {
-    for n in [64_000_u32, 256_000] {
-        let (mut manager, _held) = paged_attr_fixture(n);
-        let limit = n as usize / 8 + 256;
-        let before = manager.attr_intern.visits;
-        manager.defer_attr_gc(4_096);
-        let limit_visits = manager.attr_intern.visits - before;
-        assert_eq!(limit_visits, 0, "n={n}: defer must not sweep a page");
-        assert!(manager.attr_intern.gc_round_active());
-        let before = manager.attr_intern.visits;
-        manager.gc_attr_intern_on_timer();
-        let timer_visits = manager.attr_intern.visits - before;
-        assert!(timer_visits > 0, "n={n}: timer swept no shard");
-        assert!(
-            timer_visits <= limit,
-            "n={n}: timer visited {timer_visits} > {limit}"
-        );
-    }
-}
-
-#[test]
-fn paged_round_frees_dead_sets_and_updates_the_gauge() {
-    let n = 64_000_u32;
-    let dead = 4_096_usize;
-    let (mut manager, mut held) = paged_attr_fixture(n);
-    for slot in held.iter_mut().take(dead) {
-        *slot = None;
-    }
-    manager.begin_peer_attribute_gc_round();
-    for _ in 0..64 {
-        manager.gc_attr_intern_on_timer();
-        if !manager.attr_intern.gc_round_active() && manager.attr_intern_gc_deadline.is_none() {
-            break;
-        }
-    }
-    assert_eq!(manager.attr_intern.len(), n as usize - dead);
-    assert_eq!(
-        gauge_metric_value(&manager.metrics, "bgp_rib_attr_intern_global_size", &[]),
-        f64::from(n - u32::try_from(dead).unwrap())
-    );
-}
-
-#[test]
-fn paged_attr_gc_leaves_dead_sets_for_later_shards() {
-    let n = 64_000_u32;
-    let dead = 4_096_usize;
-    let (mut manager, mut held) = paged_attr_fixture(n);
-    for slot in held.iter_mut().take(dead) {
-        *slot = None;
-    }
-    manager.defer_attr_gc(4_096);
-    assert!(
-        manager.attr_intern.len() > n as usize - dead,
-        "one page freed every dead set; the table was not paged"
-    );
-    for _ in 0..64 {
-        manager.gc_attr_intern_on_timer();
-        if !manager.attr_intern.gc_round_active() && manager.attr_intern_gc_deadline.is_none() {
-            break;
-        }
-    }
-    assert_eq!(manager.attr_intern.len(), n as usize - dead);
-}
-
-#[test]
-fn paged_round_matches_a_full_sweep_after_quiet() {
-    let n = 64_000_u32;
-    let dead = 4_096_usize;
-    let (mut full, mut full_held) = paged_attr_fixture(n);
-    let (mut paged, mut paged_held) = paged_attr_fixture(n);
-    for slot in full_held.iter_mut().take(dead) {
-        *slot = None;
-    }
-    for slot in paged_held.iter_mut().take(dead) {
-        *slot = None;
-    }
-    full.gc_attr_intern();
-    paged.begin_peer_attribute_gc_round();
-    for _ in 0..32 {
-        if paged.attr_intern_gc_deadline.is_none() {
-            break;
-        }
-        paged.gc_attr_intern_on_timer();
-    }
-    assert_eq!(paged.attr_intern.len(), full.attr_intern.len());
-    assert_eq!(paged.attr_intern.len(), n as usize - dead);
-}
-
-#[test]
-fn round_survives_a_split_during_the_walk() {
-    let (mut manager, _held) = paged_attr_fixture(16_000);
-    manager.begin_peer_attribute_gc_round();
-    manager.gc_attr_intern_on_timer();
-    for index in 0..20_000_u32 {
-        let mut attrs = AttrSet::new(vec![PathAttribute::Med(index)]);
-        manager.attr_intern.intern(&mut attrs);
-    }
-    for _ in 0..64 {
-        if manager.attr_intern_gc_deadline.is_none() && !manager.attr_intern.gc_round_active() {
-            break;
-        }
-        manager.gc_attr_intern_on_timer();
-    }
-    assert!(!manager.attr_intern.gc_round_active());
-    assert!(manager.attr_intern.len() >= 20_000);
 }

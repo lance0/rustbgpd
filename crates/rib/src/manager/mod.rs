@@ -3290,60 +3290,29 @@ impl RibManager {
     /// Large tables take one shard per poll; the round is due again at once.
     fn gc_attr_intern_on_timer(&mut self) {
         let started = std::time::Instant::now();
-        if self.attr_intern.capacity() <= ATTR_INTERN_GC_DISPLACED_LIMIT
-            || !self.attr_intern.gc_split()
-        {
-            self.gc_attr_intern();
-        } else {
-            if !self.attr_intern.gc_round_active() {
-                self.start_attr_gc_round();
-            }
-            let complete = self.advance_attr_gc_page();
-            if complete {
-                if self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT {
-                    self.start_attr_gc_round();
-                } else if self.attr_intern_gc_displaced > 0 {
-                    self.attr_intern_gc_deadline =
-                        Some(tokio::time::Instant::now() + ATTR_INTERN_GC_INTERVAL);
-                } else {
-                    self.attr_intern_gc_deadline = None;
-                }
-            } else {
-                self.attr_intern_gc_deadline = Some(tokio::time::Instant::now());
-            }
+        if !self.attr_intern.gc_round_active() {
+            // This round covers everything displaced up to its first page.
+            // Later deaths can be in already visited shards.
+            self.attr_intern_gc_displaced = 0;
         }
+        if self.attr_intern.sweep_gc_page() {
+            self.attr_intern_gc_deadline = match self.attr_intern_gc_displaced {
+                0 => None,
+                ATTR_INTERN_GC_DISPLACED_LIMIT.. => Some(tokio::time::Instant::now()),
+                _ => Some(tokio::time::Instant::now() + ATTR_INTERN_GC_INTERVAL),
+            };
+        }
+        self.sync_attr_intern_gauge();
         self.metrics
             .observe_rib_actor_work(RibActorWorkUnit::AttributeGc, started.elapsed());
     }
 
-    fn start_attr_gc_round(&mut self) {
-        self.attr_intern.begin_gc_round();
-        self.attr_intern_gc_displaced = 0;
-        self.attr_intern_gc_deadline = Some(tokio::time::Instant::now());
-    }
-
-    /// Sweep one shard of an active large-table round.
-    fn advance_attr_gc_page(&mut self) -> bool {
-        let complete = self.attr_intern.sweep_gc_page(&mut || {});
-        self.sync_attr_intern_gauge();
-        complete
-    }
-
-    /// Start a paged sweep after a paced departure; small tables keep the
-    /// immediate sweep. An active round keeps its cursor and owes a full
-    /// round more.
-    pub(super) fn begin_peer_attribute_gc_round(&mut self) {
-        if self.attr_intern.capacity() <= ATTR_INTERN_GC_DISPLACED_LIMIT
-            || !self.attr_intern.gc_split()
-        {
-            self.finish_peer_attribute_gc();
-        } else if self.attr_intern.gc_round_active() {
-            self.attr_intern_gc_displaced = self
-                .attr_intern_gc_displaced
-                .max(ATTR_INTERN_GC_DISPLACED_LIMIT);
-            self.attr_intern_gc_deadline = Some(tokio::time::Instant::now());
+    /// Repeated departures owe another sweep, not a rewind of this one.
+    fn begin_peer_attribute_gc_round(&mut self) {
+        if self.attr_intern.gc_split() {
+            self.defer_attr_gc(ATTR_INTERN_GC_DISPLACED_LIMIT);
         } else {
-            self.start_attr_gc_round();
+            self.finish_peer_attribute_gc();
         }
     }
 
@@ -3361,19 +3330,14 @@ impl RibManager {
         let now = tokio::time::Instant::now();
         let deadline = self.arm_attr_gc();
         if self.attr_intern.capacity() <= ATTR_INTERN_GC_DISPLACED_LIMIT
-            || !self.attr_intern.gc_split()
+            || self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT
+            || now >= deadline
         {
-            if self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT || now >= deadline {
+            if self.attr_intern.gc_split() {
+                self.attr_intern_gc_deadline = Some(now);
+            } else {
                 self.gc_attr_intern();
             }
-            return;
-        }
-        if !self.attr_intern.gc_round_active()
-            && (self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT || now >= deadline)
-        {
-            self.start_attr_gc_round();
-        } else if !self.attr_intern.gc_round_active() {
-            self.attr_intern_gc_deadline = Some(deadline);
         }
     }
 
@@ -9005,7 +8969,7 @@ impl RibManager {
         let mut release_primary_due = true;
         let mut registration_primary_due = true;
         let mut retirement_primary_due = true;
-        let mut attr_gc_primary_due = true;
+        let mut served_attr_gc = false;
         let mut registration_search = 0;
         let mut optional_registration_due = false;
 
@@ -9578,12 +9542,14 @@ impl RibManager {
                 self.fire_protocol_expiry(ExpiryTimer::RtcEor, bound);
                 continue;
             }
-            if has_attr_gc_timer && attr_gc_sleep.deadline() <= now {
-                if attr_gc_primary_due && self.drain_ready_updates().await {
-                    attr_gc_primary_due = false;
-                    continue;
-                }
-                attr_gc_primary_due = true;
+            // Let the normal admission paths run between pages. A busy
+            // route batch bypasses select, so give the next page priority
+            // again after one iteration.
+            if !std::mem::take(&mut served_attr_gc)
+                && has_attr_gc_timer
+                && attr_gc_sleep.deadline() <= now
+            {
+                served_attr_gc = true;
                 self.gc_attr_intern_on_timer();
                 self.drain_readiness_queries(None);
                 tokio::task::yield_now().await;
@@ -9909,7 +9875,8 @@ impl RibManager {
                     }
                     () = attr_gc_sleep.as_mut(), if has_attr_gc_timer => {
                         self.gc_attr_intern_on_timer();
-                        attr_gc_primary_due = false;
+                        served_attr_gc = true;
+                        tokio::task::yield_now().await;
                     }
                     () = resync_sleep.as_mut(), if resync_armed => {
                         debug!(

@@ -694,6 +694,9 @@ impl RibManager {
             if private_only {
                 // A sweep during the job kept sets that only its detached
                 // rows still held. Leave them to the next deadline sweep.
+                if self.attr_intern.gc_round_active() {
+                    self.attr_intern_gc_displaced = self.attr_intern_gc_displaced.max(1);
+                }
                 self.arm_attr_gc();
             } else {
                 super::with_executor_handoff(|| {

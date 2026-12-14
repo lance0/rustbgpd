@@ -5251,7 +5251,6 @@ fn evpn_displaced_route_attributes_leave_the_intern_table() {
         // The event history also holds recent best routes; leave it out.
         shared.manager.evpn_route_event_history.clear();
         assert_eq!(shared.inject(30, first), Ok(()));
-        shared.manager.gc_attr_intern();
         assert_eq!(
             interned(&shared),
             [false, true, true],
@@ -5260,7 +5259,6 @@ fn evpn_displaced_route_attributes_leave_the_intern_table() {
 
         shared.manager.evpn_route_event_history.clear();
         assert_eq!(shared.withdraw(second), Ok(()));
-        shared.manager.gc_attr_intern();
         assert_eq!(
             interned(&shared),
             [false, false, true],
