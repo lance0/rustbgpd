@@ -1092,7 +1092,7 @@ fn empty_family_forward_policy_resync_row_work_is_flat_in_moved_members() {
         .map(|moved| (moved, empty_family_policy_work(moved, false)))
         .collect();
     eprintln!("empty-family forward (members, (batch rows, max paced rows, commands)): {counts:?}");
-    assert_eq!(counts, vec![(8, (0, 128, 8)), (32, (0, 128, 32))]);
+    assert_eq!(counts, vec![(8, (0, 0, 8)), (32, (0, 0, 32))]);
 }
 
 #[test]
@@ -1102,7 +1102,7 @@ fn empty_family_restore_policy_resync_row_work_is_flat_in_moved_members() {
         .map(|moved| (moved, empty_family_policy_work(moved, true)))
         .collect();
     eprintln!("empty-family restore (members, (batch rows, max paced rows, commands)): {counts:?}");
-    assert_eq!(counts, vec![(8, (0, 128, 8)), (32, (0, 128, 32))]);
+    assert_eq!(counts, vec![(8, (0, 0, 8)), (32, (0, 0, 32))]);
 }
 
 /// Counts Loc-RIB keys enumerated by resyncs. The drained-writer fixture
@@ -1142,6 +1142,7 @@ fn empty_family_unchanged_and_missing_members_avoid_resync() {
         },
     ];
     let visits = count_resync_rows(&mut fleet.manager);
+    let builds = fleet.manager.adj_rib_out_commit_stats.resync_builds;
     let (reply, mut response) = oneshot::channel();
     fleet
         .manager
@@ -1168,6 +1169,7 @@ fn empty_family_unchanged_and_missing_members_avoid_resync() {
         ]
     );
     assert_eq!(visits.load(Ordering::Relaxed), 0);
+    assert_eq!(fleet.manager.adj_rib_out_commit_stats.resync_builds, builds);
     assert!(Arc::ptr_eq(
         &installed,
         fleet.manager.export_chains[&peer]

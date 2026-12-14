@@ -2795,10 +2795,11 @@ impl PolicyFilteredBucket {
                 &allocation_checkpoint,
             )
         };
-        // Walk whichever side is smaller: a clean transition passes the
-        // whole table as scope for every member, while the history usually
-        // holds a few prefixes.
-        if prefixes.len() <= peer_routes.len() {
+        // Walk the smaller side. On a tie stream the ordered history:
+        // a grouped resync can pass exactly the set of retained denials.
+        if prefixes.len() < peer_routes.len() {
+            #[cfg(test)]
+            tests::grouped_move_work::count("history probes", prefixes.len());
             for prefix in prefixes {
                 retained_checkpoint();
                 if peer_routes

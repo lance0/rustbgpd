@@ -952,10 +952,7 @@ impl GroupRibOut {
     /// export-policy denials, OTC-blocked winners, runner-up lane entries
     /// and RFC 7947 fallback lists. A grouped join scopes its inventory to these.
     pub(in crate::manager) fn residue_prefixes(&self) -> impl Iterator<Item = Prefix> + '_ {
-        self.policy_filtered
-            .iter()
-            .map(|(&prefix, _)| prefix)
-            .chain(self.otc_blocked.values().map(|route| route.prefix))
+        self.diagnostic_prefixes()
             .chain(self.runner_up.keys().copied())
             // An rs-control member's resolved slot (and its OTC verdict) can
             // be a fallback entry on a prefix with no lane.
@@ -2608,6 +2605,19 @@ impl GroupRibOut {
                 .is_none_or(|paths| paths.len() <= limit)
     }
 
+    /// The only group keys that can contribute to a member's diagnostic
+    /// history. Shared route assembly walks the table itself, not this scope.
+    pub(in crate::manager) fn diagnostic_prefixes(&self) -> impl Iterator<Item = Prefix> + '_ {
+        self.policy_filtered
+            .iter()
+            .map(|(&prefix, _)| prefix)
+            .chain(self.otc_blocked.values().map(|route| route.prefix))
+    }
+
+    pub(in crate::manager) fn diagnostic_prefix_bound(&self) -> usize {
+        self.policy_filtered.len() + self.otc_blocked.storage_shape().0
+    }
+
     pub(in crate::manager) fn has_policy_filtered_routes(&self) -> bool {
         !self.policy_filtered.is_empty()
     }
@@ -2656,7 +2666,15 @@ impl GroupRibOut {
     ) -> Vec<PolicyFilteredRouteKey> {
         #[cfg(any(test, feature = "bench-internals"))]
         let mut visits = 0_usize;
-        let capacity = if prefixes.len() <= self.policy_filtered.len() {
+        // A resync with only policy diagnostics often ties. Stream the
+        // ordered map then, rather than doing a tree lookup for every key.
+        // Keep probing a sharded map, which may have many empty buckets.
+        let probe = prefixes.len() < self.policy_filtered.len()
+            || (prefixes.len() == self.policy_filtered.len()
+                && matches!(self.policy_filtered, PolicyRows::Sharded(_)));
+        let capacity = if probe {
+            #[cfg(test)]
+            crate::manager::tests::grouped_move_work::count("denial probes", prefixes.len());
             prefixes
                 .iter()
                 .map(|prefix| {
@@ -2695,7 +2713,7 @@ impl GroupRibOut {
                     }),
             );
         };
-        if prefixes.len() <= self.policy_filtered.len() {
+        if probe {
             for prefix in prefixes {
                 checkpoint();
                 #[cfg(any(test, feature = "bench-internals"))]
