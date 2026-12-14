@@ -682,6 +682,98 @@ fn paced_authoritative_commit_retires_the_old_source_after_reply_in_bounded_page
     }
 }
 
+/// A closed writer is handed back, so the last `PeerDown`, not the commit,
+/// owns the old table. Queue its replacement between physical drops.
+#[tokio::test(start_paused = true)]
+async fn writers_closed_during_reload_leave_a_paged_departure() {
+    use crate::manager::private_departure::take_retired_work;
+
+    for rows in [4096, 8192] {
+        for closed in [1, 2] {
+            let mut fleet = Fleet::with_members(rows, false, OLD, 4);
+            fleet.manager.first_group_build_min_routes = 1;
+            let peer = receiver(1);
+            let source = fleet.manager.grouped_member_of(peer).unwrap();
+            let old_rows = fleet.manager.group_ribs[&source].table.len();
+            let before = counters();
+            let Reply::Forward(mut reply) = start(&mut fleet, &policy(NEW), false) else {
+                unreachable!()
+            };
+            fleet.manager.advance_first_group_build();
+            assert!(fleet.manager.accepted_reload_build());
+            assert!(counters().discovery > before.discovery);
+            for feed in &mut fleet.feeds[..closed] {
+                feed.close();
+            }
+            while fleet.manager.first_group_build.is_some() {
+                fleet.manager.advance_first_group_build();
+            }
+            let deferred = reply.try_recv().unwrap().unwrap();
+            assert_eq!(deferred.len(), closed);
+            assert_eq!(fleet.manager.group_ribs[&source].members.len(), closed);
+            let expected = expected_table(&fleet.manager, NEW);
+            fleet.read();
+            assert!(fleet.wire[closed..].iter().all(|view| view == &expected));
+            for member in (1..=closed).rev() {
+                let leaving = receiver(u8::try_from(member).unwrap());
+                assert!(deferred.contains(&leaving));
+                assert_eq!(fleet.manager.grouped_member_of(leaving), Some(source));
+                fleet
+                    .tx
+                    .try_send(RibUpdate::PeerDown {
+                        peer: leaving,
+                        session_id: 1,
+                    })
+                    .unwrap();
+            }
+
+            let (out, mut fresh) = mpsc::channel(128);
+            let mut up = test_peer_up(peer, 2, out);
+            let RibUpdate::PeerUp { export_policy, .. } = &mut up else {
+                unreachable!()
+            };
+            *export_policy = Some(policy(NEW));
+            let mut reconnect = Some((fleet.tx, up));
+            fleet.manager.actor_turn_check = Some(|m| {
+                if m.source_departure.is_some() {
+                    assert_ne!(m.current_session_id(receiver(1)), Some(2));
+                }
+            });
+            let mut actor = Box::pin(fleet.manager.run_actor());
+            let mut slots = 0;
+            let mut peak = 0;
+            take_retired_work();
+            let run = poll_fn(|cx| {
+                let state = actor.as_mut().poll(cx);
+                let work = take_retired_work();
+                peak = peak.max(work);
+                let now = counters();
+                assert_eq!(now.retired_sync - before.retired_sync, 0);
+                let total = now.retired_slots - before.retired_slots;
+                assert!(total - slots <= work && work <= PAGE);
+                slots = total;
+                if slots > 0
+                    && let Some((tx, up)) = reconnect.take()
+                {
+                    assert!(slots < old_rows);
+                    tx.try_send(up).unwrap();
+                }
+                state
+            });
+            let end = tokio::time::timeout(std::time::Duration::from_secs(1), run)
+                .await
+                .expect("departure and reconnect must both finish");
+            assert_eq!(peak, PAGE);
+            assert!(slots >= old_rows);
+            assert!(!end.group_ribs.contains_key(&source));
+            assert_eq!(end.current_session_id(peer), Some(2));
+            let mut returned = Wire::new();
+            fold(&mut fresh, &mut returned);
+            assert_eq!(returned, expected);
+        }
+    }
+}
+
 fn apply_empty_clean_batch(manager: &mut RibManager) {
     let (reply, mut rx) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
