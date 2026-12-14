@@ -6666,6 +6666,69 @@ fn per_client_best_pending_diagnostic_does_not_invent_withdrawal() {
     );
 }
 
+fn add_stable_denials(group: &mut GroupRibOut, indices: std::ops::Range<u32>) {
+    for index in indices {
+        let key = PolicyFilteredRouteKey {
+            prefix: growth_prefix(index),
+            path_id: 0,
+            source_peer: OTHER1,
+            target_peer: GROUP_FILTERED_PLACEHOLDER,
+        };
+        group.record_policy_filtered(&HashSet::from([key.prefix]), &[(key, None)], &mut || {});
+    }
+}
+
+#[test]
+fn stable_denial_walk_limits_the_cheaper_table_by_physical_slots() {
+    for (ordered, limit) in [(false, 14_336), (true, 16_384)] {
+        let mut manager = staging_manager();
+        for gid in [1, 2] {
+            let mut group = empty_group();
+            if ordered && gid == 1 {
+                group.policy_filtered = PolicyRows::Ordered(std::collections::BTreeMap::new());
+            }
+            add_stable_denials(&mut group, 0..limit);
+            manager.group_ribs.insert(gid, group);
+        }
+        assert!(
+            manager
+                .begin_clean_policy_transition_inventory(1, 2)
+                .is_some()
+        );
+        for group in manager.group_ribs.values_mut() {
+            add_stable_denials(group, limit..limit + 1);
+        }
+        assert!(
+            manager
+                .begin_clean_policy_transition_inventory(1, 2)
+                .is_none()
+        );
+    }
+}
+
+#[test]
+fn stable_denial_count_change_between_inventory_pages_refuses_the_pair() {
+    let mut manager = staging_manager();
+    for gid in [1, 2] {
+        let mut group = empty_group();
+        add_stable_denials(&mut group, 0..1024);
+        for index in [1, 2] {
+            group.apply_delta(&announce_delta(prefix(index), OTHER1, None));
+        }
+        manager.group_ribs.insert(gid, group);
+    }
+    manager.begin_prestaged_transition_inventory(1, 2);
+    assert!(!manager.extend_prestaged_transition_inventory());
+    add_stable_denials(manager.group_ribs.get_mut(&2).unwrap(), 1024..1025);
+    while !manager.extend_prestaged_transition_inventory() {}
+    assert!(matches!(
+        manager.take_prestaged_transition_inventory(1, 2, &[]),
+        PrestagedInventoryOutcome::Degraded(
+            rustbgpd_telemetry::reason_labels::PacedFallbackCause::InventoryRejected
+        )
+    ));
+}
+
 /// A denied prefix has no advertised slot to put in the mutation log. Change
 /// a verdict using its ordinary writer after the prestage walk has completed.
 #[test]
@@ -6693,6 +6756,7 @@ fn stable_denial_rechecks_live_identity_and_label_after_prestaging() {
         };
         for gid in [1, 2] {
             let mut group = empty_group();
+            add_stable_denials(&mut group, 0..1024);
             write(&mut group, base);
             manager.group_ribs.insert(gid, group);
         }
@@ -6834,18 +6898,10 @@ fn stable_denial_proof_bounds_physical_buckets_on_the_walked_side() {
     let mut manager = staging_manager();
     for (gid, sparse) in [(1, true), (2, false), (3, true)] {
         let mut group = empty_group();
-        for index in 0..if sparse { 128 } else { 1 } {
-            let p = growth_prefix(index);
-            let key = PolicyFilteredRouteKey {
-                prefix: p,
-                path_id: 0,
-                source_peer: OTHER1,
-                target_peer: GROUP_FILTERED_PLACEHOLDER,
-            };
-            group.record_policy_filtered(&HashSet::from([p]), &[(key, None)], &mut || {});
-        }
+        let count = if sparse { 14_337 } else { 1 };
+        add_stable_denials(&mut group, 0..count);
         if sparse {
-            let retired = (1..128).map(growth_prefix).collect::<HashSet<_>>();
+            let retired = (1..count).map(growth_prefix).collect::<HashSet<_>>();
             group.record_policy_filtered(&retired, &[], &mut || {});
         }
         manager.group_ribs.insert(gid, group);
