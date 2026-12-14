@@ -1,6 +1,8 @@
 use super::*;
 use crate::manager::distribution::HeldPolicyPage;
 
+mod abort;
+
 // One stable, one newly eligible and two alternately denied rows per family.
 fn pair(n: u32) -> [Prefix; 2] {
     [
@@ -32,9 +34,8 @@ fn policy(tag: u32, denied: u32) -> PolicyChain {
     PolicyChain::new(vec![rules(tag, denied)])
 }
 
-fn initial_fleet() -> BatchedPcbFleet {
-    let (mut fleet, clients) = seed(0, false);
-    let rows = (0..4)
+fn source_rows() -> Vec<Route> {
+    (0..4)
         .flat_map(pair)
         .map(|p| match p {
             Prefix::V4(p) => make_route(p, SOURCE),
@@ -44,9 +45,13 @@ fn initial_fleet() -> BatchedPcbFleet {
                 r
             }
         })
-        .collect();
+        .collect()
+}
+
+fn initial_fleet() -> BatchedPcbFleet {
+    let (mut fleet, clients) = seed(0, false);
     let initial: Vec<_> = clients[0].routes.keys().map(|k| k.0).collect();
-    fleet.manager.handle_update(input(rows, &initial));
+    fleet.manager.handle_update(input(source_rows(), &initial));
     drain_route_chunks(&mut fleet.manager);
     replace(&mut fleet.manager, &fleet.members, &policy(OLD, 3));
     configure(&mut fleet, &[(FIRST, &[FAMILY, V6])]);

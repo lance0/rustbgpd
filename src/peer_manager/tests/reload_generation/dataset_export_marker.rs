@@ -857,6 +857,16 @@ impl RealRib {
         members: Vec<Member>,
         session: impl Fn(IpAddr) -> (PeerHandle, Arc<GenerationSessionCounters>),
     ) -> Self {
+        let mut rig = Self::registered(members, session).await;
+        let wrong = rig.differences_from_old("start", |_| false).await;
+        assert!(wrong.is_empty(), "FIXTURE: {wrong:?}");
+        rig
+    }
+
+    async fn registered(
+        members: Vec<Member>,
+        session: impl Fn(IpAddr) -> (PeerHandle, Arc<GenerationSessionCounters>),
+    ) -> Self {
         let fixture = RsFixture::new();
         std::fs::write(fixture.dir.path().join("members.list"), "64500\n").unwrap();
         Self::write(&fixture, &members, 10);
@@ -938,7 +948,7 @@ impl RealRib {
             })
             .await
             .unwrap();
-        let mut rig = Self {
+        Self {
             fixture,
             prior,
             live,
@@ -949,10 +959,7 @@ impl RealRib {
             clients,
             commands,
             _source: source_rx,
-        };
-        let wrong = rig.differences_from_old("start", |_| false).await;
-        assert!(wrong.is_empty(), "FIXTURE: {wrong:?}");
-        rig
+        }
     }
 
     /// Script the sessions so the generation fails as `failure` describes.
