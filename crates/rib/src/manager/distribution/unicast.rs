@@ -1991,11 +1991,13 @@ impl RibManager {
             let changed = self.recompute_best_after_withdraw(&affected);
             self.pending_distribute_changed.extend(changed);
             self.pending_distribute_affected.extend(affected);
-            if rib_len == [0, 0] {
-                self.gc_attr_intern();
+            // Emptying a source always starts a round at the flush, even
+            // for a short last chunk. Large tables still sweep in pages.
+            self.defer_unicast_attr_gc(if rib_len == [0, 0] {
+                super::super::ATTR_INTERN_GC_DISPLACED_LIMIT
             } else {
-                self.defer_attr_gc(removed);
-            }
+                removed
+            });
         }
     }
 
@@ -2125,7 +2127,7 @@ impl RibManager {
             let changed = self.recompute_best_after_announce(peer, &affected);
             self.pending_distribute_changed.extend(changed);
             self.pending_distribute_affected.extend(affected);
-            self.defer_attr_gc(displaced);
+            self.defer_unicast_attr_gc(displaced);
             self.sync_attr_intern_gauge();
         }
     }
@@ -2320,8 +2322,7 @@ impl RibManager {
         let withdrawn = affected.len();
         let changed = self.recompute_best(affected);
         self.distribute_changes(&changed, affected);
-        // Same rule as a session withdrawal: the final source withdrawal
-        // collects immediately; anything else stays bounded and deferred.
+        // Local distribution has already released its outbound copies.
         if unicast_lens == [0, 0] {
             self.gc_attr_intern();
         } else {
