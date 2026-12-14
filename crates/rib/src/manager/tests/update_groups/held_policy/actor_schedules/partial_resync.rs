@@ -38,13 +38,20 @@ impl Case {
     }
 
     fn with_holds(held: Family, rows: u32, families: &[Family]) -> Self {
+        Self::start(held, rows, families, None)
+    }
+
+    fn start(held: Family, rows: u32, families: &[Family], live: Option<Prefix>) -> Self {
         let (mut fleet, clients) = seed(rows, held == V6);
         let denied = if held == V6 {
             Prefix::V6(Ipv6Prefix::new("2001:db8:55::".parse().unwrap(), 48))
         } else {
             Prefix::V4(fleet.shared_prefix)
         };
-        let next = deny_prefixes_chain(&[denied]);
+        let next = match live {
+            Some(other) => deny_prefixes_chain(&[denied, other]),
+            None => deny_prefixes_chain(&[denied]),
+        };
         replace(&mut fleet.manager, &fleet.members[3..], &next);
         configure(&mut fleet, &[(FIRST, families)]);
         let (messages, rx) = waiter(FIRST, 11, families);
@@ -127,6 +134,50 @@ impl Case {
         self.read();
     }
 
+    // Only member 0 has a withdrawal outstanding from the first move.
+    // Member 3 was already on that policy before selection closed.
+    fn cohort(held: Family, rows: u32) -> Self {
+        let added = extra(held, 0);
+        let key = (added.prefix, 0);
+        let mut case = Self::start(held, rows, &[held], Some(added.prefix));
+        case.change(vec![added], &[]);
+        assert!(!case.wire[0].contains(&key));
+        assert!(case.wire[1].contains(&key));
+        assert!(case.fleet.manager.dirty_peers.is_empty());
+        case
+    }
+
+    fn move_pair(&mut self, policy: &PolicyChain) -> Vec<PeerId> {
+        let pair = [self.fleet.members[0], self.fleet.members[3]];
+        let m = &mut self.fleet.manager;
+        let pending = m
+            .apply_export_policy_replacements_deferring_residual(batch_replacements(&pair, policy))
+            .unwrap();
+        self.read();
+        pending
+    }
+
+    fn complete_move(&mut self, policy: &PolicyChain) {
+        let pending = self.move_pair(policy);
+        finish_paced_replacements(&mut self.fleet.manager, pending, policy);
+        self.read();
+    }
+
+    fn check_no_dirty_attempts(&mut self) {
+        // This is the only potentially dirty member. The timer writes
+        // its cursor before either a paged or a one-turn attempt.
+        let m = &mut self.fleet.manager;
+        assert!(m.dirty_peers.iter().all(|p| *p == self.fleet.members[0]));
+        let mut attempts = 0;
+        for _ in 0..8 {
+            m.dirty_resync_cursor = None;
+            m.resync_dirty_peers(true);
+            attempts += usize::from(m.dirty_resync_cursor.is_some());
+        }
+        assert_eq!(attempts, 0);
+        self.read();
+    }
+
     fn miss(&mut self) {
         let peer = self.fleet.members[0];
         let tx = self.fleet.manager.outbound_peers[&peer].clone();
@@ -143,7 +194,11 @@ impl Case {
         self.read();
     }
 
-    fn finish(mut self, permit: bool) -> Vec<(bool, Prefix)> {
+    fn finish(self, permit: bool) -> Vec<(bool, Prefix)> {
+        self.finish_except(permit, None)
+    }
+
+    fn finish_except(mut self, permit: bool, second: Option<Prefix>) -> Vec<(bool, Prefix)> {
         // A policy reversal *after* release may legitimately follow a
         // withdrawal. Only a reversal inside the hold must be seamless.
         let kept_during_hold = permit && self.fleet.manager.selection_deferred(self.held);
@@ -175,6 +230,9 @@ impl Case {
         assert_eq!(self.wire[1], self.expected, "unaffected sibling");
         if !permit {
             self.expected.remove(&(self.denied, 0));
+        }
+        if let Some(other) = second {
+            assert!(self.expected.remove(&(other, 0)));
         }
         assert_eq!(self.wire[0], self.expected, "moved member");
         assert_eq!(self.markers, 1);
@@ -437,19 +495,123 @@ fn current_page_refusal_preserves_the_sibling_old_sweep() {
 }
 
 #[test]
+fn refused_second_cohort_move_preserves_earlier_withdrawals() {
+    for held in [FAMILY, V6] {
+        for (permit, third) in [(false, false), (true, false), (false, true), (true, true)] {
+            let mut case = Case::cohort(held, 0);
+            let next = if permit {
+                community_chain(NEW)
+            } else {
+                deny_prefixes_chain(&[case.denied])
+            };
+            case.fleet
+                .manager
+                .pending_group_admitted
+                .set_test_peer_limit(0);
+            assert!(case.move_pair(&next).is_empty());
+            let receipt = case
+                .fleet
+                .manager
+                .authoritative_transition_receipts
+                .last()
+                .unwrap();
+            assert_eq!(receipt.shared_members, 2);
+            // Both lack space, but member 3 can use the original delta.
+            assert_eq!(receipt.held_list_growth_refused, 2);
+            assert_eq!(receipt.emits_degraded, 1);
+            case.check_no_dirty_attempts();
+            if third {
+                let final_policy = if permit {
+                    deny_prefixes_chain(&[case.denied])
+                } else {
+                    community_chain(CHANGED)
+                };
+                case.complete_move(&final_policy);
+            }
+            case.finish(permit ^ third);
+        }
+    }
+}
+
+#[test]
+fn second_cohort_handback_keeps_the_first_sweep_on_the_source_until_retry() {
+    for held in [FAMILY, V6] {
+        let mut case = Case::cohort(held, 1100);
+        let peer = case.fleet.members[0];
+        let first = case.denied;
+        let second = if held == V6 {
+            Prefix::V6(Ipv6Prefix::new("2001:db8:54::".parse().unwrap(), 48))
+        } else {
+            make_indexed_route(0, SOURCE).prefix
+        };
+        let next = deny_prefixes_chain(&[first, second]);
+        replace(&mut case.fleet.manager, &[case.fleet.members[2]], &next);
+        case.read();
+        let m = &mut case.fleet.manager;
+        let source = m.grouped_member_of(peer);
+        m.initial_member_replays.min_routes = Some(1);
+        m.pending_group_admitted.set_test_peer_limit(0);
+        assert!(m.loc_rib.len() >= m.initial_member_replay_min_routes());
+        let pending = case.move_pair(&next);
+        assert_eq!(pending, [peer]);
+        let m = &case.fleet.manager;
+        let r = m.authoritative_transition_receipts.last().unwrap();
+        assert_eq!(
+            (
+                r.deferred_members,
+                r.emits_degraded,
+                r.held_list_growth_refused
+            ),
+            (1, 1, 2)
+        );
+        assert_eq!(m.grouped_member_of(peer), source);
+        assert!(!m.dirty_peers.contains(&peer));
+        assert!(m.group_recovery_fallback(peer).is_none());
+        assert!(m.pending_group_admitted.contains_key(&peer));
+        case.check_no_dirty_attempts();
+
+        let m = &mut case.fleet.manager;
+        finish_paced_replacements(m, pending, &next);
+        assert_ne!(m.grouped_member_of(peer), source);
+        assert!(m.dirty_peers.contains(&peer));
+        assert!(m.held_policy_retry_parked(peer));
+        case.check_no_dirty_attempts();
+        for key in [first, second] {
+            assert!(case.wire[0].contains(&(key, 0)));
+        }
+        let events = case.finish_except(false, Some(second));
+        for key in [first, second] {
+            assert_eq!(events.iter().filter(|&&e| e == (false, key)).count(), 1);
+        }
+    }
+}
+
+#[test]
 fn randomized_held_policy_writer_schedules() {
-    for seed in 1..=200u32 {
+    for (seed, cohort) in (1..=200u32).flat_map(|seed| [(seed, false), (seed, true)]) {
         let held = if seed % 2 == 0 { FAMILY } else { V6 };
-        let mut case = Case::new(held, 0);
+        let mut case = if cohort {
+            Case::cohort(held, 0)
+        } else {
+            let mut case = Case::new(held, 0);
+            case.miss();
+            case
+        };
         let mut state = seed;
         let mut permit = false;
         let peer = case.fleet.members[0];
-        case.miss();
         case.fleet
             .manager
             .pending_group_admitted
             .set_test_peer_limit(0);
-        case.retry();
+        if cohort {
+            assert!(
+                case.move_pair(&deny_prefixes_chain(&[case.denied]))
+                    .is_empty()
+            );
+        } else {
+            case.retry();
+        }
         for turn in 0..12 {
             state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             // Vary the gate opening relative to the changes, including
@@ -477,14 +639,18 @@ fn randomized_held_policy_writer_schedules() {
                     } else {
                         deny_prefixes_chain(&[case.denied])
                     };
-                    case.fleet
-                        .manager
-                        .apply_export_policy_replacements_synchronously(batch_replacements(
-                            &[peer],
-                            &policy,
-                        ))
-                        .unwrap();
-                    case.read();
+                    if cohort {
+                        case.complete_move(&policy);
+                    } else {
+                        case.fleet
+                            .manager
+                            .apply_export_policy_replacements_synchronously(batch_replacements(
+                                &[peer],
+                                &policy,
+                            ))
+                            .unwrap();
+                        case.read();
+                    }
                 }
             }
         }

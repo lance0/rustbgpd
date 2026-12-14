@@ -8506,7 +8506,8 @@ impl RibManager {
     /// test-only `apply_export_policy_replacements_synchronously`, except that
     /// changed residual members are left unapplied, with their installed
     /// chain untouched, and returned in caller order.
-    /// Shared cohorts still commit here. A residual move resyncs the member's
+    /// A shared cohort can also hand back individual members on large tables.
+    /// A residual move resyncs the member's
     /// whole table in every family it sends (EVPN, VPN, labeled unicast,
     /// `FlowSpec`, BGP-LS, or the unicast of an ungrouped, per-client-best or
     /// mixed-destination member). Even a session with no sendable families
@@ -9743,6 +9744,9 @@ impl RibManager {
                 // An absent list is not evidence of an out-of-memory event.
                 receipt.held_without_admitted_list += usize::from(!held);
             }
+            // Enrollment starts OLD for this move too. Only an earlier
+            // sweep can owe keys outside the source → destination delta.
+            let prior_old = held && self.held_policy_needs_old(peer);
             if held && handback.is_none() {
                 self.enroll_held_policy_move(peer, mask);
             }
@@ -9795,21 +9799,30 @@ impl RibManager {
                 && let Err(failure) = self
                     .reserve_held_policy_handoffs(peer, envelopes.iter().map(|(_, update)| update))
             {
-                // Restore main's writer decision only for this receiver. Its
-                // intervening proof survives until the original payload has
-                // actual permits; a failed probe or a full writer is not OOM.
                 drop(result);
-                result = self.prepare_batched_member_envelopes(
-                    peer,
-                    source,
-                    destination,
-                    &inventory,
-                    &inventory.withdraw,
-                    false,
-                    shared_encode.as_ref(),
-                    &mut probe_cache,
-                );
-                growth_refusal = Some(failure);
+                if prior_old {
+                    // Even the unfiltered delta cannot replace the earlier
+                    // proof. Park a mover; a handback still owns its source.
+                    if handback.is_none() {
+                        self.record_group_recovery_refusal(peer, failure, false);
+                    }
+                    receipt.held_list_growth_refused += 1;
+                    result = Err((failure.cause.into(), "earlier policy sweep still owes keys"));
+                } else {
+                    // On the first move, keep the proof until the original
+                    // payload has permits for all its withdrawals.
+                    result = self.prepare_batched_member_envelopes(
+                        peer,
+                        source,
+                        destination,
+                        &inventory,
+                        &inventory.withdraw,
+                        false,
+                        shared_encode.as_ref(),
+                        &mut probe_cache,
+                    );
+                    growth_refusal = Some(failure);
+                }
             }
             match result {
                 Ok(envelopes) => {
