@@ -11,10 +11,11 @@ from pathlib import Path
 
 BINARIES = ("rustbgpd", "rbgp", "rs-config-render", "birdwatcher-adapter")
 LICENSES = ("LICENSE-MIT", "LICENSE-APACHE", "LICENSES.md")
+DROP_INS = ("rustbgpd-dataplane.conf", "rustbgpd-unnumbered.conf")
 SYSTEMD = (
     "share/systemd/rustbgpd.service",
     "share/systemd/rustbgpd@.service",
-    "share/systemd/rustbgpd-dataplane.conf",
+    *(f"share/systemd/{name}" for name in DROP_INS),
 )
 MONITORING = (
     (
@@ -592,7 +593,7 @@ def check(root: Path) -> list[str]:
             for binary in BINARIES
         ) + (
             r"^cp LICENSE-MIT LICENSE-APACHE LICENSES\.md staging/$",
-            r"^cp examples/systemd/rustbgpd\.service examples/systemd/rustbgpd@\.service examples/systemd/rustbgpd-dataplane\.conf staging/share/systemd/$",
+            exact("cp " + " ".join(path.replace("share/", "examples/") for path in SYSTEMD) + " staging/share/systemd/"),
             r"^cp docs/grafana/rustbgpd-overview\.json docs/grafana/rustbgpd-evpn\.json staging/share/monitoring/$",
             r"^cp examples/prometheus/rustbgpd-alerts\.yml examples/prometheus/rustbgpd-alerts_test\.yml staging/share/monitoring/$",
             exact(package_tar),
@@ -647,6 +648,13 @@ def check(root: Path) -> list[str]:
                 nfpm,
             )
         )
+        for name in DROP_INS:
+            source = f"examples/systemd/{name}"
+            if not read(source).strip():
+                errors.append(f"empty systemd example: {source}")
+            targets = {dst for src, dst in mappings if src == source}
+            if targets != {f"/usr/share/doc/rustbgpd/examples/{name}"}:
+                errors.append(f"native drop-in must ship only as an example: {source}")
         expected_monitoring = {(source, native) for source, _, native in MONITORING}
         missing_monitoring = expected_monitoring - mappings
         if missing_monitoring:
@@ -688,6 +696,15 @@ def check(root: Path) -> list[str]:
             "real native package assertions",
             'dpkg-deb -x "$deb" extracted/deb',
         )
+        native_files = (
+            "lib/systemd/system/rustbgpd.service",
+            "lib/systemd/system/rustbgpd@.service",
+            "usr/share/man/man1/rbgp.1.gz",
+            "usr/share/man/man8/rustbgpd.8.gz",
+            "usr/share/doc/rustbgpd/LICENSES.md",
+            *(f"usr/share/doc/rustbgpd/examples/{name}" for name in DROP_INS),
+            *(dst.lstrip("/") for _, _, dst in MONITORING),
+        )
         require_patterns(
             errors,
             "real native package assertions",
@@ -696,12 +713,14 @@ def check(root: Path) -> list[str]:
                 r'^deb="\$\(find dist -maxdepth 1 -name \'\*\.deb\' -print -quit\)"$',
                 r'^rpm="\$\(find dist -maxdepth 1 -name \'\*\.rpm\' -print -quit\)"$',
                 r'^test -n "\$deb" && test -n "\$rpm"$',
+                exact("""dpkg-deb -f "$deb" Depends | grep -Fx 'libc6 (>= 2.31)'"""),
+                exact("""rpm -qpR "$rpm" | grep -Fx 'glibc >= 2.31'"""),
                 r'^dpkg-deb -x "\$deb" extracted/deb$',
                 r'^rpm2cpio "\$rpm" \| cpio --quiet -id --no-absolute-filenames --directory=extracted/rpm$',
                 r"^for tree in extracted/deb extracted/rpm; do$",
                 r"^for exe in rustbgpd rbgp rs-config-render birdwatcher-adapter; do$",
                 exact('test -x "$tree/usr/bin/$exe" || { echo "missing or not executable: $tree/usr/bin/$exe" >&2; exit 1; }'),
-                r"^for file in lib/systemd/system/rustbgpd\.service lib/systemd/system/rustbgpd@\.service usr/share/man/man1/rbgp\.1\.gz usr/share/man/man8/rustbgpd\.8\.gz usr/share/doc/rustbgpd/LICENSES\.md usr/share/doc/rustbgpd/monitoring/rustbgpd-overview\.json usr/share/doc/rustbgpd/monitoring/rustbgpd-evpn\.json usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts\.yml usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts_test\.yml; do$",
+                exact(f"for file in {' '.join(native_files)}; do"),
                 exact('test -s "$tree/$file" || { echo "missing or empty: $tree/$file" >&2; exit 1; }'),
                 r'^"\$tree/usr/bin/rustbgpd" --check "\$tree/etc/rustbgpd/config\.toml"$',
                 r'^unit="\$tree/lib/systemd/system/rustbgpd\.service"$',

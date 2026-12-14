@@ -107,14 +107,18 @@ share/completions/rbgp.{bash,zsh,fish}  shell completions
 share/systemd/rustbgpd.service          hardened systemd unit
 share/systemd/rustbgpd@.service         opt-in per-handle systemd unit
 share/systemd/rustbgpd-dataplane.conf   opt-in CAP_NET_ADMIN drop-in
+share/systemd/rustbgpd-unnumbered.conf  opt-in CAP_NET_RAW drop-in
 share/monitoring/rustbgpd-overview.json Grafana overview dashboard
 share/monitoring/rustbgpd-evpn.json     Alpha EVPN Grafana dashboard
 share/monitoring/rustbgpd-alerts.yml    Prometheus alert rules
 share/monitoring/rustbgpd-alerts_test.yml promtool rule tests
 ```
 
-The binaries are built against glibc 2.31; any distro at or above it
-works (Debian 11+, Ubuntu 22.04+, RHEL/Rocky/Alma 9+).
+The Debian 11 release build sets the supported glibc baseline at 2.31.
+For the tarball, use a distribution that meets this minimum
+(Debian 11+, Ubuntu 22.04+, RHEL/Rocky/Alma 9+).
+The `.deb` and `.rpm` declare this minimum so package managers can flag
+older systems before you try to start the daemon.
 
 The filename is the same on every release; `releases/latest/download/`
 always resolves to the current tag, so this snippet never needs a
@@ -745,11 +749,13 @@ When at least one neighbor has `interface` without `address`, grant
 `[global.unnumbered] router_advertisements = false`. Static link-local
 neighbors with an explicit address and RS/RR deployments without
 interface-only neighbors do not need this capability. The base unit keeps its
-existing capability set; install the separate example from the source checkout:
+existing capability set. Packages ship the drop-in as an inactive example.
+For a tarball, use `share/systemd/rustbgpd-unnumbered.conf` as the source
+below, or `examples/systemd/rustbgpd-unnumbered.conf` for a source checkout:
 
 ```sh
 sudo mkdir -p /etc/systemd/system/rustbgpd.service.d
-sudo install -m 0644 examples/systemd/rustbgpd-unnumbered.conf \
+sudo install -m 0644 /usr/share/doc/rustbgpd/examples/rustbgpd-unnumbered.conf \
   /etc/systemd/system/rustbgpd.service.d/rustbgpd-unnumbered.conf
 sudo systemctl daemon-reload
 sudo systemctl restart rustbgpd
