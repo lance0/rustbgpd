@@ -256,19 +256,23 @@ impl Bench {
         tokio::task::yield_now().await;
         self.clients.iter_mut().for_each(Client::read);
         let held = self.clients[0].routes.len();
-        let mut most = self.ceiling;
+        // Deliveries may straddle several reloads in one poll. Allow the
+        // highest ceiling in force, never one derived from this poll's count.
         self.reloads.retain_mut(|(limit, applied)| {
             let Ok(result) = applied.try_recv() else {
                 return true;
             };
             if result.is_ok() {
                 self.limit = ceiling(*limit);
-                self.ceiling = held.max(self.limit);
-                most = most.max(self.ceiling);
+                self.ceiling = self.ceiling.max(self.limit);
             }
             false
         });
-        assert!(held <= most, "{held} routes above the ceiling {most}");
+        assert!(
+            held <= self.ceiling,
+            "{held} routes above the ceiling {}",
+            self.ceiling
+        );
         self.ceiling = self.ceiling.min(held).max(self.limit);
         end
     }
