@@ -1065,6 +1065,75 @@ async fn unicast_attr_gc_reclaims_when_actor_is_idle() {
     actor.await.unwrap();
 }
 
+/// Adj-RIB-Out still holds the old sets until the distribution window closes.
+/// Drain the writer after each UPDATE so no later input can mask a missed sweep.
+#[tokio::test(start_paused = true)]
+async fn unicast_attr_gc_after_distribution_reclaims_the_last_window() {
+    use super::lifecycle::{test_peer_up, test_routes_received};
+
+    for padding in [0, crate::fast_hash::SHARD_SPLIT_AT + 1] {
+        let (tx, rx) = mpsc::channel(8);
+        let metrics = BgpMetrics::new();
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+        let held = paged::populate(&mut manager, u32::try_from(padding).unwrap());
+        let source = peer_v4(Ipv4Addr::new(10, 0, 0, 1));
+        let client = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+        register_test_peer(&mut manager, source, 0);
+        let (out, mut writer) = mpsc::channel(8);
+        manager.handle_update(test_peer_up(client, 1, out));
+        while writer.try_recv().is_ok() {}
+        let actor = tokio::spawn(manager.run_actor());
+        let routes = vec![
+            diverse_unicast_route(0, 100_000),
+            diverse_unicast_route(1, 100_001),
+        ];
+        let prefixes = [routes[0].prefix, routes[1].prefix];
+        tx.send(test_routes_received(source, routes)).await.unwrap();
+        assert_eq!(writer.recv().await.unwrap().announce.len(), 2);
+
+        let live = u32::try_from(held.len()).unwrap();
+        let check_sets = |extra: u32| {
+            let sets = gauge_metric_value(&metrics, "bgp_rib_attr_intern_global_size", &[]);
+            assert!((sets - f64::from(live + extra)).abs() < f64::EPSILON);
+        };
+        tx.send(test_routes_received(
+            source,
+            vec![diverse_unicast_route(0, 200_000)],
+        ))
+        .await
+        .unwrap();
+        assert_eq!(writer.recv().await.unwrap().announce.len(), 1);
+        tokio::time::sleep(2 * ATTR_INTERN_GC_INTERVAL).await;
+        check_sets(2);
+
+        for (prefix, remaining) in prefixes.into_iter().zip([1, 0]) {
+            let mut update = test_routes_received(source, vec![]);
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            withdrawn.push((prefix, 0));
+            tx.send(update).await.unwrap();
+            let delta = writer.recv().await.unwrap();
+            assert_eq!(delta.unicast_withdrawals().count(), 1);
+            drop(delta);
+            tokio::time::sleep(2 * ATTR_INTERN_GC_INTERVAL).await;
+            check_sets(remaining);
+        }
+        drop(tx);
+        let manager = actor.await.unwrap();
+        assert_eq!(manager.attr_intern.len(), held.len());
+        assert!(manager.attr_intern_gc_deadline.is_none());
+        if padding != 0 {
+            let counts = histogram_sample_counts_by_label(
+                &metrics,
+                "bgp_rib_actor_work_duration_seconds",
+                "work_unit",
+            );
+            assert_eq!(counts["attribute_gc"], 3 * crate::fast_hash::SHARDS as u64);
+        }
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn unicast_attr_gc_withdraw_all_reaches_floor_without_waiting() {
     let (mut manager, _tx, peer) = diverse_unicast_fixture(BgpMetrics::new());

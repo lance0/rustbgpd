@@ -129,6 +129,8 @@ pub(in crate::manager) struct DistributionWindow {
     pub(in crate::manager) messages: usize,
     /// Ingested route, withdrawal and other NLRI entries.
     pub(in crate::manager) routes: usize,
+    /// Unicast displacements whose old attributes can still be in Adj-RIB-Out.
+    attr_gc_displaced: usize,
     /// Ingest permits of the drained session messages, returned once the
     /// window's distribution pass has run.
     permits: Vec<crate::ingest_budget::IngestPermit>,
@@ -11708,17 +11710,30 @@ impl RibManager {
             || !self.pending_exact_export_withdrawals.is_empty()
     }
 
+    /// Account for the old sets only once their last outbound copies can
+    /// have gone. A timer sweep between chunks must not spend this work.
+    fn defer_unicast_attr_gc(&mut self, displaced: usize) {
+        if self.distribution_window_open() {
+            self.distribution_window.attr_gc_displaced = self
+                .distribution_window
+                .attr_gc_displaced
+                .saturating_add(displaced);
+        } else {
+            self.defer_attr_gc(displaced);
+        }
+    }
+
     /// Close the distribution window: distribute everything it accumulated
     /// in one pass, then retire exact-export rejections for its withdrawals.
     /// A no-op when no window is open.
     pub(super) fn settle_distribution_window(&mut self) {
         let open = self.distribution_window_open();
         // Hold ingest permits through distribution and withdrawal retirement.
-        let _window = std::mem::take(&mut self.distribution_window);
+        let window = std::mem::take(&mut self.distribution_window);
         if !open {
             return;
         }
-        self.flush_pending_distribute();
+        self.flush_pending_distribute(window.attr_gc_displaced);
         let withdrawn = std::mem::take(&mut self.pending_exact_export_withdrawals);
         let retire_started = std::time::Instant::now();
         self.retire_exact_export_rejections(withdrawn);
@@ -11735,7 +11750,7 @@ impl RibManager {
     /// multi-chunk initial-load flood, or a run of already-queued small
     /// messages, into one outbound batch per peer, while `recompute_best`
     /// still runs per chunk so Loc-RIB and route events stay live mid-window.
-    fn flush_pending_distribute(&mut self) {
+    fn flush_pending_distribute(&mut self, attr_gc_displaced: usize) {
         if !self.unicast_distribution_pending() {
             return;
         }
@@ -11752,6 +11767,7 @@ impl RibManager {
             .and_then(|pending| pending.owe_pair_keys(&changed, &affected))
             .map(|pair| self.clean_pair_targets(pair, false));
         self.distribute_ingest_changes(&changed, &affected, outside.as_ref());
+        self.defer_attr_gc(attr_gc_displaced);
         self.metrics
             .observe_rib_actor_work(RibActorWorkUnit::DistributeFlush, started.elapsed());
     }
