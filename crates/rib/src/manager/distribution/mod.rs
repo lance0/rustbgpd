@@ -13833,17 +13833,22 @@ impl RibManager {
                     #[cfg(feature = "bench-internals")]
                     let bench_enumeration_started =
                         bench_per_client_best_resync.then(std::time::Instant::now);
-                    let group_resync_assembles =
-                        resync && member_of.is_some_and(|gid| self.group_ribs.contains_key(&gid));
+                    let resync_group = member_of
+                        .filter(|_| resync)
+                        .and_then(|gid| self.group_ribs.get(&gid));
+                    let group_resync_rows = resync_group.map(|group| group.table.len());
+                    let group_resync_assembles = group_resync_rows.is_some();
                     // Unicast has no whole-family drain: a receiver that
                     // owes it whole reads a row cursor, as keyed steps.
                     let mut effective_prefixes: Cow<'_, HashSet<Prefix>> = if resync {
                         let checkpoint = || self.replacement_checkpoint(false);
-                        let mut capacity = self.loc_rib.len();
-                        if let Some(gid) = member_of {
-                            if let Some(group) = self.group_ribs.get(&gid) {
-                                capacity += group.table.len() + group.tombstones.len();
-                            }
+                        // A grouped resync does not stage per prefix. Project the
+                        // two large tables onto the diagnostic keys instead of
+                        // copying both tables, then add the same residue below.
+                        let mut capacity = resync_group.map_or(self.loc_rib.len(), |group| {
+                            group.diagnostic_prefix_bound() + group.tombstones.len()
+                        });
+                        if member_of.is_some() {
                             capacity += self
                                 .pending_regroup_baseline
                                 .get(&peer)
@@ -13875,35 +13880,33 @@ impl RibManager {
                         self.replacement_checkpoint(true);
                         #[cfg(test)]
                         let row_observer = self.replacement_readiness_test_hook.as_ref();
-                        all.extend(
-                            self.loc_rib
-                                .iter()
-                                .inspect(|_| {
-                                    checkpoint();
-                                    #[cfg(test)]
-                                    crate::manager::tests::grouped_move_work::count(
-                                        "resync winner rows",
-                                        1,
-                                    );
-                                    #[cfg(test)]
-                                    if let Some(observer) = row_observer {
-                                        observer("resync_loc_rib_key");
-                                    }
-                                })
-                                .map(|r| r.prefix),
-                        );
-                        if let Some(gid) = member_of {
-                            // A grouped member's advertised state is the group
-                            // table (plus any pending withdraw residue); the
-                            // per-peer Adj-RIB-Out holds no unicast for it.
-                            if let Some(group) = self.group_ribs.get(&gid) {
-                                all.extend(
-                                    group
-                                        .table
-                                        .iter()
-                                        .inspect(|_| checkpoint())
-                                        .map(|r| r.prefix),
-                                );
+                        if let Some(group) = resync_group {
+                            all.extend(group.diagnostic_prefixes().filter(|prefix| {
+                                checkpoint();
+                                self.loc_rib.get(prefix).is_some()
+                                    || !group.table.lookup_prefix(prefix).path_ids.is_empty()
+                            }));
+                        } else {
+                            all.extend(
+                                self.loc_rib
+                                    .iter()
+                                    .inspect(|_| {
+                                        checkpoint();
+                                        #[cfg(test)]
+                                        crate::manager::tests::grouped_move_work::count(
+                                            "resync winner rows",
+                                            1,
+                                        );
+                                        #[cfg(test)]
+                                        if let Some(observer) = row_observer {
+                                            observer("resync_loc_rib_key");
+                                        }
+                                    })
+                                    .map(|r| r.prefix),
+                            );
+                        }
+                        if member_of.is_some() {
+                            if let Some(group) = resync_group {
                                 all.extend(
                                     group
                                         .tombstones
@@ -14625,6 +14628,7 @@ impl RibManager {
                         effective_rtc_keys.capacity(),
                     );
                     if effective_prefixes.is_empty()
+                        && group_resync_rows.is_none_or(|rows| rows == 0 && self.loc_rib.is_empty())
                         && !(group_resync_assembles
                             && self
                                 .pending_group_admitted
@@ -14735,8 +14739,9 @@ impl RibManager {
                         bench_per_client_best_resync.then(std::time::Instant::now);
                     let mut unicast = UnicastDistributionResult::default();
                     if member_of.is_none() || resync {
-                        unicast.announce.reserve(effective_prefixes.len());
-                        unicast.next_hop_override.reserve(effective_prefixes.len());
+                        let rows = group_resync_rows.unwrap_or(effective_prefixes.len());
+                        unicast.announce.reserve(rows);
+                        unicast.next_hop_override.reserve(rows);
                         unicast.withdraw.reserve(effective_prefixes.len());
                     }
                     self.replacement_checkpoint(true);
@@ -14816,7 +14821,14 @@ impl RibManager {
                                     &mut unicast.withdraw,
                                     &mut unicast.next_hop_override,
                                     &mut |force| {
-                                        self.replacement_checkpoint(force);
+                                        if force {
+                                            self.replacement_checkpoint(true);
+                                        } else {
+                                            self.replacement_checkpoint_at(
+                                                "group_resync_row",
+                                                false,
+                                            );
+                                        }
                                     },
                                 );
                                 // The admitted prefixes the enumeration skipped:

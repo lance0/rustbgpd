@@ -39,7 +39,7 @@ fn count_batch_rows(manager: &mut RibManager) -> Arc<AtomicUsize> {
     let rows = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&rows);
     manager.replacement_readiness_test_hook = Some(Arc::new(move |stage| {
-        if stage == "resync_loc_rib_key" {
+        if matches!(stage, "resync_loc_rib_key" | "group_resync_row") {
             counter.fetch_add(1, Ordering::Relaxed);
         }
     }));

@@ -22127,6 +22127,128 @@ fn overlap_prefix(index: u32) -> Ipv4Prefix {
     Ipv4Prefix::new(Ipv4Addr::from(0x0a01_0000 + index), 32)
 }
 
+#[test]
+fn grouped_force_restores_denials_and_otc_when_the_export_table_is_empty() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 45));
+    manager.handle_update(RibUpdate::SetPeerExportContext {
+        peer,
+        session_id: 0,
+        local_role: Some(rustbgpd_wire::BgpRole::Customer),
+    });
+    let denied = overlap_prefix(1);
+    let blocked = overlap_prefix(2);
+    let mut output = register_direct_peer_with_policy(&mut manager, peer, Some(deny_chain(denied)));
+    let mut otc = make_route_with_lp(blocked, OVERLAP_SOURCE, 100);
+    AttrSet::edit(&mut otc.attributes, |attrs| {
+        attrs.push(PathAttribute::OnlyToCustomer(64512));
+    });
+    churn_fixture_source(
+        &mut manager,
+        vec![make_route_with_lp(denied, OVERLAP_SOURCE, 100), otc],
+        vec![],
+    );
+    let group = manager.grouped_member_of(peer).unwrap();
+    assert!(manager.group_ribs[&group].table.is_empty());
+    while output.try_recv().map(delivered).is_ok() {}
+    manager.policy_filtered_routes.remove(&peer);
+    manager.peer_otc_blocked.remove(&peer);
+    manager.pending_otc_blocked.remove(&peer);
+
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_refresh_peer_outbound(peer, reply);
+    result.try_recv().unwrap().unwrap();
+    assert!(manager.policy_filtered_routes[&peer].contains_key(&Prefix::V4(denied)));
+    assert_eq!(
+        manager.peer_otc_blocked[&peer][&Prefix::V4(blocked)],
+        HashSet::from([0])
+    );
+    assert!(std::iter::from_fn(|| output.try_recv().ok()).all(|row| row.announce.is_empty()));
+}
+
+#[test]
+fn grouped_force_streams_ordered_denials_when_the_scope_ties() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 45));
+    let permitted = overlap_prefix(0);
+    let policy = PolicyChain::new(vec![Policy {
+        entries: (32..64)
+            .map(|i| deny_statement(overlap_prefix(i)))
+            .collect(),
+        default_action: PolicyAction::Permit,
+    }]);
+    let mut output = register_direct_peer_with_policy(&mut manager, peer, Some(policy));
+    let gid = manager.grouped_member_of(peer).unwrap();
+    manager
+        .group_ribs
+        .get_mut(&gid)
+        .unwrap()
+        .prepare_policy_first_group();
+    churn_fixture_source(
+        &mut manager,
+        (32..64)
+            .chain([0])
+            .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, 100))
+            .collect(),
+        vec![],
+    );
+    while output.try_recv().map(delivered).is_ok() {}
+    assert_eq!(manager.policy_filtered_routes[&peer].len(), 32);
+    let (reply, mut result) = oneshot::channel();
+    let ((), work) =
+        super::grouped_move_work::measured(|| manager.handle_refresh_peer_outbound(peer, reply));
+    result.try_recv().unwrap().unwrap();
+    let sent = output.try_recv().map(delivered).unwrap();
+    assert_eq!(sent.announce.len(), 1);
+    assert_eq!(sent.announce[0].prefix, Prefix::V4(permitted));
+    assert_eq!(manager.policy_filtered_routes[&peer].len(), 32);
+    assert_eq!(work.total("denial probes"), 0);
+    assert_eq!(work.total("history probes"), 0);
+}
+
+#[test]
+fn grouped_force_replays_the_table_without_enumerating_the_loc_rib() {
+    for rows in [8_u32, 32] {
+        let (ready, rx) = mpsc::channel(1);
+        let (mut manager, peers, mut feeds) =
+            direct_clean_transition_fixture(&community_chain(0xFDE8_2101), 1, 0, Some(rx), None);
+        let peer = peers[0];
+        let routes = (0..rows)
+            .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, 100))
+            .collect();
+        churn_fixture_source(&mut manager, routes, vec![]);
+        assert!(manager.grouped_member_of(peer).is_some());
+        while feeds[0].try_recv().map(delivered).is_ok() {}
+        // Exercise the missing-proof path: no admitted-key traversal can
+        // answer the queries that must be served during the table walk.
+        manager
+            .pending_group_admitted
+            .fail_next_allocation_for_test();
+        let (reply, mut result) = oneshot::channel();
+        let (answers, work) = super::grouped_move_work::measured(|| {
+            super::ingest_readiness::count_answered_readiness(&mut manager, ready, |manager| {
+                manager.handle_refresh_peer_outbound(peer, reply);
+            })
+        });
+        result.try_recv().unwrap().unwrap();
+        let sent = feeds[0].try_recv().map(delivered).unwrap();
+        assert_eq!(sent.announce.len(), rows as usize);
+        assert_eq!(
+            sent.announce
+                .iter()
+                .map(|row| row.prefix)
+                .collect::<HashSet<_>>(),
+            (0..rows).map(|i| Prefix::V4(overlap_prefix(i))).collect()
+        );
+        assert!(sent.unicast_withdrawals().next().is_none());
+        assert_eq!(work.total("resync table rows"), rows as usize);
+        assert_eq!(answers.get("group_resync_row"), Some(&(rows as usize)));
+        assert_eq!(work.total("resync winner rows"), 0);
+    }
+}
+
 // The EoR between two ordinary UPDATEs later in the test will remove this
 // source's stale sentinel, giving their FIFO order a visible wire consequence.
 fn seed_overlap_restart(manager: &mut RibManager, sentinel: Ipv4Prefix) {
