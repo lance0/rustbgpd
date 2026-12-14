@@ -1761,8 +1761,9 @@ running daemon, not the file on disk.
    with the verified v5 rewrite using the existing FIB configuration and
    runtime state directory before upgrading to one that requires v5.
    The v5 writer shipped in v0.29.0, but later releases could leave older
-   receipts untouched when routes stayed the same. After startup, check that
-   `fib-owned.json` in the configured `runtime_state_dir` has `"version": 5`.
+   receipts untouched when routes stayed the same. After startup, check the
+   version in the configured `runtime_state_dir` with `jq -e '.version == 5' fib-owned.json`.
+   This works with both indented and compact JSON.
    Resolve any write or verification error in the daemon log before continuing.
 
 ### Rollback

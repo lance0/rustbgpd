@@ -2621,7 +2621,7 @@ fn rewrite_legacy_owned_state(
         route.next_hop_ifindexes.resize(route.next_hops.len(), 0);
     }
     persisted.version = OWNED_STATE_VERSION;
-    let bytes = match serde_json::to_vec_pretty(persisted) {
+    let bytes = match serde_json::to_vec(persisted) {
         Ok(bytes) => bytes,
         Err(error) => {
             metrics.record_fib_owned_state_persist_failure();
@@ -2829,7 +2829,7 @@ fn write_owned_state_at(
             .collect(),
         transition_tables: table_signatures(&owned.transition_tables),
     };
-    let bytes = serde_json::to_vec_pretty(&persisted)
+    let bytes = serde_json::to_vec(&persisted)
         .map_err(|e| not_published(format!("serialize owned-state: {e}")))?;
     if directory.is_none()
         && let Some(parent) = path.parent()
