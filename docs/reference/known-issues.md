@@ -263,11 +263,13 @@ resolved.
   and this shape, not other client counts, table sizes, address families,
   hardware or versions.
 
-- **A burst of peers negotiating IPv4 unicast and FlowSpec can delay other
-  updates during initial replay, even with no FlowSpec routes.** With 32
-  joiners and 10,000 IPv4 routes, an unrelated UPDATE waited 99–107 ms
-  from admission to RIB application on `bdc880276`. Later measurements did
-  not probe the [shared replay for the remaining 31 peers](../perf/rib-pacing-waits-2026-12.md#unicast-and-flowspec-join).
+- **A burst of peers negotiating unicast and FlowSpec can delay other
+  updates during initial replay if the RIB holds FlowSpec rules.** With
+  no rules, eligible clients joining an existing single-best group now
+  [receive unicast in pages](rib-lifecycle.md). The earlier
+  [99–107 ms wait](../perf/rib-pacing-waits-2026-12.md#unicast-and-flowspec-join)
+  for an unrelated UPDATE on `bdc880276` was for 32 joiners, 10,000 IPv4
+  routes and no rules. It does not measure the paged path.
 
 - **Moving clients between export policies can delay other groups.** At
   32 sessions, eight movers and 12,288 IPv4 routes, the worst wire wait
