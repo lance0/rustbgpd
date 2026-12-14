@@ -52,6 +52,11 @@ impl GroupRibOut {
         if !self.source_control_passthrough {
             self.source_attrs.remove(&(prefix, 0));
         }
+        // Only a private founder seeded a count. Optional destinations
+        // retire even displaced index entries under their own budget.
+        if self.has_rs_members() {
+            self.set_rs_targets((prefix, 0), None);
+        }
         Some(source)
     }
 
@@ -70,6 +75,9 @@ impl GroupRibOut {
             self.retire_first_group_slot();
         }
         debug_assert!(self.source_counts.is_empty() && self.source_attrs.is_empty());
+        debug_assert!(
+            self.rs_tagged.is_empty() && self.rs_named.is_empty() && self.rs_all.is_empty()
+        );
         match &mut self.policy_filtered {
             PolicyRows::Ordered(map) => PolicyRows::retire_ordered(map, &mut budget, |denials| {
                 self.single_best_denials.retire_prefix(denials, &mut || {});
