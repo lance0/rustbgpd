@@ -81,7 +81,7 @@ pub(super) fn set_rib_prefixes(
 
 /// Publish local global and VPN `FlowSpec` counts without another table walk.
 pub(super) fn set_local_flowspec_prefixes(metrics: &BgpMetrics, rib: &crate::adj_rib_in::AdjRibIn) {
-    let [global, vpn] = rib.flowspec_family_lens_with_checkpoint(&mut || {});
+    let [global, vpn] = rib.flowspec_family_lens();
     let peer = LOCAL_PEER.to_string();
     set_rib_prefixes(metrics, &peer, FLOWSPEC_FAMILIES, global);
     set_rib_prefixes(metrics, &peer, VPN_FLOWSPEC_FAMILIES, vpn);

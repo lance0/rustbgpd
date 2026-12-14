@@ -402,7 +402,7 @@ impl RibManager {
                 &self.metrics,
                 &peer.label(),
                 crate::manager::helpers::FLOWSPEC_FAMILIES,
-                rib.flowspec_lens_with_checkpoint(&mut sweep),
+                rib.flowspec_lens(),
             );
             for llgr in [false, true] {
                 // From the LLGR phase only the LLGR-stale sweep applies.
@@ -3001,8 +3001,7 @@ impl RibManager {
         let readiness = self.replacement_readiness.clone();
         let mut inventory =
             || super::replacement_readiness_checkpoint_at(&readiness, "eorr_inventory", false);
-        let mut sweep =
-            || super::replacement_readiness_checkpoint_at(&readiness, "eorr_sweep", false);
+        let sweep = || super::replacement_readiness_checkpoint_at(&readiness, "eorr_sweep", false);
         let mut cleanup =
             || super::replacement_readiness_checkpoint_at(&readiness, "eorr_intern_cleanup", false);
 
@@ -3133,7 +3132,7 @@ impl RibManager {
                 &self.metrics,
                 &peer.label(),
                 crate::manager::helpers::FLOWSPEC_FAMILIES,
-                rib.flowspec_lens_with_checkpoint(&mut sweep),
+                rib.flowspec_lens(),
             );
             self.metrics
                 .set_rib_prefixes(&peer.label(), "l2vpn_evpn", gauge_val(rib.evpn_len()));

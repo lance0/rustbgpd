@@ -803,10 +803,7 @@ fn assert_flowspec_counts(manager: &RibManager, global: [usize; 2], vpn: [usize;
     let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
     let local = &manager.ribs[&LOCAL_PEER];
     assert_eq!(local.flowspec_lens(), global);
-    assert_eq!(
-        local.flowspec_family_lens_with_checkpoint(&mut || {}),
-        [global, vpn]
-    );
+    assert_eq!(local.flowspec_family_lens(), [global, vpn]);
     for lens in [
         manager.loc_rib.family_lens(),
         manager.adj_ribs_out[&peer].family_lens(),
