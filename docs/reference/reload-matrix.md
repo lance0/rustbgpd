@@ -363,6 +363,9 @@ through rollback, its retained routes keep their original expiry time.
 With Enhanced Route Refresh, each affected family needs a refresh window
 opened under the new chain. The window closes at End-of-RIB-Refresh or when
 the five-minute timeout sweeps routes the peer did not resend.
+If a Graceful Restart peer never sends End-of-RIB, the replay window
+cannot open. After either a commit or a rollback, the next disconnect
+withdraws its routes; that replay requirement ends with the connection.
 
 Basic Route Refresh has no end marker. For each affected family, rustbgpd
 waits five minutes from the time it writes the refresh request to the peer.

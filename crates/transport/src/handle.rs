@@ -1822,6 +1822,10 @@ impl RetainedConnectionState {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         // An intermediate install on an already bound connection cannot
         // turn exposure to the candidate into proof of continuous downtime.
+        // With no claim, the retention predates this change only because a
+        // peer has at most one uncommitted import change per operation. Hot
+        // updates carry the same chain; a transaction or group edit installs
+        // it once. A pending confirmation blocks reloads and new transactions.
         if !matches!(current.claim, ImportClaim::Bound { .. }) && current.retained.is_some() {
             current.claim = ImportClaim::Bound {
                 predates_change: true,

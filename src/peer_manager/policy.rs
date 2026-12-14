@@ -2382,10 +2382,9 @@ impl PeerManager {
         settled
     }
 
-    /// Drop claims collected by a config transaction that is being restored:
-    /// its restore already cleared the actors' claims, and the transaction
-    /// never reached its commit point. Outstanding claims from earlier
-    /// committed transactions stay owed.
+    /// The transaction never committed. Drop its forward claims here; the
+    /// actors settle the restore separately, including any replay still due.
+    /// Outstanding claims from earlier committed transactions stay owed.
     pub(super) fn discard_pending_import_retention(&mut self) {
         self.pending_import_retention.clear();
     }
