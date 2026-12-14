@@ -1016,7 +1016,7 @@ impl crate::dataplane::NexthopOps for LinuxDataplane {
         mac: rustbgpd_evpn::MacAddress,
         vlan: Option<u16>,
         nh_id: Option<u32>,
-    ) -> Result<(), DataplaneError> {
+    ) -> Result<crate::FdbApplyOutcome, DataplaneError> {
         let cache = link_cache_snapshot(&self.link_cache).await;
         fdb_nhg::apply_remove_fdb_nhg_row(&mut self.fdb_request, &cache, vni, mac, vlan, nh_id)
             .await

@@ -2341,7 +2341,7 @@ impl NexthopOps for InMemoryDataplane {
         mac: MacAddress,
         vlan: Option<u16>,
         nh_id: Option<u32>,
-    ) -> Result<(), DataplaneError> {
+    ) -> Result<crate::FdbApplyOutcome, DataplaneError> {
         if let Some(wait) = self.silent_removal(vni) {
             return Err(wait.await);
         }
@@ -2354,7 +2354,7 @@ impl NexthopOps for InMemoryDataplane {
                 if (*v, *m, *l) == (vni, mac, vlan))
         });
         if !lands {
-            return reply;
+            return reply.map(|()| crate::FdbApplyOutcome::Applied);
         }
         if state.remote_fdb_lookup_missing_vnis.contains(&vni) {
             return Err(DataplaneError::LinkNotFound {
@@ -2366,12 +2366,12 @@ impl NexthopOps for InMemoryDataplane {
             .find_fdb_in_vlan(vni, mac, vlan)
             .is_some_and(|row| row.differs_from_nexthop(nh_id))
         {
-            return reply;
+            return reply.map(|()| crate::FdbApplyOutcome::Preserved);
         }
         // Idempotent — slice 3b coordinator may issue this on
         // already-removed rows during stale cleanup.
         state.kernel.remove_fdb_in_vlan(vni, mac, vlan);
-        reply
+        reply.map(|()| crate::FdbApplyOutcome::Applied)
     }
 
     async fn install_l3_fdb_nhg_row(

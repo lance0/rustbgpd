@@ -688,7 +688,7 @@ pub enum KernelEvent {
     LocalMacObservation(rustbgpd_evpn::LocalMacObservation),
 }
 
-/// Outcome of programming a single-destination remote MAC.
+/// Outcome of programming a remote MAC or Router MAC.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum FdbApplyOutcome {
     /// The operation succeeded or the withdrawn row was already absent.
@@ -1052,16 +1052,16 @@ pub trait NexthopOps: Send {
     ) -> impl Future<Output = Result<(), DataplaneError>> + Send;
 
     /// Remove the bridge FDB row for `(vni, mac)` if it uses `nh_id`
-    /// (`None`: a plain row). Idempotent: a missing row, or one that uses
-    /// another nexthop and therefore isn't the caller's, is left as it is
-    /// and reported as `Ok`.
+    /// (`None`: a plain row). A missing row counts as removed. Report a
+    /// different nexthop as [`FdbApplyOutcome::Preserved`] so a conversion
+    /// cannot overwrite the row the delete spared.
     fn remove_fdb_nhg_row(
         &mut self,
         vni: EvpnInstanceId,
         mac: MacAddress,
         vlan: Option<u16>,
         nh_id: Option<u32>,
-    ) -> impl Future<Output = Result<(), DataplaneError>> + Send;
+    ) -> impl Future<Output = Result<FdbApplyOutcome, DataplaneError>> + Send;
 
     /// Install an L3VXLAN FDB row for `router_mac` that points at an
     /// L3 FDB nexthop group via `NDA_NH_ID`. Unlike the L2 helper,

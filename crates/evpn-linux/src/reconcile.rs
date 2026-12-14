@@ -4708,7 +4708,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         key: crate::group_state::L3NhgKey,
         cache: &mut L3FdbLookupCache,
         nh_id: u32,
-    ) -> Result<(), crate::error::DataplaneError> {
+    ) -> Result<crate::FdbApplyOutcome, DataplaneError> {
         if self
             .state
             .l3_groups
@@ -4719,7 +4719,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 "refusing to reap referenced L3 FDB-NHG group {key:?}"
             )));
         }
-        remove_matching_l3_fdb(
+        let outcome = remove_matching_l3_fdb(
             &mut self.dataplane,
             cache,
             key.vrf_id,
@@ -4730,7 +4730,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         .await?;
 
         self.release_adopted_l3_fdb_nhg(key, nh_id);
-        Ok(())
+        Ok(outcome)
     }
 
     /// ADR-0059 slice 3.5 PR 2 — steady-state drift recovery.
@@ -6792,11 +6792,14 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
                 .await
             {
-                Ok(()) => tracing::info!(
+                Ok(crate::FdbApplyOutcome::Applied) => tracing::info!(
                     ?vni,
                     %mac,
                     "drift: removed stale tagged FDB row left over from prior daemon"
                 ),
+                Ok(crate::FdbApplyOutcome::Preserved) => {
+                    self.state.surrender_pair((vni, vlan, mac));
+                }
                 // No ownership hangs on this row, so there is nothing to
                 // settle: the next drift pass reads the kernel again.
                 Err(e) if e.stops_fdb_pass() => {
@@ -7271,9 +7274,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 }
             };
             match res {
-                Ok(()) => {
+                Ok(outcome) => {
                     self.state.adopted_l3_fdb.remove(&(ifindex, router_mac));
                     released_nhg |= matches!(target, AdoptedL3VxlanFdbTarget::NexthopGroup { .. });
+                    if outcome == crate::FdbApplyOutcome::Preserved {
+                        continue;
+                    }
                     self.state.l3_adoption_since_report.l3vxlan_fdb_reaped += 1;
                     tracing::info!(
                         vrf_id = vrf_id.as_u32(),
@@ -12015,11 +12021,26 @@ where
     // dst-shaped row at this MAC and rejects in-place dst→nhid
     // conversion with -EOPNOTSUPP, so delete it now — immediately
     // before the nhid install, so the forwarding gap is bounded by
-    // one netlink round-trip for this one MAC. A row that vanished or
-    // moved to a nexthop since the snapshot is harmless: the delete
-    // skips it and the install replaces it.
+    // one netlink round-trip for this one MAC.
     let cleared = if convert_from_dst {
-        dataplane.remove_fdb_nhg_row(vni, mac, vlan, None).await
+        match dataplane.remove_fdb_nhg_row(vni, mac, vlan, None).await {
+            // A dump can miss the SELF leg of a group we still own. If
+            // the live row is already group-shaped, this is the usual
+            // in-place drift repair, not a conversion from a plain MAC.
+            Ok(crate::FdbApplyOutcome::Preserved)
+                if !matches!(
+                    state.owned.get(vni, mac).map(|entry| &entry.kind),
+                    Some(OwnedEntryKind::FdbNhg { .. })
+                ) =>
+            {
+                state.surrender_pair((vni, vlan, mac));
+                state.owned.record_withdrawn(vni, mac);
+                state.repaired_self.remove(&(vni, vlan, mac));
+                Err(DataplaneError::LocalMacConflict { vni, mac })
+            }
+            Ok(_) => Ok(()),
+            Err(error) => Err(error),
+        }
     } else {
         Ok(())
     };
@@ -12195,6 +12216,7 @@ where
             dataplane
                 .apply_remote_self(vni, mac, vlan, Some(SelfTarget::Group(nh_id)), None)
                 .await
+                .map(|()| crate::FdbApplyOutcome::Applied)
         } else {
             dataplane
                 .remove_fdb_nhg_row(vni, mac, vlan, Some(nh_id))
@@ -12205,8 +12227,10 @@ where
         // the row is still there: the drift check removes it once the device
         // is back, and until then the nexthop cleanup finds the reference and
         // keeps the group.
-        if !matches!(removed, Err(DataplaneError::LinkNotFound { .. })) {
-            removed?;
+        match removed {
+            Ok(crate::FdbApplyOutcome::Preserved) => state.surrender_pair((vni, vlan, mac)),
+            Ok(crate::FdbApplyOutcome::Applied) | Err(DataplaneError::LinkNotFound { .. }) => {}
+            Err(error) => return Err(error),
         }
     }
     release_fdb_nhg_group_refs(state, vni, mac, group_key);
@@ -13013,6 +13037,7 @@ async fn apply_l3_scalar<D: Dataplane + crate::dataplane::NexthopOps>(
         AdoptedL3VxlanFdbTarget::SingleDst { dst: Some(dst) },
     )
     .await
+    .map(|_| ())
 }
 
 /// All callers require an exact match in the current census. Narrow the
@@ -13025,14 +13050,14 @@ async fn remove_matching_l3_fdb<D: Dataplane + crate::dataplane::NexthopOps>(
     ifindex: u32,
     router_mac: MacAddress,
     expected: AdoptedL3VxlanFdbTarget,
-) -> Result<(), DataplaneError> {
+) -> Result<crate::FdbApplyOutcome, DataplaneError> {
     use crate::dataplane::L3VxlanFdbLookup;
     let key = (ifindex, router_mac);
     let checked = match cache.read(dataplane, vrf_id, ifindex, router_mac).await {
         Ok(found) if found != L3VxlanFdbLookup::Owned(expected) => {
             cache.by_key.insert(key, found);
             tracing::debug!(?found, ?expected, %router_mac, "Router MAC changed before deletion; keeping kernel row");
-            return Ok(());
+            return Ok(crate::FdbApplyOutcome::Preserved);
         }
         Ok(_) => true,
         Err(error) if error.is_unsupported_read() => false,
@@ -13058,7 +13083,7 @@ async fn remove_matching_l3_fdb<D: Dataplane + crate::dataplane::NexthopOps>(
         // The census fallback must not authorize a subsequent install.
         cache.by_key.remove(&key);
     }
-    Ok(())
+    Ok(crate::FdbApplyOutcome::Applied)
 }
 
 fn managed_op_key(op: &DataplaneOp) -> Option<ManagedNetdevOpKey> {

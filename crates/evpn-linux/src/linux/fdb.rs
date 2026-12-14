@@ -3349,7 +3349,7 @@ mod tests {
             mac: MacAddress,
             vlan: Option<u16>,
             nh_id: Option<u32>,
-        ) -> Result<(), DataplaneError> {
+        ) -> Result<crate::FdbApplyOutcome, DataplaneError> {
             let mut req = self.make_request();
             crate::linux::fdb_nhg::apply_remove_fdb_nhg_row(
                 &mut req,

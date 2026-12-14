@@ -811,6 +811,36 @@ async fn a_withdrawn_full_pair_leaves_a_marked_replacement_in_place() {
     h.shutdown().await;
 }
 
+/// A normal group pair is removed through the nexthop coordinator, not
+/// the scalar delete. Both the next plan and a later announcement must
+/// respect the guarded delete's decision.
+#[tokio::test(start_paused = true)]
+async fn preserved_group_replacement_survives_conversion_and_readvertisement() {
+    for convert in [false, true] {
+        let mut h = harness(&[]);
+        want(&mut h, 1, grouped()).await;
+        let old = rows(&h).remove(0);
+        assert_eq!(old.nh_id, Some(group_id(&h)));
+        assert!(!old.is_repaired_self());
+        let theirs = extern_learn_row(mac(1), "10.0.0.9");
+        h.handle.pre_load_fdb(vni(100), theirs.clone());
+        if convert {
+            // Plan the group-to-scalar pair before the replacement arrives.
+            h.handle.edit_next_dump(move |dump| {
+                dump.insert_fdb(vni(100), old);
+            });
+        }
+        want(&mut h, 2, if convert { single() } else { None }).await;
+        assert_eq!(rows(&h), std::slice::from_ref(&theirs), "convert={convert}");
+        want(&mut h, 3, single()).await;
+        assert_eq!(rows(&h), [theirs], "reannouncement, convert={convert}");
+        h.handle.force_remove_fdb(vni(100), None, mac(1));
+        want(&mut h, 4, grouped()).await;
+        assert_eq!(rows(&h)[0].nh_id, Some(group_id(&h)));
+        h.shutdown().await;
+    }
+}
+
 /// A target that cannot resolve proves nothing. A fixed-VNI VXLAN detached
 /// from its bridge keeps its SELF row, so the surrender record must outlive
 /// the failed read and keep the replacement from being overwritten after the
