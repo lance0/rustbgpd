@@ -11503,6 +11503,78 @@ async fn l3_withdrawal_spares_a_replacement_vtep_or_group() {
     h.shutdown().await;
 }
 
+#[derive(Clone, Copy, Debug)]
+enum RouterMacCleanup {
+    Withdrawal,
+    Drain,
+    Reap,
+}
+
+async fn check_router_mac_cleanup(cleanup: RouterMacCleanup) {
+    let mac = l3_router_mac();
+    for errno in [libc::EOPNOTSUPP, libc::EINVAL, libc::EIO] {
+        for replaced in [true, false] {
+            let mut h = spawn_l3_harness();
+            let handle = h.handle.clone();
+            let prefixes = if matches!(cleanup, RouterMacCleanup::Reap) {
+                handle.pre_load_l3_vxlan_fdb(L3_IFINDEX, mac, ipa("10.0.0.2"), true);
+                RemoteIpPrefixTable::new()
+            } else {
+                l3_single_prefix(mac, "10.0.0.2")
+            };
+            h.intent_tx
+                .send(l3_intent(1, l3_ip_vrfs(), prefixes))
+                .unwrap();
+            let initial = wait_for_generation(&mut h, 1).await;
+            if matches!(cleanup, RouterMacCleanup::Reap) {
+                assert_eq!(initial.l3_adoption_counters.l3vxlan_fdb_adopted, 1);
+            }
+            assert!(handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, mac));
+            if replaced {
+                // Same marker, different destination: the census alone vetoes deletion.
+                handle.pre_load_l3_vxlan_fdb(L3_IFINDEX, mac, ipa("10.0.0.99"), true);
+            }
+            let before = handle.l3_vxlan_fdb();
+            let lookups = handle.l3_fdb_lookup_calls();
+            handle.set_l3_fdb_lookup_failing_mac(Some((mac, Some(errno))));
+            if matches!(cleanup, RouterMacCleanup::Drain) {
+                h.shutdown().await;
+            } else {
+                if matches!(cleanup, RouterMacCleanup::Reap) {
+                    tokio::time::advance(Duration::from_secs(501)).await;
+                }
+                h.intent_tx
+                    .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+                    .unwrap();
+                wait_for_generation(&mut h, 2).await;
+                h.crash(); // Do not let a subsequent shutdown drain mask a failed withdrawal.
+            }
+            let case = format!("{cleanup:?}, errno={errno}, replaced={replaced}");
+            if replaced || errno == libc::EIO {
+                assert_eq!(handle.l3_vxlan_fdb(), before, "{case}");
+            } else {
+                assert!(!handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, mac), "{case}");
+            }
+            assert_eq!(handle.l3_fdb_lookup_calls() > lookups, !replaced, "{case}");
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_unsupported_lookup_withdrawal() {
+    check_router_mac_cleanup(RouterMacCleanup::Withdrawal).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_unsupported_lookup_drain() {
+    check_router_mac_cleanup(RouterMacCleanup::Drain).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_unsupported_lookup_reap() {
+    check_router_mac_cleanup(RouterMacCleanup::Reap).await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn l3_withdrawal_rechecks_the_moved_router_mac_and_retries_a_failed_read() {
     for group in [false, true] {

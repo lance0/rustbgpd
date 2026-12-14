@@ -12971,9 +12971,9 @@ async fn apply_l3_scalar<D: Dataplane + crate::dataplane::NexthopOps>(
     .await
 }
 
-/// The census establishes the device identity, not that the row is still
-/// ours. Never use the pass's write cache here. A different target retires
-/// only our receipt; a failed read leaves the delete pending for retry.
+/// All callers require an exact match in the current census. Narrow the
+/// race with another writer by reading again, bypassing the write cache.
+/// Only kernels that reject the lookup rely on the census alone.
 async fn remove_matching_l3_fdb<D: Dataplane + crate::dataplane::NexthopOps>(
     dataplane: &mut D,
     cache: &mut L3FdbLookupCache,
@@ -12983,12 +12983,17 @@ async fn remove_matching_l3_fdb<D: Dataplane + crate::dataplane::NexthopOps>(
     expected: AdoptedL3VxlanFdbTarget,
 ) -> Result<(), DataplaneError> {
     use crate::dataplane::L3VxlanFdbLookup;
-    let found = cache.read(dataplane, vrf_id, ifindex, router_mac).await?;
-    if found != L3VxlanFdbLookup::Owned(expected) {
-        cache.by_key.insert((ifindex, router_mac), found);
-        tracing::debug!(?found, ?expected, %router_mac, "Router MAC changed before deletion; keeping kernel row");
-        return Ok(());
-    }
+    let key = (ifindex, router_mac);
+    let checked = match cache.read(dataplane, vrf_id, ifindex, router_mac).await {
+        Ok(found) if found != L3VxlanFdbLookup::Owned(expected) => {
+            cache.by_key.insert(key, found);
+            tracing::debug!(?found, ?expected, %router_mac, "Router MAC changed before deletion; keeping kernel row");
+            return Ok(());
+        }
+        Ok(_) => true,
+        Err(error) if error.is_unsupported_read() => false,
+        Err(error) => return Err(error),
+    };
     match expected {
         AdoptedL3VxlanFdbTarget::SingleDst { .. } => {
             dataplane
@@ -13003,9 +13008,12 @@ async fn remove_matching_l3_fdb<D: Dataplane + crate::dataplane::NexthopOps>(
             dataplane.remove_l3_fdb_nhg_row(ifindex, router_mac).await
         }
     }?;
-    cache
-        .by_key
-        .insert((ifindex, router_mac), L3VxlanFdbLookup::Absent);
+    if checked {
+        cache.by_key.insert(key, L3VxlanFdbLookup::Absent);
+    } else {
+        // The census fallback must not authorize a subsequent install.
+        cache.by_key.remove(&key);
+    }
     Ok(())
 }
 

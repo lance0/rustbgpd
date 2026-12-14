@@ -75,9 +75,13 @@ dump or a failed lookup is not enough. On kernels without single-entry reads
 or restart rustbgpd. The daemon keeps no record of takeovers across restarts:
 it can adopt marked leftovers again.
 
-While a Router MAC is wanted, rustbgpd still repairs drift. On withdrawal it
-checks the entry again and leaves a different VTEP or nexthop group alone.
-Another writer can still replace the entry between the check and the delete.
+While a Router MAC is wanted, rustbgpd still repairs drift. On withdrawal,
+shutdown or startup cleanup, it leaves a different VTEP or nexthop group
+alone. It checks the entry again just before deletion, but another writer
+can still replace it between the check and the delete. On kernels without
+single-entry reads (including those before 4.20), only the full table read
+protects the delete, so that window is longer. New VXLAN Router MAC installs
+still require the single-entry lookup introduced in Linux 5.0.
 After a lost IP-VRF write reply, startup adoption requires the observed route,
 neighbor or Router MAC to match the attempted write.
 
