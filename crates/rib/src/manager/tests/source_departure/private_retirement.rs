@@ -366,29 +366,12 @@ async fn client_teardown_charges_the_last_groups_withdrawals_during_a_hold() {
 }
 
 #[test]
-fn client_teardown_counts_one_fallback_for_a_last_per_client_best_member() {
-    let mut manager = RibManager::new(
-        mpsc::channel(1).1,
-        dummy_query_rx(),
-        None,
-        None,
-        BgpMetrics::new(),
-    );
-    let (out, _rx) = mpsc::channel(8);
-    let mut up = test_peer_up(member(0), 1, out);
-    let RibUpdate::PeerUp {
-        per_client_best,
-        peer_asn,
-        ..
-    } = &mut up
-    else {
-        unreachable!()
-    };
-    *per_client_best = true;
-    *peer_asn = 65_001;
-    manager.handle_update(up);
-    let gid = manager.grouped_member_of(member(0)).unwrap();
-    manager.handle_update(down_member(0, 1));
+fn client_teardown_counts_one_fallback_for_a_last_shared_evpn_member() {
+    let (mut manager, peer, gid, _writer) = super::super::evpn_group_storage::fixture();
+    manager.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 7,
+    });
     assert!(!manager.group_ribs.contains_key(&gid));
     assert_paced_fallbacks(
         &manager.metrics,

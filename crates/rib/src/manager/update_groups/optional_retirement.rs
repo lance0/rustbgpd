@@ -1,4 +1,4 @@
-//! Retire a memberless unicast destination before reusing its slot.
+//! Retire a discarded destination or a table whose last member left.
 
 use crate::adj_rib_out::BucketCursor;
 
@@ -224,8 +224,6 @@ pub(in crate::manager) struct OptionalGroupRetirement {
     pcb: Option<Box<PcbRetirement>>,
 }
 
-// Only a fresh per-client-best destination whose entire cohort failed to
-// reserve can enter here. No member has seen its lanes or fallback lists.
 #[derive(Default)]
 struct PcbRetirement {
     commit: super::FirstPcbCommit,
@@ -243,7 +241,7 @@ impl OptionalGroupRetirement {
         rejected: Option<Box<RejectedBatchedInventory>>,
     ) -> Self {
         debug_assert!(group.members.is_empty());
-        debug_assert!(!group.stages_vpn() && !group.owns_evpn_routes());
+        debug_assert!(!group.owns_evpn_routes());
         debug_assert!(
             !group.per_client_best || (rejected.is_none() && group.otc_blocked.is_empty())
         );
@@ -269,11 +267,37 @@ impl OptionalGroupRetirement {
 
     pub(in crate::manager) fn visible_entries(&self) -> usize {
         self.group.table.len()
+            + self.group.table.vpn_len()
+            + self.group.vpn_policy_denied.len()
             + self.group.policy_filtered.len()
             + match &self.group.otc_blocked {
                 OtcBlocked::Ordinary(map) => map.len(),
                 OtcBlocked::Optional(map) => map.len(),
             }
+    }
+
+    fn retire_vpn(&mut self, budget: &mut usize, checkpoint: &mut impl FnMut()) -> bool {
+        let group = &mut self.group;
+        // Finish each map before reusing the cursor for unicast denials.
+        let cursor = &mut self.denials;
+        if group.table.vpn_len() != 0 {
+            while let Some((key, peer)) = group.table.retire_group_vpn_row(cursor, budget) {
+                group.dec_source_slot(peer, GroupRibOut::vpn_count_slot(&key));
+                group.vpn_source_attrs.remove(&key);
+                checkpoint();
+            }
+            if group.table.vpn_len() != 0 {
+                return false;
+            }
+            *cursor = BucketCursor::default();
+        }
+        if !group.vpn_policy_denied.is_empty() {
+            if !cursor.drain(&mut group.vpn_policy_denied, budget, |_| checkpoint()) {
+                return false;
+            }
+            *cursor = BucketCursor::default();
+        }
+        group.table.retire_group_vpn_log(budget)
     }
 
     /// Share the caller's budget with detached inventory and its change logs.
@@ -288,7 +312,27 @@ impl OptionalGroupRetirement {
         budget: &mut usize,
         checkpoint: &mut impl FnMut(),
     ) -> bool {
+        if self.group.stages_vpn() && !self.retire_vpn(budget, checkpoint) {
+            return false;
+        }
+        if self.pcb.is_some() && !self.retire_control_index(budget, checkpoint) {
+            return false;
+        }
         if let Some(pcb) = &mut self.pcb {
+            // OTC diagnostics can own fallback lists with no winning slot.
+            if crate::manager::distribution::otc_role_blocks(self.group.local_role)
+                && let PolicyRows::Sharded(map) = &mut self.group.rs_fallback
+            {
+                while pcb.commit.retire(budget)
+                    && let Some((_, list)) = self.otc.next(map, budget)
+                {
+                    pcb.commit.displaced = Some(list);
+                    checkpoint();
+                }
+                if !map.is_empty() {
+                    return false;
+                }
+            }
             if !self.group.retire_first_pcb_page(&mut pcb.commit, budget) {
                 return false;
             }
@@ -298,7 +342,7 @@ impl OptionalGroupRetirement {
             // Unlike a single-best denial, one denied prefix can have
             // many paths. Charge those against the same page as winners.
             let PolicyRows::Sharded(map) = &mut self.group.policy_filtered else {
-                unreachable!("cold per-client-best build uses ordinary denial storage");
+                unreachable!("per-client-best uses ordinary denial storage");
             };
             loop {
                 if !crate::adj_rib_out::retire_owned_iter(&mut pcb.paths, budget, &mut || {}) {

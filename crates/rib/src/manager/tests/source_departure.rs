@@ -2,6 +2,7 @@
 
 mod client_teardown_pages;
 mod eligibility;
+mod last_group;
 mod limited_pages;
 mod private_retirement;
 mod private_retirement_work;

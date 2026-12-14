@@ -1212,10 +1212,10 @@ the departure.
 
 Both ordinary teardown and entry into graceful restart detach the receiver's
 private advertised routes, pending regroup baseline, OTC records and exact
-export rejections. If the receiver was the last member of a single-best unicast
-group, the same job frees the shared table, including its OTC records.
-Per-client-best tables and groups staging VPN or EVPN routes still retire in one
-turn, as does output replaced during collision or failover.
+export rejections. When the last member leaves, the same job frees the
+group's unicast and VPN tables, including per-client best paths, fallback
+paths and OTC records. Reflectors keep EVPN output private. Output replaced
+during collision or failover still retires in one turn.
 
 Detached rows become inaccessible immediately. Terminal teardown also frees
 export-policy denial history. A restart that retains a family keeps that

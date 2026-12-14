@@ -5469,7 +5469,7 @@ impl RibManager {
                     .is_some_and(|g| g.members.len() == 1);
             if self.leave_group_keeping_table(gid, peer, last) {
                 if let Some(tables) = private
-                    && self.group_ribs[&gid].single_best_unicast()
+                    && !self.group_ribs[&gid].owns_evpn_routes()
                 {
                     let group = self.group_ribs.remove(&gid).expect("memberless group");
                     let ledger = self
