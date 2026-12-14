@@ -18,14 +18,15 @@
 //!
 //! Lifetime: the owner decides. A synchronous fanout, refresh or dump may
 //! keep it for one pass; a paged build keeps it across actor turns.
-//! `FirstGroupBuild` bounds it through `page_memo` at one page of sources or
-//! two pages of outcomes, resetting it between pages. Destination
-//! prestaging and the clean-transition staging walk keep one until that walk
-//! completes or is cancelled, so its size follows the source set they scan;
-//! a cancelled prestage retires it page by page. Source-attribute identity
-//! is the `Arc` pointer, and each entry pins a clone of the source `Arc` so
-//! the pointer cannot be reused and a saved result cannot follow a source
-//! that changes underneath it.
+//! `FirstGroupBuild` resets it between pages through `page_memo` once it holds
+//! more than one page of sources or two pages of outcomes. The check runs
+//! before the next page is staged, so it can peak at two pages of sources or
+//! three pages of outcomes. Destination prestaging and the clean-transition
+//! staging walk keep one until that walk completes or is cancelled, so its size
+//! follows the source set they scan; a cancelled prestage retires it page by
+//! page. Source-attribute identity is the `Arc` pointer, and each entry pins a
+//! clone of the source `Arc` so the pointer cannot be reused and a saved result
+//! cannot follow a source that changes underneath it.
 
 use std::sync::Arc;
 
