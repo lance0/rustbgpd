@@ -102,10 +102,12 @@ fn published_shape(rows: usize, dual: bool) -> Published {
     manager.handle_update(test_routes_received(peer_v4(SOURCE), table));
     drain_route_chunks(&mut manager);
     let mut founder = rs_client(&mut manager, 200, 1 << 14);
+    settle(&mut manager);
     assert!(manager.grouped_member_of(receiver(200)).is_some());
     while founder.try_recv().is_ok() {}
     let mut dual_founder = dual.then(|| client(&mut manager, 201, 1 << 14, Some(RS_ASN), &DUAL));
     if let Some(rx) = &mut dual_founder {
+        settle(&mut manager);
         assert!(manager.grouped_member_of(receiver(201)).is_some());
         while rx.try_recv().is_ok() {}
     }
@@ -1481,9 +1483,8 @@ fn assert_waiting(
 // Every paced replay shape waits for a slot past the replay cap: a plain
 // single-best member and an RS-control member joining the published group,
 // and a per-client-best member and a dual-stack RS-control member founding
-// their own. The per-client-best build publishes while its founder waits;
-// the RS-control founder waits first and builds its group in one turn when
-// a slot frees. Either founder then pages its table, and the second client
+// their own. Both builds publish while their founders wait. Either
+// founder then pages its table, and the second client
 // of each shape joins whichever group the first is in.
 #[test]
 fn every_paced_shape_waits_for_a_replay_slot() {
@@ -1511,6 +1512,13 @@ fn every_paced_shape_waits_for_a_replay_slot() {
             manager.advance_pending_initial_registration();
         }
         assert_waiting(&mut manager, &mut joiners);
+        if founds {
+            let gid = manager
+                .pending_replay_rows(receiver(100))
+                .1
+                .expect("published");
+            assert!(!manager.group_ribs[&gid].has_rs_members());
+        }
 
         release(&mut manager, &mut parked);
         let markers = families.len();
@@ -1539,6 +1547,41 @@ fn every_paced_shape_waits_for_a_replay_slot() {
             "{shape}"
         );
     }
+}
+
+#[test]
+fn published_control_founder_tracks_changes_while_all_replay_slots_are_taken() {
+    let Published {
+        mut manager,
+        tx: _tx,
+        ..
+    } = published();
+    let mut parked = fill_replay_slots(&mut manager);
+    let mut joiners = [(100, client(&mut manager, 100, 1 << 13, Some(RS_ASN), &DUAL))];
+    assert_waiting(&mut manager, &mut joiners);
+    let gid = manager.pending_replay_rows(receiver(100)).1.unwrap();
+    // The published group has no members yet. Add a suppression targeting
+    // a different ASN, so the waiting member still receives every row.
+    let mut changed = route(prefixes(7)[0], SOURCE, 110);
+    crate::attr_set::AttrSet::edit(&mut changed.attributes, |attrs| {
+        attrs.push(rustbgpd_wire::PathAttribute::Communities(vec![64_601]));
+    });
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), vec![changed]));
+    drain_route_chunks(&mut manager);
+    let indexed = || {
+        crate::manager::slice_timing::group_work()
+            .get("pcb_rs_index_keys")
+            .copied()
+            .unwrap_or(0)
+    };
+    let before = indexed();
+    release(&mut manager, &mut parked);
+    let (_, paced) = advance_until_complete(&mut manager, &mut joiners, ROWS, 2);
+    assert_eq!(paced, [true]);
+    assert_eq!(indexed() - before, 0, "join re-indexed the published table");
+    let group = &manager.group_ribs[&gid];
+    assert_eq!(group.rs_index_rows().len(), 1);
+    assert_eq!(group.rs_index_rows(), group.fresh_rs_index_rows());
 }
 
 // A leader that cannot page its own table (its policy build fell back)

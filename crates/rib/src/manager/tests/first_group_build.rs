@@ -1237,6 +1237,80 @@ fn refuse_policy_clear(manager: &mut RibManager, peer: PeerId) {
 }
 
 #[test]
+fn policy_writer_does_not_publish_the_control_founders_membership() {
+    let (mut manager, tx, inventory) = fixture(2048);
+    let peer = receiver(100);
+    manager.handle_update(RibUpdate::SetPeerRsControl {
+        peer,
+        session_id: 1,
+        rs_control_asn: Some(64512),
+    });
+    let (mut manager, _tx, _outputs) =
+        cold_build_with_policy_members_on((manager, tx, inventory), 1);
+    refuse_policy_clear(&mut manager, receiver(1));
+    let gid = manager.pending_replay_rows(peer).1.expect("kept table");
+    assert!(!manager.group_ribs[&gid].has_rs_members());
+    finish(&mut manager);
+    assert_eq!(manager.grouped_member_of(peer), Some(gid));
+    assert!(manager.group_ribs[&gid].rs_member_installed_for_test(peer));
+}
+
+#[test]
+fn prepare_taking_over_a_control_founder_keeps_its_dense_index() {
+    let (mut manager, tx, inventory) = fixture(2048);
+    // The waiting founder is not registered yet. The source's existing
+    // control member makes the inventory walk request a control index.
+    manager.handle_update(RibUpdate::SetPeerRsControl {
+        peer: receiver(1),
+        session_id: 1,
+        rs_control_asn: Some(64512),
+    });
+    let rows = inventory
+        .keys()
+        .map(|&p| {
+            let mut row = route(p, SOURCE, 100);
+            crate::attr_set::AttrSet::edit(&mut row.attributes, |attrs| {
+                attrs.push(rustbgpd_wire::PathAttribute::Communities(vec![64_601]));
+            });
+            row
+        })
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), rows));
+    drain_route_chunks(&mut manager);
+    let peer = receiver(100);
+    manager.handle_update(RibUpdate::SetPeerRsControl {
+        peer,
+        session_id: 1,
+        rs_control_asn: Some(64512),
+    });
+    let (mut manager, _tx, _outputs) =
+        cold_build_with_policy_members_on((manager, tx, inventory), 1);
+    let (reply, mut prepared) = oneshot::channel();
+    manager.handle_update(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
+        peer: receiver(1),
+        export_policy: None,
+        reply,
+    });
+    assert!(manager.first_group_pending_writer().is_some());
+    commit_claimed_writer(&mut manager);
+    let gid = manager.pending_replay_rows(peer).1.unwrap();
+    let group = &manager.group_ribs[&gid];
+    assert_eq!(
+        group.rs_index_rows().len(),
+        4096,
+        "takeover discarded the founder index"
+    );
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+    prepared.try_recv().unwrap().unwrap();
+    assert_eq!(manager.prepared_destination, Some(gid));
+    let group = &manager.group_ribs[&gid];
+    assert_eq!(group.rs_index_rows(), group.fresh_rs_index_rows());
+}
+
+#[test]
 fn refused_writer_rechecks_the_current_founder_before_keeping_a_table() {
     let peer = receiver(100);
     for (families, claim) in [(&DUAL[..], true), (&DUAL[..1], false)] {

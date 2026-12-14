@@ -835,22 +835,6 @@ impl RibManager {
             })
     }
 
-    /// A founder's inputs must remain stable under the registration scan's
-    /// Loc-RIB change tracking. Other members can still join the finished table.
-    /// A single-best RS-control founder still builds in its registration
-    /// turn: attaching the group's first RS-control member indexes the whole
-    /// table there, so pacing the build alone would not shorten that turn.
-    fn eligible_first_group_key(
-        &self,
-        peer: PeerId,
-        record: &super::super::LiveSessionRecord,
-    ) -> Option<super::GroupKey> {
-        if record.rs_control_asn.is_some() && !record.per_client_best {
-            return None;
-        }
-        self.eligible_paced_group_key(peer, record, false)
-    }
-
     /// The group of a registration whose initial table can be paged. An
     /// RS-control member's pages resolve its own RFC 7947 view of each slot.
     fn eligible_paced_group_key(
@@ -963,7 +947,7 @@ impl RibManager {
         policy: Option<&PolicyChain>,
     ) -> Option<&super::super::LiveSessionRecord> {
         let record = self.live_sessions.get(&peer)?.last()?;
-        let mut key = self.eligible_first_group_key(peer, record)?;
+        let mut key = self.eligible_paced_group_key(peer, record, false)?;
         let expected = self.update_groups.group_key(gid)?;
         key.chain = expected.chain;
         let same_policy = match (record.export_policy.as_ref(), policy) {
@@ -990,7 +974,7 @@ impl RibManager {
         else {
             return false;
         };
-        let Some(mut key) = self.eligible_first_group_key(peer, record) else {
+        let Some(mut key) = self.eligible_paced_group_key(peer, record, false) else {
             return false;
         };
         let existing = self
@@ -1147,6 +1131,11 @@ impl RibManager {
         if record.export_policy.is_some() {
             table.prepare_policy_first_group();
         }
+        table.prepare_first_founder(
+            peer,
+            record.rs_control_asn.map(|rs| (rs, record.peer_asn)),
+            !self.peer_rs_control.is_empty(),
+        );
         table
     }
 

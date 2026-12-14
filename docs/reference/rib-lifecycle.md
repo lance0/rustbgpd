@@ -161,36 +161,22 @@ What backs each **paced** and **bounded turns** mark:
 
 ### Worked example: a route-server client joins a 1M-route table
 
-A dual-stack route-server client with route-server control and an export
-policy reaches Established
-while the Loc-RIB holds one million best routes.
+A single-best route-server client negotiates IPv4 and IPv6 unicast,
+uses route-server controls and a shared export policy, and has no local
+role configured. It reaches Established with a million best routes in
+the Loc-RIB and no restart hold.
 
-1. **Registration is queued.** With 10,000 or more best routes and other
-   input waiting, the RIB finishes the queued route input first. Under a
-   sustained feed the client waits for the queue to empty.
-2. **Its group table may have to be built, inside the registration
-   turn.** Group identity includes the content of the export chain. If no
-   established client has the same chain and profile, this client is the
-   first member and the RIB builds the group's table from the whole
-   Loc-RIB, both families, with export policy evaluated per route. The
-   route-server control on this session keeps it on the synchronous path.
-3. **Its initial table follows in pages.** A single-best client receives
-   the group table, less its own routes and the rows its RFC 7947 controls
-   suppress, in pages of about 1,024 keys, then End-of-RIB for each family
-   (the paged replay under [Session comes up](#session-comes-up)). Other
-   peers' updates run between pages. A per-client-best client with an
-   export policy still receives its whole table in the registration turn.
-
-   The build, when this client is the first member, is one blocking
-   registration turn, so every other peer's updates wait for it. It grows
-   linearly with the table. The 1M-route cost of this join is **not measured** for this
-   shape in any public receipt. The nearest measurement is of a different
-   shape: before the paced build, a plain IPv4 session with no policy held
-   the actor for about 2.2 s at one million routes, build and replay
-   together
-   ([receipt](../perf/first-group-build-registration-2026-11.md)). Policy
-   evaluation and a second family add to that by an amount nobody has
-   measured.
+1. **Registration is queued.** If the group already exists, the client
+   can use its table. Otherwise it waits for the shared build slot.
+2. **The first client builds the table in pages.** The RIB evaluates
+   the export policy and indexes the original control communities on
+   each page. It repairs changed keys before publishing the table. Other
+   peers' updates can run between pages.
+3. **The client receives its initial table in pages.** The RIB skips
+   the client's own routes and any routes its controls suppress. It sends
+   End-of-RIB for each family. A per-client-best session with export
+   policy still builds and receives its table in one turn. See
+   [Session comes up](#session-comes-up) for other fallback cases.
 4. **From then on it is a group member.** A changed prefix is evaluated
    once for the group, not once per client.
 
@@ -375,8 +361,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
   [`membership.rs`](../../crates/rib/src/manager/update_groups/membership.rs)
   admits a session that negotiated only IPv4 or IPv6 unicast, with an
   optional group-shareable export policy for single-best, or a policy-free
-  eBGP per-client-best profile with optional route-server controls. Both
-  profiles require an unconfigured local role.
+  eBGP per-client-best profile. Both profiles allow route-server controls
+  and require an unconfigured local role.
   It also refuses an iBGP non-client on a route reflector and any family
   still inside a restart selection hold.
   [`first_group_build.rs`](../../crates/rib/src/manager/first_group_build.rs)
@@ -417,8 +403,13 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     queued. A crowded prefix whose partial rank input discards twice is
     ranked whole in one turn, at the cost of that prefix's candidates. The
     completed group replays to the member in pages (see the initial table
-    below). Attaching the first RS-controlled member to an existing group can
-    still index the installed table during that member’s registration.
+    below). If any registered peer already uses control communities, the
+    paged build indexes tagged rows even for a transparent first member.
+    Otherwise it skips that cost: the first controlled client to join that
+    group later still scans the table in one turn. With an index, a new
+    member checks entries naming it or its route server and those suppressing
+    announcements to everyone. If every row does so, the member's count
+    still takes a full pass in its registration turn.
   - Tests: `registration_finishes_discovery_and_repairs_under_continuing_changes`
     and `registration_coalesces_repairs_and_invalidates_on_the_first_excess_key`
     in [`loc_rib.rs`](../../crates/rib/src/loc_rib.rs) bound a turn's work;
@@ -442,8 +433,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     longer discards its work while it waits.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
   a walk of the whole Loc-RIB that stages every family the group owns.
-  That includes grouped sessions with a configured role, single-best
-  route-server controls, an export policy on a per-client-best session, and
+  That includes grouped sessions with a configured role,
+  an export policy on a per-client-best session, and
   any session that also negotiated VPN,
   EVPN or another non-unicast family. It runs inside the registration
   turn: `install_registration_state` reaches it through `join_group`, and
