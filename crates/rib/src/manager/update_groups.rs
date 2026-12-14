@@ -688,6 +688,16 @@ impl RsTargets {
     }
 }
 
+/// Proof available before the first controlled member takes the index.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RsIndexProof {
+    /// The prestage fence sealed it. A later write invalidates the proof.
+    Sealed,
+    /// A paced founder built it. Staging maintains it until the first
+    /// controlled join, even while a writer or a full replay queue waits.
+    Founder,
+}
+
 /// The group-owned staged outbound table (design §2): the unicast
 /// portion of an [`AdjRibOut`] reused as substrate, plus the group's
 /// membership/dirty bookkeeping and the group-uniform staging inputs
@@ -809,9 +819,8 @@ pub(in crate::manager) struct GroupRibOut {
     /// Staged keys where an rs-control member's wire slot
     /// ([`Self::adv_entry_post_backstop_for`]) may differ from `adv(m)`: a
     /// winner or lane entry with a suppression-form community, or a
-    /// fallback list. Maintained while `rs_members` is non-empty; a prestaged
-    /// walk also builds it for a memberless destination (see
-    /// [`Self::rs_index_current`]).
+    /// fallback list. Maintained while `rs_members` is non-empty and for a
+    /// transparent paced PCB group awaiting its first controlled member.
     rs_tagged: PolicyRows<(Prefix, u32), RsTargets>,
     /// [`Self::rs_tagged`] keys by the ASN their targets name, so seeding a
     /// joining member resolves only the keys that can name it.
@@ -822,12 +831,7 @@ pub(in crate::manager) struct GroupRibOut {
     /// its wire slots and `adv(m)` over `rs_tagged`: the correction the O(1)
     /// count synthesis adds for that member.
     rs_count_adjust: AddrMap<PeerId, [i64; 2]>,
-    /// The control index of a memberless destination was built by the
-    /// unfenced prestaged inventory walk and re-indexed for every logged key
-    /// at the fenced take, so it is exact and the first rs-control member
-    /// need not rebuild it. Any later table or source-control write clears
-    /// it; so does a fallback or discard of the prestage.
-    rs_index_current: bool,
+    rs_index_proof: Option<RsIndexProof>,
     /// ADR-0126 Decision 4 count residue: per-winner-source lane-entry
     /// counts `[v4, v6]` — how many lane entries currently substitute
     /// for member m (m receives the runner-up exactly where it sourced
@@ -948,10 +952,7 @@ impl GroupRibOut {
     /// export-policy denials, OTC-blocked winners, runner-up lane entries
     /// and RFC 7947 fallback lists. A grouped join scopes its inventory to these.
     pub(in crate::manager) fn residue_prefixes(&self) -> impl Iterator<Item = Prefix> + '_ {
-        self.policy_filtered
-            .iter()
-            .map(|(&prefix, _)| prefix)
-            .chain(self.otc_blocked.values().map(|route| route.prefix))
+        self.diagnostic_prefixes()
             .chain(self.runner_up.keys().copied())
             // An rs-control member's resolved slot (and its OTC verdict) can
             // be a fallback entry on a prefix with no lane.
@@ -1089,7 +1090,7 @@ impl GroupRibOut {
             per_client_best,
             inventory_log: None,
             cohort_writes: None,
-            rs_index_current: false,
+            rs_index_proof: None,
         }
     }
 
@@ -1290,7 +1291,7 @@ impl GroupRibOut {
     /// source-count and next-hop-override residue in sync.
     fn apply_delta(&mut self, delta: &GroupDelta) {
         let key = (delta.prefix, delta.path_id);
-        self.rs_index_current = false;
+        self.rs_index_proof = None;
         if let Some(log) = &mut self.inventory_log {
             log.get_or_insert_with(key, || self.table.handle(&key.0, key.1));
         }
@@ -1506,7 +1507,7 @@ impl GroupRibOut {
     /// tagging it is as large as the table.
     fn clear_rs_index(&mut self, checkpoint: &mut impl FnMut()) {
         // An empty index is exact for no table with a tagged row.
-        self.rs_index_current = false;
+        self.rs_index_proof = None;
         self.rs_tagged.release(checkpoint);
         self.rs_named
             .release_with(checkpoint, |(_, mut keys), checkpoint| {
@@ -1681,9 +1682,8 @@ impl GroupRibOut {
         if self.rs_members.get(&member) == Some(&rs_control) {
             return;
         }
-        // A prestaged destination's index is already exact (see
-        // `rs_index_current`); otherwise the first member indexes the table.
-        if self.rs_members.is_empty() && std::mem::take(&mut self.rs_index_current) {
+        // Consume an exact index; otherwise the first member builds it.
+        if self.rs_members.is_empty() && self.rs_index_proof.take().is_some() {
             #[cfg(test)]
             assert_eq!(
                 self.rs_index_rows(),
@@ -1772,7 +1772,7 @@ impl GroupRibOut {
         } else {
             named(rs_asn)
         };
-        let index = if self.rs_members.is_empty() && !self.rs_index_current {
+        let index = if self.rs_members.is_empty() && self.rs_index_proof.is_none() {
             self.table.len()
         } else {
             0
@@ -1790,7 +1790,10 @@ impl GroupRibOut {
     ) {
         self.rs_members.remove(&member);
         self.rs_count_adjust.remove(&member);
-        if self.rs_members.is_empty() && !retire_with_table {
+        if self.rs_members.is_empty()
+            && !retire_with_table
+            && self.rs_index_proof != Some(RsIndexProof::Founder)
+        {
             self.clear_rs_index(checkpoint);
         }
     }
@@ -1804,6 +1807,9 @@ impl GroupRibOut {
         checkpoint: &mut impl FnMut(),
     ) {
         debug_assert!(self.members.is_empty() && self.rs_members.is_empty());
+        if self.rs_index_proof == Some(RsIndexProof::Founder) {
+            return;
+        }
         for slot in slots {
             checkpoint();
             let Some(route) = self.table.unicast_slot(slot) else {
@@ -1815,10 +1821,11 @@ impl GroupRibOut {
         }
     }
 
-    /// Start a prestaged walk's control index from empty.
+    /// A writer that takes over a paced founder inherits its live index.
     pub(super) fn begin_prestaged_rs_index(&mut self, checkpoint: &mut impl FnMut()) {
-        self.rs_index_current = false;
-        self.clear_rs_index(checkpoint);
+        if self.rs_index_proof != Some(RsIndexProof::Founder) {
+            self.clear_rs_index(checkpoint);
+        }
     }
 
     /// Re-index the keys logged since the walk began and mark the index
@@ -1829,8 +1836,10 @@ impl GroupRibOut {
         checkpoint: &mut impl FnMut(),
     ) {
         debug_assert!(self.members.is_empty() && self.rs_members.is_empty());
-        self.reindex_rs_keys(logged, checkpoint);
-        self.rs_index_current = true;
+        if self.rs_index_proof != Some(RsIndexProof::Founder) {
+            self.reindex_rs_keys(logged, checkpoint);
+            self.rs_index_proof = Some(RsIndexProof::Sealed);
+        }
     }
 
     /// Whether the slot's paged retirement
@@ -1846,12 +1855,14 @@ impl GroupRibOut {
 
     /// Withdraw a prestaged control index's claim to be exact.
     pub(in crate::manager) fn invalidate_prestaged_rs_index(&mut self) {
-        self.rs_index_current = false;
+        if self.rs_index_proof == Some(RsIndexProof::Sealed) {
+            self.rs_index_proof = None;
+        }
     }
 
     #[cfg(test)]
     pub(in crate::manager) fn prestaged_rs_index_current(&self) -> bool {
-        self.rs_index_current
+        self.rs_index_proof.is_some()
     }
 
     /// Whether `member` is registered as an rs-control member of this group.
@@ -2020,7 +2031,7 @@ impl GroupRibOut {
         for transition in transitions {
             checkpoint();
             let key = (transition.prefix, transition.path_id);
-            self.rs_index_current = false;
+            self.rs_index_proof = None;
             if let Some(log) = &mut self.inventory_log {
                 log.get_or_insert_with(key, || self.table.handle(&key.0, key.1));
             }
@@ -2594,6 +2605,19 @@ impl GroupRibOut {
                 .is_none_or(|paths| paths.len() <= limit)
     }
 
+    /// The only group keys that can contribute to a member's diagnostic
+    /// history. Shared route assembly walks the table itself, not this scope.
+    pub(in crate::manager) fn diagnostic_prefixes(&self) -> impl Iterator<Item = Prefix> + '_ {
+        self.policy_filtered
+            .iter()
+            .map(|(&prefix, _)| prefix)
+            .chain(self.otc_blocked.values().map(|route| route.prefix))
+    }
+
+    pub(in crate::manager) fn diagnostic_prefix_bound(&self) -> usize {
+        self.policy_filtered.len() + self.otc_blocked.storage_shape().0
+    }
+
     pub(in crate::manager) fn has_policy_filtered_routes(&self) -> bool {
         !self.policy_filtered.is_empty()
     }
@@ -2642,7 +2666,15 @@ impl GroupRibOut {
     ) -> Vec<PolicyFilteredRouteKey> {
         #[cfg(any(test, feature = "bench-internals"))]
         let mut visits = 0_usize;
-        let capacity = if prefixes.len() <= self.policy_filtered.len() {
+        // A resync with only policy diagnostics often ties. Stream the
+        // ordered map then, rather than doing a tree lookup for every key.
+        // Keep probing a sharded map, which may have many empty buckets.
+        let probe = prefixes.len() < self.policy_filtered.len()
+            || (prefixes.len() == self.policy_filtered.len()
+                && matches!(self.policy_filtered, PolicyRows::Sharded(_)));
+        let capacity = if probe {
+            #[cfg(test)]
+            crate::manager::tests::grouped_move_work::count("denial probes", prefixes.len());
             prefixes
                 .iter()
                 .map(|prefix| {
@@ -2681,7 +2713,7 @@ impl GroupRibOut {
                     }),
             );
         };
-        if prefixes.len() <= self.policy_filtered.len() {
+        if probe {
             for prefix in prefixes {
                 checkpoint();
                 #[cfg(any(test, feature = "bench-internals"))]

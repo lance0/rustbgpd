@@ -26,7 +26,6 @@ impl OtcBlocked {
         }
     }
 
-    #[cfg(feature = "bench-internals")]
     pub(super) fn storage_shape(&self) -> (usize, usize) {
         match self {
             Self::Ordinary(map) => (map.len(), map.capacity()),

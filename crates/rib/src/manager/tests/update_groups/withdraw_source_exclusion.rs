@@ -308,6 +308,47 @@ fn rs_group_withdraw(sources: usize, prefixes: usize) -> (usize, usize) {
     work
 }
 
+/// A same-source replacement changes every other member's attributes but
+/// leaves the source's slot empty. Check the actual channels, not the final
+/// table: a missing replacement would leave the same set of keys installed.
+#[test]
+fn same_source_replacements_share_the_emission() {
+    const TAG: u32 = 0xfcaa_0001;
+    let matrix_rows = [8, 32].map(|sources| {
+        let (mut manager, mut members) = fixture(&[RS; 32]);
+        let routes = split_routes(1_024, sources);
+        let by_source = sourced(&routes);
+        pass(&mut manager, routes.clone(), &[]);
+        fold_all(&mut members, &by_source);
+        let replacements = routes
+            .into_iter()
+            .map(|route| with_communities(route, vec![TAG]))
+            .collect();
+        let (_, rows) = pass(&mut manager, replacements, &[]);
+        for member in &mut members {
+            let owed = &mut member.wire;
+            let own = by_source.get(&member.peer).map_or(0, HashSet::len);
+            assert_eq!(owed.len(), 1_024 - own);
+            while let Ok(update) = member.rx.try_recv().map(delivered) {
+                assert!(update.unicast_withdrawals().next().is_none());
+                for route in update.announce.iter() {
+                    if update.announce_source_exclusion == Some(route.peer) {
+                        continue;
+                    }
+                    assert_eq!(
+                        owed.remove(&(route.prefix, route.path_id)),
+                        Some(route.peer)
+                    );
+                    assert!(route.communities().contains(&TAG));
+                }
+            }
+            assert!(owed.is_empty(), "missing replacements for {}", member.peer);
+        }
+        rows
+    });
+    assert_eq!(matrix_rows, [0, 0], "matrix rows at 8 and 32 sources");
+}
+
 /// The regression: with D deltas in a pass, each withdrawing source used to
 /// walk all D of them, build the full prior and dedupe every withdraw row
 /// through a hashed set, all per row. Those are gone: the checkpointed work

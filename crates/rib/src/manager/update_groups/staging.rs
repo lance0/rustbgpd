@@ -874,7 +874,8 @@ impl RibManager {
                 );
             };
             // Keys whose rs-control count correction this commit may move.
-            let rs_touched: Vec<(Prefix, u32)> = if group.has_rs_members() {
+            let founder_index = group.rs_index_proof == Some(super::RsIndexProof::Founder);
+            let rs_touched: Vec<(Prefix, u32)> = if group.has_rs_members() || founder_index {
                 let keys: crate::fast_hash::FastSet<(Prefix, u32)> = out
                     .deltas
                     .iter()
@@ -915,8 +916,11 @@ impl RibManager {
                 group.apply_rs_fallback(prefix, rs_fallback);
             }
             group.commit_rs_transitions(&out.rs_transitions, &mut checkpoint);
-            if paged_members {
+            if paged_members || founder_index {
                 group.reindex_rs_keys(&rs_touched, &mut checkpoint);
+                if founder_index {
+                    group.rs_index_proof = Some(super::RsIndexProof::Founder);
+                }
             } else {
                 group.rs_adjust_after_commit(&rs_touched, &mut checkpoint);
             }

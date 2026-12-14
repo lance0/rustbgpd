@@ -4,7 +4,7 @@
 use std::collections::BTreeMap;
 
 use super::release_fallback::Preparation;
-use super::{GroupDelta, GroupRibOut, PeerId, PolicyRows, Prefix, RsFallback};
+use super::{GroupDelta, GroupRibOut, PeerId, PolicyRows, Prefix, RsFallback, RsIndexProof};
 use crate::manager::distribution::release_pcb::PreparedPcb;
 
 #[derive(Default)]
@@ -61,6 +61,7 @@ impl FirstPcbCommit {
         debug_assert!(prepared.evals.is_empty() && prepared.otc_blocked.is_empty());
         debug_assert!(prepared.rows.policy_filtered.is_empty() && group.source_control_passthrough);
         let key = (prefix, 0);
+        let founder_index = group.rs_index_proof == Some(RsIndexProof::Founder);
         group.rs_adjust_before_commit(&[key], &mut || {});
         let new = prepared.rows.announce.pop().map(|route| {
             let nh = prepared
@@ -94,8 +95,21 @@ impl FirstPcbCommit {
         group.apply_lane(prefix, prepared.stage.runner_up);
         debug_assert!(self.displaced.is_none());
         self.displaced = group.rs_fallback.remove(&prefix);
+        let tagged =
+            prepared.stage.winner_source_attrs.is_some() || prepared.stage.rs_fallback.is_some();
         group.apply_rs_fallback(prefix, prepared.stage.rs_fallback);
-        group.rs_adjust_after_commit(&[key], &mut || {});
+        if group.has_rs_members() {
+            group.rs_adjust_after_commit(&[key], &mut || {});
+        } else if founder_index {
+            // A transparent founder doesn't need a count. Use the ranker's
+            // source capture to avoid looking up a bare winner again.
+            if tagged {
+                group.reindex_rs_keys(&[key], &mut || {});
+            } else if !group.rs_tagged.is_empty() {
+                group.set_rs_targets(key, None);
+            }
+            group.rs_index_proof = Some(RsIndexProof::Founder);
+        }
         // A fenced release prepares projections for every member by ASN pair.
         // The founder-only result has served its single count adjustment.
         if let Some(list) = group.rs_fallback.get_mut(&prefix) {
@@ -128,23 +142,40 @@ impl GroupRibOut {
         clippy::zero_sized_map_values,
         reason = "the ordered announce-to-none key set keeps the PolicyRows representation"
     )]
-    pub(in crate::manager) fn prepare_first_pcb_founder(
+    pub(in crate::manager) fn prepare_first_founder(
         &mut self,
         peer: PeerId,
         rs: Option<(u32, u32)>,
+        control_in_use: bool,
     ) {
-        debug_assert!(self.table.is_empty() && self.members.is_empty() && self.per_client_best);
-        self.runner_up = PolicyRows::Ordered(BTreeMap::default());
-        self.rs_fallback = PolicyRows::Ordered(BTreeMap::default());
+        debug_assert!(self.table.is_empty() && self.members.is_empty());
+        if self.per_client_best {
+            self.runner_up = PolicyRows::Ordered(BTreeMap::default());
+            self.rs_fallback = PolicyRows::Ordered(BTreeMap::default());
+            // Do not charge a transparent-only deployment for a control
+            // index. Its first later control member takes the usual scan.
+            self.rs_index_proof = (control_in_use && rs.is_none()).then_some(RsIndexProof::Founder);
+        }
         if let Some(rs) = rs {
             self.rs_members.insert(peer, rs);
+        }
+        if self.rs_index_proof.is_some() || rs.is_some() {
             self.rs_tagged = PolicyRows::Ordered(BTreeMap::default());
             self.rs_named = PolicyRows::Ordered(BTreeMap::default());
             self.rs_all = PolicyRows::Ordered(BTreeMap::default());
         }
     }
 
-    pub(in crate::manager) fn first_pcb_founder_matches(
+    /// The index describes the table, but the count belongs only to the
+    /// original registration. A writer or another joiner can get there first.
+    pub(in crate::manager) fn release_founder_count(&mut self, peer: PeerId) {
+        if self.rs_members.remove(&peer).is_some() {
+            self.rs_count_adjust.remove(&peer);
+            self.rs_index_proof = Some(RsIndexProof::Founder);
+        }
+    }
+
+    pub(in crate::manager) fn first_founder_matches(
         &self,
         peer: PeerId,
         rs: Option<(u32, u32)>,
@@ -232,7 +263,7 @@ mod tests {
         };
 
         let mut group = GroupRibOut::new(None, true, false, false, None, vec![], vec![], true, 0);
-        group.prepare_first_pcb_founder(peer, None);
+        group.prepare_first_founder(peer, None, false);
         let mut pending = FirstPcbCommit::default();
         let mut first = prepare(194);
         assert!(pending.prepare(&mut group, prefix, &mut first, &mut 128));

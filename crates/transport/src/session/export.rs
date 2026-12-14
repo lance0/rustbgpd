@@ -2109,6 +2109,91 @@ struct MpAttrCacheKey {
     is_llgr_stale: bool,
 }
 
+/// One successful proof in this batch. Compare the inputs to MP attribute
+/// preparation and next-hop selection before doing any work on the NLRI.
+/// Distinct sources pay no per-row map allocation or second encode.
+#[derive(Default)]
+struct TypedProbe<'a> {
+    last: Option<(ExactExportCandidate<'a>, ExactExportResult)>,
+    entry_len: Option<usize>,
+    scratch: Vec<u8>,
+}
+
+impl<'a> TypedProbe<'a> {
+    fn probe(
+        &mut self,
+        profile: &SessionExportProfile,
+        row: ExactExportCandidate<'a>,
+    ) -> Result<ExactExportResult, ExactExportError> {
+        if let Some((prior, result)) = self.last
+            && Self::same_inputs(prior, row)
+        {
+            // A different NLRI can fail even at the same size (e.g. an
+            // inconsistent Type 5 gateway or invalid label). Use the wire
+            // encoder, not a size formula. Add-Path contributes a constant
+            // four bytes per VPN entry when negotiated on this snapshot.
+            if self.entry_len.is_none() {
+                self.entry_len = Self::encoded_size(prior, &mut self.scratch);
+            }
+            if self.entry_len.is_some()
+                && Self::encoded_size(row, &mut self.scratch) == self.entry_len
+            {
+                return Ok(result);
+            }
+        }
+        let result = ExactExportSnapshot::probe_announcement(profile, row)?;
+        self.last = Some((row, result));
+        self.entry_len = None;
+        Ok(result)
+    }
+
+    fn same_inputs(left: ExactExportCandidate<'_>, right: ExactExportCandidate<'_>) -> bool {
+        use ExactExportCandidate::{Evpn, Vpn};
+        match (left, right) {
+            (Evpn(a), Evpn(b)) => {
+                Arc::ptr_eq(&a.attributes, &b.attributes)
+                    && a.origin_type == b.origin_type
+                    && a.peer_router_id == b.peer_router_id
+                    && a.is_llgr_stale == b.is_llgr_stale
+                    && a.next_hop == b.next_hop
+            }
+            (Vpn(a), Vpn(b)) => {
+                Arc::ptr_eq(&a.attributes, &b.attributes)
+                    && a.origin_type == b.origin_type
+                    && a.peer_router_id == b.peer_router_id
+                    && a.is_llgr_stale == b.is_llgr_stale
+                    && a.afi_safi() == b.afi_safi()
+                    && a.next_hop == b.next_hop
+                    && a.link_local_next_hop == b.link_local_next_hop
+                    && a.next_hop_scope == b.next_hop_scope
+                    && a.nlri.labels.len() == b.nlri.labels.len()
+            }
+            _ => false,
+        }
+    }
+
+    fn encoded_size(row: ExactExportCandidate<'_>, scratch: &mut Vec<u8>) -> Option<usize> {
+        use rustbgpd_wire::{VpnAddressFamily, encode_evpn_nlri, encode_vpn_nlri};
+
+        scratch.clear();
+        match row {
+            ExactExportCandidate::Evpn(route) => {
+                encode_evpn_nlri(std::slice::from_ref(&route.route), scratch).ok()?;
+            }
+            ExactExportCandidate::Vpn(route) => {
+                let family = if route.afi_safi().0 == Afi::Ipv4 {
+                    VpnAddressFamily::V4
+                } else {
+                    VpnAddressFamily::V6
+                };
+                encode_vpn_nlri(std::slice::from_ref(&route.nlri), family, scratch).ok()?;
+            }
+            _ => return None,
+        }
+        Some(scratch.len())
+    }
+}
+
 /// Prepared multiprotocol attributes for one envelope, keyed by the source
 /// attribute `Arc` address. Routes sharing a source allocation share one
 /// prepared vector, so grouping hashes and compares it once rather than per
@@ -2648,6 +2733,7 @@ impl ExactExportSnapshot for SessionExportProfile {
         // and stay on the fully built path.
         let mut length_cache: FastMap<UnicastProbeShapeKey, ExactExportResult> =
             FastMap::with_capacity_and_hasher(candidates.len(), FastState::default());
+        let mut typed = TypedProbe::default();
         checkpoint();
         let results = candidates
             .iter()
@@ -2669,6 +2755,9 @@ impl ExactExportSnapshot for SessionExportProfile {
                         attrs,
                         &mut length_cache,
                     )
+                }
+                ExactExportCandidate::Evpn(_) | ExactExportCandidate::Vpn(_) => {
+                    typed.probe(self, candidate)
                 }
                 _ => <Self as ExactExportSnapshot>::probe_announcement(self, candidate),
             })

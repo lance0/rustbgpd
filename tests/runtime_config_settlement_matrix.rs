@@ -52,7 +52,7 @@ const SPAWN_LIMIT: Duration = Duration::from_secs(30);
 // BUDGET + GRACE. A daemon that never fences still fails here, and one that
 // fences exits 70 within the grace whatever this bound is.
 const FENCE_OBSERVATION_LIMIT: Duration = Duration::from_secs(15);
-// Fresh labs one cycle may spend on proven host stalls before the matrix fails.
+// Only clean pre-effect refusals with the arm still present can start a fresh lab.
 const STALL_ATTEMPTS: usize = 3;
 const TOKEN: &str = "settlement-matrix-token";
 #[derive(Clone, Copy, Debug)]
@@ -109,17 +109,14 @@ impl MatrixRow {
     }
 }
 
-/// A host stall that decided a cycle before its row could observe the held,
-/// unfenced owner. Each is proven from the daemon's own evidence, and the
-/// cycle then reruns in a fresh lab.
+/// An attempt that did not observe the expected unfenced owner. Only the
+/// unclaimed, clean refusal is retryable. Dedicated observer tests deliberately
+/// miss the unfenced window; the four-row matrix must not.
 #[derive(Debug)]
 enum HostStall {
     /// The pre-effect deadline expired before the owner reached the armed
     /// checkpoint, and it settled cleanly with nothing applied.
     RefusedBeforeCheckpoint,
-    /// The stall spanned the budget as well, and the owner observed its
-    /// pre-effect deadline at least a margin late.
-    FencedBeforeCheckpoint,
     /// The owner was held, but the observer missed its expected unfenced
     /// tuple before the budget expired (including an attached Apply).
     FencedBeforeHeldLook,
@@ -501,11 +498,9 @@ impl Control {
         Ok(())
     }
 
-    /// The armed owner's pre-effect deadline expired before it reached the
-    /// still-unclaimed checkpoint. Settling cleanly is the product outcome;
-    /// a fence is accepted only when it is the budget's, with proof that the
-    /// owner observed that deadline at least a margin late, so the budget had
-    /// already expired. Any other fence reason fails the matrix.
+    /// Only an unclaimed arm and a clean settlement after the pre-effect
+    /// deadline prove setup fell short. A fence always counts, even when
+    /// the owner observed the deadline late.
     fn stall_before_checkpoint(&self, row: MatrixRow, daemon: &mut Daemon) -> Option<HostStall> {
         if !self.dir.join(ARM).exists() {
             return None;
@@ -522,14 +517,10 @@ impl Control {
                 "fenced before the armed checkpoint for a reason other than the \
                  budget: {fences:?}\n{log}"
             );
-            let margin = self.budget / 10;
-            assert!(
-                stall_fence_proven(&log, margin),
-                "fenced before the armed checkpoint without a proven host stall: \
-                 observed lateness {:?} ms, margin {margin:?}\n{log}",
+            panic!(
+                "budget fence before the armed checkpoint: pre-effect lateness {:?} ms\n{log}",
                 pre_effect_observations(&log)
             );
-            return Some(HostStall::FencedBeforeCheckpoint);
         }
         (daemon.log_has(SETTLED_LINE, &kind) && pre_effect_observations(&daemon.log()).len() == 1)
             .then_some(HostStall::RefusedBeforeCheckpoint)
@@ -557,10 +548,10 @@ fn atomic_write(directory: &Path, name: &str, bytes: &[u8]) {
         .mode(0o600)
         .open(&temporary)
         .unwrap();
+    // Test signals need atomic visibility to the other process, not crash
+    // durability. Only the daemon owns the config and journal writes.
     file.write_all(bytes).unwrap();
-    file.sync_all().unwrap();
     std::fs::rename(&temporary, directory.join(name)).unwrap();
-    File::open(directory).unwrap().sync_all().unwrap();
 }
 
 struct Lab {
@@ -573,11 +564,28 @@ struct Lab {
 
 impl Lab {
     fn new(row: MatrixRow, cycle: usize, ordinal: usize) -> Self {
-        let root = tempfile::Builder::new()
-            .prefix(&format!("settlement-{}-{cycle}-", row.tag()))
-            .tempdir()
-            .unwrap();
-        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        // Exercise process restart, not power loss. Keep the real stage and
+        // journal syncs off a busy host disk: after a stage timeout AutoRevert
+        // has only 200 ms left to persist its rollback-failed note.
+        let prefix = format!("settlement-{}-{cycle}-", row.tag());
+        let mut builder = tempfile::Builder::new();
+        builder
+            .prefix(&prefix)
+            .permissions(std::fs::Permissions::from_mode(0o700));
+        // An empty directory can still fit when there is no room for the
+        // journal. Choose once, before starting the daemon; never relocate
+        // or retry an armed row on a filesystem error.
+        let root = if cfg!(target_os = "linux")
+            && nix::sys::statvfs::statvfs("/dev/shm")
+                .is_ok_and(|fs| fs.blocks_available() >= 256 && fs.files_free() >= 64)
+        {
+            builder
+                .tempdir_in("/dev/shm")
+                .or_else(|_| builder.tempdir())
+        } else {
+            builder.tempdir()
+        }
+        .expect("create private settlement lab");
         let runtime = root.path().join("runtime");
         std::fs::create_dir(&runtime).unwrap();
         std::fs::set_permissions(&runtime, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -1174,8 +1182,10 @@ fn assert_apply_observation(after_budget: bool) {
         let lab = Lab::new(MatrixRow::Apply, 0, 300 + attempt);
         let mut daemon = lab.spawn("controlled", true);
         wait_ready_and_idle(daemon.metrics, &mut daemon);
-        let Ok(mut request) = held_apply(&lab, &mut daemon) else {
-            continue;
+        let mut request = match held_apply(&lab, &mut daemon) {
+            Ok(request) => request,
+            Err(HostStall::RefusedBeforeCheckpoint) => continue,
+            Err(HostStall::FencedBeforeHeldLook) => panic!("Apply fenced during setup"),
         };
         if after_budget {
             daemon.wait_log(FAIL_STOP_LINE, "\"fence_reason\":\"budget_expired\"");
@@ -1197,13 +1207,8 @@ fn assert_apply_observation(after_budget: bool) {
             wait_fenced(&lab, MatrixRow::Apply, daemon);
         });
         assert!(matches!(result, Err(HostStall::FencedBeforeHeldLook)));
-        if after_budget {
-            assert!(!witnessed_attached);
-            return;
-        }
-        if witnessed_attached {
-            return;
-        }
+        assert_eq!(witnessed_attached, !after_budget);
+        return;
     }
     panic!("host stalls prevented an attached Apply observation in all {STALL_ATTEMPTS} attempts");
 }
@@ -1237,7 +1242,7 @@ fn auto_revert_is_armed_before_the_post_apply_observer_resumes() {
                 assert_auto_revert_recovery(&lab);
                 return;
             }
-            Err(HostStall::RefusedBeforeCheckpoint | HostStall::FencedBeforeCheckpoint) => {}
+            Err(HostStall::RefusedBeforeCheckpoint) => {}
             Ok(_) => panic!("the post-Apply observer must resume after the AutoRevert fence"),
         }
     }
@@ -1296,11 +1301,10 @@ fn completed_checkpoint_observation(reason: &str) -> Result<(), HostStall> {
 }
 
 #[test]
+#[should_panic(expected = "budget fence before the armed checkpoint")]
 fn receipt_wait_rechecks_completed_budget_evidence_after_exit() {
-    assert!(matches!(
-        completed_checkpoint_observation("budget_expired"),
-        Err(HostStall::FencedBeforeCheckpoint)
-    ));
+    // Even a proven 300 ms stall cannot re-arm after a fence.
+    let _ = completed_checkpoint_observation("budget_expired");
 }
 
 #[test]
@@ -1551,9 +1555,8 @@ fn grpc_endpoint_requires_bound_nonzero_tcp_listener_evidence() {
 }
 
 /// Each cycle holds one owner at its row's checkpoint under the 2 s budget and
-/// proves the fence, exit 70 and restart recovery. The budget and pre-effect
-/// deadline are wall clock, so a host stall can decide a cycle first; only a
-/// [`HostStall`] proven from the daemon's own evidence reruns it in a fresh lab.
+/// proves the fence, exit 70 and restart recovery. A fresh lab is allowed
+/// only if the owner settled cleanly before claiming the armed checkpoint.
 #[test]
 fn runtime_config_settlement_matrix_four_rows_three_cycles() {
     let _ = rbgp_binary();
@@ -1569,7 +1572,7 @@ fn runtime_config_settlement_matrix_four_rows_three_cycles() {
                 let attempt_started = Instant::now();
                 // The lab and its daemon drop at the end of this block, so an
                 // attempt's teardown is part of its own time.
-                let outcome = {
+                {
                     let lab = Lab::new(row, cycle, ordinal);
                     ordinal += 1;
                     let mut daemon = lab.spawn("controlled", true);
@@ -1582,17 +1585,23 @@ fn runtime_config_settlement_matrix_four_rows_three_cycles() {
                         MatrixRow::PeerGroup => exercise_peer_group(&lab, &mut daemon),
                         MatrixRow::Policy => exercise_policy(&lab, &mut daemon),
                     };
-                    result.map(|requests| finish_row(&lab, row, &mut daemon, requests))
-                };
-                let Err(stall) = outcome else {
-                    break;
-                };
+                    // Fail while the lab can still retain the evidence.
+                    match result {
+                        Ok(requests) => {
+                            finish_row(&lab, row, &mut daemon, requests);
+                            break;
+                        }
+                        Err(HostStall::FencedBeforeHeldLook) => {
+                            panic!("{row:?} cycle {cycle}: missed the held owner before its fence");
+                        }
+                        Err(HostStall::RefusedBeforeCheckpoint) => assert!(
+                            attempt < STALL_ATTEMPTS,
+                            "{row:?} cycle {cycle}: refused before checkpoint on all {attempt} attempts"
+                        ),
+                    }
+                }
                 stalled += attempt_started.elapsed();
-                eprintln!("{row:?} cycle {cycle} attempt {attempt}: {stall:?}");
-                assert!(
-                    attempt < STALL_ATTEMPTS,
-                    "{row:?} cycle {cycle}: host stalls decided all {STALL_ATTEMPTS} attempts"
-                );
+                eprintln!("{row:?} cycle {cycle} attempt {attempt}: refused before checkpoint");
             }
         }
     }

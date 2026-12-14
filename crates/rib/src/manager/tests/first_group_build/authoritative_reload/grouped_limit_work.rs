@@ -362,13 +362,7 @@ async fn route_work(
         .iter()
         .filter(|r| r.local_pref() < cutoff(target))
         .count();
-    let per_peer = [
-        usize::from(rows),
-        target_rows,
-        target_rows,
-        old_rows,
-        old_rows,
-    ];
+    let per_peer = [0, target_rows, target_rows, old_rows, old_rows];
     assert_eq!(work.total, per_peer.map(|n| n * usize::from(movers)));
     assert_eq!(
         work.peak, per_peer,
@@ -540,10 +534,14 @@ fn check_paced_prefix(rows: u16, limited: bool, applied: usize) {
     assert_eq!(outcome.applied, applied);
     assert_eq!(outcome.pending, peers[applied..]);
     assert_eq!(outcome.skipped, []);
-    assert_eq!(
-        work.total("resync winner rows"),
-        usize::from(rows) * (applied - 2)
-    );
+    assert_eq!(work.total("resync winner rows"), 0);
+    let advertised = fleet
+        .manager
+        .loc_rib
+        .iter()
+        .filter(|route| route.local_pref() < cutoff(NEW))
+        .count();
+    assert_eq!(work.total("resync table rows"), advertised * (applied - 2));
 }
 
 fn one_paced(manager: &mut RibManager, peer: PeerId, target: &PolicyChain, restore: bool) {

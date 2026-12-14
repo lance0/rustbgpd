@@ -290,9 +290,9 @@ fn cold_table_commit_serves_unrelated_peer_between_deltas() {
     );
 }
 
-/// Paced regroup and rollback both rebuild the changed peer from the Loc-RIB.
+/// Regroup and rollback serve reads during replay, without a Loc-RIB key walk.
 #[test]
-fn paced_policy_resync_serves_unrelated_peer_between_loc_rib_keys() {
+fn paced_policy_resync_serves_unrelated_peer_during_group_assembly() {
     for restore in [false, true] {
         let (mut manager, mut members, expected, _) = fixture(2);
         let outside = members.pop().unwrap();
@@ -311,7 +311,7 @@ fn paced_policy_resync_serves_unrelated_peer_between_loc_rib_keys() {
             &mut manager,
             peer_v4(outside.addr),
             outside.output,
-            "resync_loc_rib_key",
+            "group_resync_row",
             |manager| {
                 let replacements = batch_replacements(&[id], &community_chain(tag));
                 let (reply, mut response) = oneshot::channel();

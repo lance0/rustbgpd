@@ -16,9 +16,8 @@
 //! route-server policy. The witness's export chain admits only the probe
 //! prefix and the source's admits nothing, so neither session ever queues
 //! fleet rows: no table, flap fan-out or reload re-export. Fleet chains get no
-//! probe term: an export denial in a member's update group rules out the
-//! daemon's clean shared reload transition, so the probe would change the
-//! path it measures. Members therefore receive the probe prefix, one small
+//! probe term: an extra denial could change which reload path runs.
+//! Members therefore receive the probe prefix, one small
 //! UPDATE per tick each; their readers strip it before any other accounting
 //! and count it as `member_probe_updates` (report-only). Both pair chains are
 //! identical in every policy generation, so a reload that changes every member
@@ -808,6 +807,11 @@ async fn run_pair(ctx: &Arc<Ctx>, ready: tokio::sync::oneshot::Sender<()>) -> Re
         writers: Vec::new(),
         readers: Vec::new(),
     };
+    let matrix = std::env::var_os("RELOADSTALL_IXP_WITNESS").is_some();
+    let coverage_only = matrix && std::env::var_os("RELOADSTALL_PROBE_COVERAGE_ONLY").is_some();
+    if coverage_only {
+        println!("# probe startup: coverage only (no End-of-RIB from OpenBGPD)");
+    }
     let mut lanes = vec![(probe.witness, Lane::Witness), (probe.source, Lane::Train)];
     if probe.quiet_gap.is_some() {
         lanes.push((probe.quiet_source, Lane::Quiet));
@@ -839,7 +843,7 @@ async fn run_pair(ctx: &Arc<Ctx>, ready: tokio::sync::oneshot::Sender<()>) -> Re
                     return Ok(());
                 }
                 if lane != Lane::Witness {
-                    if rctx.pacing.is_some() {
+                    if rctx.pacing.is_some() || matrix {
                         return Err("UPDATE reached probe source".into());
                     }
                     return Ok(());
@@ -903,10 +907,12 @@ async fn run_pair(ctx: &Arc<Ctx>, ready: tokio::sync::oneshot::Sender<()>) -> Re
         }));
         // Sample only once the daemon has finished this session's start-up
         // (its End-of-RIB), so the train never measures our own PeerUp.
-        if !matches!(
-            tokio::time::timeout(CONNECT_WINDOW, eor_rx).await,
-            Ok(Ok(()))
-        ) {
+        if !coverage_only
+            && !matches!(
+                tokio::time::timeout(CONNECT_WINDOW, eor_rx).await,
+                Ok(Ok(()))
+            )
+        {
             eprintln!("FAIL: update-wait probe session: stub {index} sent no End-of-RIB");
             std::process::exit(1);
         }
@@ -1031,6 +1037,11 @@ pub(crate) async fn finish(ctx: &Ctx, sessions: Option<Sessions>) {
     if let Some(label) = label {
         for (i, s) in probe.state.lock().unwrap().samples.iter().enumerate() {
             println!("{}", s.line(label, i + 1));
+        }
+    } else if std::env::var_os("RELOADSTALL_IXP_WITNESS").is_some() {
+        let state = probe.state.lock().unwrap();
+        for (i, s) in state.samples.iter().enumerate() {
+            println!("ixp_{}", s.line(&state.phases[s.phase], i + 1));
         }
     }
     if probe.sends_quiet() {

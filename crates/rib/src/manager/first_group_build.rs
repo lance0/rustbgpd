@@ -280,17 +280,11 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         gid: usize,
-        mut table: GroupRibOut,
+        table: GroupRibOut,
     ) -> &mut FirstGroupBuild {
         debug_assert!(self.first_group_slot_available());
         self.loc_rib.start_registration_scan();
         let pcb = table.per_client_best.then(|| {
-            // A reload destination is never per-client-best (`reload_build_pair`).
-            let record = self.live_sessions[&peer].last().expect("current founder");
-            table.prepare_first_pcb_founder(
-                peer,
-                record.rs_control_asn.map(|rs| (rs, record.peer_asn)),
-            );
             self.loc_rib.track_registration_candidates();
             Box::default()
         });
@@ -1099,11 +1093,10 @@ impl RibManager {
                 .current_first_group_record(job.peer, job.gid, job.table.export_chain.as_ref())
                 .is_some_and(|record| {
                     job.founded_by(job.peer, record)
-                        && (job.pcb.is_none()
-                            || job.table.first_pcb_founder_matches(
-                                job.peer,
-                                record.rs_control_asn.map(|rs| (rs, record.peer_asn)),
-                            ))
+                        && job.table.first_founder_matches(
+                            job.peer,
+                            record.rs_control_asn.map(|rs| (rs, record.peer_asn)),
+                        )
                 });
         self.release_abandoned_reservation(&mut job);
         // Input can keep discovery waiting behind repairs for as long as it
@@ -1397,6 +1390,13 @@ impl RibManager {
         }
         #[cfg(test)]
         drop(work);
+        let wait = job.writer.is_none() && self.registration_waits_for_replay_slot(peer);
+        if job.writer.is_some() || wait {
+            self.group_ribs
+                .get_mut(&gid)
+                .expect("published group")
+                .release_founder_count(peer);
+        }
         if let Some(writer) = job.writer.take() {
             self.paced_policy_destination = Some(gid);
             self.handle_update(*writer);
@@ -1417,7 +1417,7 @@ impl RibManager {
             }
             // The table is published: a founder that must wait for a replay
             // slot stays queued, as a warm joiner would.
-            if self.registration_waits_for_replay_slot(peer) {
+            if wait {
                 self.initial_member_replays.note_founder_group(gid);
             } else {
                 self.pending_initial_registrations

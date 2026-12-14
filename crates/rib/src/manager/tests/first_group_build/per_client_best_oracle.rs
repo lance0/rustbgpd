@@ -486,9 +486,12 @@ fn first_per_client_best_build_admits_only_eligible_unicast() {
         manager.handle_update(up);
         assert_eq!(
             manager.first_group_build.is_some(),
-            case == WithoutControl,
+            matches!(case, RsOnly | WithoutControl),
             "{case:?}"
         );
+        if case == RsOnly {
+            settle(&mut manager);
+        }
         if case != WithoutControl {
             assert_eq!(
                 manager.grouped_member_of(receiver(n)).is_some(),

@@ -51,8 +51,7 @@ const RS: Shape = Shape {
 // The export policy strips the suppression community, so a change of that
 // tag alone moves the member's RFC 7947 view without changing the shared row.
 const RS_POLICY: Shape = Shape { policy: true, ..RS };
-// Member 1 founds the group: it builds the table in its registration turn,
-// then pages its own initial table.
+// Member 1 founds the group, then replays its own initial table.
 const RS_FOUNDER: Shape = Shape {
     founder: false,
     ..RS_POLICY
@@ -126,6 +125,217 @@ fn join_pcb(
     rx
 }
 
+#[test]
+fn control_founder_repairs_pre_policy_tags_or_retires_its_index() {
+    for cancel in [false, true] {
+        let (mut manager, _tx, _) = fixture(0);
+        let rows = (0..ROWS)
+            .map(|n| input(prefixes(n)[0], SOURCE, 100, true))
+            .collect();
+        manager.handle_update(test_routes_received(peer_v4(SOURCE), rows));
+        drain_route_chunks(&mut manager);
+        let mut rx = join_pcb(&mut manager, 1, 1, RS_FOUNDER, 64);
+        let prefix = (0..32)
+            .find_map(|_| {
+                manager.advance_pending_initial_registration();
+                (0..ROWS)
+                    .map(|n| prefixes(n)[0])
+                    .find(|&p| manager.first_group_contains(p))
+            })
+            .expect("a staged suppression");
+        if cancel {
+            manager.handle_update(RibUpdate::PeerDown {
+                peer: receiver(1),
+                session_id: 1,
+            });
+            settle(&mut manager);
+            assert!(manager.grouped_member_of(receiver(1)).is_none());
+            assert!(rx.is_empty());
+            continue;
+        }
+        // The policy strips 0:ASN, so this only changes the pre-policy view.
+        manager.handle_update(test_routes_received(
+            peer_v4(SOURCE),
+            vec![input(prefix, SOURCE, 100, false)],
+        ));
+        drain_route_chunks(&mut manager);
+        settle(&mut manager);
+        let mut rows = Table::new();
+        let mut ends = 0;
+        read_into(&mut rx, &mut rows, &mut ends);
+        assert_eq!(ends, 1);
+        assert_eq!(rows.keys().copied().collect::<Vec<_>>(), [prefix]);
+        let gid = manager.grouped_member_of(receiver(1)).unwrap();
+        let group = &manager.group_ribs[&gid];
+        assert_eq!(group.advertised_count_for(receiver(1)), 1);
+        assert_eq!(group.rs_index_rows(), group.fresh_rs_index_rows());
+    }
+}
+
+/// Count the registration poll too: looking only at the replay pages misses
+/// both a synchronous founder and an index built when the first member joins.
+async fn control_join_work(
+    pages: u16,
+    transparent_first: bool,
+) -> super::super::policy_work::Build {
+    use super::super::policy_work::{Build, snapshot};
+    use std::future::{Future, poll_fn};
+
+    let (mut manager, tx, _) = fixture(0);
+    let rows = pages * u16::try_from(crate::loc_rib::REGISTRATION_PAGE_SIZE).unwrap();
+    let suppressed = |n: u16| n.is_multiple_of(128);
+    let input_rows = (0..rows)
+        .map(|n| input(prefixes(n)[0], SOURCE, 100, suppressed(n)))
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), input_rows));
+    drain_route_chunks(&mut manager);
+    manager.initial_member_replays.min_routes = Some(1);
+    // An unrelated single-best client already uses controls. Member 1
+    // will be the first controlled client of the transparent PCB group.
+    let _other_group = transparent_first.then(|| {
+        let rx = join_pcb(&mut manager, 8, 1, RS, 4096);
+        settle(&mut manager);
+        rx
+    });
+    let mut founder = transparent_first.then(|| join_pcb(&mut manager, 9, 1, PCB, 4096));
+    if let Some(rx) = &mut founder {
+        settle(&mut manager);
+        while rx.try_recv().is_ok() {}
+        // The control index must also reflect writes after publication.
+        manager.handle_update(test_routes_received(
+            peer_v4(SOURCE),
+            vec![input(prefixes(0)[0], SOURCE, 100, false)],
+        ));
+        drain_route_chunks(&mut manager);
+    }
+    let peer = receiver(1);
+    manager.handle_update(RibUpdate::SetPeerRsControl {
+        peer,
+        session_id: 1,
+        rs_control_asn: Some(RS_ASN),
+    });
+    let (out, mut rx) = mpsc::channel(64);
+    let mut up = test_peer_up(peer, 1, out);
+    let RibUpdate::PeerUp {
+        peer_asn,
+        per_client_best,
+        export_policy,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *peer_asn = asn(1);
+    *per_client_best = transparent_first;
+    *export_policy = (!transparent_first).then(strip_chain);
+    tx.try_send(up).unwrap();
+
+    let mut actor = Box::pin(manager.run_actor());
+    let mut tx = Some(tx);
+    let mut work = Build::default();
+    let mut expected: HashSet<_> = (0..rows)
+        .filter(|&n| !suppressed(n) || (transparent_first && n == 0))
+        .map(|n| prefixes(n)[0])
+        .collect();
+    let count = expected.len();
+    let mut ends = Vec::new();
+    let manager = poll_fn(|cx| {
+        let before = snapshot();
+        let result = actor.as_mut().poll(cx);
+        work.record(
+            &before,
+            snapshot(),
+            &[
+                "discovery",
+                "group_staged_key",
+                "pcb_rs_index_keys",
+                "rs_member_install",
+                "group_build_checkpoints",
+            ],
+        );
+        while let Ok(batch) = rx.try_recv() {
+            for row in batch.announce.iter() {
+                assert!(ends.is_empty() && expected.remove(&row.prefix));
+            }
+            ends.extend(batch.end_of_rib);
+        }
+        if !ends.is_empty() && tx.take().is_some() {
+            cx.waker().wake_by_ref();
+        }
+        result
+    })
+    .await;
+    assert!(expected.is_empty());
+    assert_eq!(ends, [FAMILY]);
+    let gid = manager.grouped_member_of(peer).unwrap();
+    if transparent_first {
+        assert_eq!(manager.grouped_member_of(receiver(9)), Some(gid));
+    }
+    let group = &manager.group_ribs[&gid];
+    assert_eq!(group.advertised_count_for(peer), count);
+    assert_eq!(group.rs_index_rows(), group.fresh_rs_index_rows());
+    work
+}
+
+#[tokio::test]
+async fn single_best_control_founder_pages_policy_and_index() {
+    check_control_join(false).await;
+}
+
+#[test]
+fn transparent_only_founder_leaves_indexing_to_the_first_control_member() {
+    let (mut manager, _tx, _) = fixture(0);
+    let rows = (0..ROWS)
+        .map(|n| input(prefixes(n)[0], SOURCE, 100, n.is_multiple_of(2)))
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), rows));
+    drain_route_chunks(&mut manager);
+    let _transparent = join_pcb(&mut manager, 9, 1, PCB, 64);
+    settle(&mut manager);
+    let gid = manager.grouped_member_of(receiver(9)).unwrap();
+    assert_eq!(manager.group_ribs[&gid].rs_index_rows().len(), 0);
+    let mut rx = join_pcb(&mut manager, 1, 1, PCB_RS, 64);
+    settle(&mut manager);
+    let mut rows = Table::new();
+    let mut ends = 0;
+    read_into(&mut rx, &mut rows, &mut ends);
+    assert_eq!(ends, 1);
+    assert_eq!(manager.grouped_member_of(receiver(1)), Some(gid));
+    assert_eq!(rows.len(), usize::from(ROWS) / 2);
+    for n in 0..ROWS {
+        assert_eq!(rows.contains_key(&prefixes(n)[0]), !n.is_multiple_of(2));
+    }
+    assert_eq!(
+        manager.group_ribs[&gid].advertised_count_for(receiver(1)),
+        rows.len()
+    );
+}
+
+#[tokio::test]
+async fn transparent_pcb_founder_indexes_before_first_control_join() {
+    check_control_join(true).await;
+}
+
+async fn check_control_join(transparent_first: bool) {
+    const PAGE: usize = crate::loc_rib::REGISTRATION_PAGE_SIZE;
+    let small = control_join_work(8, transparent_first).await;
+    let large = control_join_work(32, transparent_first).await;
+    eprintln!("8 pages: {:?}; 32 pages: {:?}", small.peak, large.peak);
+    for work in [small, large] {
+        for stage in [
+            "discovery",
+            "group_staged_key",
+            "pcb_rs_index_keys",
+            "rs_member_install",
+        ] {
+            assert!(
+                work.peak.get(stage).copied().unwrap_or(0) <= PAGE,
+                "{stage}: {work:?}"
+            );
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Change {
     source: usize,
@@ -192,7 +402,14 @@ impl Run {
         let gid = manager.grouped_member_of(receiver(9));
         manager.initial_member_replays.min_routes = Some(if paced { 1 } else { usize::MAX });
         let builds = manager.adj_rib_out_commit_stats.resync_builds;
+        if !paced {
+            manager.first_group_build_min_routes = usize::MAX;
+        }
         let rx = join_pcb(&mut manager, 1, 1, shape, 64);
+        if !shape.founder && paced {
+            assert!(manager.first_group_build.is_some());
+            settle(&mut manager);
+        }
         assert_eq!(manager.is_initial_member_replay(receiver(1)), paced);
         assert_eq!(gid.is_some(), shape.founder);
         Self {

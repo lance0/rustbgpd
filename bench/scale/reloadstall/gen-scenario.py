@@ -331,6 +331,8 @@ for fname, reject_prefix, community in GENERATIONS:
     )
     if pacing_deny == "1":
         filter_term += "    term stable-denial { if route.prefix == 20.0.0.0/24 { reject } }\n"
+    for i, prefix in enumerate(os.environ.get("GEN_IXP_DENIED", "").split()):
+        filter_term += f"    term ixp-{i} {{ if route.prefix == {prefix} {{ reject }} }}\n"
     # Reads peer context, so no changed peer is update-grouped; matches no stub.
     if export_peer_context:
         filter_term = "    term peer-gate { if peer.asn == 64496 { reject } }\n" + filter_term
