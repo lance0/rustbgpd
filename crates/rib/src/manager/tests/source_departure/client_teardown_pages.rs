@@ -406,7 +406,7 @@ fn restart_with_input(end: RibUpdate) -> (RibManager, mpsc::Sender<RibUpdate>) {
 }
 
 #[tokio::test(start_paused = true)]
-async fn gr_output_cleanup_fences_reconnect_and_next_loss() {
+async fn gr_output_cleanup_fences_reconnect_before_next_loss() {
     let peer = member(0);
     let (mut manager, tx) = restart_with_input(restart_member(0));
     let first = manager.next_gr_deadline().unwrap();

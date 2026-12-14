@@ -1209,10 +1209,12 @@ stay ordered behind the departure.
 
 Both ordinary teardown and entry into graceful restart detach the receiver's
 private advertised routes, pending regroup baseline, OTC records and exact
-export rejections. If the receiver was the last member of a single-best
-unicast group, the same job frees the shared table, including its OTC records.
-Per-client-best tables and groups staging VPN or EVPN routes still retire in
-one turn, as does output replaced during collision or failover.
+export rejections. If the receiver was the last member of a single-best unicast
+group, the same job frees the shared table, including its OTC records.
+Per-client-best tables and groups staging VPN or EVPN routes still retire in one
+turn, as does output replaced during collision or failover. So does all of this
+output when a reconnected receiver ends without a restart while its retention
+window is still open, or when a graceful-restart end leaves no family to retain.
 
 Detached rows become inaccessible immediately. Ordinary teardown also frees
 export-policy denial history. Graceful restart keeps that history and marks
