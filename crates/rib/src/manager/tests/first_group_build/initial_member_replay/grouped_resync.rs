@@ -8,6 +8,8 @@ use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::manager::tests::update_groups::deny_statement;
 use crate::update::{RoutePageError, RouteQueryScope};
 
+mod queue_ownership;
+
 /// Keys a proof mutation touches, counted per commit.
 const PROOF_VISITS: &str = "admitted_proof_visits";
 
@@ -50,7 +52,7 @@ type Model = BTreeMap<Prefix, BTreeMap<Ipv4Addr, u32>>;
 
 struct Lagged {
     manager: RibManager,
-    _tx: mpsc::Sender<RibUpdate>,
+    tx: mpsc::Sender<RibUpdate>,
     peer: PeerId,
     rx: mpsc::Receiver<OutboundRouteUpdate>,
     /// What the member holds, from the pages it was sent.
@@ -114,7 +116,7 @@ impl Lagged {
         finish(&mut manager);
         let mut lagged = Self {
             manager,
-            _tx: tx,
+            tx,
             peer,
             rx,
             state: Inventory::new(),

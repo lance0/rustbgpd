@@ -607,6 +607,7 @@ async fn single_key_churn_before_every_turn_still_completes_the_reconcile() {
         });
         drain_route_chunks(&mut manager);
         manager.advance_pending_initial_registration();
+        manager.assert_initial_member_replay_queues();
         let expected = if present { &with_key } else { &base };
         while let Ok(page) = rx.try_recv() {
             apply_counting_markers(&mut state, expected, &mut markers, page);

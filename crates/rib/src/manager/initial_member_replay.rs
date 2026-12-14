@@ -302,6 +302,46 @@ impl RibManager {
     }
 
     #[cfg(test)]
+    pub(super) fn assert_initial_member_replay_queues(&self) {
+        for &peer in self.initial_member_replays.members.keys() {
+            let (rewind, ready, blocked) =
+                self.initial_member_replay_owner(peer).expect("live replay");
+            assert!(
+                ready + blocked == 1,
+                "{peer}: live replay (rewind={rewind}) in {ready} ready and {blocked} blocked queues"
+            );
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn initial_member_replay_owner(&self, peer: PeerId) -> Option<(bool, usize, usize)> {
+        let replay = self.initial_member_replays.members.get(&peer)?;
+        Some((
+            replay.rewind,
+            self.initial_member_replays
+                .ready
+                .iter()
+                .filter(|&&p| p == peer)
+                .count(),
+            self.initial_member_replays
+                .blocked
+                .iter()
+                .filter(|&&p| p == peer)
+                .count(),
+        ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn take_initial_member_replay_ready(&mut self, peer: PeerId) -> bool {
+        if self.initial_member_replays.ready.front() == Some(&peer) {
+            self.initial_member_replays.ready.pop_front();
+            true
+        } else {
+            false
+        }
+    }
+
+    #[cfg(test)]
     pub(super) fn set_initial_member_replay_body_room(&mut self, peer: PeerId, room: usize) {
         if let Some(replay) = self.initial_member_replays.members.get_mut(&peer) {
             replay.changes.set_body_room(room);
@@ -775,6 +815,15 @@ impl RibManager {
         true
     }
 
+    /// A caller does not requeue a live replay; a rewind that was pending
+    /// must keep its one queue place across this turn.
+    fn keep_rewinding_replay_queued(&mut self, peer: PeerId) {
+        let replays = &mut self.initial_member_replays;
+        if !replays.ready.contains(&peer) && !replays.blocked.contains(&peer) {
+            replays.ready.push_back(peer);
+        }
+    }
+
     /// Rewind a replay that lost track of its member's table into a paced
     /// reconcile, or hand it to the dirty resync when it cannot reconcile:
     /// its proof is gone, another owner already marked it dirty, or the
@@ -841,6 +890,7 @@ impl RibManager {
                     self.force_outbound_peers.remove(&peer);
                     self.refresh_eor_retry(peer);
                 }
+                self.keep_rewinding_replay_queued(peer);
                 return true;
             }
             if replay.rearms > MAX_REARMS {
@@ -864,10 +914,7 @@ impl RibManager {
                 // A rider leaves its cohort's scan: the rescan is its own.
                 let (rode, universe) = (replay.lap.take().is_some(), replay.universe);
                 self.stop_replay_scan(peer, rode, universe);
-                let replays = &mut self.initial_member_replays;
-                if !replays.ready.contains(&peer) && !replays.blocked.contains(&peer) {
-                    replays.ready.push_back(peer);
-                }
+                self.keep_rewinding_replay_queued(peer);
                 if cause == Cause::ForcedResync {
                     self.force_outbound_peers.remove(&peer);
                     self.refresh_eor_retry(peer);
