@@ -4469,6 +4469,28 @@ impl RibManager {
             })
     }
 
+    // The outbound owner need not be the newest session while a replacement
+    // waits for registration. A profile generation is not a new connection.
+    fn first_next_hop_refusal(&mut self, peer: PeerId, family: &str) -> bool {
+        const { assert!(rustbgpd_wire::CONFIGURED_FAMILIES.len() <= u16::BITS as usize) }
+        let Some(record) = self.outbound_session_ids.get(&peer).and_then(|id| {
+            self.live_sessions
+                .get_mut(&peer)?
+                .iter_mut()
+                .find(|s| s.session_id == *id)
+        }) else {
+            return true;
+        };
+        let slot = rustbgpd_wire::CONFIGURED_FAMILIES
+            .iter()
+            .position(|&(label, _, _)| label == family)
+            .expect("exact export uses configured family labels");
+        let bit = 1 << slot;
+        let first = record.next_hop_warned & bit == 0;
+        record.next_hop_warned |= bit;
+        first
+    }
+
     pub(in crate::manager) fn outbound_commit_failed(
         &self,
         peer: PeerId,
@@ -6861,9 +6883,19 @@ impl RibManager {
                     key.family_label(),
                     error.code().reason(),
                 );
-                // A session without a local IPv4 next hop refuses most of an
-                // IPv4 table; it warns once at establishment instead.
-                if error.code() == crate::update::ExactExportErrorCode::MissingIpv4NextHop {
+                // Missing local IPv4 warns at establishment. Other next-hop
+                // mismatches become apparent only at the first refused route.
+                let advice = error.session_advice(&key);
+                if let Some(action) = advice
+                    && self.first_next_hop_refusal(peer, key.family_label())
+                {
+                    warn!(%peer, family = key.family_label(), reason = error.code().as_str(),
+                        detail = error.detail(), action,
+                        "session cannot export routes with this next hop");
+                }
+                if advice.is_some()
+                    || error.code() == crate::update::ExactExportErrorCode::MissingIpv4NextHop
+                {
                     debug!(%peer, identity = %key.bounded_log_identity(),
                         reason = error.code().as_str(), detail = error.detail(),
                         profile_generation = snapshot.generation(),

@@ -2773,6 +2773,7 @@ impl RibManager {
             });
         let record = LiveSessionRecord {
             session_id,
+            next_hop_warned: previous_session.map_or(0, |record| record.next_hop_warned),
             registration_wait_since: None,
             registration_policy_fallback: false,
             registration_pcb_overflows: 0,

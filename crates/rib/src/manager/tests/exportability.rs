@@ -17,6 +17,7 @@ use crate::update::{
 struct MockExportConfig {
     generation: u64,
     rejected: HashSet<ExactExportKey>,
+    refusal: Option<ExactExportError>,
     required_scope: Option<crate::route::NextHopScope>,
     equivalent_next_hop_actions: bool,
 }
@@ -33,6 +34,7 @@ impl MockExactExportEncoder {
             config: RwLock::new(MockExportConfig {
                 generation,
                 rejected: HashSet::new(),
+                refusal: None,
                 required_scope: None,
                 equivalent_next_hop_actions: false,
             }),
@@ -57,6 +59,7 @@ impl MockExactExportEncoder {
         *self.config.write().unwrap() = MockExportConfig {
             generation,
             rejected: rejected.into_iter().collect(),
+            refusal: None,
             required_scope: None,
             equivalent_next_hop_actions: false,
         };
@@ -106,6 +109,9 @@ impl ExactExportSnapshot for MockExactExportSnapshot {
     ) -> Result<ExactExportResult, ExactExportError> {
         let key = candidate.key();
         self.probed.lock().unwrap().push(key.clone());
+        if let Some(error) = &self.config.refusal {
+            return Err(error.clone());
+        }
         if let Some(scope) = &self.config.required_scope
             && let ExactExportCandidate::Unicast { route, .. } = candidate
             && route.next_hop_scope.as_deref() != Some(scope)
@@ -544,6 +550,160 @@ fn lazy_clean_group_prior_defers_only_for_a_resolved_eligible_stage() {
         )
         .is_none()
     );
+}
+
+fn refused_rows(
+    manager: &mut RibManager,
+    peer: PeerId,
+    encoder: &MockExactExportEncoder,
+    refusal: ExactExportError,
+    afi: Afi,
+    rows: std::ops::Range<u32>,
+) {
+    encoder.config.write().unwrap().refusal = Some(refusal);
+    let announce = rows
+        .map(|i| {
+            if afi == Afi::Ipv4 {
+                make_route(
+                    Ipv4Prefix::new(i.into(), 32),
+                    Ipv4Addr::new(198, 51, 100, 1),
+                )
+            } else {
+                make_v6_route(
+                    Ipv6Prefix::new(u128::from(i).into(), 128),
+                    "fe80::1".parse().unwrap(),
+                )
+            }
+        })
+        .collect();
+    assert!(commit_batch(
+        manager,
+        peer,
+        ExactBatch {
+            announce,
+            ..ExactBatch::default()
+        }
+    ));
+}
+
+#[tokio::test]
+async fn next_hop_refusal_warns_once_per_session_and_family() {
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let mut manager = test_manager();
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let _guard = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: events.clone(),
+    }
+    .scoped();
+    tracing::callsite::rebuild_interest_cache();
+    let enhe = ExactExportError::new(
+        ExactExportErrorCode::Ipv4RequiresExtendedNextHop,
+        "requires Extended Next Hop",
+    );
+    let no_local = ExactExportError::new(
+        ExactExportErrorCode::MissingIpv6NextHop,
+        "no usable local IPv6 next-hop",
+    );
+    let scoped = ExactExportError::link_local_scope(
+        "link-local next hop cannot be advertised outside its interface scope",
+    );
+    // The third session has the same reason label in both families.
+    for (session_id, v4, action) in [
+        (1, &enhe, "negotiate Extended Next Hop"),
+        (2, &enhe, "negotiate Extended Next Hop"),
+        (3, &no_local, "local_ipv6_nexthop"),
+    ] {
+        let encoder = MockExactExportEncoder::accepting(7);
+        manager.handle_update(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id,
+            encoder: encoder.clone(),
+        });
+        let (tx, _rx) = mpsc::channel(16);
+        let mut up = registration_with_sender(peer, session_id, tx);
+        if let RibUpdate::PeerUp {
+            sendable_families, ..
+        } = &mut up
+        {
+            *sendable_families = vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)];
+        }
+        manager.handle_update(up);
+        assert!(events.lock().unwrap().is_empty());
+        let rejected = |manager: &RibManager| {
+            counter_metric_value(
+                &manager.metrics,
+                "bgp_exact_export_rejections_total",
+                &[
+                    ("peer", &peer.label()),
+                    ("family", "ipv4_unicast"),
+                    ("reason", v4.code().as_str()),
+                ],
+            )
+        };
+        let send = |manager: &mut RibManager, refusal: &ExactExportError, afi, rows| {
+            refused_rows(manager, peer, &encoder, refusal.clone(), afi, rows);
+        };
+        let before = rejected(&manager);
+        send(&mut manager, v4, Afi::Ipv4, 0..10_000);
+        let first = events.lock().unwrap().len();
+        assert_eq!(manager.peer_unexportable[&peer].len(), 10_000);
+        assert!((rejected(&manager) - before - 10_000.0).abs() < f64::EPSILON);
+        // A new export profile is not another session.
+        encoder.set_profile(8, []);
+        send(&mut manager, v4, Afi::Ipv4, 10_000..10_002);
+        let next = events.lock().unwrap().len();
+        send(&mut manager, &scoped, Afi::Ipv6, 0..10_000);
+        let warnings = std::mem::take(&mut *events.lock().unwrap());
+        assert_eq!(
+            (first, next - first, warnings.len() - next),
+            (1, 0, 1),
+            "session {session_id}"
+        );
+        for (event, (family, reason, remedy)) in warnings.iter().zip([
+            ("ipv4_unicast", v4.code(), action),
+            ("ipv6_unicast", scoped.code(), "global IPv6 next hop"),
+        ]) {
+            assert_eq!(event.0["peer"], peer.to_string());
+            assert_eq!(event.0["family"], family);
+            assert_eq!(event.0["reason"], reason.as_str());
+            assert!(event.0["action"].contains(remedy));
+            assert!(!event.0.contains_key("identity"));
+        }
+        manager.handle_update(RibUpdate::PeerDown { peer, session_id });
+        events.lock().unwrap().clear();
+    }
+}
+
+#[test]
+fn individual_export_errors_still_warn_per_route() {
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 1));
+    let mut manager = test_manager();
+    let encoder = MockExactExportEncoder::accepting(1);
+    let _rx = register_exact_target(&mut manager, peer, encoder.clone());
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let _guard = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: events.clone(),
+    }
+    .scoped();
+    tracing::callsite::rebuild_interest_cache();
+    for (code, rows) in [
+        (ExactExportErrorCode::MessageTooLong, 0..2),
+        (ExactExportErrorCode::MissingIpv6NextHop, 2..4),
+    ] {
+        refused_rows(
+            &mut manager,
+            peer,
+            &encoder,
+            ExactExportError::new(code, "bad route"),
+            Afi::Ipv6,
+            rows,
+        );
+        let warnings = std::mem::take(&mut *events.lock().unwrap());
+        assert_eq!(warnings.len(), 2);
+        assert_ne!(warnings[0].0["identity"], warnings[1].0["identity"]);
+    }
 }
 
 #[test]

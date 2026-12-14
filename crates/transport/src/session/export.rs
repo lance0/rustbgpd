@@ -2482,8 +2482,9 @@ fn exact_export_result(
             ExportProbeError::Encode(_) | ExportProbeError::UnmodeledEvpnRouteType => {
                 ExactExportErrorCode::Encoding
             }
-            ExportProbeError::MissingIpv6NextHop | ExportProbeError::LinkLocalNextHopScope => {
-                ExactExportErrorCode::MissingIpv6NextHop
+            ExportProbeError::MissingIpv6NextHop => ExactExportErrorCode::MissingIpv6NextHop,
+            ExportProbeError::LinkLocalNextHopScope => {
+                return ExactExportError::link_local_scope(error);
             }
             ExportProbeError::MissingIpv4NextHop => ExactExportErrorCode::MissingIpv4NextHop,
             ExportProbeError::Ipv4RequiresExtendedNextHop
@@ -3147,6 +3148,25 @@ mod tests {
             "new Add-Path profile changes wire bytes"
         );
         assert!(Arc::ptr_eq(&new, &encoder.snapshot()));
+    }
+
+    #[test]
+    fn only_scope_refusals_get_the_link_local_session_warning() {
+        let key = rustbgpd_rib::ExactExportKey::Unicast(
+            Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 64)),
+            0,
+        );
+        for error in [
+            ExportProbeError::MissingIpv6NextHop,
+            ExportProbeError::LinkLocalNextHopScope,
+        ] {
+            let scope = error == ExportProbeError::LinkLocalNextHopScope;
+            let detail = error.to_string();
+            let refusal = exact_export_result(Err(error)).unwrap_err();
+            assert_eq!(refusal.code(), ExactExportErrorCode::MissingIpv6NextHop);
+            assert_eq!(refusal.detail(), detail);
+            assert_eq!(refusal.session_advice(&key).is_some(), scope);
+        }
     }
 
     #[test]
