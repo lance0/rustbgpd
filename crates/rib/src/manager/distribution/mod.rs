@@ -15034,12 +15034,32 @@ impl RibManager {
                         );
                     }
 
-                    // Resolve the common export inputs once per target.
-                    let export_pol = self
-                        .export_policy_for(peer)
-                        .map(rustbgpd_policy::PolicyChain::share);
-                    let sendable = self.peer_sendable_families.get(&peer).cloned();
-                    let llgr = self.peer_advertised_llgr_families.get(&peer).cloned();
+                    // Group membership covers unicast only. A different family
+                    // may still stage private rows for the same peer this pass.
+                    let private_unicast = member_of.is_none();
+                    let (export_pol, sendable, llgr, peer_add_path_send_families) =
+                        if private_unicast
+                            || !effective_flowspec_rules.is_empty()
+                            || !effective_evpn_keys.is_empty()
+                            || !effective_bgpls_keys.is_empty()
+                            || !effective_l3vpn_keys.is_empty()
+                            || !effective_labeled_keys.is_empty()
+                            || !effective_rtc_keys.is_empty()
+                        {
+                            #[cfg(test)]
+                            super::tests::grouped_move_work::count("private staging inputs", 1);
+                            (
+                                self.export_policy_for(peer).map(PolicyChain::share),
+                                self.peer_sendable_families.get(&peer).cloned(),
+                                self.peer_advertised_llgr_families.get(&peer).cloned(),
+                                self.peer_add_path_send_families
+                                    .get(&peer)
+                                    .cloned()
+                                    .unwrap_or_default(),
+                            )
+                        } else {
+                            (None, None, None, Vec::default())
+                        };
                     let target_is_ebgp = self.peer_is_ebgp.get(&peer).copied().unwrap_or(true);
                     let interpret_rfc1997 = self.peer_interpret_rfc1997.contains(&peer);
                     let rs_control_asn = self.peer_rs_control.get(&peer).copied();
@@ -15050,21 +15070,15 @@ impl RibManager {
                     let cluster_id = self.cluster_id;
                     let peer_add_path_send_max =
                         self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
-                    let peer_add_path_send_limits = self
-                        .peer_add_path_send_limits
-                        .get(&peer)
-                        .cloned()
-                        .unwrap_or_default();
-                    let peer_add_path_send_families = self
-                        .peer_add_path_send_families
-                        .get(&peer)
-                        .cloned()
-                        .unwrap_or_default();
-                    // Each negotiated ORF family filter shares its state by reference count.
-                    let orf_filters = self.peer_orf_filters.get(&peer).cloned();
-                    // ADR-0137 conditional-advertisement gate; `None` unless an
-                    // attached definition is suppressing (or pending).
-                    let conditional = self.conditional_gate(peer, false);
+                    let (orf_filters, orf_gated, conditional) = if private_unicast {
+                        (
+                            self.peer_orf_filters.get(&peer),
+                            self.peer_orf_pending.get(&peer),
+                            self.conditional_gate(peer, false),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
                     // RFC 9107 ORR: a peer bound to a vantage that resolved this
                     // pass takes the per-vantage best below; an unresolved
                     // vantage silently falls back to the standard single-best
@@ -15076,14 +15090,9 @@ impl RibManager {
                         .map(|spf| (&self.orr.topology, spf));
                     let per_client_best = self.private_per_client_best(peer);
                     let rtc_filter = self.rtc_export_filter(peer, sendable.as_ref());
-                    let common_recovery_fallback = is_dirty
-                        && member_of.is_none()
-                        && self.group_recovery_fallback(peer).is_some();
-                    let orf_gated = self
-                        .peer_orf_pending
-                        .get(&peer)
-                        .cloned()
-                        .unwrap_or_default();
+                    let peer_add_path_send_limits = self.peer_add_path_send_limits.get(&peer);
+                    let common_recovery_fallback =
+                        is_dirty && private_unicast && self.group_recovery_fallback(peer).is_some();
                     let loc_rib = &self.loc_rib;
                     let loc_rib_len = loc_rib.len();
                     let target_series = self.peer_series(peer);
@@ -15104,7 +15113,7 @@ impl RibManager {
                     // members skip the per-prefix staging wholesale — their
                     // unicast update was assembled from the group table above.
                     let empty_prefixes: HashSet<Prefix> = HashSet::new();
-                    let staging_prefixes: &HashSet<Prefix> = if member_of.is_none() {
+                    let staging_prefixes: &HashSet<Prefix> = if private_unicast {
                         &effective_prefixes
                     } else {
                         &empty_prefixes
@@ -15131,7 +15140,7 @@ impl RibManager {
                         let family = prefix_family(prefix);
                         // RFC 5291 §6 gate: suppress this family's advertisement (incl.
                         // ongoing churn) until the peer's first ROUTE-REFRESH lifts it.
-                        if orf_gated.contains(&family) {
+                        if orf_gated.is_some_and(|pending| pending.contains(&family)) {
                             if draining {
                                 unstaged_prefixes.push(*prefix);
                             }
@@ -15140,10 +15149,10 @@ impl RibManager {
                         let rows_before = unicast.announce.len()
                             + unicast.withdraw.len()
                             + unicast.pcb_otc_blocked.len();
-                        let orf = orf_filters.as_ref().and_then(|m| m.get(&family));
+                        let orf = orf_filters.and_then(|m| m.get(&family));
                         let prefix_send_max = if peer_add_path_send_families.contains(&family) {
                             peer_add_path_send_limits
-                                .get(&family)
+                                .and_then(|limits| limits.get(&family))
                                 .copied()
                                 .unwrap_or(peer_add_path_send_max)
                         } else {
@@ -15522,7 +15531,7 @@ impl RibManager {
                         llgr: llgr.as_ref(),
                         orr_ctx,
                         add_path_send_max: peer_add_path_send_max,
-                        add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
+                        add_path_send_limits: peer_add_path_send_limits,
                         add_path_send_families: &peer_add_path_send_families,
                         export_pol: export_pol.as_ref(),
                         force: is_force,
