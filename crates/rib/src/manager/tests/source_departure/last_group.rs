@@ -160,6 +160,123 @@ async fn last_group_release_bounds_every_poll_as_tables_double() {
     assert!(failures.is_empty(), "{failures:#?}");
 }
 
+async fn returning_last_member() -> (RibManager, mpsc::Receiver<OutboundRouteUpdate>) {
+    use super::private_retirement_work::{member_addr, restart_member};
+    use crate::manager::tests::lifecycle::test_session_routes_received;
+
+    let (mut m, old) = Group::PerClient.seed(4096);
+    register_test_peer(&mut m, peer_v4(OTHER), 0);
+    let input = (0..17_000)
+        .map(|i| {
+            let mut route = make_route(prefix(10_000 + i), member_addr(0));
+            route.attributes = AttrSet::new(vec![PathAttribute::Med(i)]);
+            route
+        })
+        .collect();
+    m.handle_update(test_session_routes_received(member(0), 1, input));
+    drain_route_chunks(&mut m);
+    drop(old);
+    m.handle_update(restart_member(0));
+    drain_source_departure(&mut m);
+    let (up, mut fresh) = Group::PerClient.register(2);
+    // Return replay credit after each envelope until the outbound End-of-RIB.
+    let (setup, rx) = mpsc::channel(1);
+    m.rx = rx;
+    setup.try_send(up).unwrap();
+    let actor = tokio::spawn(m.run_actor());
+    let mut sent = 0;
+    loop {
+        let update = delivered(
+            tokio::time::timeout(std::time::Duration::from_secs(1), fresh.recv())
+                .await
+                .unwrap()
+                .unwrap(),
+        );
+        sent += update
+            .announce
+            .iter()
+            .filter(|route| update.announce_source_exclusion != Some(route.peer))
+            .count();
+        if update.end_of_rib.contains(&V4) {
+            break;
+        }
+    }
+    assert_eq!(sent, 4096);
+    drop(setup);
+    (actor.await.unwrap(), fresh)
+}
+
+/// A terminal loss before End-of-RIB retires both the client's per-client-best
+/// table and its stale input. The final sweep must follow both releases.
+#[tokio::test(start_paused = true)]
+async fn last_per_client_disconnect_during_restart_sweeps_after_delivery() {
+    thread_local! {
+        static INTERLEAVED: Cell<bool> = const { Cell::new(false) };
+        static SWEPT: Cell<bool> = const { Cell::new(false) };
+    }
+    let (mut m, _writer) = Box::pin(returning_last_member()).await;
+    let gid = m.grouped_member_of(member(0)).unwrap();
+    assert_eq!(m.group_ribs[&gid].members.len(), 1);
+    assert!(m.gr_peers.contains_key(&member(0)));
+    assert!(m.attr_intern.gc_split());
+    assert_eq!(m.attr_intern.len(), 17_001);
+
+    INTERLEAVED.set(false);
+    SWEPT.set(false);
+    m.actor_turn_check = Some(|m| {
+        if m.source_departure.is_some() && m.loc_rib.get(&Prefix::V4(probe_prefix())).is_some() {
+            INTERLEAVED.set(true);
+        }
+        if m.current_session_id(member(0)).is_none()
+            && m.source_departure.is_none()
+            && m.attr_intern_gc_deadline.is_none()
+        {
+            SWEPT.set(true);
+        }
+    });
+    let (tx, rx) = mpsc::channel(8);
+    m.rx = rx;
+    tx.try_send(down_member(0, 2)).unwrap();
+    tx.try_send(announce(OTHER, probe_prefix())).unwrap();
+    let mut producer = Some(tx);
+    let started = tokio::time::Instant::now();
+    let mut actor = Box::pin(m.run_actor());
+    let mut retired = 0;
+    let mut pages = 0;
+    take_retired_work();
+    let run = poll_fn(|cx| {
+        crate::attr_intern::GC_VISITS.set(0);
+        let state = actor.as_mut().poll(cx);
+        let work = take_retired_work();
+        assert!(work <= REGISTRATION_PAGE_SIZE);
+        retired += work;
+        if crate::attr_intern::GC_VISITS.get() > 0 {
+            pages += 1;
+        }
+        if SWEPT.get() {
+            producer.take();
+        }
+        state
+    });
+    let end = tokio::time::timeout(crate::manager::ATTR_INTERN_GC_INTERVAL, run)
+        .await
+        .expect("departure must schedule its sweep without waiting for a later timer");
+    assert!(INTERLEAVED.get());
+    assert!(retired >= 4096);
+    assert_eq!(pages, crate::fast_hash::SHARDS);
+    assert!(started.elapsed() < crate::manager::ATTR_INTERN_GC_INTERVAL);
+    assert!(!end.group_ribs.contains_key(&gid));
+    assert!(!end.gr_peers.contains_key(&member(0)));
+    assert_eq!(end.loc_rib.len(), 4097);
+    assert_eq!(end.attr_intern.len(), 1);
+    let live = &end
+        .loc_rib
+        .get(&Prefix::V4(probe_prefix()))
+        .unwrap()
+        .attributes;
+    assert!(Arc::ptr_eq(live, &end.attr_intern.get(live).unwrap()));
+}
+
 #[derive(Default)]
 struct View {
     unicast: HashMap<Prefix, Route>,
