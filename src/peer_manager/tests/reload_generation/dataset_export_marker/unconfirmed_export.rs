@@ -362,16 +362,18 @@ async fn missing_ack_during_restore_never_reinstalls_the_candidate() {
     rig.shutdown().await;
 }
 
-#[tokio::test(start_paused = true)]
-async fn a_late_rib_restore_receipt_cannot_turn_the_failure_clean() {
-    let mut rig = RealRib::start_with(PAIR.map(|p| member(p, MOVED, false, true)).to_vec()).await;
-    let change = targets(&rig);
-    rig.harness.counters[&addr(PAIR[1])]
-        .late_export_acks
-        .store(1, Ordering::SeqCst);
+type HeldRestore = (
+    Vec<rustbgpd_rib::PeerExportPolicyRestoreReceipt>,
+    oneshot::Sender<Result<Vec<rustbgpd_rib::PeerExportPolicyRestoreReceipt>, RibCommandError>>,
+);
+
+fn hold_restore_receipts(
+    rig: &mut RealRib,
+    expected: &'static [&'static str],
+) -> (mpsc::Receiver<HeldRestore>, tokio::task::JoinHandle<()>) {
     let (tx, mut rx) = mpsc::channel(16);
     let downstream = std::mem::replace(&mut rig.harness.mgr.rib_tx, tx);
-    let (held, mut release) = mpsc::channel(1);
+    let (held, release) = mpsc::channel(1);
     let relay = tokio::spawn(async move {
         while let Some(command) = rx.recv().await {
             if let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
@@ -384,7 +386,7 @@ async fn a_late_rib_restore_receipt_cannot_turn_the_failure_clean() {
                         .iter()
                         .map(|r| r.peer.addr())
                         .collect::<Vec<_>>(),
-                    PAIR[..2].iter().map(|p| addr(p)).collect::<Vec<_>>()
+                    expected.iter().map(|p| addr(p)).collect::<Vec<_>>()
                 );
                 let (to_relay, read) = oneshot::channel();
                 downstream
@@ -405,6 +407,87 @@ async fn a_late_rib_restore_receipt_cannot_turn_the_failure_clean() {
             }
         }
     });
+    (release, relay)
+}
+
+/// P resumes after missing both forward probes but before Q's OLD
+/// receipt reaches the manager. A state answer isn't a Route Refresh.
+#[tokio::test(start_paused = true)]
+async fn recovery_before_a_siblings_restore_receipt_preserves_refresh_debt() {
+    let (q, p) = (addr(PAIR[0]), addr(REFRESHED));
+    let mut rig = RealRib::registered(
+        vec![
+            member(PAIR[0], MOVED, false, true),
+            member(REFRESHED, KEPT, true, true),
+        ],
+        generation_session,
+    )
+    .await;
+    let (mut held, relay) = hold_restore_receipts(&mut rig, &[PAIR[0]]);
+    // Leave P owing a refresh under its installed import chain. The next
+    // generation changes only Q, which sorts before the retry of P.
+    rig.fail_refresh(PeerCommandError::SendFailed("writer refused".into()));
+    let h = &mut rig.harness;
+    let partial = h
+        .mgr
+        .set_honor_graceful_shutdown(true, None)
+        .await
+        .unwrap_err();
+    assert_eq!(partial.failed.len(), 1);
+    assert!(h.mgr.peers[&key(p)].pending_refresh);
+    let mut candidate = h.mgr.current_config.clone();
+    candidate.neighbors[0].export_policy_chain = vec!["guard".into()];
+    let session = h.counters[&p].clone();
+    let queries = session.state_queries.load(Ordering::SeqCst);
+    let refreshes = session.route_refreshes.load(Ordering::SeqCst);
+    let original = h.mgr.peers[&key(p)].handle().commands_sender();
+    let (resume, wait) = oneshot::channel();
+    *session.resume_state_query.lock().unwrap() = Some(wait);
+
+    let mut apply = Box::pin(h.apply(&candidate));
+    let (receipts, reply) = tokio::select! {
+        result = &mut apply => panic!("settled without Q's restore: {result:?}"),
+        receipt = held.recv() => receipt.unwrap(),
+    };
+    assert!(matches!(receipts.as_slice(),
+        [rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored { peer, .. }] if peer.addr() == q));
+    resume.send(()).unwrap();
+    let fresh = PeerHandle::query_state_outcome_with(original.clone(), PEER_QUERY_TIMEOUT).await;
+    assert!(
+        matches!(fresh, rustbgpd_transport::StateQueryOutcome::State(state) if state.fsm_state == SessionState::Established)
+    );
+    assert_eq!(session.state_queries.load(Ordering::SeqCst), queries + 3);
+    reply.send(Ok(receipts)).unwrap();
+    let outcome = apply.await;
+    assert!(
+        matches!(&outcome, ReloadGenerationOutcome::FullyCompensated(reason) if reason.contains("policy_state_retry_exhausted")),
+        "{outcome:?}"
+    );
+    assert_eq!(session.route_refreshes.load(Ordering::SeqCst), refreshes);
+    assert!(original.same_channel(&h.mgr.peers[&key(p)].handle().commands_sender()));
+    for (peer, med) in [(p, 5), (q, 10)] {
+        let managed = &h.mgr.peers[&key(peer)];
+        assert_eq!(
+            (managed.pending_refresh, managed.pending_export_apply),
+            (peer == p, false)
+        );
+        let client = rig.clients.get_mut(&peer).unwrap();
+        client.drain();
+        assert_eq!(client.routes, BTreeMap::from([(ALLOWED, Some(med))]));
+    }
+    assert!(rig.clients[&q].sent.contains(&(ALLOWED, Some(1))));
+    rig.shutdown().await;
+    relay.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_late_rib_restore_receipt_cannot_turn_the_failure_clean() {
+    let mut rig = RealRib::start_with(PAIR.map(|p| member(p, MOVED, false, true)).to_vec()).await;
+    let change = targets(&rig);
+    rig.harness.counters[&addr(PAIR[1])]
+        .late_export_acks
+        .store(1, Ordering::SeqCst);
+    let (mut release, relay) = hold_restore_receipts(&mut rig, &PAIR[..2]);
     let failure = rig
         .harness
         .mgr

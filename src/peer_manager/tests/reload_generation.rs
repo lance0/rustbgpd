@@ -59,6 +59,7 @@ struct GenerationSessionCounters {
     states: Mutex<std::collections::VecDeque<SessionState>>,
     no_route_refresh: AtomicBool,
     state_queries: AtomicU32,
+    resume_state_query: Mutex<Option<oneshot::Receiver<()>>>,
     drop_state_after: AtomicU32,
     /// 1-based state queries whose reply arrives only after the ordinary
     /// per-peer probe deadline.
@@ -185,6 +186,10 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                 }
                 PeerCommand::QueryState { reply } => {
                     let query = in_task.state_queries.fetch_add(1, Ordering::SeqCst) + 1;
+                    let resume = in_task.resume_state_query.lock().unwrap().take();
+                    if let Some(resume) = resume {
+                        resume.await.unwrap();
+                    }
                     let drop_after = in_task.drop_state_after.load(Ordering::SeqCst);
                     if drop_after != 0 && query >= drop_after {
                         drop(reply);
