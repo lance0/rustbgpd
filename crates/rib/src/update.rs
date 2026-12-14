@@ -4307,17 +4307,17 @@ pub enum RibUpdate {
     /// Contract: replacements naming peers no longer registered for
     /// outbound updates are skipped (a reconnect installs the desired
     /// policy — the same posture as the serial per-peer loop this
-    /// replaces). Changed residual members (every member outside a shared
-    /// cohort), including sessions with no sendable families, are not
-    /// applied: their installed chain is left as it was and the reply names
-    /// them in caller order, for the caller to apply through
-    /// [`RibUpdate::ApplyPacedExportPolicies`], a few per command within a
-    /// turn budget, so that other RIB work runs between those commands.
-    /// Shared cohorts commit in the one synchronous call: there is no
-    /// partial-state failure mode after the first mutation. Per-member wire delivery is best-effort — a
-    /// member whose emission cannot be prepared (closed channel, encoder
-    /// churn, exact-export rejection) is marked dirty and healed by the
-    /// ordinary resync from the already-committed state.
+    /// replaces). The reply lists unapplied members in caller order.
+    /// They retain their installed chain until the caller sends them through
+    /// [`RibUpdate::ApplyPacedExportPolicies`]. This includes changed members
+    /// outside a shared cohort, even sessions with no sendable families.
+    ///
+    /// On large tables a cohort can also hand back individual members. For
+    /// example, if a previous policy still owes withdrawals during selection
+    /// deferral and the sent-route record cannot grow, the member keeps its
+    /// source table and record while ready siblings commit. For members
+    /// that do commit, wire delivery is best-effort: a failed send leaves
+    /// the member dirty for resync from the committed state.
     ReplacePeerExportPoliciesAuthoritatively {
         /// Replacements in caller transaction order.
         replacements: Vec<PeerExportPolicyReplacement>,
@@ -4365,11 +4365,9 @@ pub enum RibUpdate {
     /// Otherwise replacements execute in reverse supplied order and return one
     /// ordered [`PeerExportPolicyRestoreReceipt`] per input member. A missing
     /// outbound registration is acknowledged as `NotFound`, never silently
-    /// collapsed into success. Shared cohorts are restored in this call. A
-    /// changed residual member is left on its installed chain and
-    /// acknowledged as `Deferred`, including sessions with no sendable
-    /// families, as the forward batch hands such members back: the caller
-    /// restores them through
+    /// collapsed into success. As in the forward batch, a member handed
+    /// back even from a shared cohort keeps its installed chain and is
+    /// acknowledged as `Deferred`. The caller restores these members through
     /// [`RibUpdate::RestorePacedExportPolicies`]. The command is never
     /// skipped, whether or not its caller still holds the reply.
     RestorePeerExportPoliciesAuthoritatively {

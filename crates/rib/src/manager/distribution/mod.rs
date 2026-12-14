@@ -3305,8 +3305,7 @@ impl RibManager {
             families
                 .iter()
                 .all(|family| !self.selection_deferred(*family))
-        }) && (!self.held_policy_queue_active()
-            || (0..2).all(|index| self.held_policy_page(peer, index).is_none()));
+        }) && !self.held_policy_pending(peer);
         let current_session = self.outbound_session_ids.get(&peer).copied();
         // Members of a per-client-best group are excluded from the ADR-0105
         // narrow fast path outright: their denials can change runner-up
@@ -5159,10 +5158,15 @@ impl RibManager {
         let mut held_admission_new_keys: Option<crate::fast_hash::FastSet<(Prefix, u32)>> = None;
         let mut held_admission_expected: Option<crate::fast_hash::FastSet<(Prefix, u32)>> = None;
         let mut live_families = [false; 2];
-        if self.selection_resync_held(peer)
-            && !batch.held_policy_release_page
-            && (self.grouped_member_of(peer).is_some()
-                || self.private_common_admission_incomplete(peer))
+        // Also cover ordinary sends after selection opens, and a CURRENT
+        // page while the other family is still sweeping OLD. A withdrawal
+        // alone does not grow the record.
+        let protect_old = self.held_policy_needs_old(peer);
+        if (protect_old
+            || (self.selection_resync_held(peer)
+                && !batch.held_policy_release_page
+                && (self.grouped_member_of(peer).is_some()
+                    || self.private_common_admission_incomplete(peer))))
             && (!batch.unicast.announce.is_empty()
                 || !batch.unicast_withdrawals().is_empty()
                 || !batch.vpn_announce.is_empty()
@@ -5171,6 +5175,11 @@ impl RibManager {
             use super::update_groups::admitted_recovery::Key;
             if let Some(proof) = self.pending_group_admitted.get(&peer) {
                 let empty = proof.is_empty();
+                let on_refusal = if protect_old {
+                    OnReservationRefusal::StopBeforeSend
+                } else {
+                    batch.on_proof_refusal
+                };
                 let candidates = batch
                     .unicast
                     .announce
@@ -5208,7 +5217,7 @@ impl RibManager {
                                     batch.announce_source_exclusion != Some(route.peer)
                                 })
                                 .map(|(route, position)| fresh_position(route, *position)),
-                            batch.on_proof_refusal,
+                            on_refusal,
                             &mut checkpoint,
                         );
                     }
@@ -5219,7 +5228,7 @@ impl RibManager {
                                 super::checkpoint_with_summary_reader(readiness, None, false, live);
                             })
                             .flatten(),
-                        batch.on_proof_refusal,
+                        on_refusal,
                         &mut checkpoint,
                     )
                 }) {
@@ -5227,6 +5236,22 @@ impl RibManager {
                     Ok(false) => {}
                     Err(error) => {
                         self.record_group_recovery_refusal(peer, error, false);
+                        if protect_old {
+                            batch.retire_with(
+                                &mut || self.replacement_checkpoint(false),
+                                #[cfg(test)]
+                                retirement_observer.as_deref(),
+                            );
+                            super::retire_hash_set(&mut group_prior, &mut || {
+                                self.replacement_checkpoint(false);
+                            });
+                            return self.outbound_commit_failed(
+                                peer,
+                                OutboundCommitFailure::Refused(
+                                    OutboundCommitRefusal::SelectionGate,
+                                ),
+                            );
+                        }
                         if batch.on_proof_refusal == OnReservationRefusal::StopBeforeSend {
                             return Ok(false);
                         }
@@ -7080,7 +7105,9 @@ impl RibManager {
         // allocation refusal below retires it but does not undo this send.
         // This page already owns its writer permit. Size and prefix-limit
         // refusals are not accepted identities and must not spend proof credit.
-        if held_policy_release_page && !announce.is_empty() {
+        // With a sibling OLD sweep, preflight already reserved a superset
+        // of these keys. Don't walk CURRENT a second time in that case.
+        if held_policy_release_page && !held_proof_reserved && !announce.is_empty() {
             use super::update_groups::admitted_recovery::Key;
             let keys = announce
                 .iter()
@@ -8481,7 +8508,8 @@ impl RibManager {
     /// test-only `apply_export_policy_replacements_synchronously`, except that
     /// changed residual members are left unapplied, with their installed
     /// chain untouched, and returned in caller order.
-    /// Shared cohorts still commit here. A residual move resyncs the member's
+    /// A shared cohort can also hand back individual members on large tables.
+    /// A residual move resyncs the member's
     /// whole table in every family it sends (EVPN, VPN, labeled unicast,
     /// `FlowSpec`, BGP-LS, or the unicast of an ungrouped, per-client-best or
     /// mixed-destination member). Even a session with no sendable families
@@ -9718,6 +9746,9 @@ impl RibManager {
                 // An absent list is not evidence of an out-of-memory event.
                 receipt.held_without_admitted_list += usize::from(!held);
             }
+            // Enrollment starts OLD for this move too. Only an earlier
+            // sweep can owe keys outside the source → destination delta.
+            let prior_old = held && self.held_policy_needs_old(peer);
             if held && handback.is_none() {
                 self.enroll_held_policy_move(peer, mask);
             }
@@ -9770,21 +9801,30 @@ impl RibManager {
                 && let Err(failure) = self
                     .reserve_held_policy_handoffs(peer, envelopes.iter().map(|(_, update)| update))
             {
-                // Restore main's writer decision only for this receiver. Its
-                // intervening proof survives until the original payload has
-                // actual permits; a failed probe or a full writer is not OOM.
                 drop(result);
-                result = self.prepare_batched_member_envelopes(
-                    peer,
-                    source,
-                    destination,
-                    &inventory,
-                    &inventory.withdraw,
-                    false,
-                    shared_encode.as_ref(),
-                    &mut probe_cache,
-                );
-                growth_refusal = Some(failure);
+                if prior_old {
+                    // Even the unfiltered delta cannot replace the earlier
+                    // proof. Park a mover; a handback still owns its source.
+                    if handback.is_none() {
+                        self.record_group_recovery_refusal(peer, failure, false);
+                    }
+                    receipt.held_list_growth_refused += 1;
+                    result = Err((failure.cause.into(), "earlier policy sweep still owes keys"));
+                } else {
+                    // On the first move, keep the proof until the original
+                    // payload has permits for all its withdrawals.
+                    result = self.prepare_batched_member_envelopes(
+                        peer,
+                        source,
+                        destination,
+                        &inventory,
+                        &inventory.withdraw,
+                        false,
+                        shared_encode.as_ref(),
+                        &mut probe_cache,
+                    );
+                    growth_refusal = Some(failure);
+                }
             }
             match result {
                 Ok(envelopes) => {
@@ -13536,7 +13576,15 @@ impl RibManager {
                     }
                     // A drain never runs a peer's resync: its callers skip
                     // dirty and forced peers.
+                    // A parked member still has exact admission. Let ordinary
+                    // deltas (in particular withdrawals) through preflight
+                    // without treating them as payment of the dirty resync.
+                    let parked_delta = change_event
+                        && !RELEASING
+                        && member_of.is_some()
+                        && self.held_policy_retry_parked(peer);
                     let is_dirty = !draining
+                        && !parked_delta
                         && self.dirty_peers.contains(&peer)
                         && !self.selection_partial_caught_up(peer);
                     // `is_force` peers are dirty-equivalent for prefix enumeration AND
@@ -13544,6 +13592,7 @@ impl RibManager {
                     // helpers — see `RibUpdate::RefreshPeerOutbound` rationale on
                     // `force_outbound_peers`.
                     let is_force = !draining
+                        && !parked_delta
                         && self.force_outbound_peers.contains(&peer)
                         && !self.selection_partial_caught_up(peer);
                     let evpn_coverage_required =
@@ -16049,7 +16098,17 @@ impl RibManager {
                                 // takes a pass's dirty path.
                                 drain.outcome = Some(Err(failure));
                             } else {
-                                warn!(%peer, reason = failure.as_str(), "outbound update not sent — marking dirty for resync");
+                                // The reservation warning already identified this
+                                // parked writer. Live deltas can keep arriving.
+                                if !matches!(
+                                    failure,
+                                    OutboundCommitFailure::Refused(
+                                        OutboundCommitRefusal::SelectionGate
+                                    )
+                                ) || !self.held_policy_retry_parked(peer)
+                                {
+                                    warn!(%peer, reason = failure.as_str(), "outbound update not sent — marking dirty for resync");
+                                }
                                 self.defer_unsent_outbound_pass(
                                     peer,
                                     member_of,

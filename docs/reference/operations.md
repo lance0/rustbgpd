@@ -1064,6 +1064,11 @@ is close to one table per policy pair. Peers whose export change is their own
 table, so the change scales with distinct policy chains times table size: at
 a full table, on the order of a second per such peer.
 
+After a policy change, the session that prepares the shared table reads its
+own client's messages only after it finishes that table. In a 700-client test
+with 400,400 routes, this delayed incoming messages by about half a second
+without dropping them.
+
 The largest eligible pair goes first. The other pairs follow in order of
 first appearance. A step can include all Established peers of a pair, even
 more than 100. For additional pairs this requires an export-only change,
@@ -2237,6 +2242,18 @@ Each fallback carries one cause, the `cause` label of
 | `allocation_failure` | A proof allocation or checked capacity calculation failed |
 | `missing_proof` | No complete pre-commit proof or valid admitted batch existed for the missed delivery. This is the ordinary outcome of some missed sends, not resource pressure |
 
+During a restart hold, if a client's sent-route record cannot grow after an
+export policy change, an update that needs more space waits as a unit, including
+any withdrawals in it. The wait can last for the remaining selection window
+(`gr_restart_time`, 120 seconds by default), then the paged sweep of the old
+routes, subject to writer availability. Look for
+`bgp_update_group_recovery_fallback_total` by cause and
+`bgp_outbound_commit_refusals_total{reason="selection_gate"}` for the client.
+
+If the client changes or leaves its update group before the new policy's
+routes reach it, rustbgpd may send route attributes again after the hold,
+including unchanged attributes.
+
 The two caps are compiled-in constants that account for reserved proof
 capacity, not configuration settings or RSS limits. The daemon exports them as
 `bgp_update_group_recovery_limit_bytes{scope="peer"}` and
@@ -2277,11 +2294,11 @@ not export the cap gauge gets the counter verdict only. Both warnings retain
 exit status 0.
 
 **A new RTBH route during selection deferral.** While RFC 4724 selection
-deferral is active, API-injected RTBH routes still go out to receivers (see
-[Graceful Restart](configuration.md#graceful-restart-rfc-4724)). A member in
-fallback with a `peer_limit`, `daemon_limit` or `allocation_failure` cause,
-whose resync is held in an IPv4 or IPv6 unicast family it negotiated, has no
-admitted-key proof. The RIB can then send it a new RTBH route in that family
+deferral is active, the RIB normally sends API-injected RTBH routes (see
+[Graceful Restart](configuration.md#graceful-restart-rfc-4724)). If the RIB
+could not keep a sent-route record for a member (`peer_limit`, `daemon_limit`
+or `allocation_failure`) and the member's resync is on hold in a negotiated
+unicast family, the RIB can send it a new RTBH route in that family
 only when counts of what this daemon has advertised to the peer show that the
 peer does not already hold a route at that prefix. It checks two counts. If
 every route advertised to the peer in the family was injected locally, an RTBH
@@ -2294,14 +2311,23 @@ route after this daemon has advertised the peer a host route learned from
 another neighbor in that family. Routes the peer learns over its other BGP
 sessions play no part. In those cases the RIB holds the new RTBH route for that
 peer until selection deferral releases, then sends it with the peer's resync.
-The peer receives the new RTBH route late. Changes to an RTBH route the peer
-already received do not wait for selection to resume. If the writer was full,
+With no record, changes to an RTBH route the peer already received do not
+wait for selection to resume. If the writer was full,
 the RIB retries the latest attributes when the writer drains, even if recovery
 proof was refused after the change. `gr_restart_time` bounds selection
 deferral, not the resync that follows. The
 `peer.<scoped-address>.outbound_resync` doctor warning names these cases while
 the fallback and an active selection deferral in a unicast family the peer
 negotiated coincide.
+
+A third exception applies if you change export policy during the hold and
+the client's sent-route record cannot grow. The RIB keeps that record to
+withdraw routes the new policy denies. A new RTBH host route that needs
+space in the record, or an RTBH withdrawal in the same update as an
+announcement that needs space, can wait until the hold ends and the RIB
+finishes sweeping the old routes. A standalone withdrawal needs no extra
+space. Check `bgp_update_group_recovery_fallback_total` and
+`bgp_outbound_commit_refusals_total{reason="selection_gate"}`.
 
 If a peer reconnects outside an update group during deferral and then joins
 one, the RIB keeps the counts from that session's advertised routes when
@@ -2375,9 +2401,10 @@ then stops early counts its cancellation cause instead.
 For `source_departure`, a non-GR source with more than 1,024 physical unicast
 slots normally retires its input in pages, including when an outbound prefix
 limit is configured. A client that was at its limit can then hold fewer routes
-than the limit while the pages run. One recovery after the departure fills the
-free slots, up to about one second later. `slot_busy` means another departure
-owns the cursor. `selection_release` means selection deferral may hold a family.
+than the limit while the pages run. Recovery fills the free slots,
+normally within about one second after the departure. A backlog or a slow
+reader can delay recovery. `slot_busy` means another departure owns the cursor.
+`selection_release` means selection deferral may hold a family.
 `ineligible_shape` covers other route families (including retained EVPN, VPN
 or labeled storage), configured conditional advertisements, and enabled RFC
 9117 FlowSpec validation. The last two read several prefixes together, and a

@@ -50,6 +50,25 @@ impl RibManager {
         }
     }
 
+    pub(in crate::manager) fn held_policy_pending(&self, peer: PeerId) -> bool {
+        self.held_policy_queue_active() && (0..2).any(|i| self.held_policy_page(peer, i).is_some())
+    }
+
+    // The old policy's withdrawn keys may no longer exist anywhere else.
+    // Selection can already be open while this member still owes its sweep.
+    pub(super) fn held_policy_needs_old(&self, peer: PeerId) -> bool {
+        self.held_policy_queue_active()
+            && (0..2)
+                .any(|i| matches!(self.held_policy_page(peer, i), Some(HeldPolicyPage::Old(_))))
+            && self.pending_group_admitted.contains_key(&peer)
+    }
+
+    // The sweep has its own producer. Don't rebuild the same refused table
+    // every tick while that producer still needs the exact record.
+    pub(in crate::manager) fn held_policy_retry_parked(&self, peer: PeerId) -> bool {
+        self.held_policy_needs_old(peer) && self.group_recovery_fallback(peer).is_some()
+    }
+
     pub(super) fn held_policy_mask(&self, peer: PeerId) -> usize {
         if !self.selection_deferred_any() && !self.held_policy_queue_active() {
             return 0;
@@ -530,12 +549,17 @@ impl RibManager {
             if self
                 .try_send_and_commit_outbound_update_with_group_prior(peer, batch, prior, None)
                 .is_err()
+                && (matches!(page, HeldPolicyPage::Old(_)) || !self.held_policy_retry_parked(peer))
             {
                 self.park_held_policy_release(peer, index);
                 return;
             }
         }
-        if self.group_recovery_fallback(peer).is_some() {
+        // A sibling's growth refusal can hand back CURRENT, but OLD must
+        // withdraw every denied key, including those beyond the first page.
+        if self.group_recovery_fallback(peer).is_some()
+            && !matches!(next, Some(HeldPolicyPage::Old(_)))
+        {
             self.set_held_policy_page(peer, index, None);
             self.mark_release_resync(
                 peer,

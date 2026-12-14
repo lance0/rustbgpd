@@ -1338,6 +1338,7 @@ impl RibManager {
                 }
                 LIMITED_FAMILIES.into_iter().any(|afi| {
                     families.contains(&afi)
+                        && !self.held_policy_retry_parked(peer)
                         && !self.selection_peer_convergence_held(peer, (afi, Safi::Unicast))
                         && !self
                             .peer_orf_pending
@@ -1406,6 +1407,7 @@ impl RibManager {
         'peers: for (&peer, families) in &self.outbound_limit_control.recovery {
             for afi in LIMITED_FAMILIES {
                 if families.contains(&afi)
+                    && !self.held_policy_retry_parked(peer)
                     && !self.selection_peer_convergence_held(peer, (afi, Safi::Unicast))
                     && !self
                         .peer_orf_pending
