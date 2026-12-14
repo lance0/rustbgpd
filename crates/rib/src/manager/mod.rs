@@ -5926,7 +5926,12 @@ impl RibManager {
                 .get(&peer)
                 .is_some_and(|records| records.iter().any(|r| r.session_id == session_id))
         };
-        let keep = if self.parked.read_ahead(&mut self.rx, &self.ribs, &live) == 0 {
+        let large_table = self.loc_rib.len() >= INITIAL_DUMP_DEFER_MIN_ROUTES;
+        let keep = if self
+            .parked
+            .read_ahead(&mut self.rx, &self.ribs, large_table, &live)
+            == 0
+        {
             Overtake::Keep
         } else {
             Overtake::Read
@@ -5934,6 +5939,15 @@ impl RibManager {
         let Some((candidate, shape)) = self.parked.candidate() else {
             return keep;
         };
+        // Only the ordinary alternating seams can pass a refresh. On a
+        // departure seam the head may be fenced until the last page, and
+        // the next UPDATE could pass it again. Recheck size at admission:
+        // a parked candidate may have waited while the table shrank.
+        if self.parked.crosses_refresh()
+            && (seam == RibInboundOvertakeSeam::Departure || !large_table)
+        {
+            return keep;
+        }
         if !matches!(
             self.primary_intake_for(&intake::Input::parked(candidate, shape)),
             first_group_order::Intake::Apply

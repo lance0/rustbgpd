@@ -699,6 +699,94 @@ fn operator_force_refresh_preserves_outbound_prefix_cap() {
     );
 }
 
+/// The refresh can recover .2 before .3 takes the last slot. Allowing a
+/// small UPDATE past that request changes the *final* advertised table.
+#[tokio::test(start_paused = true)]
+async fn refresh_and_incoming_update_compete_for_the_last_slot_in_fifo_order() {
+    for (private, pcb) in [(false, false), (false, true), (true, false)] {
+        for update_first in [false, true] {
+            let (tx, rx) = mpsc::channel(8);
+            let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+            m.test_force_ungrouped = private;
+            let peer = peer_v4(Ipv4Addr::new(10, 113, 0, 1));
+            let mut out = register_peer_with_selection(&mut m, peer, &ipv4_sendable(), pcb, 0);
+            let source = Ipv4Addr::new(192, 0, 2, 113);
+            let src = peer_v4(source);
+            let cap = 10_001;
+            set_ipv4_limit(&mut m, peer, cap);
+            let mut initial = source_routes(source, &[1]);
+            initial.extend(
+                (0..cap - 1).map(|i| {
+                    make_route(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + i), 32), source)
+                }),
+            );
+            announce(&mut m, src, initial);
+            let mut view = wire_prefixes(&mut out);
+            assert_eq!(view.len(), cap as usize);
+            assert_eq!(m.grouped_member_of(peer).is_none(), private);
+            announce(&mut m, src, source_routes(source, &[2]));
+            assert!(wire_prefixes(&mut out).is_empty());
+            withdraw(&mut m, src, vec![(v4(1), 0)]);
+            assert_eq!(m.outbound_limit_recovery_for(peer), vec![Afi::Ipv4]);
+            assert_eq!(m.loc_rib.len(), cap as usize);
+            let refresh = RibUpdate::RouteRefreshRequest {
+                queued: Arc::new(true.into()),
+                peer,
+                session_id: 0,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            };
+            let update = super::lifecycle::test_routes_received(src, source_routes(source, &[3]));
+            let mut queue = [refresh, update];
+            if update_first {
+                queue.reverse();
+            }
+            for op in queue {
+                tx.try_send(op).unwrap();
+            }
+            let mut markers = Vec::new();
+            let mut receive = || {
+                while let Ok(msg) = out.try_recv().map(delivered) {
+                    for (key, _) in msg.unicast_withdrawals() {
+                        assert!(view.remove(key));
+                    }
+                    view.extend(msg.announce.iter().map(|route| route.prefix));
+                    markers.extend_from_slice(&msg.refresh_markers);
+                }
+            };
+            receive();
+            while m.drain_ready_updates().await {
+                receive();
+            }
+            assert!(m.drain_outbound_limit_recovery());
+            receive();
+            assert!(!m.outbound_limit_recovery_pending());
+            assert_eq!(super::inbound_overtake::overtakes(&m), []);
+            let advertised: HashSet<_> = if private {
+                m.adj_ribs_out[&peer].iter().map(|r| r.prefix).collect()
+            } else {
+                m.grouped_advertised_routes(peer)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| r.prefix)
+                    .collect()
+            };
+            assert_eq!(advertised, view);
+            assert_eq!(view.len(), cap as usize);
+            assert!(!view.contains(&v4(1)));
+            assert_eq!(
+                markers,
+                [
+                    (Afi::Ipv4, Safi::Unicast, RouteRefreshSubtype::BoRR),
+                    (Afi::Ipv4, Safi::Unicast, RouteRefreshSubtype::EoRR)
+                ]
+            );
+            assert_eq!(view.contains(&v4(2)), !update_first);
+            assert_eq!(view.contains(&v4(3)), update_first);
+        }
+    }
+}
+
 /// A withdrawal at the cap frees its slot, and the freed capacity is
 /// re-offered to intent the limiter previously blocked — without an
 /// inventory of blocked prefixes.
