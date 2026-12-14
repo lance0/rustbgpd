@@ -555,7 +555,7 @@ impl Capability {
                 }
             }
             capability_code::PATHS_LIMIT => {
-                // draft-01: repeated AFI(2) + SAFI(1) + receive-limit(2) tuples.
+                // the draft: repeated AFI(2) + SAFI(1) + receive-limit(2) tuples.
                 if !usize::from(length).is_multiple_of(5) {
                     let data = buf.copy_to_bytes(usize::from(length));
                     return Ok(Capability::Unknown { code, data });
@@ -574,7 +574,7 @@ impl Capability {
                     if let (Some(afi), Some(safi)) =
                         (Afi::from_u16(afi_raw), Safi::from_u8(safi_raw))
                     {
-                        // A zero limit has no meaning and is ignored by draft-01.
+                        // A zero limit has no meaning and is ignored by the draft.
                         if receive_limit != 0
                             && !families.iter().any(|entry: &PathsLimitFamily| {
                                 entry.afi == afi && entry.safi == safi
