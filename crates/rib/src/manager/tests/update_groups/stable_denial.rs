@@ -582,6 +582,34 @@ async fn stable_denial_accepts_both_layouts_past_the_old_limit() {
     }
 }
 
+#[test]
+fn stable_denial_over_the_limit_hands_off_before_any_writer_changes() {
+    let (old, new) = (policy(OLD, 3, "export"), policy(NEW, 3, "export"));
+    let (mut manager, peers, mut writers) =
+        direct_clean_transition_fixture(&old, 2, 12, None, Some(RS_ASN));
+    // Row 3 plus these rows exceeds even the ordered-table limit by one.
+    let routes = (12..12 + 16_384)
+        .map(|index| tagged_route(index, vec![DENY]))
+        .collect();
+    churn_fixture_source(&mut manager, routes, vec![]);
+    discard(&mut writers);
+    prepare_table(&mut manager, peers[0], &new);
+    assert_eq!(
+        transition(&mut manager, &peers, &new),
+        Err(PacedFallbackCause::InventoryRejected)
+    );
+    for writer in &mut writers {
+        assert_eq!(envelopes(writer), []);
+    }
+    authoritative(&mut manager, &peers, &new);
+    for (&peer, writer) in peers.iter().zip(&mut writers) {
+        assert_eq!(rejected_identities(&manager, peer).len(), 16_385);
+        let sent = envelopes(writer);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0[&(Prefix::V4(fixture_prefix(0)), 0)].3, [NEW]);
+    }
+}
+
 /// Every term of the per-member history check must hold. Only the exact
 /// history can come from live distribution, so write the others directly.
 #[test]
