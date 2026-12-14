@@ -784,6 +784,57 @@ fn tagged_per_member(
         .collect()
 }
 
+#[test]
+fn grouped_unicast_skips_private_inputs_but_other_families_still_apply_policy() {
+    const TAG: u32 = 0xFC00_0001;
+    for size in [SMALL, LARGE] {
+        let (_tx, mut manager) = manager();
+        let mut receivers = (0..size)
+            .map(|index| {
+                let (tx, rx) = mpsc::channel(8);
+                let mut up = test_peer_up(member(index), 1, tx);
+                if let RibUpdate::PeerUp {
+                    export_policy,
+                    sendable_families,
+                    ..
+                } = &mut up
+                {
+                    *export_policy = Some(ResidualArm::Labeled.chain(TAG));
+                    *sendable_families = vec![
+                        (Afi::Ipv4, Safi::Unicast),
+                        (Afi::Ipv4, Safi::LabeledUnicast),
+                    ];
+                }
+                manager.handle_update(up);
+                rx
+            })
+            .collect::<Vec<_>>();
+        assert!(manager.grouped_member_of(member(0)).is_some());
+        let ((), work) = super::grouped_move_work::measured(|| {
+            manager.handle_update(routes_from(external(), 0, 1, 1));
+            drain_route_chunks(&mut manager);
+        });
+        assert_eq!(tagged_per_member(&mut receivers, |_| TAG), vec![1; size]);
+        assert_eq!(work.total("private staging inputs"), 0);
+        // Ordinary labeled ingest has a separate producer. A forced
+        // resync stages the labeled keys beside the grouped unicast row.
+        ResidualArm::Labeled.seed(&mut manager);
+        assert_eq!(
+            tagged_per_member(&mut receivers, |_| TAG),
+            vec![RESIDUAL_ROWS; size]
+        );
+        let ((), work) = super::grouped_move_work::measured(|| {
+            manager.force_outbound_peers.insert(member(0));
+            manager.distribute_scoped_resync([member(0)], HashMap::new(), false);
+        });
+        let update = receivers[0].try_recv().unwrap();
+        assert_eq!(update.announce.len(), 1);
+        assert_eq!(update.labeled_announce.len(), RESIDUAL_ROWS);
+        assert_eq!(tagged_keys(&update, TAG).len(), 1 + RESIDUAL_ROWS);
+        assert_eq!(work.total("private staging inputs"), 1);
+    }
+}
+
 /// An export-policy reload moves `size` residual members of `arm` onto a new
 /// chain, the peer manager's way: the authoritative batch, then paced
 /// commands for every member it hands back. Each command applies the members
