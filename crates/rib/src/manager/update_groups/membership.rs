@@ -848,7 +848,7 @@ impl RibManager {
         if record.rs_control_asn.is_some() && !record.per_client_best {
             return None;
         }
-        self.eligible_paced_group_key(peer, record)
+        self.eligible_paced_group_key(peer, record, false)
     }
 
     /// The group of a registration whose initial table can be paged. An
@@ -857,8 +857,9 @@ impl RibManager {
         &self,
         peer: PeerId,
         record: &super::super::LiveSessionRecord,
+        joining: bool,
     ) -> Option<super::GroupKey> {
-        if record.suspended_policy_duties.is_some() || !self.paced_session_shape(record) {
+        if record.suspended_policy_duties.is_some() || !self.paced_shape(record, joining) {
             return None;
         }
         self.pending_registration_key(peer, record)
@@ -870,14 +871,26 @@ impl RibManager {
         &self,
         record: &super::super::LiveSessionRecord,
     ) -> bool {
+        self.paced_shape(record, false)
+    }
+
+    fn paced_shape(&self, record: &super::super::LiveSessionRecord, joining: bool) -> bool {
         use rustbgpd_wire::{Afi, Safi};
 
+        let empty_flowspec = joining
+            && !record.per_client_best
+            && self.loc_rib.flowspec_len() == 0
+            && record
+                .sendable_families
+                .iter()
+                .any(|f| f.1 == Safi::Unicast);
         !(record.registration_policy_fallback
             || record.local_role.is_some()
             || (record.per_client_best && (!record.is_ebgp || record.export_policy.is_some()))
             || record.sendable_families.is_empty()
             || record.sendable_families.iter().any(|&family| {
-                !matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
+                !(matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast))
+                    || (empty_flowspec && matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::FlowSpec))))
                     || self.selection_deferral.as_ref().is_some_and(|state| state.may_hold_family(family))
             })
             // With a local RR, export to a non-client depends on each source's
@@ -910,7 +923,20 @@ impl RibManager {
                 .live_sessions
                 .get(&peer)
                 .and_then(|sessions| sessions.last())
-                .is_some_and(|record| self.eligible_paced_group_key(peer, record).is_some())
+                .is_some_and(|record| {
+                    // Only an existing group can take this shortcut. At installation
+                    // there is no private rule to replay. Later rules use ordinary
+                    // FlowSpec delivery; replay and owed work hold the markers.
+                    if record
+                        .sendable_families
+                        .iter()
+                        .any(|f| f.1 == super::Safi::FlowSpec)
+                    {
+                        self.pending_replay_rows(peer).1.is_some()
+                    } else {
+                        self.eligible_paced_group_key(peer, record, false).is_some()
+                    }
+                })
     }
 
     /// The rows of the published table a waiting paceable registration
@@ -919,7 +945,7 @@ impl RibManager {
     pub(in crate::manager) fn pending_replay_rows(&self, peer: PeerId) -> (usize, Option<usize>) {
         let published = || {
             let record = self.live_sessions.get(&peer)?.last()?;
-            let mut key = self.eligible_paced_group_key(peer, record)?;
+            let mut key = self.eligible_paced_group_key(peer, record, true)?;
             let gid = self
                 .update_groups
                 .existing_registration_group(&mut key, record.export_policy.as_ref())?;

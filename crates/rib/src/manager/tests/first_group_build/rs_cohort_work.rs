@@ -149,7 +149,7 @@ async fn rejoin_within(joiners: u8, replays: Option<usize>) -> Rejoin {
         limit_proof_budget(&mut manager, replays);
     }
     let clients: Vec<_> = (1..=joiners)
-        .map(|n| (rs_client(&mut manager, n, 1 << 12), ROWS, 1))
+        .map(|n| (rs_client(&mut manager, n, 1 << 12), &V4[..]))
         .collect();
     assert_eq!(
         manager.pending_initial_registrations.len(),
@@ -158,13 +158,14 @@ async fn rejoin_within(joiners: u8, replays: Option<usize>) -> Rejoin {
     Box::pin(drive(manager, tx, clients)).await
 }
 
-/// Run the actor until each client holds its `rows` rows and its End-of-RIB
-/// `markers`, then close its input. A stalled rejoin fails at a poll or
-/// time bound instead of hanging the test.
+type RejoiningClient = (mpsc::Receiver<OutboundRouteUpdate>, &'static [(Afi, Safi)]);
+
+/// Run the actor until each client holds its rows and End-of-RIB markers,
+/// then close its input. Bound both the polls and the wait for a wakeup.
 async fn drive(
     manager: RibManager,
     tx: mpsc::Sender<RibUpdate>,
-    mut clients: Vec<(mpsc::Receiver<OutboundRouteUpdate>, usize, usize)>,
+    mut clients: Vec<RejoiningClient>,
 ) -> Rejoin {
     const MAX_POLLS: usize = 1_000_000;
     let visits = || {
@@ -211,7 +212,7 @@ async fn drive(
         let done = clients
             .iter()
             .zip(&markers)
-            .all(|((_, _, expected), ends)| ends.len() >= *expected);
+            .all(|((_, expected), ends)| ends.len() >= expected.len());
         if done && tx.take().is_some() {
             cx.waker().wake_by_ref();
         }
@@ -220,11 +221,16 @@ async fn drive(
     tokio::time::timeout(std::time::Duration::from_secs(120), run)
         .await
         .expect("rejoin stalled without a wakeup");
-    for (index, (_, rows, expected)) in clients.iter().enumerate() {
-        assert_eq!(seen[index].len(), *rows, "joiner {index}");
-        assert_eq!(markers[index].len(), *expected, "joiner {index}");
-        for (family, afi_safi) in DUAL.iter().take(*expected).enumerate() {
+    for (index, (_, expected)) in clients.iter().enumerate() {
+        let rows = expected.iter().filter(|f| f.1 == Safi::Unicast).count() * ROWS;
+        assert_eq!(seen[index].len(), rows, "joiner {index}");
+        assert_eq!(markers[index].len(), expected.len(), "joiner {index}");
+        for afi_safi in *expected {
             assert!(markers[index].contains(afi_safi), "joiner {index}");
+            if afi_safi.1 != Safi::Unicast {
+                continue;
+            }
+            let family = usize::from(afi_safi.0 == Afi::Ipv6);
             for n in 0..u16::try_from(ROWS).unwrap() {
                 assert!(seen[index].contains(&prefixes(n)[family]), "joiner {index}");
             }
@@ -253,6 +259,105 @@ async fn rs_control_rejoin_cohort_pages_every_initial_table() {
             work.polls >= usize::from(joiners) * usize::from(PAGES),
             "joiners={joiners}: {work:?}"
         );
+    }
+}
+
+const MIXED: [(Afi, Safi); 2] = [V4[0], (Afi::Ipv4, Safi::FlowSpec)];
+
+fn insert_first_rule(manager: &mut RibManager) {
+    manager.handle_update(other_route_input(|update| {
+        let RibUpdate::RoutesReceived {
+            flowspec_announced, ..
+        } = update
+        else {
+            unreachable!()
+        };
+        flowspec_announced.push(crate::test_support::make_flowspec_route(OTHER));
+    }));
+    drain_route_chunks(manager);
+    assert_eq!(manager.loc_rib.flowspec_len(), 1);
+}
+
+#[tokio::test]
+async fn empty_flowspec_rejoin_keeps_one_page_per_poll() {
+    for k in [8, 32] {
+        let Published {
+            mut manager,
+            tx,
+            _founder,
+            ..
+        } = published();
+        let clients = (1..=k)
+            .map(|n| (client(&mut manager, n, 64, None, &MIXED), &MIXED[..]))
+            .collect();
+        let work = Box::pin(drive(manager, tx, clients)).await;
+        assert!(work.peak_rows <= REGISTRATION_PAGE_SIZE, "K={k}: {work:?}");
+        assert!(
+            work.peak_visits <= REGISTRATION_PAGE_SIZE,
+            "K={k}: {work:?}"
+        );
+        assert!(work.polls >= usize::from(k) * usize::from(PAGES));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_flowspec_rule_at_registration_or_mid_replay_precedes_its_marker() {
+    for (before, capacity) in [(true, 64), (false, 64), (false, 1)] {
+        let Published {
+            mut manager,
+            tx: _tx,
+            _founder,
+            ..
+        } = published();
+        let rule = crate::test_support::make_flowspec_route(OTHER);
+        let mut rx = client(&mut manager, 1, capacity, None, &MIXED);
+        if before {
+            insert_first_rule(&mut manager);
+        }
+        settle(&mut manager);
+        let peer = receiver(1);
+        assert_eq!(manager.is_initial_member_replay(peer), !before);
+        if !before {
+            for _ in 0..32 {
+                if !rx.is_empty() {
+                    break;
+                }
+                manager.advance_pending_initial_registration();
+            }
+            assert!(!rx.is_empty() && manager.is_initial_member_replay(peer));
+            insert_first_rule(&mut manager);
+            assert_eq!(manager.owes(peer, MIXED[1]), capacity == 1);
+        }
+        let mut seen = HashSet::new();
+        let mut rules = 0;
+        let mut ends = HashSet::new();
+        for _ in 0..128 {
+            while let Ok(update) = rx.try_recv() {
+                for route in update.announce.iter() {
+                    assert!(!ends.contains(&MIXED[0]));
+                    seen.insert(route.prefix);
+                }
+                for announced in &update.flowspec_announce {
+                    assert!(!ends.contains(&MIXED[1]));
+                    assert_eq!(announced.rule, rule.rule);
+                    rules += 1;
+                }
+                for family in update.end_of_rib {
+                    assert!(ends.insert(family));
+                }
+            }
+            if ends.len() == 2 {
+                break;
+            }
+            manager.wake_initial_member_replay();
+            manager.advance_pending_initial_registration();
+            manager.resync_dirty_peers_bounded();
+            manager.retry_eor_markers_bounded();
+        }
+        assert_eq!(ends, HashSet::from(MIXED));
+        assert_eq!((seen.len(), rules), (ROWS, 1));
+        assert!(!manager.owes(peer, MIXED[1]));
+        assert!(!manager.dirty_peers.contains(&peer));
     }
 }
 
@@ -376,7 +481,7 @@ async fn joiners_past_the_replay_cap_wait_for_a_slot() {
         manager.registration_runnable(),
         "a freed slot left the waiters asleep"
     );
-    let clients = late.into_iter().map(|(_, rx)| (rx, ROWS, 1)).collect();
+    let clients = late.into_iter().map(|(_, rx)| (rx, &V4[..])).collect();
     let work = Box::pin(drive(manager, tx, clients)).await;
     assert!(work.peak_rows <= REGISTRATION_PAGE_SIZE, "{work:?}");
 }
@@ -634,12 +739,9 @@ fn a_paced_join_and_a_join_below_the_threshold_count_no_fallback() {
 // registration path alike. EVPN-only and family-less peers send none.
 #[test]
 fn an_unpaced_shape_counts_only_a_unicast_initial_table() {
-    let flowspec = [(Afi::Ipv4, Safi::Unicast), (Afi::Ipv4, Safi::FlowSpec)];
     for deferred in [false, true] {
         let Published {
-            mut manager,
-            tx: _tx,
-            ..
+            mut manager, tx, ..
         } = published();
         if !deferred {
             manager.initial_dump_defer_min_routes = usize::MAX;
@@ -654,7 +756,12 @@ fn an_unpaced_shape_counts_only_a_unicast_initial_table() {
         let _none = client(&mut manager, 101, 1 << 12, None, &[]);
         settle(&mut manager);
         crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
-        let _mixed = client(&mut manager, 102, 1 << 14, None, &flowspec);
+        // A populated private family still requires the one-turn dump.
+        insert_first_rule(&mut manager);
+        // Draining the rule can consume the fixture's queued input.
+        tx.try_send(test_routes_received(peer_v4(SOURCE), vec![]))
+            .unwrap();
+        let _mixed = client(&mut manager, 102, 1 << 14, None, &MIXED);
         assert_eq!(
             manager
                 .pending_initial_registrations
@@ -1085,7 +1192,7 @@ async fn release_one_holder(waiters: u8, budget: bool, down: bool) {
         .map(|i| {
             let families = if budget && i == 0 { &DUAL[..] } else { &V4[..] };
             let rx = client(&mut manager, 100 + i, 64, Some(RS_ASN), families);
-            (rx, ROWS * families.len(), families.len())
+            (rx, families)
         })
         .collect();
     settle(&mut manager);
@@ -1101,7 +1208,7 @@ async fn release_one_holder(waiters: u8, budget: bool, down: bool) {
         })
         .unwrap();
     } else {
-        clients.push((parked.swap_remove(0), ROWS, 1));
+        clients.push((parked.swap_remove(0), &V4[..]));
     }
     let work = Box::pin(drive(manager, tx, clients)).await;
     assert!(work.peak_rows <= REGISTRATION_PAGE_SIZE, "{work:?}");

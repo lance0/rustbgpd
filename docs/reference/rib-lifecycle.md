@@ -478,7 +478,12 @@ holds under [Restart](#restart)).
 - Paged replay: a member of a single-best group, or of a per-client-best
   group with no export policy, joining a table of at least 10,000 routes
   receives it in pages of about 1,024 keys, with other peers' updates
-  between pages. End-of-RIB follows the last page, at a route-batch
+  between pages. A client joining an existing single-best group can also
+  negotiate IPv4 or IPv6 FlowSpec alongside unicast if the FlowSpec
+  Loc-RIB is empty when it registers. A rule arriving during replay uses
+  normal FlowSpec delivery. This exception does not apply to building
+  the group or resynchronizing a lagging member.
+  End-of-RIB follows the last page, at a route-batch
   boundary. A plain single-best member receives queued changes in order.
   If it spends eight consecutive writer turns on those changes, new changes
   use the scan's key repairs. The existing queue drains first, then the
