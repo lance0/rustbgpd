@@ -87,6 +87,70 @@ async fn queued_answers_alternate_with_continuous_input() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn ipv6_refresh_replays_the_overtaking_row_before_the_next_update() {
+    let (tx, mut m, log) = fleet(1, 0);
+    let (out, mut rx) = mpsc::channel(64);
+    let mut up = test_peer_up(client(1), 1, out);
+    let family = (Afi::Ipv6, Safi::Unicast);
+    let RibUpdate::PeerUp {
+        sendable_families, ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *sendable_families = vec![family];
+    m.handle_update(up);
+    let prefix6 = |i: u32| Ipv6Prefix::new(((0x2001_0db8_u128 << 96) | u128::from(i)).into(), 128);
+    let rows6 = |from, range: std::ops::Range<u32>| {
+        let peer = peer_v4(from);
+        let next_hop = "2001:db8::1".parse().unwrap();
+        test_routes_received(
+            peer,
+            range
+                .map(|i| {
+                    let mut route = make_v6_route(prefix6(i), next_hop);
+                    route.peer = peer;
+                    route
+                })
+                .collect(),
+        )
+    };
+    m.handle_update(rows6(source(0), 0..TABLE));
+    drain_route_chunks(&mut m);
+    while rx.try_recv().is_ok() {}
+    let mut request = refresh(client(1));
+    let RibUpdate::RouteRefreshRequest { afi, .. } = &mut request else {
+        unreachable!()
+    };
+    *afi = family.0;
+    let queue = vec![
+        request,
+        rows6(OTHER, TABLE..TABLE + 1),
+        rows6(OTHER, TABLE + 1..TABLE + 3),
+    ];
+    let (_, order) = Box::pin(run(tx, m, &log, queue)).await;
+    assert_eq!(position(&order, 1), 0);
+    assert_eq!(order[1], "route_refresh");
+    assert_eq!(position(&order, 2), 2);
+    let mut replies = std::iter::from_fn(|| rx.try_recv().ok().map(delivered))
+        .filter(|update| !update.refresh_markers.is_empty());
+    let reply = replies.next().unwrap();
+    assert!(replies.next().is_none());
+    assert_eq!(reply.end_of_rib, [family]);
+    assert_eq!(
+        reply.refresh_markers,
+        [(family.0, family.1, BoRR), (family.0, family.1, EoRR)]
+    );
+    assert_eq!(reply.announce.len(), TABLE as usize + 1);
+    assert!(
+        reply
+            .announce
+            .iter()
+            .any(|row| row.prefix == Prefix::V6(prefix6(TABLE)))
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn read_ahead_counts_the_refresh_run_once_for_successive_candidates() {
     let (tx, mut m, _) = fleet(1, 0);
     seed(&mut m, TABLE);
