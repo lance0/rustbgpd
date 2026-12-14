@@ -712,7 +712,11 @@ async fn surrendered_pair_survives_reannouncement_until_both_legs_are_gone() {
                 want(&mut h, generation, wanted.clone()).await;
             }
             want(&mut h, 5, None).await;
-            assert_eq!(rows(&h), [theirs.clone()], "still wanted, lost={lost}");
+            assert_eq!(
+                rows(&h),
+                std::slice::from_ref(&theirs),
+                "still wanted, lost={lost}"
+            );
             h.handle
                 .omit_remote_fdb_in_next_dump(vni(100), None, mac(1));
             want(&mut h, 6, wanted.clone()).await;
@@ -731,7 +735,7 @@ async fn surrendered_pair_survives_reannouncement_until_both_legs_are_gone() {
 
 #[tokio::test(start_paused = true)]
 async fn surrendered_pair_needs_positive_vacancy_or_scope_removal() {
-    for case in ["unsupported", "timeout", "device", "vni"] {
+    for case in ["unsupported", "timeout", "device", "vni", "local"] {
         let mut h = harness(&[bridge_row(1, None)]);
         want(&mut h, 1, single()).await;
         h.handle
@@ -742,6 +746,11 @@ async fn surrendered_pair_needs_positive_vacancy_or_scope_removal() {
             "unsupported" => h.handle.set_remote_fdb_lookup_errno(Some(libc::EOPNOTSUPP)),
             "timeout" => h.handle.set_remote_fdb_lookup_errno(Some(libc::ETIMEDOUT)),
             "device" => h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true),
+            "local" => {
+                let mut row = bridge_row(1, None);
+                row.flags = KernelFdbFlags::default();
+                h.handle.pre_load_local_fdb(vni(100), 12, row);
+            }
             _ => {}
         }
         if case == "vni" {
@@ -759,14 +768,107 @@ async fn surrendered_pair_needs_positive_vacancy_or_scope_removal() {
         }
         h.handle.set_remote_fdb_lookup_missing_vni(vni(100), false);
         h.handle.set_remote_fdb_lookup_errno(Some(libc::EOPNOTSUPP));
+        h.handle.force_remove_local_fdb(vni(100), None, mac(1));
         want(&mut h, 4, single()).await;
         assert_eq!(
             rows(&h).is_empty(),
-            matches!(case, "unsupported" | "timeout"),
+            matches!(case, "unsupported" | "timeout" | "local"),
             "{case}"
         );
         h.shutdown().await;
     }
+}
+
+/// A marked replacement at another VTEP survives a normal full-pair
+/// withdrawal, and reannouncing the route must not overwrite it.
+#[tokio::test(start_paused = true)]
+async fn a_withdrawn_full_pair_leaves_a_marked_replacement_in_place() {
+    let mut h = harness(&[]);
+    assert_eq!(want(&mut h, 1, single()).await, (0, 0));
+    let theirs = extern_learn_row(mac(1), "10.0.0.9");
+    h.handle.pre_load_fdb(vni(100), theirs.clone());
+    assert_eq!(want(&mut h, 2, None).await, (0, 0));
+    assert_eq!(
+        rows(&h),
+        std::slice::from_ref(&theirs),
+        "the guarded delete skipped it"
+    );
+    // The replacement carries our markers, but neither pass makes it ours.
+    want(&mut h, 3, single()).await;
+    assert_eq!(
+        rows(&h),
+        std::slice::from_ref(&theirs),
+        "reannouncement overwrote it"
+    );
+    want(&mut h, 4, None).await;
+    assert_eq!(rows(&h), std::slice::from_ref(&theirs));
+    // A confirmed vacancy lets the route take the pair again.
+    h.handle.force_remove_fdb(vni(100), None, mac(1));
+    want(&mut h, 5, single()).await;
+    let row = rows(&h).remove(0);
+    assert_eq!(row.dst, Some(ipa(DST)));
+    assert!(!row.is_repaired_self());
+    h.shutdown().await;
+}
+
+/// A target that cannot resolve proves nothing. A fixed-VNI VXLAN detached
+/// from its bridge keeps its SELF row, so the surrender record must outlive
+/// the failed read and keep the replacement from being overwritten after the
+/// device returns.
+#[tokio::test(start_paused = true)]
+async fn a_surrendered_pair_survives_a_target_resolution_failure() {
+    let mut h = harness(&[]);
+    want(&mut h, 1, single()).await;
+    let theirs = extern_learn_row(mac(1), "10.0.0.9");
+    h.handle.pre_load_fdb(vni(100), theirs.clone());
+    assert_eq!(want(&mut h, 2, None).await, (0, 0));
+    assert_eq!(rows(&h), std::slice::from_ref(&theirs));
+    // A full read skips the live row, and the detached device does not
+    // resolve a keyed target either.
+    let mut detached = managed_vxlan_link("vx100", 11, vec![], 100);
+    detached.bridge = None;
+    detached.master = None;
+    h.handle.set_vxlans([("vx100".into(), detached)].into());
+    h.handle
+        .omit_remote_fdb_in_next_dump(vni(100), None, mac(1));
+    h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true);
+    want(&mut h, 3, single()).await;
+    assert_eq!(rows(&h), std::slice::from_ref(&theirs));
+    // The device is readable again with the replacement still on it.
+    h.handle.set_remote_fdb_lookup_missing_vni(vni(100), false);
+    want(&mut h, 4, single()).await;
+    assert_eq!(rows(&h), [theirs], "a failed read cleared the record");
+    h.shutdown().await;
+}
+
+/// Releasing the last group reference leaves the replacement's row pointing
+/// at an untracked tagged nexthop ID. Periodic drift must not delete it as a
+/// crash leftover.
+#[tokio::test(start_paused = true)]
+async fn drift_cleanup_leaves_a_surrendered_group_replacement() {
+    let mut h = harness(&[bridge_row(1, None)]);
+    want(&mut h, 1, grouped()).await;
+    let mut theirs = rows(&h).remove(0);
+    theirs.nh_id = Some(group_id(&h));
+    theirs.flags.self_repair = false;
+    theirs.flags.permanent = true;
+    h.handle.pre_load_fdb(vni(100), theirs.clone());
+    assert_eq!(want(&mut h, 2, grouped()).await.1, 1);
+    assert_eq!(want(&mut h, 3, None).await, (0, 0));
+    assert_eq!(rows(&h), std::slice::from_ref(&theirs));
+    // The last reference is gone; the next periodic pass sees a tagged row
+    // that neither the group map nor the receipt set tracks.
+    h.intent_tx
+        .send(intent(
+            4,
+            one_instance_table(instance(100, Some("br100"), "10.0.0.1")),
+            RemoteMacTable::new(),
+        ))
+        .unwrap();
+    tokio::time::advance(Duration::from_secs(600)).await;
+    wait_for_generation(&mut h, 4).await;
+    assert_eq!(rows(&h), [theirs], "drift cleanup deleted the replacement");
+    h.shutdown().await;
 }
 
 /// A lost group install that left no row leaves no trace. The normal pair that

@@ -686,8 +686,26 @@ impl Dataplane for LinuxDataplane {
         mac: MacAddress,
         vlan: Option<u16>,
     ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
-        let cache = self.link_cache.lock().await.clone();
-        fdb::lookup_remote_fdb(&mut self.fdb_request, &cache, vni, mac, vlan).await
+        self.confirm_remote_fdb(vni, mac, vlan, false).await
+    }
+
+    async fn confirm_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+        surrendered: bool,
+    ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
+        let cache = link_cache_snapshot(&self.link_cache).await;
+        fdb::lookup_remote_fdb(&mut self.fdb_request, &cache, vni, mac, vlan, surrendered).await
+    }
+
+    async fn apply_remote_fdb(
+        &mut self,
+        op: &DataplaneOp,
+    ) -> Result<crate::FdbApplyOutcome, DataplaneError> {
+        let cache = link_cache_snapshot(&self.link_cache).await;
+        fdb::apply_op(&mut self.fdb_request, &cache, op).await
     }
 
     async fn add_missing_ip_route(&mut self, op: &DataplaneOp) -> Result<bool, DataplaneError> {
@@ -781,10 +799,7 @@ impl Dataplane for LinuxDataplane {
             }
             DataplaneOp::AddRemoteFdb { .. }
             | DataplaneOp::UpdateRemoteFdb { .. }
-            | DataplaneOp::RemoveRemoteFdb { .. } => {
-                let cache = link_cache_snapshot(&self.link_cache).await;
-                fdb::apply_op(&mut self.fdb_request, &cache, op).await
-            }
+            | DataplaneOp::RemoveRemoteFdb { .. } => self.apply_remote_fdb(op).await.map(|_| ()),
             DataplaneOp::AddFloodFdb { vni, dst } => {
                 let cache = link_cache_snapshot(&self.link_cache).await;
                 fdb::apply_flood_op(&mut self.fdb_request, &cache, *vni, *dst, true).await

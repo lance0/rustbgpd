@@ -1214,9 +1214,11 @@ struct ActorState {
     /// never left as a tombstone. The one exception is a group install
     /// whose reply was lost: its marker waits with the pending attempt.
     repaired_self: BTreeSet<(EvpnInstanceId, Option<u16>, MacAddress)>,
-    /// A replacement can carry our markers. Neither another pass nor
-    /// a new advertisement makes it ours. Forget only on a confirmed
-    /// vacancy or removal of the VNI or VXLAN device.
+    /// A replacement can carry our markers. Neither another pass, a new
+    /// advertisement, nor periodic drift cleanup makes it ours. Forget only
+    /// when both keyed reads are negative, the device is gone, or the VNI leaves
+    /// the instance table. A missing target is not evidence: a fixed-VNI VXLAN
+    /// detached from its bridge keeps its SELF leg.
     surrendered_pairs: BTreeSet<FdbVlanKey>,
     /// Tracked SELF legs whose withdrawal conflict was already warned
     /// about. Cleared on a successful write or when the receipt is gone,
@@ -3871,6 +3873,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         });
         for op in ops {
             self.state.progress.checkpoint();
+            // A conversion's guarded Remove can surrender the key after
+            // planning. Its already-planned Add must spare the same row.
+            if !self.state.surrendered_pairs.is_empty()
+                && remote_fdb_key(op).is_some_and(|key| self.state.surrendered_pairs.contains(&key))
+            {
+                continue;
+            }
             if fdb_pass_stopped && is_fdb_write(op) {
                 tracing::debug!(
                     ?op,
@@ -4011,6 +4020,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     self.dataplane
                         .apply_remote_self(vni, mac, vlan, None, Some(SelfTarget::Vtep(dst)))
                         .await
+                }
+                // A guarded delete can leave another writer's row in place:
+                // neither a later pass nor a reannouncement may touch it.
+                &DataplaneOp::RemoveRemoteFdb { vni, mac, vlan, .. } => {
+                    self.dataplane.apply_remote_fdb(op).await.map(|outcome| {
+                        if outcome == crate::FdbApplyOutcome::Preserved {
+                            self.state.surrender_pair((vni, vlan, mac));
+                        }
+                    })
                 }
                 _ => self.dataplane.apply(op).await,
             };
@@ -4999,6 +5017,15 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 if desired.get(vni, mac).is_some() {
                     return None;
                 }
+                // Releasing the last group reference leaves a surrendered
+                // replacement's tagged row untracked, but it is not ours.
+                if self
+                    .state
+                    .surrendered_pairs
+                    .contains(&(vni, entry.vlan, mac))
+                {
+                    return None;
+                }
                 Some(((vni, entry.vlan, mac), nh_id))
             })
             .collect();
@@ -5975,7 +6002,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 stopped_early = true;
                 break;
             }
-            let lookup = self.dataplane.lookup_remote_fdb(vni, mac, vlan);
+            let lookup = self.dataplane.confirm_remote_fdb(
+                vni,
+                mac,
+                vlan,
+                self.state.surrendered_pairs.contains(&key),
+            );
             match self.state.lookup_budget.spend(lookup).await {
                 Ok(Some(entry)) if mac == ZERO_MAC => {
                     snapshot.insert_flood_answer(vni, &entry);
@@ -6053,13 +6085,25 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        if !missing_target_vnis.is_empty() {
-            self.state
-                .surrendered_pairs
-                .retain(|&(vni, _, _)| !missing_target_vnis.contains(&vni));
-        }
         // A flood entry goes with its device; the delete then drops the record.
         unconfirmed.retain(|&(vni, _, mac)| mac != ZERO_MAC || !missing_target_vnis.contains(&vni));
+        // A detached device can keep its SELF rows. The link inventory
+        // includes unattached devices; any SVD may still carry this VNI.
+        if !missing_target_vnis.is_empty() && !self.state.surrendered_pairs.is_empty() {
+            let mut gone = missing_target_vnis;
+            for link in snapshot.vxlans.values() {
+                if link.collect_metadata || link.has_no_fixed_vni() {
+                    gone.clear();
+                    break;
+                }
+                if let Some(vni) = link.vni.and_then(|id| EvpnInstanceId::new(id).ok()) {
+                    gone.remove(&vni);
+                }
+            }
+            self.state
+                .surrendered_pairs
+                .retain(|(vni, _, _)| !gone.contains(vni));
+        }
 
         if !stopped_early {
             self.state.confirm_remote_fdb_cursor = None;
@@ -15152,6 +15196,58 @@ mod l3_delete_bookkeeping_tests {
             _intent_tx: intent_tx,
             _report_rx: report_rx,
         }
+    }
+
+    #[tokio::test]
+    async fn conversion_does_not_reclaim_a_key_surrendered_by_its_first_step() {
+        let mut f = fixture();
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0, 0, 0, 0, 1]);
+        // The planner saw a marked NHID. Another controller replaced it
+        // after the dump but before the delete's guard read.
+        let plan = Plan {
+            ops: vec![
+                DataplaneOp::RemoveRemoteFdb {
+                    vni,
+                    mac,
+                    vlan: None,
+                    dst: None,
+                    nh_id: Some(0x4000_0001),
+                },
+                DataplaneOp::AddRemoteFdb {
+                    vni,
+                    mac,
+                    vlan: None,
+                    dst: "10.0.0.2".parse().unwrap(),
+                },
+            ],
+            ..Default::default()
+        };
+        let theirs = crate::snapshot::KernelFdbEntry {
+            mac,
+            vlan: None,
+            dst: Some("10.0.0.9".parse().unwrap()),
+            nh_id: None,
+            protocol: None,
+            flags: crate::snapshot::KernelFdbFlags {
+                extern_learn: true,
+                master: true,
+                self_flag: true,
+                ..Default::default()
+            },
+        };
+        f.handle.pre_load_fdb(vni, theirs.clone());
+        f.actor
+            .apply_plan(
+                &plan,
+                &RemoteMacTable::default(),
+                &KernelSnapshot::new(),
+                &SelfOnlyRows::default(),
+                &FdbKeySet::default(),
+            )
+            .await;
+        assert_eq!(f.handle.kernel_snapshot().find_fdb(vni, mac), Some(&theirs));
+        assert!(f.actor.state.surrendered_pairs.contains(&(vni, None, mac)));
     }
 
     #[tokio::test]

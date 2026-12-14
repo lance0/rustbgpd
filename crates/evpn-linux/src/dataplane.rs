@@ -688,6 +688,15 @@ pub enum KernelEvent {
     LocalMacObservation(rustbgpd_evpn::LocalMacObservation),
 }
 
+/// Outcome of programming a single-destination remote MAC.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FdbApplyOutcome {
+    /// The operation succeeded or the withdrawn row was already absent.
+    Applied,
+    /// The guarded delete spared a replacement. Give up this key.
+    Preserved,
+}
+
 /// Outcome of checking an adopted FDB row immediately before deletion.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReapOutcome {
@@ -840,6 +849,15 @@ pub trait Dataplane: Send {
         current: impl FnOnce() -> bool + Send,
     ) -> impl Future<Output = Result<ReapOutcome, DataplaneError>> + Send;
 
+    /// Like [`Self::apply`] for a single-destination remote MAC, but report
+    /// a guarded delete that encountered another writer's replacement.
+    fn apply_remote_fdb(
+        &mut self,
+        op: &DataplaneOp,
+    ) -> impl Future<Output = Result<FdbApplyOutcome, DataplaneError>> + Send {
+        async move { self.apply(op).await.map(|()| FdbApplyOutcome::Applied) }
+    }
+
     /// Repair, retarget, or withdraw the VXLAN `NTF_SELF` leg of one
     /// remote-MAC pair without writing, adopting, stamping, or deleting
     /// the bridge-master leg.
@@ -920,6 +938,19 @@ pub trait Dataplane: Send {
         mac: MacAddress,
         vlan: Option<u16>,
     ) -> impl Future<Output = Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError>> + Send;
+
+    /// Confirm a suspect remote row. Ordinary mobility may replace a dynamic
+    /// local learn, but only two negative reads clear a surrendered key.
+    fn confirm_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+        _surrendered: bool,
+    ) -> impl Future<Output = Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError>> + Send
+    {
+        self.lookup_remote_fdb(vni, mac, vlan)
+    }
 
     /// Install the route of `op`, a [`DataplaneOp::AddRemoteIpRoute`] or
     /// [`DataplaneOp::AddRemoteIpRouteEcmp`], unless a route already holds

@@ -70,9 +70,11 @@ backports.
 If another program replaces a remote MAC and rustbgpd gives up ownership,
 withdrawing and advertising the MAC again does not reclaim it. Both the bridge
 and VXLAN entries must be absent in single-entry lookups. An omission from a
-dump or a failed lookup is not enough. On kernels without single-entry reads
-(before 4.20), the refusal lasts until you remove the VNI or its VXLAN device,
-or restart rustbgpd. The daemon keeps no record of takeovers across restarts:
+dump, a local learn or a failed lookup is not enough. Detaching a VXLAN port
+can leave its entries in place. On kernels without single-entry reads (before
+4.20), the refusal lasts until you remove the VNI, the link inventory rules
+out every possible VXLAN device for it, or you restart rustbgpd.
+The daemon keeps no record of takeovers across restarts:
 it can adopt marked leftovers again.
 
 While a Router MAC is wanted, rustbgpd still repairs drift. On withdrawal,
