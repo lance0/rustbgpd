@@ -210,7 +210,7 @@ assert_complete_proof() {
 }
 
 main() {
-    log "M89 experimental Paths-Limit receipt (expired draft-abraitis-idr-addpath-paths-limit-04)"
+    log "M89 experimental Paths-Limit receipt (draft-ietf-idr-addpath-paths-limit-01)"
     resolve_grpc_addr
     start_rustbgpd
     assert_frr_identity

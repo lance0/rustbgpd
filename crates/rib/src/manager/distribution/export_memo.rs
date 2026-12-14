@@ -1,4 +1,4 @@
-//! Pass-scoped memo for the unicast export tail and EVPN export staging.
+//! Memo for the unicast export tail and EVPN export staging.
 //!
 //! A policy-modified export fanout used to deep-clone the route's
 //! `Arc<AttrSet>` once per (route, peer) — 76% of live heap in
@@ -16,12 +16,17 @@
 //! The memo also caches the `AS_PATH` regex-match string per source
 //! attribute set (indictment #4: it was rebuilt per (prefix, peer)).
 //!
-//! Scope: one distribution pass (a `distribute_changes` fanout, a route
-//! refresh, or an initial peer dump). The memo is a local of that pass —
-//! no cross-pass interning, no lifetime questions. Source-attribute
-//! identity is the `Arc` pointer; each entry pins a clone of the source
-//! `Arc` so the pointer cannot be reused by a different allocation while
-//! the memo is alive.
+//! Lifetime: the owner decides. A synchronous fanout, refresh or dump may
+//! keep it for one pass; a paged build keeps it across actor turns.
+//! `FirstGroupBuild` resets it between pages through `page_memo` once it holds
+//! more than one page of sources or two pages of outcomes. The check runs
+//! before the next page is staged, so it can peak at two pages of sources or
+//! three pages of outcomes. Destination prestaging and the clean-transition
+//! staging walk keep one until that walk completes or is cancelled, so its size
+//! follows the source set they scan; a cancelled prestage retires it page by
+//! page. Source-attribute identity is the `Arc` pointer, and each entry pins a
+//! clone of the source `Arc` so the pointer cannot be reused and a saved result
+//! cannot follow a source that changes underneath it.
 
 use std::sync::Arc;
 
@@ -33,7 +38,7 @@ use crate::fast_hash::ShardedMap;
 use crate::route::Route;
 use rustbgpd_wire::Prefix;
 
-/// Memoized export-tail results for one distribution pass.
+/// Memoized export-tail results, owned by one pass or by a paged build.
 #[derive(Default)]
 pub(in crate::manager) struct ExportMemo {
     entries: ShardedMap<usize, MemoEntry>,

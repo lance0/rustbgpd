@@ -2980,7 +2980,7 @@ OPEN with `Receive` mode. When `send` is true, `Send` mode is advertised.
 If both are enabled, `Both` is advertised.
 
 `receive_max` enables the experimental Paths-Limit capability (code 76,
-draft-abraitis-idr-addpath-paths-limit-04). rustbgpd advertises the value only
+draft-ietf-idr-addpath-paths-limit-01). rustbgpd advertises the value only
 for families where Add-Path receive is enabled. A remote Paths-Limit tuple caps
 the corresponding outbound Add-Path family at the smaller of `send_max` and
 the peer's value; it does not affect other families. Each cap applies from
@@ -3051,8 +3051,9 @@ that default it always withholds the excess as `"block"` does, whatever
 explicitly for a peer that legitimately sends more paths per prefix. Changing
 `receive_max` rebuilds the session to renegotiate OPEN; the replacement starts
 with fresh accounting. Zero tuples and tuples without matching Add-Path negotiation are
-ignored. Because the draft expired without IETF adoption, deploy this only
-after confirming peer support. `rbgp neighbor <address>` reports configured,
+ignored. The draft is still work in progress in the IETF IDR working group, so
+confirm that the peer supports it before you use it. rustbgpd doesn't send the
+draft's new Cease subcode, which has no assigned value yet. `rbgp neighbor <address>` reports configured,
 advertised, received, and effective values per family in stable numeric
 AFI/SAFI order. Effective send renders as `inactive`, `unlimited`, or a finite
 cap. JSON pairs `effective_send_active` with optional `effective_send_limit`;

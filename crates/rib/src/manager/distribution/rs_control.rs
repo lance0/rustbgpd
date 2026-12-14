@@ -457,7 +457,7 @@ fn leftmost_asn(as_path: Option<&AsPath>) -> Option<u32> {
 /// and scrub the control communities. Reuses the policy crate's
 /// `apply_modifications` (attribute-drop on emptied community lists,
 /// tested prepend segment handling). `Arc::make_mut` keeps shared
-/// attribute `Arc`s (pass-scoped `ExportMemo`, group-table shells)
+/// attribute `Arc`s (shared `ExportMemo`, group-table shells)
 /// copy-on-write — only TAGGED routes pay a per-target attribute
 /// clone; untagged routes never reach this rewrite on the grouped
 /// emit-filter path (LAN-474).
