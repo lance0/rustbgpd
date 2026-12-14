@@ -13,9 +13,8 @@
 //!
 //! The supervisor subscribes to the RIB's `EvpnRouteEvent` broadcast
 //! (the Gate 7c push stream the local-MAC originator and the segment
-//! orchestrator already consume) and re-projects
-//! [`EVPN_ROUTE_EVENT_DEBOUNCE`] after the last event of a burst —
-//! the same debounced trigger shape as the blackhole reconciler. Any
+//! orchestrator already consume) and schedules a projection on the
+//! first event of a burst, like the FIB and blackhole workers. Any
 //! EVPN best-path change (Type 1/2/3/4/5 add / withdraw / best-change)
 //! marks the supervisor dirty. Type 4 triggers and stable Type 1/2/3/5
 //! generations are O(1) equality responses without a RIB walk or clone. This
@@ -24,10 +23,7 @@
 //!
 //! The fixed-cadence poll ([`SupervisorConfig::poll_interval`],
 //! default 5 s) is retained as the backstop: it covers a lost or
-//! never-established event subscription, and it bounds staleness
-//! under sustained sub-debounce churn (the trailing-edge re-arm
-//! defers the event-path recompute until the stream quiets, exactly
-//! like the blackhole reconciler). The reconcile actor's 60 s
+//! never-established event subscription. The reconcile actor's 60 s
 //! periodic dump backstop and the 100ms→5s op retry handle kernel
 //! drift below that.
 //!
@@ -73,32 +69,19 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
 
+use crate::route_event_window::RouteEventWindow;
+
 pub(crate) type RemoteIpPrefixDropCounts = BTreeMap<(String, String), u64>;
 /// Current remote Type 1 EAD-per-EVI / Type 2 projection drops by bounded
 /// `(VNI, reason)` labels (ADR-0092 amendment D).
 pub(crate) type L2RemoteRouteDropCounts = BTreeMap<(u32, &'static str), u64>;
-
-/// Debounce window for RIB EVPN route events. An event re-arms the
-/// timer (trailing edge), so a burst — an EAD-per-ES withdrawal
-/// rippling through best-path recomputes, an initial table flood —
-/// coalesces into one re-projection once the stream has been quiet
-/// this long. Matches the blackhole reconciler's
-/// `ROUTE_EVENT_DEBOUNCE` precedent; under sustained sub-debounce
-/// churn the periodic poll bounds staleness.
-const EVPN_ROUTE_EVENT_DEBOUNCE: Duration = Duration::from_millis(200);
 
 /// Defaults for the daemon-side supervisor.
 #[derive(Debug, Clone, Copy)]
 pub struct SupervisorConfig {
     /// Backstop re-projection cadence. The hot path is the debounced
     /// RIB event trigger; the poll covers a lost / never-established
-    /// event subscription and bounds staleness under sustained
-    /// sub-debounce churn (where the trailing-edge re-arm keeps
-    /// deferring the event-path recompute). Kept at 5 s — the
-    /// pre-event-trigger cadence — so the worst case under
-    /// pathological churn is no worse than the old poll-only
-    /// behavior; an unchanged projection is a cheap no-op (the
-    /// unchanged-intent early return skips the watch send).
+    /// event subscription. An unchanged projection skips the watch send.
     pub poll_interval: Duration,
     /// Reconcile-actor configuration forwarded to the spawned actor.
     pub actor_config: ReconcileActorConfig,
@@ -1064,13 +1047,8 @@ fn publish_cached_dataplane_intent(
 /// suppression; incrementing on every pass regardless of content change
 /// would defeat that suppression and hammer the kernel.
 ///
-/// Storm safety: events only set a dirty flag and re-arm the debounce
-/// timer (re-arm semantics, not queue-per-event), so a continuous
-/// churn stream coalesces instead of piling up; a `Lagged` broadcast
-/// error is just another dirty mark because the recompute is a full
-/// re-projection. Under churn faster than the debounce the event arm
-/// defers and the poll tick bounds staleness at the old poll-only
-/// worst case.
+/// The first event sets the wake. Later events, including a `Lagged`
+/// notification, need no extra work because the projection reads the RIB.
 ///
 /// ADR-0063 table inputs are watch channels rather than mutable shared
 /// tables. A future coordinator commit can publish a complete effective
@@ -1078,7 +1056,6 @@ fn publish_cached_dataplane_intent(
 /// immediately without waiting for the next poll interval.
 #[expect(
     clippy::too_many_arguments,
-    clippy::too_many_lines,
     reason = "the supervisor keeps actor dependencies and its ordered lifecycle handling explicit"
 )]
 async fn supervisor_loop(
@@ -1110,141 +1087,40 @@ async fn supervisor_loop(
     // tick fires immediately), so a route change landing between the
     // first RIB snapshot and the subscription cannot be lost.
     let mut evpn_events = subscribe_evpn_route_events(&rib_tx).await;
-    let mut event_debounce = Box::pin(tokio::time::sleep(EVPN_ROUTE_EVENT_DEBOUNCE));
-    let mut route_event_dirty = false;
+    let mut window = RouteEventWindow::new();
 
     loop {
+        let mut bum_update = None;
         tokio::select! {
             biased;
             () = shutdown.cancelled() => {
                 debug!("EVPN dataplane supervisor shutting down");
                 return;
             }
-            _ = tick.tick() => {
-                let instances = instances_rx.borrow().clone();
-                let ip_vrfs = ip_vrfs_rx.borrow().clone();
-                let bum_enforcement = bum_enforcement_rx.borrow().as_ref().clone();
-                let quarantined = duplicate_mac_quarantine_rx.borrow().clone();
-                let same_esi_bias = same_esi_bias_rx.borrow().clone();
-                match publish_dataplane_intent(
-                    &rib_tx,
-                    &intent_tx,
-                    instances,
-                    ip_vrfs,
-                    bum_enforcement,
-                    quarantined.as_ref(),
-                    same_esi_bias.as_ref(),
-                    &metrics,
-                    &mut state,
-                    &remote_prefix_drop_counts_tx,
-                ).await {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(e) => {
-                        warn!(error = %e, "EVPN dataplane supervisor: RIB query failed");
-                    },
-                }
-            }
-            () = &mut event_debounce, if route_event_dirty => {
-                route_event_dirty = false;
-                let instances = instances_rx.borrow().clone();
-                let ip_vrfs = ip_vrfs_rx.borrow().clone();
-                let bum_enforcement = bum_enforcement_rx.borrow().as_ref().clone();
-                let quarantined = duplicate_mac_quarantine_rx.borrow().clone();
-                let same_esi_bias = same_esi_bias_rx.borrow().clone();
-                match publish_dataplane_intent(
-                    &rib_tx,
-                    &intent_tx,
-                    instances,
-                    ip_vrfs,
-                    bum_enforcement,
-                    quarantined.as_ref(),
-                    same_esi_bias.as_ref(),
-                    &metrics,
-                    &mut state,
-                    &remote_prefix_drop_counts_tx,
-                ).await {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(e) => {
-                        warn!(error = %e, "EVPN dataplane supervisor: RIB query failed");
-                    },
-                }
-            }
+            _ = window.next(&mut tick) => {}
             changed = bum_enforcement_rx.changed() => {
                 if changed.is_err() {
                     debug!("BUM enforcement publisher gone; supervisor exiting");
                     return;
                 }
-                let bum_enforcement = bum_enforcement_rx.borrow_and_update().as_ref().clone();
-                let instances = instances_rx.borrow().clone();
-                let ip_vrfs = ip_vrfs_rx.borrow().clone();
-                if state.has_cached_projection_for(instances.as_ref(), ip_vrfs.as_ref()) {
-                    if !publish_cached_dataplane_intent(
-                        &intent_tx,
-                        bum_enforcement,
-                        &mut state,
-                    ) {
+                // Capture before checking the cache: a later BUM update
+                // may already belong to a newer instance table.
+                let bum = bum_enforcement_rx.borrow_and_update().as_ref().clone();
+                if state.has_cached_projection_for(&instances_rx.borrow(), &ip_vrfs_rx.borrow()) {
+                    if !publish_cached_dataplane_intent(&intent_tx, bum, &mut state) {
                         return;
                     }
-                } else {
-                    let quarantined = duplicate_mac_quarantine_rx.borrow().clone();
-                    let same_esi_bias = same_esi_bias_rx.borrow().clone();
-                    match publish_dataplane_intent(
-                        &rib_tx,
-                        &intent_tx,
-                        instances,
-                        ip_vrfs,
-                        bum_enforcement,
-                        quarantined.as_ref(),
-                        same_esi_bias.as_ref(),
-                        &metrics,
-                        &mut state,
-                        &remote_prefix_drop_counts_tx,
-                    ).await {
-                        Ok(true) => {}
-                        Ok(false) => return,
-                        Err(e) => {
-                            warn!(error = %e, "EVPN dataplane supervisor: RIB query failed");
-                        },
-                    }
+                    // Cached BUM updates don't read the RIB or cover a pending wake.
+                    continue;
                 }
+                bum_update = Some(bum);
             }
             changed = same_esi_bias_rx.changed() => {
                 if changed.is_err() {
-                    // The bias sender lives on the dataplane handle
-                    // (like the BUM publisher) — closed means daemon
-                    // teardown.
                     debug!("same-ESI bias publisher gone; supervisor exiting");
                     return;
                 }
-                // The bias snapshot is a projection input, so a change
-                // always requires a full re-projection — there is no
-                // cached-republish shortcut like the BUM arm's.
                 state.invalidate_evpn_dataplane_snapshot();
-                let instances = instances_rx.borrow().clone();
-                let ip_vrfs = ip_vrfs_rx.borrow().clone();
-                let bum_enforcement = bum_enforcement_rx.borrow().as_ref().clone();
-                let quarantined = duplicate_mac_quarantine_rx.borrow().clone();
-                let same_esi_bias = same_esi_bias_rx.borrow_and_update().clone();
-                match publish_dataplane_intent(
-                    &rib_tx,
-                    &intent_tx,
-                    instances,
-                    ip_vrfs,
-                    bum_enforcement,
-                    quarantined.as_ref(),
-                    same_esi_bias.as_ref(),
-                    &metrics,
-                    &mut state,
-                    &remote_prefix_drop_counts_tx,
-                ).await {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(e) => {
-                        warn!(error = %e, "EVPN dataplane supervisor: RIB query failed");
-                    },
-                }
             }
             changed = duplicate_mac_quarantine_rx.changed(), if duplicate_mac_quarantine_updates_open => {
                 if changed.is_err() {
@@ -1253,29 +1129,6 @@ async fn supervisor_loop(
                     continue;
                 }
                 state.invalidate_evpn_dataplane_snapshot();
-                let instances = instances_rx.borrow().clone();
-                let ip_vrfs = ip_vrfs_rx.borrow().clone();
-                let bum_enforcement = bum_enforcement_rx.borrow().as_ref().clone();
-                let quarantined = duplicate_mac_quarantine_rx.borrow_and_update().clone();
-                let same_esi_bias = same_esi_bias_rx.borrow().clone();
-                match publish_dataplane_intent(
-                    &rib_tx,
-                    &intent_tx,
-                    instances,
-                    ip_vrfs,
-                    bum_enforcement,
-                    quarantined.as_ref(),
-                    same_esi_bias.as_ref(),
-                    &metrics,
-                    &mut state,
-                    &remote_prefix_drop_counts_tx,
-                ).await {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(e) => {
-                        warn!(error = %e, "EVPN dataplane supervisor: RIB query failed");
-                    },
-                }
             }
             changed = instances_rx.changed() => {
                 if changed.is_err() {
@@ -1283,29 +1136,6 @@ async fn supervisor_loop(
                     return;
                 }
                 state.invalidate_evpn_dataplane_snapshot();
-                let instances = instances_rx.borrow_and_update().clone();
-                let ip_vrfs = ip_vrfs_rx.borrow().clone();
-                let bum_enforcement = bum_enforcement_rx.borrow().as_ref().clone();
-                let quarantined = duplicate_mac_quarantine_rx.borrow().clone();
-                let same_esi_bias = same_esi_bias_rx.borrow().clone();
-                match publish_dataplane_intent(
-                    &rib_tx,
-                    &intent_tx,
-                    instances,
-                    ip_vrfs,
-                    bum_enforcement,
-                    quarantined.as_ref(),
-                    same_esi_bias.as_ref(),
-                    &metrics,
-                    &mut state,
-                    &remote_prefix_drop_counts_tx,
-                ).await {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(e) => {
-                        warn!(error = %e, "EVPN dataplane supervisor: RIB query failed");
-                    },
-                }
             }
             changed = ip_vrfs_rx.changed() => {
                 if changed.is_err() {
@@ -1313,29 +1143,6 @@ async fn supervisor_loop(
                     return;
                 }
                 state.invalidate_evpn_dataplane_snapshot();
-                let instances = instances_rx.borrow().clone();
-                let ip_vrfs = ip_vrfs_rx.borrow_and_update().clone();
-                let bum_enforcement = bum_enforcement_rx.borrow().as_ref().clone();
-                let quarantined = duplicate_mac_quarantine_rx.borrow().clone();
-                let same_esi_bias = same_esi_bias_rx.borrow().clone();
-                match publish_dataplane_intent(
-                    &rib_tx,
-                    &intent_tx,
-                    instances,
-                    ip_vrfs,
-                    bum_enforcement,
-                    quarantined.as_ref(),
-                    same_esi_bias.as_ref(),
-                    &metrics,
-                    &mut state,
-                    &remote_prefix_drop_counts_tx,
-                ).await {
-                    Ok(true) => {}
-                    Ok(false) => return,
-                    Err(e) => {
-                        warn!(error = %e, "EVPN dataplane supervisor: RIB query failed");
-                    },
-                }
             }
             maybe_event = recv_evpn_route_event(&mut evpn_events) => {
                 if maybe_event.is_none() {
@@ -1348,12 +1155,39 @@ async fn supervisor_loop(
                 // Either way the RIB changed (or events may have been
                 // lost across a resubscribe gap): mark dirty and
                 // re-project after the debounce window.
-                route_event_dirty = true;
-                event_debounce
-                    .as_mut()
-                    .reset(tokio::time::Instant::now() + EVPN_ROUTE_EVENT_DEBOUNCE);
+                window.changed();
+                continue;
             }
         }
+
+        // Only the selected watch has been marked seen. Don't consume
+        // changes on the others: they may require cache invalidation.
+        let started = tokio::time::Instant::now();
+        let instances = instances_rx.borrow().clone();
+        let ip_vrfs = ip_vrfs_rx.borrow().clone();
+        let bum_enforcement =
+            bum_update.unwrap_or_else(|| bum_enforcement_rx.borrow().as_ref().clone());
+        let quarantined = duplicate_mac_quarantine_rx.borrow().clone();
+        let same_esi_bias = same_esi_bias_rx.borrow().clone();
+        match publish_dataplane_intent(
+            &rib_tx,
+            &intent_tx,
+            instances,
+            ip_vrfs,
+            bum_enforcement,
+            quarantined.as_ref(),
+            same_esi_bias.as_ref(),
+            &metrics,
+            &mut state,
+            &remote_prefix_drop_counts_tx,
+        )
+        .await
+        {
+            Ok(true) => {}
+            Ok(false) => return,
+            Err(e) => warn!(error = %e, "EVPN dataplane supervisor: RIB query failed"),
+        }
+        window.completed(started);
     }
 }
 
@@ -6347,7 +6181,7 @@ mod tests {
         let _ = tokio::time::timeout(Duration::from_millis(200), join).await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn supervisor_coalesces_evpn_event_storm_into_one_recompute() {
         let instances = Arc::new(local_instance_table(100, Some("br100")));
         let (rib_tx, query_count, events_tx) =
@@ -6381,39 +6215,12 @@ mod tests {
             WorkerProgress::default(),
         ));
 
-        // Startup: subscription established, exactly one initial query.
-        for _ in 0..50 {
-            if query_count.load(Ordering::SeqCst) == 1 && events_tx.receiver_count() > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        assert_eq!(
-            query_count.load(Ordering::SeqCst),
-            1,
-            "startup performs exactly one initial RIB query"
-        );
-
-        // A churn burst: many events in quick succession only mark
-        // the supervisor dirty (re-arm semantics — no query per event,
-        // nothing queued)…
-        for _ in 0..25 {
-            events_tx.send(Arc::new(evpn_route_event(2))).unwrap();
-        }
-        tokio::task::yield_now().await;
-        assert_eq!(
-            query_count.load(Ordering::SeqCst),
-            1,
-            "events mark the supervisor dirty without an immediate RIB query"
-        );
-
-        // …and coalesce into exactly one debounced re-projection.
-        tokio::time::sleep(EVPN_ROUTE_EVENT_DEBOUNCE + Duration::from_millis(150)).await;
-        assert_eq!(
-            query_count.load(Ordering::SeqCst),
-            2,
-            "a storm of EVPN route events coalesces into one re-projection"
-        );
+        crate::test_support::check_route_event_window(
+            &events_tx,
+            Arc::new(evpn_route_event(2)),
+            &query_count,
+        )
+        .await;
 
         shutdown.cancel();
         let _ = tokio::time::timeout(Duration::from_millis(200), join).await;

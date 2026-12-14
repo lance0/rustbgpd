@@ -44,13 +44,15 @@ use crate::kernel_route_notify::{
 };
 #[cfg(target_os = "linux")]
 use crate::netlink_request::{DumpError, RequestOutcome};
+#[cfg(test)]
+use crate::route_event_window::ROUTE_EVENT_DEBOUNCE;
+use crate::route_event_window::RouteEventWindow;
 
 const RECONCILE_INTERVAL: Duration = Duration::from_secs(30);
 // One idle interval plus the bounded planning interval. Kernel waits are
 // observed, never canceled by readiness; each applied operation checkpoints.
 pub(crate) const READINESS_FRESHNESS: Duration =
     RECONCILE_INTERVAL.saturating_add(PLANNING_TIMEOUT);
-const ROUTE_EVENT_DEBOUNCE: Duration = Duration::from_millis(200);
 const RIB_QUERY_TIMEOUT: Duration = Duration::from_secs(2);
 const PLANNING_TIMEOUT: Duration = Duration::from_secs(30);
 const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
@@ -370,19 +372,25 @@ async fn run_loop<F>(
 ) where
     F: UnicastFib,
 {
+    enum Notice {
+        Route(Option<()>),
+        Candidate(Option<()>),
+        Kernel(Option<KernelRouteEvent>),
+    }
+
     let mut owned = load_owned_state(&config, &metrics);
     let mut unresolved = UnresolvedHolds::default();
     let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     interval.tick().await;
-    let mut event_debounce = Box::pin(tokio::time::sleep(ROUTE_EVENT_DEBOUNCE));
-    let mut route_event_dirty = false;
+    let mut window = RouteEventWindow::new();
     let mut held_retry_keys = BTreeSet::new();
     let mut cmd_open = true;
 
     let mut route_events = subscribe_route_events(&rib_tx).await;
     let mut candidate_changes = subscribe_fib_candidate_changes(&rib_tx).await;
     let mut kernel_route_events = fib.take_kernel_route_events();
+    let started = tokio::time::Instant::now();
     reconcile_once_with_events(
         &config,
         &rib_query_tx,
@@ -396,7 +404,7 @@ async fn run_loop<F>(
         &shutdown,
     )
     .await;
-
+    window.completed(started);
     fib.worker_progress().complete_pass();
 
     loop {
@@ -442,6 +450,7 @@ async fn run_loop<F>(
                         let prior_transition =
                             std::mem::replace(&mut owned.transition_tables, previous.clone());
                         let signature_write = persist_owned_state(&config, &owned, &metrics);
+                        let started = tokio::time::Instant::now();
                         let pass = if signature_write.is_ok() {
                             Some(
                                 reconcile_once_inner(
@@ -463,6 +472,8 @@ async fn run_loop<F>(
                         };
                         let reached_apply = pass == Some(ReconcilePassOutcome::ReachedApply);
                         if signature_write.is_ok() {
+                            // Table edits don't retry held keys or consume their wake.
+                            window.completed(started);
                             fib.worker_progress().complete_pass();
                         }
                         // Orphan guard: if any owned route is now OUTSIDE the new
@@ -540,24 +551,13 @@ async fn run_loop<F>(
                     None => cmd_open = false,
                 }
             }
-            _ = interval.tick() => {
-                reconcile_once_with_events(
-                    &config,
-                    &rib_query_tx,
-                    &mut fib,
-                    &metrics,
-                    &status_tx,
-                    &event_tx,
-                    &mut owned,
-                    &mut unresolved,
-                    HeldRetry::All,
-                    &shutdown,
-                ).await;
-                fib.worker_progress().complete_pass();
-            }
-            () = &mut event_debounce, if route_event_dirty => {
-                route_event_dirty = false;
-                let retry = HeldRetry::Keys(std::mem::take(&mut held_retry_keys));
+            periodic = window.next(&mut interval) => {
+                let started = tokio::time::Instant::now();
+                let retry = if periodic {
+                    HeldRetry::All
+                } else {
+                    HeldRetry::Keys(std::mem::take(&mut held_retry_keys))
+                };
                 reconcile_once_with_events(
                     &config,
                     &rib_query_tx,
@@ -570,56 +570,33 @@ async fn run_loop<F>(
                     retry,
                     &shutdown,
                 ).await;
+                window.completed(started);
                 fib.worker_progress().complete_pass();
             }
-            maybe_event = recv_route_event(&mut route_events) => {
-                match maybe_event {
-                    Some(()) => {
-                        route_event_dirty = true;
-                        event_debounce
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + ROUTE_EVENT_DEBOUNCE);
-                    }
-                    None => route_events = subscribe_route_events(&rib_tx).await,
+            // Prioritize due timers, but not one busy input over another.
+            notice = async {
+                tokio::select! {
+                    event = recv_route_event(&mut route_events) => Notice::Route(event),
+                    change = recv_fib_candidate_change(&mut candidate_changes) => Notice::Candidate(change),
+                    drift = recv_kernel_route_event(&mut kernel_route_events) => Notice::Kernel(drift),
                 }
-            }
-            // Install-candidate change that kept the Loc-RIB best (equal-cost
-            // member add/remove/re-advertise): no route event, same wake.
-            maybe_change = recv_fib_candidate_change(&mut candidate_changes) => {
-                match maybe_change {
-                    Some(()) => {
-                        route_event_dirty = true;
-                        event_debounce
-                            .as_mut()
-                            .reset(tokio::time::Instant::now() + ROUTE_EVENT_DEBOUNCE);
+            } => match notice {
+                Notice::Route(Some(())) | Notice::Candidate(Some(())) => window.changed(),
+                Notice::Route(None) => route_events = subscribe_route_events(&rib_tx).await,
+                Notice::Candidate(None) => candidate_changes = subscribe_fib_candidate_changes(&rib_tx).await,
+                Notice::Kernel(None) => kernel_route_events = None,
+                Notice::Kernel(Some(event)) => {
+                    let matching_holds = matching_unresolved_holds(&event, &unresolved);
+                    if !matching_holds.is_empty() || kernel_route_drift_wakes(&event, &config.tables, &owned) {
+                        held_retry_keys.extend(matching_holds);
+                        debug!(
+                            table_id = event.table_id,
+                            metric = event.metric,
+                            "kernel route change may affect owned or unresolved FIB state; \
+                             coalesced reconcile follows"
+                        );
+                        window.changed();
                     }
-                    None => candidate_changes = subscribe_fib_candidate_changes(&rib_tx).await,
-                }
-            }
-            maybe_drift = recv_kernel_route_event(&mut kernel_route_events) => {
-                match maybe_drift {
-                    Some(event) => {
-                        let matching_holds = matching_unresolved_holds(&event, &unresolved);
-                        if kernel_route_drift_wakes(&event, &config.tables, &owned)
-                            || !matching_holds.is_empty()
-                        {
-                            held_retry_keys.extend(matching_holds);
-                            debug!(
-                                table_id = event.table_id,
-                                metric = event.metric,
-                                "kernel route change may affect owned or unresolved FIB state; \
-                                 coalesced reconcile follows"
-                            );
-                            route_event_dirty = true;
-                            event_debounce
-                                .as_mut()
-                                .reset(tokio::time::Instant::now() + ROUTE_EVENT_DEBOUNCE);
-                        }
-                    }
-                    // Notification stream closed (connection teardown);
-                    // retire the arm — the periodic backstop still
-                    // repairs kernel drift, as before eventing.
-                    None => kernel_route_events = None,
                 }
             }
         }
@@ -8116,7 +8093,7 @@ metric = 200
         handle.shutdown().await;
     }
 
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn route_event_wakes_actor_before_periodic_interval() {
         let (rib_tx, query_count, events_tx, _candidates_tx) =
             rib_with_events(vec![route(v4(24), ip("192.0.2.1"))]);
@@ -8135,19 +8112,12 @@ metric = 200
             None,
         );
 
-        tokio::task::yield_now().await;
-        for _ in 0..20 {
-            if events_tx.receiver_count() > 0 {
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-        let initial = query_count.load(Ordering::SeqCst);
-        events_tx.send(Arc::new(route_event(v4(24)))).unwrap();
-        tokio::time::sleep(ROUTE_EVENT_DEBOUNCE + Duration::from_millis(50)).await;
-        tokio::task::yield_now().await;
-
-        assert!(query_count.load(Ordering::SeqCst) > initial);
+        crate::test_support::check_route_event_window(
+            &events_tx,
+            Arc::new(route_event(v4(24))),
+            &query_count,
+        )
+        .await;
         handle.shutdown().await;
     }
 

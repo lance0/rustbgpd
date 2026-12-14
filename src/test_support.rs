@@ -24,6 +24,53 @@ use crate::fib::FibRouteKey;
 
 const TEST_GRPC_OPERATOR_PRINCIPAL: &str = "rustbgpd://operator/test-only";
 
+/// With time paused, deliver a burst and then keep the stream busy past
+/// the first event's 200 ms window. Let each send reach the subscriber
+/// before advancing the clock; a trailing-edge timer would fire at 350 ms.
+pub(crate) async fn check_route_event_window<T: Clone>(
+    events: &tokio::sync::broadcast::Sender<T>,
+    event: T,
+    queries: &std::sync::atomic::AtomicUsize,
+) {
+    use std::sync::atomic::Ordering::SeqCst;
+    use std::time::Duration;
+
+    for _ in 0..100 {
+        if events.receiver_count() > 0 && queries.load(SeqCst) == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    for before in 1..=3 {
+        for burst in [25, 1, 1, 1] {
+            for _ in 0..burst {
+                assert!(events.send(event.clone()).is_ok());
+            }
+            for _ in 0..100 {
+                if events.is_empty() {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            assert!(events.is_empty());
+            assert_eq!(queries.load(SeqCst), before, "queried before deadline");
+            tokio::time::advance(Duration::from_millis(50)).await;
+        }
+        tokio::time::advance(Duration::from_millis(5)).await;
+        for _ in 0..100 {
+            if queries.load(SeqCst) > before {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(
+            queries.load(SeqCst),
+            before + 1,
+            "steady changes postponed the pass"
+        );
+    }
+}
+
 /// Keep a loopback port out of the ephemeral pool across listener restarts.
 /// On Linux, a listener with `SO_REUSEADDR` can bind this exact address while
 /// the reservation stays bound. Between listeners, connects are refused.

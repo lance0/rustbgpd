@@ -3658,6 +3658,25 @@ create avoidable load and disconnected streams fail like any other RPC. After a
 lag warning, treat the stream as a live tail after a gap and refresh state with
 a snapshot or bounded history query.
 
+### Kernel updates under steady route changes
+
+The general FIB, BLACKHOLE and EVPN workers schedule a pass 200 ms after
+the first route event they receive. Later changes join that pass without
+moving its deadline. Each worker also leaves a gap as long as its last
+pass before starting another event-driven pass. The two waits overlap.
+The same rule applies to kernel drift and link-up retries because kernel
+notifications can include the daemon's own withdrawals. Periodic checks
+still run every 30 seconds for FIB and BLACKHOLE and every 5 seconds for
+EVPN intent.
+
+For example, if each pass takes 2 seconds, a change just after a pass starts
+can take about 6 seconds to reach the kernel: 2 to finish, 2 between passes
+and 2 for the next pass. These are scheduling rules, not a deadline for
+successful installation. A failed event pass does not retry itself. Without
+another relevant event, the next attempt waits for the periodic check.
+Unresolved next hops and slow kernel writes can delay convergence further.
+EVPN applies the published intent in a separate worker.
+
 ### RFC 7999 BLACKHOLE discards
 
 | Metric | What it tells you |
