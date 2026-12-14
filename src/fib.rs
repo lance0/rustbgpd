@@ -956,6 +956,23 @@ fn annotate_route_limit_drops(drops: &mut [FibDrop], sampled_count: usize, total
     }
 }
 
+/// Look up strictly increasing keys from another route map. Matching runs
+/// need no tree searches. Seek across gaps rather than walking an arbitrarily
+/// large range of unrelated kernel rows.
+pub(crate) fn ordered_lookup<'a, V>(
+    rows: &'a BTreeMap<FibRouteKey, V>,
+) -> impl FnMut(&FibRouteKey) -> Option<&'a V> {
+    let mut cursor = rows.range(..).peekable();
+    move |key| {
+        if cursor.peek().is_some_and(|(next, _)| *next < key) {
+            cursor = rows.range(*key..).peekable();
+        }
+        cursor
+            .next_if(|(next, _)| *next == key)
+            .map(|(_, value)| value)
+    }
+}
+
 /// Compute the route operations needed to converge owned state to intent.
 #[must_use]
 pub(crate) fn compute_fib_diff(
@@ -978,6 +995,7 @@ pub(crate) fn compute_fib_diff(
             .collect(),
     };
 
+    let mut desired = ordered_lookup(&intent.routes);
     for (key, owned_route) in &owned.routes {
         if intent.frozen_tables.contains(&key.table_key())
             && intent.frozen_eligible_keys.contains(key)
@@ -994,7 +1012,7 @@ pub(crate) fn compute_fib_diff(
             }
             continue;
         }
-        if intent.routes.contains_key(key) {
+        if desired(key).is_some() {
             continue;
         }
         match kernel.routes.get(key) {
@@ -1008,8 +1026,10 @@ pub(crate) fn compute_fib_diff(
         }
     }
 
+    let mut prior = ordered_lookup(&owned.routes);
+    let mut observed = ordered_lookup(&kernel.routes);
     for (key, desired) in &intent.routes {
-        match (owned.routes.get(key), kernel.routes.get(key)) {
+        match (prior(key), observed(key)) {
             (None | Some(_), None) if !intent.frozen_tables.contains(&key.table_key()) => {
                 plan.ops.push(FibOp::Add(desired.clone()));
             }
@@ -1996,6 +2016,43 @@ mod tests {
         assert_eq!(
             plan.drops,
             vec![FibDrop::OwnedRouteDrifted { route: previous }]
+        );
+    }
+
+    #[test]
+    fn diff_keeps_matches_across_missing_and_foreign_rows() {
+        let route = |n| one_route(key(v4_prefix(n, 24)), "203.0.113.1");
+        let mut intent = FibIntent::default();
+        let mut owned = FibOwnedState::default();
+        let mut snapshot = FibKernelSnapshot::default();
+        for r in [route(1), route(3), route(4), route(6), route(7)] {
+            intent.routes.insert(r.key, r);
+        }
+        for r in [route(2), route(3), route(4), route(6)] {
+            owned.routes.insert(r.key, r);
+        }
+        for n in [2, 3, 5, 6] {
+            snapshot
+                .routes
+                .insert(route(n).key, kernel("203.0.113.1", FibKernelProtocol::Bgp));
+        }
+        snapshot.routes.insert(
+            route(1).key,
+            kernel("203.0.113.2", FibKernelProtocol::Other),
+        );
+
+        let plan = compute_fib_diff(&intent, &owned, &snapshot);
+        assert_eq!(
+            plan.ops,
+            [
+                FibOp::Remove(route(2)),
+                FibOp::Add(route(4)),
+                FibOp::Add(route(7))
+            ]
+        );
+        assert_eq!(
+            plan.drops,
+            [FibDrop::ForeignRouteExists { key: route(1).key }]
         );
     }
 

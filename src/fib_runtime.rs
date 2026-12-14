@@ -34,7 +34,7 @@ use crate::fib::{
     FibDrop, FibIntent, FibIntentBuilder, FibKernelProtocol, FibKernelRoute, FibKernelSnapshot,
     FibNextHop, FibNextHopScope, FibOp, FibOwnedState, FibPlan, FibRoute, FibRouteKey,
     FibRouteTarget, FibTableKey, compute_fib_diff, fib_next_hop_installable, is_ipv6_link_local,
-    record_fib_success, resolve_in_flight,
+    ordered_lookup, record_fib_success, resolve_in_flight,
 };
 use crate::fib_common::{prefix_and_nexthop_same_family, table_allows_prefix};
 #[cfg(target_os = "linux")]
@@ -2925,9 +2925,9 @@ fn build_statuses(
     for drop in &plan.drops {
         out.push(status_for_drop(config, intent, owned, drop));
     }
-    for route in owned.routes.values() {
-        if (intent.routes.contains_key(&route.key)
-            || intent.frozen_tables.contains(&route.key.table_key()))
+    let mut desired = ordered_lookup(&intent.routes);
+    for (key, route) in &owned.routes {
+        if (desired(key).is_some() || intent.frozen_tables.contains(&key.table_key()))
             && !failed_keys.contains(&route.key)
             && !unresolved.routes.contains_key(&route.key)
             && !dropped_keys.contains(&route.key)
