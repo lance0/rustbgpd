@@ -3669,11 +3669,20 @@ notifications can include the daemon's own withdrawals. Periodic checks
 still run every 30 seconds for FIB and BLACKHOLE and every 5 seconds for
 EVPN intent.
 
-For example, if each pass takes 2 seconds, a change just after a pass starts
-can take about 6 seconds to reach the kernel: 2 to finish, 2 between passes
-and 2 for the next pass. These are scheduling rules, not a deadline for
-successful installation. A failed event pass does not retry itself. Without
-another relevant event, the next attempt waits for the periodic check.
+For a change just after a scan starts, allow roughly three pass durations
+plus 200 ms: the rest of the current pass, the gap and the next pass.
+This estimates the worst scheduling delay, not a deadline for installation.
+In one Linux FIB test with a million IPv4 routes and 20 changes per second
+(half withdrawals), a pass took up to 4.6 seconds during steady churn.
+That gives about 14 seconds of scheduling delay in the worst case. The
+last changes reached the kernel 6.3 seconds after the stream stopped.
+
+The daemon used about 62% of one CPU core during that minute, up from
+38% with the old timer, which left long gaps between updates. Smaller
+tables cost much less. Allow CPU headroom for repeated full-table scans.
+
+A failed event pass does not retry itself. Without another relevant
+event, the next attempt waits for the periodic check.
 Unresolved next hops and slow kernel writes can delay convergence further.
 EVPN applies the published intent in a separate worker.
 
