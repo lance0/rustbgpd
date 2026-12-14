@@ -1045,6 +1045,84 @@ fn source_excluded_exact_failure_never_enters_the_peer_overlay() {
 }
 
 #[test]
+fn nonblocking_roles_skip_otc_announcement_walks() {
+    use rustbgpd_wire::BgpRole;
+
+    for size in [8_u8, 32] {
+        for private in [false, true] {
+            for local_role in [
+                Some(BgpRole::Customer),
+                Some(BgpRole::Provider),
+                Some(BgpRole::RouteServer),
+                None,
+            ] {
+                let (_tx, rx) = mpsc::channel(1);
+                let mut manager =
+                    RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+                manager.test_force_ungrouped = private;
+                let mut outputs = Vec::new();
+                for host in 1..=size {
+                    let peer = peer_v4(Ipv4Addr::new(10, 63, 2, host));
+                    manager.handle_update(RibUpdate::SetPeerExportContext {
+                        peer,
+                        session_id: 0,
+                        local_role,
+                    });
+                    let (tx, mut output) = mpsc::channel(2);
+                    let mut up = super::update_groups_recovery::peer_up(peer, tx, None);
+                    if let RibUpdate::PeerUp {
+                        per_client_best,
+                        is_ebgp,
+                        ..
+                    } = &mut up
+                    {
+                        *per_client_best = true;
+                        *is_ebgp = true;
+                    }
+                    manager.handle_update(up);
+                    assert_eq!(manager.grouped_member_of(peer).is_none(), private);
+                    assert_eq!(output.try_recv().unwrap().end_of_rib, ipv4_sendable());
+                    if !private && host == 1 {
+                        manager.set_group_recovery_fallback(
+                            peer,
+                            crate::manager::update_groups::RecoveryFallbackCause::MissingProof,
+                        );
+                    }
+                    outputs.push(output);
+                }
+                let counts = super::work_scaling::checkpoints_in(|| {
+                    distribute_direct_routes(
+                        &mut manager,
+                        Ipv4Addr::new(192, 0, 2, 6),
+                        (0..size).map(|i| Ipv4Prefix::new(Ipv4Addr::new(203, 0, i, 0), 24)),
+                    );
+                });
+                for output in &mut outputs {
+                    let sent = output.try_recv().map(delivered).unwrap();
+                    assert_eq!(sent.announce.len(), usize::from(size));
+                }
+                let visits = |stage: &str| counts.get(stage).copied().unwrap_or_default();
+                let expected = if local_role == Some(BgpRole::Customer) {
+                    usize::from(size).pow(2)
+                } else {
+                    0
+                };
+                assert_eq!(visits("otc_commit"), expected, "{private} {local_role:?}");
+                assert_eq!(visits("otc_capture"), if private { expected } else { 0 });
+                assert_eq!(
+                    visits("otc_fallback"),
+                    if private {
+                        0
+                    } else {
+                        expected / usize::from(size)
+                    }
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn distribution_skips_pristine_otc_prefix_visits() {
     const PEERS: usize = 4;
     const CHANGED: usize = 64;

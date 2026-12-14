@@ -4972,15 +4972,16 @@ impl RibManager {
         };
 
         let local_role = self.peer_local_roles.get(&peer).copied().flatten();
+        let role_blocks_otc = otc_role_blocks(local_role);
         let has_pcb_otc = !batch.otc_blocked.is_empty();
         // Capture backstop denials before equality suppression. Ordinary credit
         // and close admission still see the resulting wire rows and PCB skips.
-        let backstop_otc = if otc_reconcile_prefixes.is_some() {
+        let backstop_otc = if role_blocks_otc && otc_reconcile_prefixes.is_some() {
             batch
                 .unicast
                 .announce
                 .iter()
-                .inspect(|_| self.replacement_checkpoint(false))
+                .inspect(|_| self.replacement_checkpoint_at("otc_capture", false))
                 .filter(|route| {
                     batch.announce_source_exclusion != Some(route.peer)
                         && otc_egress_blocked(route, local_role)
@@ -5755,10 +5756,11 @@ impl RibManager {
 
         // Final RFC 9234 check before advertised-state commit. Per-client best
         // has also used the same predicate to choose an eligible alternate.
-        if !unicast_otc_prechecked
+        if role_blocks_otc
+            && !unicast_otc_prechecked
             && announce
                 .iter()
-                .inspect(|_| self.replacement_checkpoint(false))
+                .inspect(|_| self.replacement_checkpoint_at("otc_commit", false))
                 .any(|route| {
                     announce_source_exclusion != Some(route.peer)
                         && otc_egress_blocked(route, local_role)
@@ -6756,8 +6758,9 @@ impl RibManager {
         // Common refusal precedes OTC pruning in the original transaction.
         // Revisit its blocked PCB candidates before any UC/VPN exact verdict,
         // so a later same-key announcement can still supersede that pruning.
-        if self.group_recovery_fallback(peer).is_some()
+        if role_blocks_otc
             && !unicast_otc_prechecked
+            && self.group_recovery_fallback(peer).is_some()
             && self
                 .grouped_member_of(peer)
                 .and_then(|gid| self.group_ribs.get(&gid))
@@ -6769,7 +6772,7 @@ impl RibManager {
                 .copied()
                 .collect();
             for route in common_unicast_candidates.iter() {
-                self.replacement_checkpoint(false);
+                self.replacement_checkpoint_at("otc_fallback", false);
                 if announce_source_exclusion == Some(route.peer)
                     || !otc_egress_blocked(route, local_role)
                 {
