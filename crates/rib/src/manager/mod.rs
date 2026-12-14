@@ -5968,9 +5968,7 @@ impl RibManager {
         // Finish an older route batch before receiving its following EoR or
         // other primary message. One unit per call preserves that FIFO and
         // gives operator reads their ordinary seam between units.
-        // A drained empty batch can return false after closing an older
-        // distribution window. Keep that work and any previously indexed
-        // read-ahead out of a combined admission and chunk.
+        // Keep previously indexed read-ahead out of a combined admission and chunk.
         let fresh_fifo = retiring
             && self.pending_route_batches.is_empty()
             && self.parked.len() <= 1

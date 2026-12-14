@@ -11475,8 +11475,10 @@ impl RibManager {
         // the drained-batch distribution and rejection retirement below.
         let chunk_started = std::time::Instant::now();
         let Some(chunk) = pending.next_chunk() else {
-            // Empty batch: nothing ingested, but it still ends a message.
-            return self.finish_route_batch(&mut pending);
+            // Even an empty tail can settle a window and arm a timer.
+            // Report progress so the actor checks deadlines before sleeping.
+            self.finish_route_batch(&mut pending);
+            return true;
         };
         self.distribution_window
             .started
@@ -11611,9 +11613,8 @@ impl RibManager {
     }
 
     /// A route batch has drained. Extend the distribution window over the
-    /// next already-queued eligible message, or settle it. Returns whether
-    /// a route batch is queued again.
-    fn finish_route_batch(&mut self, drained: &mut PendingRoutesReceived) -> bool {
+    /// next already-queued eligible message, or settle it.
+    fn finish_route_batch(&mut self, drained: &mut PendingRoutesReceived) {
         self.distribution_window.messages += 1;
         self.distribution_window.holds_chunk |= drained
             .ingest_permits
@@ -11624,11 +11625,9 @@ impl RibManager {
         self.distribution_window
             .permits
             .extend(drained.ingest_permits.drain(..));
-        if self.extend_distribution_window() {
-            return true;
+        if !self.extend_distribution_window() {
+            self.settle_distribution_window();
         }
-        self.settle_distribution_window();
-        false
     }
 
     /// Admit the next primary update into the open window when it is an
