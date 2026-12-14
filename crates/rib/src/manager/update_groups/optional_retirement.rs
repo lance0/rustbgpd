@@ -68,6 +68,19 @@ impl OtcBlocked {
 }
 
 impl GroupRibOut {
+    // Published groups can use a flat map. Detach its iterator before
+    // handing the rest to the same cursor as an abandoned preparation.
+    pub(in crate::manager) fn take_ordinary_otc(
+        &mut self,
+    ) -> Option<std::collections::hash_map::IntoIter<Prefix, Route>> {
+        match &mut self.otc_blocked {
+            OtcBlocked::Ordinary(map) if map.capacity() != 0 => {
+                Some(std::mem::take(map).into_iter())
+            }
+            _ => None,
+        }
+    }
+
     /// Called only when an optional preparation creates a fresh table.
     pub(in crate::manager) fn prepare_optional_retirement(&mut self) {
         debug_assert!(
@@ -254,10 +267,27 @@ impl OptionalGroupRetirement {
         self.group.export_chain.as_ref()
     }
 
+    pub(in crate::manager) fn visible_entries(&self) -> usize {
+        self.group.table.len()
+            + self.group.policy_filtered.len()
+            + match &self.group.otc_blocked {
+                OtcBlocked::Ordinary(map) => map.len(),
+                OtcBlocked::Optional(map) => map.len(),
+            }
+    }
+
     /// Share the caller's budget with detached inventory and its change logs.
     /// A slab slot (including a hole or spare segment) retires the associated
     /// route, prefix index, next-hop, local provenance and source count together.
     pub(in crate::manager) fn retire_page(&mut self, budget: &mut usize) -> bool {
+        self.retire_page_with(budget, &mut || {})
+    }
+
+    pub(in crate::manager) fn retire_page_with(
+        &mut self,
+        budget: &mut usize,
+        checkpoint: &mut impl FnMut(),
+    ) -> bool {
         if let Some(pcb) = &mut self.pcb {
             if !self.group.retire_first_pcb_page(&mut pcb.commit, budget) {
                 return false;
@@ -299,6 +329,7 @@ impl OptionalGroupRetirement {
             }
             *budget -= 1;
             let source = self.group.retire_first_group_slot();
+            checkpoint();
             if let Some(scratch) = &mut self.rejected {
                 scratch.pending_source = source;
             }
@@ -316,7 +347,7 @@ impl OptionalGroupRetirement {
         let retire = |denials| {
             self.group
                 .single_best_denials
-                .retire_prefix(denials, &mut || {});
+                .retire_prefix(denials, checkpoint);
         };
         let denials_retired = match &mut self.group.policy_filtered {
             PolicyRows::Sharded(map) => self.denials.drain(map, budget, retire),
@@ -326,7 +357,7 @@ impl OptionalGroupRetirement {
             return false;
         }
         let otc_retired = match &mut self.group.otc_blocked {
-            OtcBlocked::Optional(map) => self.otc.drain(map, budget, drop),
+            OtcBlocked::Optional(map) => self.otc.drain(map, budget, |_| checkpoint()),
             OtcBlocked::Ordinary(map) => {
                 debug_assert!(
                     map.is_empty(),
@@ -338,10 +369,10 @@ impl OptionalGroupRetirement {
         if !otc_retired {
             return false;
         }
-        self.retire_control_index(budget)
+        self.retire_control_index(budget, checkpoint)
     }
 
-    fn retire_control_index(&mut self, budget: &mut usize) -> bool {
+    fn retire_control_index(&mut self, budget: &mut usize, checkpoint: &mut impl FnMut()) -> bool {
         // A discarded prestage can still index keys whose table slots are gone.
         loop {
             if let Some((key, targets)) = &mut self.pending_tag {
@@ -350,6 +381,7 @@ impl OptionalGroupRetirement {
                 {
                     self.group.remove_rs_named_target(*key, asn);
                     *budget -= 1;
+                    checkpoint();
                 }
                 if !targets.asns.is_empty() {
                     return false;
@@ -370,6 +402,7 @@ impl OptionalGroupRetirement {
             if targets.all {
                 self.group.rs_all.remove(&key);
             }
+            checkpoint();
             #[cfg(test)]
             crate::manager::slice_timing::record_work("retired_rs_index_key", 1);
             self.pending_tag = Some((key, targets));

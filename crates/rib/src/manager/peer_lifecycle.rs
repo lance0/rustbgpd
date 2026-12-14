@@ -734,7 +734,11 @@ impl RibManager {
 
         let had_input = self.ribs.contains_key(&peer);
         self.clear_peer_adj_rib_in_inner(peer, successor, pace_departure);
-        self.clear_outbound_peer_state_inner(peer, pace_departure.then_some(&mut private));
+        self.clear_outbound_peer_state_inner(
+            peer,
+            pace_departure.then_some(&mut private),
+            pace_departure,
+        );
         if pace_departure {
             // Reselection may have evaluated this target again before deregistration.
             if let Some(history) = self.policy_filtered_routes.remove(&peer) {
@@ -823,7 +827,7 @@ impl RibManager {
         mut private: Option<super::private_departure::PrivateTables>,
         after: AfterDeparture,
     ) -> bool {
-        self.clear_outbound_peer_state_inner(peer, private.as_mut());
+        self.clear_outbound_peer_state_inner(peer, private.as_mut(), false);
         if let Some(private) = private {
             self.attach_private_departure(peer, private, true);
             self.source_departure
@@ -2162,7 +2166,7 @@ impl RibManager {
     /// routes and the returning peer; terminal `PeerDown` removes them.
     pub(super) fn clear_outbound_peer_state(&mut self, peer: PeerId) {
         let mut private = super::private_departure::PrivateTables::default();
-        self.clear_outbound_peer_state_inner(peer, Some(&mut private));
+        self.clear_outbound_peer_state_inner(peer, Some(&mut private), false);
         // GR retains the source's input; only its output is being retired.
         self.attach_private_departure(peer, private, false);
     }
@@ -2175,6 +2179,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         mut private: Option<&mut super::private_departure::PrivateTables>,
+        ordinary: bool,
     ) {
         self.abort_initial_member_replay(peer);
         self.forget_peer_frozen_group_locals(peer);
@@ -2193,6 +2198,9 @@ impl RibManager {
             record.held_policy_page = [None; 2];
         }
         let was_registered = self.outbound_peers.remove(&peer).is_some();
+        // Deletion, rebind and retention expiry can pace only unregistered
+        // input. Only an ordinary session end can also detach a live group.
+        let client = ordinary && was_registered;
         self.outbound_session_ids.remove(&peer);
         self.untrack_release_peer(peer);
         // Owed keys belong to the ended session; a new one's initial table
@@ -2295,11 +2303,13 @@ impl RibManager {
         self.peer_local_roles.remove(&peer);
         self.peer_export_encoders.remove(&peer);
         self.clear_group_rejections(peer);
-        if let Some(keys) = self.peer_unexportable.remove(&peer)
-            && self.unicast_release.rejections.len() != 0
-        {
-            for key in &keys {
-                self.unicast_release.rejections.record(peer, key, false);
+        if let Some(keys) = self.peer_unexportable.remove(&peer) {
+            if let Some(tables) = private.as_deref_mut().filter(|_| client) {
+                tables.add_rejections(peer, keys);
+            } else if self.unicast_release.rejections.len() != 0 {
+                for key in &keys {
+                    self.unicast_release.rejections.record(peer, key, false);
+                }
             }
         }
         // RFC 9234 denies every OTC route toward a provider, peer or route
@@ -2308,7 +2318,9 @@ impl RibManager {
         // readiness lane (with the executor handoff).
         let otc_blocked = self.peer_otc_blocked.remove(&peer);
         let pending_otc_blocked = self.pending_otc_blocked.remove(&peer);
-        if otc_blocked.is_some() || pending_otc_blocked.is_some() {
+        if let Some(tables) = private.as_deref_mut().filter(|_| client) {
+            tables.add_otc(otc_blocked, pending_otc_blocked);
+        } else if otc_blocked.is_some() || pending_otc_blocked.is_some() {
             self.with_ingest_readiness(|manager| {
                 let mut checkpoint = || {
                     super::counted_checkpoint(
@@ -2392,7 +2404,7 @@ impl RibManager {
         // back.
         self.export_policy_counters.remove(&peer);
         if let Some(mut baseline) = self.pending_regroup_baseline.remove(&peer) {
-            if let Some(tables) = private {
+            if let Some(tables) = private.as_deref_mut() {
                 tables.add_baseline(baseline);
             } else {
                 #[cfg(feature = "bench-internals")]
@@ -2433,7 +2445,7 @@ impl RibManager {
         // readiness lane (with the executor handoff).
         self.with_ingest_readiness(|manager| {
             manager.release_group_admitted_keys(peer);
-            manager.remove_update_group_member(peer);
+            manager.remove_update_group_member(peer, private.filter(|_| client));
         });
         if keeps_label {
             self.metrics.remove_peer_update_group(&peer_label);

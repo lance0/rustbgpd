@@ -5,11 +5,12 @@ use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::manager::private_departure::take_retired_work;
 use crate::manager::slice_timing::checkpoint_count;
+use rustbgpd_wire::BgpRole;
+use std::sync::Weak;
+
 /// 1,024 page entries plus fixed actor/readiness boundary checkpoints.
 const POLL_OVERHEAD: usize = 128;
 const POLL_CHECKPOINTS: usize = REGISTRATION_PAGE_SIZE + POLL_OVERHEAD;
-use rustbgpd_wire::BgpRole;
-use std::sync::Weak;
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Teardown {
@@ -85,76 +86,25 @@ fn setup(
     manager.initial_dump_defer_min_routes = 0;
     register_test_peer(&mut manager, peer_v4(OTHER), 0);
     let otc = matches!(case, Teardown::OneOfTwoOtc | Teardown::LastOtc);
-    let weak = shared_seed(&mut manager, rows, otc);
-    let mut keep = match case {
-        Teardown::LastPlain => {
-            let mut receivers = vec![client(&mut manager, 0, false)];
-            settle(&mut manager, &mut receivers);
-            let gid = manager.grouped_member_of(member(0)).unwrap();
-            assert_eq!(manager.group_ribs[&gid].table.len(), rows as usize);
-            receivers
-        }
-        Teardown::OneOfTwoOtc => {
-            let mut receivers = vec![client(&mut manager, 0, true), client(&mut manager, 1, true)];
-            settle(&mut manager, &mut receivers);
-            assert!(
-                manager
-                    .peer_otc_blocked
-                    .get(&member(0))
-                    .is_some_and(|m| m.len() >= rows as usize)
-                    || manager
-                        .pending_otc_blocked
-                        .get(&member(0))
-                        .is_some_and(|m| m.len() >= rows as usize)
-            );
-            receivers
-        }
-        Teardown::LastOtc => {
-            let mut receivers = vec![client(&mut manager, 0, true)];
-            settle(&mut manager, &mut receivers);
-            assert!(
-                manager
-                    .peer_otc_blocked
-                    .get(&member(0))
-                    .is_some_and(|m| m.len() >= rows as usize)
-                    || manager
-                        .pending_otc_blocked
-                        .get(&member(0))
-                        .is_some_and(|m| m.len() >= rows as usize)
-            );
-            receivers
-        }
-        Teardown::PendingOtc => {
-            let mut receivers = vec![client(&mut manager, 0, true)];
-            settle(&mut manager, &mut receivers);
-            let sender = manager.outbound_peers[&member(0)].clone();
-            let permits =
-                std::iter::from_fn(|| sender.clone().try_reserve_owned().ok()).collect::<Vec<_>>();
-            assert!(!permits.is_empty());
-            std::mem::forget(permits);
-            let changed = (0..rows)
-                .map(|index| {
-                    let mut route = make_route(prefix(index), OTHER);
-                    AttrSet::edit(&mut route.attributes, |attrs| {
-                        attrs.push(PathAttribute::OnlyToCustomer(64512));
-                    });
-                    route
-                })
-                .collect();
-            manager.handle_update(test_routes_received(peer_v4(OTHER), changed));
-            drain_route_chunks(&mut manager);
-            assert!(
-                manager
-                    .pending_otc_blocked
-                    .get(&member(0))
-                    .is_some_and(|m| m.len() >= rows as usize),
-                "pending OTC holds every row"
-            );
-            receivers
-        }
-    };
-    for receiver in &mut keep {
-        drain(receiver);
+    let mut weak = shared_seed(&mut manager, rows, otc);
+    let mut keep = vec![client(&mut manager, 0, case != Teardown::LastPlain)];
+    if case == Teardown::OneOfTwoOtc {
+        keep.push(client(&mut manager, 1, true));
+    }
+    settle(&mut manager, &mut keep);
+    let gid = manager.grouped_member_of(member(0)).unwrap();
+    if !otc {
+        assert_eq!(manager.group_ribs[&gid].table.len(), rows as usize);
+    }
+    if case == Teardown::PendingOtc {
+        // The blocked routes remain pending until the writer accepts them.
+        let sender = manager.outbound_peers[&member(0)].clone();
+        let _held = sender.try_reserve_many(sender.max_capacity()).unwrap();
+        weak = shared_seed(&mut manager, rows, true);
+        assert_eq!(manager.pending_otc_blocked[&member(0)].len(), rows as usize);
+    }
+    if case != Teardown::LastPlain {
+        assert_eq!(manager.peer_otc_blocked[&member(0)].len(), rows as usize);
     }
     (manager, weak, keep)
 }
@@ -171,6 +121,18 @@ async fn client_teardown_drops_at_most_one_page_per_actor_poll() {
             Teardown::PendingOtc,
         ] {
             let (mut manager, _weak, _keep) = setup(rows, case);
+            let copies = match case {
+                Teardown::LastPlain | Teardown::OneOfTwoOtc => 1,
+                Teardown::LastOtc => 2,    // peer and group
+                Teardown::PendingOtc => 3, // also the unsent diagnostics
+            };
+            let mut minimum = copies * rows as usize;
+            if case == Teardown::PendingOtc {
+                // Include holes left by the formerly permitted routes.
+                let gid = manager.grouped_member_of(member(0)).unwrap();
+                minimum += manager.group_ribs[&gid].table.unicast_slot_count();
+            }
+            take_retired_work();
             let (tx, rx) = mpsc::channel(8);
             manager.rx = rx;
             tx.try_send(down_member(0, 1)).unwrap();
@@ -192,10 +154,10 @@ async fn client_teardown_drops_at_most_one_page_per_actor_poll() {
             peaks.insert((case, rows), peak);
             if retired_peak > REGISTRATION_PAGE_SIZE
                 || peak > POLL_CHECKPOINTS
-                || retired_total < rows as usize
+                || retired_total < minimum
             {
                 failures.push(format!(
-                    "{case:?} rows={rows}: retired_peak={retired_peak} retired_total={retired_total} checkpoints={peak}"
+                    "{case:?} rows={rows}: retired_peak={retired_peak} retired_total={retired_total} minimum={minimum} checkpoints={peak}"
                 ));
             }
             assert!(end.source_departure.is_none());
@@ -351,7 +313,14 @@ async fn a_non_last_member_leaves_the_group_table_complete() {
 #[tokio::test(start_paused = true)]
 async fn teardown_interleaves_second_departure_reload_and_regroup() {
     for event in 0..3 {
-        let (mut manager, _weak, _keep) = setup(4_096, Teardown::OneOfTwoOtc);
+        let (mut manager, _weak, mut writers) = setup(4_096, Teardown::OneOfTwoOtc);
+        // Both private policies still permit plain routes. Keep one on
+        // the wire across the move and add one after it.
+        manager.handle_update(announce(OTHER, probe_prefix()));
+        drain_route_chunks(&mut manager);
+        let (mut table, _, withdrawn) = collect(&mut writers[1]);
+        assert_eq!(table, BTreeSet::from([Prefix::V4(probe_prefix())]));
+        assert_eq!(withdrawn, 0);
         let (reply, response) = oneshot::channel();
         let second = match event {
             0 => down_member(1, 1),
@@ -371,15 +340,27 @@ async fn teardown_interleaves_second_departure_reload_and_regroup() {
         manager.rx = rx;
         tx.try_send(down_member(0, 1)).unwrap();
         tx.try_send(second).unwrap();
+        tx.try_send(announce(OTHER, prefix(4096))).unwrap();
         drop(tx);
         let end = Box::pin(manager.run_actor()).await;
-        if event == 1 {
-            let _ = response.await;
+        assert!(end.source_departure.is_none());
+        if event == 0 {
+            assert!(end.current_session_id(member(1)).is_none());
+            continue;
         }
-        if event == 2 {
+        if event == 1 {
+            response.await.unwrap().unwrap();
+        } else {
             assert!(end.slow_isolated_peers.contains(&member(1)));
         }
-        assert!(end.source_departure.is_none());
+        assert!(end.grouped_member_of(member(1)).is_none());
+        let (added, _, withdrawn) = collect(&mut writers[1]);
+        assert_eq!(withdrawn, 0);
+        table.extend(added);
+        assert_eq!(
+            table,
+            BTreeSet::from([Prefix::V4(probe_prefix()), Prefix::V4(prefix(4096))])
+        );
     }
 }
 
@@ -396,15 +377,29 @@ async fn shutdown_during_teardown_ends() {
 
 #[tokio::test(start_paused = true)]
 async fn teardown_releases_the_old_table_attributes() {
-    let (_tx, rx) = mpsc::channel(8);
-    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
-    let _writer = join(&mut manager, 0, Shape::Private);
-    let old = super::private_retirement_work::fill_private(&mut manager, member(0), 4_096);
-    let (down_tx, down_rx) = mpsc::channel(8);
-    manager.rx = down_rx;
-    down_tx.try_send(down_member(0, 1)).unwrap();
-    drop(down_tx);
-    let end = Box::pin(manager.run_actor()).await;
-    assert!(end.source_departure.is_none());
-    assert_eq!(old.strong_count(), 0);
+    let rows = 4_096;
+    for case in [Teardown::LastPlain, Teardown::LastOtc, Teardown::PendingOtc] {
+        let (mut manager, old, _writer) = setup(rows, case);
+        let before = old.strong_count();
+        let (tx, rx) = mpsc::channel(8);
+        manager.rx = rx;
+        tx.try_send(down_member(0, 1)).unwrap();
+        drop(tx);
+        let mut end = Box::pin(manager.run_actor()).await;
+        assert!(end.source_departure.is_none());
+        // The source and Loc-RIB still own these attributes. Each group
+        // row owns one reference, as does each pending OTC diagnostic.
+        let copies = if case == Teardown::PendingOtc { 2 } else { 1 };
+        assert!(
+            before >= old.strong_count() + copies * rows as usize,
+            "{case:?}"
+        );
+        let (tx, rx) = mpsc::channel(8);
+        end.rx = rx;
+        tx.try_send(down(OTHER)).unwrap();
+        drop(tx);
+        let end = Box::pin(end.run_actor()).await;
+        assert!(end.loc_rib.is_empty());
+        assert_eq!(old.strong_count(), 0, "{case:?}");
+    }
 }

@@ -1209,8 +1209,12 @@ stay ordered behind the departure.
 
 Both ordinary teardown and entry into graceful restart detach the receiver's
 private advertised routes and pending regroup baseline. Ordinary teardown also
-detaches its export-policy denial history; graceful restart leaves that history
-in place. Detached rows become inaccessible immediately. Graceful restart keeps
+detaches the client's OTC records, exact export rejections and export-policy
+denial history. If it was the last member of a single-best unicast group,
+the same job frees the shared table, including its OTC records. Per-client-best
+tables and groups staging VPN or EVPN routes still retire in one turn.
+Detached rows become inaccessible immediately. Graceful restart leaves the
+export-policy denial history in place and keeps
 the source's eligible input routes stale. If freeing its output takes another
 poll, the same departure job holds session changes (including reconnect),
 End-of-RIB and ordinary route reads until cleanup finishes.

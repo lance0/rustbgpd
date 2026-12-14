@@ -1115,6 +1115,9 @@ fn otc_blocked_member_teardown(routes: u16) -> CountedTurn {
                 peer: member,
                 session_id: 1,
             });
+            while manager.source_departure.is_some() {
+                manager.advance_source_departure();
+            }
         },
     );
     assert!(!manager.peer_otc_blocked.contains_key(&member));
@@ -1131,8 +1134,8 @@ fn otc_blocked_teardown_answers_readiness_while_releasing_denied_entries() {
         let turn = otc_blocked_member_teardown(routes);
         let rows = usize::from(routes);
         assert!(
-            turn.visited >= 2 * rows,
-            "{routes}: the release checkpoints around every entry: {turn:?}"
+            turn.visited >= rows,
+            "{routes}: paged retirement checkpoints once per entry: {turn:?}"
         );
         assert!(
             turn.answered >= rows,

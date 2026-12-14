@@ -289,6 +289,107 @@ async fn private_departure_fences_a_selection_release_triggered_by_end_of_rib() 
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn client_teardown_pages_exact_rejections_before_releasing_selection() {
+    use crate::update::ExactExportKey;
+
+    let (mut manager, tx) = deferred_selection(Duration::from_mins(1));
+    let _receiver = join(&mut manager, 0, Shape::Private);
+    let rows = 4_096;
+    for rank in 0..rows {
+        manager.set_exact_export_rejection(
+            member(0),
+            ExactExportKey::Unicast(Prefix::V4(prefix(0)), rank),
+            true,
+        );
+    }
+    let remaining = |m: &RibManager| m.unicast_release.rejections.len();
+    assert_eq!(remaining(&manager), rows as usize);
+    manager.handle_update(down_member(0, 1));
+    assert!(!manager.peer_unexportable.contains_key(&member(0)));
+    if remaining(&manager) == rows as usize {
+        manager.advance_source_departure();
+    }
+    let first_page = rows as usize - remaining(&manager);
+    assert!((1..=REGISTRATION_PAGE_SIZE).contains(&first_page));
+    let end = finish_behind_head(
+        manager,
+        tx,
+        RibUpdate::EndOfRib {
+            peer: peer_v4(OTHER),
+            session_id: 11,
+            afi: V4.0,
+            safi: V4.1,
+        },
+    )
+    .await;
+    assert_eq!(remaining(&end), 0);
+    assert!(!end.selection_deferred(V4));
+}
+
+#[tokio::test(start_paused = true)]
+async fn client_teardown_charges_the_last_groups_withdrawals_during_a_hold() {
+    use crate::manager::HoldWithdrawOwner;
+
+    let (mut manager, _tx) = deferred_selection(Duration::from_mins(1));
+    let before = gauge_metric_value(&manager.metrics, "bgp_update_groups", &[]).to_bits();
+    let _receiver = join(&mut manager, 0, Shape::Grouped);
+    let gid = manager.grouped_member_of(member(0)).unwrap();
+    let owner = HoldWithdrawOwner::Group(gid);
+    manager.record_hold_exempt_withdrawn(
+        owner,
+        (0..4096).map(|i| (Prefix::V4(prefix(i)), 0)),
+        "group_leave",
+    );
+    take_retired_work();
+    manager.handle_update(down_member(0, 1));
+    assert!(!manager.hold_exempt_withdrawn.contains_key(&owner));
+    assert_eq!(
+        gauge_metric_value(&manager.metrics, "bgp_update_groups", &[]).to_bits(),
+        before
+    );
+    let mut total = take_retired_work();
+    while manager.source_departure.is_some() {
+        manager.advance_source_departure();
+        let work = take_retired_work();
+        assert!(work <= REGISTRATION_PAGE_SIZE);
+        total += work;
+    }
+    assert!(total >= 4096);
+    assert!(manager.selection_deferred(V4));
+}
+
+#[test]
+fn client_teardown_counts_one_fallback_for_a_last_per_client_best_member() {
+    let mut manager = RibManager::new(
+        mpsc::channel(1).1,
+        dummy_query_rx(),
+        None,
+        None,
+        BgpMetrics::new(),
+    );
+    let (out, _rx) = mpsc::channel(8);
+    let mut up = test_peer_up(member(0), 1, out);
+    let RibUpdate::PeerUp {
+        per_client_best,
+        peer_asn,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *per_client_best = true;
+    *peer_asn = 65_001;
+    manager.handle_update(up);
+    let gid = manager.grouped_member_of(member(0)).unwrap();
+    manager.handle_update(down_member(0, 1));
+    assert!(!manager.group_ribs.contains_key(&gid));
+    assert_paced_fallbacks(
+        &manager.metrics,
+        &[("source_retirement", "ineligible_shape", 1.0)],
+    );
+}
+
 fn fill_denials(manager: &mut RibManager, target: PeerId, rows: usize) {
     let prefix = Prefix::V4(probe_prefix());
     let keys = (0..u32::try_from(rows).unwrap())

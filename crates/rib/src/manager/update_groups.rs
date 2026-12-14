@@ -1837,10 +1837,11 @@ impl GroupRibOut {
     /// ([`OptionalGroupRetirement::retire_page`]) can take this memberless
     /// table: single-best plain unicast with no OTC residue.
     pub(in crate::manager) fn retires_in_pages(&self) -> bool {
-        !self.per_client_best
-            && !self.stages_vpn()
-            && !self.owns_evpn_routes()
-            && self.otc_blocked.is_empty()
+        self.single_best_unicast() && self.otc_blocked.is_empty()
+    }
+
+    fn single_best_unicast(&self) -> bool {
+        !self.per_client_best && !self.stages_vpn() && !self.owns_evpn_routes()
     }
 
     /// Withdraw a prestaged control index's claim to be exact.
@@ -5449,13 +5450,45 @@ impl RibManager {
     /// `clear_outbound_peer_state` seam — `PeerDown`, `PeerDeleted`, GR
     /// teardown, and collision replacement all route through it). The seam
     /// removes the peer's `bgp_peer_update_group` series.
-    pub(super) fn remove_update_group_member(&mut self, peer: PeerId) {
-        if let Some(membership) = self.update_groups.members.remove(&peer) {
-            if let GroupMembership::Grouped(gid) = membership {
-                self.leave_group(gid, peer);
+    pub(super) fn remove_update_group_member(
+        &mut self,
+        peer: PeerId,
+        private: Option<&mut super::private_departure::PrivateTables>,
+    ) {
+        use super::initial_member_replay::{PacedFallbackCause, PacedJob};
+
+        let Some(membership) = self.update_groups.members.remove(&peer) else {
+            return;
+        };
+        if let GroupMembership::Grouped(gid) = membership {
+            // Only a retiring table can take its control index with it.
+            let last = private.is_some()
+                && self
+                    .group_ribs
+                    .get(&gid)
+                    .is_some_and(|g| g.members.len() == 1);
+            if self.leave_group_keeping_table(gid, peer, last) {
+                if let Some(tables) = private
+                    && self.group_ribs[&gid].single_best_unicast()
+                {
+                    let group = self.group_ribs.remove(&gid).expect("memberless group");
+                    let ledger = self
+                        .hold_exempt_withdrawn
+                        .remove(&super::HoldWithdrawOwner::Group(gid));
+                    tables.add_group(group, ledger.unwrap_or_default());
+                } else {
+                    if last {
+                        self.note_paced_fallback(
+                            PacedJob::SourceRetirement,
+                            PacedFallbackCause::IneligibleShape,
+                            peer,
+                        );
+                    }
+                    self.remove_group_with_readiness(gid);
+                }
             }
-            self.refresh_update_group_gauges();
         }
+        self.refresh_update_group_gauges();
     }
 
     /// Apply a transport slow-peer flag change (LAN-470,
