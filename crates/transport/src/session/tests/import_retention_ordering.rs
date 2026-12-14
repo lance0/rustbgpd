@@ -332,8 +332,7 @@ fn replay_completion_and_commit_order_control_retention() {
     );
 
     // A drop during a fresh provisional install keeps the retention and
-    // binds it: the enclosing commit's ordered purge ends it, and a restore
-    // disarms the claim instead.
+    // binds it: both commit and restore must end it.
     cell.arm_import_replay_debt(vec![unicast]);
     assert!(
         cell.finish_connection(Some(retained()), "test", |_, _| true),
@@ -424,7 +423,7 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
     );
 
     // Multiple provisional installs before one commit keep the committed
-    // obligation; a restore reinstates that roster, not an intermediate one.
+    // obligation; the restored chain needs its own full replay.
     cell.arm_import_replay_debt(vec![unicast]);
     let _ = cell.commit_import_claim();
     cell.arm_import_replay_debt(vec![unicast]);
@@ -442,33 +441,10 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
         Some(vec![unicast, v6]),
         "the newest provisional roster is live"
     );
-    cell.restore_import_replay_debt();
-    assert!(
-        cell.import_retention_claim(),
-        "a restore reinstates the older committed debt"
-    );
-    assert!(
-        cell.import_retention_claim_committed(),
-        "the restored debt keeps its commit state"
-    );
-    assert_eq!(
-        cell.import_refresh_owed(),
-        Some(vec![unicast]),
-        "the restored roster is the committed one"
-    );
-    cell.restore_import_replay_debt();
-    assert!(
-        cell.import_retention_claim(),
-        "restoring a committed debt is not a rollback"
-    );
-
-    cell.set(None);
-    cell.arm_import_replay_debt(vec![unicast]);
-    cell.restore_import_replay_debt();
-    assert!(
-        !cell.import_retention_claim(),
-        "a restore with no predecessor disarms the claim"
-    );
+    cell.arm_import_replay_debt([unicast, v6]);
+    assert!(!cell.commit_import_claim());
+    assert!(cell.import_retention_claim_committed());
+    assert_eq!(cell.import_refresh_owed(), Some(vec![unicast, v6]));
 
     let predecessor = crate::handle::RetainedConnectionState::default();
     let successor = crate::handle::RetainedConnectionState::default();
@@ -485,6 +461,38 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
         successor.import_purge(),
         "a bound claim survives a legitimate handoff"
     );
+    assert!(!successor.restore_requires_purge());
+    assert_eq!(successor.get().unwrap().session_id, 7);
+
+    predecessor.set(None);
+    predecessor.arm_import_replay_debt([unicast]);
+    assert!(predecessor.finish_connection(Some(retained()), "test", |_, _| true));
+    predecessor.bind_import_purge();
+    successor.inherit(&predecessor);
+    assert!(successor.restore_requires_purge());
+}
+
+/// A failed purge must not acknowledge the restore or forget its owner.
+#[tokio::test]
+async fn restore_of_inherited_retention_requires_an_ordered_end() {
+    let predecessor = crate::handle::RetainedConnectionState::default();
+    predecessor.set(Some(retained()));
+    let (mut session, rib) = make_test_session_with_rib(65001, 65002);
+    session.gr_retained_connection.inherit(&predecessor);
+    drop(rib);
+    let (reply, answer) = oneshot::channel();
+    let _ = session
+        .handle_command(PeerCommand::UpdateImportPolicy {
+            policy: Some(Box::new(deny_chain())),
+            install: crate::ImportPolicyInstall::Restore,
+            reply,
+        })
+        .await;
+    assert!(matches!(
+        answer.await,
+        Ok(Err(PeerCommandError::CommandFailed(_)))
+    ));
+    assert_eq!(session.gr_retained_connection.get().unwrap().session_id, 7);
 }
 
 /// An Established session that negotiated Route Refresh, so a changed import
@@ -544,14 +552,14 @@ async fn an_equal_install_while_established_arms_no_claim() {
     );
 }
 
-/// A Restore reinstates the chain the retained rows were accepted under. It
-/// must drop the still-unrefreshed claim from the forward install it undoes,
-/// so a later commit cannot purge rows that chain accepts.
+/// Putting back the prior chain does not prove all rows came from it:
+/// the peer could send an UPDATE between installs. Only the new replay counts.
 #[tokio::test]
-async fn a_restore_while_established_clears_an_unbound_claim() {
-    let (mut session, _server) = established_with_refresh().await;
+async fn a_restore_while_established_requires_its_own_replay() {
+    let (mut session, _server, _rib) = established_for_replay_debt(true).await;
     let prior = session.import_policy.clone();
     install_change(&mut session, Some(deny_chain())).await;
+    receive_marker(&mut session, RouteRefreshSubtype::BoRR).await;
     assert!(
         owed_unicast(session.gr_retained_connection.import_refresh_owed()),
         "the changed install owes its refresh"
@@ -567,10 +575,15 @@ async fn a_restore_while_established_clears_an_unbound_claim() {
         .await;
     assert!(flow.is_continue());
     assert!(matches!(reply_rx.await, Ok(Ok(()))));
+    receive_marker(&mut session, RouteRefreshSubtype::EoRR).await;
     assert!(
-        !session.gr_retained_connection.import_retention_claim(),
-        "a restore disarms the claim it undoes"
+        session
+            .gr_retained_connection
+            .import_retention_claim_committed()
     );
+    receive_marker(&mut session, RouteRefreshSubtype::BoRR).await;
+    receive_marker(&mut session, RouteRefreshSubtype::EoRR).await;
+    assert!(!replay_owed(&session));
 }
 
 /// Isolate the new epoch's invalidation from the preceding connection-end
@@ -966,10 +979,10 @@ async fn a_flap_without_an_import_change_still_retains() {
     assert_eq!(rib.retained_stale(peer).await, 1);
 }
 
-/// Control: a restore reinstates the chain the rows were accepted under, so
-/// the connection keeps its retention.
+/// There is no proof the candidate saw no input. Even this quiet peer must
+/// replay before a drop can keep the routes under the restored chain.
 #[tokio::test(start_paused = true)]
-async fn a_restore_before_a_drop_still_retains() {
+async fn a_restore_before_a_drop_withholds_retention_until_replay() {
     let mut rib = GatedRib::spawn();
     let (mut session, _peer) = session_with_one_retained_route(&mut rib).await;
     let prior = session.import_policy.clone();
@@ -986,14 +999,12 @@ async fn a_restore_before_a_drop_still_retains() {
         .await;
     assert!(flow.is_continue());
     assert!(matches!(reply_rx.await, Ok(Ok(()))));
-    assert!(
-        !replay_owed(&session),
-        "a restore puts back the debt its own change replaced"
-    );
+    assert!(replay_owed(&session));
 
     tcp_fails(&mut session).await;
     rib.release().await;
-    assert_eq!(rib.ends, vec![("PeerGracefulRestart", 1)]);
+    assert_eq!(rib.ends, vec![("PeerDown", 1)]);
+    assert_eq!(rib.loc_rib_count().await, 0);
 }
 
 /// A restore rolls back one edit, not the replay an earlier committed edit

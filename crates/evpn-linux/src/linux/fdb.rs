@@ -473,7 +473,9 @@ async fn load_guard_dump(
     read: GuardRead,
 ) -> Result<FdbDump, DataplaneError> {
     let guarded = async {
-        let scoped = read_guard_rows(fdb_request, cache, read).await;
+        let scoped = read_guard_rows(fdb_request, cache, read)
+            .await
+            .map(|(dump, _)| dump);
         guard_or_legacy_dump(scoped, dump_fdb(fdb_request, cache)).await
     };
     let Ok(result) = tokio::time::timeout(DUMP_TIMEOUT, guarded).await else {
@@ -503,7 +505,7 @@ async fn read_guard_rows(
     fdb_request: &mut FdbRequest,
     cache: &LinkCache,
     read: GuardRead,
-) -> Result<FdbDump, DataplaneError> {
+) -> Result<(FdbDump, usize), DataplaneError> {
     let GuardRead {
         root,
         bridge_ifindex,
@@ -537,6 +539,9 @@ async fn read_guard_rows(
     if let Some(live) = write_port_vlans {
         rows.set_live_port_vlans(write_port, live);
     }
+    // Only two negative answers prove vacancy. A returned leg can be
+    // filtered out by the parser or attributed to a different port.
+    let mut found = 0;
     for vlan in vids {
         if let Some(row) = fdb_request
             .lookup_neighbour(
@@ -546,6 +551,7 @@ async fn read_guard_rows(
             )
             .await?
         {
+            found += 1;
             rows.absorb(&row);
         }
     }
@@ -558,9 +564,10 @@ async fn read_guard_rows(
             )
             .await?
     {
+        found += 1;
         rows.absorb(&row);
     }
-    Ok(rows.finish())
+    Ok((rows.finish(), found))
 }
 
 /// Confirm one L2 remote FDB entry `(vni, vlan, mac)` via two keyed
@@ -573,6 +580,7 @@ pub(crate) async fn lookup_remote_fdb(
     vni: EvpnInstanceId,
     mac: MacAddress,
     vlan: Option<u16>,
+    surrendered: bool,
 ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
     if mac == ZERO_MAC {
@@ -599,8 +607,26 @@ pub(crate) async fn lookup_remote_fdb(
             "remote FDB keyed lookup exceeded {DUMP_TIMEOUT:?}"
         )));
     };
-    let mut dump = result?;
-    Ok(dump.unicast.remove(&(vni, vlan, mac)))
+    let (mut dump, found) = result?;
+    let key = (vni, vlan, mac);
+    let entry = dump.unicast.remove(&key);
+    // Ordinary mobility may replace a dynamic local learn, but that answer
+    // is not vacancy. It must not mask a second, unassignable SELF reply.
+    if entry.is_none() && found != 0 {
+        if !surrendered
+            && found == 1
+            && dump
+                .local
+                .get(&key)
+                .is_some_and(|(_, row)| row.is_kernel_learned_local())
+        {
+            return Ok(None);
+        }
+        return Err(DataplaneError::InvalidArgument(format!(
+            "FDB lookup for {mac} in VNI {vni} returned an occupied or unassignable key"
+        )));
+    }
+    Ok(entry)
 }
 
 /// Recheck every foreign row in the mutation's scope before writing.
@@ -1303,7 +1329,7 @@ pub(crate) async fn apply_op(
     fdb_request: &mut FdbRequest,
     cache: &LinkCache,
     op: &DataplaneOp,
-) -> Result<(), DataplaneError> {
+) -> Result<crate::FdbApplyOutcome, DataplaneError> {
     let (vni, mac) = match op {
         DataplaneOp::AddRemoteFdb { vni, mac, .. }
         | DataplaneOp::UpdateRemoteFdb { vni, mac, .. }
@@ -1366,7 +1392,8 @@ pub(crate) async fn apply_op(
             // this one RTM_NEWNEIGH. The message shape lives in the
             // pure function so it unit-tests without a netlink socket.
             let msg = build_remote_fdb_message(target.ifindex, mac, *dst, *vlan, target.source_vni);
-            fdb_request.write_neighbour(FdbWrite::Replace, msg).await
+            fdb_request.write_neighbour(FdbWrite::Replace, msg).await?;
+            Ok(crate::FdbApplyOutcome::Applied)
         }
         DataplaneOp::RemoveRemoteFdb {
             vlan, dst, nh_id, ..
@@ -1558,7 +1585,7 @@ async fn remove_remote_fdb(
     mac: MacAddress,
     vlan: Option<u16>,
     (dst, nh_id): (Option<IpAddr>, Option<u32>),
-) -> Result<(), DataplaneError> {
+) -> Result<crate::FdbApplyOutcome, DataplaneError> {
     let dump = guard_foreign_fdb(fdb_request, cache, target, vni, mac, vlan).await?;
     let rows = remove_fdb_rows(&dump, vni, mac, vlan);
     if !rows.iter().all(|row| row.matches_removal(dst, nh_id)) {
@@ -1570,13 +1597,14 @@ async fn remove_remote_fdb(
             ?nh_id,
             "FDB row belongs to another writer; delete skipped (row preserved)"
         );
-        return Ok(());
+        return Ok(crate::FdbApplyOutcome::Preserved);
     }
     let Some(flags) = remove_fdb_flags(rows.iter().copied()) else {
-        return Ok(());
+        return Ok(crate::FdbApplyOutcome::Applied);
     };
     let msg = build_remove_fdb_message(target.ifindex, mac, vlan, target.source_vni, flags, dst);
-    fdb_request.write_neighbour(FdbWrite::Delete, msg).await
+    fdb_request.write_neighbour(FdbWrite::Delete, msg).await?;
+    Ok(crate::FdbApplyOutcome::Applied)
 }
 
 /// Rows a withdrawal may touch. An unscoped delete visits the native
@@ -3180,7 +3208,9 @@ mod tests {
             let res = match op {
                 DataplaneOp::AddRemoteFdb { .. }
                 | DataplaneOp::UpdateRemoteFdb { .. }
-                | DataplaneOp::RemoveRemoteFdb { .. } => apply_op(&mut req, &self.cache, op).await,
+                | DataplaneOp::RemoveRemoteFdb { .. } => {
+                    apply_op(&mut req, &self.cache, op).await.map(|_| ())
+                }
                 DataplaneOp::AddFloodFdb { vni, dst } => {
                     apply_flood_op(&mut req, &self.cache, *vni, *dst, true).await
                 }
@@ -3246,7 +3276,7 @@ mod tests {
             vlan: Option<u16>,
         ) -> Result<Option<crate::snapshot::KernelFdbEntry>, DataplaneError> {
             let mut req = self.make_request();
-            lookup_remote_fdb(&mut req, &self.cache, vni, mac, vlan).await
+            lookup_remote_fdb(&mut req, &self.cache, vni, mac, vlan, false).await
         }
 
         async fn add_missing_ip_route(
@@ -3319,7 +3349,7 @@ mod tests {
             mac: MacAddress,
             vlan: Option<u16>,
             nh_id: Option<u32>,
-        ) -> Result<(), DataplaneError> {
+        ) -> Result<crate::FdbApplyOutcome, DataplaneError> {
             let mut req = self.make_request();
             crate::linux::fdb_nhg::apply_remove_fdb_nhg_row(
                 &mut req,
@@ -4043,7 +4073,7 @@ mod tests {
         // 1. Keyed lookup timeout (`lookup_remote_fdb`) -> Unanswered.
         let mut silent_lookup =
             FdbRequest::from_handle(crate::linux::scripted_socket::handle(|_| Vec::new()));
-        let lookup_err = lookup_remote_fdb(&mut silent_lookup, &cache, vni, mac, Some(10))
+        let lookup_err = lookup_remote_fdb(&mut silent_lookup, &cache, vni, mac, Some(10), false)
             .await
             .unwrap_err();
         assert!(
@@ -4095,5 +4125,79 @@ mod tests {
             "kernel NACK on dump_fdb should stay Other: {nack_err:?}"
         );
         assert!(!nack_err.stops_fdb_pass());
+    }
+
+    /// A dynamic local learn answers the bridge key, but it is not a leg of
+    /// the remote pair. The keyed lookup reports the pair absent so ordinary
+    /// mobility can replace the learn, while an answer of neither leg nor a
+    /// known local row stays unconfirmed.
+    #[tokio::test(start_paused = true)]
+    async fn keyed_lookup_tells_a_local_learn_apart_from_an_unassignable_row() {
+        use netlink_packet_core::NetlinkPayload;
+
+        let cache = {
+            let mut cache = test_link_cache_for_vnis(&[(100, 10, 11)]);
+            cache.bridge_port_to_vni.insert(12, 100);
+            cache
+        };
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0, 0, 0, 0, 1]);
+        let local_learn = || {
+            let mut msg = NeighbourMessage::default();
+            msg.header.family = AddressFamily::Bridge;
+            msg.header.ifindex = 12;
+            msg.header.state = NeighbourState::Reachable;
+            msg.attributes = vec![
+                NeighbourAttribute::LinkLayerAddress(mac.octets().to_vec()),
+                NeighbourAttribute::Controller(10),
+            ];
+            msg
+        };
+        for (answer, surrendered, unassignable) in [
+            (local_learn(), false, false),
+            (local_learn(), true, true),
+            // No MAC attribute: the parser drops the row entirely.
+            (
+                {
+                    let mut msg = local_learn();
+                    msg.attributes = vec![NeighbourAttribute::Controller(10)];
+                    msg
+                },
+                false,
+                true,
+            ),
+        ] {
+            let mut request = FdbRequest::from_handle(crate::linux::scripted_socket::handle(
+                move |msg| match &msg.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetNeighbour(row))
+                        if !row.header.flags.contains(NeighbourFlags::Own) =>
+                    {
+                        vec![(
+                            NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewNeighbour(
+                                answer.clone(),
+                            )),
+                            0,
+                        )]
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetNeighbour(_)) => {
+                        vec![netlink_errno_reply(libc::ENOENT)]
+                    }
+                    _ => Vec::new(),
+                },
+            ));
+            let result = lookup_remote_fdb(&mut request, &cache, vni, mac, None, surrendered).await;
+            if unassignable {
+                assert!(
+                    matches!(result, Err(DataplaneError::InvalidArgument(_))),
+                    "unassignable answer must stay unconfirmed: {result:?}"
+                );
+            } else {
+                assert_eq!(
+                    result.unwrap(),
+                    None,
+                    "a known local learn is not a pair leg"
+                );
+            }
+        }
     }
 }

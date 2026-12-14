@@ -8,6 +8,7 @@
 //! are about what the RIB advertised and withdrew, not about a test channel
 //! that merely stayed empty.
 
+mod candidate_rollback;
 mod down_import_settle;
 mod established_import_claim;
 mod import_probe;
@@ -96,6 +97,13 @@ impl rustbgpd_rib::update::ExactExportSnapshot for PermissiveExportSnapshot {
 async fn register_observer(
     rib_tx: &mpsc::Sender<RibUpdate>,
 ) -> mpsc::Receiver<OutboundRouteUpdate> {
+    register_observer_with(rib_tx, Vec::new()).await
+}
+
+async fn register_observer_with(
+    rib_tx: &mpsc::Sender<RibUpdate>,
+    negotiated_llgr_families: Vec<(Afi, Safi)>,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
     let peer = observer_peer();
     let (outbound_tx, outbound_rx) = mpsc::channel(64);
     rib_tx
@@ -124,7 +132,7 @@ async fn register_observer(
             add_path_send_families: Vec::new(),
             add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
-            negotiated_llgr_families: Vec::new(),
+            negotiated_llgr_families,
         })
         .await
         .unwrap();
@@ -949,6 +957,45 @@ async fn failed_multi_peer_import_apply_keeps_gr_retained_routes() {
     fixture.rib_task.abort();
 }
 
+#[tokio::test]
+async fn conflicting_import_targets_cannot_spend_the_same_down_proof_twice() {
+    let mut fixture = retained_source().await;
+    let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(REFUSING), false, 1, None);
+    let target = |address, policy| ResolvedPeerPolicy {
+        address,
+        interface: None,
+        import_policy: Some(policy),
+        export_policy: None,
+    };
+    let failure = fixture
+        .mgr
+        .apply_resolved_policy_snapshot_classified(
+            vec![
+                target(SOURCE, deny_policy_chain()),
+                target(SOURCE, distinct_deny_policy_chain(2)),
+                target(REFUSING, deny_policy_chain()),
+            ],
+            false,
+        )
+        .await
+        .expect_err("two different import chains for one peer");
+    assert_retention_and_advertisement_unchanged(&mut fixture).await;
+    assert_eq!(failure.kind, PolicySnapshotFailureKind::RejectedNoEffect);
+
+    // Absent dynamic peers are skipped and have no proof to consume.
+    let absent = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 10));
+    let priors = fixture
+        .mgr
+        .apply_resolved_policy_snapshot(vec![
+            target(absent, deny_policy_chain()),
+            target(absent, distinct_deny_policy_chain(2)),
+        ])
+        .await
+        .unwrap();
+    assert!(priors.is_empty());
+    fixture.rib_task.abort();
+}
+
 async fn assert_retention_and_advertisement_unchanged(fixture: &mut Retained) {
     assert_eq!(
         peer_retention(&fixture.rib_tx, fixture.source_peer)
@@ -1007,11 +1054,11 @@ async fn changed_import_install_through_actor_keeps_retention_until_commit() {
 }
 
 #[tokio::test]
-async fn restore_import_install_through_actor_never_ends_retention() {
+async fn changed_restore_without_a_continuously_down_proof_ends_retention() {
     let mut fixture = retained_source().await;
 
-    // A restore installs a chain that differs from the session's, so the
-    // change test would fire if the install kind were not checked.
+    // As on abort of a committed edit, no provisional install proves the
+    // retained rows predate the policy being removed.
     send_import_install(
         &fixture,
         Some(deny_policy_chain()),
@@ -1019,7 +1066,8 @@ async fn restore_import_install_through_actor_never_ends_retention() {
     )
     .await
     .expect("a restore installs on a non-Established session");
-    assert_retention_and_advertisement_unchanged(&mut fixture).await;
+    fixture.observer.await_withdrawn(prefix()).await;
+    assert_eq!(loc_rib_count(&fixture.rib_tx).await, 0);
     fixture.rib_task.abort();
 }
 
@@ -1220,6 +1268,9 @@ async fn reload_generation_failing_after_the_policy_step_keeps_gr_retained_route
     use crate::peer_manager::generation::ReloadGenerationOutcome;
 
     let mut fixture = retained_source_in_group(load_test_config(GROUP_RELOAD_TOML)).await;
+    let prior_deadline = peer_retention(&fixture.rib_tx, fixture.source_peer)
+        .await
+        .next_deadline;
     let _ = install_import_recording_peer_at(&mut fixture.mgr, &key(REFUSING), true, 0, None);
 
     let mut candidate = fixture.mgr.current_config.clone();
@@ -1253,6 +1304,12 @@ async fn reload_generation_failing_after_the_policy_step_keeps_gr_retained_route
     assert!(message.contains("hot update"), "{message}");
 
     assert_retention_and_advertisement_unchanged(&mut fixture).await;
+    assert_eq!(
+        peer_retention(&fixture.rib_tx, fixture.source_peer)
+            .await
+            .next_deadline,
+        prior_deadline
+    );
     fixture.rib_task.abort();
 }
 

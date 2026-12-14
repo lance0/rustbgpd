@@ -1996,6 +1996,75 @@ async fn linux_reconcile_actor_same_id_forwarding_edit_withdraws_original_rows()
         .expect("actor join");
 }
 
+#[tokio::test]
+async fn linux_router_mac_withdrawal_preserves_another_marked_vtep() {
+    if !netns_gate() {
+        return;
+    }
+    let local = MacAddress::new([2, 0, 0, 0, 0, 1]);
+    if !is_inner() {
+        let ns = NetnsFixture::create("router-mac");
+        setup_topology(&ns, TABLE_ID, L3VNI, LOCAL_VTEP, local);
+        run_inner(
+            &ns,
+            "linux_router_mac_withdrawal_preserves_another_marked_vtep",
+        );
+        return;
+    }
+    let (tx, mut reports, stop, join) =
+        spawn_reconcile_actor(ReconcileActorConfig::for_tests()).await;
+    let ours = MacAddress::new([2, 0, 0, 0, 0, 2]);
+    let theirs = MacAddress::new([2, 0, 0, 0, 0, 3]);
+    for (generation, gateway) in [(1, "10.0.0.2"), (2, "10.0.0.3")] {
+        let mut routes = RemoteIpPrefixTable::new();
+        for (n, mac) in [(2, ours), (3, theirs)] {
+            let nh = if mac == ours { gateway } else { "10.0.0.4" };
+            routes.insert_resolved(
+                IpVrfId::new(L3VNI).unwrap(),
+                RemoteIpPrefixEntry::single(
+                    v4_prefix([203, 0, 113, n], 32),
+                    nh.parse().unwrap(),
+                    L3VNI,
+                    mac,
+                ),
+            );
+        }
+        tx.send(actor_intent(generation, actor_ip_vrfs(local), routes))
+            .unwrap();
+        wait_for_report_generation(&mut reports, generation).await;
+        let before = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+        assert_fdb_present(&before, &format_mac(ours), gateway);
+        assert_fdb_present(&before, &format_mac(theirs), "10.0.0.4");
+    }
+    run(
+        "bridge",
+        &[
+            "fdb",
+            "replace",
+            &format_mac(theirs),
+            "dev",
+            "l3vxlan-test",
+            "self",
+            "extern_learn",
+            "permanent",
+            "dst",
+            "10.0.0.99",
+        ],
+    );
+    tx.send(actor_intent(
+        3,
+        actor_ip_vrfs(local),
+        RemoteIpPrefixTable::new(),
+    ))
+    .unwrap();
+    wait_for_report_generation(&mut reports, 3).await;
+    let after = shell_capture("bridge", &["fdb", "show", "dev", "l3vxlan-test"]);
+    assert_fdb_absent(&after, &format_mac(ours));
+    assert_fdb_present(&after, &format_mac(theirs), "10.0.0.99");
+    stop.cancel();
+    join.await.unwrap();
+}
+
 /// A same-ID `router_mac` + `local_vtep_ip` edit published immediately
 /// before cancellation must still drain the rows installed under the
 /// old values. The edited definition is the only one available to the

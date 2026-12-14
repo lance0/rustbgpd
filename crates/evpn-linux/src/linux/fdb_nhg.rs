@@ -160,7 +160,7 @@ pub(crate) async fn apply_remove_fdb_nhg_row(
     mac: MacAddress,
     vlan: Option<u16>,
     nh_id: Option<u32>,
-) -> Result<(), DataplaneError> {
+) -> Result<crate::FdbApplyOutcome, DataplaneError> {
     let target = unique_fdb_vxlan_target_for_vni(cache, vni)?;
     fdb_request.confirm_target(target, vni).await?;
     let live = super::fdb::guard_foreign_fdb(fdb_request, cache, &target, vni, mac, vlan).await?;
@@ -174,7 +174,7 @@ pub(crate) async fn apply_remove_fdb_nhg_row(
             found = ?row.nh_id,
             "FDB row uses another nexthop; delete skipped (row preserved)"
         );
-        return Ok(());
+        return Ok(crate::FdbApplyOutcome::Preserved);
     }
 
     let mut msg = NeighbourMessage::default();
@@ -197,7 +197,8 @@ pub(crate) async fn apply_remove_fdb_nhg_row(
             .push(NeighbourAttribute::SourceVni(vni.as_u32()));
     }
 
-    fdb_request.write_neighbour(FdbWrite::Delete, msg).await
+    fdb_request.write_neighbour(FdbWrite::Delete, msg).await?;
+    Ok(crate::FdbApplyOutcome::Applied)
 }
 
 /// CVE-2025-39851 guard: refuse to install an FDB-NHG row unless the

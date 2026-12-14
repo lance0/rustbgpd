@@ -57,9 +57,19 @@ use netlink_packet_route::route::{
 use rtnetlink::Handle;
 use rustbgpd_evpn::{EvpnIpPrefixValue, MacAddress};
 
-use super::fdb::{classify_apply_error, classify_remove_apply_error, is_errno};
+use super::fdb::{classify_remove_apply_error, is_errno};
 use crate::dataplane::DataplaneOp;
 use crate::error::DataplaneError;
+
+/// A kernel refusal is definitive. Without one the write may have
+/// landed, so adoption must check its forwarding value.
+fn classify_apply_error(error: &rtnetlink::Error) -> DataplaneError {
+    if matches!(error, rtnetlink::Error::NetlinkError(_)) {
+        super::fdb::classify_apply_error(error)
+    } else {
+        DataplaneError::Unconfirmed(error.to_string())
+    }
+}
 
 /// `RT_TABLE_COMPAT` — the kernel UAPI sentinel
 /// (`<linux/rtnetlink.h>`) that tells dump-side parsers "the real

@@ -4013,8 +4013,8 @@ impl PeerManager {
                             );
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
-                            // The transaction never reached its commit point;
-                            // its restore already cleared the actors' claims.
+                            // Discard only the uncommitted forward claims.
+                            // A restored session may still owe a replay.
                             self.discard_pending_import_retention();
                             self.metrics.record_policy_generation_loaded();
                             if rollback.scope == TransactionConfigScope::Full {

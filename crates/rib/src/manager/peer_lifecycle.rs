@@ -2764,6 +2764,9 @@ impl RibManager {
             });
         let record = LiveSessionRecord {
             session_id,
+            next_hop_warned: previous_session
+                .filter(|record| record.outbound_tx.same_channel(&outbound_tx))
+                .map_or(0, |record| record.next_hop_warned),
             registration_wait_since: None,
             registration_policy_fallback: false,
             registration_pcb_overflows: 0,

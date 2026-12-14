@@ -67,6 +67,26 @@ For manual SVD provisioning, upstream **iproute2 5.19** adds `ip link ...
 vnifilter` and `bridge vni`; older distribution packages need equivalent
 backports.
 
+If another program replaces a remote MAC and rustbgpd gives up ownership,
+withdrawing and advertising the MAC again does not reclaim it. Both the bridge
+and VXLAN entries must be absent in single-entry lookups. An omission from a
+dump, a local learn or a failed lookup is not enough. Detaching a VXLAN port
+can leave its entries in place. On kernels without single-entry reads (before
+4.20), the refusal lasts until you remove the VNI, the link inventory rules
+out every possible VXLAN device for it, or you restart rustbgpd.
+The daemon keeps no record of takeovers across restarts:
+it can adopt marked leftovers again.
+
+While a Router MAC is wanted, rustbgpd still repairs drift. On withdrawal,
+shutdown or startup cleanup, it leaves a different VTEP or nexthop group
+alone. It checks the entry again just before deletion, but another writer
+can still replace it between the check and the delete. On kernels without
+single-entry reads (including those before 4.20), only the full table read
+protects the delete, so that window is longer. New VXLAN Router MAC installs
+still require the single-entry lookup introduced in Linux 5.0.
+After a lost IP-VRF write reply, startup adoption requires the observed route,
+neighbor or Router MAC to match the attempted write.
+
 rustbgpd does **not** compare `uname` against these versions. The L2 readiness
 probe checks the reported topology and attributes. A selected SVD target
 without `vnifilter` is `NotReady` with a reason ending `vnifilter is disabled`;

@@ -843,6 +843,8 @@ pub struct AdjRibIn {
     rpki_counts_v6: RpkiValidationCounts,
     /// `FlowSpec` routes keyed by AFI, rule, and Add-Path ID.
     flowspec_routes: StaleTracked<FlowSpecRouteKey, FlowSpecRoute>,
+    /// Path counts indexed by `[global, VPN]` and then `[IPv4, IPv6]`.
+    flowspec_counts: [[usize; 2]; 2],
     /// `FlowSpec` route keys where `LLGR_STALE` was injected locally.
     flowspec_llgr_stale_local_tags: ShardedMap<FlowSpecRouteKey, ()>,
     /// Set once a `FlowSpec` route with a non-zero Add-Path ID is stored.
@@ -1010,6 +1012,7 @@ impl AdjRibIn {
             rpki_counts_v4: RpkiValidationCounts::default(),
             rpki_counts_v6: RpkiValidationCounts::default(),
             flowspec_routes: StaleTracked::with_capacity(flowspec_capacity),
+            flowspec_counts: [[0; 2]; 2],
             flowspec_llgr_stale_local_tags: ShardedMap::default(),
             flowspec_add_path_seen: false,
             evpn_routes: EvpnSlab::default(),
@@ -1228,15 +1231,13 @@ impl AdjRibIn {
         self.prefix_index.clear();
         self.rpki_counts_v4 = RpkiValidationCounts::default();
         self.rpki_counts_v6 = RpkiValidationCounts::default();
-        self.flowspec_routes.clear();
-        self.flowspec_add_path_seen = false;
+        self.clear_flowspec();
         self.evpn_routes.clear();
         self.bgpls_routes.clear();
         self.vpn_routes.clear();
         self.labeled_routes.clear();
         self.rtc_routes.clear();
         self.llgr_stale_local_tags.clear();
-        self.flowspec_llgr_stale_local_tags.clear();
         self.evpn_llgr_stale_local_tags.clear();
         self.bgpls_llgr_stale_local_tags.clear();
         self.vpn_llgr_stale_local_tags.clear();
@@ -1967,11 +1968,16 @@ impl AdjRibIn {
     ///
     /// Returns `true` if an existing route at the same key was replaced.
     pub fn insert_flowspec(&mut self, route: FlowSpecRoute) -> bool {
+        let key = route.key();
         if !self.flowspec_llgr_stale_local_tags.is_empty() {
-            self.flowspec_llgr_stale_local_tags.remove(&route.key());
+            self.flowspec_llgr_stale_local_tags.remove(&key);
         }
         self.flowspec_add_path_seen |= route.path_id != 0;
-        self.flowspec_routes.insert(route.key(), route).is_some()
+        let count = &mut self.flowspec_counts[usize::from(key.rd.is_some())]
+            [usize::from(key.afi == Afi::Ipv6)];
+        let replaced = self.flowspec_routes.insert(key, route).is_some();
+        *count += usize::from(!replaced);
+        replaced
     }
 
     /// Withdraw a `FlowSpec` route by family-complete key.
@@ -1979,7 +1985,11 @@ impl AdjRibIn {
         if !self.flowspec_llgr_stale_local_tags.is_empty() {
             self.flowspec_llgr_stale_local_tags.remove(key);
         }
-        self.flowspec_routes.remove(key).is_some()
+        if self.flowspec_routes.remove(key).is_none() {
+            return false;
+        }
+        self.flowspec_counts[usize::from(key.rd.is_some())][usize::from(key.afi == Afi::Ipv6)] -= 1;
+        true
     }
 
     /// Iterate over all `FlowSpec` routes.
@@ -3626,32 +3636,14 @@ impl AdjRibIn {
 
     /// Global (SAFI 133) `FlowSpec` routes stored per AFI as `[IPv4, IPv6]`.
     /// VPN rules (SAFI 134) are not counted.
-    // Limit: O(FlowSpec routes) walk per publish; FlowSpec tables are
-    // small rule sets. Maintain a per-AFI counter if they grow large.
     #[must_use]
     pub fn flowspec_lens(&self) -> [usize; 2] {
-        self.flowspec_lens_with_checkpoint(&mut || {})
-    }
-
-    /// [`Self::flowspec_lens`] with a checkpoint per visited route.
-    pub(crate) fn flowspec_lens_with_checkpoint(
-        &self,
-        checkpoint: &mut impl FnMut(),
-    ) -> [usize; 2] {
-        self.flowspec_family_lens_with_checkpoint(checkpoint)[0]
+        self.flowspec_counts[0]
     }
 
     /// Global and VPN `FlowSpec` counts, each ordered as `[IPv4, IPv6]`.
-    pub(crate) fn flowspec_family_lens_with_checkpoint(
-        &self,
-        checkpoint: &mut impl FnMut(),
-    ) -> [[usize; 2]; 2] {
-        let mut lens = [[0, 0]; 2];
-        for route in self.flowspec_routes.values() {
-            checkpoint();
-            lens[usize::from(route.rd.is_some())][usize::from(route.afi == Afi::Ipv6)] += 1;
-        }
-        lens
+    pub(crate) fn flowspec_family_lens(&self) -> [[usize; 2]; 2] {
+        self.flowspec_counts
     }
 
     /// Mark `FlowSpec` routes matching the given address family as stale.
@@ -3701,8 +3693,7 @@ impl AdjRibIn {
         let mut rules = Vec::new();
         for key in &stale {
             rules.push(key.selection_key());
-            self.flowspec_llgr_stale_local_tags.remove(key);
-            self.flowspec_routes.remove(key);
+            self.withdraw_flowspec(key);
         }
         rules
     }
@@ -3710,6 +3701,7 @@ impl AdjRibIn {
     /// Clear all `FlowSpec` routes.
     pub fn clear_flowspec(&mut self) {
         self.flowspec_routes.clear();
+        self.flowspec_counts = [[0; 2]; 2];
         self.flowspec_add_path_seen = false;
         self.flowspec_llgr_stale_local_tags.clear();
     }
@@ -3772,8 +3764,7 @@ impl AdjRibIn {
         for key in &stale {
             checkpoint();
             rules.push(key.selection_key());
-            self.flowspec_llgr_stale_local_tags.remove(key);
-            self.flowspec_routes.remove(key);
+            self.withdraw_flowspec(key);
             checkpoint();
         }
         retire_llgr_keys(stale, checkpoint);
@@ -3830,8 +3821,7 @@ impl AdjRibIn {
         for key in &no_llgr_keys {
             checkpoint();
             affected.push(key.selection_key());
-            self.flowspec_llgr_stale_local_tags.remove(key);
-            self.flowspec_routes.remove(key);
+            self.withdraw_flowspec(key);
             checkpoint();
         }
         self.flowspec_routes.for_each_mut(|_, route| {
@@ -3866,8 +3856,7 @@ impl AdjRibIn {
         let mut rules = Vec::new();
         for key in &stale {
             rules.push(key.selection_key());
-            self.flowspec_llgr_stale_local_tags.remove(key);
-            self.flowspec_routes.remove(key);
+            self.withdraw_flowspec(key);
         }
         rules
     }
@@ -4097,6 +4086,37 @@ mod tests {
     thread_local! {
         static PATH_COMPARISONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
         static PATH_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        static FLOW_ROWS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    }
+
+    // Count actual value visits below both the public iterator and gauge reads.
+    impl StaleTracked<FlowSpecRouteKey, FlowSpecRoute> {
+        pub(super) fn values(&self) -> impl Iterator<Item = &FlowSpecRoute> {
+            self.map
+                .values()
+                .inspect(|_| FLOW_ROWS.set(FLOW_ROWS.get() + 1))
+        }
+    }
+
+    #[test]
+    fn single_flowspec_change_publishes_counts_without_reading_other_rows() {
+        let addr = Ipv4Addr::new(10, 0, 0, 1);
+        let mut rib = AdjRibIn::new(PeerId::from_addr(addr.into()));
+        for paths in [8, 128] {
+            for path_id in 1..=paths {
+                let mut route = make_flowspec_route(addr);
+                route.path_id = path_id;
+                rib.insert_flowspec(route);
+            }
+            let rule = make_flowspec_route(addr);
+            let key = rule.key();
+            FLOW_ROWS.set(0);
+            assert!(!rib.insert_flowspec(rule));
+            assert_eq!(rib.flowspec_lens(), [paths as usize + 1, 0]);
+            assert!(rib.withdraw_flowspec(&key));
+            assert_eq!(rib.flowspec_lens(), [paths as usize, 0]);
+            assert_eq!(FLOW_ROWS.get(), 0, "{paths} retained paths");
+        }
     }
 
     #[repr(transparent)]
@@ -8788,6 +8808,11 @@ mod tests {
                 let mut intern = crate::attr_intern::AttrInternTable::new();
                 for (step, op) in ops.iter().enumerate() {
                     apply(&mut rib, &mut intern, op);
+                    let mut flows = [[0_usize; 2]; 2];
+                    for row in rib.iter_flowspec() {
+                        flows[usize::from(row.rd.is_some())][usize::from(row.afi == Afi::Ipv6)] += 1;
+                    }
+                    prop_assert_eq!(rib.flowspec_family_lens(), flows, "step {} {:?}", step, op);
                     let scanned = rib.scanned_stale_route_counts();
                     prop_assert_eq!(
                         rib.maintained_stale_route_counts(),

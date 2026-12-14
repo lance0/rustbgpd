@@ -331,6 +331,21 @@ does not help, because the re-established session still lacks the capability.
 The RFC 8212 presence rejection gives the same remedy. The presence-only
 GR/LLGR retained-state check is unchanged.
 
+## Amendment (2026-12-14): retention after import rollback
+
+Restoring an import chain does not prove that it accepted the routes in
+the RIB. A peer can send an UPDATE under the candidate chain and disconnect
+before rollback, or after receiving the rollback refresh but before replay.
+
+Treat the restored chain like a committed change. On a down peer, withdraw
+retained routes through the owning session unless the peer stayed down
+from before the change. In that case the prior routes keep their original
+deadlines. On a live peer, require a new replay under the restored chain
+even if no UPDATE was observed. A disconnect before replay completes
+withdraws the routes. The same [replay rules](../reference/reload-matrix.md#import-replay-and-graceful-restart)
+apply to both changes. A failed withdrawal or missing teardown proof still
+makes compensation ambiguous.
+
 ## Rejected alternatives
 
 - **Change `evaluate_chain(None, ...)` to deny globally.** This would silently

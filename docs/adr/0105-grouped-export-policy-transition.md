@@ -659,6 +659,20 @@ them would need a paged proof of both the group sets and each member's
 history, with entries for denied-only changes in the change log, and a
 recovery that also completes in pages under sustained churn.
 
+**Amended:** 2026-12-14 — the shared proof now scans up to 16,384 slots
+instead of 64. A hash table fits 14,336 denials in that space; an ordered
+index fits 16,384. The smaller allocation decides, and empty sets need no
+scan. The capacity limit on each scanned prefix's path map remains 64.
+
+The larger limit keeps attribute-only edits with thousands of unchanged
+denials on the clean path. A successful prestaged transition compares
+the groups at preparation and under the fence, not once per page. A
+refusal can repeat the comparison to diagnose the cause at debug level.
+Each member's history check is still one unit of work. The RIB checks its poll budget
+between members, so more members increase total work without requiring
+all the checks to run in one poll. Larger sets that exceed both tables'
+scan budgets still take authoritative apply.
+
 **Amended:** 2026-12-04 — a changed key that carries an RFC 7947 control
 community for one of the cohort's RS ASNs no longer sends the whole cohort to
 the authoritative path. Such a key's verdicts toward each member depend only on

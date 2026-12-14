@@ -830,6 +830,9 @@ impl ExactExportErrorCode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExactExportError {
     code: ExactExportErrorCode,
+    // The stable missing_ipv6_next_hop label also covers malformed
+    // individual routes. Keep scope failures distinct without parsing detail.
+    link_local_scope: bool,
     detail: String,
 }
 
@@ -844,7 +847,42 @@ impl ExactExportError {
             .chars()
             .take(Self::MAX_DETAIL_CHARS)
             .collect();
-        Self { code, detail }
+        Self {
+            code,
+            link_local_scope: false,
+            detail,
+        }
+    }
+
+    /// The route's link-local next hop cannot leave its original link.
+    /// Keep the same code for counters and export explanations.
+    #[must_use]
+    pub fn link_local_scope(detail: impl std::fmt::Display) -> Self {
+        Self {
+            link_local_scope: true,
+            ..Self::new(ExactExportErrorCode::MissingIpv6NextHop, detail)
+        }
+    }
+
+    /// Operator action for a mismatch that can recur across a whole family.
+    #[must_use]
+    pub fn session_advice(&self, key: &ExactExportKey) -> Option<&'static str> {
+        match self.code {
+            ExactExportErrorCode::Ipv4RequiresExtendedNextHop => {
+                Some("negotiate Extended Next Hop for this family or supply an IPv4 next hop")
+            }
+            ExactExportErrorCode::MissingIpv6NextHop if self.link_local_scope => Some(
+                "supply a reachable global IPv6 next hop or keep the route on its original link",
+            ),
+            // For IPv4 unicast the only other source is next-hop self
+            // under RFC 8950 with neither a usable IPv6 hop nor IPv4 fallback.
+            ExactExportErrorCode::MissingIpv6NextHop
+                if matches!(key, ExactExportKey::Unicast(Prefix::V4(_), _)) =>
+            {
+                Some("set local_ipv6_nexthop to a usable IPv6 address")
+            }
+            _ => None,
+        }
     }
 
     /// Stable rejection category.

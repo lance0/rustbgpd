@@ -601,11 +601,18 @@ detached), with a few semantics of its own:
   once from whatever remains of the same two seconds; if it still fails,
   routes the candidate import policy accepted may remain, and the rollback
   fences the same way, after the remaining peers have their prior policy
-  back. A refresh refused because the session is ending is not counted as
-  remaining routes. Changes that do not require a confirmed state, such as a
+  back. A session ending does not prove its routes are gone. When the
+  rollback requires proof of teardown, the RIB must confirm it or the
+  rollback fences. Changes that do not require a confirmed state, such as a
   live policy-impact edit or the restore of captured policies, go on to the
   Route Refresh after a missed state reply, and retry an unanswered request
   once from the same two seconds.
+- **Restoring an import policy can withdraw retained routes.** If the
+  neighbor could have sent routes under the discarded policy, rollback
+  queues their withdrawal and logs it. Failure to queue it fences the
+  rollback. A live peer must [replay under the restored policy](../reference/reload-matrix.md#import-replay-and-graceful-restart);
+  a disconnect before replay finishes withdraws its routes. Routes retained
+  before the edit keep their original timers if the peer stayed down.
 - **A rollback resets a session it cannot refresh.** When a rollback puts a
   prior import policy back on an Established peer that did not negotiate
   Route Refresh, the routes that peer sent under the candidate policy cannot

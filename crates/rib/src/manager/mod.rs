@@ -2380,6 +2380,9 @@ struct SuspendedOrf {
 )]
 pub(super) struct LiveSessionRecord {
     session_id: u64,
+    /// One bit per configured family, retained across live profile changes
+    /// and collision failback but not a new session.
+    next_hop_warned: u16,
     /// Start of this session's current outbound-registration wait: its
     /// `PeerUp`, or the collision failback that handed an earlier-registered
     /// survivor the registration again. `None` once its registration installs.
@@ -2483,6 +2486,7 @@ impl LiveSessionRecord {
     ) -> Self {
         Self {
             session_id: 1,
+            next_hop_warned: 0,
             registration_wait_since: None,
             registration_policy_fallback: false,
             registration_pcb_overflows: 0,
@@ -5922,7 +5926,12 @@ impl RibManager {
                 .get(&peer)
                 .is_some_and(|records| records.iter().any(|r| r.session_id == session_id))
         };
-        let keep = if self.parked.read_ahead(&mut self.rx, &self.ribs, &live) == 0 {
+        let large_table = self.loc_rib.len() >= INITIAL_DUMP_DEFER_MIN_ROUTES;
+        let keep = if self
+            .parked
+            .read_ahead(&mut self.rx, &self.ribs, large_table, &live)
+            == 0
+        {
             Overtake::Keep
         } else {
             Overtake::Read
@@ -5930,6 +5939,15 @@ impl RibManager {
         let Some((candidate, shape)) = self.parked.candidate() else {
             return keep;
         };
+        // Only the ordinary alternating seams can pass a refresh. On a
+        // departure seam the head may be fenced until the last page, and
+        // the next UPDATE could pass it again. Recheck size at admission:
+        // a parked candidate may have waited while the table shrank.
+        if self.parked.crosses_refresh()
+            && (seam == RibInboundOvertakeSeam::Departure || !large_table)
+        {
+            return keep;
+        }
         if !matches!(
             self.primary_intake_for(&intake::Input::parked(candidate, shape)),
             first_group_order::Intake::Apply
@@ -5968,9 +5986,7 @@ impl RibManager {
         // Finish an older route batch before receiving its following EoR or
         // other primary message. One unit per call preserves that FIFO and
         // gives operator reads their ordinary seam between units.
-        // A drained empty batch can return false after closing an older
-        // distribution window. Keep that work and any previously indexed
-        // read-ahead out of a combined admission and chunk.
+        // Keep previously indexed read-ahead out of a combined admission and chunk.
         let fresh_fifo = retiring
             && self.pending_route_batches.is_empty()
             && self.parked.len() <= 1

@@ -253,7 +253,14 @@ table, and hands updates to each session over a bounded channel.
     exports its table and End-of-RIB. A session's own updates and every prefix's
     updates therefore keep their arrival order; two sessions' updates for
     different prefixes may not.
-  - **What closes the lane:** End-of-RIB, a refresh, an ORF update, a policy
+  - **Queued refresh requests.** At 10,000 or more unicast prefixes in the
+    Loc-RIB, one such UPDATE may also pass other peers' queued IPv4 or IPv6
+    unicast ROUTE-REFRESH requests, even for the same family. It may pass
+    independent route input with them, but not session changes. The next
+    turn goes to the queue head, which may answer a whole refresh cohort.
+    This exception does not apply between departure pages or below 10,000
+    prefixes. An UPDATE with more than 16 rows still waits behind the requests.
+  - **What closes the lane:** End-of-RIB, other refresh messages, an ORF update, a policy
     change, an injected route, a query, any other message kind, a due
     stale-route or hold timer that is draining the input queued before its
     deadline, and a first-group build. Behind any of these the queue is
@@ -849,6 +856,12 @@ enhanced refresh) is answered in the turn that takes it unless one of
 the deferrals below applies (`handle_route_refresh_request` in
 [`route_refresh.rs`](../../crates/rib/src/manager/route_refresh.rs)):
 
+- A small UPDATE that passes a queued request can change the routes in
+  the answer. The receiver gets the change before the replay, or the
+  replay settles any changes still owed. Once the answer starts, no
+  UPDATE can interrupt it. Conditional advertisements, outbound prefix
+  limits and RFC 9117 validation keep arrival order across the daemon,
+  as does a restart while selection can still be held.
 - The answer replays the family, from the group table for a member that
   shares it and from the Loc-RIB for a private receiver. It first absorbs
   the family's owed keys and the rest of its cursor into the same
@@ -956,10 +969,10 @@ changed sessions to the RIB, which moves them by one of three paths.
   RT-Constrain, VPN or other private family, and no route blocked by a
   role's OTC check in either group. Both groups must filter the same routes
   for the same reasons (`stable_denials`). The check scans the smaller of
-  the two filtered-route tables, and only if it has at most 64 slots. In a
-  hashed table a slot is an allocated bucket, not a route: 64 buckets hold
-  up to 56 routes, and two tables that keep large allocations can be refused
-  with very few routes in them. So the path covers changes that alter attributes
+  the two filtered-route tables, up to 16,384 allocated hash buckets
+  (14,336 routes) or 16,384 ordered entries. If both tables retain larger
+  allocations, even a few remaining denials can cause a handoff. Two empty
+  tables need no scan. The path covers changes that alter attributes
   only; a change in what is filtered, or a check refused by that bound,
   takes one of the paths below. A poll works in strides of
   1,024 routes or eight

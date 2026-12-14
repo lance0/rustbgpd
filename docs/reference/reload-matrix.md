@@ -123,8 +123,9 @@ A changed import chain withdraws those routes only when the enclosing operation
 commits: after the whole reload or peer-group edit succeeds, or after a config
 transaction persists the candidate. Installing the chain on one member does
 not withdraw its routes. A disconnected neighbor cannot answer Route Refresh;
-it can advertise the routes again after reconnecting. An unchanged chain or
-a change rolled back before commit leaves the routes in place.
+it can advertise the routes again after reconnecting. An unchanged chain
+leaves the routes in place. Rollback preserves routes that predate the
+change if the peer stayed down throughout the edit.
 
 Static-neighbor edits whose **every** changed field is hot-applied
 (`description`, `admin_down`, `admin_down_reason`, `max_prefixes`, `max_prefixes_ipv4_unicast`,
@@ -350,12 +351,21 @@ family still owes a replay. It withdraws on disconnect if the change already
 committed, or at commit if the connection dropped first. The same rule applies
 when the session was already ending and did not accept the refresh request. A
 missed state query alone does not defer the request: the daemon asks the
-session anyway. Rollback cancels the withdrawal for that edit, not a replay
-still due for an earlier commit.
+session anyway.
+
+Rollback changes the import policy again. If the peer could have sent routes
+under the discarded policy, rustbgpd withdraws its retained routes or, on
+a live connection, requires a fresh replay under the restored policy. A
+disconnect before that replay finishes withdraws the routes even if the peer
+was quiet throughout the edit. If the peer stayed down from before the change
+through rollback, its retained routes keep their original expiry time.
 
 With Enhanced Route Refresh, each affected family needs a refresh window
 opened under the new chain. The window closes at End-of-RIB-Refresh or when
 the five-minute timeout sweeps routes the peer did not resend.
+If a Graceful Restart peer never sends End-of-RIB, the replay window
+cannot open. After either a commit or a rollback, the next disconnect
+withdraws its routes; that replay requirement ends with the connection.
 
 Basic Route Refresh has no end marker. For each affected family, rustbgpd
 waits five minutes from the time it writes the refresh request to the peer.

@@ -2137,23 +2137,24 @@ impl PeerSession {
                     let _ = reply.send(Err(PeerCommandError::RouteRefreshUnsupported));
                     return ControlFlow::Continue(());
                 }
-                // Installation is provisional. A disconnect with only this
-                // change outstanding binds retention for commit or restore;
-                // if an earlier committed replay is still owed, the actor
-                // already owns the withdrawal at disconnect.
-                match install {
-                    ImportPolicyInstall::Change
-                        if changes_chain && self.fsm.state() != SessionState::Established =>
-                    {
-                        self.gr_retained_connection.bind_import_purge();
-                    }
-                    ImportPolicyInstall::Change if changes_chain => {
+                if changes_chain {
+                    if self.fsm.state() == SessionState::Established {
                         self.record_import_refresh_debt();
+                        if install == ImportPolicyInstall::Restore {
+                            // Restore is final, not another provisional edit.
+                            // Start every family over, including any still owed
+                            // by an older commit. A request is not a replay.
+                            self.gr_retained_connection.commit_import_claim();
+                        }
+                    } else if install == ImportPolicyInstall::Change {
+                        self.gr_retained_connection.bind_import_purge();
+                    } else if self.gr_retained_connection.restore_requires_purge() {
+                        if let Err(error) = self.purge_retained_routes_owner_checked() {
+                            let _ = reply.send(Err(error));
+                            return ControlFlow::Continue(());
+                        }
+                        info!(peer = %self.peer_label, "queued withdrawal of retained routes on import policy rollback");
                     }
-                    ImportPolicyInstall::Restore => {
-                        self.gr_retained_connection.restore_import_replay_debt();
-                    }
-                    ImportPolicyInstall::Change => {}
                 }
                 self.install_import_policy(policy);
                 let _ = reply.send(Ok(()));

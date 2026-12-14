@@ -268,6 +268,7 @@ pub(super) fn remove_vni_state(
     state.mac_originators.remove(&vni);
     state.mac_ip_originators.remove(&vni);
     state.local_macs.remove(&vni);
+    state.remote_sticky.retain(|(id, _)| *id != vni);
     state.pending_local_replays.remove(&vni);
     state.pending_ip_owner_scopes.remove(&vni);
     state

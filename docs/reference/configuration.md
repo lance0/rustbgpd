@@ -2660,6 +2660,12 @@ wire range. After the peer reconnects, `gr_stale_routes_time` bounds the wait
 for its per-family End-of-RIB markers. The cap inherits from a peer group and a
 neighbor value overrides the group.
 
+An [import policy rollback](reload-matrix.md#import-replay-and-graceful-restart)
+withdraws GR and LLGR routes if the peer could have sent them under the
+discarded policy. A live peer must replay under the restored policy before
+a disconnect can retain routes again. A peer that stayed down throughout
+the change and rollback keeps its routes and their original deadlines.
+
 The stale-route timers, the long-lived stale timer and the Enhanced Route
 Refresh timeout sweep at their deadline, after the input the RIB had already
 received by then. They do not wait for input still unread in the peer's
