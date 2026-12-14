@@ -1263,8 +1263,8 @@ poll. Receivers observe their final withdrawals and negotiated markers on
 their own session writers.
 
 Mixed-family sources (including retained VPN, labeled or EVPN storage),
-selection deferral, conditional advertisement, FlowSpec validation and
-outbound prefix limits retain synchronous selection. During cleanup of 1,230,000 keys on a hosted VM,
+selection deferral, conditional advertisement and FlowSpec validation retain
+synchronous selection. During cleanup of 1,230,000 keys on a hosted VM,
 unicast readiness checkpoints were under 2 ms apart and in-process replies
 arrived within 50 ms. The corresponding VPN figures were under 10 ms and
 within 82 ms. These figures cover cleanup only.

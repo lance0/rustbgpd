@@ -1,6 +1,7 @@
 //! Source loss through the actor FIFO, including its actual executor poll boundaries.
 
 mod eligibility;
+mod limited_pages;
 mod private_retirement;
 mod private_retirement_work;
 mod stale_expiry;
@@ -353,11 +354,21 @@ fn waiting_poll_limit(shape: Shape, arrival: ProbeArrival) -> usize {
 thread_local! {
     /// Physical input visits and prefixes submitted to production best-path selection.
     static INPUT_WORK: Cell<[usize; 2]> = const { Cell::new([0; 2]) };
+    static MAX_SELECTION: Cell<usize> = const { Cell::new(0) };
+}
+
+pub(in crate::manager) fn reset_selection_work() {
+    MAX_SELECTION.set(0);
+}
+
+pub(in crate::manager) fn max_selection_work() -> usize {
+    MAX_SELECTION.get()
 }
 
 pub(in crate::manager) fn count_selection(prefixes: usize) {
     let [visits, selected] = INPUT_WORK.get();
     INPUT_WORK.set([visits, selected + prefixes]);
+    MAX_SELECTION.set(MAX_SELECTION.get().max(prefixes));
 }
 
 fn observe_input_work(manager: &mut RibManager) {
