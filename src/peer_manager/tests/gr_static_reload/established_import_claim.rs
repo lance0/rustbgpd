@@ -356,11 +356,10 @@ async fn assert_drop_withdraws(fixture: &mut RetainedRows, source: TcpStream) {
     );
 }
 
-/// A later member's refusal restores the source's prior chain. That restore
-/// must disarm the claim this connection bound; otherwise a later committed
-/// scope that re-records a claim would purge rows the restored chain accepts.
+/// Reasserting the candidate on the now-down session cannot turn the earlier
+/// Established install into proof that all retained rows predate it.
 #[tokio::test]
-async fn a_restore_disarms_the_change_before_a_later_commit() {
+async fn a_restore_ends_the_exposed_retention_before_a_later_commit() {
     let (mut fixture, source) = established_rows().await;
 
     install_permit_while_established(&fixture).await;
@@ -395,10 +394,12 @@ async fn a_restore_disarms_the_change_before_a_later_commit() {
         failure.message
     );
 
-    fixture.mgr.begin_import_retention_scope();
-    fixture.mgr.record_import_retention(true, &key(SOURCE));
-    commit_scope(&mut fixture.mgr).await;
-    assert_rows_retained(&fixture).await;
+    await_loc_rib_count(&fixture.rib_tx, 0).await;
+    assert!(
+        !fixture.mgr.peers[&key(SOURCE)]
+            .handle()
+            .capture_import_retention_claim()
+    );
     fixture.rib_task.abort();
 }
 

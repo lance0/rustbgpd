@@ -109,7 +109,7 @@ async fn read_to_close(stream: &mut TcpStream) -> Vec<Message> {
     messages
 }
 
-fn end_of_rib() -> Message {
+pub(super) fn end_of_rib() -> Message {
     Message::Update(UpdateMessage::build(
         &[],
         &[],
