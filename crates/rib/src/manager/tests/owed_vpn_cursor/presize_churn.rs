@@ -98,6 +98,9 @@ fn changed_after_first_steps(
         .map(|i| row(i, u32::from(!accepted(i))))
         .collect();
     send(&mut manager, SOURCE, rows, vec![]);
+    // A single pass logs a HashSet. Fix its order before either walk reads
+    // it so the intended change always precedes a complete sample.
+    manager.owed_vpn_rows[0].sort_starting_log();
     for _ in 0..first {
         tick(&mut manager, &mut receivers);
     }
@@ -123,6 +126,10 @@ fn changed_after_first_steps(
     drain(&mut manager, &mut receivers);
     let expected = (0..total).filter(|&i| accepted(i) && kept(i)).count();
     assert_eq!(receivers[0].wire.table.len(), expected, "exact table");
+    assert_eq!(
+        manager.adj_rib_out_commit_stats.walk_presizes, 0,
+        "a changed log must not extrapolate the earlier acceptance rate"
+    );
     table(&manager, peer)
 }
 
@@ -175,9 +182,9 @@ fn accepted_keys_denied_after_two_vpn_steps_fit() {
 }
 
 /// The default step (credit 4,096, 1,024 keys): one in five of 100,000
-/// accepted, so the first step commits about 205 rows, under the sample's
-/// 256. After it the source re-marks nine in ten accepted keys denied.
-/// Red as above: 3.6 to 7.2 times, against 1.8.
+/// accepted. In key order the first step commits 205 rows, below the
+/// sample's 256. A random order can already reach 256 before the change.
+/// After that step the source re-marks nine in ten accepted keys denied.
 #[test]
 fn accepted_keys_denied_after_a_default_vpn_step_fit() {
     assert_changed_fits(
