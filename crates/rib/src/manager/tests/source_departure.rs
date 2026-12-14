@@ -1,5 +1,6 @@
 //! Source loss through the actor FIFO, including its actual executor poll boundaries.
 
+mod client_teardown_pages;
 mod eligibility;
 mod limited_pages;
 mod private_retirement;
