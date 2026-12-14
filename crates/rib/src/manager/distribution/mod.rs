@@ -13470,8 +13470,8 @@ impl RibManager {
         let speculative_group_admitted = self.capture_group_admitted_keys_batch(&capturing);
         #[cfg(feature = "bench-internals")]
         let capture_pass_done = capture_phase.map(super::bench_support::GroupCapturePhase::finish);
-        let mut staged_here = if draining || RELEASING {
-            HashMap::new()
+        let (mut staged_here, widened) = if draining || RELEASING {
+            (HashMap::new(), None)
         } else {
             // An ingest pass targeted at or around a clean transition's
             // pair also keeps memberless tables current.
@@ -13995,22 +13995,18 @@ impl RibManager {
                             .group_ribs
                             .get(&gid)
                             .is_some_and(|group| group.per_client_best);
-                        if group_per_client_best && !all_affected.is_empty() {
+                        if group_per_client_best && RELEASING && !all_affected.is_empty() {
+                            // A release delivers a previously staged page, not
+                            // this pass's group staging. Keep its page scope.
                             let mut prefixes =
                                 HashSet::with_capacity(best_changed.len() + all_affected.len());
-                            prefixes.extend(
-                                best_changed
-                                    .iter()
-                                    .inspect(|_| self.replacement_checkpoint(false))
-                                    .copied(),
-                            );
-                            prefixes.extend(
-                                all_affected
-                                    .iter()
-                                    .inspect(|_| self.replacement_checkpoint(false))
-                                    .copied(),
-                            );
+                            for prefix in best_changed.iter().chain(all_affected) {
+                                self.replacement_checkpoint(false);
+                                prefixes.insert(*prefix);
+                            }
                             Cow::Owned(prefixes)
+                        } else if group_per_client_best {
+                            Cow::Borrowed(widened.as_ref().unwrap_or(best_changed))
                         } else {
                             Cow::Borrowed(best_changed)
                         }
@@ -14588,6 +14584,11 @@ impl RibManager {
                         installed = self.begin_replacement_readiness();
                     }
                     if let Cow::Owned(prefixes) = &effective_prefixes {
+                        #[cfg(test)]
+                        super::tests::grouped_move_work::count(
+                            "owned member prefixes",
+                            prefixes.len(),
+                        );
                         self.replacement_capacity(
                             "effective_prefixes",
                             prefixes.len(),
@@ -16383,7 +16384,7 @@ impl RibManager {
             || !speculative_group_admitted.is_empty()
             || !self.dirty_peers.is_empty()
             || !self.force_outbound_peers.is_empty();
-        let mut retire = || {
+        let retire = || {
             let retirement_installed = retirement_owned && self.begin_replacement_readiness();
             // One line per pass that mixes unicast withdrawals and announcements
             // in a group (a failover), so a daemon-level benchmark can count the
@@ -16398,6 +16399,11 @@ impl RibManager {
                     per_member_walks = bench_grouped_paths.1,
                     "bench: grouped mixed pass fanout paths"
                 );
+            }
+            if let Some(prefixes) = widened {
+                self.replacement_checkpoint(true);
+                drop(prefixes);
+                self.replacement_checkpoint(true);
             }
             shared_unicast_probe_cache
                 .retire_with(&mut || self.replacement_checkpoint_at("retirement", false));

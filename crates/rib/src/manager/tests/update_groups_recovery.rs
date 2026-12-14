@@ -144,7 +144,7 @@ fn missing_completed_proof_resync_counts_fallback_and_keeps_the_owed_withdrawal(
     let affected = HashSet::from([key.0]);
     let changed = manager.recompute_best(&affected);
     let gid = manager.grouped_member_of(member).unwrap();
-    let stage = manager.stage_update_groups(
+    let (stage, _) = manager.stage_update_groups(
         &changed,
         &affected,
         &mut crate::manager::distribution::ExportMemo::default(),
