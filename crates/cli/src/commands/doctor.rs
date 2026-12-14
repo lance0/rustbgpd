@@ -1110,9 +1110,8 @@ fn outbound_resync_check(identity: &str, n: &crate::proto::NeighborState) -> Opt
         .outbound_dirty_seconds
         .map_or_else(|| "an unknown time".to_string(), output::format_duration);
     let (status, detail) = if !cause.is_empty() {
-        // A refused recovery proof inside deferred selection can only prove
-        // a new RTBH row absent from admitted-key counts; the shapes those
-        // counts cannot decide wait for the release. Deferral rows are
+        // A refusal can mean missing proof or a retained record that cannot
+        // grow. NeighborState doesn't distinguish them. Deferral rows are
         // daemon-wide, and `active` is the armed gate, which can outlast
         // deferred selection after a collision failback, so the note is
         // conditional and only an active unicast family this peer
@@ -1133,10 +1132,10 @@ fn outbound_resync_check(identity: &str, n: &crate::proto::NeighborState) -> Opt
         (
             CheckStatus::Warn,
             format!(
-                "peer {identity} is in update-group recovery fallback (cause {cause}); its resync withdraws every candidate prefix it may have advertised, then re-announces the current table; outbound resync pending: {}. For a limit cause, the daemon warning log names the limiting_peer{}",
+                "peer {identity} is in update-group recovery fallback (cause {cause}); without a sent-route record, its resync withdraws every candidate prefix it may have advertised, then re-announces the current table; outbound resync pending: {}. For a limit cause, the daemon warning log names the limiting_peer{}",
                 if pending { age.as_str() } else { "no" },
                 if held_rtbh {
-                    ". The selection-deferral gate is active in a unicast family this peer negotiated. While selection there is still deferred and this peer's resync is held, only route counts can prove a new RTBH route absent: if this daemon has advertised this peer routes learned from other neighbors in that family, a new non-host RTBH route may not be sent to it until the deferral releases, nor a new host RTBH route when one of those routes is a host route"
+                    ". The selection-deferral gate is active in a unicast family this peer negotiated. While selection there is still deferred and this peer's resync is held, a missing sent-route record leaves only route counts to prove absence: if this daemon has advertised this peer routes learned from other neighbors in that family, a new non-host RTBH route may not be sent to it until the deferral releases, nor a new host RTBH route when one of those routes is a host route. If an export policy change during the hold leaves a full record, a new RTBH host route or an RTBH withdrawal mixed with announcements can wait for the hold and the old-route sweep to finish"
                 } else {
                     ""
                 }
@@ -8378,7 +8377,7 @@ paths = ["x"]
         n.selection_deferral = vec![deferral(1, 1, false), deferral(1, 128, true)];
         let vpn = outbound_resync_check("10.0.0.1", &n).unwrap();
         assert!(!vpn.detail.contains("RTBH"), "{}", vpn.detail);
-        // Each refusal cause in each negotiated unicast family names both
+        // Each refusal cause in each negotiated unicast family names all
         // RTBH cases, conditional on selection still being deferred.
         for cause in ["peer_limit", "daemon_limit", "allocation_failure"] {
             for (afi, family) in [(1, "ipv4_unicast"), (2, "ipv6_unicast")] {
@@ -8394,6 +8393,7 @@ paths = ["x"]
                     "While selection there is still deferred and this peer's resync is held",
                     "a new non-host RTBH route may not be sent to it until the deferral releases",
                     "nor a new host RTBH route when one of those routes is a host route",
+                    "a new RTBH host route or an RTBH withdrawal mixed with announcements",
                 ] {
                     assert!(
                         held.detail.contains(clause),

@@ -68,6 +68,8 @@
 //! `ORACLE_TRACE` prints each operation and wire update. A failure prints a
 //! sequence minimized by one-op deletion.
 //!
+//! This model doesn't move a shared policy while its old-route sweep
+//! retains the sent keys. Only the missing-record exception applies here.
 //! One refusal is accepted behavior, not an open defect, so no `allowed`
 //! tag or `ORACLE_STRICT` setting changes it: the held RTBH remainder
 //! (`accepted_held_rtbh_refusal`). A new exempt row the RIB cannot prove

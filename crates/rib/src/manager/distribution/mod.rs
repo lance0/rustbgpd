@@ -7105,6 +7105,8 @@ impl RibManager {
         // allocation refusal below retires it but does not undo this send.
         // This page already owns its writer permit. Size and prefix-limit
         // refusals are not accepted identities and must not spend proof credit.
+        // With a sibling OLD sweep, preflight already reserved a superset
+        // of these keys. Don't walk CURRENT a second time in that case.
         if held_policy_release_page && !held_proof_reserved && !announce.is_empty() {
             use super::update_groups::admitted_recovery::Key;
             let keys = announce
@@ -16096,7 +16098,17 @@ impl RibManager {
                                 // takes a pass's dirty path.
                                 drain.outcome = Some(Err(failure));
                             } else {
-                                warn!(%peer, reason = failure.as_str(), "outbound update not sent — marking dirty for resync");
+                                // The reservation warning already identified this
+                                // parked writer. Live deltas can keep arriving.
+                                if !matches!(
+                                    failure,
+                                    OutboundCommitFailure::Refused(
+                                        OutboundCommitRefusal::SelectionGate
+                                    )
+                                ) || !self.held_policy_retry_parked(peer)
+                                {
+                                    warn!(%peer, reason = failure.as_str(), "outbound update not sent — marking dirty for resync");
+                                }
                                 self.defer_unsent_outbound_pass(
                                     peer,
                                     member_of,

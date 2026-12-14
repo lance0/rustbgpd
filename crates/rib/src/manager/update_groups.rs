@@ -2832,16 +2832,27 @@ impl RibManager {
         peer: PeerId,
         cause: RecoveryFallbackCause,
     ) {
-        if self.group_recovery_fallback(peer).is_some() {
-            return;
+        if self.start_group_recovery_fallback(peer, cause) {
+            warn!(%peer, cause = cause.as_str(), "update-group recovery lacks complete admitted proof; retaining conservative withdrawal duties");
         }
+    }
+
+    fn start_group_recovery_fallback(
+        &mut self,
+        peer: PeerId,
+        cause: RecoveryFallbackCause,
+    ) -> bool {
+        if self.group_recovery_fallback(peer).is_some() {
+            return false;
+        }
+        self.metrics.record_update_group_recovery_fallback(cause);
         if let Some(session) = self.outbound_session_ids.get(&peer).copied()
             && let Some(record) = self.newest_live_session_mut(peer, session)
         {
             record.group_recovery_fallback = Some(cause);
+            return true;
         }
-        self.metrics.record_update_group_recovery_fallback(cause);
-        warn!(%peer, cause = cause.as_str(), "update-group recovery lacks complete admitted proof; retaining conservative withdrawal duties");
+        false
     }
 
     pub(in crate::manager) fn record_group_recovery_refusal(
@@ -2852,11 +2863,12 @@ impl RibManager {
     ) {
         #[cfg(feature = "bench-internals")]
         super::bench_support::record_group_capture_refusal(error);
-        self.set_group_recovery_fallback(peer, error.cause);
-        warn!(%peer, limiting_peer = ?error.limiting_peer,
-            cause = error.cause.as_str(), attempted_peer_bytes = error.attempted_peer_bytes,
-            attempted_daemon_bytes = error.attempted_daemon_bytes,
-            "admitted-key recovery proof unavailable; using conservative withdrawal fallback");
+        if self.start_group_recovery_fallback(peer, error.cause) {
+            warn!(%peer, limiting_peer = ?error.limiting_peer,
+                cause = error.cause.as_str(), attempted_peer_bytes = error.attempted_peer_bytes,
+                attempted_daemon_bytes = error.attempted_daemon_bytes,
+                "could not reserve admitted keys for update-group recovery");
+        }
         if mark_dirty_on_refusal {
             self.mark_outbound_dirty_inner(peer, false);
         }

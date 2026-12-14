@@ -2294,11 +2294,11 @@ not export the cap gauge gets the counter verdict only. Both warnings retain
 exit status 0.
 
 **A new RTBH route during selection deferral.** While RFC 4724 selection
-deferral is active, API-injected RTBH routes still go out to receivers (see
-[Graceful Restart](configuration.md#graceful-restart-rfc-4724)). A member in
-fallback with a `peer_limit`, `daemon_limit` or `allocation_failure` cause,
-whose resync is held in an IPv4 or IPv6 unicast family it negotiated, has no
-admitted-key proof. The RIB can then send it a new RTBH route in that family
+deferral is active, the RIB normally sends API-injected RTBH routes (see
+[Graceful Restart](configuration.md#graceful-restart-rfc-4724)). If the RIB
+could not keep a sent-route record for a member (`peer_limit`, `daemon_limit`
+or `allocation_failure`) and the member's resync is on hold in a negotiated
+unicast family, the RIB can send it a new RTBH route in that family
 only when counts of what this daemon has advertised to the peer show that the
 peer does not already hold a route at that prefix. It checks two counts. If
 every route advertised to the peer in the family was injected locally, an RTBH
@@ -2311,14 +2311,23 @@ route after this daemon has advertised the peer a host route learned from
 another neighbor in that family. Routes the peer learns over its other BGP
 sessions play no part. In those cases the RIB holds the new RTBH route for that
 peer until selection deferral releases, then sends it with the peer's resync.
-The peer receives the new RTBH route late. Changes to an RTBH route the peer
-already received do not wait for selection to resume. If the writer was full,
+With no record, changes to an RTBH route the peer already received do not
+wait for selection to resume. If the writer was full,
 the RIB retries the latest attributes when the writer drains, even if recovery
 proof was refused after the change. `gr_restart_time` bounds selection
 deferral, not the resync that follows. The
 `peer.<scoped-address>.outbound_resync` doctor warning names these cases while
 the fallback and an active selection deferral in a unicast family the peer
 negotiated coincide.
+
+A third exception applies if you change export policy during the hold and
+the client's sent-route record cannot grow. The RIB keeps that record to
+withdraw routes the new policy denies. A new RTBH host route that needs
+space in the record, or an RTBH withdrawal in the same update as an
+announcement that needs space, can wait until the hold ends and the RIB
+finishes sweeping the old routes. A standalone withdrawal needs no extra
+space. Check `bgp_update_group_recovery_fallback_total` and
+`bgp_outbound_commit_refusals_total{reason="selection_gate"}`.
 
 If a peer reconnects outside an update group during deferral and then joins
 one, the RIB keeps the counts from that session's advertised routes when

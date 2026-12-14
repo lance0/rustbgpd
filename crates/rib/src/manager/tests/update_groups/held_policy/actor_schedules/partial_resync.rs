@@ -287,6 +287,17 @@ fn clean_delta_refusal_parks_until_old_is_fully_swept() {
         m.outbound_peers[&peer].capacity(),
         m.outbound_peers[&peer].max_capacity()
     );
+    // 203.0.113.0/24 sorts after the full page of 10/8 hosts. The sweep
+    // itself owes its withdrawal, not a later whole-table resync.
+    case.fleet.manager.expire_selection_deferral();
+    for _ in 0..POLLS {
+        if !case.fleet.manager.unicast_release_runnable() {
+            break;
+        }
+        case.fleet.manager.advance_unicast_release();
+        case.read();
+    }
+    assert_eq!(case.withdrawals, 1);
     case.finish(false);
 }
 
@@ -333,6 +344,37 @@ fn mixed_refusal_pays_both_duties_once_after_the_sweep() {
     for event in [(false, a), (true, p)] {
         assert_eq!(events.iter().filter(|&&e| e == event).count(), 1);
     }
+}
+
+#[test]
+fn refused_deltas_warn_once_per_parked_writer() {
+    let mut case = Case::new(FAMILY, 0);
+    let peer = case.fleet.members[0];
+    case.fleet
+        .manager
+        .pending_group_admitted
+        .set_test_peer_limit(0);
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let subscriber = CaptureSubscriber {
+        level: tracing::Level::WARN,
+        events: Arc::clone(&events),
+    };
+    {
+        let _scope = subscriber.scoped();
+        tracing::callsite::rebuild_interest_cache();
+        for n in 0..3 {
+            case.change(vec![extra(FAMILY, n)], &[]);
+        }
+    }
+    let events = events.lock().unwrap();
+    let label = peer.to_string();
+    let mut warnings = events.iter().filter(|e| e.0.get("peer") == Some(&label));
+    let warning = warnings.next().unwrap();
+    assert_eq!(warning.0["cause"], "peer_limit");
+    assert!(warning.0.contains_key("attempted_peer_bytes"));
+    assert!(warnings.next().is_none(), "{events:?}");
+    assert!(case.fleet.manager.held_policy_retry_parked(peer));
+    case.finish(false);
 }
 
 #[test]
@@ -412,6 +454,63 @@ fn prefix_limit_recovery_sleeps_with_the_refused_member_then_delivers() {
     assert!(!m.outbound_limit_recovery_runnable());
     assert!(!m.drain_outbound_limit_recovery());
     assert_eq!(m.outbound_limit_recovery_for(peer), [V6.0]);
+    case.finish(false);
+}
+
+#[test]
+fn failback_with_only_the_open_family_left_cannot_seed_unsent_attributes() {
+    use crate::manager::distribution::HeldPolicyPage;
+
+    let mut case = Case::new(FAMILY, 0);
+    let peer = case.fleet.members[0];
+    let mut last = extra(FAMILY, 2 * ROWS - 1);
+    let tail = (last.prefix, 0);
+    last.attributes = AttrSet::new(vec![PathAttribute::Communities(vec![CHANGED])]);
+    case.change(vec![last], &[]);
+    let (up, _rx) = session(peer, 2, &[FAMILY], Some(community_chain(OLD)));
+    let m = &mut case.fleet.manager;
+    m.handle_update(RibUpdate::SetPeerSessionExportPolicy {
+        peer,
+        session_id: 0,
+        export_policy: Some(deny_prefixes_chain(&[case.denied])),
+    });
+    m.handle_update(up);
+    // Only the displaced writer missed IPv6. Make its replay outlast
+    // both IPv4 pages (the old-key sweep and the current table).
+    case.change((0..2 * ROWS).map(|i| extra(FAMILY, i)).collect(), &[]);
+    let m = &mut case.fleet.manager;
+    m.handle_update(eor(FIRST, 11, FAMILY));
+    for _ in 0..POLLS {
+        if !m.unicast_release_runnable() {
+            break;
+        }
+        m.advance_unicast_release();
+    }
+    m.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 2,
+    });
+    for _ in 0..POLLS {
+        if m.held_policy_page(peer, 0).is_none() {
+            break;
+        }
+        m.advance_unicast_release();
+    }
+    assert!(m.held_policy_page(peer, 0).is_none());
+    assert!(matches!(
+        m.held_policy_page(peer, 1),
+        Some(HeldPolicyPage::CurrentUnheld(Some(_)))
+    ));
+    // The admitted key is correct, but the last page still owes the
+    // changed attributes. Isolation must not seed them as already sent.
+    assert!(!m.dirty_peers.contains(&peer));
+    m.handle_update(RibUpdate::PeerSlowState {
+        peer,
+        session_id: 0,
+        slow: true,
+    });
+    assert!(m.grouped_member_of(peer).is_none());
+    assert_eq!(case.wire[0][&tail], [CHANGED]);
     case.finish(false);
 }
 
@@ -499,6 +598,29 @@ fn current_page_refusal_preserves_the_sibling_old_sweep() {
 }
 
 #[test]
+fn refused_mover_parks_before_the_trailing_resync() {
+    let mut case = Case::cohort(FAMILY, 0);
+    let members = &case.fleet.members;
+    let mover = members[0];
+    let m = &mut case.fleet.manager;
+    let source = m.grouped_member_of(mover).unwrap();
+    let destination = m.grouped_member_of(members[1]).unwrap();
+    m.pending_group_admitted.set_test_peer_limit(0);
+    // The trailing resync can hit the same limit and mask an unrecorded
+    // refusal. Check the cohort before that second attempt.
+    let (applied, _) =
+        m.apply_batched_group_transition_for_test(source, destination, &[mover, members[3]]);
+    assert!(applied);
+    assert_eq!(m.grouped_member_of(mover), Some(destination));
+    assert!(m.dirty_peers.contains(&mover));
+    assert_eq!(
+        m.group_recovery_fallback(mover).unwrap().as_str(),
+        "peer_limit"
+    );
+    assert!(m.held_policy_retry_parked(mover));
+}
+
+#[test]
 fn refused_second_cohort_move_preserves_earlier_withdrawals() {
     for held in [FAMILY, V6] {
         for (permit, third) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -512,7 +634,7 @@ fn refused_second_cohort_move_preserves_earlier_withdrawals() {
                 .manager
                 .pending_group_admitted
                 .set_test_peer_limit(0);
-            assert!(case.move_pair(&next).is_empty());
+            assert_eq!(case.move_pair(&next), [] as [PeerId; 0]);
             let receipt = case
                 .fleet
                 .manager
@@ -612,9 +734,9 @@ fn randomized_held_policy_writer_schedules() {
             .pending_group_admitted
             .set_test_peer_limit(0);
         if cohort {
-            assert!(
-                case.move_pair(&deny_prefixes_chain(&[case.denied]))
-                    .is_empty()
+            assert_eq!(
+                case.move_pair(&deny_prefixes_chain(&[case.denied])),
+                [] as [PeerId; 0]
             );
         } else {
             case.retry();
