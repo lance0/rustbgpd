@@ -5991,6 +5991,11 @@ not advertise that MAC itself.
   synchronization can adopt a higher sequence without incrementing it.
   EVPN selection also considers freshness, sticky status, and the remaining
   tie-breaks; a higher sequence alone does not guarantee a path change.
+- **Sticky MAC conflict.** `EVPN sticky MAC conflict` warns when a locally
+  learned MAC and a fresh remote sticky Type 2 overlap in the same VNI,
+  in either order and regardless of IP bindings. Advertisements do not
+  change. The originator logs at most one conflict per second; `suppressed`
+  counts other conflicts since the previous warning.
 
 For the full enablement story, gate ladder, and known limitations,
 see [docs/project/evpn-enablement.md](../project/evpn-enablement.md). For a step-by-step
