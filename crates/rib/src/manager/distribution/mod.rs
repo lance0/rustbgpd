@@ -4471,7 +4471,7 @@ impl RibManager {
 
     // The outbound owner need not be the newest session while a replacement
     // waits for registration. A profile generation is not a new connection.
-    fn first_next_hop_refusal(&mut self, peer: PeerId, family: &str) -> bool {
+    pub(super) fn first_next_hop_refusal(&mut self, peer: PeerId, family: &str) -> bool {
         const { assert!(rustbgpd_wire::CONFIGURED_FAMILIES.len() <= u16::BITS as usize) }
         let Some(record) = self.outbound_session_ids.get(&peer).and_then(|id| {
             self.live_sessions
@@ -4481,10 +4481,13 @@ impl RibManager {
         }) else {
             return true;
         };
-        let slot = rustbgpd_wire::CONFIGURED_FAMILIES
+        let Some(slot) = rustbgpd_wire::CONFIGURED_FAMILIES
             .iter()
             .position(|&(label, _, _)| label == family)
-            .expect("exact export uses configured family labels");
+        else {
+            // An unrecognized label can still warn without a session bit.
+            return true;
+        };
         let bit = 1 << slot;
         let first = record.next_hop_warned & bit == 0;
         record.next_hop_warned |= bit;

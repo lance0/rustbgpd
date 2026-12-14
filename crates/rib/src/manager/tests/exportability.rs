@@ -630,6 +630,9 @@ async fn next_hop_refusal_warns_once_per_session_and_family() {
         }
         manager.handle_update(up);
         assert!(events.lock().unwrap().is_empty());
+        for _ in 0..2 {
+            assert!(manager.first_next_hop_refusal(peer, "unknown_family"));
+        }
         let rejected = |manager: &RibManager| {
             counter_metric_value(
                 &manager.metrics,
