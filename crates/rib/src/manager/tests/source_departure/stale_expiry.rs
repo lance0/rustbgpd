@@ -406,35 +406,147 @@ async fn gr_terminal_purge_pages_with_an_outbound_prefix_limit() {
     assert_paced_fallbacks(&m.metrics, &[]);
 }
 
-/// A registered session keeps the existing GR teardown: its own `PeerDown`
-/// aborts retention synchronously instead of taking the unregistered
-/// peer's detached departure.
-#[tokio::test]
-async fn registered_session_gr_teardown_stays_synchronous() {
-    let (_tx, rx) = mpsc::channel(8);
+#[derive(Clone, Copy, Debug)]
+enum TerminalEnd {
+    BeforeEor,
+    LlgrOnly,
+    PartlyRefreshed,
+    NothingRetained,
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_disconnect_before_eor_pages_before_reconnect() {
+    terminal_disconnect(TerminalEnd::BeforeEor).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_disconnect_with_only_llgr_stale_routes() {
+    terminal_disconnect(TerminalEnd::LlgrOnly).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_disconnect_with_refreshed_and_stale_routes() {
+    terminal_disconnect(TerminalEnd::PartlyRefreshed).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn terminal_disconnect_when_restart_retains_no_family() {
+    terminal_disconnect(TerminalEnd::NothingRetained).await;
+}
+
+async fn terminal_disconnect(end: TerminalEnd) {
+    use super::super::gr_llgr::gr_gauges;
+    let (tx, rx) = mpsc::channel(8);
     let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let peer = peer_v4(SOURCE);
-    register_test_peer(&mut m, peer, 0);
-    seed(&mut m, Shape::Grouped, PAGED_ROWS);
-    m.handle_update(super::super::timer_cutoffs::restart(SOURCE, 0, 2, 60));
-    assert!(m.gr_peers.contains_key(&peer));
-    let (out_tx, _out_rx) = mpsc::channel(16_384);
-    m.handle_update(test_peer_up(peer, 1, out_tx));
+    let mut observer = if matches!(end, TerminalEnd::LlgrOnly) {
+        gr_llgr_source_with_observer(&mut m, PAGED_ROWS)
+    } else {
+        gr_source_with_observer(&mut m, PAGED_ROWS)
+    };
+    let (old, _old_rx) = mpsc::channel(32);
+    m.handle_update(test_peer_up(peer, 1, old));
     assert_eq!(m.current_session_id(peer), Some(1));
-    assert!(
-        m.gr_peers.contains_key(&peer),
-        "retention survives re-establishment"
+    assert!(m.gr_peers.contains_key(&peer));
+    if matches!(end, TerminalEnd::LlgrOnly) {
+        assert_eq!(
+            m.ribs[&peer].retained_family_len(V4, true),
+            PAGED_ROWS as usize
+        );
+        assert!(m.next_llgr_deadline().is_some());
+    }
+    let fresh = matches!(end, TerminalEnd::PartlyRefreshed);
+    if fresh {
+        m.handle_update(refresh_first_row(1));
+        drain_route_chunks(&mut m);
+        assert!(!m.loc_rib.get(&Prefix::V4(prefix(0))).unwrap().is_stale);
+    }
+    assert_eq!(
+        gr_gauges(&m, peer),
+        (1.0, f64::from(PAGED_ROWS - u32::from(fresh)))
     );
-    m.handle_update(RibUpdate::PeerDown {
-        peer,
-        session_id: 1,
-    });
+    assert!(withdrawn_rows(&mut observer, Some(Prefix::V4(prefix(0)))).is_empty());
+
+    Box::pin(check_terminal_departure(m, tx, observer, end)).await;
+}
+
+async fn check_terminal_departure(
+    mut m: RibManager,
+    tx: mpsc::Sender<RibUpdate>,
+    mut observer: mpsc::Receiver<OutboundRouteUpdate>,
+    end: TerminalEnd,
+) {
+    use super::super::gr_llgr::gr_gauges;
+    let peer = peer_v4(SOURCE);
+    let terminal = if matches!(end, TerminalEnd::NothingRetained) {
+        let mut restart = super::super::timer_cutoffs::restart(SOURCE, 1, 120, 360);
+        if let RibUpdate::PeerGracefulRestart { gr_families, .. } = &mut restart {
+            gr_families.clear();
+        }
+        restart
+    } else {
+        RibUpdate::PeerDown {
+            peer,
+            session_id: 1,
+        }
+    };
+    observe_input_work(&mut m);
+    m.handle_update(terminal);
+    let mut peak = INPUT_WORK.replace([0; 2]);
+    assert_eq!(m.current_session_id(peer), None);
+    assert_eq!(gr_gauges(&m, peer), (0.0, 0.0));
+    assert!(m.next_gr_deadline().is_none() && m.next_llgr_deadline().is_none());
+    assert!(!m.ribs.contains_key(&peer));
+    let paged = m.source_departure.is_some();
+
+    // A new session advertising the very same NLRI must follow every
+    // withdrawal, even if it arrives before the first page is delivered.
+    let (writer, mut new) = mpsc::channel(32);
+    tx.try_send(test_peer_up(peer, 2, writer)).unwrap();
+    tx.try_send(refresh_first_row(2)).unwrap();
+    drop(tx);
+    let mut actor = Box::pin(m.run_actor());
+    let mut remaining = expected_rows(PAGED_ROWS);
+    let mut announcements = 0;
+    let mut markers = 0;
+    let m = poll_fn(|cx| {
+        let state = actor.as_mut().poll(cx);
+        for (n, work) in peak.iter_mut().zip(INPUT_WORK.replace([0; 2])) {
+            *n = (*n).max(work);
+        }
+        while let Ok(update) = observer.try_recv().map(delivered) {
+            assert!(update.end_of_rib.is_empty() && update.refresh_markers.is_empty());
+            for &(key, path) in update.unicast_withdrawals() {
+                assert!(remaining.remove(&key), "unexpected withdrawal {key}");
+                assert_eq!(path, 0);
+            }
+            for row in update.announce.iter() {
+                assert!(remaining.is_empty());
+                assert_eq!((row.peer, row.prefix), (peer, Prefix::V4(prefix(0))));
+                assert!(!row.is_stale && !row.is_llgr_stale);
+                announcements += 1;
+            }
+        }
+        while let Ok(update) = new.try_recv().map(delivered) {
+            assert!(remaining.is_empty());
+            assert!(update.announce.is_empty() && update.unicast_withdrawals().next().is_none());
+            markers += update.end_of_rib.len();
+        }
+        state
+    })
+    .await;
+    assert!(remaining.is_empty());
+    assert_eq!((announcements, markers), (1, 1));
+    assert_eq!(m.current_session_id(peer), Some(2));
+    assert_eq!((m.ribs[&peer].len(), m.loc_rib.len()), (1, 1));
+    assert_eq!(gr_gauges(&m, peer), (0.0, 0.0));
     assert!(
-        m.source_departure.is_none(),
-        "a registered session must not use the unregistered peer's departure"
+        paged
+            && peak
+                .iter()
+                .all(|n| (1..=ROUTES_RECEIVED_CHUNK_SIZE).contains(n)),
+        "{end:?}: paged={paged} peak={peak:?}"
     );
-    assert!(m.ribs.is_empty(), "the registered teardown still purges");
-    assert!(!m.gr_peers.contains_key(&peer));
 }
 
 /// A terminal purge too small to page its input still pages the receiver

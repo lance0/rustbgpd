@@ -6128,16 +6128,22 @@ impl RibManager {
             SessionTeardownDisposition::FailOver => {}
             SessionTeardownDisposition::NoRegistration
             | SessionTeardownDisposition::TeardownActive => {
-                if self
-                    .source_departure
-                    .as_ref()
-                    .is_none_or(|job| job.private_only)
-                {
-                    self.prune_exact_export_rejections();
-                }
+                self.prune_after_peer_down();
             }
         }
         self.ensure_all_route_pages_advanced(peer, page_versions);
+    }
+
+    // A departure with pending withdrawals consumes the rejection proofs
+    // before pruning them on its final page.
+    fn prune_after_peer_down(&mut self) {
+        if self
+            .source_departure
+            .as_ref()
+            .is_none_or(|job| job.private_only)
+        {
+            self.prune_exact_export_rejections();
+        }
     }
 
     #[expect(

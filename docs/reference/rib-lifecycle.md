@@ -1198,29 +1198,30 @@ remains fails the registration over to the survivor
 (`handle_peer_down` and `classify_session_teardown` in
 [`peer_lifecycle.rs`](../../crates/rib/src/manager/peer_lifecycle.rs)).
 
-**The teardown turn.** An ordinary non-GR `PeerDown` detaches the source's
-Adj-RIB-In and removes its outbound state and group membership. For a source
-with more than 1,024 physical unicast slots, the actor visits up to 1,024 slots
-per poll, including vacancies. It selects a prefix after visiting its last
-path and distributes that page before selecting the next one. The detached
-prefix index identifies conflicting UPDATEs until delivery completes, then
-retires in pages as well. Ordinary route reads, session changes, and End-of-RIB
-stay ordered behind the departure.
+**The teardown turn.** A `PeerDown` with no surviving session ends any
+GR or LLGR retention immediately, even if the peer reconnected but has not
+sent End-of-RIB. A restart that leaves no family to retain follows the same
+path. The RIB detaches the source's Adj-RIB-In and removes its outbound
+state and group membership. For a source with more than 1,024 physical
+unicast slots, the actor visits up to 1,024 slots per poll, including
+vacancies. It selects a prefix after visiting its last path and distributes
+that page before selecting the next one. The detached prefix index identifies
+conflicting UPDATEs until delivery completes, then retires in pages as well.
+Ordinary route reads, session changes, and End-of-RIB stay ordered behind
+the departure.
 
 Both ordinary teardown and entry into graceful restart detach the receiver's
 private advertised routes, pending regroup baseline, OTC records and exact
 export rejections. If the receiver was the last member of a single-best unicast
 group, the same job frees the shared table, including its OTC records.
 Per-client-best tables and groups staging VPN or EVPN routes still retire in one
-turn, as does output replaced during collision or failover. So does all of this
-output when a reconnected receiver ends without a restart while its retention
-window is still open, or when a graceful-restart end leaves no family to retain.
+turn, as does output replaced during collision or failover.
 
-Detached rows become inaccessible immediately. Ordinary teardown also frees
-export-policy denial history. Graceful restart keeps that history and marks
-eligible input routes stale. Restart timers run during cleanup, but the RIB
-processes expiry, reconnects, End-of-RIB and ordinary route reads only after
-cleanup finishes.
+Detached rows become inaccessible immediately. Terminal teardown also frees
+export-policy denial history. A restart that retains a family keeps that
+history and marks eligible input routes stale. Restart timers run during
+cleanup, but the RIB processes expiry, reconnects, End-of-RIB and ordinary
+route reads only after cleanup finishes.
 
 Small teardowns can finish in the same poll. Across all sessions, the actor
 releases at most 1,024 entries per poll from those tables, including

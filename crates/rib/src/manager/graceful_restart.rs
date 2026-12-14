@@ -394,8 +394,8 @@ impl RibManager {
             if llgr_active { llgr_stale_time } else { 0 },
         );
         if gr_families.is_empty() && llgr_only.is_empty() {
-            self.peer_down_teardown(peer);
-            self.prune_exact_export_rejections();
+            self.peer_down_teardown_inner(peer, true);
+            self.prune_after_peer_down();
             self.settle_selection_sessions();
             return true;
         }
