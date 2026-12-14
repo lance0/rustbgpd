@@ -443,6 +443,15 @@ impl<K> Default for OwedRows<K> {
 }
 
 impl<K: Copy + Ord> OwedRows<K> {
+    /// Give a fresh walk a deterministic sample without moving the log head.
+    #[cfg(test)]
+    pub(super) fn sort_starting_log(&mut self) {
+        for ((&position, entry), (&key, index)) in self.order.iter_mut().zip(&mut self.live) {
+            *entry = key;
+            *index = position;
+        }
+    }
+
     /// The cursor of a receiver that has caught up.
     pub(super) fn head(&self) -> u64 {
         self.head
