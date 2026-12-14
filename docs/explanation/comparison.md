@@ -401,7 +401,7 @@ member individually.
 | Feature | rustbgpd | FRR | BIRD | GoBGP | OpenBGPd |
 |---|:---:|:---:|:---:|:---:|:---:|
 | Live TUI dashboard | Yes | No | No | No | No |
-| Config error diagnostics | Yes | No | No | No | No |
+| Config parse error location[^config-errors] | Source span | Not checked | File, line, column | Not checked | File, line |
 | Docker image | Yes | Yes | Yes | Yes | Yes[^docker-openbgpd] |
 | Fuzz testing | Yes[^fuzz] | Partial[^fuzz] | No | Yes[^fuzz] | No |
 | Interop test suite | Yes[^interop] | Partial[^interop] | No | Yes[^interop] | Partial[^interop] |
@@ -410,6 +410,12 @@ member individually.
 | Dynamic neighbors | Yes | Yes | Yes | Yes | Yes[^dyn-openbgpd] |
 | Looking glass | Yes[^lg] | Third-party[^lg] | Third-party[^lg] | Third-party[^lg] | Yes[^lg] |
 | BFD integration | Yes[^bfd] | Yes | Yes | Yes | No |
+
+[^config-errors]: This row covers parser errors, not every validation failure.
+    rustbgpd also suggests close matches for unknown fields. The locations
+    shown for [BIRD 3.4.1](https://bird.nic.cz/download/bird-3.4.1.tar.gz)
+    and [OpenBGPD 9.3](https://cdn.openbsd.org/pub/OpenBSD/OpenBGPD/openbgpd-9.3.tar.gz)
+    come from `sysdep/unix/main.c` and `src/bgpd/parse.y`, respectively.
 
 [^docker-openbgpd]: The OpenBGPD project builds an OCI image from
     [openbgpd-portable/openbgpd-container](https://github.com/openbgpd-portable/openbgpd-container)

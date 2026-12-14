@@ -455,12 +455,13 @@ fn repeated_regroup_delete_recreate_returns_to_bounded_state() {
 
 fn compare(manager: &mut RibManager, left: PeerId, right: PeerId) -> UpdateGroupPeerComparison {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
-    manager.handle_update(crate::RibUpdate::QueryUpdateGroupComparison {
-        primary: left,
-        comparison: right,
+    manager.handle_update(crate::RibUpdate::QueryNeighborRibSnapshots {
+        peers: vec![left],
+        comparison: Some((left, right)),
+        include_retained: false,
         reply: tx,
     });
-    rx.try_recv().unwrap()
+    rx.try_recv().unwrap().comparison.unwrap()
 }
 
 #[test]

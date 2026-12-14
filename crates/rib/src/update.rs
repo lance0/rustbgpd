@@ -4124,13 +4124,6 @@ pub enum RibUpdate {
         /// Response channel: one retention per peer, in order.
         reply: oneshot::Sender<Vec<PeerRetention>>,
     },
-    /// Query: return aggregate route-policy counters for a specific peer.
-    QueryNeighborPolicyStats {
-        /// The target peer.
-        peer: PeerId,
-        /// Response channel.
-        reply: oneshot::Sender<NeighborPolicyStats>,
-    },
     /// Query a peer's live shared-group label, private-path reason
     /// (`policy_peer_context`, `add_path_send`, `per_client_best`,
     /// `orr_vantage`, `orf_installed`, or recoverable `slow_peer`), or empty
@@ -4175,12 +4168,6 @@ pub enum RibUpdate {
     /// Side-effect-free snapshot used by config impact planning.
     QueryUpdateGroupSnapshot {
         reply: oneshot::Sender<UpdateGroupSnapshot>,
-    },
-    /// Query: compare two live update-group registrations in one actor turn.
-    QueryUpdateGroupComparison {
-        primary: PeerId,
-        comparison: PeerId,
-        reply: oneshot::Sender<UpdateGroupPeerComparison>,
     },
     /// TEST ONLY: a peer's advertised VPN view recomputed from manager
     /// state — the Φ-filtered group table for a VPN-grouped member, the
@@ -5343,13 +5330,11 @@ impl RibUpdate {
             | Self::QueryPeerRetention { .. }
             | Self::QueryPeerRetentions { .. }
             | Self::ConfirmImportRollbackTeardown { .. }
-            | Self::QueryNeighborPolicyStats { .. }
             | Self::QueryPeerUpdateGroup { .. }
             | Self::QueryPeerOutboundState { .. }
             | Self::QueryNeighborRibSnapshots { .. }
             | Self::QueryOutboundConvergence { .. }
             | Self::QueryUpdateGroupSnapshot { .. }
-            | Self::QueryUpdateGroupComparison { .. }
             | Self::QueryFlowSpecRoutes { .. }
             | Self::QueryAdvertisedFlowSpecRoutes { .. }
             | Self::QueryReceivedFlowSpecRoutes { .. }

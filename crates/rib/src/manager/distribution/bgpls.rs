@@ -1,6 +1,6 @@
 use super::{
     AdjRibOut, Afi, BgpMetrics, HashMap, HashSet, Ipv4Addr, LocRib, NeighborPolicyStats,
-    OutboundCommitBatch, PolicyChain, Prefix, RibManager, RouteContext, Safi, bgpls_route_family,
+    OutboundCommitBatch, PolicyChain, RibManager, RouteContext, Safi, bgpls_route_family,
     bgpls_routes_equal, record_export_policy_eval, route_type, should_suppress_ibgp_inner, warn,
 };
 use crate::PeerId;
@@ -105,27 +105,9 @@ impl RibManager {
                 }
                 continue;
             }
-
-            let probe = crate::route::Route {
-                prefix: Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0)),
-                next_hop: best.next_hop,
-                link_local_next_hop: None,
-                next_hop_scope: None,
-                peer: best.peer,
-                attributes: AttrSet::new(vec![]),
-                received_at: crate::route::ReceivedAt::from_instant(best.received_at),
-                origin_type: best.origin_type,
-                peer_router_id: best.peer_router_id,
-                is_stale: false,
-                is_llgr_stale: false,
-                path_id: 0,
-                validation_state: rustbgpd_wire::RpkiValidation::NotFound,
-                aspa_state: rustbgpd_wire::AspaValidation::Unknown,
-                received_as_path: None,
-                aspa_context: crate::route::AspaContextId::DEFAULT,
-            };
             if should_suppress_ibgp_inner(
-                &probe,
+                best.peer,
+                best.origin_type,
                 target_is_ebgp,
                 target_is_rr_client,
                 cluster_id,

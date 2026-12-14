@@ -2837,16 +2837,17 @@ fn family_label(family: (Afi, Safi)) -> String {
 /// non-client-to-non-client reflection case from plain iBGP split
 /// horizon. Explain-only; inputs mirror the suppression check exactly.
 fn rr_suppression_reason(
-    best: &crate::route::Route,
+    source: PeerId,
+    origin_type: crate::route::RouteOrigin,
     target_is_ebgp: bool,
     target_is_rr_client: bool,
     cluster_id: Option<Ipv4Addr>,
     peer_is_rr_client: &HashMap<PeerId, bool>,
 ) -> (&'static str, &'static str) {
     if !target_is_ebgp
-        && !best.is_ebgp()
+        && origin_type != crate::route::RouteOrigin::Ebgp
         && cluster_id.is_some()
-        && !peer_is_rr_client.get(&best.peer).copied().unwrap_or(false)
+        && !peer_is_rr_client.get(&source).copied().unwrap_or(false)
         && !target_is_rr_client
     {
         (

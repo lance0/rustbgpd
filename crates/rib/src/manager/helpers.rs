@@ -390,7 +390,8 @@ pub(super) fn afi_safi_label(afi: Afi, safi: Safi) -> &'static str {
 ///
 /// Standard iBGP split-horizon (no RR): suppress all iBGP-learned routes to iBGP peers.
 pub(super) fn should_suppress_ibgp_inner(
-    route: &crate::route::Route,
+    source: PeerId,
+    origin_type: crate::route::RouteOrigin,
     target_is_ebgp: bool,
     target_is_rr_client: bool,
     cluster_id: Option<Ipv4Addr>,
@@ -401,14 +402,14 @@ pub(super) fn should_suppress_ibgp_inner(
         return false;
     }
     // eBGP-learned and Local routes always pass to iBGP peers
-    if route.origin_type != crate::route::RouteOrigin::Ibgp {
+    if origin_type != crate::route::RouteOrigin::Ibgp {
         return false;
     }
     // At this point: route is iBGP-learned, target is iBGP
     match cluster_id {
         Some(_) => {
             // RR mode: check if source was a client
-            let source_is_client = peer_is_rr_client.get(&route.peer).copied().unwrap_or(false);
+            let source_is_client = peer_is_rr_client.get(&source).copied().unwrap_or(false);
             if source_is_client {
                 // Client route → reflect to all (clients + non-clients)
                 false

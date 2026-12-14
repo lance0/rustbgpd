@@ -46,10 +46,36 @@ INPUTS = (
     contract.SYSTEMD_UNIT,
     contract.SYSTEMD_TEMPLATE,
     contract.SYSTEMD_CONTAINER_UNIT,
+    *(f"examples/systemd/{name}" for name in contract.DROP_INS),
     contract.COMPOSE_FILE,
     contract.LICENSE_MAP,
 )
 MUTATIONS = (
+    (
+        "packaging/nfpm.yaml",
+        "contents:\n",
+        "contents:\n  - src: examples/systemd/rustbgpd-unnumbered.conf\n"
+        "    dst: /etc/systemd/system/rustbgpd.service.d/rustbgpd-unnumbered.conf\n",
+        "native drop-in must ship only as an example",
+    ),
+    (
+        WORKFLOW,
+        "libc6 (>= 2.31)",
+        "libc6 (>= 2.28)",
+        "real native package assertions",
+    ),
+    (
+        WORKFLOW,
+        'rpm -qpR "$rpm"',
+        'echo rpm -qpR "$rpm"',
+        "real native package assertions",
+    ),
+    (
+        WORKFLOW,
+        "usr/share/doc/rustbgpd/examples/rustbgpd-unnumbered.conf",
+        "usr/share/doc/rustbgpd/examples/other.conf",
+        "real native package assertions",
+    ),
     (
         "scripts/build-packages.sh",
         "for unit in rustbgpd.service 'rustbgpd@.service'; do",

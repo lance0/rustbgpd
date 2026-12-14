@@ -23,6 +23,8 @@ on:
       - examples/systemd/rustbgpd.service
       - examples/systemd/rustbgpd@.service
       - examples/systemd/rustbgpd-container.service
+      - examples/systemd/rustbgpd-dataplane.conf
+      - examples/systemd/rustbgpd-unnumbered.conf
       - examples/prometheus/rustbgpd-alerts.yml
       - examples/prometheus/rustbgpd-alerts_test.yml
       - tests/birdwatcher_adapter_smoke.rs
@@ -62,6 +64,8 @@ on:
       - examples/systemd/rustbgpd.service
       - examples/systemd/rustbgpd@.service
       - examples/systemd/rustbgpd-container.service
+      - examples/systemd/rustbgpd-dataplane.conf
+      - examples/systemd/rustbgpd-unnumbered.conf
       - examples/prometheus/rustbgpd-alerts.yml
       - examples/prometheus/rustbgpd-alerts_test.yml
       - tests/birdwatcher_adapter_smoke.rs
@@ -119,7 +123,7 @@ jobs:
       - name: Build real deb and RPM packages
         run: |
           set -euo pipefail
-          .github/scripts/apt-install.sh --command cpio --command rpm2cpio cpio rpm2cpio
+          .github/scripts/apt-install.sh --command cpio --command rpm --command rpm2cpio cpio rpm rpm2cpio
           curl -sSfL -o /tmp/nfpm.tgz \
             --connect-timeout 10 --max-time 120 \
             --retry 5 --retry-all-errors --retry-delay 5 --retry-max-time 180 \
@@ -142,6 +146,8 @@ jobs:
           deb="$(find dist -maxdepth 1 -name '*.deb' -print -quit)"
           rpm="$(find dist -maxdepth 1 -name '*.rpm' -print -quit)"
           test -n "$deb" && test -n "$rpm"
+          dpkg-deb -f "$deb" Depends | grep -Fx 'libc6 (>= 2.31)'
+          rpm -qpR "$rpm" | grep -Fx 'glibc >= 2.31'
           mkdir -p extracted/deb extracted/rpm
           dpkg-deb -x "$deb" extracted/deb
           rpm="$(realpath "$rpm")"
@@ -158,6 +164,8 @@ jobs:
                         usr/share/man/man1/rbgp.1.gz \
                         usr/share/man/man8/rustbgpd.8.gz \
                         usr/share/doc/rustbgpd/LICENSES.md \
+                        usr/share/doc/rustbgpd/examples/rustbgpd-dataplane.conf \
+                        usr/share/doc/rustbgpd/examples/rustbgpd-unnumbered.conf \
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-overview.json \
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-evpn.json \
                         usr/share/doc/rustbgpd/monitoring/rustbgpd-alerts.yml \

@@ -6,7 +6,9 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::time::SystemTime;
 
-use rustbgpd_wire::{Afi, AsPath, EvpnRouteKey, Origin, PathAttribute, Prefix};
+use rustbgpd_wire::{Afi, AsPath, EvpnRouteKey, Prefix};
+#[cfg(test)]
+use rustbgpd_wire::{Origin, PathAttribute};
 // FxHash (rustc-hash) on the route-bearing maps — see `adj_rib_in` for the
 // rationale (internal keys, faster hasher on the convergence hot path).
 // Aliased to the std name so the storage types read unchanged.
@@ -1952,28 +1954,24 @@ fn bgpls_tiebreak(a: &BgpLsRibRoute, b: &BgpLsRibRoute) -> Ordering {
     if cmp != Ordering::Equal {
         return cmp;
     }
+    let (sa, sb) = (a.attributes.summary(), b.attributes.summary());
 
-    let cmp = b
-        .local_pref_attr()
-        .unwrap_or(100)
-        .cmp(&a.local_pref_attr().unwrap_or(100));
+    let cmp = sb.local_pref.cmp(&sa.local_pref);
     if cmp != Ordering::Equal {
         return cmp;
     }
 
-    let a_len = a.as_path().map_or(0, AsPath::len);
-    let b_len = b.as_path().map_or(0, AsPath::len);
-    let cmp = a_len.cmp(&b_len);
+    let cmp = sa.as_path_len.cmp(&sb.as_path_len);
     if cmp != Ordering::Equal {
         return cmp;
     }
 
-    let cmp = bgpls_origin(a).cmp(&bgpls_origin(b));
+    let cmp = sa.origin.cmp(&sb.origin);
     if cmp != Ordering::Equal {
         return cmp;
     }
 
-    let cmp = a.med_attr().unwrap_or(0).cmp(&b.med_attr().unwrap_or(0));
+    let cmp = sa.med.cmp(&sb.med);
     if cmp != Ordering::Equal {
         return cmp;
     }
@@ -1984,13 +1982,13 @@ fn bgpls_tiebreak(a: &BgpLsRibRoute, b: &BgpLsRibRoute) -> Ordering {
     }
 
     if let Some((cmp, _)) = compare_bgp_identifier(
-        (a.origin_type, bgpls_originator_id(a), a.peer_router_id),
-        (b.origin_type, bgpls_originator_id(b), b.peer_router_id),
+        (a.origin_type, sa.originator_id, a.peer_router_id),
+        (b.origin_type, sb.originator_id, b.peer_router_id),
     ) {
         return cmp;
     }
 
-    let cmp = bgpls_cluster_list_len(a).cmp(&bgpls_cluster_list_len(b));
+    let cmp = sa.cluster_list_len.cmp(&sb.cluster_list_len);
     if cmp != Ordering::Equal {
         return cmp;
     }
@@ -2001,35 +1999,6 @@ fn bgpls_tiebreak(a: &BgpLsRibRoute, b: &BgpLsRibRoute) -> Ordering {
 fn bgpls_stale_rank(route: &BgpLsRibRoute) -> u8 {
     crate::best_path::stale_tier(route.is_stale, route.is_llgr_stale, || {
         route.attributes.summary().llgr_stale
-    })
-}
-
-fn bgpls_origin(route: &BgpLsRibRoute) -> Origin {
-    route
-        .attributes
-        .iter()
-        .find_map(|attr| match attr {
-            PathAttribute::Origin(value) => Some(*value),
-            _ => None,
-        })
-        .unwrap_or(Origin::Incomplete)
-}
-
-fn bgpls_cluster_list_len(route: &BgpLsRibRoute) -> usize {
-    route
-        .attributes
-        .iter()
-        .find_map(|attr| match attr {
-            PathAttribute::ClusterList(ids) => Some(ids.len()),
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
-fn bgpls_originator_id(route: &BgpLsRibRoute) -> Option<std::net::Ipv4Addr> {
-    route.attributes.iter().find_map(|attr| match attr {
-        PathAttribute::OriginatorId(id) => Some(*id),
-        _ => None,
     })
 }
 
@@ -2467,28 +2436,24 @@ fn rtc_tiebreak(a: &RtcRibRoute, b: &RtcRibRoute) -> Ordering {
     if cmp != Ordering::Equal {
         return cmp;
     }
+    let (sa, sb) = (a.attributes.summary(), b.attributes.summary());
 
-    let cmp = b
-        .local_pref_attr()
-        .unwrap_or(100)
-        .cmp(&a.local_pref_attr().unwrap_or(100));
+    let cmp = sb.local_pref.cmp(&sa.local_pref);
     if cmp != Ordering::Equal {
         return cmp;
     }
 
-    let a_len = a.as_path().map_or(0, AsPath::len);
-    let b_len = b.as_path().map_or(0, AsPath::len);
-    let cmp = a_len.cmp(&b_len);
+    let cmp = sa.as_path_len.cmp(&sb.as_path_len);
     if cmp != Ordering::Equal {
         return cmp;
     }
 
-    let cmp = rtc_origin(a).cmp(&rtc_origin(b));
+    let cmp = sa.origin.cmp(&sb.origin);
     if cmp != Ordering::Equal {
         return cmp;
     }
 
-    let cmp = a.med_attr().unwrap_or(0).cmp(&b.med_attr().unwrap_or(0));
+    let cmp = sa.med.cmp(&sb.med);
     if cmp != Ordering::Equal {
         return cmp;
     }
@@ -2499,13 +2464,13 @@ fn rtc_tiebreak(a: &RtcRibRoute, b: &RtcRibRoute) -> Ordering {
     }
 
     if let Some((cmp, _)) = compare_bgp_identifier(
-        (a.origin_type, rtc_originator_id(a), a.peer_router_id),
-        (b.origin_type, rtc_originator_id(b), b.peer_router_id),
+        (a.origin_type, sa.originator_id, a.peer_router_id),
+        (b.origin_type, sb.originator_id, b.peer_router_id),
     ) {
         return cmp;
     }
 
-    let cmp = rtc_cluster_list_len(a).cmp(&rtc_cluster_list_len(b));
+    let cmp = sa.cluster_list_len.cmp(&sb.cluster_list_len);
     if cmp != Ordering::Equal {
         return cmp;
     }
@@ -2516,35 +2481,6 @@ fn rtc_tiebreak(a: &RtcRibRoute, b: &RtcRibRoute) -> Ordering {
 fn rtc_stale_rank(route: &RtcRibRoute) -> u8 {
     crate::best_path::stale_tier(route.is_stale, route.is_llgr_stale, || {
         route.attributes.summary().llgr_stale
-    })
-}
-
-fn rtc_origin(route: &RtcRibRoute) -> Origin {
-    route
-        .attributes
-        .iter()
-        .find_map(|attr| match attr {
-            PathAttribute::Origin(value) => Some(*value),
-            _ => None,
-        })
-        .unwrap_or(Origin::Incomplete)
-}
-
-fn rtc_cluster_list_len(route: &RtcRibRoute) -> usize {
-    route
-        .attributes
-        .iter()
-        .find_map(|attr| match attr {
-            PathAttribute::ClusterList(ids) => Some(ids.len()),
-            _ => None,
-        })
-        .unwrap_or(0)
-}
-
-fn rtc_originator_id(route: &RtcRibRoute) -> Option<std::net::Ipv4Addr> {
-    route.attributes.iter().find_map(|attr| match attr {
-        PathAttribute::OriginatorId(id) => Some(*id),
-        _ => None,
     })
 }
 

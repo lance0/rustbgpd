@@ -316,8 +316,8 @@ impl RibManager {
     /// Selection semantics match `stage_flowspec_rules`: for each key, if the
     /// `LocRib` has a best route, decide whether to advertise it to this peer
     /// based on RFC 4456 iBGP split-horizon and export policy. Reflection
-    /// uses the same `should_suppress_ibgp_inner` helper with a synthetic
-    /// placeholder `Route` carrying the EVPN route's peer metadata.
+    /// uses the same `should_suppress_ibgp_inner` helper with the EVPN
+    /// route's peer and origin type.
     ///
     /// Policy sees the actual IP prefix for Type 5 and `None` for Types 1–4;
     /// RT / community matching uses the existing `RouteContext` fields.
@@ -616,28 +616,11 @@ impl RibManager {
                 || "destination differs from route source".to_string(),
             );
 
-            // Split-horizon / RR suppression check via a synthetic Route that
-            // carries only the fields should_suppress_ibgp_inner reads.
-            let probe = crate::route::Route {
-                prefix: Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0)),
-                next_hop: best.next_hop,
-                link_local_next_hop: None,
-                next_hop_scope: None,
-                peer: best.peer,
-                attributes: AttrSet::new(vec![]),
-                received_at: crate::route::ReceivedAt::from_instant(best.received_at),
-                origin_type: best.origin_type,
-                peer_router_id: best.peer_router_id,
-                is_stale: false,
-                is_llgr_stale: false,
-                path_id: 0,
-                validation_state: rustbgpd_wire::RpkiValidation::NotFound,
-                aspa_state: rustbgpd_wire::AspaValidation::Unknown,
-                received_as_path: None,
-                aspa_context: crate::route::AspaContextId::DEFAULT,
-            };
+            // Split-horizon / RR suppression reads only the route's source
+            // and origin type.
             if should_suppress_ibgp_inner(
-                &probe,
+                best.peer,
+                best.origin_type,
                 target_is_ebgp,
                 target_is_rr_client,
                 cluster_id,

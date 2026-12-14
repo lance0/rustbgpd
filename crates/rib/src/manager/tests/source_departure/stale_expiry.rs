@@ -380,10 +380,10 @@ async fn retained_source_purge_pages_input_and_withdraws_every_row() {
 }
 
 /// A GR peer's terminal purge with no live registration is an ordinary
-/// departure. The refusal that keeps its input synchronous must be counted
-/// as that refusal, not as an ineligible shape.
+/// departure: with an outbound prefix limit configured its input still pages,
+/// and nothing counts as a fallback.
 #[tokio::test]
-async fn gr_terminal_purge_counts_the_refusal_that_keeps_it_synchronous() {
+async fn gr_terminal_purge_pages_with_an_outbound_prefix_limit() {
     use super::super::outbound_prefix_limits::{apply, limit_config, prepare};
     let (_tx, rx) = mpsc::channel(8);
     let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
@@ -398,10 +398,12 @@ async fn gr_terminal_purge_counts_the_refusal_that_keeps_it_synchronous() {
     )
     .unwrap();
     apply(&mut m, 1, true).unwrap();
+    observe_input_work(&mut m);
     m.handle_update(down(SOURCE));
+    assert_eq!(INPUT_WORK.get(), [0; 2], "the purge must select in pages");
     drain_source_departure(&mut m);
     assert!(m.ribs.is_empty(), "the retained purge is terminal");
-    assert_paced_fallbacks(&m.metrics, &[("source_departure", "prefix_limit", 1.0)]);
+    assert_paced_fallbacks(&m.metrics, &[]);
 }
 
 /// A registered session keeps the existing GR teardown: its own `PeerDown`

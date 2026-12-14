@@ -279,7 +279,8 @@ fn orr_candidates<'a>(
         }
         // iBGP split-horizon / RFC 4456 reflection
         !should_suppress_ibgp_inner(
-            route,
+            route.peer,
+            route.origin_type,
             target_is_ebgp,
             target_is_rr_client,
             cluster_id,
@@ -471,7 +472,8 @@ fn orr_candidates_with_checkpoint<'a>(
         checkpoint();
         if Some(route.peer) == target_peer
             || should_suppress_ibgp_inner(
-                route,
+                route.peer,
+                route.origin_type,
                 target_is_ebgp,
                 target_is_rr_client,
                 cluster_id,
@@ -1248,7 +1250,8 @@ impl RibManager {
         );
 
         if should_suppress_ibgp_inner(
-            best,
+            best.peer,
+            best.origin_type,
             target_is_ebgp,
             target_is_rr_client,
             cluster_id,
@@ -1256,7 +1259,8 @@ impl RibManager {
         ) {
             explain.decision = ExplainDecision::Deny;
             let (code, message) = super::rr_suppression_reason(
-                best,
+                best.peer,
+                best.origin_type,
                 target_is_ebgp,
                 target_is_rr_client,
                 cluster_id,
@@ -2946,7 +2950,8 @@ impl RibManager {
 
         // iBGP split-horizon / RFC 4456 reflection rules
         if should_suppress_ibgp_inner(
-            best,
+            best.peer,
+            best.origin_type,
             target_is_ebgp,
             target_is_rr_client,
             cluster_id,
@@ -2954,7 +2959,8 @@ impl RibManager {
         ) {
             if let Some(trace) = target.trace() {
                 let (code, detail) = rr_suppression_reason(
-                    best,
+                    best.peer,
+                    best.origin_type,
                     target_is_ebgp,
                     target_is_rr_client,
                     cluster_id,
