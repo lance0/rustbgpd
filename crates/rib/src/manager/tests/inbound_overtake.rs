@@ -1,6 +1,8 @@
 //! The overtake lane of the primary intake: a small unicast UPDATE passes
-//! other sessions' queued bring-up, teardown and route messages, and every
-//! other queue keeps strict FIFO. Driven through the real actor loop.
+//! other sessions' queued bring-up, teardown and route messages, or their
+//! unicast refresh requests on large tables. Driven through the real actor loop.
+
+mod refresh;
 
 use std::sync::Mutex;
 
@@ -465,8 +467,8 @@ async fn a_wide_or_non_unicast_update_keeps_fifo() {
     .await;
 }
 
-/// Every kind off the passable allowlist closes the lane for what is behind
-/// it: End-of-RIB, route refresh, a policy change, an injection and a query.
+/// On a small table these all close the lane: End-of-RIB, route refresh,
+/// a policy change, an injection and a query.
 #[tokio::test(start_paused = true)]
 async fn a_message_off_the_allowlist_closes_the_lane() {
     type Barrier = Box<dyn Fn() -> RibUpdate>;

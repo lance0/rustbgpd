@@ -5907,6 +5907,16 @@ impl RibManager {
         let Some((candidate, shape)) = self.parked.candidate() else {
             return keep;
         };
+        // Only the ordinary alternating seams can pass a refresh. On a
+        // departure seam the head may be fenced until the last page, and
+        // the next UPDATE could pass it again. Recheck size at admission:
+        // a parked candidate may have waited while the table shrank.
+        if self.parked.crosses_refresh()
+            && (seam == RibInboundOvertakeSeam::Departure
+                || self.loc_rib.len() < INITIAL_DUMP_DEFER_MIN_ROUTES)
+        {
+            return keep;
+        }
         if !matches!(
             self.primary_intake_for(&intake::Input::parked(candidate, shape)),
             first_group_order::Intake::Apply

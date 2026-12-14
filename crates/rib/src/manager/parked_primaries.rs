@@ -19,6 +19,9 @@
 //!   is a barrier, and a new kind is a barrier until it is listed. Context
 //!   of a live session is a barrier too: it changes what later exports see
 //!   without resyncing earlier ones, or resends a table;
+//! - on a large table the message may instead pass queued unicast refresh
+//!   requests and independent routes, but not session changes as well. The
+//!   original request and its coalescing flag stay parked until dispatch;
 //! - none of its prefixes appears in a route message ahead, so cross-source
 //!   order on a shared prefix holds;
 //! - no `PeerUp` or `PeerDown` ahead belongs to a session whose Adj-RIB-In
@@ -105,6 +108,7 @@ enum Parked<'a> {
     Reset(PeerId),
     /// Session context, naming the session it belongs to.
     Context(PeerId, u64),
+    Refresh(PeerId),
     /// Everything else: nothing behind it may pass.
     Barrier,
 }
@@ -121,6 +125,12 @@ fn classify(update: &RibUpdate, shape: RouteInput) -> Parked<'_> {
     }
     match op {
         RibUpdate::PeerUp { peer, .. } | RibUpdate::PeerDown { peer, .. } => Parked::Reset(*peer),
+        RibUpdate::RouteRefreshRequest {
+            peer,
+            afi: rustbgpd_wire::Afi::Ipv4 | rustbgpd_wire::Afi::Ipv6,
+            safi: rustbgpd_wire::Safi::Unicast,
+            ..
+        } => Parked::Refresh(*peer),
         RibUpdate::PeerFamilySendable {
             peer, session_id, ..
         }
@@ -216,6 +226,10 @@ struct Ahead {
     sessions: FastMap<PeerId, usize>,
     /// Counted `PeerUp` and `PeerDown` messages, by session.
     resets: FastMap<PeerId, usize>,
+    /// Refreshes can mix with independent route input, not with the
+    /// bring-up/teardown lane. Both still count against their own session.
+    refreshes: usize,
+    session_changes: usize,
     /// Counted messages off the allowlist, and oversized route messages.
     barriers: usize,
     /// Rows of counted route messages.
@@ -258,13 +272,19 @@ impl Ahead {
                 *self.sessions.entry(peer).or_default() += 1;
                 self.parked_rows += announced.len() + withdrawn.len();
             }
+            Parked::Refresh(peer) => {
+                self.refreshes += 1;
+                *self.sessions.entry(peer).or_default() += 1;
+            }
             Parked::Reset(peer) => {
+                self.session_changes += 1;
                 *self.sessions.entry(peer).or_default() += 1;
                 *self.resets.entry(peer).or_default() += 1;
             }
             Parked::Context(peer, session)
                 if !live(peer, session) && !self.resets.contains_key(&peer) =>
             {
+                self.session_changes += 1;
                 *self.sessions.entry(peer).or_default() += 1;
             }
             Parked::Context(..) | Parked::Barrier => {
@@ -286,11 +306,19 @@ impl Ahead {
                 forget(&mut self.sessions, &peer);
                 self.parked_rows -= announced.len() + withdrawn.len();
             }
+            Parked::Refresh(peer) => {
+                self.refreshes -= 1;
+                forget(&mut self.sessions, &peer);
+            }
             Parked::Reset(peer) => {
+                self.session_changes -= 1;
                 forget(&mut self.sessions, &peer);
                 forget(&mut self.resets, &peer);
             }
-            Parked::Context(peer, _) => forget(&mut self.sessions, &peer),
+            Parked::Context(peer, _) => {
+                self.session_changes -= 1;
+                forget(&mut self.sessions, &peer);
+            }
             Parked::Barrier => {}
         }
     }
@@ -379,11 +407,11 @@ impl Ahead {
 
 #[cfg(test)]
 thread_local! {
-    /// Entries [`ParkedPrimaries::count_parked`] has visited on this thread.
+    /// Entries visited for counts or prefix indexing on this thread.
     static COUNT_VISITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Entries counted on this thread since the last call.
+/// Entries visited on this thread since the last call.
 #[cfg(test)]
 pub(super) fn take_count_visits() -> usize {
     COUNT_VISITS.replace(0)
@@ -440,6 +468,10 @@ impl Default for ParkedPrimaries {
 impl ParkedPrimaries {
     pub(super) fn len(&self) -> usize {
         self.entries.len()
+    }
+
+    pub(super) fn crosses_refresh(&self) -> bool {
+        self.ahead.refreshes != 0
     }
 
     /// Whether the head must be admitted before another message passes it.
@@ -582,6 +614,13 @@ impl ParkedPrimaries {
         self.count_parked(1, live);
         let ahead = self.entries.len() - 1;
         for entry in self.entries.iter_mut().take(ahead) {
+            // A long run of refreshes needs no prefix checks. Once the
+            // index covers every parked row, later candidates reuse it.
+            if self.ahead.hashed_rows == self.ahead.parked_rows {
+                break;
+            }
+            #[cfg(test)]
+            COUNT_VISITS.set(COUNT_VISITS.get() + 1);
             if entry.indexed != Indexed::Counted {
                 continue;
             }
@@ -642,6 +681,11 @@ impl ParkedPrimaries {
         {
             return 0;
         }
+        // A previously admitted owner can return a head while a candidate
+        // waits. Restore the head's counts before checking which lane applies.
+        if self.candidate.is_some() {
+            self.count_parked(1, live);
+        }
         let (mut messages, mut work) = (0, 0);
         while self.candidate.is_none()
             && messages < INSPECT_MESSAGES_PER_SEAM
@@ -657,7 +701,10 @@ impl ParkedPrimaries {
                 break;
             }
             self.count_parked(0, live);
-            if self.ahead.barriers > 0 || self.ahead.parked_rows >= PARK_ROW_LIMIT {
+            if self.ahead.barriers > 0
+                || (self.crosses_refresh() && self.ahead.session_changes != 0)
+                || self.ahead.parked_rows >= PARK_ROW_LIMIT
+            {
                 break;
             }
             let Ok(update) = rx.try_recv() else {
