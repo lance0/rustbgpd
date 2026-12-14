@@ -1610,6 +1610,7 @@ fn clean_group_cached_failure_materializes_prior_and_emits_owed_withdrawal() {
         .recompute(route.prefix, std::iter::once(&route));
     let deltas = manager
         .stage_update_groups(&prefixes, &prefixes, &mut memo, None)
+        .0
         .remove(&7)
         .unwrap()
         .deltas;
@@ -1711,6 +1712,7 @@ fn clean_plain_shared_withdrawal_skips_prior_materialization() {
             &mut crate::manager::distribution::ExportMemo::default(),
             None,
         )
+        .0
         .remove(&gid)
         .unwrap();
     assert_eq!(stage.shared_withdraw.as_slice(), &[key]);
@@ -1831,6 +1833,7 @@ fn shared_withdrawal_filter_is_member_local() {
             &mut crate::manager::distribution::ExportMemo::default(),
             None,
         )
+        .0
         .remove(&gid)
         .unwrap();
     let staged = stage.shared_withdraw.as_ref().clone();
@@ -1919,6 +1922,7 @@ fn shared_withdrawal_keeps_an_exact_rejection_suffix() {
             &mut crate::manager::distribution::ExportMemo::default(),
             None,
         )
+        .0
         .remove(&gid)
         .unwrap();
     assert_eq!(stage.shared_withdraw.as_slice(), &[keys[0]]);

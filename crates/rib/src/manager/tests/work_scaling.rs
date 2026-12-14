@@ -184,6 +184,65 @@ fn routes_from(from: PeerId, session_id: u64, source: usize, count: usize) -> Ri
     update
 }
 
+#[test]
+fn per_client_best_widens_the_pass_once_even_when_only_a_lane_changes() {
+    const ROWS: usize = 16;
+    for clients in [8, 32] {
+        let (_tx, mut manager) = manager();
+        let mut receivers = (0..clients)
+            .map(|index| {
+                let (tx, rx) = mpsc::channel(4);
+                let mut up = test_peer_up(member(index), 1, tx);
+                if let RibUpdate::PeerUp {
+                    per_client_best,
+                    is_ebgp,
+                    ..
+                } = &mut up
+                {
+                    *per_client_best = true;
+                    *is_ebgp = true;
+                }
+                manager.handle_update(up);
+                assert!(manager.grouped_member_of(member(index)).is_some());
+                rx
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(drain(&mut receivers), (0, 0));
+        let mut counts = Vec::new();
+        // A member wins, so only its siblings receive the first pass.
+        // A worse candidate then changes just the winner's alternate.
+        for (source, session, pref) in [(member(0), 1, 200), (external(), 0, 100)] {
+            let mut update = routes_from(source, session, 1, ROWS);
+            if let RibUpdate::RoutesReceived { announced, .. } = &mut update {
+                for route in announced {
+                    crate::attr_set::AttrSet::edit(&mut route.attributes, |attrs| {
+                        attrs.retain(|a| !matches!(a, rustbgpd_wire::PathAttribute::LocalPref(_)));
+                        attrs.push(rustbgpd_wire::PathAttribute::LocalPref(pref));
+                    });
+                }
+            }
+            let (work, ownership) = super::grouped_move_work::measured(|| {
+                checkpoints_in(|| {
+                    manager.handle_update(update);
+                    drain_route_chunks(&mut manager);
+                })
+            });
+            assert_eq!(ownership.total("owned member prefixes"), 0);
+            for (index, receiver) in receivers.iter_mut().enumerate() {
+                let sent = drain(std::slice::from_mut(receiver));
+                let eligible = if source == member(0) {
+                    index != 0
+                } else {
+                    index == 0
+                };
+                assert_eq!(sent, (if eligible { ROWS } else { 0 }, 0));
+            }
+            counts.push(work.get("widened_pass").copied().unwrap_or_default());
+        }
+        assert_eq!(counts, [2 * ROWS, ROWS], "{clients} clients");
+    }
+}
+
 /// Announced and withdrawn route counts across `receivers`.
 fn drain(receivers: &mut [mpsc::Receiver<OutboundRouteUpdate>]) -> (usize, usize) {
     let (mut announced, mut withdrawn) = (0, 0);

@@ -5610,7 +5610,7 @@ fn plain_best_source_flip_keeps_old_source_on_shared_encoding() {
     );
     unseed(&mut manager, OTHER1, p);
     let changed = manager.recompute_best(&HashSet::from([p]));
-    let stages = manager.stage_update_groups(
+    let (stages, _) = manager.stage_update_groups(
         &changed,
         &HashSet::from([p]),
         &mut super::super::distribution::ExportMemo::default(),
@@ -5737,7 +5737,7 @@ fn pcb_widened_pass_with_unchanged_winner_and_lane_is_noop() {
     // lane; the prefix arrives via `all_affected` alone.
     unseed(&mut m, OTHER3, p);
     let mut memo = super::super::distribution::ExportMemo::default();
-    let staged = m.stage_update_groups(&HashSet::new(), &HashSet::from([p]), &mut memo, None);
+    let (staged, _) = m.stage_update_groups(&HashSet::new(), &HashSet::from([p]), &mut memo, None);
     let out = staged.get(&PCB_GID).expect("per-client-best group staged");
     assert!(out.deltas.is_empty(), "unchanged winner stays suppressed");
     assert!(
@@ -5762,12 +5762,12 @@ fn plain_group_staging_keeps_best_changed_exactly() {
     let _ = m.recompute_best(&HashSet::from([p, q]));
     m.group_ribs.insert(PLAIN_GID, empty_group());
     let mut memo = super::super::distribution::ExportMemo::default();
-    let staged = m.stage_update_groups(&HashSet::new(), &HashSet::from([p]), &mut memo, None);
+    let (staged, _) = m.stage_update_groups(&HashSet::new(), &HashSet::from([p]), &mut memo, None);
     assert!(
         staged.is_empty(),
         "an all-affected-only pass stages no plain group"
     );
-    let staged =
+    let (staged, _) =
         m.stage_update_groups(&HashSet::from([p]), &HashSet::from([p, q]), &mut memo, None);
     let out = staged
         .get(&PLAIN_GID)
@@ -8447,7 +8447,7 @@ fn group_staging_looks_up_prior_row_once_per_staged_prefix_across_groups() {
             let changed = m.recompute_best(&scope);
             let mut memo = super::super::distribution::ExportMemo::default();
             let (before_lookups, before_staged) = work_counts();
-            let outputs = m.stage_update_groups(&changed, &scope, &mut memo, None);
+            let (outputs, _) = m.stage_update_groups(&changed, &scope, &mut memo, None);
             let (after_lookups, after_staged) = work_counts();
             let (lookups, staged) = (after_lookups - before_lookups, after_staged - before_staged);
             assert_eq!(
@@ -8531,7 +8531,7 @@ fn group_staging_single_lookup_clears_nonzero_path_id_residue() {
         let scope = HashSet::from([p]);
         let changed = manager.recompute_best(&scope);
         let mut memo = super::super::distribution::ExportMemo::default();
-        let staged = manager.stage_update_groups(&changed, &scope, &mut memo, None);
+        let (staged, _) = manager.stage_update_groups(&changed, &scope, &mut memo, None);
         let out = &staged[&gid];
         assert!(
             out.deltas.iter().any(|d| d.prefix == p
@@ -8579,7 +8579,7 @@ fn group_staging_single_lookup_clears_nonzero_path_id_residue() {
         unseed(&mut manager, OTHER3, p);
         let changed = manager.recompute_best(&scope);
         let mut memo = super::super::distribution::ExportMemo::default();
-        let withdraw_out = manager.stage_update_groups(&changed, &scope, &mut memo, None);
+        let (withdraw_out, _) = manager.stage_update_groups(&changed, &scope, &mut memo, None);
         assert!(
             withdraw_out[&gid].deltas.iter().any(|d| d.prefix == p
                 && d.path_id == 0

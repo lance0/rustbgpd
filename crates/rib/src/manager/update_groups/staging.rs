@@ -167,6 +167,8 @@ impl RibManager {
     /// when such a group exists; winner-equality and lane suppression
     /// make the widened pass a no-op wherever neither slot moved.
     ///
+    /// Return the widened set alongside the deltas so every clean member
+    /// reconciles its own diagnostics against the same immutable scope.
     /// With `targets`, groups with no member in it are skipped; see
     /// [`Self::pass_stages_group`] for the memberless flag.
     pub(in crate::manager) fn stage_update_groups(
@@ -175,10 +177,10 @@ impl RibManager {
         all_affected: &HashSet<Prefix>,
         memo: &mut crate::manager::distribution::ExportMemo,
         targets: Option<(&HashSet<PeerId>, bool)>,
-    ) -> HashMap<usize, GroupStageOutput> {
+    ) -> (HashMap<usize, GroupStageOutput>, Option<HashSet<Prefix>>) {
         let mut staged = HashMap::new();
         if self.group_ribs.is_empty() || (best_changed.is_empty() && all_affected.is_empty()) {
-            return staged;
+            return (staged, None);
         }
         self.replacement_checkpoint(true);
         let widened: Option<HashSet<Prefix>> = (!all_affected.is_empty()
@@ -190,7 +192,7 @@ impl RibManager {
             let mut widened = HashSet::with_capacity(best_changed.len() + all_affected.len());
             self.replacement_checkpoint(true);
             for prefix in best_changed.iter().chain(all_affected) {
-                self.replacement_checkpoint(false);
+                self.replacement_checkpoint_at("widened_pass", false);
                 widened.insert(*prefix);
             }
             widened
@@ -222,9 +224,7 @@ impl RibManager {
         // membership lifecycle (which refreshes via the gauge sweep).
         self.refresh_lane_gauge();
         self.replacement_checkpoint(true);
-        drop(widened);
-        self.replacement_checkpoint(true);
-        staged
+        (staged, widened)
     }
 
     /// Whether a pass restricted to `targets` stages group `gid`: it has a
