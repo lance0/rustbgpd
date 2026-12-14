@@ -473,7 +473,9 @@ async fn load_guard_dump(
     read: GuardRead,
 ) -> Result<FdbDump, DataplaneError> {
     let guarded = async {
-        let scoped = read_guard_rows(fdb_request, cache, read).await;
+        let scoped = read_guard_rows(fdb_request, cache, read)
+            .await
+            .map(|(dump, _)| dump);
         guard_or_legacy_dump(scoped, dump_fdb(fdb_request, cache)).await
     };
     let Ok(result) = tokio::time::timeout(DUMP_TIMEOUT, guarded).await else {
@@ -503,7 +505,7 @@ async fn read_guard_rows(
     fdb_request: &mut FdbRequest,
     cache: &LinkCache,
     read: GuardRead,
-) -> Result<FdbDump, DataplaneError> {
+) -> Result<(FdbDump, bool), DataplaneError> {
     let GuardRead {
         root,
         bridge_ifindex,
@@ -537,6 +539,9 @@ async fn read_guard_rows(
     if let Some(live) = write_port_vlans {
         rows.set_live_port_vlans(write_port, live);
     }
+    // Only two negative answers prove vacancy. A returned leg can be
+    // filtered out by the parser or attributed to a different port.
+    let mut found = false;
     for vlan in vids {
         if let Some(row) = fdb_request
             .lookup_neighbour(
@@ -546,6 +551,7 @@ async fn read_guard_rows(
             )
             .await?
         {
+            found = true;
             rows.absorb(&row);
         }
     }
@@ -558,9 +564,10 @@ async fn read_guard_rows(
             )
             .await?
     {
+        found = true;
         rows.absorb(&row);
     }
-    Ok(rows.finish())
+    Ok((rows.finish(), found))
 }
 
 /// Confirm one L2 remote FDB entry `(vni, vlan, mac)` via two keyed
@@ -599,8 +606,14 @@ pub(crate) async fn lookup_remote_fdb(
             "remote FDB keyed lookup exceeded {DUMP_TIMEOUT:?}"
         )));
     };
-    let mut dump = result?;
-    Ok(dump.unicast.remove(&(vni, vlan, mac)))
+    let (mut dump, found) = result?;
+    let entry = dump.unicast.remove(&(vni, vlan, mac));
+    if found && entry.is_none() {
+        return Err(DataplaneError::InvalidArgument(format!(
+            "FDB lookup for {mac} in VNI {vni} returned an unassignable row"
+        )));
+    }
+    Ok(entry)
 }
 
 /// Recheck every foreign row in the mutation's scope before writing.

@@ -695,6 +695,80 @@ async fn a_pair_over_our_vxlan_row_is_not_ours() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn surrendered_pair_survives_reannouncement_until_both_legs_are_gone() {
+    for wanted in [single(), grouped()] {
+        for lost in [false, true] {
+            let mut h = harness(&[bridge_row(1, None)]);
+            if lost {
+                h.handle.inject_self_lost_reply(true);
+            }
+            want(&mut h, 1, wanted.clone()).await;
+            let mut theirs = rows(&h).remove(0);
+            theirs.flags.self_repair = false;
+            theirs.flags.permanent = true;
+            h.handle.pre_load_fdb(vni(100), theirs.clone());
+            for generation in 2..=4 {
+                want(&mut h, generation, wanted.clone()).await;
+            }
+            want(&mut h, 5, None).await;
+            assert_eq!(rows(&h), [theirs.clone()], "still wanted, lost={lost}");
+            h.handle
+                .omit_remote_fdb_in_next_dump(vni(100), None, mac(1));
+            want(&mut h, 6, wanted.clone()).await;
+            want(&mut h, 7, None).await;
+            assert_eq!(rows(&h), [theirs], "reannounced, lost={lost}");
+
+            h.handle.force_remove_fdb(vni(100), None, mac(1));
+            want(&mut h, 8, wanted.clone()).await;
+            assert_eq!(rows(&h).len(), 1, "confirmed vacancy");
+            want(&mut h, 9, None).await;
+            assert!(rows(&h).is_empty(), "our new pair was not removed");
+            h.shutdown().await;
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn surrendered_pair_needs_positive_vacancy_or_scope_removal() {
+    for case in ["unsupported", "timeout", "device", "vni"] {
+        let mut h = harness(&[bridge_row(1, None)]);
+        want(&mut h, 1, single()).await;
+        h.handle
+            .pre_load_fdb(vni(100), extern_learn_row(mac(1), DST));
+        assert_eq!(want(&mut h, 2, single()).await.1, 1);
+        h.handle.force_remove_fdb(vni(100), None, mac(1));
+        match case {
+            "unsupported" => h.handle.set_remote_fdb_lookup_errno(Some(libc::EOPNOTSUPP)),
+            "timeout" => h.handle.set_remote_fdb_lookup_errno(Some(libc::ETIMEDOUT)),
+            "device" => h.handle.set_remote_fdb_lookup_missing_vni(vni(100), true),
+            _ => {}
+        }
+        if case == "vni" {
+            h.intent_tx
+                .send(intent(
+                    3,
+                    EvpnInstanceTable::new(),
+                    RemoteMacTable::default(),
+                ))
+                .unwrap();
+            wait_for_generation(&mut h, 3).await;
+        } else {
+            want(&mut h, 3, single()).await;
+            assert!(rows(&h).is_empty(), "{case}: no proof yet");
+        }
+        h.handle.set_remote_fdb_lookup_missing_vni(vni(100), false);
+        h.handle.set_remote_fdb_lookup_errno(Some(libc::EOPNOTSUPP));
+        want(&mut h, 4, single()).await;
+        assert_eq!(
+            rows(&h).is_empty(),
+            matches!(case, "unsupported" | "timeout"),
+            "{case}"
+        );
+        h.shutdown().await;
+    }
+}
+
 /// A lost group install that left no row leaves no trace. The normal pair that
 /// follows is ours, also when its own reply gets lost.
 #[tokio::test(start_paused = true)]

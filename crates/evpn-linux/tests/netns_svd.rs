@@ -1285,13 +1285,23 @@ async fn lone_bridge_row(table: &EvpnInstanceTable, vlan: &str) {
     actor.want(&[(theirs, DST)]).await;
     assert_eq!((actor.blocked, actor.relinquished), (0, 0));
     bridge(&format!(
-        "fdb replace {theirs} dev vxlan0 self dst {OTHER} {src_vni} permanent"
+        "fdb del {theirs} dev vxlan0 self dst {DST} {src_vni}"
+    ));
+    bridge(&format!(
+        "fdb add {theirs} dev vxlan0 self dst {OTHER} {src_vni} extern_learn permanent"
     ));
     let before = rows_of(theirs);
     assert!(goes_to(theirs, OTHER));
+    assert!(
+        self_row(theirs).unwrap().contains("permanent"),
+        "{before:?}"
+    );
     actor.want(&[(theirs, DST)]).await;
     assert_eq!(rows_of(theirs), before);
     assert_eq!(actor.relinquished, 1);
+    actor.want(&[(theirs, DST)]).await;
+    actor.want(&[]).await;
+    actor.want(&[(theirs, DST)]).await;
     actor.want(&[]).await;
     assert_eq!(rows_of(theirs), before);
 

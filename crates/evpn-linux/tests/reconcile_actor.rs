@@ -11075,7 +11075,7 @@ async fn l3_fdb_drift_restores_deleted_and_mismatched_rows_without_extra_census(
         Some(group_id)
     );
 
-    // 4. Touched replace + withdraw: zero drift repairs; withdraw does zero keyed lookups.
+    // 4. No drift repairs. Each withdrawn MAC gets a final keyed check.
     let mut updated = mixed_l3_prefixes(single_mac, group_mac);
     updated.insert_resolved(
         l3_vrf_id(),
@@ -11100,7 +11100,7 @@ async fn l3_fdb_drift_restores_deleted_and_mismatched_rows_without_extra_census(
         .unwrap();
     let pass3 = wait_for_generation(&mut h, 3).await;
     assert_eq!(pass3.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
-    assert_eq!(h.handle.l3_fdb_lookup_calls() - lookups3, 0);
+    assert_eq!(h.handle.l3_fdb_lookup_calls() - lookups3, 2);
     h.shutdown().await;
 }
 
@@ -11453,7 +11453,7 @@ async fn l3_fdb_drift_stops_at_first_lookup_error_and_recovers_next_read() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn l3_fdb_drift_deletes_wrong_target_or_wrong_kind_rows_on_withdrawal() {
+async fn l3_withdrawal_spares_a_replacement_vtep_or_group() {
     let mut prefixes = RemoteIpPrefixTable::new();
     for (i, group) in [(0u32, true), (1, true), (2, false), (3, false)] {
         let pfx = EvpnIpPrefixValue::V4(Ipv4Prefix::new(
@@ -11496,11 +11496,127 @@ async fn l3_fdb_drift_deletes_wrong_target_or_wrong_kind_rows_on_withdrawal() {
     assert_eq!(withdraw.fdb_nhg_drift_counters.l3_fdb_repaired, 0);
     for i in 0..4 {
         assert!(
-            !h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(i)),
-            "withdrawn drifted/wrong-kind row {i} must be deleted, not stranded"
+            h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, l3_r2_mac(i)),
+            "replacement row {i} must survive withdrawal"
         );
     }
     h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_withdrawal_rechecks_the_moved_router_mac_and_retries_a_failed_read() {
+    for group in [false, true] {
+        let mac = l3_r2_mac(0);
+        let (mut h, _) = spawn_l3_ready(l3_single_prefix(mac, "10.0.0.8")).await;
+        h.intent_tx
+            .send(l3_intent(2, l3_ip_vrfs(), l3_r2_table(1, 1, group)))
+            .unwrap();
+        wait_for_generation(&mut h, 2).await;
+        assert!(h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, mac));
+        h.handle.inject_l3_fdb_lookup_failure();
+        h.intent_tx
+            .send(l3_intent(3, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 3).await;
+        assert!(
+            h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, mac),
+            "unanswered, group={group}"
+        );
+        tokio::time::advance(Duration::from_secs(3)).await;
+        h.intent_tx
+            .send(l3_intent(4, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+            .unwrap();
+        wait_for_generation(&mut h, 4).await;
+        assert!(
+            !h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, mac),
+            "retry, group={group}"
+        );
+        h.shutdown().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn l3_lost_first_reply_adopts_only_the_attempted_values() {
+    let vrf_id = l3_vrf_id();
+    let next_hop = ipa("10.0.0.2");
+    let router_mac = l3_router_mac();
+    let l3vxlan_ifindex = L3_IFINDEX;
+    let ops = [
+        DataplaneOp::AddRemoteIpRoute {
+            vrf_id,
+            prefix: l3_prefix(),
+            table_id: L3_TABLE_ID,
+            l3vxlan_ifindex,
+            next_hop,
+            router_mac,
+        },
+        DataplaneOp::AddL3Neighbor {
+            vrf_id,
+            l3vxlan_ifindex,
+            next_hop,
+            router_mac,
+        },
+        DataplaneOp::AddL3VxlanFdb {
+            vrf_id,
+            l3vxlan_ifindex,
+            router_mac,
+            next_hop,
+        },
+    ];
+    for (index, op) in ops.into_iter().enumerate() {
+        for replaced in [false, true] {
+            let mut h = spawn_l3_harness();
+            h.handle.inject_lost_reply(op.clone(), true);
+            let vrfs = l3_ip_vrfs();
+            h.intent_tx
+                .send(l3_intent(1, vrfs.clone(), l3_desired_prefixes(&vrfs)))
+                .unwrap();
+            wait_for_generation(&mut h, 1).await;
+            let present = |h: &Harness| {
+                let (route, neighbor, fdb) = l3_kernel_rows(&h.handle);
+                [route, neighbor, fdb][index]
+            };
+            assert!(present(&h), "{op:?} did not land");
+            if replaced {
+                let other = ipa("10.0.0.99");
+                match index {
+                    0 => h.handle.pre_load_l3_route(
+                        L3_TABLE_ID,
+                        l3_prefix(),
+                        L3_IFINDEX,
+                        other,
+                        true,
+                    ),
+                    1 => h
+                        .handle
+                        .pre_load_l3_neighbor(L3_IFINDEX, next_hop, mac(9), true),
+                    _ => h
+                        .handle
+                        .pre_load_l3_vxlan_fdb(L3_IFINDEX, router_mac, other, true),
+                }
+            }
+            h.intent_tx
+                .send(l3_intent(2, vrfs.clone(), RemoteIpPrefixTable::new()))
+                .unwrap();
+            let count = wait_for_generation(&mut h, 2).await.l3_adoption_counters;
+            assert_eq!(
+                [
+                    count.routes_adopted,
+                    count.neighbors_adopted,
+                    count.l3vxlan_fdb_adopted
+                ][index],
+                u64::from(!replaced),
+                "{op:?}"
+            );
+            tokio::time::advance(Duration::from_secs(501)).await;
+            h.intent_tx
+                .send(l3_intent(3, vrfs, RemoteIpPrefixTable::new()))
+                .unwrap();
+            wait_for_generation(&mut h, 3).await;
+            assert_eq!(present(&h), replaced, "{op:?}");
+            h.shutdown().await;
+        }
+    }
 }
 
 #[tokio::test(start_paused = true)]
