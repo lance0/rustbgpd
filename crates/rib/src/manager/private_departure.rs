@@ -152,12 +152,14 @@ impl PrivateTables {
         let done = self.1.run(manager, |manager| {
             #[cfg(test)]
             if let Some(observer) = &manager.replacement_readiness_test_hook {
-                observer(match table {
-                    Table::Outbound(_) => "peer_adj_out_retirement_before",
-                    Table::Regroup(_) => "peer_regroup_retirement_before",
-                    Table::Denials { .. } => "policy_filtered_history_cleanup_before",
-                    _ => stage,
-                });
+                // Only distinct span markers here. The boundary checkpoint
+                // below already reports the stage and serves its query.
+                match table {
+                    Table::Outbound(_) => observer("peer_adj_out_retirement_before"),
+                    Table::Regroup(_) => observer("peer_regroup_retirement_before"),
+                    Table::Denials { .. } => observer("policy_filtered_history_cleanup_before"),
+                    _ => {}
+                }
             }
             let mut checkpoint = ClassifiedCheckpoint(|progress| {
                 super::replacement_readiness_cleanup_checkpoint(
@@ -220,12 +222,12 @@ impl PrivateTables {
             }
             #[cfg(test)]
             if let Some(observer) = &manager.replacement_readiness_test_hook {
-                observer(match table {
-                    Table::Outbound(_) => "peer_adj_out_retirement_after",
-                    Table::Regroup(_) => "peer_regroup_retirement_after",
-                    Table::Denials { .. } => "policy_filtered_history_cleanup_after",
-                    _ => stage,
-                });
+                match table {
+                    Table::Outbound(_) => observer("peer_adj_out_retirement_after"),
+                    Table::Regroup(_) => observer("peer_regroup_retirement_after"),
+                    Table::Denials { .. } => observer("policy_filtered_history_cleanup_after"),
+                    _ => {}
+                }
             }
             manager.replacement_checkpoint(true);
             done

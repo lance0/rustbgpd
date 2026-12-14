@@ -1,6 +1,7 @@
 //! Client teardown pages the group and OTC work it owns.
 
-use super::private_retirement_work::{down_member, member};
+use super::private_retirement::finish_behind_head;
+use super::private_retirement_work::{down_member, member, member_addr, restart_member};
 use super::*;
 use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::manager::private_departure::take_retired_work;
@@ -111,6 +112,12 @@ fn setup(
 
 #[tokio::test(start_paused = true)]
 async fn client_teardown_drops_at_most_one_page_per_actor_poll() {
+    for end in [|index| down_member(index, 1), restart_member] {
+        check_teardown_pages(end).await;
+    }
+}
+
+async fn check_teardown_pages(end_session: fn(u16) -> RibUpdate) {
     let mut failures = Vec::new();
     let mut peaks = std::collections::BTreeMap::new();
     for rows in [8_192_u32, 16_384] {
@@ -135,7 +142,7 @@ async fn client_teardown_drops_at_most_one_page_per_actor_poll() {
             take_retired_work();
             let (tx, rx) = mpsc::channel(8);
             manager.rx = rx;
-            tx.try_send(down_member(0, 1)).unwrap();
+            tx.try_send(end_session(0)).unwrap();
             drop(tx);
             let mut actor = Box::pin(manager.run_actor());
             let mut peak = 0;
@@ -247,6 +254,7 @@ async fn reconnect_during_teardown_gets_the_current_table_only() {
     let rows = 8_192;
     let (mut manager, _weak, _keep) = setup(rows, Teardown::LastPlain);
     manager.handle_update(down_member(0, 1));
+    assert!(manager.source_departure.is_some());
     let mut fresh = join(&mut manager, 0, Shape::Grouped);
     let mut table = std::collections::BTreeSet::new();
     let (mut markers, mut withdrawals) = (0, 0);
@@ -273,6 +281,7 @@ async fn a_new_same_policy_client_joins_during_teardown() {
     let rows = 4_096;
     let (mut manager, _weak, _keep) = setup(rows, Teardown::LastPlain);
     manager.handle_update(down_member(0, 1));
+    assert!(manager.source_departure.is_some());
     let mut fresh = join(&mut manager, 5, Shape::Grouped);
     let mut table = std::collections::BTreeSet::new();
     let (mut markers, mut withdrawals) = (0, 0);
@@ -338,7 +347,8 @@ async fn teardown_interleaves_second_departure_reload_and_regroup() {
         };
         let (tx, rx) = mpsc::channel(8);
         manager.rx = rx;
-        tx.try_send(down_member(0, 1)).unwrap();
+        manager.handle_update(down_member(0, 1));
+        assert!(manager.source_departure.is_some());
         tx.try_send(second).unwrap();
         tx.try_send(announce(OTHER, prefix(4096))).unwrap();
         drop(tx);
@@ -369,10 +379,103 @@ async fn shutdown_during_teardown_ends() {
     let (mut manager, _weak, _keep) = setup(8_192, Teardown::LastPlain);
     let (tx, rx) = mpsc::channel(8);
     manager.rx = rx;
-    tx.try_send(down_member(0, 1)).unwrap();
+    manager.handle_update(down_member(0, 1));
+    assert!(manager.source_departure.is_some());
     drop(tx);
     let end = Box::pin(manager.run_actor()).await;
     assert!(end.source_departure.is_none());
+}
+
+fn restart_with_input(end: RibUpdate) -> (RibManager, mpsc::Sender<RibUpdate>) {
+    let (mut manager, _, _writer) = setup(4096, Teardown::LastOtc);
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    manager.handle_update(
+        crate::manager::tests::lifecycle::test_session_routes_received(
+            member(0),
+            1,
+            vec![make_route(probe_prefix(), member_addr(0))],
+        ),
+    );
+    drain_route_chunks(&mut manager);
+    manager.handle_update(end);
+    assert!(manager.source_departure.is_some());
+    assert!(manager.grouped_member_of(member(0)).is_none());
+    assert!(!manager.peer_otc_blocked.contains_key(&member(0)));
+    (manager, tx)
+}
+
+#[tokio::test(start_paused = true)]
+async fn gr_output_cleanup_fences_reconnect_and_next_loss() {
+    let peer = member(0);
+    let (mut manager, tx) = restart_with_input(restart_member(0));
+    let first = manager.next_gr_deadline().unwrap();
+    assert!(
+        manager
+            .loc_rib
+            .get(&Prefix::V4(probe_prefix()))
+            .unwrap()
+            .is_stale
+    );
+    let (out, mut fresh) = mpsc::channel(64);
+    let mut manager = finish_behind_head(manager, tx, test_peer_up(peer, 2, out)).await;
+    assert_eq!(manager.current_session_id(peer), Some(2));
+    assert!(manager.next_gr_deadline().unwrap() > first);
+    assert_eq!(drain(&mut fresh), 4096);
+    // A second loss before End-of-RIB retires the first session's stale
+    // input but keeps a route refreshed on the new session.
+    let updated = prefix(4097);
+    manager.handle_update(
+        crate::manager::tests::lifecycle::test_session_routes_received(
+            peer,
+            2,
+            vec![make_route(updated, member_addr(0))],
+        ),
+    );
+    drain_route_chunks(&mut manager);
+    manager.handle_update(crate::manager::tests::timer_cutoffs::restart(
+        member_addr(0),
+        2,
+        120,
+        360,
+    ));
+    assert!(manager.loc_rib.get(&Prefix::V4(probe_prefix())).is_none());
+    assert!(manager.loc_rib.get(&Prefix::V4(updated)).unwrap().is_stale);
+}
+
+#[tokio::test(start_paused = true)]
+async fn gr_and_llgr_expiry_wait_for_the_ended_writers_pages() {
+    for llgr in [false, true] {
+        let end = if llgr {
+            crate::manager::tests::timer_cutoffs::llgr_end(member_addr(0))
+        } else {
+            restart_member(0)
+        };
+        let (mut manager, tx) = restart_with_input(end);
+        let deadline = if llgr {
+            manager.next_llgr_deadline()
+        } else {
+            manager.next_gr_deadline()
+        }
+        .unwrap();
+        tokio::time::advance(deadline - tokio::time::Instant::now()).await;
+        let key = Prefix::V4(probe_prefix());
+        while manager.source_departure.is_some() {
+            manager.offer_paced_service();
+            assert!(manager.stale_expiry.is_none());
+            let retained = manager.loc_rib.get(&key).unwrap();
+            assert_eq!(retained.is_llgr_stale, llgr);
+            manager.poll_source_departure_turn();
+        }
+        let (reply, count) = oneshot::channel();
+        manager.offer_paced_service();
+        assert!(manager.stale_expiry.is_some());
+        tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+        drop(tx);
+        let end = Box::pin(manager.run_actor()).await;
+        assert_eq!(count.await.unwrap(), 4096);
+        assert!(end.loc_rib.get(&key).is_none());
+    }
 }
 
 #[tokio::test(start_paused = true)]

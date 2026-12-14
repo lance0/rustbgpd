@@ -35,7 +35,7 @@ fn at_private_seam() -> (RibManager, mpsc::Sender<RibUpdate>) {
 }
 
 /// Submit one FIFO head after a page. Check its admission at every remaining seam.
-fn finish_behind_head(
+pub(super) fn finish_behind_head(
     mut manager: RibManager,
     tx: mpsc::Sender<RibUpdate>,
     event: RibUpdate,
@@ -291,6 +291,12 @@ async fn private_departure_fences_a_selection_release_triggered_by_end_of_rib() 
 
 #[tokio::test(start_paused = true)]
 async fn client_teardown_pages_exact_rejections_before_releasing_selection() {
+    for end in [down_member(0, 1), restart_member(0)] {
+        release_after_rejection_cleanup(end).await;
+    }
+}
+
+async fn release_after_rejection_cleanup(end: RibUpdate) {
     use crate::update::ExactExportKey;
 
     let (mut manager, tx) = deferred_selection(Duration::from_mins(1));
@@ -305,7 +311,7 @@ async fn client_teardown_pages_exact_rejections_before_releasing_selection() {
     }
     let remaining = |m: &RibManager| m.unicast_release.rejections.len();
     assert_eq!(remaining(&manager), rows as usize);
-    manager.handle_update(down_member(0, 1));
+    manager.handle_update(end);
     assert!(!manager.peer_unexportable.contains_key(&member(0)));
     if remaining(&manager) == rows as usize {
         manager.advance_source_departure();

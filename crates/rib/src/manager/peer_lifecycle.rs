@@ -2166,7 +2166,7 @@ impl RibManager {
     /// routes and the returning peer; terminal `PeerDown` removes them.
     pub(super) fn clear_outbound_peer_state(&mut self, peer: PeerId) {
         let mut private = super::private_departure::PrivateTables::default();
-        self.clear_outbound_peer_state_inner(peer, Some(&mut private), false);
+        self.clear_outbound_peer_state_inner(peer, Some(&mut private), true);
         // GR retains the source's input; only its output is being retired.
         self.attach_private_departure(peer, private, false);
     }
@@ -2179,7 +2179,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         mut private: Option<&mut super::private_departure::PrivateTables>,
-        ordinary: bool,
+        detach_client: bool,
     ) {
         self.abort_initial_member_replay(peer);
         self.forget_peer_frozen_group_locals(peer);
@@ -2198,9 +2198,9 @@ impl RibManager {
             record.held_policy_page = [None; 2];
         }
         let was_registered = self.outbound_peers.remove(&peer).is_some();
-        // Deletion, rebind and retention expiry can pace only unregistered
-        // input. Only an ordinary session end can also detach a live group.
-        let client = ordinary && was_registered;
+        // Ordinary and GR session ends can detach the registered receiver.
+        // A replacement or failover installs another writer in this turn.
+        let client = detach_client && was_registered;
         self.outbound_session_ids.remove(&peer);
         self.untrack_release_peer(peer);
         // Owed keys belong to the ended session; a new one's initial table
@@ -2314,8 +2314,8 @@ impl RibManager {
         }
         // RFC 9234 denies every OTC route toward a provider, peer or route
         // server, so these hold an entry per blocked prefix: up to a full
-        // table learned from another provider. Their release takes the
-        // readiness lane (with the executor handoff).
+        // table learned from another provider. Both paged retirement and
+        // the synchronous handoff to a replacement writer serve readiness.
         let otc_blocked = self.peer_otc_blocked.remove(&peer);
         let pending_otc_blocked = self.pending_otc_blocked.remove(&peer);
         if let Some(tables) = private.as_deref_mut().filter(|_| client) {
