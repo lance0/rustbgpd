@@ -3296,15 +3296,17 @@ impl RibManager {
             self.gc_attr_intern();
         } else {
             if !self.attr_intern.gc_round_active() {
-                self.attr_intern.begin_gc_round();
+                self.start_attr_gc_round();
             }
             let complete = self.advance_attr_gc_page();
             if complete {
-                if self.attr_intern_gc_displaced == 0 {
-                    self.attr_intern_gc_deadline = None;
+                if self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT {
+                    self.start_attr_gc_round();
+                } else if self.attr_intern_gc_displaced > 0 {
+                    self.attr_intern_gc_deadline =
+                        Some(tokio::time::Instant::now() + ATTR_INTERN_GC_INTERVAL);
                 } else {
-                    self.attr_intern.begin_gc_round();
-                    self.attr_intern_gc_deadline = Some(tokio::time::Instant::now());
+                    self.attr_intern_gc_deadline = None;
                 }
             } else {
                 self.attr_intern_gc_deadline = Some(tokio::time::Instant::now());
@@ -3314,28 +3316,34 @@ impl RibManager {
             .observe_rib_actor_work(RibActorWorkUnit::AttributeGc, started.elapsed());
     }
 
-    /// Sweep one shard of an active large-table round and charge its share
-    /// of the displaced-route trigger.
+    fn start_attr_gc_round(&mut self) {
+        self.attr_intern.begin_gc_round();
+        self.attr_intern_gc_displaced = 0;
+        self.attr_intern_gc_deadline = Some(tokio::time::Instant::now());
+    }
+
+    /// Sweep one shard of an active large-table round.
     fn advance_attr_gc_page(&mut self) -> bool {
         let complete = self.attr_intern.sweep_gc_page(&mut || {});
-        self.attr_intern_gc_displaced = self
-            .attr_intern_gc_displaced
-            .saturating_sub(ATTR_INTERN_GC_DISPLACED_LIMIT / 16);
         self.sync_attr_intern_gauge();
         complete
     }
 
     /// Start a paged sweep after a paced departure; small tables keep the
-    /// immediate sweep. The actor's GC deadline drives the remaining shards.
+    /// immediate sweep. An active round keeps its cursor and owes a full
+    /// round more.
     pub(super) fn begin_peer_attribute_gc_round(&mut self) {
         if self.attr_intern.capacity() <= ATTR_INTERN_GC_DISPLACED_LIMIT
             || !self.attr_intern.gc_split()
         {
             self.finish_peer_attribute_gc();
-        } else {
-            self.attr_intern.begin_gc_round();
+        } else if self.attr_intern.gc_round_active() {
+            self.attr_intern_gc_displaced = self
+                .attr_intern_gc_displaced
+                .max(ATTR_INTERN_GC_DISPLACED_LIMIT);
             self.attr_intern_gc_deadline = Some(tokio::time::Instant::now());
-            self.sync_attr_intern_gauge();
+        } else {
+            self.start_attr_gc_round();
         }
     }
 
@@ -3352,30 +3360,19 @@ impl RibManager {
         self.attr_intern_gc_displaced = self.attr_intern_gc_displaced.saturating_add(displaced);
         let now = tokio::time::Instant::now();
         let deadline = self.arm_attr_gc();
-        if self.attr_intern.capacity() <= ATTR_INTERN_GC_DISPLACED_LIMIT {
-            self.gc_attr_intern();
-            return;
-        }
-        if !self.attr_intern.gc_split() {
+        if self.attr_intern.capacity() <= ATTR_INTERN_GC_DISPLACED_LIMIT
+            || !self.attr_intern.gc_split()
+        {
             if self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT || now >= deadline {
                 self.gc_attr_intern();
-            } else {
-                self.attr_intern_gc_deadline = Some(deadline);
             }
             return;
         }
-        if self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT / 16 {
-            // One shard for this turn; the rest is owed to the timer.
-            if !self.attr_intern.gc_round_active() {
-                self.attr_intern.begin_gc_round();
-            }
-            self.advance_attr_gc_page();
-        }
-        if self.attr_intern.gc_round_active()
-            || self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT / 16
+        if !self.attr_intern.gc_round_active()
+            && (self.attr_intern_gc_displaced >= ATTR_INTERN_GC_DISPLACED_LIMIT || now >= deadline)
         {
-            self.attr_intern_gc_deadline = Some(now);
-        } else {
+            self.start_attr_gc_round();
+        } else if !self.attr_intern.gc_round_active() {
             self.attr_intern_gc_deadline = Some(deadline);
         }
     }
@@ -9008,6 +9005,7 @@ impl RibManager {
         let mut release_primary_due = true;
         let mut registration_primary_due = true;
         let mut retirement_primary_due = true;
+        let mut attr_gc_primary_due = true;
         let mut registration_search = 0;
         let mut optional_registration_due = false;
 
@@ -9580,8 +9578,15 @@ impl RibManager {
                 self.fire_protocol_expiry(ExpiryTimer::RtcEor, bound);
                 continue;
             }
-            if has_attr_gc_timer && attr_gc_sleep.deadline() <= now && !accept_primary {
+            if has_attr_gc_timer && attr_gc_sleep.deadline() <= now {
+                if attr_gc_primary_due && self.drain_ready_updates().await {
+                    attr_gc_primary_due = false;
+                    continue;
+                }
+                attr_gc_primary_due = true;
                 self.gc_attr_intern_on_timer();
+                self.drain_readiness_queries(None);
+                tokio::task::yield_now().await;
                 continue;
             }
             // A whole-table operation that drained while route chunks or
@@ -9904,6 +9909,7 @@ impl RibManager {
                     }
                     () = attr_gc_sleep.as_mut(), if has_attr_gc_timer => {
                         self.gc_attr_intern_on_timer();
+                        attr_gc_primary_due = false;
                     }
                     () = resync_sleep.as_mut(), if resync_armed => {
                         debug!(

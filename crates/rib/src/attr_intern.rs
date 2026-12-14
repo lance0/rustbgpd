@@ -45,6 +45,9 @@ pub struct AttrInternTable {
     /// Whole-table sweeps run, for work-count tests.
     #[cfg(test)]
     pub(crate) sweeps: usize,
+    /// Entries visited by full and paged sweeps, for work-count tests.
+    #[cfg(test)]
+    pub(crate) visits: usize,
     /// Next shard to sweep in a paged round, and whether one is active.
     gc_cursor: usize,
     gc_active: bool,
@@ -101,6 +104,10 @@ impl AttrInternTable {
         self.gc_cursor = 0;
         self.set.retain(|a, ()| {
             checkpoint.checkpoint(RetirementProgress::Progress);
+            #[cfg(test)]
+            {
+                self.visits += 1;
+            }
             Arc::strong_count(a) > 1
         });
         checkpoint.checkpoint(RetirementProgress::Boundary);
@@ -132,6 +139,10 @@ impl AttrInternTable {
         }
         self.set.shards_mut()[self.gc_cursor].retain(|(a, ())| {
             checkpoint.checkpoint(RetirementProgress::Progress);
+            #[cfg(test)]
+            {
+                self.visits += 1;
+            }
             Arc::strong_count(a) > 1
         });
         self.gc_cursor += 1;
