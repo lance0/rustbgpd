@@ -1572,7 +1572,7 @@ fn runtime_config_settlement_matrix_four_rows_three_cycles() {
                 let attempt_started = Instant::now();
                 // The lab and its daemon drop at the end of this block, so an
                 // attempt's teardown is part of its own time.
-                let outcome = {
+                {
                     let lab = Lab::new(row, cycle, ordinal);
                     ordinal += 1;
                     let mut daemon = lab.spawn("controlled", true);
@@ -1585,21 +1585,23 @@ fn runtime_config_settlement_matrix_four_rows_three_cycles() {
                         MatrixRow::PeerGroup => exercise_peer_group(&lab, &mut daemon),
                         MatrixRow::Policy => exercise_policy(&lab, &mut daemon),
                     };
-                    result.map(|requests| finish_row(&lab, row, &mut daemon, requests))
-                };
-                match outcome {
-                    Ok(()) => break,
-                    Err(HostStall::FencedBeforeHeldLook) => {
-                        panic!("{row:?} cycle {cycle}: missed the held owner before its fence");
+                    // Fail while the lab can still retain the evidence.
+                    match result {
+                        Ok(requests) => {
+                            finish_row(&lab, row, &mut daemon, requests);
+                            break;
+                        }
+                        Err(HostStall::FencedBeforeHeldLook) => {
+                            panic!("{row:?} cycle {cycle}: missed the held owner before its fence");
+                        }
+                        Err(HostStall::RefusedBeforeCheckpoint) => assert!(
+                            attempt < STALL_ATTEMPTS,
+                            "{row:?} cycle {cycle}: refused before checkpoint on all {attempt} attempts"
+                        ),
                     }
-                    Err(HostStall::RefusedBeforeCheckpoint) => {}
                 }
                 stalled += attempt_started.elapsed();
                 eprintln!("{row:?} cycle {cycle} attempt {attempt}: refused before checkpoint");
-                assert!(
-                    attempt < STALL_ATTEMPTS,
-                    "{row:?} cycle {cycle}: host stalls decided all {STALL_ATTEMPTS} attempts"
-                );
             }
         }
     }
