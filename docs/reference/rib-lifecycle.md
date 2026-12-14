@@ -1243,7 +1243,7 @@ delivers routes, frees private tables or does both.
 | Installed export-chain reads | Can be served between pages |
 | Best-path lookups and explanations that name no receiver | Can be served between pages unless the job holds the prefix's family. A job that only frees private tables holds no family |
 | Other operator reads and summaries | Wait |
-| Graceful-restart, LLGR, refresh-window and selection-deferral timers | Wait, and keep their original deadlines. The attribute-GC timer also waits, but a sweep during an admitted UPDATE, or at the end of a job that does more than free private tables, clears its deadline |
+| Graceful-restart, LLGR, refresh-window and selection-deferral timers | Wait and keep their original deadlines. The attribute-GC timer also waits. If an admitted UPDATE triggers collection or a job finishes delivering routes, a small, unsplit table is swept immediately. For a split table, either trigger requests a sweep that runs in pages after the job ends |
 | End-of-RIB hold and conditional-advertisement timers | Run only if their expiry sends nothing |
 | Dirty resync, owed rows, initial replays and first-group builds | Wait |
 | End-of-RIB for the job's families | If the job delivers routes, waits until it ends, including any private pages after the last withdrawal. A job that only frees private tables holds no family, but marker retries still wait |
