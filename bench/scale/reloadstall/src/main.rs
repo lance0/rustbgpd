@@ -1139,6 +1139,9 @@ impl RejoinProgress {
         let mut table = GenerationProgress::default();
         table.reset(total, u64::from(total - own_len), own_start, own_len);
         table.exclude_extra(&ctx.extras[i as usize]);
+        if !ctx.ixp_denied.is_empty() {
+            table.exclude_extra(ctx.denied_to(i));
+        }
         Self {
             open_sent_us,
             require_eor: ctx.rejoin_require_eor,
@@ -1591,6 +1594,18 @@ struct Ctx {
     /// `RELOADSTALL_UPDATE_WAIT=1`: the whole-run unrelated-UPDATE wait probe.
     wait_probe: Option<update_wait::WaitProbe>,
     pacing: Option<pacing_windows::Fleet>,
+    ixp_denied: Vec<u32>,
+}
+
+impl Ctx {
+    // The last member originates every denied key; its own slice is already excluded.
+    fn denied_to(&self, peer: u32) -> &[u32] {
+        if peer == self.n_peers - 1 {
+            &[]
+        } else {
+            &self.ixp_denied
+        }
+    }
 }
 
 /// Contiguous disjoint slices: the first remainder members receive one extra.
@@ -2797,7 +2812,18 @@ fn start_stub(ctx: Arc<Ctx>, i: u32, stream: TcpStream, track_rejoin: bool) -> S
                             // Same predicate as generation tracking: a second,
                             // divergent octet-range check here is what capped
                             // base_ann_total at 655360 and hung convergence.
-                            if base_prefix_index(*prefix, total_prefixes).is_some() {
+                            if let Some(index) = base_prefix_index(*prefix, total_prefixes) {
+                                // Check every frame, even outside the generation/rejoin bitmaps.
+                                if rctx
+                                    .ixp_denied
+                                    .first()
+                                    .is_some_and(|&first| index >= first as usize)
+                                {
+                                    eprintln!(
+                                        "FAIL: observer {i} received denied base index {index}"
+                                    );
+                                    std::process::exit(1);
+                                }
                                 base += 1;
                             } else {
                                 other += 1;
@@ -4999,10 +5025,17 @@ fn main() {
         .unwrap_or("127.0.0.1:9179")
         .parse()
         .expect("RELOADSTALL_REJOIN_METRICS_ADDR must be a SocketAddr");
+    let matrix = std::env::var("RELOADSTALL_IXP_WITNESS").ok();
+    let ixp_denied = if matrix.as_deref() == Some("filtered") {
+        assert!(total % n_peers == 0 && per_peer > 16 && !dualstack_enabled);
+        (total - 16..total).collect()
+    } else {
+        Vec::new()
+    };
     let wait_probe = match std::env::var("RELOADSTALL_UPDATE_WAIT").as_deref() {
-        Err(_) | Ok("0") => pacing
-            .as_ref()
-            .map(|_| update_wait::WaitProbe::silent(n_peers)),
+        Err(_) | Ok("0") => {
+            (pacing.is_some() || matrix.is_some()).then(|| update_wait::WaitProbe::silent(n_peers))
+        }
         Ok("1") if (flapstorm.is_some() || reloads > 0) && !convergence_only => {
             Some(update_wait::WaitProbe::new(n_peers))
         }
@@ -5055,6 +5088,7 @@ fn main() {
             record_events: AtomicBool::new(true),
             wait_probe,
             pacing,
+            ixp_denied,
         });
         if ctx.pacing.is_some() {
             assert!(
@@ -5127,7 +5161,7 @@ fn main() {
             "establishment transport_retries={establishment_retries} recovered_peers={recovered_peers}"
         );
 
-        let expected = u64::from(total - per_peer);
+        let expected = u64::from(total - per_peer) - ctx.ixp_denied.len() as u64;
         // Per-observer completion target: overlap second announcers also
         // exclude their extra announced prefixes (a member never depends on
         // receiving what it announces; grouped mode may legitimately
@@ -5139,7 +5173,8 @@ fn main() {
             .map(|(i, extra)| u64::from(total - member_slice(total, n_peers, i as u32).1) - extra.len() as u64)
             .zip(0..)
             .map(|(target, i)| {
-                target - rs_control_tags::TAGS.get().map_or(0, |tags| tags.suppressed[i].len() as u64)
+                target - ctx.denied_to(i as u32).len() as u64
+                    - rs_control_tags::TAGS.get().map_or(0, |tags| tags.suppressed[i].len() as u64)
             })
             .collect();
         let targets6: Vec<u64> = (0..n_peers)
@@ -5158,6 +5193,9 @@ fn main() {
                 let mut generation = observer.generation.lock().unwrap();
                 generation.reset(total, u64::from(total - own_len), own_start, own_len);
                 generation.exclude_extra(&ctx.extras[i]);
+                if !ctx.ixp_denied.is_empty() {
+                    generation.exclude_extra(ctx.denied_to(i as u32));
+                }
                 if let Some(tags) = rs_control_tags::TAGS.get() {
                     generation.withhold(&tags.suppressed[i]);
                 }
@@ -5383,6 +5421,9 @@ fn main() {
         // --- Start churn: last CHURNERS stubs flap a dedicated block. ---
         let churn_tasks = start_churn(no_churn, &stubs, &ctx);
         let wait_probe_task = update_wait::start(&ctx).await;
+        if matrix.is_some() {
+            update_wait::bracket(&ctx).await.expect("IXP witness is not receiving updates");
+        }
         if !no_churn {
             // Let churn reach steady state.
             tokio::time::sleep(Duration::from_secs(3)).await;
@@ -5613,6 +5654,9 @@ fn main() {
                 let mut generation = observer.generation.lock().unwrap();
                 generation.reset(total, u64::from(total - own_len), own_start, own_len);
                 generation.exclude_extra(&ctx.extras[i]);
+                if !ctx.ixp_denied.is_empty() {
+                    generation.exclude_extra(ctx.denied_to(i as u32));
+                }
                 if let Some(tags) = rs_control_tags::TAGS.get() {
                     generation.withhold(&tags.suppressed[i]);
                 }
@@ -6371,6 +6415,7 @@ mod tests {
             parse_errors: AtomicU64::new(0),
             churn_cycles: AtomicU64::new(0),
             record_events: AtomicBool::new(true),
+            ixp_denied: Vec::new(),
             wait_probe: None,
             pacing: None,
         })
@@ -7833,6 +7878,7 @@ mod tests {
             parse_errors: AtomicU64::new(0),
             churn_cycles: AtomicU64::new(0),
             record_events: AtomicBool::new(true),
+            ixp_denied: Vec::new(),
             wait_probe: None,
             pacing: None,
         };
@@ -8466,6 +8512,35 @@ mod tests {
             Some(30),
             "completion is the LAST family's completion"
         );
+    }
+
+    #[test]
+    fn matrix_rejoin_requires_exact_permitted_rows_and_does_not_double_subtract() {
+        let mut ctx = finish_test_ctx();
+        let fleet = Arc::get_mut(&mut ctx).unwrap();
+        fleet.n_peers = 3;
+        fleet.totals[0] = 96;
+        fleet.ixp_denied = (80..96).collect();
+        let mut returning = RejoinProgress::new(&ctx, 0, 1);
+        returning.observe(
+            &(32..79).map(base_prefix).collect::<Vec<_>>(),
+            &[],
+            true,
+            96,
+            2,
+        );
+        assert_eq!(returning.complete_us, None);
+        returning.observe(&[base_prefix(79)], &[], false, 96, 3);
+        assert_eq!(returning.complete_us, Some(3));
+        let mut origin = RejoinProgress::new(&ctx, 2, 1);
+        origin.observe(
+            &(0..64).map(base_prefix).collect::<Vec<_>>(),
+            &[],
+            true,
+            96,
+            4,
+        );
+        assert_eq!(origin.complete_us, Some(4));
     }
 
     #[test]
@@ -9162,6 +9237,7 @@ mod tests {
             parse_errors: AtomicU64::new(0),
             churn_cycles: AtomicU64::new(0),
             record_events: AtomicBool::new(true),
+            ixp_denied: Vec::new(),
             wait_probe: None,
             pacing: None,
         };

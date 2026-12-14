@@ -627,14 +627,29 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   retention (`resident` minus `allocated`). A gauge the daemon does not export
   prints `absent`, never 0; a failed scrape fails the run. The IXP matrix sets
   it for rustbgpd flapstorm cells.
-- `RELOADSTALL_UPDATE_WAIT=1` — optional, reload or flapstorm mode, rustbgpd
-  scenarios only: the whole-run unrelated-UPDATE wait probe. The generator
+- `RELOADSTALL_IXP_WITNESS=clean|filtered` — use `matrix/run-matrix.sh`
+  with `COMPETITOR_GENERATION=current` and `RELOADSTALL_UPDATE_WAIT=1`
+  (train) or `0` (same two sessions, silent). Use a fresh artifact directory
+  for each arm. All three route servers use the same IPv4 probe pair.
+  `clean` leaves the fleet policy alone. `filtered` denies the last 16 base
+  /24s on export in **both** generations; use equal slices larger than 16.
+  Each receiver expects the whole table except its own slice and those
+  denials, counted only once for their origin. Flap the first members,
+  not the origin. Delivery of a denied prefix invalidates the run.
+  OpenBGPD sends no End-of-RIB to these non-GR stubs: its probe startup
+  and rejoin checks are coverage-only. Every active arm needs a decoded
+  witness receipt before the control window. `ixp_<phase>_sample` rows
+  record the sequence, send and arrival times in microseconds, and whether
+  the receipt was direct. Report phases with no samples as unobserved,
+  never as zero wait.
+- `RELOADSTALL_UPDATE_WAIT=1` — optional, reload or flapstorm mode:
+  the whole-run unrelated-UPDATE wait probe. The generator
   must emit the probe pair (`GEN_UPDATE_WAIT=1`, which defaults to this
-  variable, so the IXP matrix needs only `RELOADSTALL_UPDATE_WAIT=1`). From
+  variable; use the matrix setting above for the other daemons). From
   churn start to the end of the run, an extra source session (stub index
   `n_peers`) announces `198.18.0.0/24` every 20 ms with its sequence number as
   MED, and an extra witness session (`n_peers + 1`) records each receipt. Both
-  start only after the daemon's End-of-RIB on each session. The wait runs from
+  start after End-of-RIB where supported (see OpenBGPD above). The wait runs from
   the tick, immediately before the source writes the UPDATE, to the witness's
   receipt: the quantity rrharness's cold-join marker train reports (stamped at
   its FIFO admission), so a stalled socket shows as wait. Both sessions run
@@ -644,10 +659,9 @@ reloadstall <n_peers> <total_prefixes> <daemon_port> <daemon_pid> \
   The pair's own route-server policy isolates it. The witness's export chain
   admits only the probe prefix and the source's admits nothing, so neither
   session ever queues fleet rows (table transfer, flap fan-out or reload
-  re-export). The probe adds no export denial to the fleet: a denied route in
-  a member's update group rules out the daemon's clean shared reload
-  transition (ADR-0105), so a fleet probe term would change the path the probe
-  measures. Members therefore receive the probe prefix, one small UPDATE per
+  re-export). The probe adds no export denial to the fleet: an extra denial
+  could change which reload path runs (ADR-0105).
+  Members therefore receive the probe prefix, one small UPDATE per
   20 ms each; their readers strip it before every other measure. The pair's
   chains are the same in both generations, so a reload that changes every
   member (the IXP S2 shape) is probed too. The summary reports

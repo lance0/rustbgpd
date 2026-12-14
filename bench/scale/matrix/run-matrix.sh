@@ -277,6 +277,38 @@ if [ "${1:-}" = --self-test-changed-row ]; then
 fi
 
 CELLS=("$@")
+# Give all three generators the identical stable set, including on the silent arm.
+if [[ -v GEN_IXP_DENIED || -v RELOADSTALL_PROBE_COVERAGE_ONLY ]]; then
+    echo 'matrix derives the denied set and probe marker requirement' >&2
+    exit 2
+fi
+if [[ -v RELOADSTALL_IXP_WITNESS ]]; then
+    if [[ ! $RELOADSTALL_IXP_WITNESS =~ ^(clean|filtered)$ || $COMPETITOR_GENERATION != current ||
+          ! $N_PEERS =~ ^[1-9][0-9]*$ || ! $TOTAL =~ ^[1-9][0-9]*$ ||
+          -n $CHANGED_PEERS$PROBE_PREFIXES || $MEMBERSHIP_CHURN != 0 ||
+          ${RELOADSTALL_UPDATE_WAIT:-} != [01] ]]; then
+        echo 'IXP witness needs current images, a full fleet, clean|filtered and explicit RELOADSTALL_UPDATE_WAIT=0|1' >&2
+        exit 2
+    fi
+    for var in ${!RELOADSTALL_@} ${!GEN_@}; do
+        case "$var" in
+            RELOADSTALL_IXP_WITNESS|RELOADSTALL_UPDATE_WAIT|RELOADSTALL_CYCLE_QUIESCE_SECS) ;;
+            *) echo "IXP witness cannot be combined with $var" >&2; exit 2 ;;
+        esac
+    done
+    export GEN_UPDATE_WAIT=1
+    if [[ $RELOADSTALL_IXP_WITNESS == filtered ]]; then
+        if ((TOTAL % N_PEERS || TOTAL / N_PEERS <= 16 || TOTAL > 65536 * 100)); then
+            echo 'filtered witness needs equal slices of at least 17 routes in the base space' >&2
+            exit 2
+        fi
+        GEN_IXP_DENIED=""
+        for ((i=TOTAL-16; i<TOTAL; i++)); do
+            GEN_IXP_DENIED+=" $((20 + (i >> 16))).$(((i >> 8) & 255)).$((i & 255)).0/24"
+        done
+        export GEN_IXP_DENIED
+    fi
+fi
 [ ${#CELLS[@]} -eq 0 ] && CELLS=(rustbgpd bird openbgpd)
 if [ "${RELOADSTALL_PACING_WINDOWS:-0}" = 1 ] && { [ "${CELLS[*]}" != rustbgpd ] ||
     [ "$RELOADS" != 2 ] || [ -n "${CHANGED_PEERS:-}" ] || [ -n "$FLAPSTORM" ] || [ "$MEMBERSHIP_CHURN" != 0 ] ||
@@ -810,6 +842,9 @@ run_cell() {
 
     # Harness in the background so the RSS guard can abort the cell.
     local settlement_env=() harness_guard=()
+    if [[ -v RELOADSTALL_IXP_WITNESS && $cell == openbgpd ]]; then
+        settlement_env+=(RELOADSTALL_PROBE_COVERAGE_ONLY=1)
+    fi
     if [ "$MEMBERSHIP_CHURN" = 1 ]; then
         harness_guard=(timeout -k 10 "${membership_cap}s")
         local stage_command
