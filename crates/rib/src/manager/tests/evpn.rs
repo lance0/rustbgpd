@@ -5266,3 +5266,74 @@ fn evpn_displaced_route_attributes_leave_the_intern_table() {
         );
     }
 }
+
+/// The sticky-conflict alert builds its remote-claim set from
+/// `QueryEvpnRemoteMacs`, which returns the Loc-RIB winner per Type 2 key.
+/// A fresh remote sticky advertisement that shares its exact
+/// `(RD, Ethernet tag, MAC, IP)` key with our own non-sticky route is still
+/// that key's winner — RFC 7432 §15 ranks sticky ahead of the mobility
+/// sequence — so the originator sees the claim whichever route arrived
+/// first, even at the local sequence ceiling.
+#[test]
+fn evpn_remote_mac_query_sees_sticky_claim_sharing_local_key() {
+    let source = Ipv4Addr::new(10, 0, 0, 2);
+    let peer = peer_v4(source);
+    let mac = [0xAA, 0xBB, 0xCC, 0x00, 0x00, 0x79];
+    let remote = make_evpn_macip(source, mac, Some(5), true);
+    let key = remote.key();
+    let mut local = make_evpn_macip(Ipv4Addr::UNSPECIFIED, mac, Some(u32::MAX), false);
+    local.origin_type = crate::route::RouteOrigin::Local;
+    assert_eq!(local.key(), key);
+
+    let announce_local = |manager: &mut RibManager| {
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::InjectEvpn {
+            route: local.clone(),
+            origin: crate::update::LocalEvpnOrigin::Native,
+            reply,
+        });
+        response.try_recv().unwrap().unwrap();
+    };
+    let announce_remote = |manager: &mut RibManager| {
+        manager.enqueue_routes_received(
+            peer,
+            vec![],
+            vec![],
+            vec![],
+            vec![],
+            vec![remote.clone()],
+            vec![],
+            None,
+        );
+        drain_route_chunks(manager);
+    };
+
+    // Both arrival orders.
+    for local_first in [false, true] {
+        let (_tx, rx) = mpsc::channel(16);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        manager.handle_update(registering_peer_up(peer, 0));
+        if local_first {
+            announce_local(&mut manager);
+            announce_remote(&mut manager);
+        } else {
+            announce_remote(&mut manager);
+            announce_local(&mut manager);
+        }
+
+        assert_eq!(manager.loc_rib.get_evpn(&key).unwrap().peer, peer);
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_update(RibUpdate::QueryEvpnRemoteMacs { reply });
+        let rows = response.try_recv().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key(), key);
+        assert_eq!(rows[0].peer, peer);
+        assert!(
+            rows[0]
+                .extended_communities()
+                .iter()
+                .any(|ec| ec.as_mac_mobility() == Some((true, 5))),
+            "the sticky claim must reach the originator's query"
+        );
+    }
+}

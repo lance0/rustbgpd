@@ -5995,7 +5995,9 @@ not advertise that MAC itself.
   learned MAC and a fresh remote sticky Type 2 overlap in the same VNI,
   in either order and regardless of IP bindings. Advertisements do not
   change. The originator logs at most one conflict per second; `suppressed`
-  counts other conflicts since the previous warning.
+  counts other conflicts since the previous warning. The check reads best
+  paths, so two static claims under one identical route key can hide the
+  remote one.
 
 For the full enablement story, gate ladder, and known limitations,
 see [docs/project/evpn-enablement.md](../project/evpn-enablement.md). For a step-by-step
