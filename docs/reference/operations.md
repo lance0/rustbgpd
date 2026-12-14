@@ -1064,6 +1064,11 @@ is close to one table per policy pair. Peers whose export change is their own
 table, so the change scales with distinct policy chains times table size: at
 a full table, on the order of a second per such peer.
 
+After a policy change, the session that prepares the shared table reads its
+own client's messages only after it finishes that table. In a 700-client test
+with 400,400 routes, this delayed incoming messages by about half a second
+without dropping them.
+
 The largest eligible pair goes first. The other pairs follow in order of
 first appearance. A step can include all Established peers of a pair, even
 more than 100. For additional pairs this requires an export-only change,
@@ -2245,6 +2250,10 @@ routes, subject to writer availability. Look for
 `bgp_update_group_recovery_fallback_total` by cause and
 `bgp_outbound_commit_refusals_total{reason="selection_gate"}` for the client.
 
+If the client changes or leaves its update group before the new policy's
+routes reach it, rustbgpd may send route attributes again after the hold,
+including unchanged attributes.
+
 The two caps are compiled-in constants that account for reserved proof
 capacity, not configuration settings or RSS limits. The daemon exports them as
 `bgp_update_group_recovery_limit_bytes{scope="peer"}` and
@@ -2383,9 +2392,10 @@ then stops early counts its cancellation cause instead.
 For `source_departure`, a non-GR source with more than 1,024 physical unicast
 slots normally retires its input in pages, including when an outbound prefix
 limit is configured. A client that was at its limit can then hold fewer routes
-than the limit while the pages run. One recovery after the departure fills the
-free slots, up to about one second later. `slot_busy` means another departure
-owns the cursor. `selection_release` means selection deferral may hold a family.
+than the limit while the pages run. Recovery fills the free slots,
+normally within about one second after the departure. A backlog or a slow
+reader can delay recovery. `slot_busy` means another departure owns the cursor.
+`selection_release` means selection deferral may hold a family.
 `ineligible_shape` covers other route families (including retained EVPN, VPN
 or labeled storage), configured conditional advertisements, and enabled RFC
 9117 FlowSpec validation. The last two read several prefixes together, and a
