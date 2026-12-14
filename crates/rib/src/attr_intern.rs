@@ -7,7 +7,8 @@
 //! but stored one copy *per peer* when many peers carry the same set —
 //! the common route-reflector / route-server reality (reflection
 //! preserves `NEXT_HOP`, so dual-fed clients advertise byte-identical
-//! attribute vectors).
+//! attribute vectors). A split table is reclaimed one shard per actor turn
+//! for large callers; small or unsplit tables keep the immediate full sweep.
 //!
 //! Ownership makes this lock-free: the manager task is the only writer,
 //! so the table is a plain field threaded by `&mut` — no `Mutex`, no
@@ -24,9 +25,9 @@
 use crate::adj_rib_out::{RetirementCheckpoint, RetirementProgress};
 
 //
-// The gc pass remains an O(table) sweep. Receive-path frequency is bounded,
-// but each sweep still visits the global table. Revisit incremental sweeping
-// if a single large-table sweep exceeds the actor work budget.
+// The gc pass is paged by shard on a split table. Receive-path frequency is
+// bounded, and a single actor turn visits at most one shard; unsplit tables
+// are small enough that their one shard is the whole table.
 
 use std::sync::Arc;
 
@@ -44,6 +45,10 @@ pub struct AttrInternTable {
     /// Whole-table sweeps run, for work-count tests.
     #[cfg(test)]
     pub(crate) sweeps: usize,
+    /// Next shard to sweep in a paged round, and whether one is active.
+    gc_cursor: usize,
+    gc_active: bool,
+    gc_shards: usize,
 }
 
 impl AttrInternTable {
@@ -92,11 +97,60 @@ impl AttrInternTable {
         {
             self.sweeps += 1;
         }
+        self.gc_active = false;
+        self.gc_cursor = 0;
         self.set.retain(|a, ()| {
             checkpoint.checkpoint(RetirementProgress::Progress);
             Arc::strong_count(a) > 1
         });
         checkpoint.checkpoint(RetirementProgress::Boundary);
+    }
+
+    /// Begin a paged sweep, restarting at shard 0. Called when the caller
+    /// needs every shard after this point visited, even if one was running.
+    pub(crate) fn begin_gc_round(&mut self) {
+        self.gc_active = true;
+        self.gc_cursor = 0;
+        self.gc_shards = self.set.shards().len();
+    }
+
+    /// Sweep one shard. Returns true when this step completed the round.
+    /// A split or grow between steps restarts the cursor at shard 0.
+    pub(crate) fn sweep_gc_page(&mut self, checkpoint: &mut impl RetirementCheckpoint) -> bool {
+        if !self.gc_active {
+            return true;
+        }
+        let shards = self.set.shards().len();
+        if shards != self.gc_shards {
+            self.gc_shards = shards;
+            self.gc_cursor = 0;
+        }
+        checkpoint.checkpoint(RetirementProgress::Boundary);
+        #[cfg(test)]
+        {
+            self.sweeps += usize::from(self.gc_cursor == 0);
+        }
+        self.set.shards_mut()[self.gc_cursor].retain(|(a, ())| {
+            checkpoint.checkpoint(RetirementProgress::Progress);
+            Arc::strong_count(a) > 1
+        });
+        self.gc_cursor += 1;
+        checkpoint.checkpoint(RetirementProgress::Boundary);
+        if self.gc_cursor >= shards {
+            self.gc_active = false;
+            self.gc_cursor = 0;
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(crate) fn gc_split(&self) -> bool {
+        self.set.shards().len() > 1
+    }
+
+    pub(crate) fn gc_round_active(&self) -> bool {
+        self.gc_active
     }
 
     /// Number of unique interned attribute sets.

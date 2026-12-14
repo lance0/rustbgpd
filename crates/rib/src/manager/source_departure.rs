@@ -699,7 +699,7 @@ impl RibManager {
                 super::with_executor_handoff(|| {
                     self.with_replacement_readiness(|manager| {
                         manager.prune_exact_export_rejections();
-                        manager.finish_peer_attribute_gc();
+                        manager.begin_peer_attribute_gc_round();
                     });
                 });
             }

@@ -2033,3 +2033,105 @@ fn evpn_export_repeated_processing_does_not_promote_receiver_unique_outcomes() {
         fixture.drain_outbound();
     }
 }
+
+fn paged_attr_fixture(n: u32) -> (RibManager, Vec<Option<Arc<AttrSet>>>) {
+    use rustbgpd_wire::{AsPath, AsPathSegment, Origin, PathAttribute};
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let mut held: Vec<Option<Arc<AttrSet>>> = Vec::with_capacity(n as usize);
+    let mut state = 0x9e37_79b9_u32;
+    for index in 0..n {
+        state ^= state << 13;
+        state ^= state >> 17;
+        state ^= state << 5;
+        let count = 3 + (index % 4);
+        let asns = (0..count)
+            .map(|k| 65_000 + index.wrapping_mul(7).wrapping_add(k))
+            .collect::<Vec<_>>();
+        let mut attrs = AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath {
+                segments: vec![AsPathSegment::AsSequence(asns)],
+            }),
+            PathAttribute::NextHop(Ipv4Addr::from(0x0a00_0000 + index)),
+            PathAttribute::Communities(
+                (0..(2 + (index % 4)))
+                    .map(|k| 0x0100_0000 + index.wrapping_mul(5).wrapping_add(k))
+                    .collect(),
+            ),
+        ]);
+        manager.attr_intern.intern(&mut attrs);
+        held.push(Some(attrs));
+        let nuisance = Box::new([u64::from(state); 4]);
+        std::hint::black_box(&nuisance);
+    }
+    assert_eq!(manager.attr_intern.len(), n as usize);
+    (manager, held)
+}
+
+#[test]
+fn paged_attr_gc_visits_one_shard_per_limit_and_timer_call() {
+    use crate::manager::slice_timing::checkpoint_count;
+    for n in [64_000_u32, 256_000] {
+        let (mut manager, _held) = paged_attr_fixture(n);
+        let limit = n as usize / 8 + 256;
+        let before = checkpoint_count();
+        manager.defer_attr_gc(4_096);
+        let limit_visits = checkpoint_count() - before;
+        assert!(
+            limit_visits <= limit,
+            "n={n}: limit branch visited {limit_visits} > {limit}"
+        );
+        let before = checkpoint_count();
+        manager.gc_attr_intern_on_timer();
+        let timer_visits = checkpoint_count() - before;
+        assert!(
+            timer_visits <= limit,
+            "n={n}: timer visited {timer_visits} > {limit}"
+        );
+    }
+}
+
+#[test]
+fn paged_round_frees_dead_sets_and_updates_the_gauge() {
+    let n = 64_000_u32;
+    let dead = 4_096_usize;
+    let (mut manager, mut held) = paged_attr_fixture(n);
+    for slot in held.iter_mut().take(dead) {
+        *slot = None;
+    }
+    manager.begin_peer_attribute_gc_round();
+    for _ in 0..64 {
+        manager.gc_attr_intern_on_timer();
+        if !manager.attr_intern.gc_round_active() && manager.attr_intern_gc_deadline.is_none() {
+            break;
+        }
+    }
+    assert_eq!(manager.attr_intern.len(), n as usize - dead);
+    assert_eq!(
+        gauge_metric_value(&manager.metrics, "bgp_rib_attr_intern_global_size", &[]),
+        f64::from(n - u32::try_from(dead).unwrap())
+    );
+}
+
+#[test]
+fn paged_attr_gc_leaves_dead_sets_for_later_shards() {
+    let n = 64_000_u32;
+    let dead = 4_096_usize;
+    let (mut manager, mut held) = paged_attr_fixture(n);
+    for slot in held.iter_mut().take(dead) {
+        *slot = None;
+    }
+    manager.defer_attr_gc(4_096);
+    assert!(
+        manager.attr_intern.len() > n as usize - dead,
+        "one page freed every dead set; the table was not paged"
+    );
+    for _ in 0..64 {
+        manager.gc_attr_intern_on_timer();
+        if !manager.attr_intern.gc_round_active() && manager.attr_intern_gc_deadline.is_none() {
+            break;
+        }
+    }
+    assert_eq!(manager.attr_intern.len(), n as usize - dead);
+}
