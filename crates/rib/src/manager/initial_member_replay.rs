@@ -846,7 +846,11 @@ impl RibManager {
             | Cause::ReleaseFanout
             | Cause::SelectionRelease
             | Cause::AlreadyDirty => true,
-            Cause::ForcedResync => !self.peer_orf_filters.contains_key(&peer),
+            // The paged reconcile resends only unicast. A rule admitted
+            // since registration also needs fresh wire attributes on GSHUT.
+            Cause::ForcedResync => {
+                !self.peer_orf_filters.contains_key(&peer) && self.grouped_unicast_only(peer)
+            }
             _ => false,
         } && (!dirty || self.resync_reconcile_refusal(peer, true).is_ok());
         let mut cause = cause;

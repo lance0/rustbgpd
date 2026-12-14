@@ -335,7 +335,7 @@ async fn first_flowspec_rule_at_registration_or_mid_replay_precedes_its_marker()
             while let Ok(update) = rx.try_recv() {
                 for route in update.announce.iter() {
                     assert!(!ends.contains(&MIXED[0]));
-                    seen.insert(route.prefix);
+                    assert!(seen.insert(route.prefix));
                 }
                 for announced in &update.flowspec_announce {
                     assert!(!ends.contains(&MIXED[1]));
@@ -356,8 +356,85 @@ async fn first_flowspec_rule_at_registration_or_mid_replay_precedes_its_marker()
         }
         assert_eq!(ends, HashSet::from(MIXED));
         assert_eq!((seen.len(), rules), (ROWS, 1));
+        assert!(
+            manager.adj_ribs_out[&peer]
+                .get_flowspec(&rule.selection_key())
+                .is_some()
+        );
         assert!(!manager.owes(peer, MIXED[1]));
         assert!(!manager.dirty_peers.contains(&peer));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn mixed_replay_preserves_private_withdrawals_and_forced_refresh() {
+    for force in [false, true] {
+        let Published {
+            mut manager,
+            tx: _tx,
+            _founder,
+            ..
+        } = published();
+        let peer = receiver(1);
+        let mut rx = client(&mut manager, 1, 64, None, &MIXED);
+        settle(&mut manager);
+        let key = crate::test_support::make_flowspec_route(OTHER).selection_key();
+        insert_first_rule(&mut manager);
+        assert!(manager.is_initial_member_replay(peer));
+        assert_eq!(
+            rx.try_recv().unwrap().flowspec_announce[0].selection_key(),
+            key
+        );
+        assert!(manager.adj_ribs_out[&peer].get_flowspec(&key).is_some());
+
+        if force {
+            // Transport adds GSHUT after export, so the RIB must resend even
+            // an unchanged rule that arrived after registration.
+            let (reply, result) = oneshot::channel();
+            manager.handle_update(RibUpdate::RefreshPeerOutbound { peer, reply });
+            result.await.unwrap().unwrap();
+        } else {
+            manager.handle_update(other_route_input(|update| {
+                let RibUpdate::RoutesReceived {
+                    flowspec_withdrawn, ..
+                } = update
+                else {
+                    unreachable!()
+                };
+                flowspec_withdrawn.push(key.clone());
+            }));
+            drain_route_chunks(&mut manager);
+        }
+        let mut changes = Vec::new();
+        let mut ends = HashSet::new();
+        for _ in 0..128 {
+            while let Ok(update) = rx.try_recv() {
+                for row in update.flowspec_announce {
+                    assert!(!ends.contains(&MIXED[1]));
+                    changes.push((true, row.selection_key()));
+                }
+                for row in update.flowspec_withdraw {
+                    assert!(!ends.contains(&MIXED[1]));
+                    changes.push((false, row));
+                }
+                for family in update.end_of_rib {
+                    assert!(ends.insert(family));
+                }
+            }
+            if ends.len() == 2 {
+                break;
+            }
+            manager.wake_initial_member_replay();
+            manager.advance_pending_initial_registration();
+            manager.resync_dirty_peers_bounded();
+            manager.retry_eor_markers_bounded();
+        }
+        assert_eq!(ends, HashSet::from(MIXED));
+        assert_eq!(
+            manager.adj_ribs_out[&peer].get_flowspec(&key).is_some(),
+            force
+        );
+        assert_eq!(changes, [(force, key)]);
     }
 }
 

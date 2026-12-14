@@ -9367,8 +9367,8 @@ impl RibManager {
         })
     }
 
-    // A unicast group can also carry clients with private EVPN work.
-    fn grouped_unicast_only(&self, peer: PeerId) -> bool {
+    // A unicast group can also carry clients with private EVPN or FlowSpec work.
+    pub(super) fn grouped_unicast_only(&self, peer: PeerId) -> bool {
         self.grouped_member_of(peer).is_some()
             && self
                 .peer_sendable_families
