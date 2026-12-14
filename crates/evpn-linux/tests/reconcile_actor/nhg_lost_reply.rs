@@ -399,6 +399,20 @@ async fn withdrawal_spares_a_row_on_another_nexthop() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn scalar_conversion_spares_a_group_that_arrived_after_the_dump() {
+    let mut h = spawn();
+    let ours = extern_learn_row(mac(1), "10.0.0.2");
+    h.handle.pre_load_fdb(vni(100), other_group_row(1));
+    h.handle
+        .edit_next_dump(move |dump| dump.insert_fdb(vni(100), ours));
+    publish(&mut h, 1, grouped(&[1])).await;
+    publish(&mut h, 2, grouped(&[1])).await;
+    assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(1)), Some(77));
+    assert!(h.handle.nexthop_ops().is_empty());
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn lost_repair_spares_the_replacement_on_withdrawal() {
     let mut h = spawn();
     publish(&mut h, 1, grouped(&[1])).await;
@@ -493,12 +507,26 @@ async fn group_row_without_its_bridge_half_is_repaired() {
     }
 }
 
-/// A group MAC that turns plain must not end in an add the kernel
-/// rejects because another controller's group row is in the way.
 #[tokio::test(start_paused = true)]
-async fn conversion_to_plain_clears_a_row_on_another_nexthop() {
-    use rustbgpd_evpn::DataplaneOpKind;
+async fn partial_dump_does_not_surrender_a_still_owned_group() {
+    let mut h = spawn();
+    publish(&mut h, 1, grouped(&[1])).await;
+    let mut bridge = other_group_row(1);
+    bridge.nh_id = None;
+    bridge.protocol = Some(186);
+    h.handle
+        .edit_next_dump(move |dump| dump.insert_fdb(vni(100), bridge));
+    publish(&mut h, 2, grouped(&[1])).await;
+    publish(&mut h, 3, grouped(&[])).await;
+    assert!(!h.handle.kernel_has_fdb(vni(100), mac(1)));
+    assert!(h.handle.nexthop_ops().is_empty());
+    h.shutdown().await;
+}
 
+/// Giving up a group row cancels the rest of the conversion, including
+/// the plain Add that Linux would reject over another writer's NHID.
+#[tokio::test(start_paused = true)]
+async fn conversion_to_plain_spares_a_row_on_another_nexthop() {
     let mut h = spawn();
     publish(&mut h, 1, grouped(&[1])).await;
     h.handle.pre_load_fdb(vni(100), other_group_row(1));
@@ -506,19 +534,13 @@ async fn conversion_to_plain_clears_a_row_on_another_nexthop() {
     plain
         .insert(vni(100), mac(1), entry(VTEPS[0], None))
         .unwrap();
-    let report = publish(&mut h, 2, plain.build()).await;
-    let kinds: Vec<_> = report.applied.iter().map(|op| &op.kind).collect();
-    assert!(
-        matches!(
-            kinds.as_slice(),
-            [
-                DataplaneOpKind::RemoveFdbNhg { .. },
-                DataplaneOpKind::RemoveRemoteFdb { .. },
-                DataplaneOpKind::AddRemoteFdb { .. },
-            ]
-        ),
-        "{kinds:?}"
-    );
+    let plain = plain.build();
+    for generation in 2..=3 {
+        let report = publish(&mut h, generation, plain.clone()).await;
+        assert!(report.failed.is_empty(), "{:?}", report.failed);
+        assert_eq!(h.handle.kernel_fdb_nh_id(vni(100), mac(1)), Some(77));
+    }
+    assert!(h.handle.nexthop_ops().is_empty());
     h.shutdown().await;
 }
 

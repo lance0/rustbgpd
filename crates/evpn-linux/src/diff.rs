@@ -821,12 +821,13 @@ fn emit_single_dst_pass(
             vlan,
             group_key,
         });
-        // That delete spares a row on any other nexthop, which the kernel
-        // won't convert in place either. Clear it like an untracked one.
-        let tracked = groups.group(&group_key).map(|group| group.id);
-        if let Some(row) = snapshot
-            .find_fdb_in_vlan(vni, mac, vlan)
-            .filter(|row| row.nh_id.is_some() && row.nh_id != tracked)
+        // Only an untracked group needs the marker-row conversion below.
+        // A tracked group's delete rechecks its ID and surrenders the key
+        // on mismatch; never plan a second delete for the replacement.
+        if groups.group(&group_key).is_none()
+            && let Some(row) = snapshot
+                .find_fdb_in_vlan(vni, mac, vlan)
+                .filter(|row| row.nh_id.is_some())
         {
             conversions.push(DataplaneOp::RemoveRemoteFdb {
                 vni,

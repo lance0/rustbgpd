@@ -119,6 +119,53 @@ async fn cleanup_run(receipts: u8) -> Run {
 }
 
 #[tokio::test(start_paused = true)]
+async fn preserved_router_mac_is_retired_but_not_counted_as_reaped() {
+    use rustbgpd_evpn_linux::AdoptedL3VxlanFdbTarget::SingleDst;
+
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        l3_adoption_reap_deferral: Duration::from_secs(1),
+        ..ReconcileActorConfig::for_tests()
+    });
+    h.handle.set_ip_vrf_status(l3_vrf_id(), l3_ready_status());
+    h.handle.set_l3vxlan_ifindex(l3_vrf_id(), L3_IFINDEX);
+    h.handle
+        .pre_load_l3_vxlan_fdb(L3_IFINDEX, router_mac(0), hop(0), true);
+    h.intent_tx
+        .send(l3_intent(1, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+
+    // The pass and reap dumps see the original destination. Only the
+    // final targeted read sees that a different writer replaced it.
+    h.handle
+        .pre_load_l3_vxlan_fdb(L3_IFINDEX, router_mac(0), hop(1), true);
+    for _ in 0..2 {
+        h.handle.edit_next_l3_dump(|dump| {
+            dump.l3vxlan_fdb
+                .get_mut(&(L3_IFINDEX, router_mac(0)))
+                .unwrap()
+                .target = SingleDst { dst: Some(hop(0)) };
+        });
+    }
+    let reads = h.handle.l3_fdb_lookup_calls();
+    h.intent_tx
+        .send(l3_intent(2, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    let report = wait_for_generation(&mut h, 2).await;
+    assert_eq!(h.handle.l3_fdb_lookup_calls(), reads + 1);
+    assert!(h.handle.kernel_has_l3_vxlan_fdb(L3_IFINDEX, router_mac(0)));
+    assert_eq!(report.l3_adoption_counters.l3vxlan_fdb_reaped, 0);
+    let dumps = h.handle.l3_adoption_dump_calls();
+    h.intent_tx
+        .send(l3_intent(3, l3_ip_vrfs(), RemoteIpPrefixTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert_eq!(h.handle.l3_adoption_dump_calls(), dumps);
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn census_is_per_pass_not_per_receipt() {
     let one = cleanup_run(1).await;
     let many = cleanup_run(3).await;

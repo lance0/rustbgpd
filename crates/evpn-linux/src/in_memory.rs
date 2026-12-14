@@ -567,6 +567,25 @@ impl Dataplane for InMemoryDataplane {
         }
     }
 
+    async fn apply_remote_fdb(
+        &mut self,
+        op: &DataplaneOp,
+    ) -> Result<crate::FdbApplyOutcome, DataplaneError> {
+        self.apply(op).await?;
+        if let &DataplaneOp::RemoveRemoteFdb { vni, mac, vlan, .. } = op
+            && self
+                .state
+                .lock()
+                .expect("poisoned")
+                .kernel
+                .find_fdb_in_vlan(vni, mac, vlan)
+                .is_some()
+        {
+            return Ok(crate::FdbApplyOutcome::Preserved);
+        }
+        Ok(crate::FdbApplyOutcome::Applied)
+    }
+
     fn reap_remote_fdb(
         &mut self,
         vni: EvpnInstanceId,
@@ -690,6 +709,16 @@ impl Dataplane for InMemoryDataplane {
         mac: MacAddress,
         vlan: Option<u16>,
     ) -> impl Future<Output = Result<Option<KernelFdbEntry>, DataplaneError>> + Send {
+        self.confirm_remote_fdb(vni, mac, vlan, false)
+    }
+
+    fn confirm_remote_fdb(
+        &mut self,
+        vni: EvpnInstanceId,
+        mac: MacAddress,
+        vlan: Option<u16>,
+        surrendered: bool,
+    ) -> impl Future<Output = Result<Option<KernelFdbEntry>, DataplaneError>> + Send {
         let silent = self.silent_removal(vni);
         let mut state = self.state.lock().expect("poisoned");
         state.remote_fdb_lookup_calls += 1;
@@ -709,6 +738,10 @@ impl Dataplane for InMemoryDataplane {
             Err(DataplaneError::Io(std::io::Error::other(
                 "injected remote FDB keyed lookup failure",
             )))
+        } else if surrendered && state.kernel.local_fdb.contains_key(&(vni, vlan, mac)) {
+            Err(DataplaneError::InvalidArgument(
+                "bridge key occupied".into(),
+            ))
         } else {
             Ok(match state.kernel.flood(vni) {
                 Some(entry) if mac == crate::snapshot::ZERO_MAC => Some(KernelFdbEntry {
@@ -2308,7 +2341,7 @@ impl NexthopOps for InMemoryDataplane {
         mac: MacAddress,
         vlan: Option<u16>,
         nh_id: Option<u32>,
-    ) -> Result<(), DataplaneError> {
+    ) -> Result<crate::FdbApplyOutcome, DataplaneError> {
         if let Some(wait) = self.silent_removal(vni) {
             return Err(wait.await);
         }
@@ -2321,7 +2354,7 @@ impl NexthopOps for InMemoryDataplane {
                 if (*v, *m, *l) == (vni, mac, vlan))
         });
         if !lands {
-            return reply;
+            return reply.map(|()| crate::FdbApplyOutcome::Applied);
         }
         if state.remote_fdb_lookup_missing_vnis.contains(&vni) {
             return Err(DataplaneError::LinkNotFound {
@@ -2333,12 +2366,12 @@ impl NexthopOps for InMemoryDataplane {
             .find_fdb_in_vlan(vni, mac, vlan)
             .is_some_and(|row| row.differs_from_nexthop(nh_id))
         {
-            return reply;
+            return reply.map(|()| crate::FdbApplyOutcome::Preserved);
         }
         // Idempotent — slice 3b coordinator may issue this on
         // already-removed rows during stale cleanup.
         state.kernel.remove_fdb_in_vlan(vni, mac, vlan);
-        reply
+        reply.map(|()| crate::FdbApplyOutcome::Applied)
     }
 
     async fn install_l3_fdb_nhg_row(

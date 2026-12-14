@@ -336,9 +336,12 @@ async fn round_trip_install_and_remove_fdb_nhg() {
 
     // A delete for another nexthop, or for a plain row, leaves this one.
     for other in [Some(group_id + 1), None] {
-        dp.remove_fdb_nhg_row(vni, test_mac, None, other)
-            .await
-            .expect("skipped delete");
+        assert_eq!(
+            dp.remove_fdb_nhg_row(vni, test_mac, None, other)
+                .await
+                .expect("skipped delete"),
+            rustbgpd_evpn_linux::FdbApplyOutcome::Preserved
+        );
         assert_eq!(bridge_fdb_show(), fdb, "{other:?}");
     }
 
