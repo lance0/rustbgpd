@@ -3725,6 +3725,11 @@ impl RibManager {
                         super::retire_vec(keys, &mut || manager.replacement_checkpoint_at("retirement", false));
                     }
                     manager.replacement_checkpoint(true);
+                    if !rs_asns.is_empty() {
+                        manager.group_ribs.get_mut(&destination)
+                            .expect("inventory checked the group")
+                            .seal_empty_rs_index();
+                    }
                     let inventory = Box::new(inventory.finish(&mut |force| manager.replacement_checkpoint(force)));
                     debug!(
                         announce_len = inventory.announce.len(),
