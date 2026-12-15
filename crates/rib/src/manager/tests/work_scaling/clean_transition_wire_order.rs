@@ -273,6 +273,8 @@ struct Run {
 /// Optional variations of [`run`].
 #[derive(Default)]
 struct Extra {
+    /// Start with no control communities, including on the sender's keys.
+    untagged: bool,
     /// Applied at the enqueue, once the inventory is sealed, to a pending
     /// mover.
     guard: Option<Guard>,
@@ -438,7 +440,7 @@ async fn run_with(
         unreachable!()
     };
     for (row, route) in announced.iter_mut().enumerate() {
-        let (communities, large_communities) = if row < TAGGED {
+        let (communities, large_communities) = if !extra.untagged && row < TAGGED {
             control(Tags::Share(70), row)
         } else {
             (vec![], vec![])
@@ -455,17 +457,13 @@ async fn run_with(
     }
     manager.handle_update(inventory);
     drain_route_chunks(&mut manager);
-    // The sender's keys: one it withdraws, one tagged "not to member 2".
-    manager.handle_update(from_sender(
-        vec![
-            (0, vec![]),
-            (
-                1,
-                vec![PathAttribute::LargeCommunities(vec![large(0, 65_102)])],
-            ),
-        ],
-        &[],
-    ));
+    // Unless starting untagged, key 1 is already hidden from member 2.
+    let tags = if extra.untagged {
+        vec![]
+    } else {
+        vec![PathAttribute::LargeCommunities(vec![large(0, 65_102)])]
+    };
+    manager.handle_update(from_sender(vec![(0, vec![]), (1, tags)], &[]));
     drain_route_chunks(&mut manager);
     let mut wires: Vec<Wire> = (0..receivers.len()).map(|_| Wire::default()).collect();
     record_all(&mut wires, &mut receivers, false);
@@ -610,6 +608,16 @@ async fn run_with(
                 });
                 record_all(&mut wires, &mut receivers, false);
                 at_reply = wires.iter().map(|wire| wire.sequence.len()).collect();
+                if extra.untagged {
+                    let group = &manager.group_ribs[&manager.grouped_member_of(member(2)).unwrap()];
+                    assert_eq!(group.rs_index_rows(), group.fresh_rs_index_rows());
+                    for index in [2, 3] {
+                        assert_eq!(
+                            group.advertised_count_for(member(index)),
+                            wires[index].held.len()
+                        );
+                    }
+                }
                 if let Some(reply) = done.take_reply() {
                     let _ = reply.send(Ok(ExportPolicyCohortOutcome::Committed));
                 }
@@ -632,8 +640,9 @@ async fn run_with(
         };
         record_all(&mut wires, &mut receivers, still_pending);
     }
+    assert_eq!(phases.contains(&"variants"), !extra.untagged, "{phases:?}");
     assert!(
-        phases.contains(&"variants") && queue.is_none() && second.is_none(),
+        queue.is_none() && second.is_none(),
         "size {size} {seam:?}: the UPDATEs were enqueued; phases {phases:?}"
     );
     let backlog = manager.primary_backlog();
@@ -1483,6 +1492,34 @@ const KEY_B: usize = 6;
 fn announces(envelope: &str, key: usize) -> bool {
     let row = format!("+{}{{", Prefix::V4(prefix(SENT, key)));
     envelope.contains(&row)
+}
+
+#[tokio::test(start_paused = true)]
+async fn first_suppression_during_probe_reaches_the_mover_before_reply() {
+    let tag = PathAttribute::LargeCommunities(vec![large(0, 65_102)]);
+    // The first probe poll sees the sealed empty index. Enqueue the tag
+    // at the next probe seam, after at least one batch has used that proof.
+    let run = run_with(
+        SMALL,
+        Seam::Probe,
+        false,
+        Arrival::Together,
+        true,
+        vec![],
+        Extra {
+            untagged: true,
+            second: Some((Seam::Probe, vec![from_sender(vec![(1, vec![tag])], &[])])),
+            ..Extra::default()
+        },
+    )
+    .await;
+    assert_eq!(run.outcome, ExportPolicyCohortOutcome::Committed);
+    assert_eq!(run.owed, (1, false));
+    let key = Prefix::V4(prefix(SENT, 1)).to_string();
+    let target = &run.wires[2];
+    assert_eq!(target.sequence[run.at_reply[2] - 1], format!("-{key}"));
+    assert!(!target.held.contains_key(&key));
+    assert!(run.wires[3].held.contains_key(&key));
 }
 
 /// UPDATEs admitted at two seams merge in the pair's owed pass, while the
