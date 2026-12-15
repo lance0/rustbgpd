@@ -111,6 +111,142 @@ fn cold_discovery_is_paged_on_prepare_and_fenced_rollback() {
     }
 }
 
+/// A page is a cooperative yield, not a fresh grant of the whole primary
+/// work budget. Preserve the read seam and the physical probe bound.
+#[tokio::test(start_paused = true)]
+async fn cold_prestage_keeps_its_unspent_turn_across_discovery_pages() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    for members in [8, 32] {
+        let (mut manager, peers, mut feeds) = direct_clean_transition_manager(members, 1, None);
+        seed(&mut manager, &mut feeds, 4096);
+        manager.flush_poll_budget = Duration::MAX;
+        let (tx, rx) = mpsc::channel(1);
+        let (queries, query_rx) = mpsc::channel(1);
+        manager.rx = rx;
+        manager.query_rx = query_rx;
+        let (reply, mut prepared) = oneshot::channel();
+        manager.begin_destination_prestage(peers[0], Some(&community_chain(0xFDE8_2102)), reply);
+        let mut actor = Box::pin(manager.run_actor());
+        let mut step = || {
+            let before = visits();
+            assert!(
+                actor
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            visits() - before
+        };
+        assert_eq!(step(), REGISTRATION_PAGE_SIZE);
+
+        let fresh = make_route_with_lp(overlap_prefix(5000), OVERLAP_SOURCE, 100);
+        tx.try_send(test_routes_received(peer_v4(OVERLAP_SOURCE), vec![fresh]))
+            .unwrap();
+        let (reply, mut count) = oneshot::channel();
+        queries
+            .try_send(RibUpdate::QueryLocRibCount { reply })
+            .unwrap();
+        let next_page = step();
+        assert_eq!(
+            count.try_recv().unwrap(),
+            4096,
+            "read before the queued UPDATE"
+        );
+        assert_eq!(
+            tx.capacity(),
+            0,
+            "primary work took the next discovery page"
+        );
+
+        assert_eq!(next_page, REGISTRATION_PAGE_SIZE, "members={members}");
+        for _ in 0..64 {
+            if tx.capacity() == 1 && !prepared.is_empty() {
+                break;
+            }
+            assert!(step() <= REGISTRATION_PAGE_SIZE);
+        }
+        assert_eq!(
+            prepared.try_recv().unwrap(),
+            Ok(crate::update::DestinationPreparation::Staged)
+        );
+        assert_eq!(tx.capacity(), 1);
+        for feed in &mut feeds {
+            let update = feed.try_recv().map(delivered).unwrap();
+            assert_eq!(update.announce[0].prefix, Prefix::V4(overlap_prefix(5000)));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn discovery_deadline_does_not_restart_at_each_yield() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let (mut manager, peers, mut feeds) = direct_clean_transition_manager(8, 1, None);
+    seed(&mut manager, &mut feeds, 4096);
+    manager.flush_poll_budget = Duration::from_secs(1);
+    let (tx, rx) = mpsc::channel(1);
+    manager.rx = rx;
+    let (reply, mut prepared) = oneshot::channel();
+    manager.begin_destination_prestage(peers[0], Some(&community_chain(0xFDE8_2102)), reply);
+    let mut actor = Box::pin(manager.run_actor());
+    let mut step = || {
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+    };
+    step();
+    let routes = (5000..6025)
+        .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, 100))
+        .collect();
+    tx.try_send(test_routes_received(peer_v4(OVERLAP_SOURCE), routes))
+        .unwrap();
+    for _ in 0..2 {
+        tokio::time::advance(Duration::from_millis(300)).await;
+        let before = visits();
+        step();
+        assert_eq!(visits() - before, REGISTRATION_PAGE_SIZE);
+        assert_eq!(tx.capacity(), 0);
+    }
+
+    // The UPDATE wins at the original deadline, not one second after
+    // the latest yield. Both chunks must precede the next scan page.
+    tokio::time::advance(Duration::from_millis(400)).await;
+    let before = visits();
+    for _ in 0..8 {
+        step();
+        if visits() > before {
+            break;
+        }
+    }
+    assert_eq!(visits() - before, REGISTRATION_PAGE_SIZE);
+    assert_eq!(tx.capacity(), 1);
+    for rx in &mut feeds {
+        let mut received = 0;
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            received += update.announce.len();
+        }
+        assert_eq!(received, 1025);
+    }
+    for _ in 0..64 {
+        if !prepared.is_empty() {
+            break;
+        }
+        step();
+    }
+    assert_eq!(
+        prepared.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
+}
+
 /// Compare everything either writer emitted in this phase, including path IDs,
 /// source exclusions, next-hop overrides and withdrawals. Packet grouping is free.
 fn compare_exports(

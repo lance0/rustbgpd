@@ -9739,10 +9739,14 @@ impl RibManager {
             {
                 let primary_since =
                     prestage_primary_since.get_or_insert_with(std::time::Instant::now);
-                let slice_owed = primary_since.elapsed() >= self.flush_poll_budget
-                    && self.pending_route_batches.is_empty();
+                // Yield after every discovery page, but do not grant another
+                // full primary budget until the staging slice is spent.
+                let continuing =
+                    self.pending_route_batches.is_empty() && self.continue_discovery_slice();
+                let slice_owed = self.pending_route_batches.is_empty()
+                    && primary_since.elapsed() >= self.flush_poll_budget;
                 let retiring = self.transition_source_retiring().is_some();
-                if !slice_owed {
+                if !continuing && !slice_owed {
                     let started =
                         primary_run.start(std::time::Instant::now(), &self.actor_suspended);
                     if self.drain_primary_unit(retiring) {
@@ -9764,7 +9768,9 @@ impl RibManager {
                 }
                 prestage_primary_since = None;
                 self.drain_readiness_queries(None);
-                if optional_registration_due
+                if continuing {
+                    self.advance_destination_prestage();
+                } else if optional_registration_due
                     && self.registration_runnable()
                     && self.pending_route_batches.is_empty()
                 {

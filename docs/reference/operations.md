@@ -985,9 +985,12 @@ update, serves bounded reads where the transaction permits, then yields.
 Timer, destination-prestage and deferred-registration callers preserve
 route-before-EoR ordering while allowing reads between units. This removes
 a full-backlog drain fence; individual unit cost and sustained input can
-still delay a response or destination preparation. While a prepared
-export-policy destination has no members, churn updates its table and
-reconciliation journal without building an unused shared wire payload.
+still delay a response or destination preparation. During a policy reload,
+the RIB yields after each page of a new export table but can use the rest
+of its 25 ms slice for more pages before taking the next queued UPDATE.
+While a prepared export-policy destination has no members, churn updates
+its table and reconciliation journal without building an unused shared
+wire payload.
 The later transition derives its announcements from that current table.
 
 gNMI neighbor snapshots use the same live operator lane on listeners and

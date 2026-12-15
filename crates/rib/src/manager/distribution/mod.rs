@@ -1381,7 +1381,10 @@ pub(super) struct DestinationPrestage {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrestageTable {
-    Building,
+    /// Pages yield individually but share a wall-clock slice.
+    Building(Option<tokio::time::Instant>),
+    /// Discovery ended on a continuation. Cleanup waits for normal admission.
+    Discovered,
     Built,
     /// Incumbents own the maintained table. Prepare owns only the inventory and logs.
     Borrowed,
@@ -10734,7 +10737,7 @@ impl RibManager {
                     .get_mut(&destination)
                     .expect("created optional destination")
                     .prepare_optional_retirement();
-                Some(PrestageTable::Building)
+                Some(PrestageTable::Building(None))
             }
         }
     }
@@ -10841,6 +10844,20 @@ impl RibManager {
         false
     }
 
+    /// Decide once, before admitting primary work. If the deadline passes
+    /// after admission, the next page must not restart the slice clock.
+    pub(super) fn continue_discovery_slice(&mut self) -> bool {
+        let Some(DestinationPrestage {
+            table: PrestageTable::Building(started),
+            ..
+        }) = &mut self.pending_destination_prestage
+        else {
+            return false;
+        };
+        started.take_if(|start| start.elapsed() >= self.flush_poll_budget);
+        started.is_some()
+    }
+
     /// Advance unfenced staging or its optional inventory between ordinary route batches.
     pub(super) fn advance_destination_prestage(&mut self) {
         use crate::update::DestinationPreparation;
@@ -10848,7 +10865,7 @@ impl RibManager {
             return;
         }
         if let Some(prestage) = &mut self.pending_destination_prestage
-            && prestage.table == PrestageTable::Building
+            && matches!(prestage.table, PrestageTable::Building(_))
             && self.loc_rib.registration_scan_rewinds()
                 >= super::first_group_build::BEHIND_TURNS_BEFORE_SEAL
         {
@@ -10881,16 +10898,27 @@ impl RibManager {
                     .prestaged_inventory
                     .as_ref()
                     .is_none_or(|i| !i.failed.is_empty());
-                if prestage.table == PrestageTable::Building {
+                if let PrestageTable::Building(started) = prestage.table {
+                    let start = started.unwrap_or_else(tokio::time::Instant::now);
                     if !manager.stage_policy_destination_page(
                         prestage.destination,
                         &mut prestage.prefixes,
                         &mut prestage.cursor,
                         &mut prestage.memo,
                     ) {
+                        prestage.table = PrestageTable::Building(Some(start));
                         manager.pending_destination_prestage = Some(prestage);
                         return None;
                     }
+                    prestage.table = PrestageTable::Discovered;
+                    // A continuation can only spend its priority on discovery,
+                    // not on retiring the memo accumulated across all pages.
+                    if started.is_some() {
+                        manager.pending_destination_prestage = Some(prestage);
+                        return None;
+                    }
+                }
+                if prestage.table == PrestageTable::Discovered {
                     // Staged: release the walk's buffers, then build the
                     // transition inventory in the same unfenced slices.
                     prestage.table = PrestageTable::Built;
@@ -11078,8 +11106,11 @@ impl RibManager {
                 .and_then(|mut walk| {
                     // An incoming member takes the membership-cancellation path
                     // before it can bind to a partial destination.
-                    let staging = (walk.table == PrestageTable::Building)
-                        .then(|| Box::new(CancelledPrestage::new(walk.prefixes, walk.memo)));
+                    let staging = matches!(
+                        walk.table,
+                        PrestageTable::Building(_) | PrestageTable::Discovered
+                    )
+                    .then(|| Box::new(CancelledPrestage::new(walk.prefixes, walk.memo)));
                     manager.loc_rib.stop_policy_discovery(walk.destination);
                     manager.retire_cancelled_optional_destination(walk.destination, staging);
                     walk.reply.take()
