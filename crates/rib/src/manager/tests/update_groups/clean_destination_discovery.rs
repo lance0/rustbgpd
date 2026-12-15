@@ -247,6 +247,150 @@ async fn discovery_deadline_does_not_restart_at_each_yield() {
     );
 }
 
+/// Force a service cut after every inventory and probe chunk. Each short
+/// return must serve a read, not give primary work another full turn.
+#[tokio::test(start_paused = true)]
+async fn service_cuts_share_one_inventory_and_probe_allowance() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    const ROWS: usize = 8;
+    // Leave reads outstanding even if a regression also serves extra reads
+    // between a queued UPDATE and its route chunk.
+    const READS: usize = 128;
+    let mut waves = Vec::new();
+    for members in [8, 32] {
+        let (mut manager, peers, _feeds) = direct_clean_transition_manager(members, ROWS, None);
+        let (tx, rx) = mpsc::channel(1);
+        let (queries, query_rx) = mpsc::channel(READS);
+        manager.rx = rx;
+        manager.query_rx = query_rx;
+        manager.flush_poll_budget = Duration::from_secs(1);
+        let (reply, mut prepared) = oneshot::channel();
+        manager.begin_destination_prestage(peers[0], Some(&community_chain(0xFDE8_2102)), reply);
+        // Interrupt discovery after one row so the first actor poll
+        // finishes the page and yields before retiring the memo.
+        manager.service_deadline = Some(tokio::time::Instant::now());
+        manager.advance_destination_prestage();
+        let mut actor = Box::pin(manager.run_actor());
+        let mut step = || {
+            assert!(
+                actor
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        };
+        step();
+        tokio::time::advance(crate::manager::FLUSH_POLL_BUDGET).await;
+        // Outstanding reads keep the service deadline due. The actor
+        // serves one per poll and returns after one chunk of staging.
+        let mut reads = (0..READS)
+            .map(|_| {
+                let (reply, read) = oneshot::channel();
+                queries
+                    .try_send(RibUpdate::QueryLocRibCount { reply })
+                    .unwrap();
+                read
+            })
+            .collect::<Vec<_>>()
+            .into_iter();
+        step(); // Start inventory.
+        assert_eq!(reads.next().unwrap().try_recv().unwrap(), ROWS);
+        let enqueue = || {
+            let route = make_route_with_lp(overlap_prefix(5000), OVERLAP_SOURCE, 100);
+            tx.try_send(test_routes_received(peer_v4(OVERLAP_SOURCE), vec![route]))
+                .unwrap();
+        };
+        enqueue();
+        let mut short = 0;
+        let mut admitted = 0;
+        for mut read in reads.by_ref().take(2 * ROWS - 1) {
+            tokio::time::advance(Duration::from_millis(50)).await;
+            step();
+            read.try_recv().unwrap();
+            assert!(
+                prepared.is_empty(),
+                "K={members} cuts={short} admissions={admitted}"
+            );
+            short += 1;
+            if tx.capacity() == 1 {
+                admitted += 1;
+                enqueue();
+            }
+        }
+        waves.push((short, admitted));
+        // The original deadline expires before the final probe chunk,
+        // not a second after the latest read or the start of probing.
+        tokio::time::advance(Duration::from_millis(250)).await;
+        step();
+        assert_eq!(tx.capacity(), 1);
+        for _ in 0..4 {
+            if !prepared.is_empty() {
+                break;
+            }
+            step();
+        }
+        assert_eq!(
+            prepared.try_recv().unwrap(),
+            Ok(crate::update::DestinationPreparation::Staged)
+        );
+    }
+    assert_eq!(waves, [(2 * ROWS - 1, 0); 2]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn retired_inventory_does_not_take_another_turn_ahead_of_an_update() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    for abandon in [true, false] {
+        let (mut manager, peers, _feeds) = direct_clean_transition_manager(8, 8, None);
+        let next = community_chain(0xFDE8_2102);
+        commit_fenced(&mut manager, &peers[..2], &next);
+        let destination = manager.grouped_member_of(peers[0]).unwrap();
+        let (tx, rx) = mpsc::channel(1);
+        manager.rx = rx;
+        manager.flush_poll_budget = Duration::from_secs(1);
+        let (reply, prepared) = oneshot::channel();
+        manager.begin_destination_prestage(peers[2], Some(&next), reply);
+        manager.service_deadline = Some(tokio::time::Instant::now());
+        manager.advance_destination_prestage();
+        assert_eq!(
+            manager.prestaged_inventory.as_ref().unwrap().announce.len(),
+            1
+        );
+        if abandon {
+            drop(prepared);
+        } else {
+            // The two last incumbents leave the borrowed table during
+            // service. Its partial inventory now needs retirement.
+            for &peer in &peers[..2] {
+                manager.handle_peer_slow_state(peer, true);
+            }
+            assert!(!manager.group_ribs.contains_key(&destination));
+            assert!(prepared.is_empty());
+        }
+        let route = make_route_with_lp(overlap_prefix(5000), OVERLAP_SOURCE, 100);
+        tx.try_send(test_routes_received(peer_v4(OVERLAP_SOURCE), vec![route]))
+            .unwrap();
+        let mut actor = Box::pin(manager.run_actor());
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(
+            tx.capacity(),
+            1,
+            "cleanup preempted the UPDATE: abandon={abandon}"
+        );
+    }
+}
+
 /// Compare everything either writer emitted in this phase, including path IDs,
 /// source exclusions, next-hop overrides and withdrawals. Packet grouping is free.
 fn compare_exports(

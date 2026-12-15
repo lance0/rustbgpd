@@ -9739,10 +9739,10 @@ impl RibManager {
             {
                 let primary_since =
                     prestage_primary_since.get_or_insert_with(std::time::Instant::now);
-                // Yield after every discovery page, but do not grant another
-                // full primary budget until the staging slice is spent.
+                // Page boundaries and timer/read service can interrupt a
+                // staging slice without granting a fresh primary budget.
                 let continuing =
-                    self.pending_route_batches.is_empty() && self.continue_discovery_slice();
+                    self.pending_route_batches.is_empty() && self.continue_prestage_slice();
                 let slice_owed = self.pending_route_batches.is_empty()
                     && primary_since.elapsed() >= self.flush_poll_budget;
                 let retiring = self.transition_source_retiring().is_some();

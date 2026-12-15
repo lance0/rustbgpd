@@ -988,6 +988,8 @@ a full-backlog drain fence; individual unit cost and sustained input can
 still delay a response or destination preparation. During a policy reload,
 the RIB yields after each page of a new export table but can use the rest
 of its 25 ms slice for more pages before taking the next queued UPDATE.
+If a timer or read interrupts the table comparison or export checks,
+the RIB serves it and resumes those checks with the time left in the slice.
 While a prepared export-policy destination has no members, churn updates
 its table and reconciliation journal without building an unused shared
 wire payload.
