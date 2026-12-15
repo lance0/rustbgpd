@@ -10960,10 +10960,11 @@ impl RibManager {
                     manager.replacement_checkpoint(true);
                     return prestage.reply.take().map(|reply| (reply, result));
                 }
-                if manager.poll_budget_spent(start.into_std()) {
-                    // A timer or read may be due before the staging budget expires.
-                    // Offer service now, then resume against the original deadline.
-                    prestage.slice_started = Some(start);
+                // Use the same clock as admission, including when Tokio time
+                // is paused. Only an early service cut leaves time to resume.
+                let spent = start.elapsed() >= manager.flush_poll_budget;
+                if spent || manager.service_due() {
+                    prestage.slice_started = (!spent).then_some(start);
                     manager.pending_destination_prestage = Some(prestage);
                     return None;
                 }

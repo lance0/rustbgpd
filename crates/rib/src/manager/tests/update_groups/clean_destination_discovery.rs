@@ -340,6 +340,37 @@ async fn service_cuts_share_one_inventory_and_probe_allowance() {
     assert_eq!(waves, [(2 * ROWS - 1, 0); 2]);
 }
 
+/// Even if service catches up, the time between admission and the first
+/// stride still belongs to the original slice.
+#[tokio::test(start_paused = true)]
+async fn resumed_inventory_charges_time_after_admission() {
+    let (mut manager, peers, _feeds) = direct_clean_transition_manager(8, 8, None);
+    let next = community_chain(0xFDE8_2102);
+    commit_fenced(&mut manager, &peers[..2], &next);
+    manager.flush_poll_budget = Duration::from_secs(60);
+    let (reply, mut prepared) = oneshot::channel();
+    manager.begin_destination_prestage(peers[2], Some(&next), reply);
+    manager.service_deadline = Some(tokio::time::Instant::now());
+    manager.advance_destination_prestage();
+    manager.service_deadline = None;
+    assert!(manager.continue_prestage_slice());
+
+    tokio::time::advance(manager.flush_poll_budget).await;
+    manager.advance_destination_prestage();
+    assert!(prepared.is_empty(), "resumed with a fresh budget");
+    assert_eq!(
+        manager.prestaged_inventory.as_ref().unwrap().announce.len(),
+        2,
+        "only one indivisible stride beyond the original deadline"
+    );
+    assert!(!manager.continue_prestage_slice());
+    manager.advance_destination_prestage();
+    assert_eq!(
+        prepared.try_recv().unwrap(),
+        Ok(crate::update::DestinationPreparation::Staged)
+    );
+}
+
 #[tokio::test(start_paused = true)]
 async fn retired_inventory_does_not_take_another_turn_ahead_of_an_update() {
     use crate::manager::tests::lifecycle::test_routes_received;
