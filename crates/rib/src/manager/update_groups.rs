@@ -1798,6 +1798,22 @@ impl GroupRibOut {
         }
     }
 
+    /// After a fenced inventory, skip the first member's table walk only
+    /// when every source control input is known empty. Passthrough groups
+    /// read the staged routes instead, so an empty side map proves nothing.
+    pub(in crate::manager) fn seal_empty_rs_index(&mut self) {
+        if self.members.is_empty()
+            && self.rs_members.is_empty()
+            && self.rs_index_proof.is_none()
+            && !self.source_control_passthrough
+            && self.source_attrs.is_empty()
+            && self.rs_fallback.is_empty()
+            && self.rs_tagged.is_empty()
+        {
+            self.rs_index_proof = Some(RsIndexProof::Sealed);
+        }
+    }
+
     /// Index `slots` of a memberless destination's table during the
     /// unfenced prestaged inventory walk. The walk's key log covers every
     /// later write, and the fenced take re-indexes those keys.

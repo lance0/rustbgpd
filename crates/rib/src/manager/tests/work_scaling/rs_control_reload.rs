@@ -5,8 +5,8 @@
 //! control communities in several shares and forms.
 use super::super::update_groups::{community_chain, start_clean_transition};
 use super::*;
-use crate::manager::distribution::CleanPolicyTransitionAdvance;
 use crate::manager::distribution::rs_control::{apply_rs_control_egress, rs_control_verdict};
+use crate::manager::distribution::{CleanPolicyTransitionAdvance, PendingCleanPolicyTransition};
 use crate::update::{ExportPolicyCohortOutcome, PeerExportPolicyReplacement};
 use rustbgpd_wire::LargeCommunity;
 
@@ -89,6 +89,10 @@ struct Reload {
     counters: Vec<(u64, u64)>,
     /// Keys the rs-control member installs visited (`add_rs_member`).
     install: usize,
+    /// Members sent and destination keys indexed in the first commit turn.
+    first_commit: Option<(usize, usize)>,
+    /// Longest commit turn after the first member's possible index build.
+    later_commit: usize,
 }
 
 fn rs_member_install() -> usize {
@@ -261,6 +265,13 @@ fn reload_cohort(
     }
     while let Some(pending) = manager.pending_clean_policy_transition.take() {
         let phase = pending.phase_name();
+        let indexed = || {
+            slice_timing::group_work()
+                .get("pcb_rs_index_keys")
+                .copied()
+                .unwrap_or(0)
+        };
+        let before = (pending.commit_cursor() == Some(0)).then(indexed);
         let work = checkpoints_in(|| match manager.advance_clean_policy_transition(pending) {
             CleanPolicyTransitionAdvance::Continue(next) => {
                 manager.pending_clean_policy_transition = Some(next);
@@ -284,6 +295,16 @@ fn reload_cohort(
                 }
             }
         });
+        if let Some(before) = before {
+            let sent = manager
+                .pending_clean_policy_transition
+                .as_ref()
+                .and_then(PendingCleanPolicyTransition::commit_cursor)
+                .unwrap_or(all.len());
+            reload.first_commit = Some((sent, indexed() - before));
+        } else if phase == "commit" {
+            reload.later_commit = reload.later_commit.max(work[ALL]);
+        }
         let longest = reload.longest_by_phase.entry(phase).or_default();
         *longest = (*longest).max(work[ALL]);
         reload.turn(work);
@@ -468,9 +489,9 @@ fn rs_control_reload_counts_match_the_authoritative_apply() {
 }
 
 /// The verdict pass over every rule class is paged like the inventory walk:
-/// with 32,768 distinct control sets, each phase after staging keeps its
-/// longest turn within 1.2x the untagged clean path's, and the variant phase
-/// within 1.2x the untagged inventory turn it follows. Staging retires its
+/// with 32,768 distinct control sets, each phase between staging and commit
+/// keeps its longest turn within 1.2x the untagged clean path's, and the variant
+/// phase within 1.2x the untagged inventory turn it follows. Staging retires its
 /// export memo, one entry per distinct attribute set, in one turn; that cost
 /// is the same with or without rule classes and is not bounded here.
 #[test]
@@ -492,7 +513,7 @@ fn rs_control_reload_pages_the_rule_verdicts() {
         assert_eq!(reload.clean, Some(ExportPolicyCohortOutcome::Committed));
     }
     for (phase, &work) in &distinct.longest_by_phase {
-        if matches!(*phase, "classify" | "stage") {
+        if matches!(*phase, "classify" | "stage" | "commit") {
             continue;
         }
         let bar = untagged
@@ -513,31 +534,61 @@ fn rs_control_reload_pages_the_rule_verdicts() {
         distinct.total.get("rs_rule_verdicts").copied().unwrap_or(0) >= ROWS,
         "every rule's verdict taken"
     );
+    // The first member collects and indexes the keys. A different turn
+    // drains the named and rule_rows maps once each. Allow one production
+    // slice beyond either pair of walks, not another walk per member.
+    let large = paged_reload(LARGE, ROWS, Tags::Distinct);
+    let turns = [distinct, large].map(|reload| {
+        assert_eq!(reload.clean, Some(ExportPolicyCohortOutcome::Committed));
+        assert_eq!(reload.first_commit, Some((1, ROWS)));
+        reload.longest_by_phase["commit"]
+    });
+    let ceiling = 2 * ROWS + super::super::POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE;
+    assert!(turns.iter().all(|&work| work <= ceiling), "{turns:?}");
+    assert!(turns[1] * 10 <= turns[0] * 11, "{turns:?}");
 }
 
-/// A commit stride charges each member the keys its rs-control install
-/// visits: with about 12% of the rows announce-to-none, the longest commit
-/// turn stays within 1.2x the untagged one and flat from 8 to 32 members.
+/// Even without Prepare, an empty set of source communities lets the
+/// first writer start alongside its peers without indexing the table.
+#[test]
+fn cold_untagged_reload_commits_a_full_first_stride() {
+    let first = [SMALL, LARGE].map(|size| {
+        let reload = paged_reload(size, 4_096, Tags::None);
+        assert_eq!(reload.clean, Some(ExportPolicyCohortOutcome::Committed));
+        reload.first_commit.unwrap()
+    });
+    assert_eq!(first, [(super::super::COMMIT_MEMBERS_PER_POLL, 0); 2]);
+}
+
+/// One charged member per test stride, including after index creation. For
+/// every 100 rows at most 70 carry controls: at most every sixth one
+/// names all members, and at most every eighth names this member.
+/// Count both collecting and adjusting a key. Round that upper bound
+/// up to a power of two to allow for per-envelope and terminal work.
 #[test]
 fn rs_control_reload_commit_strides_charge_member_installs() {
     const ROWS: usize = 4_096;
-    let mut commits = Vec::new();
-    for size in [SMALL, LARGE] {
-        let untagged = paged_reload(size, ROWS, Tags::None);
-        let tagged = paged_reload(size, ROWS, Tags::Share(70));
-        let (plain, ruled) = (
-            untagged.longest_by_phase["commit"],
-            tagged.longest_by_phase["commit"],
-        );
-        eprintln!("K={size}: commit turn {ruled} tagged, {plain} untagged");
+    const TAGGED: usize = 70;
+    let keys = ROWS.div_ceil(100) * (TAGGED.div_ceil(6) + TAGGED.div_ceil(NAMED));
+    let ceiling = (2 * keys).next_power_of_two();
+    let commits = [SMALL, LARGE].map(|size| {
+        let tagged = paged_reload(size, ROWS, Tags::Share(TAGGED));
         assert_eq!(tagged.clean, Some(ExportPolicyCohortOutcome::Committed));
-        assert!(
-            ruled * 10 <= plain * 12,
-            "K={size}: commit turn {ruled} against {plain} untagged"
-        );
-        commits.push(ruled);
+        (
+            tagged.longest_by_phase["commit"],
+            tagged.later_commit,
+            tagged.first_commit,
+        )
+    });
+    eprintln!("K=8/32: {commits:?}, correction ceiling {ceiling}");
+    for (work, later, first) in commits {
+        // Only the first turn can also collect and index all table keys.
+        assert!(later <= ceiling, "{later} > {ceiling}");
+        assert!(work <= 2 * ROWS + ceiling, "{work}");
+        assert_eq!(first, Some((1, ROWS)));
     }
-    assert!(commits[1] * 10 <= commits[0] * 11, "{commits:?}");
+    assert!(commits[1].0 * 10 <= commits[0].0 * 11, "{commits:?}");
+    assert!(commits[1].1 * 10 <= commits[0].1 * 11, "{commits:?}");
 }
 
 /// A member's private rows are rewritten a route slice per probe stride: a
