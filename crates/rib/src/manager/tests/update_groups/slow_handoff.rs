@@ -192,14 +192,62 @@ fn queued_rejoin_passes_unrelated_cold_registration() {
     );
 }
 
-fn isolated_without_policy(m: &mut RibManager) {
+#[test]
+fn queued_rejoin_reuses_a_policy_founders_table() {
+    let (mut m, _feeds) = fleet(3, 4097);
+    isolated_with_policy(&mut m, Some(deny_default_prefix_chain()));
+    m.handle_update(RibUpdate::PeerSlowState {
+        peer: member(2),
+        session_id: 1,
+        slow: true,
+    });
+    m.handle_update(signal(false));
+    m.first_group_build_min_routes = 1;
+    let (tx, _joining) = mpsc::channel(32);
+    let mut up = registration_with_sender(member(4), 1, tx);
+    if let RibUpdate::PeerUp {
+        sendable_families,
+        export_policy,
+        ..
+    } = &mut up
+    {
+        *sendable_families = ipv4_sendable();
+        *export_policy = Some(deny_default_prefix_chain());
+    }
+    m.handle_update(up);
+    assert!(m.first_group_build.is_some());
+    for _ in 0..32 {
+        if m.slow_handoff.is_none() {
+            break;
+        }
+        m.advance_slow_handoff();
+    }
+    assert!(
+        !m.slow_handoff_runnable(),
+        "recovery must not race a private build of the same policy"
+    );
+    for _ in 0..32 {
+        if m.first_group_build.is_none() {
+            break;
+        }
+        m.advance_first_group_build();
+    }
+    assert!(m.slow_handoff_runnable());
+    assert_eq!(finish(&mut m), 4097);
+    assert_eq!(
+        m.grouped_member_of(member(1)),
+        m.grouped_member_of(member(4))
+    );
+}
+
+fn isolated_with_policy(m: &mut RibManager, export_policy: Option<PolicyChain>) {
     m.handle_update(signal(true));
     finish(m);
     let (reply, mut ack) = oneshot::channel();
     m.handle_update(RibUpdate::ReplacePeerExportPolicy {
         expected_registration: None,
         peer: member(1),
-        export_policy: None,
+        export_policy,
         reply,
     });
     assert_eq!(ack.try_recv().unwrap(), Ok(()));
@@ -209,7 +257,7 @@ fn isolated_without_policy(m: &mut RibManager) {
 fn queued_rejoin_gets_the_slot_when_a_conflicting_founder_cannot_catch_up() {
     use crate::manager::first_group_build::BEHIND_TURNS_BEFORE_SEAL;
     let (mut m, mut feeds) = fleet(3, 4097);
-    isolated_without_policy(&mut m);
+    isolated_with_policy(&mut m, None);
     m.handle_update(RibUpdate::PeerSlowState {
         peer: member(2),
         session_id: 1,
@@ -243,6 +291,15 @@ fn queued_rejoin_gets_the_slot_when_a_conflicting_founder_cannot_catch_up() {
         m.advance_first_group_build();
     }
     assert!(m.slow_handoff_runnable());
+    // Primary intake can run between the last retirement page and the
+    // queued rejoin. A fresh founder must not reset the wait budget.
+    let (tx, _rx) = mpsc::channel(32);
+    m.handle_update(crate::manager::tests::lifecycle::test_peer_up(
+        member(5),
+        1,
+        tx,
+    ));
+    assert!(m.slow_handoff_runnable(), "a second founder took the slot");
     settle_fallback(&mut m);
     assert!(m.grouped_member_of(member(1)).is_some());
     assert_eq!(m.actual_unicast_advertised_count(member(1)), 4097);
@@ -251,7 +308,7 @@ fn queued_rejoin_gets_the_slot_when_a_conflicting_founder_cannot_catch_up() {
 #[test]
 fn reserved_recovery_joins_at_publication_during_another_peers_copy() {
     let (mut m, _feeds) = fleet(3, 4097);
-    isolated_without_policy(&mut m);
+    isolated_with_policy(&mut m, None);
     let _joining = cold_founder(&mut m);
     m.handle_update(RibUpdate::PeerSlowState {
         peer: member(2),

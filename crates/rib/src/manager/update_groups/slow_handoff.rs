@@ -124,17 +124,19 @@ impl Move {
 }
 
 impl RibManager {
+    // Never intern a prospective key or change isolation during lookahead.
+    fn slow_rejoin_key(&self, peer: PeerId) -> Option<super::GroupKey> {
+        let input = self.installed_group_classifier_input(peer, self.export_policy_for(peer));
+        self.group_key_without_chain_id(peer, input, true)
+    }
+
     fn handoff_group(&self, peer: PeerId, slow: bool) -> Option<usize> {
         let gid = if slow {
             self.grouped_member_of(peer)?
         } else {
-            // Only rejoin an existing group. Never intern a prospective key
-            // or change the published isolation flag during lookahead.
-            let chain = self.export_policy_for(peer);
-            let input = self.installed_group_classifier_input(peer, chain);
-            let mut key = self.group_key_without_chain_id(peer, input, true)?;
+            let mut key = self.slow_rejoin_key(peer)?;
             self.update_groups
-                .existing_registration_group(&mut key, chain)?
+                .existing_registration_group(&mut key, self.export_policy_for(peer))?
         };
         let group = self.group_ribs.get(&gid)?;
         let private = self.adj_ribs_out.get(&peer)?;
@@ -295,17 +297,33 @@ impl RibManager {
     // Only a conflicting private build owns that destination. It must also
     // count this waiter toward its ordinary lag limit.
     pub(in crate::manager) fn slow_rejoin_waits_for(&self, gid: usize) -> bool {
-        self.slow_handoff.is_none()
-            && self.waiting_slow.front().is_some_and(|r| {
-                !r.slow
-                    && self.mutation_targets_first_group(
-                        &crate::RibUpdate::PeerSlowState {
-                            peer: r.peer,
-                            session_id: r.session,
-                            slow: false,
-                        },
-                        gid,
-                    )
+        let Some(r) = self.waiting_slow.front() else {
+            return false;
+        };
+        if self.slow_handoff.is_some()
+            || r.slow
+            || !r.peer.is_live()
+            || self.outbound_session_ids.get(&r.peer) != Some(&r.session)
+        {
+            return false;
+        }
+        // Writer reservation only recognizes policy-free recoveries. A
+        // queued recovery can also reuse a policy-bearing founder. Compare
+        // that one retained chain, not the whole registry on every poll.
+        let Some(expected) = self.update_groups.group_key(gid) else {
+            return false;
+        };
+        let same_chain = match (expected.chain, self.export_policy_for(r.peer)) {
+            (None, None) => true,
+            (Some(id), Some(chain)) => self.update_groups.chains[id]
+                .as_ref()
+                .is_some_and(|c| c.same_policies(chain)),
+            _ => false,
+        };
+        same_chain
+            && self.slow_rejoin_key(r.peer).is_some_and(|mut key| {
+                key.chain = expected.chain;
+                &key == expected
             })
     }
 

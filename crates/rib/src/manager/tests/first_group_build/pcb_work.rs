@@ -574,6 +574,76 @@ fn crowded_prefix_losing_path_churn_still_joins() {
     assert_eq!(delivered_rows(&mut rx), [(prefix, peer_v4(OTHER))]);
 }
 
+#[test]
+fn two_alternating_repairs_cannot_starve_a_queued_rejoin() {
+    let (mut m, _tx, _) = fixture(0);
+    let _client = register(&mut m, 1, CLIENT_ASN);
+    let _siblings = [2, 3].map(|n| {
+        let (sender, rx) = mpsc::channel(32);
+        m.handle_update(test_peer_up(receiver(n), 1, sender));
+        rx
+    });
+    seed(&mut m, 2, 128);
+    // Cross the minimum handoff size with ordinary single-path prefixes.
+    let rows = (2..1026)
+        .map(|i| route(prefixes(i)[0], SOURCE, 200))
+        .collect();
+    m.handle_update(test_routes_received(peer_v4(SOURCE), rows));
+    drain_route_chunks(&mut m);
+    m.initial_member_replays.min_routes = Some(1);
+    let slow = |n, slow| RibUpdate::PeerSlowState {
+        peer: receiver(n),
+        session_id: 1,
+        slow,
+    };
+    m.handle_update(slow(1, true));
+    m.handle_update(slow(2, true));
+    assert!(m.slow_handoff.is_some());
+    m.handle_update(slow(1, false));
+    let _founder = register(&mut m, 4, CLIENT_ASN);
+    assert!(m.first_group_build.is_some());
+    for _ in 0..32 {
+        if m.slow_handoff.is_none() {
+            break;
+        }
+        m.advance_slow_handoff();
+    }
+    assert!(!m.slow_handoff_runnable());
+    // Change B while A ranks and vice versa. Never invalidate the active
+    // rank or fill even one page of the repair queue.
+    let mut next = 0;
+    let mut changes = 0;
+    for _ in 0..512 {
+        if m.slow_handoff_runnable() {
+            break;
+        }
+        let prefix = prefixes(next)[0];
+        if !m.loc_rib.registration_candidate_queued(&prefix) {
+            let losing = route(prefix, OTHER, 101 + (changes / 2) % 2);
+            m.handle_update(test_routes_received(peer_v4(OTHER), vec![losing]));
+            drain_route_chunks(&mut m);
+            changes += 1;
+        }
+        let queued = m.loc_rib.registration_candidate_queued(&prefix);
+        m.advance_first_group_build();
+        if queued && !m.loc_rib.registration_candidate_queued(&prefix) {
+            next ^= 1;
+        }
+    }
+    assert!(changes > 2);
+    assert!(
+        m.slow_handoff_runnable(),
+        "the recovery still waits after 512 turns"
+    );
+    assert_paced_fallbacks_where(
+        &m.metrics,
+        |job| job == "per_client_best_build",
+        &[("per_client_best_build", "lag", 1.0)],
+    );
+    m.advance_slow_handoff();
+    assert!(m.grouped_member_of(receiver(1)).is_some());
+}
+
 // A founder disconnect while a crowded prefix is partly ranked retires its
 // candidate rows within the same per-poll budget as the build.
 #[test]
