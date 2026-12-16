@@ -3729,9 +3729,20 @@ mod tests {
             rib_status: proto::NeighborRibStatus::Unspecified as i32,
             ..Default::default()
         };
-        let (_, unbound) = protocol_row(&state, &unbound).unwrap();
-        assert!(unbound["routes"]["exported"].is_null());
-        assert_eq!(unbound["rib_status"], "unbound");
+        // Birdwatcher exposes addressed protocols only. An unbound
+        // interface on a partial page must not hide an addressed session.
+        let visible = finish_neighbor_list(
+            vec![unbound, row(proto::NeighborRibStatus::Timeout, None)],
+            true,
+        )
+        .unwrap();
+        let [session] = visible.as_slice() else {
+            panic!("only the addressed session should be visible");
+        };
+        let (_, protocol) = protocol_row(&state, session).unwrap();
+        assert_eq!(protocol["neighbor_address"], "192.0.2.1");
+        assert!(protocol["routes"]["exported"].is_null());
+        assert_eq!(protocol["rib_status"], "timeout");
     }
 
     #[test]
