@@ -715,6 +715,14 @@ holds whole members up to one route slice of work, but the total remains
 O(rs-control members × announce-to-none keys). The authoritative batch still
 refuses a tagged cohort.
 
+**Amended:** 2026-12-15 — when preparation misses its deadline, the fenced
+inventory can still prove that a new group's control index is empty.
+A policy that can modify standard or large communities stores the original
+attributes of every source that carries them. If that store, the fallback
+lists and the index are empty, the first member need not scan the table.
+Passthrough policies cannot use this proof. The commit stride still charges
+all actual indexing and per-member control lookups.
+
 **Amended:** 2026-12-06 — the authoritative batch carries tagged keys under
 the same rule classes. Its inventory walk interns each changed row's source
 control set as a rule and refuses the cohort as

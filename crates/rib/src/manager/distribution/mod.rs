@@ -1370,6 +1370,8 @@ pub(super) struct DestinationPrestage {
     /// The current group of the preparing peer: the transition's source.
     source: usize,
     table: PrestageTable,
+    /// Discovery pages and service interruptions yield without renewing the slice.
+    slice_started: Option<tokio::time::Instant>,
     pub(super) inventory_complete: bool,
     peer: PeerId,
     prefixes: Vec<Prefix>,
@@ -1382,12 +1384,20 @@ pub(super) struct DestinationPrestage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrestageTable {
     Building,
+    /// Discovery ended on a continuation. Cleanup waits for normal admission.
+    Discovered,
     Built,
     /// Incumbents own the maintained table. Prepare owns only the inventory and logs.
     Borrowed,
 }
 
 impl DestinationPrestage {
+    fn abandoned(&self) -> bool {
+        self.reply
+            .as_ref()
+            .is_some_and(tokio::sync::oneshot::Sender::is_closed)
+    }
+
     pub(super) fn owned_destination(&self) -> Option<usize> {
         (self.table != PrestageTable::Borrowed).then_some(self.destination)
     }
@@ -3715,6 +3725,11 @@ impl RibManager {
                         super::retire_vec(keys, &mut || manager.replacement_checkpoint_at("retirement", false));
                     }
                     manager.replacement_checkpoint(true);
+                    if !rs_asns.is_empty() {
+                        manager.group_ribs.get_mut(&destination)
+                            .expect("inventory checked the group")
+                            .seal_empty_rs_index();
+                    }
                     let inventory = Box::new(inventory.finish(&mut |force| manager.replacement_checkpoint(force)));
                     debug!(
                         announce_len = inventory.announce.len(),
@@ -10689,6 +10704,7 @@ impl RibManager {
                 destination,
                 source,
                 table,
+                slice_started: None,
                 inventory_complete: false,
                 peer,
                 prefixes: Vec::new(),
@@ -10795,12 +10811,7 @@ impl RibManager {
         if self
             .pending_destination_prestage
             .as_ref()
-            .is_some_and(|prestage| {
-                prestage
-                    .reply
-                    .as_ref()
-                    .is_some_and(tokio::sync::oneshot::Sender::is_closed)
-            })
+            .is_some_and(DestinationPrestage::abandoned)
         {
             self.discard_prepared_export_destination();
             return true;
@@ -10841,6 +10852,27 @@ impl RibManager {
         false
     }
 
+    /// Decide once, before admitting primary work. If the deadline passes
+    /// after admission, the next chunk must not restart the slice clock.
+    pub(super) fn continue_prestage_slice(&mut self) -> bool {
+        let Some(walk) = &mut self.pending_destination_prestage else {
+            return false;
+        };
+        walk.slice_started
+            .take_if(|start| start.elapsed() >= self.flush_poll_budget);
+        if walk.slice_started.is_none() || walk.abandoned() {
+            return false;
+        }
+        // A group may have gone away or been recreated during service.
+        // Retiring its invalid inventory has no claim on this slice.
+        walk.table == PrestageTable::Building
+            || [walk.source, walk.destination].into_iter().all(|id| {
+                self.group_ribs
+                    .get(&id)
+                    .is_some_and(|group| group.inventory_log.is_some())
+            })
+    }
+
     /// Advance unfenced staging or its optional inventory between ordinary route batches.
     pub(super) fn advance_destination_prestage(&mut self) {
         use crate::update::DestinationPreparation;
@@ -10872,7 +10904,8 @@ impl RibManager {
             checkpoint();
 
             let mut prestage = manager.pending_destination_prestage.take()?;
-            let poll_start = std::time::Instant::now();
+            let resumed = prestage.slice_started.take();
+            let start = resumed.unwrap_or_else(tokio::time::Instant::now);
             loop {
                 checkpoint();
                 // No inventory means the pair failed the same admission
@@ -10888,9 +10921,19 @@ impl RibManager {
                         &mut prestage.cursor,
                         &mut prestage.memo,
                     ) {
+                        prestage.slice_started = Some(start);
                         manager.pending_destination_prestage = Some(prestage);
                         return None;
                     }
+                    prestage.table = PrestageTable::Discovered;
+                    // A continuation can only spend its priority on discovery,
+                    // not on retiring the memo accumulated across all pages.
+                    if resumed.is_some() {
+                        manager.pending_destination_prestage = Some(prestage);
+                        return None;
+                    }
+                }
+                if prestage.table == PrestageTable::Discovered {
                     // Staged: release the walk's buffers, then build the
                     // transition inventory in the same unfenced slices.
                     prestage.table = PrestageTable::Built;
@@ -10922,7 +10965,11 @@ impl RibManager {
                     manager.replacement_checkpoint(true);
                     return prestage.reply.take().map(|reply| (reply, result));
                 }
-                if manager.poll_budget_spent(poll_start) {
+                // Use the same clock as admission, including when Tokio time
+                // is paused. Only an early service cut leaves time to resume.
+                let spent = start.elapsed() >= manager.flush_poll_budget;
+                if spent || manager.service_due() {
+                    prestage.slice_started = (!spent).then_some(start);
                     manager.pending_destination_prestage = Some(prestage);
                     return None;
                 }
@@ -11078,8 +11125,11 @@ impl RibManager {
                 .and_then(|mut walk| {
                     // An incoming member takes the membership-cancellation path
                     // before it can bind to a partial destination.
-                    let staging = (walk.table == PrestageTable::Building)
-                        .then(|| Box::new(CancelledPrestage::new(walk.prefixes, walk.memo)));
+                    let staging = matches!(
+                        walk.table,
+                        PrestageTable::Building | PrestageTable::Discovered
+                    )
+                    .then(|| Box::new(CancelledPrestage::new(walk.prefixes, walk.memo)));
                     manager.loc_rib.stop_policy_discovery(walk.destination);
                     manager.retire_cancelled_optional_destination(walk.destination, staging);
                     walk.reply.take()

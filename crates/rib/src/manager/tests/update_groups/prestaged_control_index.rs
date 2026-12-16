@@ -7,6 +7,29 @@ use super::commit_source_retirement::{
 };
 use super::*;
 
+/// Unchanged suppressed rows still count, whether the new policy strips
+/// the tags or leaves them only on the staged route.
+#[test]
+fn cold_inventory_keeps_source_suppression_with_and_without_passthrough() {
+    for next in [
+        one_prefix_chain(0xFDE8_2102),
+        mods_chain(RouteModifications::default()),
+    ] {
+        let (mut manager, peers, _receivers) = rs_fixture(1, 8);
+        let named = peer_v4(Ipv4Addr::new(10, 42, 0, 101));
+        let mut wire =
+            rs_control_peer_up(&mut manager, named, 65_001, &one_prefix_chain(0xFDE8_2101));
+        assert_eq!(announced_prefixes(&mut wire).len(), 6);
+        let work = commit_fenced(&mut manager, &[peers[0], named], &next);
+        assert_eq!(work["pcb_rs_index_keys"], 8);
+        let group = &manager.group_ribs[&manager.grouped_member_of(peers[0]).unwrap()];
+        assert_eq!(group.advertised_count_for(named), 6);
+        assert_eq!(group.advertised_count_for(peers[0]), 8);
+        assert_eq!(group.rs_index_rows().len(), 2);
+        assert_eq!(group.rs_index_rows(), group.fresh_rs_index_rows());
+    }
+}
+
 /// The work-count regression: the first rs-control member indexes no row in
 /// the fence at any table size, and installs the prestaged index as built.
 #[test]

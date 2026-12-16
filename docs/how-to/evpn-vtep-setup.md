@@ -67,6 +67,10 @@ For manual SVD provisioning, upstream **iproute2 5.19** adds `ip link ...
 vnifilter` and `bridge vni`; older distribution packages need equivalent
 backports.
 
+While a remote MAC is still wanted, rustbgpd treats a different `extern_learn`
+VTEP or nexthop group on the managed VXLAN device as drift and can restore
+the configured forwarding path before a withdrawal takes effect.
+
 If another program replaces a remote MAC and rustbgpd gives up ownership,
 withdrawing and advertising the MAC again does not reclaim it. Both the bridge
 and VXLAN entries must be absent in single-entry lookups. An omission from a
