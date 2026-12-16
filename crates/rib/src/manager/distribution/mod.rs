@@ -75,7 +75,7 @@ mod rtc;
 mod unicast;
 mod vpn;
 
-pub(in crate::manager) use export_memo::{CancelledPrestage, ExportAdmission, ExportMemo};
+pub(in crate::manager) use export_memo::{ExportAdmission, ExportMemo, PrestageBuffers};
 pub(in crate::manager) use unicast::{
     AddPathKeys, blackholing, exact_exportable, lease_rejection, multipath_candidate_suppressed,
 };
@@ -1374,9 +1374,8 @@ pub(super) struct DestinationPrestage {
     slice_started: Option<tokio::time::Instant>,
     pub(super) inventory_complete: bool,
     peer: PeerId,
-    prefixes: Vec<Prefix>,
+    buffers: PrestageBuffers,
     cursor: usize,
-    memo: ExportMemo,
     reply:
         Option<tokio::sync::oneshot::Sender<Result<crate::update::DestinationPreparation, String>>>,
 }
@@ -1384,7 +1383,7 @@ pub(super) struct DestinationPrestage {
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrestageTable {
     Building,
-    /// Discovery ended on a continuation. Cleanup waits for normal admission.
+    /// The complete memberless table stays live while its walk buffers retire.
     Discovered,
     Built,
     /// Incumbents own the maintained table. Prepare owns only the inventory and logs.
@@ -1404,12 +1403,16 @@ impl DestinationPrestage {
 
     #[cfg(test)]
     pub(super) fn buffered_prefixes(&self) -> usize {
-        self.prefixes.len()
+        self.buffers.prefixes.len()
     }
 
-    pub(super) fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
-        super::retire_vec(&mut self.prefixes, checkpoint);
-        self.memo.retire_with(checkpoint);
+    #[cfg(test)]
+    pub(super) fn discovered_memo(&self) -> Option<(usize, usize)> {
+        self.retiring_buffers().then(|| self.buffers.remaining())
+    }
+
+    pub(super) fn retiring_buffers(&self) -> bool {
+        self.table == PrestageTable::Discovered
     }
 }
 
@@ -8221,8 +8224,8 @@ impl RibManager {
                     let _ = manager.discard_uncommitted_policy_transition_group(gid);
                 }
                 #[cfg(feature = "bench-internals")]
-                prestage.memo.record_replacement_capacities(manager);
-                prestage.retire_with(&mut || checkpoint());
+                prestage.buffers.memo.record_replacement_capacities(manager);
+                prestage.buffers.retire_with(&mut || checkpoint());
                 manager.replacement_checkpoint(true);
             }
             manager.metrics.set_rib_policy_transition_in_progress(true);
@@ -8945,8 +8948,10 @@ impl RibManager {
                 let _ = self.discard_uncommitted_policy_transition_group(gid);
             }
             #[cfg(feature = "bench-internals")]
-            prestage.memo.record_replacement_capacities(self);
-            prestage.retire_with(&mut || self.replacement_checkpoint(false));
+            prestage.buffers.memo.record_replacement_capacities(self);
+            prestage
+                .buffers
+                .retire_with(&mut || self.replacement_checkpoint(false));
             self.replacement_checkpoint(true);
         }
         let phase = std::time::Instant::now();
@@ -10707,9 +10712,8 @@ impl RibManager {
                 slice_started: None,
                 inventory_complete: false,
                 peer,
-                prefixes: Vec::new(),
+                buffers: PrestageBuffers::default(),
                 cursor: 0,
-                memo: ExportMemo::default(),
                 reply: Some(reply),
             });
             manager.reclaim_unused_update_group_policies();
@@ -10781,8 +10785,10 @@ impl RibManager {
             let _ = manager.discard_uncommitted_policy_transition_group(gid);
             manager.replacement_checkpoint(true);
             #[cfg(feature = "bench-internals")]
-            prestage.memo.record_replacement_capacities(manager);
-            prestage.retire_with(&mut || manager.replacement_checkpoint(false));
+            prestage.buffers.memo.record_replacement_capacities(manager);
+            prestage
+                .buffers
+                .retire_with(&mut || manager.replacement_checkpoint(false));
             manager.replacement_checkpoint(true);
             prestage.reply.take()
         });
@@ -10917,9 +10923,9 @@ impl RibManager {
                 if prestage.table == PrestageTable::Building {
                     if !manager.stage_policy_destination_page(
                         prestage.destination,
-                        &mut prestage.prefixes,
+                        &mut prestage.buffers.prefixes,
                         &mut prestage.cursor,
-                        &mut prestage.memo,
+                        &mut prestage.buffers.memo,
                     ) {
                         prestage.slice_started = Some(start);
                         manager.pending_destination_prestage = Some(prestage);
@@ -10934,12 +10940,13 @@ impl RibManager {
                     }
                 }
                 if prestage.table == PrestageTable::Discovered {
-                    // Staged: release the walk's buffers, then build the
-                    // transition inventory in the same unfenced slices.
+                    // Keep the table under distribution. Inventory must compare
+                    // its current rows, including edits between cleanup pages.
+                    if !prestage.buffers.retire_discovered_page(manager) {
+                        manager.pending_destination_prestage = Some(prestage);
+                        return None;
+                    }
                     prestage.table = PrestageTable::Built;
-                    #[cfg(feature = "bench-internals")]
-                    prestage.memo.record_replacement_capacities(manager);
-                    prestage.retire_with(&mut || checkpoint());
                     manager.begin_prestaged_transition_inventory(
                         prestage.source,
                         prestage.destination,
@@ -11129,7 +11136,7 @@ impl RibManager {
                         walk.table,
                         PrestageTable::Building | PrestageTable::Discovered
                     )
-                    .then(|| Box::new(CancelledPrestage::new(walk.prefixes, walk.memo)));
+                    .then(|| Box::new(walk.buffers));
                     manager.loc_rib.stop_policy_discovery(walk.destination);
                     manager.retire_cancelled_optional_destination(walk.destination, staging);
                     walk.reply.take()

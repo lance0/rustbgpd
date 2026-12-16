@@ -23,7 +23,7 @@
 //! before the next page is staged, so it can peak at two pages of sources or
 //! three pages of outcomes. Destination prestaging and the clean-transition
 //! staging walk keep one until that walk completes or is cancelled, so its size
-//! follows the source set they scan; a cancelled prestage retires it page by
+//! follows the source set they scan; destination prestage retires it page by
 //! page. Source-attribute identity is the `Arc` pointer, and each entry pins a
 //! clone of the source `Arc` so the pointer cannot be reused and a saved result
 //! cannot follow a source that changes underneath it.
@@ -57,28 +57,60 @@ struct MemoEntry {
     modified: Vec<(RouteModifications, Arc<AttrSet>, Option<NextHopAction>)>,
 }
 
-/// Detached walk buffers of a cancelled destination preparation. Ordinary
+/// Destination discovery owns these buffers until the last cleanup page. Ordinary
 /// export memos never carry a retirement cursor or maintain an auxiliary index.
-pub(in crate::manager) struct CancelledPrestage {
-    prefixes: Vec<Prefix>,
-    memo: ExportMemo,
+#[derive(Default)]
+pub(in crate::manager) struct PrestageBuffers {
+    pub(super) prefixes: Vec<Prefix>,
+    pub(super) memo: ExportMemo,
     shard: usize,
     bucket: usize,
     entry: Option<MemoEntry>,
 }
 
-impl CancelledPrestage {
-    pub(super) fn new(prefixes: Vec<Prefix>, memo: ExportMemo) -> Self {
-        Self {
-            prefixes,
-            memo,
-            shard: 0,
-            bucket: 0,
-            entry: None,
+impl PrestageBuffers {
+    #[cfg(test)]
+    pub(super) fn remaining(&self) -> (usize, usize) {
+        (
+            self.memo.len() + usize::from(self.entry.is_some()),
+            self.memo.outcomes() + self.entry.as_ref().map_or(0, |entry| entry.modified.len()),
+        )
+    }
+
+    /// A superseding writer or membership change can interrupt any page.
+    pub(super) fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
+        crate::manager::retire_vec(&mut self.prefixes, checkpoint);
+        if let Some(mut entry) = self.entry.take() {
+            crate::manager::retire_vec(&mut entry.modified, checkpoint);
         }
+        self.memo.retire_with(checkpoint);
     }
 
     pub(in crate::manager) fn retire_page(&mut self, budget: &mut usize) -> bool {
+        self.retire_page_with(budget, |_, _| {})
+    }
+
+    pub(super) fn retire_discovered_page(&mut self, manager: &super::RibManager) -> bool {
+        // Observe storage as entries leave, not with a second, unpaged scan.
+        #[cfg(feature = "bench-internals")]
+        if self.shard == 0 && self.bucket == 0 {
+            manager.replacement_capacity(
+                "export_memo_entries",
+                self.memo.len(),
+                self.memo.entries.capacity(),
+            );
+        }
+        let mut budget = crate::loc_rib::REGISTRATION_PAGE_SIZE;
+        self.retire_page_with(&mut budget, |len, capacity| {
+            manager.replacement_capacity("export_memo_modified", len, capacity);
+        })
+    }
+
+    fn retire_page_with(
+        &mut self,
+        budget: &mut usize,
+        mut observe: impl FnMut(usize, usize),
+    ) -> bool {
         if self.prefixes.capacity() > 0 {
             if *budget == 0 {
                 return false;
@@ -117,7 +149,9 @@ impl CancelledPrestage {
             // Charge the inspection even when the table is sparse.
             *budget -= 1;
             if let Ok(entry) = shard.get_bucket_entry(self.bucket) {
-                self.entry = Some(entry.remove().0.1);
+                let entry = entry.remove().0.1;
+                observe(entry.modified.len(), entry.modified.capacity());
+                self.entry = Some(entry);
             }
             self.bucket += 1;
         }
@@ -341,12 +375,12 @@ mod tests {
             |entry| entry.0 as u64,
         );
         assert!(shard.get_bucket_entry(256).is_ok());
-        let mut staging = CancelledPrestage::new(
-            Vec::new(),
-            ExportMemo {
+        let mut staging = PrestageBuffers {
+            memo: ExportMemo {
                 entries: ShardedMap::One(shard),
             },
-        );
+            ..Default::default()
+        };
         let mut budget = 256;
         assert!(!staging.retire_page(&mut budget));
         assert_eq!(budget, 0);

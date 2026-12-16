@@ -9741,6 +9741,14 @@ impl RibManager {
             if self.pending_destination_prestage.is_some()
                 || self.optional_destination_retirement_active()
             {
+                // Interleave one primary unit (finishing any open batch) with
+                // each memo page. A fresh flush budget per page would put
+                // large preparations behind seconds of steady traffic.
+                let cleanup_due = prestage_primary_since.is_some()
+                    && self
+                        .pending_destination_prestage
+                        .as_ref()
+                        .is_some_and(distribution::DestinationPrestage::retiring_buffers);
                 let primary_since =
                     prestage_primary_since.get_or_insert_with(std::time::Instant::now);
                 // Page boundaries and timer/read service can interrupt a
@@ -9748,7 +9756,7 @@ impl RibManager {
                 let continuing =
                     self.pending_route_batches.is_empty() && self.continue_prestage_slice();
                 let slice_owed = self.pending_route_batches.is_empty()
-                    && primary_since.elapsed() >= self.flush_poll_budget;
+                    && (cleanup_due || primary_since.elapsed() >= self.flush_poll_budget);
                 let retiring = self.transition_source_retiring().is_some();
                 if !continuing && !slice_owed {
                     let started =

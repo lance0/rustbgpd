@@ -50,7 +50,7 @@ async fn abandoned_optional_walk_retires_while_updates_and_a_cold_join_progress(
     use std::future::Future;
     use std::task::{Context, Waker};
 
-    for phase in ["stage", "inventory", "probe"] {
+    for phase in ["stage", "memo", "inventory", "probe"] {
         let (mut manager, peers, mut receivers) = direct_clean_transition_manager(2, 0, None);
         manager.outbound_row_credit_override = None;
         seed_cancelled_walk(&mut manager, &mut receivers);
@@ -66,10 +66,13 @@ async fn abandoned_optional_walk_retires_while_updates_and_a_cold_join_progress(
             .destination;
         loop {
             manager.advance_destination_prestage();
-            assert!(manager.pending_destination_prestage.is_some());
+            let walk = manager.pending_destination_prestage.as_ref().unwrap();
             let inventory = manager.prestaged_inventory.as_ref();
             if match phase {
                 "stage" => manager.group_ribs[&gid].table.len() >= 1_100,
+                "memo" => walk
+                    .discovered_memo()
+                    .is_some_and(|(sources, _)| (1..ROWS as usize).contains(&sources)),
                 "inventory" => inventory.is_some_and(|state| state.announce.len() >= 1_100),
                 _ => inventory.is_some_and(|state| state.probe.is_some()),
             } {
