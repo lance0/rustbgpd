@@ -203,7 +203,7 @@
     "stable_method_sets": [
       {"service": "GlobalService", "methods": ["GetGlobal"], "signature_sha256": "8a308253bef28e75326be5eeac7554554b51d950ea5e52dd9dd8e4b1afdd6a56", "message_graph_sha256": "24a1a3ec5656df07cd1ce3c8e95a3e0bb4a800e4aeddd5b3a9f671e959458932"},
       {"service": "ConfigService", "methods": ["DiffRuntimeConfig", "PlanConfigTransaction", "ApplyConfigTransaction", "ConfirmConfigTransaction", "AbortConfigTransaction", "GetConfigTransactionStatus", "GetEffectiveConfig"], "signature_sha256": "492da5fb3c49fbea39162a43b48b8184ea73554a313eab1abcbbe55b69938fb2", "message_graph_sha256": "012e55e57bbce378e414950a24d3bb562975ef8ff98f9260b90a1907bda62841"},
-      {"service": "NeighborService", "methods": ["AddNeighbor", "DeleteNeighbor", "ListNeighbors", "GetNeighborState", "EnableNeighbor", "DisableNeighbor", "ResetNeighbor", "SoftResetIn", "RefreshOutbound", "ListDynamicNeighbors", "AddDynamicNeighbor", "DeleteDynamicNeighbor", "SetGracefulShutdown"], "signature_sha256": "a96cd7e98025984efeaefde859dd2ddae2fe005a576c8b4965a4a40104dd0a90", "message_graph_sha256": "991a70df60b72f1beedf823f7eea1e076fd074c37ef3d6678fe21a07d56f66b2"},
+      {"service": "NeighborService", "methods": ["AddNeighbor", "DeleteNeighbor", "ListNeighbors", "GetNeighborState", "EnableNeighbor", "DisableNeighbor", "ResetNeighbor", "SoftResetIn", "RefreshOutbound", "ListDynamicNeighbors", "AddDynamicNeighbor", "DeleteDynamicNeighbor", "SetGracefulShutdown"], "signature_sha256": "a96cd7e98025984efeaefde859dd2ddae2fe005a576c8b4965a4a40104dd0a90", "message_graph_sha256": "bea8015742f057c0be7eceab8b178ab14f6418f114e596a18f29a33305835fd5"},
       {"service": "PolicyService", "methods": ["ListPolicies", "GetPolicy", "SetPolicy", "DeletePolicy", "ListNeighborSets", "GetNeighborSet", "SetNeighborSet", "DeleteNeighborSet", "GetGlobalPolicyChains", "SetGlobalImportChain", "SetGlobalExportChain", "ClearGlobalImportChain", "ClearGlobalExportChain", "GetNeighborPolicyChains", "SetNeighborImportChain", "SetNeighborExportChain", "ClearNeighborImportChain", "ClearNeighborExportChain", "ExplainImportPolicy", "TestPolicy", "GetPolicyStats"], "excluded_message_fields": ["AddressFamily.ADDRESS_FAMILY_L3VPN_IPV4_FLOWSPEC", "AddressFamily.ADDRESS_FAMILY_L3VPN_IPV6_FLOWSPEC"], "signature_sha256": "c119c0087b1dcaca56e21842eaedfc5154fee5c8a5f2fd9f9cd64463a723f8e3", "message_graph_sha256": "3f2144d51414ff4a4095650e6a309368f327210b13614e87337f7d1f7a3f77a6"},
       {"service": "PeerGroupService", "methods": ["ListPeerGroups", "GetPeerGroup", "SetPeerGroup", "DeletePeerGroup", "SetNeighborPeerGroup", "ClearNeighborPeerGroup"], "signature_sha256": "069596cd50a6a472ad3ca3e1fa81e634219ede2b2e7fda99118d4ca7765b4106", "message_graph_sha256": "925c0490b13217e63c3a95b7f9f804e30fd53cbed0a6bcb5319871003dc54a67"},
       {"service": "RibService", "methods": ["ListReceivedRoutes", "ListBestRoutes", "ListAdvertisedRoutes", "ExplainAdvertisedRoute", "ExplainBestPath", "ListRouteEvents", "ListFlowSpecRoutes"], "excluded_message_fields": ["AddressFamily.ADDRESS_FAMILY_L3VPN_IPV4_FLOWSPEC", "AddressFamily.ADDRESS_FAMILY_L3VPN_IPV6_FLOWSPEC", "FlowSpecRouteEntry.rd", "FlowSpecRouteEntry.route_targets"], "signature_sha256": "784c122ee96b6f158bb725273a0724cde51fd1e62b5e36dee40a0373c83d7e5d", "message_graph_sha256": "7968d9d5b86a807a4069b856b9884f46e05cef7ddee45f8f061ec418e43bbf58"},
@@ -228,9 +228,20 @@
     "versioned_json_contracts": [
       {
         "id": "rbgp-json/1.6",
-        "command_paths": ["config abort", "config apply", "config confirm", "config effective", "config plan", "config status", "dynamic-neighbor", "global", "gshut", "health", "neighbor", "neighbor-set", "peer-group", "policy explain", "policy list", "policy stats", "policy test", "rib", "rib advertised", "rib received", "shutdown"],
+        "command_paths": ["config abort", "config apply", "config confirm", "config effective", "config plan", "config status", "dynamic-neighbor", "global", "gshut", "health", "neighbor-set", "peer-group", "policy explain", "policy list", "policy stats", "policy test", "rib", "rib advertised", "rib received", "shutdown"],
         "source": "crates/cli/src/output.rs",
         "test": "versioned_json_document_preserves_payload_and_inventory_floor",
+        "test_linkage": "assert_json_shape",
+        "evolution": "additive_fields_only",
+        "executable_type_floor": true,
+        "required_json_types": {"data": ["array", "object"], "format": "string", "format_version": "string"},
+        "optional_json_types": {}
+      },
+      {
+        "id": "rbgp-json/2.0",
+        "command_paths": ["neighbor"],
+        "source": "crates/cli/src/output.rs",
+        "test": "versioned_neighbor_document_preserves_null_sent_count",
         "test_linkage": "assert_json_shape",
         "evolution": "additive_fields_only",
         "executable_type_floor": true,
@@ -328,13 +339,13 @@
         ]
       },
       {
-        "id": "neighbor-detail-v1",
+        "id": "neighbor-detail-v2",
         "source": "crates/cli/src/output.rs",
         "test": "test_json_neighbor_detail_serializes_dynamic_peer_fields",
         "test_linkage": "assert_inventory_json_contract",
         "evolution": "additive_fields_only_except_explicitly_experimental_fields",
         "executable_type_floor": true,
-        "required_json_types": {"add_path_receive": "boolean", "add_path_send": "boolean", "address": "string", "authentication": "string", "description": "string", "distribution_mode": "string", "families": "array", "flap_count": "number", "hold_time": "number", "is_dynamic": "boolean", "last_error": "string", "messages_received": "number", "messages_sent": "number", "notifications_received": "number", "notifications_sent": "number", "prefixes_received": "number", "prefixes_received_ipv4": "number", "prefixes_received_ipv6": "number", "prefixes_sent": "number", "remote_asn": "number", "remote_asn_mode": "string", "role_negotiated": "boolean", "route_reflector_client": "boolean", "route_server_client": "boolean", "send_hold_time": "number", "state": "string", "strict_role": "boolean", "updates_received": "number", "updates_sent": "number", "uptime_seconds": "number"},
+        "required_json_types": {"add_path_receive": "boolean", "add_path_send": "boolean", "address": "string", "authentication": "string", "description": "string", "distribution_mode": "string", "families": "array", "flap_count": "number", "hold_time": "number", "is_dynamic": "boolean", "last_error": "string", "messages_received": "number", "messages_sent": "number", "notifications_received": "number", "notifications_sent": "number", "prefixes_received": "number", "prefixes_received_ipv4": "number", "prefixes_received_ipv6": "number", "prefixes_sent": ["null", "number"], "remote_asn": "number", "remote_asn_mode": "string", "rib_status": "string", "role_negotiated": "boolean", "route_reflector_client": "boolean", "route_server_client": "boolean", "send_hold_time": "number", "state": "string", "strict_role": "boolean", "updates_received": "number", "updates_sent": "number", "uptime_seconds": "number"},
         "optional_json_types": {"accepted_dynamic_range": "object", "add_path_send_max": "number", "discard_path_attributes": "array", "effective_posture": "object", "export_policy_routes_denied": "number", "export_policy_routes_permitted": "number", "gr_retention": "array", "gr_retention_available": "boolean", "graceful_shutdown_advertise_intent": "boolean", "import_policy_routes_denied": "number", "import_policy_routes_permitted": "number", "inbound_prefix_limits": "array", "interface": "string", "min_hold_time": "number", "negotiated_session": "object", "negotiation_available": "boolean", "otc_routes_blocked": "number", "outbound_prefix_limits": "array", "peer_group": "string", "per_client_best": "boolean", "reconnect_in_seconds": "number", "remote_role": "string", "retention_only": "boolean", "rfc8212_export_policy": "string", "rfc8212_import_policy": "string", "role": "string", "selection_deferral": "array", "stale": "boolean"},
         "explicitly_experimental_json_fields": ["paths_limits", "prefixes_sent_pending", "tcp_ao", "tcp_ao_applied_generation", "tcp_ao_desired_generation", "tcp_ao_health", "tcp_ao_rotation_error", "tcp_ao_rotation_phase", "update_group", "update_group_recovery_fallback"],
         "nested_json_contracts": [

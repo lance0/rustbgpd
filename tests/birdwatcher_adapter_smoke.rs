@@ -943,15 +943,25 @@ fn ixp_contract_gate_tracks_adapter_and_live_smoke_changes() {
     }
     assert!(causes.contains("(3..=128).contains(&route.prefix_length)"));
     assert!(causes.contains("address.segments()[0]&0xe000==0x2000"));
+    // Row projection is synchronous. Each endpoint fetches one inventory,
+    // including its completeness status, without per-neighbor queries.
     let inventory = adapter
-        .split_once("async fn protocol_rows(")
+        .split_once("fn protocol_rows(")
         .unwrap()
         .1
-        .split_once("async fn protocols_bgp(")
+        .split_once("async fn symbols(")
         .unwrap()
         .0;
-    assert_eq!(inventory.matches("list_neighbors(state).await?").count(), 1);
-    assert_eq!(inventory.matches(".await?").count(), 1);
+    let (projection, handlers) = inventory.split_once("async fn protocols_bgp(").unwrap();
+    assert!(!projection.contains(".await"), "{projection}");
+    let (list, detail) = handlers.split_once("async fn protocol_detail(").unwrap();
+    for handler in [list, detail] {
+        assert_eq!(
+            handler.matches("neighbor_inventory(&state).await?").count(),
+            1
+        );
+        assert_eq!(handler.matches(".await").count(), 1);
+    }
     assert!(!inventory.contains("PolicyServiceClient"), "{inventory}");
     assert!(!inventory.contains("ListRejectedRoutes"), "{inventory}");
     assert!(!inventory.contains("list_rejected_routes"), "{inventory}");

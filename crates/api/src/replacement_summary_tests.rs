@@ -281,7 +281,7 @@ async fn replacement_summaries_complete_api_reads_inside_actual_rib_restore() {
     let baseline_neighbors = tokio::time::timeout(Duration::from_secs(2), async {
         loop {
             let response = neighbors(&neighbor).await;
-            if response.neighbors[0].prefixes_sent == 4 {
+            if response.neighbors[0].prefixes_sent == Some(4) {
                 break response;
             }
             tokio::task::yield_now().await;
@@ -378,7 +378,10 @@ async fn replacement_summaries_complete_api_reads_inside_actual_rib_restore() {
             .is_ok()
     );
     assert_eq!(general_response.await.unwrap(), 4);
-    assert_eq!(neighbors(&neighbor).await.neighbors[0].prefixes_sent, 4);
+    assert_eq!(
+        neighbors(&neighbor).await.neighbors[0].prefixes_sent,
+        Some(4)
+    );
     manager_task.abort();
     peer_task.abort();
     outbound_task.abort();

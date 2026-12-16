@@ -126,6 +126,13 @@ false zero. Each row carries `route_limit_at` from the same accepted-prefix
 count as `routes.imported`; finite limits add canonical `import_limit` and
 `limit_action` fields.
 
+If the RIB is slow, `GET /protocols/bgp` still returns addressed sessions.
+On a partial list, a top-level `rib_status` of `timeout` or `unavailable`
+means retained peers may be missing. Rows with an unknown sent count
+also carry `rib_status` and set `routes.exported` to null. A missing protocol
+on a partial list returns 502, not 404. Empty partial lists and lookups
+that require a complete inventory also return 502.
+
 The same one-`ListNeighbors` snapshot supplies protocol-detail transport
 state. Established rows expose `source_address` only from the daemon's cached
 local IP address and `keepalive` only from its negotiated cadence,

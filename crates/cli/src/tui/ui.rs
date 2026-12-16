@@ -9,10 +9,13 @@ use crate::commands::neighbor::{
     next_hop_ownership_label, optional_seconds_label, rfc8212_policy_status_label,
 };
 use crate::output::{format_duration, neighbor_source_label, neighbor_state_label};
+use crate::proto::NeighborState;
 use crate::tui::app::{
     App, EditorMode, ExplainState, PrefixEditor, RibPageState, SortColumn, View, neighbor_key,
 };
-use crate::tui::data::{Freshness, RibFamily, RouteEventEntry, RouteEventKind};
+use crate::tui::data::{
+    Freshness, RibFamily, RouteEventEntry, RouteEventKind, rib_status_incomplete,
+};
 use crate::tui::theme::Theme;
 
 pub fn draw(f: &mut Frame, app: &mut App, theme: &Theme) {
@@ -127,6 +130,15 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect, theme: &Theme) {
             Style::default().fg(theme.error),
         ));
     }
+    if let Some(status) = app
+        .neighbors_rib_status
+        .filter(|status| rib_status_incomplete(status))
+    {
+        status_line.push(Span::styled(
+            format!("neighbors partial (RIB {status}) | "),
+            Style::default().fg(theme.state_connecting),
+        ));
+    }
     if !stale.is_empty() {
         status_line.push(Span::styled(
             format!("stale: {} | ", stale.join(", ")),
@@ -196,13 +208,10 @@ fn draw_peer_table(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
         let state_color = theme.state_color_with_stale(n.state, n.stale);
         let uptime = format_duration(n.uptime_seconds);
         let rx = format_number(n.prefixes_received);
-        // Mirrors `rbgp neighbor`: a grouped member's desired count, not
-        // yet delivered, while its outbound resync is pending.
-        let tx = if n.prefixes_sent_pending == Some(true) {
-            format!("~{}", format_number(n.prefixes_sent))
-        } else {
-            format_number(n.prefixes_sent)
-        };
+        // Mirrors `rbgp neighbor`: a missing count is unknown, never zero;
+        // `~` marks a grouped member's desired count while its outbound
+        // resync is pending.
+        let tx = neighbor_tx_label(n);
         let rate = app.peer_update_rate(&identity);
         let rate_str = if rate < 0.05 {
             "0.0".to_string()
@@ -254,10 +263,26 @@ fn draw_peer_table(f: &mut Frame, app: &mut App, area: Rect, theme: &Theme) {
     f.render_stateful_widget(table, area, &mut app.peer_table_state);
 }
 
+fn neighbor_tx_label(n: &NeighborState) -> String {
+    match n.observed_prefixes_sent() {
+        None => "?".to_string(),
+        Some(count) if n.prefixes_sent_pending == Some(true) => {
+            format!("~{}", format_number(count))
+        }
+        Some(count) => format_number(count),
+    }
+}
+
 fn empty_peer_message(app: &App) -> String {
     match app.neighbors_freshness {
         None => "loading peer inventory".to_string(),
         Some(Freshness::Unavailable) => "peer roster unavailable".to_string(),
+        _ if app.neighbors_rib_status.is_some_and(rib_status_incomplete) => {
+            format!(
+                "0 managed peers; RIB summary {}; retention-only neighbors may be missing",
+                app.neighbors_rib_status.unwrap_or("unavailable")
+            )
+        }
         _ => match (app.dynamic_ranges_freshness, app.dynamic_range_count) {
             (Some(Freshness::Fresh), Some(0)) => {
                 "0 active peers; no peers or dynamic ranges configured".to_string()
@@ -527,13 +552,12 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
         ),
         row(
             "Prefixes Tx:",
-            if neighbor.prefixes_sent_pending == Some(true) {
-                format!(
-                    "{} (pending outbound resync)",
-                    format_number(neighbor.prefixes_sent)
-                )
-            } else {
-                format_number(neighbor.prefixes_sent)
+            match neighbor.observed_prefixes_sent() {
+                None => "?".to_string(),
+                Some(count) if neighbor.prefixes_sent_pending == Some(true) => {
+                    format!("{} (pending outbound resync)", format_number(count))
+                }
+                Some(count) => format_number(count),
             },
             text,
         ),
@@ -1475,6 +1499,7 @@ mod tests {
             health_fresh: true,
             neighbors,
             neighbors_freshness: freshness,
+            neighbors_rib_status: "available",
             dynamic_range_count: Some(0),
             dynamic_ranges_freshness: Freshness::Fresh,
             rpki_vrp_count: None,
@@ -1547,7 +1572,7 @@ mod tests {
             state: crate::proto::SessionState::Established as i32,
             uptime_seconds: 3600,
             prefixes_received: 11,
-            prefixes_sent: 12,
+            prefixes_sent: Some(12),
             updates_received: 13,
             updates_sent: 14,
             notifications_received: 1,
@@ -1843,7 +1868,7 @@ mod tests {
     #[test]
     fn pending_prefixes_tx_is_marked_in_table_and_detail() {
         let mut neighbor = safety_neighbor();
-        neighbor.prefixes_sent = 4_200;
+        neighbor.prefixes_sent = Some(4_200);
         neighbor.prefixes_sent_pending = Some(true);
         let mut app = App::new();
         app.on_data(snapshot(vec![neighbor.clone()], Freshness::Fresh));
@@ -1864,6 +1889,43 @@ mod tests {
         app.view = View::PeerDetail("192.0.2.2".into());
         let detail = rendered_detail(&mut app, 130, 50);
         assert!(!detail.contains("pending outbound resync"), "{detail}");
+    }
+
+    #[test]
+    fn partial_rib_summary_shows_unknown_sent_count_as_question_mark() {
+        let mut neighbor = safety_neighbor();
+        neighbor.rib_status = crate::proto::NeighborRibStatus::Timeout as i32;
+        neighbor.prefixes_sent = None;
+        neighbor.prefixes_sent_pending = None;
+        let mut app = App::new();
+        app.on_data(snapshot(vec![neighbor.clone()], Freshness::Fresh));
+        let table = rendered_detail(&mut app, 130, 8);
+        let row = table
+            .lines()
+            .find(|line| line.contains("192.0.2.2"))
+            .unwrap();
+        assert!(row.split_whitespace().any(|cell| cell == "?"), "{row}");
+        assert!(!row.split_whitespace().any(|cell| cell == "0"), "{row}");
+        app.view = View::PeerDetail("192.0.2.2".into());
+        let detail = rendered_detail(&mut app, 130, 50);
+        let line = detail
+            .lines()
+            .find(|line| line.contains("Prefixes Tx:"))
+            .unwrap();
+        assert!(line.contains("?"), "{line}");
+        assert!(!line.contains('0'), "{line}");
+    }
+
+    #[test]
+    fn partial_rib_summary_empty_roster_does_not_claim_none_configured() {
+        let mut data = snapshot(Vec::new(), Freshness::Fresh);
+        data.neighbors_rib_status = "timeout";
+        let rendered = rendered_snapshot(data);
+        assert!(
+            rendered.contains("retention-only neighbors may be missing"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("no peers or dynamic ranges configured"));
     }
 
     /// A non-numeric remote ASN shows the session's AS beside the mode, as

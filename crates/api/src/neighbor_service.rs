@@ -38,11 +38,7 @@ use rustbgpd_rib::{
 };
 
 const OWNED_NEIGHBOR_ACTOR_TIMEOUT: Duration = Duration::from_mins(10);
-/// Bound both channel admission and the reply from the single-threaded RIB
-/// actor.  This matches the existing internal RIB-query timeout precedent and
-/// prevents an operator inventory request from waiting indefinitely behind a
-/// wedged actor.
-const RIB_SNAPSHOT_TIMEOUT: Duration = Duration::from_secs(2);
+use crate::neighbor_observation::RIB_SNAPSHOT_TIMEOUT;
 
 fn is_ipv6_link_local(address: IpAddr) -> bool {
     match address {
@@ -489,8 +485,17 @@ async fn query_neighbor_rib_snapshots(
     .map_err(|_| Status::deadline_exceeded("RIB snapshot query timed out"))?
 }
 
+fn missing_summary(error: Status) -> Result<proto::NeighborRibStatus, Status> {
+    match error.code() {
+        tonic::Code::DeadlineExceeded => Ok(proto::NeighborRibStatus::Timeout),
+        tonic::Code::Unavailable => Ok(proto::NeighborRibStatus::Unavailable),
+        _ => Err(error),
+    }
+}
+
 fn apply_rib_snapshot(state: &mut proto::NeighborState, snapshot: &NeighborRibSnapshot) {
-    state.prefixes_sent = u64::try_from(snapshot.advertised_count).unwrap_or(u64::MAX);
+    state.rib_status = proto::NeighborRibStatus::Available.into();
+    state.prefixes_sent = Some(u64::try_from(snapshot.advertised_count).unwrap_or(u64::MAX));
     state
         .update_group
         .clone_from(&snapshot.outbound.update_group);
@@ -1243,7 +1248,8 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
         reconnect_in_seconds: Some(info.reconnect_in_secs),
         prefixes_received: info.prefix_count as u64,
         rejected_routes_retained: info.rejected_routes_retained.map(|count| count as u64),
-        prefixes_sent: 0,
+        prefixes_sent: None,
+        rib_status: proto::NeighborRibStatus::Unbound.into(),
         updates_received: info.updates_received,
         updates_sent: info.updates_sent,
         notifications_received: info.notifications_received,
@@ -1523,6 +1529,34 @@ impl NeighborService {
         Ok(Some(peer_info_to_proto(&row)))
     }
 
+    async fn list_rib_snapshots(
+        &self,
+        infos: &[PeerInfo],
+    ) -> Result<NeighborRibSnapshotResponse, Status> {
+        // Resolve once: the roster may be republished during the read.
+        // Include retained dynamic peers even if the managed list is empty.
+        let peers: Vec<_> = infos.iter().map(|info| self.rib_peer(info)).collect();
+        let snapshots = query_neighbor_rib_snapshots(
+            &self.rib_tx,
+            self.rib_summary_tx.as_ref(),
+            peers.clone(),
+            None,
+            true,
+        )
+        .await?;
+        if snapshots.snapshots.len() != peers.len() {
+            return Err(Status::internal(
+                "RIB snapshot did not include every requested neighbor",
+            ));
+        }
+        if snapshots.snapshots.iter().map(|s| s.peer).ne(peers) {
+            return Err(Status::internal(
+                "RIB snapshot did not preserve requested neighbor order",
+            ));
+        }
+        Ok(snapshots)
+    }
+
     /// A neighbor selector as [`peer_key`] reads it, plus the ADR-0142
     /// forms: an empty address with an interface, or a scoped `fe80::x%IF`
     /// that no neighbor has exactly, selects that interface's interface-only
@@ -1602,6 +1636,7 @@ type NeighborPageKey = (u8, Option<IpAddr>, String);
 fn finalize_neighbor_list_page(
     keyed: Vec<(NeighborPageKey, proto::NeighborState)>,
     paging: Option<(usize, Option<NeighborPageKey>)>,
+    rib_status: proto::NeighborRibStatus,
 ) -> proto::ListNeighborsResponse {
     let (neighbors, next_page_token, total_count) = match paging {
         None => (
@@ -1615,7 +1650,14 @@ fn finalize_neighbor_list_page(
                 limit,
                 after.as_ref(),
                 |(key, _)| key.clone(),
-                encode_neighbor_page_key,
+                |key| {
+                    let encoded = encode_neighbor_page_key(key);
+                    match rib_status {
+                        proto::NeighborRibStatus::Timeout => format!("t:{encoded}"),
+                        proto::NeighborRibStatus::Unavailable => format!("u:{encoded}"),
+                        _ => encoded,
+                    }
+                },
                 |(_, state)| crate::list_page::repeated_message_encoded_len(state),
                 "neighbors",
                 "",
@@ -1631,6 +1673,7 @@ fn finalize_neighbor_list_page(
         neighbors,
         next_page_token,
         total_count,
+        rib_status: rib_status.into(),
     }
 }
 
@@ -1703,13 +1746,28 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         &self,
         request: Request<proto::ListNeighborsRequest>,
     ) -> Result<Response<proto::ListNeighborsResponse>, Status> {
+        use proto::NeighborRibStatus as RibStatus;
         let req = request.into_inner();
+        // Only a signed continuation can skip the read. A fresh list always
+        // tries the RIB again, even if the previous walk timed out.
+        let mut status = RibStatus::Available;
         let paging = crate::list_page::parse_list_page_params(
             req.page_size,
             &req.page_token,
             "neighbors",
             "",
-            decode_neighbor_page_key,
+            |key| {
+                let key = if let Some(rest) = key.strip_prefix("t:") {
+                    status = RibStatus::Timeout;
+                    rest
+                } else if let Some(rest) = key.strip_prefix("u:") {
+                    status = RibStatus::Unavailable;
+                    rest
+                } else {
+                    key
+                };
+                decode_neighbor_page_key(key)
+            },
         )?;
         let infos =
             peer_manager_operator_read(&self.peer_mgr_tx, self.operator_tx.as_ref(), |reply| {
@@ -1731,34 +1789,24 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
                 .then_with(|| left.interface.cmp(&right.interface))
         });
 
-        // Resolved once: the roster can be republished during the RIB read,
-        // and the reply answers the handles this request sent.
-        let peers: Vec<PeerId> = infos.iter().map(|info| self.rib_peer(info)).collect();
-        let snapshots = query_neighbor_rib_snapshots(
-            &self.rib_tx,
-            self.rib_summary_tx.as_ref(),
-            peers.clone(),
-            None,
-            // Down dynamic neighbors whose routes are still retained.
-            true,
-        )
-        .await?;
-        if snapshots.snapshots.len() != infos.len() {
-            return Err(Status::internal(
-                "RIB snapshot did not include every requested neighbor",
-            ));
-        }
-
-        let mut keyed: Vec<(NeighborPageKey, proto::NeighborState)> =
-            Vec::with_capacity(infos.len() + snapshots.retained.len() + unbound.len());
-        for ((info, peer), snapshot) in infos.iter().zip(peers).zip(snapshots.snapshots) {
-            if snapshot.peer != peer {
-                return Err(Status::internal(
-                    "RIB snapshot did not preserve requested neighbor order",
-                ));
+        let mut rows = Vec::new();
+        let mut retained = Vec::new();
+        if status == RibStatus::Available {
+            match self.list_rib_snapshots(&infos).await {
+                Ok(reply) => (rows, retained) = (reply.snapshots, reply.retained),
+                Err(error) => status = missing_summary(error)?,
             }
+        }
+        let mut keyed: Vec<(NeighborPageKey, proto::NeighborState)> =
+            Vec::with_capacity(infos.len() + retained.len() + unbound.len());
+        for (index, info) in infos.iter().enumerate() {
             let mut state = peer_info_to_proto(info);
-            apply_rib_snapshot(&mut state, &snapshot);
+            if status == RibStatus::Available {
+                apply_rib_snapshot(&mut state, &rows[index]);
+            } else {
+                state.rib_status = status.into();
+                state.gr_retention_available = Some(false);
+            }
             keyed.push((
                 (
                     0,
@@ -1768,11 +1816,11 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
                 state,
             ));
         }
-        if !snapshots.retained.is_empty() {
+        if !retained.is_empty() {
             // Merge the retention-only rows into (address, interface) order.
             // The RIB excluded every listed PeerId, so no (address, interface)
             // pair appears twice.
-            for snapshot in &snapshots.retained {
+            for snapshot in &retained {
                 keyed.push((
                     (
                         0,
@@ -1789,13 +1837,13 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             keyed.sort_by(|(left, _), (right, _)| left.cmp(right));
         }
         for info in &unbound {
-            keyed.push((
-                (1, None, info.interface.clone().unwrap_or_default()),
-                peer_info_to_proto(info),
-            ));
+            let state = peer_info_to_proto(info);
+            keyed.push(((1, None, info.interface.clone().unwrap_or_default()), state));
         }
 
-        Ok(Response::new(finalize_neighbor_list_page(keyed, paging)))
+        Ok(Response::new(finalize_neighbor_list_page(
+            keyed, paging, status,
+        )))
     }
 
     #[expect(
@@ -1890,14 +1938,23 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
         let comparison_pair = compare_peer
             .as_ref()
             .map(|compare_peer| (rib_peer, self.rib_peer_for(compare_peer)));
-        let snapshots = query_neighbor_rib_snapshots(
+        let mut state = peer_info_to_proto(&info);
+        let snapshots = match query_neighbor_rib_snapshots(
             &self.rib_tx,
             self.rib_summary_tx.as_ref(),
             vec![rib_peer],
             comparison_pair,
             false,
         )
-        .await?;
+        .await
+        {
+            Ok(reply) => reply,
+            Err(error) => {
+                state.rib_status = missing_summary(error)?.into();
+                state.gr_retention_available = Some(false);
+                return Ok(Response::new(state));
+            }
+        };
         if snapshots.snapshots.len() != 1 {
             return Err(Status::internal(
                 "RIB snapshot did not include exactly the requested neighbor",
@@ -1909,7 +1966,6 @@ impl proto::neighbor_service_server::NeighborService for NeighborService {
             .next()
             .filter(|snapshot| snapshot.peer == rib_peer)
             .ok_or_else(|| Status::internal("RIB snapshot did not include requested neighbor"))?;
-        let mut state = peer_info_to_proto(&info);
         apply_rib_snapshot(&mut state, &snapshot);
         if compare_peer.is_some() {
             let comparison = snapshots.comparison.ok_or_else(|| {
@@ -2511,19 +2567,24 @@ mod tests {
     async fn invoke_neighbor_rib_read(
         svc: &NeighborService,
         rpc: NeighborRibReadRpc,
-    ) -> Result<(), Status> {
+    ) -> proto::NeighborState {
         match rpc {
             NeighborRibReadRpc::ListNeighbors => svc
                 .list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
                 .await
-                .map(|_| ()),
+                .unwrap()
+                .into_inner()
+                .neighbors
+                .pop()
+                .unwrap(),
             NeighborRibReadRpc::GetNeighborState => svc
                 .get_neighbor_state(Request::new(proto::GetNeighborStateRequest {
                     address: "192.0.2.1".into(),
                     ..Default::default()
                 }))
                 .await
-                .map(|_| ()),
+                .unwrap()
+                .into_inner(),
         }
     }
 
@@ -2613,11 +2674,137 @@ mod tests {
                     .unwrap()
                     .into_inner(),
             };
-            assert_eq!(state.prefixes_sent, 7);
+            assert_eq!(state.prefixes_sent, Some(7));
             peer.await.unwrap();
             rib.await.unwrap();
             assert!(matches!(rib_rx.try_recv(), Err(TryRecvError::Empty)));
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn neighbor_list_keeps_every_session_when_the_rib_times_out() {
+        for full in [false, true] {
+            let (peer_tx, mut peer_rx) = mpsc::channel(1);
+            let (rib_tx, mut rib_rx) = mpsc::channel(1);
+            let (tx, mut rx) = mpsc::channel(1);
+            let (reply, _held) = oneshot::channel();
+            if full {
+                tx.send(RibSummaryQuery::NeighborRibSnapshots {
+                    peers: Vec::new(),
+                    comparison: None,
+                    include_retained: false,
+                    reply,
+                })
+                .await
+                .unwrap();
+            }
+            let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None)
+                .with_rib_summary_queries(tx);
+            let actor = tokio::spawn(async move {
+                while let Some(PeerManagerCommand::ListPeers { reply }) = peer_rx.recv().await {
+                    let mut established = peer_info("192.0.2.1".parse().unwrap());
+                    established.prefix_count = 17;
+                    established.stale = false;
+                    let mut stale = peer_info("192.0.2.2".parse().unwrap());
+                    stale.stale = true;
+                    reply
+                        .send(vec![unbound_swp1(), stale, established])
+                        .unwrap();
+                }
+            });
+
+            let mut token = String::new();
+            for first in [true, false] {
+                let start = tokio::time::Instant::now();
+                let page = svc
+                    .list_neighbors(Request::new(proto::ListNeighborsRequest {
+                        page_size: 2,
+                        page_token: token,
+                    }))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(page.rib_status(), proto::NeighborRibStatus::Timeout);
+                assert_eq!(page.total_count, 3);
+                token = page.next_page_token;
+                if first {
+                    assert_eq!(start.elapsed(), RIB_SNAPSHOT_TIMEOUT);
+                    let [a, b] = &page.neighbors[..] else {
+                        panic!("expected both addressed peers");
+                    };
+                    assert_eq!(a.config.as_ref().unwrap().address, "192.0.2.1");
+                    assert_eq!(a.prefixes_received, 17);
+                    assert!(!a.stale);
+                    assert_eq!(b.config.as_ref().unwrap().address, "192.0.2.2");
+                    assert!(b.stale);
+                    assert_eq!(a.rib_status(), proto::NeighborRibStatus::Timeout);
+                    assert_eq!(a.prefixes_sent, None);
+                    assert_eq!(a.gr_retention_available, Some(false));
+                    assert_eq!(a.prefixes_sent_pending, None);
+                    assert_ne!(token, "");
+                    let RibSummaryQuery::NeighborRibSnapshots { reply, .. } =
+                        rx.try_recv().unwrap();
+                    assert_eq!(reply.is_closed(), !full);
+                } else {
+                    assert!(start.elapsed().is_zero());
+                    assert_eq!(token, "");
+                    assert_eq!(page.neighbors.len(), 1);
+                    assert_eq!(
+                        page.neighbors[0].rib_status(),
+                        proto::NeighborRibStatus::Unbound
+                    );
+                    assert_eq!(page.neighbors[0].config.as_ref().unwrap().interface, "swp1");
+                }
+            }
+            assert!(matches!(rx.try_recv(), Err(TryRecvError::Empty)));
+            assert!(matches!(rib_rx.try_recv(), Err(TryRecvError::Empty)));
+            drop(svc);
+            actor.await.unwrap();
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn neighbor_list_distinguishes_missing_retained_rows_from_an_empty_rib() {
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
+        let (rib_tx, mut rib_rx) = mpsc::channel(1);
+        let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None);
+        let actor = tokio::spawn(async move {
+            while let Some(PeerManagerCommand::ListPeers { reply }) = peer_rx.recv().await {
+                reply.send(Vec::new()).unwrap();
+            }
+        });
+        let req = || Request::new(proto::ListNeighborsRequest::default());
+        let partial = svc.list_neighbors(req()).await.unwrap().into_inner();
+        assert_eq!(partial.neighbors.len(), 0);
+        assert_eq!(partial.rib_status(), proto::NeighborRibStatus::Timeout);
+        let _expired = rib_rx.recv().await.unwrap();
+        let response = async {
+            let Some(RibUpdate::QueryNeighborRibSnapshots {
+                reply,
+                include_retained: true,
+                ..
+            }) = rib_rx.recv().await
+            else {
+                panic!("expected retained peers")
+            };
+            reply
+                .send(NeighborRibSnapshotResponse {
+                    snapshots: Vec::new(),
+                    retained: Vec::new(),
+                    comparison: None,
+                })
+                .unwrap();
+        };
+        let (complete, ()) = tokio::join!(svc.list_neighbors(req()), response);
+        assert_eq!(
+            complete.unwrap().into_inner().rib_status(),
+            proto::NeighborRibStatus::Available
+        );
+        drop(rib_rx);
+        let page = svc.list_neighbors(req()).await.unwrap().into_inner();
+        assert_eq!(page.rib_status(), proto::NeighborRibStatus::Unavailable);
+        drop(svc);
+        actor.await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -2644,8 +2831,9 @@ mod tests {
                 let (svc, peer) = neighbor_rib_read_service(rpc, rib_tx);
                 let svc = svc.with_rib_summary_queries(summary_tx);
                 let started = tokio::time::Instant::now();
-                let error = invoke_neighbor_rib_read(&svc, rpc).await.unwrap_err();
-                assert_eq!(error.code(), tonic::Code::DeadlineExceeded);
+                let row = invoke_neighbor_rib_read(&svc, rpc).await;
+                assert_eq!(row.rib_status(), proto::NeighborRibStatus::Timeout);
+                assert_eq!(row.prefixes_sent, None);
                 assert_eq!(started.elapsed(), RIB_SNAPSHOT_TIMEOUT);
                 peer.await.unwrap();
                 let RibSummaryQuery::NeighborRibSnapshots { reply, .. } =
@@ -2668,10 +2856,10 @@ mod tests {
             let (rib_tx, rib_rx) = mpsc::channel(1);
             drop(rib_rx);
             let (svc, peer) = neighbor_rib_read_service(rpc, rib_tx);
-            let error = invoke_neighbor_rib_read(&svc, rpc).await.unwrap_err();
+            let row = invoke_neighbor_rib_read(&svc, rpc).await;
             peer.await.unwrap();
-            assert_eq!(error.code(), tonic::Code::Unavailable);
-            assert_eq!(error.message(), "RIB manager unavailable");
+            assert_eq!(row.rib_status(), proto::NeighborRibStatus::Unavailable);
+            assert_eq!(row.prefixes_sent, None);
         }
     }
 
@@ -2688,11 +2876,11 @@ mod tests {
             let rib = tokio::spawn(async move {
                 drop(rib_rx.recv().await.expect("RIB read command"));
             });
-            let error = invoke_neighbor_rib_read(&svc, rpc).await.unwrap_err();
+            let row = invoke_neighbor_rib_read(&svc, rpc).await;
             peer.await.unwrap();
             rib.await.unwrap();
-            assert_eq!(error.code(), tonic::Code::Unavailable);
-            assert_eq!(error.message(), "RIB manager dropped reply");
+            assert_eq!(row.rib_status(), proto::NeighborRibStatus::Unavailable);
+            assert_eq!(row.prefixes_sent, None);
         }
     }
 
@@ -5047,7 +5235,7 @@ mod tests {
             .unwrap()
             .into_inner();
 
-        assert_eq!(resp.prefixes_sent, 7);
+        assert_eq!(resp.prefixes_sent, Some(7));
         // Export totals come from the neighbor row, keyed by full neighbor
         // identity, not from the RIB's address-keyed snapshot.
         assert_eq!(
@@ -5216,12 +5404,12 @@ mod tests {
                 ("fe80::1", "eth1"),
             ]
         );
-        assert_eq!(neighbors[0].prefixes_sent, 7);
+        assert_eq!(neighbors[0].prefixes_sent, Some(7));
         // The RIB's address-keyed export stats are not projected (they would
         // merge fe80::1%eth0 and %eth1); the rows carry the neighbor's own.
         assert_eq!(neighbors[0].export_policy_routes_permitted, 0);
         assert_eq!(neighbors[0].update_group, "group:7");
-        assert_eq!(neighbors[1].prefixes_sent, 9);
+        assert_eq!(neighbors[1].prefixes_sent, Some(9));
         assert_eq!(neighbors[1].export_policy_routes_denied, 0);
         assert_eq!(neighbors[1].update_group, "private:policy_peer_context");
         assert_eq!(
@@ -5307,8 +5495,8 @@ mod tests {
         assert_eq!(neighbors.len(), 2);
         assert_eq!(neighbors[0].config.as_ref().unwrap().address, "10.0.0.1");
         assert_eq!(neighbors[1].config.as_ref().unwrap().address, "10.0.0.2");
-        assert_eq!(neighbors[0].prefixes_sent, 7);
-        assert_eq!(neighbors[1].prefixes_sent, 9);
+        assert_eq!(neighbors[0].prefixes_sent, Some(7));
+        assert_eq!(neighbors[1].prefixes_sent, Some(9));
     }
 
     /// Load-bearing: broadly reclassifying RIB snapshot contract failures as
@@ -5318,38 +5506,57 @@ mod tests {
         let (peer_tx, mut peer_rx) = mpsc::channel(1);
         let (rib_tx, mut rib_rx) = mpsc::channel(1);
         let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None);
-        let addr: IpAddr = "192.0.2.1".parse().unwrap();
-        let peer = tokio::spawn(async move {
-            let PeerManagerCommand::ListPeers { reply } = peer_rx.recv().await.unwrap() else {
-                panic!("expected peer snapshot");
-            };
-            reply.send(vec![peer_info(addr)]).unwrap();
-        });
-        let rib = tokio::spawn(async move {
-            let RibUpdate::QueryNeighborRibSnapshots { reply, .. } = rib_rx.recv().await.unwrap()
-            else {
-                panic!("expected RIB snapshot");
-            };
-            reply
-                .send(NeighborRibSnapshotResponse {
-                    snapshots: Vec::new(),
-                    retained: Vec::new(),
-                    comparison: None,
-                })
-                .unwrap();
-        });
-
-        let error = svc
-            .list_neighbors(Request::new(proto::ListNeighborsRequest::default()))
-            .await
-            .unwrap_err();
-        peer.await.unwrap();
-        rib.await.unwrap();
-        assert_eq!(error.code(), tonic::Code::Internal);
-        assert_eq!(
-            error.message(),
-            "RIB snapshot did not include every requested neighbor"
-        );
+        for reordered in [false, true] {
+            let request = Request::new(proto::ListNeighborsRequest::default());
+            let (result, ()) = tokio::join!(svc.list_neighbors(request), async {
+                let PeerManagerCommand::ListPeers { reply } = peer_rx.recv().await.unwrap() else {
+                    panic!("expected peer snapshot");
+                };
+                reply
+                    .send(
+                        ["192.0.2.1", "192.0.2.2"]
+                            .map(|ip| peer_info(ip.parse().unwrap()))
+                            .into(),
+                    )
+                    .unwrap();
+                let RibUpdate::QueryNeighborRibSnapshots { peers, reply, .. } =
+                    rib_rx.recv().await.unwrap()
+                else {
+                    panic!("expected RIB snapshot");
+                };
+                let snapshots = peers
+                    .into_iter()
+                    .rev()
+                    .take(if reordered { 2 } else { 0 })
+                    .map(|peer| NeighborRibSnapshot {
+                        peer,
+                        advertised_count: 7,
+                        policy_stats: rustbgpd_rib::NeighborPolicyStats::default(),
+                        outbound: empty_outbound_state(),
+                        remote_asn: None,
+                        gr_retention: Vec::new(),
+                        outbound_resync: rustbgpd_rib::OutboundResyncState::default(),
+                    })
+                    .collect();
+                reply
+                    .send(NeighborRibSnapshotResponse {
+                        snapshots,
+                        retained: Vec::new(),
+                        comparison: None,
+                    })
+                    .unwrap();
+            });
+            let error = result.unwrap_err();
+            assert_eq!(error.code(), tonic::Code::Internal);
+            assert_eq!(
+                error.message(),
+                if reordered {
+                    "RIB snapshot did not preserve requested neighbor order"
+                } else {
+                    "RIB snapshot did not include every requested neighbor"
+                }
+            );
+        }
     }
 
     /// Load-bearing: broadly reclassifying a missing primary RIB row as actor
@@ -5474,9 +5681,9 @@ mod tests {
 
     /// Load-bearing: removing `RIB_SNAPSHOT_TIMEOUT` leaves the request
     /// pending, so the outer three-second guard expires instead of observing
-    /// the production `DeadlineExceeded` status.
+    /// the production timeout status on the session row.
     #[tokio::test]
-    async fn stalled_rib_snapshot_returns_deadline_exceeded() {
+    async fn stalled_rib_snapshot_keeps_the_session() {
         let (peer_tx, mut peer_rx) = mpsc::channel(16);
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
         let svc = NeighborService::new(65001, AuthTier::OperatorOnly, peer_tx, rib_tx, None);
@@ -5505,15 +5712,17 @@ mod tests {
         )
         .await
         .expect("production RIB timeout must finish before the test guard")
-        .unwrap_err();
-        assert_eq!(result.code(), tonic::Code::DeadlineExceeded);
+        .unwrap()
+        .into_inner();
+        assert_eq!(result.prefixes_sent, None);
+        assert_eq!(result.rib_status(), proto::NeighborRibStatus::Timeout);
     }
 
     /// Load-bearing: the timeout includes mpsc admission, not only a reply
     /// after admission. Removing or moving it below `send` leaves this full
     /// capacity-one channel stuck until the outer three-second test guard.
     #[tokio::test]
-    async fn saturated_rib_snapshot_channel_returns_deadline_exceeded() {
+    async fn saturated_rib_snapshot_channel_keeps_the_session() {
         let (peer_tx, mut peer_rx) = mpsc::channel(16);
         let (rib_tx, _rib_rx) = mpsc::channel(1);
         let (queued_reply, _queued_response) = oneshot::channel();
@@ -5541,8 +5750,10 @@ mod tests {
         )
         .await
         .expect("production RIB timeout must include channel admission")
-        .unwrap_err();
-        assert_eq!(result.code(), tonic::Code::DeadlineExceeded);
+        .unwrap()
+        .into_inner();
+        assert_eq!(result.prefixes_sent, None);
+        assert_eq!(result.rib_status(), proto::NeighborRibStatus::Timeout);
     }
 
     #[tokio::test]
@@ -5614,7 +5825,7 @@ mod tests {
         peer_task.await.unwrap();
         rib_task.await.unwrap();
         assert_eq!(state.update_group, "group:7");
-        assert_eq!(state.prefixes_sent, 7);
+        assert_eq!(state.prefixes_sent, Some(7));
         assert_eq!((state.export_policy_routes_permitted, state.export_policy_routes_denied), (0, 0));
         assert_eq!(state.effective_distribution_mode, proto::EffectiveDistributionMode::AddPath as i32);
         assert_eq!(state.selection_deferral.len(), 1);
@@ -5658,7 +5869,7 @@ mod tests {
         };
         let mut state = proto::NeighborState::default();
         apply_rib_snapshot(&mut state, &snapshot);
-        assert_eq!(state.prefixes_sent, 7);
+        assert_eq!(state.prefixes_sent, Some(7));
         assert_eq!(state.outbound_resync_pending, Some(true));
         assert_eq!(state.outbound_dirty_seconds, Some(42));
         assert_eq!(state.update_group_recovery_fallback, "daemon_limit");
@@ -5782,7 +5993,7 @@ mod tests {
             .into_inner();
         peer_task.await.unwrap();
         rib_task.await.unwrap();
-        assert_eq!(plain.prefixes_sent, 7);
+        assert_eq!(plain.prefixes_sent, Some(7));
         assert_eq!(
             (
                 compared.prefixes_sent,

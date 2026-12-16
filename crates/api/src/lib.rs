@@ -39,6 +39,7 @@ pub mod json_format;
 mod list_page;
 pub use list_page::MAX_PEER_GROUP_NAME_BYTES;
 pub mod metrics_render;
+pub mod neighbor_observation;
 mod neighbor_service;
 pub mod owner_publication;
 mod peer_group_service;

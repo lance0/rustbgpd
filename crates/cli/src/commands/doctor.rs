@@ -312,6 +312,7 @@ struct NeighborDoctorRecord {
     identity: String,
     update_group: String,
     max_prefix_restart_remaining_millis: Option<u64>,
+    rib_partial: bool,
 }
 
 impl From<&crate::proto::DynamicNeighborRange> for DynamicNeighborSnapshot {
@@ -808,6 +809,10 @@ fn supports_outbound_registration(version: Option<&str>) -> bool {
         return false;
     };
     parts.next().is_none() && (major, minor, patch) >= (0, 50, 0)
+}
+
+fn rib_status_incomplete(status: &str) -> bool {
+    matches!(status, "timeout" | "unavailable")
 }
 
 /// `collect.<what>`: a daemon RPC failed, so this report lacks its evidence.
@@ -4724,12 +4729,13 @@ async fn run_with_deadlines(
             // non-Established state, the later history query includes the
             // disable evidence.
             let neighbor_snapshot: Result<
-                tonic::Response<crate::proto::ListNeighborsResponse>,
+                (Vec<crate::proto::NeighborState>, &'static str),
                 tonic::Status,
             > = async {
                 let mut neighbors = Vec::new();
                 let mut seen_tokens = std::collections::HashSet::new();
                 let mut page_token = String::new();
+                let mut rib_status = "available";
                 loop {
                     let page = rpc_with_timeout(
                         "ListNeighbors",
@@ -4748,16 +4754,15 @@ async fn run_with_deadlines(
                             "daemon repeated a ListNeighbors page token",
                         ));
                     }
+                    rib_status =
+                        crate::neighbor_observation::merge_rib_status(rib_status, page.rib_status);
                     neighbors.extend(page.neighbors);
                     if page.next_page_token.is_empty() {
                         break;
                     }
                     page_token = page.next_page_token;
                 }
-                Ok(tonic::Response::new(crate::proto::ListNeighborsResponse {
-                    neighbors,
-                    ..Default::default()
-                }))
+                Ok((neighbors, rib_status))
             }
             .await;
             let dynamic_neighbor_snapshot = match async {
@@ -4908,8 +4913,30 @@ async fn run_with_deadlines(
                 .entry("policy_events")
                 .or_insert_with(|| "collected".to_string());
             match neighbor_snapshot {
-                Ok(resp) => {
-                    let neighbors = resp.into_inner();
+                Ok((neighbors, page_rib_status)) => {
+                    let partial_status =
+                        rib_status_incomplete(page_rib_status).then_some(page_rib_status);
+                    if let Some(status) = partial_status {
+                        reporter.record(
+                            "collect.neighbors",
+                            CheckStatus::Fail,
+                            format!(
+                                "ListNeighbors returned a partial result (RIB summary {status}); missing evidence: retention-only neighbors and RIB-derived peer state"
+                            ),
+                        )?;
+                        sections.insert(
+                            "peers",
+                            if bfd_collected {
+                                format!(
+                                    "partial: RIB summary {status}; retention-only neighbors may be missing"
+                                )
+                            } else {
+                                format!(
+                                    "partial: BFD RPC failed; RIB summary {status}; retention-only neighbors may be missing"
+                                )
+                            },
+                        );
+                    }
                     let admin_enabled = metrics_text.as_deref().and_then(admin_enabled_inventory);
                     let registration_wait = registration_wait_evidence(metrics_text.as_deref());
                     let gtsm = admin_enabled
@@ -4919,15 +4946,17 @@ async fn run_with_deadlines(
                     let transitions = last_transition_by_peer(&session_events);
                     let losses = last_loss_by_peer(&session_events);
                     let admin_states = latest_admin_state_by_peer(&session_events);
-                    let mut records = Vec::with_capacity(neighbors.neighbors.len());
+                    let mut records = Vec::with_capacity(neighbors.len());
                     let unnumbered = UnnumberedEvidence::new(
                         effective_config.as_ref(),
                         daemon_uptime_seconds.map(|uptime| now.saturating_sub(uptime)),
                         metrics_text.as_deref(),
                     );
                     let mut interface_only = false;
-                    for n in &neighbors.neighbors {
+                    for n in &neighbors {
                         let cfg = n.config.as_ref();
+                        let rib_status = n.rib_status_label();
+                        let rib_partial = rib_status_incomplete(rib_status);
                         // An interface-only neighbor (ADR-0142) has no
                         // address of its own: its session is its learned
                         // endpoint, and an unbound one has none to check.
@@ -4966,32 +4995,44 @@ async fn run_with_deadlines(
                                 policy_check.status,
                                 policy_check.detail,
                             )?;
-                            for check in
-                                outbound_prefix_limit_checks(&identity, &n.outbound_prefix_limits)
-                                    .into_iter()
-                                    .chain(inbound_prefix_limit_checks(
-                                        &identity,
-                                        &n.inbound_prefix_limits,
-                                    ))
-                                    .chain(inbound_prefix_bound_check(&identity, n, local_asn))
-                                    .chain(outbound_resync_check(&identity, n))
-                                    .chain(bmp_identity_exclusion_check(
-                                        match (discovery, cfg) {
-                                            (Some(_), Some(config)) => {
-                                                format!("interface_only.{}.bmp", config.interface)
-                                            }
-                                            _ => format!("peer.{identity}.bmp"),
-                                        },
-                                        &identity,
-                                        n,
-                                    ))
-                            {
+                            for check in outbound_prefix_limit_checks(
+                                &identity,
+                                if rib_partial {
+                                    &[][..]
+                                } else {
+                                    &n.outbound_prefix_limits
+                                },
+                            )
+                            .into_iter()
+                            .chain(inbound_prefix_limit_checks(
+                                &identity,
+                                &n.inbound_prefix_limits,
+                            ))
+                            .chain(inbound_prefix_bound_check(&identity, n, local_asn))
+                            .chain(if rib_partial {
+                                None
+                            } else {
+                                outbound_resync_check(&identity, n)
+                            })
+                            .chain(bmp_identity_exclusion_check(
+                                match (discovery, cfg) {
+                                    (Some(_), Some(config)) => {
+                                        format!("interface_only.{}.bmp", config.interface)
+                                    }
+                                    _ => format!("peer.{identity}.bmp"),
+                                },
+                                &identity,
+                                n,
+                            )) {
                                 reporter.record(check.name, check.status, check.detail)?;
                             }
                         }
-                        for check in llgr_retention_checks(&identity, &n.gr_retention) {
-                            reporter.record(check.name, check.status, check.detail)?;
+                        if !rib_partial {
+                            for check in llgr_retention_checks(&identity, &n.gr_retention) {
+                                reporter.record(check.name, check.status, check.detail)?;
+                            }
                         }
+                        let sent_count = n.observed_prefixes_sent();
                         records.push(NeighborDoctorRecord {
                             support: JsonNeighbor {
                                 address: cfg.map(|c| c.address.clone()).unwrap_or_default(),
@@ -5007,8 +5048,10 @@ async fn run_with_deadlines(
                                 slow_peer: n.slow_peer,
                                 uptime_seconds: n.uptime_seconds,
                                 prefixes_received: n.prefixes_received,
-                                prefixes_sent: n.prefixes_sent,
-                                prefixes_sent_pending: n.prefixes_sent_pending == Some(true),
+                                prefixes_sent: sent_count,
+                                prefixes_sent_pending: sent_count.is_some()
+                                    && n.prefixes_sent_pending == Some(true),
+                                rib_status,
                                 messages_received: n.messages_received,
                                 messages_sent: n.messages_sent,
                                 flap_count: n.flap_count,
@@ -5024,39 +5067,58 @@ async fn run_with_deadlines(
                                 description: redact_text(
                                     &cfg.map(|c| c.description.clone()).unwrap_or_default(),
                                 ),
-                                gr_retention: super::neighbor::json_gr_retention(&n.gr_retention),
-                                gr_retention_available: n.gr_retention_available,
+                                gr_retention: if rib_partial {
+                                    Vec::new()
+                                } else {
+                                    super::neighbor::json_gr_retention(&n.gr_retention)
+                                },
+                                gr_retention_available: if rib_partial {
+                                    Some(false)
+                                } else {
+                                    n.gr_retention_available
+                                },
                             },
                             identity,
                             update_group: n.update_group.clone(),
                             max_prefix_restart_remaining_millis: n
                                 .max_prefix_restart_remaining_millis,
+                            rib_partial,
                         });
                     }
                     if interface_only && let Some(check) = ra_socket_check(&unnumbered) {
                         reporter.record(check.name, check.status, check.detail)?;
                     }
                     if records.is_empty() {
-                        match dynamic_neighbor_snapshot.as_ref() {
-                            Some(ranges) if ranges.is_empty() => reporter.record(
+                        if let Some(status) = partial_status {
+                            reporter.record(
                                 "peers.configured",
                                 CheckStatus::Warn,
-                                "no active neighbor sessions and no dynamic-neighbor ranges configured",
-                            )?,
-                            Some(ranges) => reporter.record(
-                                "peers.configured",
-                                CheckStatus::Ok,
                                 format!(
-                                    "no active neighbor sessions; {} dynamic-neighbor range{} configured for future acceptance",
-                                    ranges.len(),
-                                    if ranges.len() == 1 { "" } else { "s" }
+                                    "neighbor inventory partial (RIB summary {status}); retention-only neighbors may be missing"
                                 ),
-                            )?,
-                            None => reporter.record(
-                                "peers.configured",
-                                CheckStatus::Warn,
-                                "no active neighbor sessions; dynamic-neighbor range inventory unavailable",
-                            )?,
+                            )?;
+                        } else {
+                            match dynamic_neighbor_snapshot.as_ref() {
+                                Some(ranges) if ranges.is_empty() => reporter.record(
+                                    "peers.configured",
+                                    CheckStatus::Warn,
+                                    "no active neighbor sessions and no dynamic-neighbor ranges configured",
+                                )?,
+                                Some(ranges) => reporter.record(
+                                    "peers.configured",
+                                    CheckStatus::Ok,
+                                    format!(
+                                        "no active neighbor sessions; {} dynamic-neighbor range{} configured for future acceptance",
+                                        ranges.len(),
+                                        if ranges.len() == 1 { "" } else { "s" }
+                                    ),
+                                )?,
+                                None => reporter.record(
+                                    "peers.configured",
+                                    CheckStatus::Warn,
+                                    "no active neighbor sessions; dynamic-neighbor range inventory unavailable",
+                                )?,
+                            }
                         }
                     }
                     // An unbound interface-only neighbor has no session to
@@ -5093,15 +5155,19 @@ async fn run_with_deadlines(
                             record.support.admin_state,
                         )
                         .into_iter()
-                        .chain(outbound_registration_check(
-                            &record.identity,
-                            &record.support.state,
-                            record.support.stale,
-                            &record.update_group,
-                            record.support.uptime_seconds,
-                            daemon_version.as_deref(),
-                            registration_wait,
-                        )) {
+                        .chain(if record.rib_partial {
+                            None
+                        } else {
+                            outbound_registration_check(
+                                &record.identity,
+                                &record.support.state,
+                                record.support.stale,
+                                &record.update_group,
+                                record.support.uptime_seconds,
+                                daemon_version.as_deref(),
+                                registration_wait,
+                            )
+                        }) {
                             reporter.record(check.name, check.status, check.detail)?;
                         }
                         if let Some(check) = gtsm_advisory_check(
@@ -5120,7 +5186,7 @@ async fn run_with_deadlines(
                             .map(|record| &record.support)
                             .collect::<Vec<_>>(),
                     )?;
-                    if bfd_collected {
+                    if bfd_collected && partial_status.is_none() {
                         sections.insert("peers", "collected".to_string());
                     }
                 }
@@ -5644,8 +5710,9 @@ mod tests {
                 slow_peer: false,
                 uptime_seconds: 0,
                 prefixes_received: 0,
-                prefixes_sent: 0,
+                prefixes_sent: Some(0),
                 prefixes_sent_pending: false,
+                rib_status: "available",
                 messages_received: 0,
                 messages_sent: 0,
                 flap_count: 0,
@@ -5662,6 +5729,7 @@ mod tests {
             identity: peer_identity(address, interface),
             update_group: String::new(),
             max_prefix_restart_remaining_millis: None,
+            rib_partial: false,
         }
     }
 
@@ -10694,6 +10762,95 @@ paths = ["x"]
         assert_eq!(peers[0]["address"], "192.0.2.9");
         assert_eq!(peers[0]["retention_only"], true);
         assert_eq!(peers[0]["gr_retention"][0]["phase"], "llgr");
+    }
+
+    /// A RIB timeout leaves managed sessions but drops retention-only rows
+    /// and RIB-derived fields. Doctor must not report a clean bundle, must
+    /// flag the missing retention evidence, and must not invent a zero count.
+    #[tokio::test]
+    async fn doctor_fails_on_partial_neighbor_page_and_unknown_sent_count() {
+        let server = spawn_mock_server(None).await;
+        server.state.list_neighbors_pages.lock().await.push_back(
+            rustbgpd_api::proto::ListNeighborsResponse {
+                neighbors: vec![rustbgpd_api::proto::NeighborState {
+                    config: Some(rustbgpd_api::proto::NeighborConfig {
+                        address: "192.0.2.2".to_string(),
+                        remote_asn: 65002,
+                        ..Default::default()
+                    }),
+                    state: rustbgpd_api::proto::SessionState::Established as i32,
+                    prefixes_sent: None,
+                    rib_status: rustbgpd_api::proto::NeighborRibStatus::Timeout as i32,
+                    ..Default::default()
+                }],
+                rib_status: rustbgpd_api::proto::NeighborRibStatus::Timeout as i32,
+                ..Default::default()
+            },
+        );
+        let output_dir = private_tempdir();
+        let bundle_path = output_dir.path().join("bundle.tar.gz");
+        let (code, manifest) = run_doctor(&server.addr, &bundle_path, None).await;
+
+        assert_eq!(code, 2, "{manifest}");
+        let partial = manifest_check(&manifest, "collect.neighbors");
+        assert_eq!(partial["status"], "fail", "{partial}");
+        assert!(
+            partial["detail"]
+                .as_str()
+                .unwrap()
+                .contains("retention-only neighbors"),
+            "{partial}"
+        );
+        let peers_section = manifest["sections"]["peers"].as_str().unwrap();
+        assert!(
+            peers_section.starts_with("partial:") && peers_section.contains("RIB summary timeout"),
+            "{peers_section}"
+        );
+        let files = extract_bundle(&bundle_path);
+        let peers: serde_json::Value =
+            serde_json::from_str(find(&files, "peers/neighbors.json")).unwrap();
+        assert_eq!(peers[0]["rib_status"], "timeout", "{peers}");
+        assert_eq!(
+            peers[0].get("prefixes_sent"),
+            Some(&serde_json::Value::Null),
+            "{peers}"
+        );
+    }
+
+    /// An empty partial page may have omitted every retention-only neighbor.
+    /// Doctor must fail instead of reporting a clean empty roster.
+    #[tokio::test]
+    async fn doctor_fails_on_empty_partial_neighbor_page() {
+        let server = spawn_mock_server(None).await;
+        server.state.list_neighbors_pages.lock().await.push_back(
+            rustbgpd_api::proto::ListNeighborsResponse {
+                neighbors: Vec::new(),
+                rib_status: rustbgpd_api::proto::NeighborRibStatus::Unavailable as i32,
+                ..Default::default()
+            },
+        );
+        let output_dir = private_tempdir();
+        let (code, manifest) =
+            run_doctor(&server.addr, &output_dir.path().join("bundle.tar.gz"), None).await;
+
+        assert_eq!(code, 2, "{manifest}");
+        let partial = manifest_check(&manifest, "collect.neighbors");
+        assert_eq!(partial["status"], "fail", "{partial}");
+        assert!(
+            partial["detail"]
+                .as_str()
+                .unwrap()
+                .contains("retention-only neighbors"),
+            "{partial}"
+        );
+        let configured = manifest_check(&manifest, "peers.configured");
+        assert!(
+            configured["detail"]
+                .as_str()
+                .unwrap()
+                .contains("retention-only neighbors may be missing"),
+            "{configured}"
+        );
     }
 
     #[tokio::test]

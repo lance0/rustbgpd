@@ -17,6 +17,8 @@ mod error;
 #[cfg(target_os = "linux")]
 #[path = "../../../src/host_ipv6.rs"]
 mod host_ipv6;
+#[path = "../../api/src/neighbor_observation.rs"]
+mod neighbor_observation;
 mod output;
 mod pager;
 #[cfg(test)]
@@ -358,8 +360,9 @@ struct Cli {
     #[arg(long, short = 'j', global = true, conflicts_with = "json_lines")]
     json: bool,
 
-    /// Wrap supported JSON documents in a versioned envelope (requires --json)
-    #[arg(long, global = true, value_parser = ["1"], value_name = "MAJOR")]
+    /// Wrap supported JSON documents in a versioned envelope (requires --json;
+    /// major 2 for neighbor and summary, 1 elsewhere)
+    #[arg(long, global = true, value_parser = ["1", "2"], value_name = "MAJOR")]
     json_version: Option<String>,
 
     /// Stream accepted unicast RIB routes as versioned JSON lines
@@ -3490,6 +3493,13 @@ fn scope_globals(mut command: clap::Command, completions: bool) -> clap::Command
                         {
                             arg = arg.conflicts_with(clap::builder::Resettable::Reset);
                         }
+                        if arg.get_id() == "json_version" {
+                            arg = arg.value_parser(if is_neighbor_command_path(&sub_path) {
+                                clap::builder::PossibleValuesParser::new(["2"])
+                            } else {
+                                clap::builder::PossibleValuesParser::new(["1"])
+                            });
+                        }
                     }
                     sub = sub.arg(arg);
                 }
@@ -4495,10 +4505,29 @@ fn confirm(
     }
 }
 
-fn validate_json_version(cli: &Cli) -> Result<(), CliError> {
-    if cli.json_version.is_none() {
-        return Ok(());
+const JSON_VERSION_DEFAULT: &str = "1";
+const JSON_VERSION_NEIGHBOR: &str = "2";
+const JSON_FORMAT_VERSION_DEFAULT: &str = "1.6";
+const JSON_FORMAT_VERSION_NEIGHBOR: &str = "2.0";
+
+fn is_neighbor_command_path(path: &str) -> bool {
+    matches!(path, "neighbor" | "summary")
+        || path.starts_with("neighbor ")
+        || path.starts_with("summary ")
+}
+
+fn json_format_version(command: &Command) -> &'static str {
+    if matches!(command, Command::Neighbor { .. }) {
+        JSON_FORMAT_VERSION_NEIGHBOR
+    } else {
+        JSON_FORMAT_VERSION_DEFAULT
     }
+}
+
+fn validate_json_version(cli: &Cli) -> Result<(), CliError> {
+    let Some(version) = cli.json_version.as_deref() else {
+        return Ok(());
+    };
     // Validate after global values propagate across subcommands: Clap's
     // `requires` rejects flags placed on opposite sides of a subcommand.
     if !cli.json {
@@ -4557,13 +4586,29 @@ fn validate_json_version(cli: &Cli) -> Result<(), CliError> {
         | Command::Completions { .. }
         | Command::Man => false,
     };
-    if supported {
-        Ok(())
-    } else {
-        Err(CliError::Argument(
+    if !supported {
+        return Err(CliError::Argument(
             "--json-version is not supported for this command; use its existing output format"
                 .into(),
-        ))
+        ));
+    }
+    if matches!(cli.command, Command::Neighbor { .. }) {
+        if version == JSON_VERSION_NEIGHBOR {
+            Ok(())
+        } else {
+            Err(CliError::Argument(format!(
+                "--json-version {version} is not supported for `neighbor` or `summary`; use \
+                 --json-version {JSON_VERSION_NEIGHBOR} for versioned neighbor JSON, or omit \
+                 --json-version for unversioned JSON"
+            )))
+        }
+    } else if version == JSON_VERSION_DEFAULT {
+        Ok(())
+    } else {
+        Err(CliError::Argument(format!(
+            "--json-version {version} is only supported for `neighbor` and `summary`; use \
+             --json-version {JSON_VERSION_DEFAULT} for this command"
+        )))
     }
 }
 
@@ -4603,7 +4648,7 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         pager_supported(&cli.command),
     )?;
     if cli.json_version.is_some() {
-        output::enable_versioned_json();
+        output::enable_versioned_json(json_format_version(&cli.command));
     }
     if cli.json
         && let Some(target) = json_no_effect(&cli.command)
@@ -6424,6 +6469,103 @@ mod tests {
         validate_json_lines(&Cli::try_parse_from(["rbgp", "--json", "rib", "--age"]).unwrap())
             .unwrap();
     }
+
+    #[test]
+    fn json_version_selects_major_2_for_neighbor_only() {
+        for (args, format_version) in [
+            (
+                &["rbgp", "--json", "--json-version", "1", "global"][..],
+                "1.6",
+            ),
+            (&["rbgp", "--json", "--json-version", "1", "health"], "1.6"),
+            (&["rbgp", "--json", "--json-version", "1", "rib"], "1.6"),
+            (
+                &["rbgp", "--json", "--json-version", "2", "neighbor"],
+                "2.0",
+            ),
+            (&["rbgp", "--json", "--json-version", "2", "summary"], "2.0"),
+            (
+                &[
+                    "rbgp",
+                    "--json",
+                    "--json-version",
+                    "2",
+                    "neighbor",
+                    "192.0.2.1",
+                ],
+                "2.0",
+            ),
+            (
+                &[
+                    "rbgp",
+                    "--json",
+                    "--json-version",
+                    "2",
+                    "neighbor",
+                    "192.0.2.1",
+                    "enable",
+                ],
+                "2.0",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            validate_json_version(&cli).unwrap_or_else(|error| panic!("{args:?}: {error}"));
+            assert_eq!(
+                json_format_version(&cli.command),
+                format_version,
+                "{args:?}"
+            );
+        }
+
+        for (args, needle) in [
+            (
+                &["rbgp", "--json", "--json-version", "1", "neighbor"][..],
+                "use --json-version 2",
+            ),
+            (
+                &["rbgp", "--json", "--json-version", "1", "summary"],
+                "use --json-version 2",
+            ),
+            (
+                &["rbgp", "--json", "--json-version", "2", "global"],
+                "only supported for `neighbor` and `summary`",
+            ),
+            (
+                &["rbgp", "--json", "--json-version", "2", "health"],
+                "use --json-version 1",
+            ),
+            (
+                &["rbgp", "--json", "--json-version", "2", "rib"],
+                "use --json-version 1",
+            ),
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+            let error = validate_json_version(&cli)
+                .expect_err("unsupported major version")
+                .to_string();
+            assert!(error.contains(needle), "{args:?}: {error}");
+        }
+
+        // Values outside the parser's accepted set are usage errors.
+        assert!(Cli::try_parse_from(["rbgp", "--json", "--json-version", "3", "health"]).is_err());
+        // Versioned JSON still requires --json.
+        let error = validate_json_version(
+            &Cli::try_parse_from(["rbgp", "--json-version", "2", "neighbor"]).unwrap(),
+        )
+        .expect_err("missing --json")
+        .to_string();
+        assert!(error.contains("--json-version requires --json"), "{error}");
+        // Unsupported commands reject every major version with the format hint.
+        let error = validate_json_version(
+            &Cli::try_parse_from(["rbgp", "--json", "--json-version", "2", "doctor"]).unwrap(),
+        )
+        .expect_err("unsupported command")
+        .to_string();
+        assert!(
+            error.contains("--json-version is not supported for this command"),
+            "{error}"
+        );
+    }
     use super::*;
     use crate::test_support::spawn_mock_server;
     use clap::Parser;
@@ -6820,10 +6962,18 @@ mod tests {
                 continue;
             };
             checked += 1;
+            let neighbor = is_neighbor_command_path(&path);
+            let json_version_shown = shown(&path, "json_version");
             assert_eq!(
                 validate_json_version(&cli).is_ok(),
-                shown(&path, "json_version"),
-                "--json-version on rbgp {invocation}"
+                json_version_shown && !neighbor,
+                "--json-version 1 on rbgp {invocation}"
+            );
+            let (cli, _) = parse(&["--json", "--json-version", "2"]).unwrap();
+            assert_eq!(
+                validate_json_version(&cli).is_ok(),
+                json_version_shown && neighbor,
+                "--json-version 2 on rbgp {invocation}"
             );
             let (cli, _) = parse(&[]).unwrap();
             assert_eq!(
@@ -7835,6 +7985,26 @@ printf '%s\n' "${COMPREPLY[@]}"
                     "Fish {fish} {flag}"
                 );
             }
+        }
+
+        // Completion values follow the version each path accepts.
+        for (bash, expected) in [("neighbor", "2"), ("rib", "1")] {
+            let bash_marker = format!("\n        rbgp__subcmd__{bash})\n");
+            let branch = scripts[0]
+                .split_once(&bash_marker)
+                .unwrap_or_else(|| panic!("missing Bash branch {bash}"))
+                .1;
+            let values = branch
+                .split_once("--json-version)\n")
+                .unwrap_or_else(|| panic!("missing Bash --json-version case {bash}"))
+                .1
+                .split_once("COMPREPLY=($(compgen -W \"")
+                .unwrap()
+                .1
+                .split_once('"')
+                .unwrap()
+                .0;
+            assert_eq!(values, expected, "Bash {bash} --json-version values");
         }
     }
 

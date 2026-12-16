@@ -744,7 +744,8 @@ message NeighborState {
   SessionState state = 2;
   uint64 uptime_seconds = 3;
   uint64 prefixes_received = 4;
-  uint64 prefixes_sent = 5;
+  // Present (including zero) only for a completed RIB observation.
+  optional uint64 prefixes_sent = 5;
   // UPDATE messages received from / sent to this neighbor, End-of-RIB
   // included. Daemon-lifetime per neighbor (address and interface): the
   // count persists across session resets and re-establishment, including on
@@ -909,8 +910,8 @@ message NeighborState {
   // the RIB tracks in a GR or LLGR phase. Present while the session is down;
   // empty when nothing is retained.
   repeated GracefulRestartRetentionState gr_retention = 59;
-  // Presence distinguishes an older daemon that does not expose retention
-  // from a current daemon whose empty gr_retention means nothing is retained.
+  // True when retention was observed, false on a partial ListNeighbors
+  // page. Absent on older daemons and unbound rows of a complete read.
   optional bool gr_retention_available = 60;
   // Present and true on a row synthesized for an address that has no
   // neighbor-inventory entry but whose GR/LLGR stale routes the RIB still
@@ -962,6 +963,9 @@ message NeighborState {
   // than the current session's establishment is history, not the cause of
   // anything now.
   int64 last_error_unix_ms = 70;
+  // Session staleness is independent of RIB availability. When missing,
+  // ignore group, deferral, outbound limits, resync and retention defaults.
+  NeighborRibStatus rib_status = 71;
 }
 
 // Stale routes one family of a neighbor still holds for GR or LLGR.
@@ -1301,6 +1305,16 @@ message DeleteNeighborRequest {
 
 message DeleteNeighborResponse {}
 
+enum NeighborRibStatus {
+  // Old daemons used implicit presence: an omitted sent count meant zero.
+  NEIGHBOR_RIB_STATUS_UNSPECIFIED = 0;
+  NEIGHBOR_RIB_STATUS_AVAILABLE = 1;
+  NEIGHBOR_RIB_STATUS_TIMEOUT = 2;
+  NEIGHBOR_RIB_STATUS_UNAVAILABLE = 3;
+  // An interface-only neighbor does not yet have a RIB identity.
+  NEIGHBOR_RIB_STATUS_UNBOUND = 4;
+}
+
 message ListNeighborsRequest {
   // 0 returns all neighbors in one response, as before paging existed;
   // page_token must then be empty. Otherwise at most page_size neighbors
@@ -1321,8 +1335,11 @@ message ListNeighborsResponse {
   string next_page_token = 2;
   // Total neighbors in the view when page_size > 0; 0 when page_size was 0.
   uint64 total_count = 3;
+  // TIMEOUT or UNAVAILABLE also applies to an empty page. Retention-only
+  // neighbors are then missing from the rows and total. Continuation tokens
+  // carry that status so subsequent pages do not repeat a failed read.
+  NeighborRibStatus rib_status = 4;
 }
-
 message GetNeighborStateRequest {
   string address = 1;
   string interface = 2;

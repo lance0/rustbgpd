@@ -1513,7 +1513,7 @@ _rbgp() {
                     return 0
                     ;;
                 --json-version)
-                    COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "1 2" -- "${cur}"))
                     return 0
                     ;;
                 --pager)
@@ -9373,7 +9373,7 @@ _rbgp() {
                     return 0
                     ;;
                 --json-version)
-                    COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
                 *)
@@ -9789,7 +9789,7 @@ _rbgp() {
                     return 0
                     ;;
                 --json-version)
-                    COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
                 *)
@@ -9835,7 +9835,7 @@ _rbgp() {
                     return 0
                     ;;
                 --json-version)
-                    COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
                 *)
@@ -9885,7 +9885,7 @@ _rbgp() {
                     return 0
                     ;;
                 --json-version)
-                    COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
                 *)
@@ -9931,7 +9931,7 @@ _rbgp() {
                     return 0
                     ;;
                 --json-version)
-                    COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
                 *)
@@ -10125,7 +10125,7 @@ _rbgp() {
                     return 0
                     ;;
                 --json-version)
-                    COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
                 *)
@@ -10171,7 +10171,7 @@ _rbgp() {
                     return 0
                     ;;
                 --json-version)
-                    COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
                 *)
@@ -10217,7 +10217,7 @@ _rbgp() {
                     return 0
                     ;;
                 --json-version)
-                    COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
                 *)
@@ -10267,7 +10267,7 @@ _rbgp() {
                     return 0
                     ;;
                 --json-version)
-                    COMPREPLY=($(compgen -W "1" -- "${cur}"))
+                    COMPREPLY=($(compgen -W "2" -- "${cur}"))
                     return 0
                     ;;
                 *)
