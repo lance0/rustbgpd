@@ -111,6 +111,350 @@ fn cold_discovery_is_paged_on_prepare_and_fenced_rollback() {
     }
 }
 
+/// Half the prefixes get a different community. At 2,048 distinct sources
+/// each allocation backs one prefix in each half, hence two outcomes.
+fn memo_fixture(
+    members: usize,
+    distinct: u32,
+) -> (
+    RibManager,
+    Vec<PeerId>,
+    Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+    PolicyChain,
+) {
+    let (mut manager, peers, mut feeds) = direct_clean_transition_manager(members, 0, None);
+    let mut first = deny_statement(Ipv4Prefix::new(Ipv4Addr::new(10, 1, 0, 0), 21));
+    first.ge = Some(32);
+    first.action = PolicyAction::Permit;
+    first.modifications.communities_add.push(0xFDE8_2210);
+    let mut rest = first.clone();
+    rest.prefix = None;
+    rest.ge = None;
+    rest.modifications.communities_add[0] = 0xFDE8_2211;
+    let next = PolicyChain::new(vec![Policy {
+        entries: vec![first, rest],
+        default_action: PolicyAction::Deny,
+    }]);
+    let sources: Vec<_> = (0..distinct)
+        .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, 100 + i))
+        .collect();
+    for start in (0..4096).step_by(128) {
+        let rows = (start..start + 128)
+            .map(|i| {
+                let mut route = sources[(i % distinct) as usize].clone();
+                route.prefix = Prefix::V4(overlap_prefix(i));
+                route
+            })
+            .collect();
+        churn_fixture_source(&mut manager, rows, vec![]);
+        for feed in &mut feeds {
+            while feed.try_recv().map(delivered).is_ok() {}
+        }
+    }
+    manager.flush_poll_budget = Duration::MAX;
+    (manager, peers, feeds, next)
+}
+
+fn finish_memo_discovery(manager: &mut RibManager) {
+    while !manager
+        .pending_destination_prestage
+        .as_ref()
+        .unwrap()
+        .retiring_buffers()
+    {
+        manager.advance_destination_prestage();
+    }
+}
+
+/// The UPDATE arrives just after primary admission. Force a service cut
+/// before inventory so the wait includes only the first cleanup turn.
+#[test]
+fn queued_update_reaches_the_destination_between_memo_pages() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+
+    for members in [8, 32] {
+        for distinct in [1, 2048, 4096] {
+            let (mut manager, peers, mut feeds, next) = memo_fixture(members, distinct);
+            let (reply, mut response) = oneshot::channel();
+            manager.begin_destination_prestage(peers[0], Some(&next), reply);
+            finish_memo_discovery(&mut manager);
+            let (tx, rx) = mpsc::channel(1);
+            manager.rx = rx;
+            let changed = overlap_prefix(17);
+            let update = test_routes_received(
+                peer_v4(OVERLAP_SOURCE),
+                vec![make_route_with_lp(changed, OVERLAP_SOURCE, 9999)],
+            );
+            assert!(!manager.drain_primary_unit(false));
+            manager.service_deadline = Some(tokio::time::Instant::now());
+            tx.try_send(update).unwrap();
+            manager.advance_destination_prestage();
+            if distinct > 1 {
+                assert!(
+                    manager
+                        .pending_destination_prestage
+                        .as_ref()
+                        .unwrap()
+                        .retiring_buffers()
+                );
+                assert!(response.is_empty());
+            }
+            assert!(manager.drain_primary_unit(false));
+            while manager.process_next_route_chunk() {}
+            let gid = manager
+                .pending_destination_prestage
+                .as_ref()
+                .unwrap()
+                .destination;
+            assert_eq!(
+                manager.group_ribs[&gid]
+                    .table
+                    .get(&Prefix::V4(changed), 0)
+                    .unwrap()
+                    .local_pref(),
+                9999
+            );
+            manager.service_deadline = None;
+            while manager.pending_destination_prestage.is_some() {
+                manager.advance_destination_prestage();
+            }
+            assert_eq!(
+                response.try_recv().unwrap(),
+                Ok(crate::update::DestinationPreparation::Staged)
+            );
+            // The dirty key can skip inventory and be appended only at the fence.
+            for feed in &mut feeds {
+                while feed.try_recv().map(delivered).is_ok() {}
+            }
+            commit_fenced(&mut manager, &peers, &next);
+            for feed in &mut feeds {
+                let update = delivered(feed.try_recv().unwrap());
+                let row = update
+                    .announce
+                    .iter()
+                    .find(|row| row.prefix == Prefix::V4(changed))
+                    .unwrap();
+                assert_eq!(row.local_pref(), 9999);
+                assert!(row.communities().contains(&0xFDE8_2210));
+            }
+        }
+    }
+}
+
+#[test]
+fn successful_prestage_releases_at_most_one_memo_page_per_turn() {
+    let mut worst = 0;
+    for members in [8, 32] {
+        for distinct in [1, 2048, 4096] {
+            let (mut manager, peers, _feeds, next) = memo_fixture(members, distinct);
+            let (reply, mut response) = oneshot::channel();
+            manager.begin_destination_prestage(peers[0], Some(&next), reply);
+            let mut peak = 0;
+            let mut initial = None;
+            let remaining = |m: &RibManager| {
+                m.pending_destination_prestage
+                    .as_ref()
+                    .and_then(crate::manager::distribution::DestinationPrestage::discovered_memo)
+            };
+            while manager.pending_destination_prestage.is_some() {
+                let before = remaining(&manager);
+                manager.advance_destination_prestage();
+                if let Some((entries, outcomes)) = before {
+                    initial.get_or_insert((entries, outcomes));
+                    let (e, o) = remaining(&manager).unwrap_or_default();
+                    peak = peak.max(entries + outcomes - e - o);
+                }
+            }
+            let expected = (distinct as usize, (distinct * 2).min(4096) as usize);
+            assert_eq!(initial, Some(expected));
+            assert_eq!(
+                response.try_recv().unwrap(),
+                Ok(crate::update::DestinationPreparation::Staged)
+            );
+            assert!(peak > 0);
+            worst = worst.max(peak);
+        }
+    }
+    assert!(
+        worst <= REGISTRATION_PAGE_SIZE,
+        "released {worst} memo items in one turn"
+    );
+}
+
+#[tokio::test]
+async fn membership_or_rollback_interrupts_cleanup_without_losing_the_new_view() {
+    for join in [false, true] {
+        let (mut manager, peers, mut feeds, next) = memo_fixture(2, 4096);
+        let (reply, prepared) = oneshot::channel();
+        manager.begin_destination_prestage(peers[0], Some(&next), reply);
+        let destination = manager
+            .pending_destination_prestage
+            .as_ref()
+            .unwrap()
+            .destination;
+        finish_memo_discovery(&mut manager);
+        manager.advance_destination_prestage();
+        assert!(
+            manager
+                .pending_destination_prestage
+                .as_ref()
+                .unwrap()
+                .retiring_buffers()
+        );
+        assert!(prepared.is_empty());
+        let (tx, rx) = mpsc::channel(8);
+        manager.rx = rx;
+        let (query, query_rx) = mpsc::channel(1);
+        manager.query_rx = query_rx;
+        let newcomer = peer_v4(Ipv4Addr::new(10, 43, 0, 9));
+        let (reply, restored) = oneshot::channel();
+        if join {
+            let (outbound, feed) = mpsc::channel(64);
+            let mut up = super::super::lifecycle::test_peer_up(newcomer, 17, outbound);
+            if let RibUpdate::PeerUp {
+                export_policy,
+                is_ebgp,
+                route_reflector_client,
+                ..
+            } = &mut up
+            {
+                *export_policy = Some(next);
+                *is_ebgp = false;
+                *route_reflector_client = true;
+            }
+            tx.try_send(up).unwrap();
+            feeds.push(feed);
+        } else {
+            tx.try_send(RibUpdate::RestorePeerExportPolicies {
+                replacements: batch_replacements(&peers, &community_chain(0xFDE8_2100)),
+                reply,
+            })
+            .unwrap();
+        }
+        let actor = tokio::spawn(manager.run_actor());
+        let result = prepared.await;
+        if join {
+            assert!(
+                result.unwrap().is_err(),
+                "membership must cancel the preparation"
+            );
+        } else {
+            assert!(result.is_err(), "superseded preparation must close");
+            assert!(
+                matches!(restored.await.unwrap().unwrap(), crate::update::ExportPolicyRestoreOutcome::Committed(receipts) if receipts.len() == peers.len())
+            );
+        }
+        let mut seen = BTreeSet::new();
+        let feed = feeds.last_mut().unwrap();
+        loop {
+            let update = fixture_update(feed.recv()).await;
+            for row in update.announce.iter() {
+                assert!(seen.insert(row.prefix));
+                let tag = if !join {
+                    0xFDE8_2100
+                } else if row.local_pref() < 2148 {
+                    0xFDE8_2210
+                } else {
+                    0xFDE8_2211
+                };
+                assert_eq!(row.communities(), [tag]);
+            }
+            if (join && !update.end_of_rib.is_empty()) || (!join && seen.len() == 4096) {
+                break;
+            }
+        }
+        assert_eq!(seen.len(), 4096);
+        assert_eq!(query_uncommitted_policy_transition_groups(&tx).await, 0);
+        drop((tx, query));
+        let manager = actor.await.unwrap();
+        assert!(manager.pending_destination_prestage.is_none());
+        if join {
+            // The same policy can reuse the discarded destination's id.
+            let live = manager.grouped_member_of(newcomer).unwrap();
+            assert_eq!(manager.group_ribs[&live].table.len(), 4096);
+        } else {
+            assert!(!manager.group_ribs.contains_key(&destination));
+        }
+    }
+}
+
+/// With an unlimited flush budget, emptying the queue before every memo
+/// page would consume the entire backlog on the first poll.
+#[tokio::test]
+async fn memo_pages_alternate_with_ingress_and_finish_the_open_batch_before_eor() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+    let (mut manager, peers, mut feeds, next) = memo_fixture(2, 4096);
+    let (reply, prepared) = oneshot::channel();
+    manager.begin_destination_prestage(peers[0], Some(&next), reply);
+    finish_memo_discovery(&mut manager);
+    let (tx, rx) = mpsc::channel(64);
+    manager.rx = rx;
+    let (query, query_rx) = mpsc::channel(1);
+    manager.query_rx = query_rx;
+    let source = peer_v4(OVERLAP_SOURCE);
+    let announcements = (0..2049)
+        .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, 9999))
+        .collect();
+    tx.try_send(super::super::lifecycle::test_routes_received(
+        source,
+        announcements,
+    ))
+    .unwrap();
+    tx.try_send(RibUpdate::EndOfRib {
+        peer: source,
+        session_id: 0,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    })
+    .unwrap();
+    // Lookahead may dequeue the EoR early. Observe actual FIFO completions
+    // behind it, not sender capacity.
+    let mut replies = Vec::new();
+    for _ in 0..40 {
+        let (reply, answer) = oneshot::channel();
+        tx.try_send(RibUpdate::TestQueryUncommittedPolicyTransitionGroups { reply })
+            .unwrap();
+        replies.push(answer);
+    }
+    let mut actor = Box::pin(manager.run_actor());
+    let mut changed = BTreeSet::new();
+    for poll in 0_usize..6 {
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        assert_eq!(
+            replies.iter().filter(|reply| !reply.is_empty()).count(),
+            poll.saturating_sub(1),
+            "one primary completion per cleanup page after the UPDATE and EoR"
+        );
+        while let Ok(update) = feeds[0].try_recv().map(delivered) {
+            for row in update.announce.iter() {
+                assert_eq!(row.local_pref(), 9999);
+                assert!(changed.insert(row.prefix));
+            }
+        }
+        assert_eq!(changed.len(), 2049, "finish the UPDATE before the EoR");
+        assert!(prepared.is_empty());
+    }
+    let handle = tokio::spawn(actor);
+    assert_eq!(
+        prepared.await.unwrap().unwrap(),
+        crate::update::DestinationPreparation::Staged
+    );
+    drop((tx, query));
+    let manager = handle.await.unwrap();
+    let table = &manager.group_ribs[&manager.prepared_destination.unwrap()].table;
+    assert!(
+        changed
+            .iter()
+            .all(|prefix| table.get(prefix, 0).unwrap().local_pref() == 9999)
+    );
+}
+
 /// A page is a cooperative yield, not a fresh grant of the whole primary
 /// work budget. Preserve the read seam and the physical probe bound.
 #[tokio::test(start_paused = true)]

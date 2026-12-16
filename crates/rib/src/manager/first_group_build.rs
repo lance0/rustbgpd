@@ -825,7 +825,7 @@ impl RibManager {
     pub(super) fn retire_cancelled_optional_destination(
         &mut self,
         gid: usize,
-        staging: Option<Box<super::distribution::CancelledPrestage>>,
+        staging: Option<Box<super::distribution::PrestageBuffers>>,
     ) {
         self.retire_memberless_destination(gid, None);
         self.optional_destination_retirement

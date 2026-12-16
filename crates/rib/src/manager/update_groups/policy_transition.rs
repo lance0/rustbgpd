@@ -261,7 +261,7 @@ impl PrestagedTransitionInventory {
 /// removed or recreated. The slot owner supplies one shared poll budget.
 #[derive(Default)]
 pub(in crate::manager) struct OptionalInventoryRetirement {
-    pub(in crate::manager) staging: Option<Box<crate::manager::distribution::CancelledPrestage>>,
+    pub(in crate::manager) staging: Option<Box<crate::manager::distribution::PrestageBuffers>>,
     inventory: Option<PrestagedTransitionInventory>,
     logs: [Option<InventoryLog>; 2],
 }

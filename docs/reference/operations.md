@@ -2578,6 +2578,11 @@ The precommit watchdog reports `lag`. A five-second preparation timeout
 counts once as `destination_prestage` / `lag`, including a timeout before
 the RIB starts the work.
 
+After a successful destination scan, the RIB releases temporary export
+results in pages. It can process queued updates between pages and keeps
+the new table current until the policy switch. A superseding policy change
+or a peer joining that table can still force synchronous cleanup.
+
 ```promql
 sum by (instance, cause) (increase(bgp_rib_paced_fallback_total{job="clean_transition"}[15m]))
 ```
