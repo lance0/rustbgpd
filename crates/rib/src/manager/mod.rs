@@ -1178,6 +1178,8 @@ pub struct RibManager {
     /// `GroupMembership::SlowPeer` (per-peer fallback path). Per-session
     /// state: cleared on session teardown like the ORF gate above.
     slow_isolated_peers: HashSet<PeerId>,
+    slow_handoff: Option<Box<update_groups::slow_handoff::Handoff>>,
+    waiting_slow: VecDeque<update_groups::slow_handoff::Request>,
     /// Per-peer RT-Constrain membership (RFC 4684) gating VPNv4/VPNv6
     /// distribution. Present (possibly empty = advertise NO VPN routes,
     /// the strict rule) from peer-up for every peer that negotiated
@@ -3589,6 +3591,8 @@ impl RibManager {
             peer_add_path_send_families: HashMap::new(),
             peer_orf_filters: HashMap::new(),
             slow_isolated_peers: HashSet::new(),
+            slow_handoff: None,
+            waiting_slow: VecDeque::new(),
             peer_rt_membership: HashMap::new(),
             peer_orf_pending: HashMap::new(),
             peer_may_hold_stale: HashSet::new(),
@@ -6433,7 +6437,6 @@ impl RibManager {
                 slow,
             } => {
                 if !self.stale_session_message(peer, session_id, "PeerSlowState", Kind::SlowPeer) {
-                    self.advance_advertised_pages();
                     self.handle_peer_slow_state(peer, slow);
                 }
             }
@@ -8991,6 +8994,7 @@ impl RibManager {
         let mut prestage_primary_since: Option<std::time::Instant> = None;
         let mut release_primary_due = true;
         let mut registration_primary_due = true;
+        let mut handoff_due = true;
         let mut retirement_primary_due = true;
         let mut served_attr_gc = false;
         let mut registration_search = 0;
@@ -9792,24 +9796,39 @@ impl RibManager {
 
             // Private construction alternates with queued primary work. Ordinary
             // registrations retain their existing priority behind queued imports.
-            if self.first_group_build.is_some()
+            let registering = self.first_group_build.is_some()
                 || self.registration_runnable()
-                || self.initial_member_replays.runnable()
-            {
+                || self.initial_member_replays.runnable();
+            let handoff = self.slow_handoff_runnable();
+            if registering || handoff {
                 if registration_primary_due && self.drain_ready_updates().await {
                     registration_primary_due = false;
                     continue;
                 }
                 self.drain_readiness_queries(None);
                 registration_primary_due = true;
-                if !self.pending_route_batches.is_empty()
-                    || (accept_primary && self.primary_backlog() > 0)
-                {
-                    if !self.service_initial_member_replay() {
-                        self.advance_busy_first_group(&mut registration_search);
+                // Share this slot, not its page budget. A joining client
+                // must not wait for another peer's private table to retire.
+                if handoff && (!registering || handoff_due) {
+                    // Finish the admitted distribution window before changing
+                    // membership. Don't admit another batch ahead of this page.
+                    if self.traced_route_chunk() {
+                        registration_primary_due = false;
+                    } else {
+                        self.advance_slow_handoff();
+                        handoff_due = false;
                     }
                 } else {
-                    self.advance_pending_initial_registration();
+                    handoff_due = true;
+                    if !self.pending_route_batches.is_empty()
+                        || (accept_primary && self.primary_backlog() > 0)
+                    {
+                        if !self.service_initial_member_replay() {
+                            self.advance_busy_first_group(&mut registration_search);
+                        }
+                    } else {
+                        self.advance_pending_initial_registration();
+                    }
                 }
                 self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 tokio::task::yield_now().await;

@@ -496,6 +496,45 @@ impl RibManager {
                 );
             }
             if let Some(gid) = prev_gid {
+                // A shared policy delta may be the sole record of a local
+                // route's pre-policy identity. Transfer admitted keys before
+                // leaving: a full writer can refuse the very first resync,
+                // then flap before GR can recover that identity.
+                if new_gid.is_none()
+                    && baseline_actual
+                    && let Some(base) = &baseline
+                    && let Some(group) = self.group_ribs.get(&gid)
+                    && !group.per_client_best
+                    && group.table.has_local_export_sources()
+                {
+                    let closed = self
+                        .outbound_peers
+                        .get(&peer)
+                        .is_some_and(tokio::sync::mpsc::Sender::is_closed);
+                    let private = self
+                        .adj_ribs_out
+                        .entry(peer)
+                        .or_insert_with(|| AdjRibOut::new(peer));
+                    for (&key, &source) in group.table.local_export_sources() {
+                        crate::manager::replacement_readiness_checkpoint_at(
+                            &self.replacement_readiness,
+                            "fallback_baseline",
+                            false,
+                        );
+                        // A closed writer cannot correct a missed replacement.
+                        // Preserve the union of exemptions as grouped teardown
+                        // does: either table alone can still name the BLACKHOLE.
+                        if base.unicast.contains_key(&key)
+                            && (!closed
+                                || source.deferral_exempt
+                                || private
+                                    .local_export_source(&key.0, key.1)
+                                    .is_none_or(|old| !old.deferral_exempt))
+                        {
+                            private.set_local_export_source(key, Some(source));
+                        }
+                    }
+                }
                 self.leave_group(gid, peer);
             } else if previous.is_some() {
                 // Moving off the per-peer path: the unicast (and, for a
@@ -996,7 +1035,11 @@ impl RibManager {
                     .map(|chain| self.update_groups.intern_chain(chain, None));
                 self.update_groups.group_for(key)
             });
-            self.start_first_group(peer, gid, record.session_id, record.outbound_tx.clone());
+            // Primary intake may run after the last retirement page but
+            // before a queued rejoin. Do not renew its wait with a new founder.
+            if !self.slow_rejoin_waits_for(gid) {
+                self.start_first_group(peer, gid, record.session_id, record.outbound_tx.clone());
+            }
         }
         true
     }

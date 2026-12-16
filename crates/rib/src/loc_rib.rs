@@ -29,7 +29,7 @@ const ORDERED_JOURNAL_MIN_CAP: usize = 64;
 
 /// One registration turn discovers buckets or services previously changed keys.
 pub(crate) const REGISTRATION_PAGE_SIZE: usize = 1024;
-const REGISTRATION_REPAIR_LIMIT: usize = 4096;
+pub(crate) const REGISTRATION_REPAIR_LIMIT: usize = 4096;
 
 #[cfg(test)]
 thread_local! {
@@ -89,7 +89,7 @@ pub(crate) struct ScanBoundary {
     reason = "discovery, repair, candidate tracking and overflow are independent scan states"
 )]
 #[derive(Default)]
-struct RegistrationScan {
+pub(crate) struct RegistrationScan {
     shard: usize,
     bucket: usize,
     discovery_finished: bool,
@@ -132,7 +132,7 @@ impl RegistrationScan {
         }
     }
 
-    fn record(&mut self, key: Prefix, previous: Option<&Route>) {
+    pub(crate) fn record(&mut self, key: Prefix, previous: Option<&Route>) {
         if self.overflow {
             return;
         }
@@ -144,6 +144,17 @@ impl RegistrationScan {
                 displaced.push_back(previous.cloned());
             }
         }
+    }
+
+    pub(crate) fn overflowed(&self) -> bool {
+        self.overflow
+    }
+
+    pub(crate) fn take_repairs(&mut self, limit: usize) -> impl Iterator<Item = Prefix> {
+        let count = self.repairs.len().min(limit);
+        self.repairs.drain(..count).inspect(|key| {
+            self.queued.remove(key);
+        })
     }
 
     /// Record keys without winner preimages. An oversized batch of distinct
@@ -813,11 +824,10 @@ impl LocRib {
             let count = scan.repairs.len().min(REGISTRATION_PAGE_SIZE);
             page.keys.reserve_exact(count);
             // Changes to just-serviced keys rejoin behind older outstanding repairs.
-            for key in scan.repairs.drain(..count) {
+            for key in scan.take_repairs(count) {
                 #[cfg(test)]
                 REGISTRATION_VISITS
                     .with(|visits| visits.update(|(buckets, repairs)| (buckets, repairs + 1)));
-                scan.queued.remove(&key);
                 page.keys.push(key);
             }
             if let Some(displaced) = &mut scan.displaced {

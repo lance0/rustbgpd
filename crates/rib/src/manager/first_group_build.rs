@@ -76,8 +76,8 @@ pub(super) struct FirstGroupBuild {
     other_destination_waits: bool,
     // Optional prepare belongs to the exact source cohort and session that asked.
     prepare_source: Option<(usize, Waiter)>,
-    // Turns this attempt found the repair log more than half full while its
-    // writer kept a session end retained or another destination waited.
+    // Turns this attempt fell behind a waiting command, session end or
+    // rejoin, including a persistent repair tail after discovery.
     behind_turns: u16,
     policy: Option<Box<FirstGroupPolicy>>,
     pcb: Option<Box<pcb::FirstGroupPcb>>,
@@ -224,6 +224,16 @@ impl FirstGroupBuild {
         self.peer == peer
             && matches!(&self.phase, FirstGroupPhase::Scanning(Some(waiter))
             if waiter.session_id == record.session_id && waiter.sender.same_channel(&record.outbound_tx))
+    }
+
+    fn behind(&self, loc: &crate::loc_rib::LocRib, rejoin: bool) -> bool {
+        // Two crowded prefixes can keep changing each other while neither
+        // invalidates the active rank or fills the log.
+        loc.registration_scan_behind()
+            || (rejoin
+                && loc.registration_discovery_finished()
+                && loc.registration_scan_status() != RegistrationScanStatus::Ready)
+            || self.pcb.as_ref().is_some_and(|pcb| pcb.active_changed(loc))
     }
 
     fn stop_scan(&mut self, loc_rib: &mut crate::loc_rib::LocRib) {
@@ -1100,21 +1110,18 @@ impl RibManager {
                 });
         self.release_abandoned_reservation(&mut job);
         // Input can keep discovery waiting behind repairs for as long as it
-        // lasts. Count the turns on which it does so while a retained
-        // session end or another destination's command waits for this build.
-        let keeps_waiting = job.reload.is_some()
-            || job.other_destination_waits
-            || (job.writer.is_some() && self.session_end_retained());
-        if keeps_waiting
-            && (self.loc_rib.registration_scan_behind()
-                || job
-                    .pcb
-                    .as_ref()
-                    .is_some_and(|pcb| pcb.active_changed(&self.loc_rib)))
-        {
+        // lasts. A queued rejoin behind this destination needs the same
+        // progress bound. A writer can seal; a founder alone can retire.
+        let rejoin = self.slow_rejoin_waits_for(job.gid);
+        let writer_wait = job.writer.is_some() && (rejoin || self.session_end_retained());
+        let founder_wait = job.other_destination_waits || (rejoin && job.writer.is_none());
+        let keeps_waiting = job.reload.is_some() || founder_wait || writer_wait;
+        if keeps_waiting && job.behind(&self.loc_rib, rejoin) {
             job.behind_turns = job.behind_turns.saturating_add(1);
         }
-        let outrun = job.behind_turns >= BEHIND_TURNS_BEFORE_SEAL;
+        let outrun = job.behind_turns >= BEHIND_TURNS_BEFORE_SEAL
+            || ((rejoin || job.reload.is_some())
+                && self.loc_rib.registration_scan_rewinds() >= BEHIND_TURNS_BEFORE_SEAL);
         // Before repairs took every turn past half, such input overflowed
         // the log and the founder's build made way for the waiting command.
         // It still does once the attempt's budget is spent. Up to four
@@ -1123,9 +1130,7 @@ impl RibManager {
         if !current
             || self.group_ribs.contains_key(&job.gid)
             || self.loc_rib.registration_scan_status() == RegistrationScanStatus::Overflow
-            || (job.reload.is_some()
-                && (outrun || self.loc_rib.registration_scan_rewinds() >= BEHIND_TURNS_BEFORE_SEAL))
-            || (outrun && job.other_destination_waits)
+            || (outrun && (job.reload.is_some() || founder_wait))
         {
             let cause = if !current {
                 PacedFallbackCause::SourceChanged
@@ -1160,7 +1165,7 @@ impl RibManager {
             // Input that passed a retained session end can overflow the
             // repair log on every attempt. Give the retry every turn so the
             // writer commits and the session end is not postponed again.
-            if job.writer.is_some() && self.session_end_retained() {
+            if writer_wait {
                 self.seal_first_group_commit_frontier();
             }
             if current

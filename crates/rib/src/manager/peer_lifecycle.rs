@@ -2357,6 +2357,7 @@ impl RibManager {
         // Slow-peer isolation is per-session too (LAN-470): the flag is
         // a property of the departed session's wedged writer, and the
         // transport's detector starts fresh on the replacement session.
+        self.cancel_slow_handoff(peer);
         self.slow_isolated_peers.remove(&peer);
         // RT-Constrain membership is per-session too (RFC 4684 filters
         // derive from the session's Adj-RIB-In): `handle_peer_up` re-creates

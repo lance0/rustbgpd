@@ -395,21 +395,22 @@ pub(in crate::manager) enum PrestagedInventoryOutcome {
 /// envelope is emitted, and equal unicast table sizes (with every
 /// destination key present in the source) prove equal key sets.
 fn clean_inventory_pair(old: &GroupRibOut, new: &GroupRibOut) -> bool {
-    let clean = |group: &GroupRibOut| {
-        // Per-client-best denials and runner-up substitutions have their own
-        // receiver-specific semantics (ADR-0126 Decision 8).
-        !group.per_client_best
-            && group.dirty_members.is_empty()
-            && group.tombstones.is_empty()
-            && group.vpn_tombstones.is_empty()
-            && group.table.vpn_len() == 0
-            && group.vpn_policy_denied.is_empty()
-            && group.otc_blocked.is_empty()
-    };
-    clean(old)
-        && clean(new)
+    clean_inventory(old)
+        && clean_inventory(new)
         && old.table.len() == new.table.len()
         && stable_denials(old, new).is_ok()
+}
+
+pub(super) fn clean_inventory(group: &GroupRibOut) -> bool {
+    // Per-client-best denials and runner-up substitutions have their own
+    // receiver-specific semantics (ADR-0126 Decision 8).
+    !group.per_client_best
+        && group.dirty_members.is_empty()
+        && group.tombstones.is_empty()
+        && group.vpn_tombstones.is_empty()
+        && group.table.vpn_len() == 0
+        && group.vpn_policy_denied.is_empty()
+        && group.otc_blocked.is_empty()
 }
 
 /// A single-best group's denial has no advertised slot or inventory-log row.

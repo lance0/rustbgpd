@@ -3647,6 +3647,136 @@ fn ordinary_row_whose_withdrawal_a_full_writer_held_stays_after_peer_down() {
     assert_ordinary_row_behind_a_full_writer_stays(false);
 }
 
+#[test]
+fn closed_writer_keeps_the_admitted_blackhole_when_isolation_follows_a_replacement() {
+    let mut m = manager_with_dormant_waiter();
+    let _source = connect(&mut m, SOURCE, 64, false, false);
+    let (_tx, mut rx, _) = register(&mut m, 82, true, false);
+    let target = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let kept = host(10, 1);
+    inject_rtbh(&mut m, target);
+    inject_rtbh(&mut m, kept);
+    let mut rib = PeerRib::new();
+    apply(&mut rx, &mut rib, None);
+    assert!(rib.contains_key(&(Prefix::V4(target), 0)));
+    drop(rx);
+    // The group advances, but the helper never received the ordinary /24.
+    inject_with_communities(&mut m, target, vec![]);
+    let peer = peer_v4(OBSERVER);
+    m.handle_update(RibUpdate::PeerSlowState {
+        peer,
+        session_id: 82,
+        slow: true,
+    });
+    assert!(m.grouped_member_of(peer).is_none());
+    let _waiter = connect(&mut m, WAITER, 64, true, false);
+    clean_end(&mut m, 82);
+    for stale in rib.values_mut() {
+        *stale = true;
+    }
+    delete(&mut m, target);
+    let (_new, mut next, _) = register(&mut m, 182, true, false);
+    assert_withdrawn_inside_hold(&mut m, &mut next, &mut rib, target, kept);
+}
+
+/// The shared policy delta admitted the /32 without making a private copy
+/// of its origin. Isolation must preserve that identity across the flap.
+#[test]
+fn isolated_helper_withdraws_a_local_route_admitted_by_a_shared_policy_change() {
+    for blocked in [false, true] {
+        isolated_helper_withdrawal(blocked, false);
+    }
+}
+
+#[test]
+fn isolated_helper_withdraws_a_readmitted_blackhole_over_an_old_ordinary_record() {
+    isolated_helper_withdrawal(false, true);
+}
+
+fn isolated_helper_withdrawal(blocked: bool, readmit: bool) {
+    let mut m = manager_with_dormant_waiter();
+    let peer = peer_v4(OBSERVER);
+    let other = Ipv4Addr::new(192, 0, 2, 84);
+    let _source = connect(&mut m, SOURCE, 64, false, false);
+    let (tx, mut rx, _) = register(&mut m, 82, true, false);
+    let (_mate, mut sibling, _) = register_peer(&mut m, other, 84, true, false, false);
+    let target = if readmit {
+        Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24)
+    } else {
+        host(10, 1)
+    };
+    let key = (Prefix::V4(target), 0);
+    let mut rib = PeerRib::new();
+    if readmit {
+        announce(&mut m, (0..2049).map(|n| host(1, n)));
+        inject_with_communities(&mut m, target, vec![]);
+        apply(&mut rx, &mut rib, None);
+        assert!(rib.contains_key(&key));
+    }
+    for deny in [true, false] {
+        let (reply, mut ack) = oneshot::channel();
+        let policy = deny_prefixes_chain(if deny {
+            std::slice::from_ref(&key.0)
+        } else {
+            &[]
+        });
+        m.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: super::update_groups::batch_replacements(
+                &[peer, peer_v4(other)],
+                &policy,
+            ),
+            reply,
+        });
+        assert_eq!(ack.try_recv().unwrap(), Ok(vec![]));
+        if deny {
+            if !readmit {
+                announce(&mut m, (0..2049).map(|n| host(1, n)));
+            }
+            inject_rtbh(&mut m, target);
+        }
+        apply(&mut rx, &mut rib, None);
+        while sibling.try_recv().is_ok() {}
+        assert_eq!(rib.contains_key(&key), !deny);
+    }
+    if readmit {
+        rx.close();
+    }
+    let _full = blocked.then(|| tx.try_reserve_many(tx.max_capacity()).unwrap());
+    m.initial_member_replays.min_routes = Some(1);
+    m.handle_update(RibUpdate::PeerSlowState {
+        peer,
+        session_id: 82,
+        slow: true,
+    });
+    for _ in 0..32 {
+        if !m.slow_handoff_runnable() {
+            break;
+        }
+        m.advance_slow_handoff();
+    }
+    assert!(m.grouped_member_of(peer).is_none());
+    apply(&mut rx, &mut rib, Some(key));
+
+    let _waiter = connect(&mut m, WAITER, 64, true, false);
+    assert!(m.selection_deferred(FAMILY));
+    clean_end(&mut m, 82);
+    drop(rx);
+    for stale in rib.values_mut() {
+        *stale = true;
+    }
+    delete(&mut m, target);
+    let (_new, mut next, _) = register(&mut m, 182, true, false);
+    for _ in 0..5 {
+        m.resync_dirty_peers_bounded();
+        assert_eq!(apply(&mut next, &mut rib, None), 0, "early End-of-RIB");
+    }
+    assert!(m.selection_deferred(FAMILY));
+    assert!(
+        !rib.contains_key(&key),
+        "deleted {target} still on the helper during the hold"
+    );
+}
+
 /// A grouped receiver moves to another update group in one authoritative
 /// export-policy batch, whose shared delta withdraws its ordinary row; an
 /// RTBH then lands at the empty key, and the flap drops both.
