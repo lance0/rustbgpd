@@ -2037,16 +2037,42 @@ const OWNED_STATE_VERSION: u32 = 5;
 /// Oldest owned-state version this build can still load (and upgrade).
 const OWNED_STATE_MIN_VERSION: u32 = 1;
 
+// On read we need the decoded rows for validation and upgrades. On write,
+// serialize one row at a time into the same v5 envelope, in map order.
+trait ReceiptRows {
+    fn is_empty(&self) -> bool;
+}
+
+impl ReceiptRows for Vec<PersistedFibRoute> {
+    fn is_empty(&self) -> bool {
+        Vec::is_empty(self)
+    }
+}
+
+struct LiveRows<'a>(&'a BTreeMap<FibRouteKey, FibRoute>);
+
+impl ReceiptRows for LiveRows<'_> {
+    fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl Serialize for LiveRows<'_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.values().map(PersistedFibRoute::from))
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
-struct PersistedFibOwnedState {
+struct PersistedFibOwnedState<Rows: ReceiptRows = Vec<PersistedFibRoute>> {
     version: u32,
     tables: Vec<PersistedFibTableSignature>,
-    routes: Vec<PersistedFibRoute>,
+    routes: Rows,
     /// Write-ahead alternates for owned keys (see `FibOwnedState::in_flight`).
     /// Optional and additive, so the envelope version is unchanged: an older
     /// build ignores the field and loads `routes` exactly as before.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    in_flight: Vec<PersistedFibRoute>,
+    #[serde(default, skip_serializing_if = "ReceiptRows::is_empty")]
+    in_flight: Rows,
     /// The other `[[fib_tables]]` generation of the latest runtime table
     /// change (see `FibOwnedState::transition_tables`). Optional and
     /// additive like `in_flight`.
@@ -2832,12 +2858,8 @@ fn write_owned_state_at(
     let persisted = PersistedFibOwnedState {
         version: OWNED_STATE_VERSION,
         tables: table_signatures(tables),
-        routes: owned.routes.values().map(PersistedFibRoute::from).collect(),
-        in_flight: owned
-            .in_flight
-            .values()
-            .map(PersistedFibRoute::from)
-            .collect(),
+        routes: LiveRows(&owned.routes),
+        in_flight: LiveRows(&owned.in_flight),
         transition_tables: table_signatures(&owned.transition_tables),
     };
     let bytes = serde_json::to_vec(&persisted)
@@ -6435,6 +6457,48 @@ metric = 200
 
         let loaded = load_owned_state(&config);
         assert_eq!(loaded, owned, "v5 persists link-local output ifindex");
+    }
+
+    #[test]
+    fn owned_state_matches_v5_bytes_before_and_after_an_uncertain_replace() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let tables = config().tables;
+        let mut owned = FibOwnedState::default();
+        let first = fib_route(v4(24), ip("192.0.2.1"));
+        let second = fib_route(v4(25), ip("192.0.2.2"));
+        let mut alternate = first.clone();
+        alternate.target = FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::2"), 7)]);
+        owned.routes.insert(second.key, second);
+        owned.routes.insert(first.key, first);
+        owned.transition_tables = tables.clone();
+        owned.transition_tables[0].max_routes = Some(100);
+
+        for pending in [false, true] {
+            if pending {
+                assert!(record_write_ahead(&mut owned, &alternate));
+            }
+            let prior = PersistedFibOwnedState {
+                version: 5,
+                tables: table_signatures(&tables),
+                routes: owned
+                    .routes
+                    .values()
+                    .map(PersistedFibRoute::from)
+                    .collect::<Vec<_>>(),
+                in_flight: owned
+                    .in_flight
+                    .values()
+                    .map(PersistedFibRoute::from)
+                    .collect(),
+                transition_tables: table_signatures(&owned.transition_tables),
+            };
+            write_owned_state(&path, &tables, &owned).unwrap();
+            assert_eq!(
+                std::fs::read(&path).unwrap(),
+                serde_json::to_vec(&prior).unwrap()
+            );
+        }
     }
 
     #[test]
