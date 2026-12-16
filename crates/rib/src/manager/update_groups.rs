@@ -70,6 +70,7 @@ pub(in crate::manager) use policy_transition::{
     OptionalInventoryRetirement, PrestagedInventoryOutcome, PrestagedTransitionInventory,
 };
 mod rule_classes;
+pub(super) mod slow_handoff;
 pub(in crate::manager) use rule_classes::{
     MemberPlan, MemberRules, PrivateRowsBuild, RuleClasses, RuleVariants, RuleVariantsBuilder,
 };
@@ -5547,6 +5548,14 @@ impl RibManager {
     /// Same recipe as the export-policy replacement seam: recompute,
     /// mark dirty unless key-stable, distribute.
     pub(super) fn handle_peer_slow_state(&mut self, peer: PeerId, slow: bool) {
+        if self.prepare_slow_handoff(peer, slow) {
+            return;
+        }
+        self.apply_slow_state(peer, slow);
+    }
+
+    fn apply_slow_state(&mut self, peer: PeerId, slow: bool) {
+        self.advance_advertised_pages();
         let changed = if slow {
             self.slow_isolated_peers.insert(peer)
         } else {

@@ -1100,11 +1100,12 @@ impl RibManager {
                 });
         self.release_abandoned_reservation(&mut job);
         // Input can keep discovery waiting behind repairs for as long as it
-        // lasts. Count the turns on which it does so while a retained
-        // session end or another destination's command waits for this build.
-        let keeps_waiting = job.reload.is_some()
-            || job.other_destination_waits
-            || (job.writer.is_some() && self.session_end_retained());
+        // lasts. A queued rejoin behind this destination needs the same
+        // progress bound. A writer can seal; a founder alone can retire.
+        let rejoin = self.slow_rejoin_waits_for(job.gid);
+        let writer_wait = job.writer.is_some() && (rejoin || self.session_end_retained());
+        let founder_wait = job.other_destination_waits || (rejoin && job.writer.is_none());
+        let keeps_waiting = job.reload.is_some() || founder_wait || writer_wait;
         if keeps_waiting
             && (self.loc_rib.registration_scan_behind()
                 || job
@@ -1125,7 +1126,7 @@ impl RibManager {
             || self.loc_rib.registration_scan_status() == RegistrationScanStatus::Overflow
             || (job.reload.is_some()
                 && (outrun || self.loc_rib.registration_scan_rewinds() >= BEHIND_TURNS_BEFORE_SEAL))
-            || (outrun && job.other_destination_waits)
+            || (outrun && founder_wait)
         {
             let cause = if !current {
                 PacedFallbackCause::SourceChanged
@@ -1160,7 +1161,7 @@ impl RibManager {
             // Input that passed a retained session end can overflow the
             // repair log on every attempt. Give the retry every turn so the
             // writer commits and the session end is not postponed again.
-            if job.writer.is_some() && self.session_end_retained() {
+            if writer_wait {
                 self.seal_first_group_commit_frontier();
             }
             if current

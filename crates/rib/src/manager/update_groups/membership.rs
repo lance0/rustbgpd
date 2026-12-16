@@ -496,6 +496,32 @@ impl RibManager {
                 );
             }
             if let Some(gid) = prev_gid {
+                // A shared policy delta may be the sole record of a local
+                // route's pre-policy identity. Transfer admitted keys before
+                // leaving: a full writer can refuse the very first resync,
+                // then flap before GR can recover that identity.
+                if new_gid.is_none()
+                    && baseline_actual
+                    && let Some(base) = &baseline
+                    && let Some(group) = self.group_ribs.get(&gid)
+                    && !group.per_client_best
+                    && group.table.has_local_export_sources()
+                {
+                    let private = self
+                        .adj_ribs_out
+                        .entry(peer)
+                        .or_insert_with(|| AdjRibOut::new(peer));
+                    for (&key, &source) in group.table.local_export_sources() {
+                        crate::manager::replacement_readiness_checkpoint_at(
+                            &self.replacement_readiness,
+                            "fallback_baseline",
+                            false,
+                        );
+                        if base.unicast.contains_key(&key) {
+                            private.set_local_export_source(key, Some(source));
+                        }
+                    }
+                }
                 self.leave_group(gid, peer);
             } else if previous.is_some() {
                 // Moving off the per-peer path: the unicast (and, for a

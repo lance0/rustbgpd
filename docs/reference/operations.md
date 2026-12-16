@@ -3443,7 +3443,13 @@ What to do when it fires:
    `slow_peer`) so the rest of the group converges at full speed, and
    regroups it automatically when it recovers. Isolation trades the
    shared-encode saving for that one peer against group convergence —
-   it is off by default.
+   it is off by default. For a large, caught-up eBGP unicast peer with
+   a shared single-best table and no locally originated rows, the daemon
+   prepares one move at a time in pages. The old path continues sending
+   changes until the switch, so the group gauge can trail the slow flag.
+   Tables with local routes use the ordinary resync to preserve withdrawals
+   across a restart. A missed send, a changed group or too many changes to
+   reconcile can also require a full resync in one turn.
 4. A peer that stops draining *entirely* is handled by the existing
    guards, not this feature: the RFC 9687 send-hold timer tears down a
    wedged socket with local error `8/0`, without a NOTIFICATION. Large

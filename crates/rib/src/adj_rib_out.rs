@@ -336,6 +336,9 @@ pub(crate) struct PrefixLookup<'a> {
 /// In single-best mode, `path_id` is always 0.
 pub struct AdjRibOut {
     peer: PeerId,
+    /// Only attached during a silent group/private handoff. A bulk replacement
+    /// drops the witness; the actor then cannot publish the staged copy.
+    pub(crate) handoff: Option<Box<crate::loc_rib::RegistrationScan>>,
     /// Unicast route bodies, stored densely behind `u32` handles (LAN-335).
     /// The `(prefix, path_id)` identity lives on the routes themselves and in
     /// `prefix_path_ids`; there is no separate keyed route map — this struct
@@ -602,6 +605,7 @@ impl AdjRibOut {
     pub fn with_capacity(peer: PeerId, capacity: usize) -> Self {
         Self {
             peer,
+            handoff: None,
             routes: RouteSlab::with_capacity(capacity),
             local_export_sources: RouteRows::default(),
             next_hop_overrides: RouteRows::default(),
@@ -705,6 +709,9 @@ impl AdjRibOut {
         action: Option<NextHopAction>,
         checkpoint: &mut impl FnMut(),
     ) -> Option<PeerId> {
+        if let Some(scan) = &mut self.handoff {
+            scan.record(route.prefix, None);
+        }
         let key = (route.prefix, route.path_id);
         self.next_hop_overrides.remove(&key);
         checkpoint();
@@ -863,6 +870,19 @@ impl AdjRibOut {
         }
     }
 
+    /// The handoff visits each initial slot once and then at most one
+    /// repair budget of new keys. Reserve flags only, not route bodies.
+    pub(crate) fn prepare_handoff_next_hops(
+        &mut self,
+        chain: &rustbgpd_policy::PolicyChain,
+        max_slots: usize,
+    ) {
+        self.prepare_first_group_next_hops(chain);
+        if !self.self_next_hop.is_empty() {
+            self.self_next_hop.reserve_exact(max_slots);
+        }
+    }
+
     /// A new private unicast row can grow the first segment geometrically
     /// until one page is full. Reserve the rest before a later growth could
     /// relocate more than one page of initialized route bodies.
@@ -871,6 +891,13 @@ impl AdjRibOut {
             && self.self_next_hop.len() == self.routes.slot_count()
             && self.routes.len() == self.routes.slot_count()
         {
+            #[cfg(test)]
+            if self.self_next_hop.len() == self.self_next_hop.capacity() {
+                crate::manager::grouped_move_work::count(
+                    "next-hop flag relocation",
+                    self.self_next_hop.len(),
+                );
+            }
             self.self_next_hop.push(false);
         }
         if self.routes.slot_count() == REGISTRATION_PAGE_SIZE
@@ -944,6 +971,11 @@ impl AdjRibOut {
     fn set_self_next_hop(&mut self, handle: u32, is_self: bool) {
         let slot = handle as usize;
         if is_self && self.self_next_hop.len() <= slot {
+            #[cfg(test)]
+            crate::manager::grouped_move_work::count(
+                "next-hop flag initialization",
+                self.routes.slot_count() - self.self_next_hop.len(),
+            );
             self.self_next_hop.resize(self.routes.slot_count(), false);
         }
         if let Some(flag) = self.self_next_hop.get_mut(slot)
@@ -1100,6 +1132,9 @@ impl AdjRibOut {
         self.next_hop_overrides.remove(&(*prefix, path_id));
         self.set_local_export_source((*prefix, path_id), None);
         self.set_self_next_hop(handle, false);
+        if let Some(scan) = &mut self.handoff {
+            scan.record(*prefix, None);
+        }
         let retired = self.routes.remove(handle);
         let removed_peer = retired.as_ref().map(|route| route.peer);
         let removed = removed_peer.is_some();
@@ -1355,6 +1390,7 @@ impl AdjRibOut {
     /// allocations for callers that expect the unicast table to refill.
     /// Use [`Self::release_unicast`] when ownership moves to an update group.
     pub fn clear_unicast(&mut self) {
+        self.handoff = None;
         self.second_family.unicast = 0;
         self.unicast_key_counts = UnicastKeyCounts::default();
         self.routes.clear();
@@ -1376,6 +1412,7 @@ impl AdjRibOut {
     /// flaps deliberately trade reallocation for lower grouped steady-state
     /// memory.
     pub fn release_unicast(&mut self) {
+        self.handoff = None;
         self.second_family.unicast = 0;
         self.unicast_key_counts = UnicastKeyCounts::default();
         self.routes = RouteSlab::default();
@@ -1390,6 +1427,7 @@ impl AdjRibOut {
     /// Retire and release unicast bodies for group transfer. Local admission
     /// provenance stays with this receiver across the ownership change.
     pub(crate) fn release_unicast_with(&mut self, checkpoint: &mut impl FnMut()) {
+        self.handoff = None;
         self.second_family.unicast = 0;
         // Local admission provenance stays with this receiver, so only the
         // admitted-body counts reset here.
@@ -1495,6 +1533,7 @@ impl AdjRibOut {
     /// Remove every advertised route — unicast, `FlowSpec`, EVPN, BGP-LS,
     /// VPN, labeled-unicast, and RTC — and the secondary prefix index.
     pub fn clear(&mut self) {
+        self.handoff = None;
         self.second_family = SecondFamilyCounts::default();
         self.unicast_key_counts = UnicastKeyCounts::default();
         self.routes.clear();
@@ -1518,6 +1557,7 @@ impl AdjRibOut {
 
     /// Retire every advertised family while retaining its backing allocations.
     pub(crate) fn retire_with(&mut self, checkpoint: &mut impl RetirementCheckpoint) {
+        self.handoff = None;
         self.second_family = SecondFamilyCounts::default();
         self.unicast_key_counts = UnicastKeyCounts::default();
         self.routes.retire_with(checkpoint);
