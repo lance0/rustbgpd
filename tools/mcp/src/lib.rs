@@ -38,6 +38,7 @@ use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
 use rmcp::model::{ErrorData, Implementation, ServerCapabilities, ServerConfig};
 use rmcp::{ServerHandler, tool, tool_handler, tool_router};
+use rustbgpd_api::neighbor_observation::merge_rib_status;
 use rustbgpd_api::proto;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -850,8 +851,13 @@ pub struct PeerLine {
     pub uptime_seconds: u64,
     /// Routes accepted from this peer.
     pub routes_received: u64,
-    /// Routes advertised to this peer.
-    pub routes_advertised: u64,
+    /// Routes advertised to this peer. `null` when the RIB summary was
+    /// unavailable for this row; the sibling `rib_status` names the reason.
+    pub routes_advertised: Option<u64>,
+    /// RIB summary state for this row: `available`, `timeout`, `unavailable`
+    /// or `unbound`. An older daemon is `available` for an ordinary row and
+    /// `unbound` for an interface-only neighbor with no RIB identity.
+    pub rib_status: String,
 }
 
 /// Keep empty/local sources empty and preserve already scoped responses.
@@ -893,11 +899,28 @@ fn neighbor_peer_as(neighbor: &proto::NeighborState) -> u32 {
     }
 }
 
+fn peer_line(neighbor: &proto::NeighborState) -> PeerLine {
+    PeerLine {
+        address: neighbor_address(neighbor),
+        peer_as: neighbor_peer_as(neighbor),
+        state: session_state_label(neighbor.state),
+        uptime_seconds: neighbor.uptime_seconds,
+        routes_received: neighbor.prefixes_received,
+        routes_advertised: neighbor.observed_prefixes_sent(),
+        rib_status: neighbor.rib_status_label().to_owned(),
+    }
+}
+
 /// The neighbor table.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ListPeersResult {
     /// Configured neighbors, ordered numerically by address.
     pub peers: Vec<PeerLine>,
+    /// RIB summary state across the listing, using the same vocabulary as
+    /// [`PeerLine::rib_status`]. Check this even when `peers` is empty:
+    /// `timeout` or `unavailable` means retention-only neighbors may be
+    /// missing and the empty list is not a complete inventory.
+    pub rib_status: String,
 }
 
 /// Daemon liveness and headline counters.
@@ -1302,7 +1325,10 @@ impl RustbgpdMcp {
     #[tool(
         name = "rbgp_list_peers",
         description = "List the daemon's configured BGP neighbors with session state, peer AS, \
-                       uptime, and received/advertised route counts."
+                       uptime, and received/advertised route counts. `routes_advertised` is null \
+                       with a non-available `rib_status` when the RIB summary was unavailable; \
+                       check `rib_status` even for an empty list because retention-only peers \
+                       may be missing."
     )]
     pub async fn list_peers(
         &self,
@@ -1313,6 +1339,7 @@ impl RustbgpdMcp {
         let mut neighbors = Vec::new();
         let mut seen_tokens = std::collections::HashSet::new();
         let mut page_token = String::new();
+        let mut rib_status = "available";
         loop {
             let page = self
                 .read(client.list_neighbors(proto::ListNeighborsRequest {
@@ -1327,6 +1354,7 @@ impl RustbgpdMcp {
                     None,
                 ));
             }
+            rib_status = merge_rib_status(rib_status, page.rib_status);
             neighbors.extend(page.neighbors);
             if next.is_empty() {
                 break;
@@ -1335,21 +1363,8 @@ impl RustbgpdMcp {
         }
 
         Ok(Json(ListPeersResult {
-            peers: neighbors
-                .into_iter()
-                .map(|neighbor| {
-                    let address = neighbor_address(&neighbor);
-                    let peer_as = neighbor_peer_as(&neighbor);
-                    PeerLine {
-                        address,
-                        peer_as,
-                        state: session_state_label(neighbor.state),
-                        uptime_seconds: neighbor.uptime_seconds,
-                        routes_received: neighbor.prefixes_received,
-                        routes_advertised: neighbor.prefixes_sent,
-                    }
-                })
-                .collect(),
+            peers: neighbors.iter().map(peer_line).collect(),
+            rib_status: rib_status.to_owned(),
         }))
     }
 
@@ -2172,6 +2187,64 @@ mod tests {
             };
             assert_eq!(neighbor_address(&scoped), format!("fe80::1%{interface}"));
         }
+    }
+
+    #[test]
+    fn list_peers_exposes_missing_rib_observations_and_legacy_zero() {
+        let neighbor = |status: proto::NeighborRibStatus, sent: Option<u64>| proto::NeighborState {
+            config: Some(proto::NeighborConfig {
+                address: "192.0.2.1".into(),
+                remote_asn: 65001,
+                ..Default::default()
+            }),
+            prefixes_sent: sent,
+            rib_status: status as i32,
+            ..Default::default()
+        };
+        let timeout = peer_line(&neighbor(proto::NeighborRibStatus::Timeout, None));
+        assert_eq!(timeout.routes_advertised, None);
+        assert_eq!(timeout.rib_status, "timeout");
+        let json = serde_json::to_value(&timeout).unwrap();
+        assert!(json["routes_advertised"].is_null());
+        assert_eq!(json["rib_status"], "timeout");
+
+        let unavailable = peer_line(&neighbor(proto::NeighborRibStatus::Unavailable, Some(0)));
+        assert_eq!(unavailable.routes_advertised, None);
+        assert_eq!(unavailable.rib_status, "unavailable");
+        let available = peer_line(&neighbor(proto::NeighborRibStatus::Available, Some(7)));
+        assert_eq!(available.routes_advertised, Some(7));
+        assert_eq!(available.rib_status, "available");
+
+        // Older daemons never sent the optional field: an absent count is
+        // the legacy zero, except for an interface-only neighbor with no
+        // RIB identity, which is unbound rather than a true zero.
+        let legacy = peer_line(&neighbor(proto::NeighborRibStatus::Unspecified, None));
+        assert_eq!(legacy.routes_advertised, Some(0));
+        assert_eq!(legacy.rib_status, "available");
+        let unbound = proto::NeighborState {
+            config: Some(proto::NeighborConfig {
+                interface: "swp1".into(),
+                ..Default::default()
+            }),
+            rib_status: proto::NeighborRibStatus::Unspecified as i32,
+            ..Default::default()
+        };
+        let unbound = peer_line(&unbound);
+        assert_eq!(unbound.routes_advertised, None);
+        assert_eq!(unbound.rib_status, "unbound");
+
+        assert_eq!(
+            merge_rib_status("available", proto::NeighborRibStatus::Timeout as i32),
+            "timeout"
+        );
+        assert_eq!(
+            merge_rib_status("timeout", proto::NeighborRibStatus::Unavailable as i32),
+            "timeout"
+        );
+        assert_eq!(
+            merge_rib_status("available", proto::NeighborRibStatus::Unspecified as i32),
+            "available"
+        );
     }
 
     #[test]

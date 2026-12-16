@@ -223,6 +223,16 @@ rbgp rpki verify-path --role peer --neighbor-asn 64496 "64496 64497"
 rbgp rpki caches                             # configured caches + accepted RTR epochs
 ```
 
+When the RIB takes more than two seconds or is unavailable, `neighbor`
+(alias `summary`) and peer detail still show managed sessions. `Tx Pfx` shows
+`?`. Check stderr even for an empty list: a warning means dynamic neighbors
+known only through retained routes may be missing.
+
+In JSON, read `prefixes_sent` only when `rib_status` is `available`. A zero then
+means zero. For `timeout`, `unavailable` or `unbound` (interface without a peer
+address), the count is `null`. `prefixes_received` comes from the session.
+See [Partial neighbor listing](../../docs/reference/api.md#partial-neighbor-listing).
+
 Neighbor addresses accept IPv4, IPv6, and scoped link-local IPv6 such as
 `fe80::1%eth0` or `fe80::1%7`. Omit the address to list neighbors; `list` is
 not a neighbor subcommand.
@@ -938,10 +948,12 @@ arrays, envelopes, streams, exit status or failed-request output behavior.
 This coverage does not widen the [stable surface](../../docs/reference/stability.md)
 or the EVPN and Linux dataplane support boundaries.
 
-For a versioned document, select `rbgp -j --json-version 1 neighbor` (or another
-supported command). The result is `{"format":"rbgp-json","format_version":"1.6","data":...}`.
-`data` contains the existing command result unchanged, including an empty `[]`,
-optional fields and bounded-list metadata. Ordinary `-j` keeps its current shape.
+Use `rbgp -j --json-version 2 neighbor` for a versioned neighbor document:
+`{"format":"rbgp-json","format_version":"2.0","data":...}`. This covers
+`summary` and neighbor actions too. Version 1 is refused on these commands
+because `prefixes_sent` now accepts `null`. Other supported commands still use
+`--json-version 1` and report version 1.6. In either version, `data` contains
+the plain `-j` result, including empty arrays and bounded-list metadata.
 The version describes the CLI JSON representation, not the daemon version.
 Version 1.1 adds inbound `path_id` to advertised-explain ORR candidates, so
 multiple paths from the same peer and next hop remain distinguishable.
@@ -972,7 +984,7 @@ feature, widen an alpha feature's operational support, or add fields absent from
 the existing curated projection. RPC failures produce no document; commands with
 detailed exit codes still print their result when that contract calls for one.
 
-Version 1 supports `global`, `neighbor`, `bfd`, `rpki`, `rib`, `topology`, `orr`,
+Version 1 supports `global`, `bfd`, `rpki`, `rib`, `topology`, `orr`,
 `flowspec`, `evpn`, `health`, `reload`, `shutdown`, `gshut`, `neighbor-set`, `peer-group`,
 `dynamic-neighbor`, and `fib-table`, including their actions. It also supports
 `config` except `diff`/`import`, and `policy` except `check`/`fmt`.

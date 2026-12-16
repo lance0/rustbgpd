@@ -987,7 +987,7 @@ class NestedExperimentalJsonFieldTests(unittest.TestCase):
         contract = next(
             contract
             for contract in copy.deepcopy(self.inventory["cli"]["test_pinned_json_contracts"])
-            if contract["id"] == "neighbor-detail-v1"
+            if contract["id"] == "neighbor-detail-v2"
         )
         nested = next(
             shape for shape in contract["nested_json_contracts"]
@@ -998,12 +998,12 @@ class NestedExperimentalJsonFieldTests(unittest.TestCase):
     def rejected(self, contract, expected):
         stderr = io.StringIO()
         with contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit):
-            checker.check_json_contract(contract, "neighbor-detail-v1", require_id_literal=False)
+            checker.check_json_contract(contract, "neighbor-detail-v2", require_id_literal=False)
         self.assertIn(expected, stderr.getvalue())
 
     def test_live_contract_passes(self):
         contract, _ = self.neighbor_detail()
-        checker.check_json_contract(contract, "neighbor-detail-v1", require_id_literal=False)
+        checker.check_json_contract(contract, "neighbor-detail-v2", require_id_literal=False)
 
     def test_nested_field_cannot_be_both_pinned_and_experimental(self):
         contract, nested = self.neighbor_detail()

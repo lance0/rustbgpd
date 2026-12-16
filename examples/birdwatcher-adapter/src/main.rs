@@ -806,6 +806,7 @@ async fn list_neighbors(state: &AppState) -> Result<Vec<proto::NeighborState>, H
     let mut all = Vec::new();
     let mut seen_tokens = std::collections::HashSet::new();
     let mut page_token = String::new();
+    let mut incomplete = false;
     loop {
         let page = client
             .list_neighbors(proto::ListNeighborsRequest {
@@ -821,13 +822,30 @@ async fn list_neighbors(state: &AppState) -> Result<Vec<proto::NeighborState>, H
                 "ListNeighbors returned a repeated page token",
             ));
         }
+        incomplete |=
+            rustbgpd_api::neighbor_observation::merge_rib_status("available", page.rib_status)
+                != "available";
         all.extend(page.neighbors);
         if page.next_page_token.is_empty() {
             break;
         }
         page_token = page.next_page_token;
     }
-    Ok(birdwatcher_neighbors(all))
+    finish_neighbor_list(all, incomplete)
+}
+
+fn finish_neighbor_list(
+    neighbors: Vec<proto::NeighborState>,
+    incomplete: bool,
+) -> Result<Vec<proto::NeighborState>, HttpError> {
+    let visible = birdwatcher_neighbors(neighbors);
+    if visible.is_empty() && incomplete {
+        return Err(json_error(
+            StatusCode::BAD_GATEWAY,
+            "Upstream daemon returned incomplete neighbor inventory",
+        ));
+    }
+    Ok(visible)
 }
 
 /// The daemon's rows as Birdwatcher's addressed protocols. An interface-only
@@ -952,8 +970,9 @@ fn protocol_row(state: &AppState, n: &proto::NeighborState) -> Result<(String, V
             // exposes the count on `NeighborState`.
             "imported": n.prefixes_received,
             "filtered": filtered,
-            "exported": n.prefixes_sent
+            "exported": n.observed_prefixes_sent()
         },
+        "rib_status": n.rib_status_label(),
         "route_limit_at": n.prefixes_received
     });
     if let Some(aggregate) = n
@@ -3637,6 +3656,114 @@ mod tests {
         neighbor.stale = false;
         neighbor.rejected_routes_retained = Some(9);
         assert_eq!(retained_reject_count(&neighbor).unwrap(), 9);
+    }
+
+    #[tokio::test]
+    async fn protocol_inventory_exposes_missing_rib_counts_without_fabricating_zero() {
+        let store = Arc::new(ResolverStore::new(IdentityResolver::default()));
+        let state = AppState {
+            upstream: InterceptedService::new(
+                Endpoint::from_static("http://127.0.0.1:50051").connect_lazy(),
+                BearerInterceptor::default(),
+            ),
+            identities: store.snapshot(),
+            identity_store: store,
+            max_routes: 1,
+            max_lpm_scan_routes: 10_000,
+            max_scan_routes: 10_000,
+            arouteserver_reject_communities: None,
+        };
+        let row = |status: proto::NeighborRibStatus, sent: Option<u64>| proto::NeighborState {
+            config: Some(proto::NeighborConfig {
+                address: "192.0.2.1".to_string(),
+                remote_asn: 64_496,
+                ..Default::default()
+            }),
+            state: proto::SessionState::Established as i32,
+            prefixes_received: 17,
+            rejected_routes_retained: Some(0),
+            prefixes_sent: sent,
+            rib_status: status as i32,
+            ..Default::default()
+        };
+        for (status, sent, expected_status, expected_exported) in [
+            (
+                proto::NeighborRibStatus::Timeout,
+                None,
+                "timeout",
+                serde_json::Value::Null,
+            ),
+            (
+                proto::NeighborRibStatus::Unavailable,
+                Some(0),
+                "unavailable",
+                serde_json::Value::Null,
+            ),
+            (
+                proto::NeighborRibStatus::Available,
+                Some(12),
+                "available",
+                serde_json::json!(12),
+            ),
+            (
+                proto::NeighborRibStatus::Unspecified,
+                None,
+                "available",
+                serde_json::json!(0),
+            ),
+        ] {
+            let (_, protocol) = protocol_row(&state, &row(status, sent)).unwrap();
+            assert_eq!(
+                protocol["routes"]["exported"], expected_exported,
+                "{status:?}"
+            );
+            assert_eq!(protocol["rib_status"], expected_status, "{status:?}");
+            assert_eq!(protocol["routes"]["imported"], 17, "{status:?}");
+        }
+        let unbound = proto::NeighborState {
+            config: Some(proto::NeighborConfig {
+                interface: "swp1".to_string(),
+                ..Default::default()
+            }),
+            rejected_routes_retained: Some(0),
+            rib_status: proto::NeighborRibStatus::Unspecified as i32,
+            ..Default::default()
+        };
+        let (_, unbound) = protocol_row(&state, &unbound).unwrap();
+        assert!(unbound["routes"]["exported"].is_null());
+        assert_eq!(unbound["rib_status"], "unbound");
+    }
+
+    #[test]
+    fn partial_empty_neighbor_inventory_is_not_authoritative() {
+        let row = proto::NeighborState {
+            config: Some(proto::NeighborConfig {
+                address: "192.0.2.1".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let (status, Json(body)) = finish_neighbor_list(Vec::new(), true).unwrap_err();
+        assert_eq!(status, StatusCode::BAD_GATEWAY);
+        assert_eq!(
+            body,
+            serde_json::json!({
+                "message": "Upstream daemon returned incomplete neighbor inventory"
+            })
+        );
+        assert_eq!(finish_neighbor_list(Vec::new(), false).unwrap().len(), 0);
+        assert_eq!(finish_neighbor_list(vec![row], true).unwrap().len(), 1);
+        let unbound = proto::NeighborState {
+            config: Some(proto::NeighborConfig {
+                interface: "swp1".to_string(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(
+            finish_neighbor_list(vec![unbound], true).unwrap_err().0,
+            StatusCode::BAD_GATEWAY
+        );
     }
 
     #[tokio::test]

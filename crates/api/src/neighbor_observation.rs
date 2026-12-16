@@ -1,0 +1,53 @@
+//! Shared by the server bindings and the CLI's client-only bindings.
+use crate::proto::{NeighborRibStatus as Status, NeighborState};
+
+/// Bounds RIB admission and reply together. The TUI allows this in addition
+/// to its normal refresh budget so a partial response can still arrive.
+pub(crate) const RIB_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
+impl NeighborState {
+    /// Status for display, including responses from older servers.
+    #[must_use]
+    pub fn rib_status_label(&self) -> &'static str {
+        match Status::try_from(self.rib_status) {
+            Ok(Status::Unspecified)
+                if self.learned_peer_address.is_empty()
+                    && self
+                        .config
+                        .as_ref()
+                        .is_some_and(|c| c.address.is_empty() && !c.interface.is_empty()) =>
+            {
+                "unbound"
+            }
+            Ok(Status::Unspecified | Status::Available) => "available",
+            Ok(Status::Unbound) => "unbound",
+            Ok(Status::Timeout) => "timeout",
+            Ok(Status::Unavailable) | Err(_) => "unavailable",
+        }
+    }
+
+    /// Older servers omitted zero on the wire and never returned partial rows.
+    #[must_use]
+    pub fn observed_prefixes_sent(&self) -> Option<u64> {
+        match Status::try_from(self.rib_status) {
+            Ok(Status::Unspecified) if self.rib_status_label() == "available" => {
+                Some(self.prefixes_sent.unwrap_or_default())
+            }
+            Ok(Status::Available) => self.prefixes_sent,
+            _ => None,
+        }
+    }
+}
+
+/// Keep the first failed page visible even if the page contains no rows.
+#[must_use]
+pub fn merge_rib_status(current: &'static str, page: i32) -> &'static str {
+    if current != "available" {
+        return current;
+    }
+    match Status::try_from(page) {
+        Ok(Status::Available | Status::Unspecified) => "available",
+        Ok(Status::Timeout) => "timeout",
+        _ => "unavailable",
+    }
+}

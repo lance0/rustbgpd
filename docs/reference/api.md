@@ -330,7 +330,7 @@ Read budgets depend on the operation; there is no server-wide read timeout.
 | Read path | Existing backend wait budget |
 |-----------|------------------------------|
 | Peer-manager operator reads | 2 s per request to the peer manager, including channel admission and reply |
-| `ListNeighbors` / `GetNeighborState` RIB summaries | A separate 2 s for the RIB summary admission and reply, after the peer-manager read; this is not one 2 s end-to-end RPC budget |
+| `ListNeighbors` / `GetNeighborState` RIB summaries | A separate 2 s covering both RIB summary admission and reply, after the peer-manager read; this is not one 2 s end-to-end RPC budget. managed sessions still return if the RIB times out or is unavailable. A lookup that has no managed session needs the RIB to find a retention-only row |
 | `GetPolicyStats` | One absolute 2 s deadline shared by peer validation, export, import and dataset waits; no stage resets it. Every stage reads a published roster (peer manager or RIB manager) and waits only for a Pending session publication or a busy counter or dataset error lock |
 | `GetHealth` | One 200 ms internal core-probe budget shared by peer-manager and RIB snapshot queries; a missed deadline returns `UNAVAILABLE` and other snapshot failures return `INTERNAL` |
 | General RIB listing and RIB explain reads | No fixed server-side timeout in the shared RIB read helper; callers set their own deadlines and cancel abandoned reads |
@@ -716,9 +716,9 @@ re-advertised, withdrawn and swept, so `ListNeighbors` and `GetNeighborState`
 both report `stale_routes` without scanning received routes. The count can be
 zero while End-of-RIB is still awaited after every stale route was
 re-advertised.
-`gr_retention_available` is present and true from a daemon that exposes the
-rows; its absence means an older daemon, so an empty list must not be read as
-"nothing retained" unless the flag is present.
+Read an empty list as "nothing retained" only if `gr_retention_available`
+is true. It is false on partial pages and absent on older daemons or for an
+unbound interface with no RIB identity.
 
 A dynamic neighbor leaves the neighbor inventory when its session goes idle,
 but the RIB can still retain its routes. Both RPCs still return a row for it
@@ -733,7 +733,9 @@ and its `dynamic_neighbor_limit` slot until then (longer when it may still
 hold our routes as our helper), so a reconnect from the address returns as an
 ordinary row for the same neighbor. A neighbor kept only while it may hold
 our routes has no row. `retention_only` is absent on ordinary rows and from
-older daemons, which return no row for such a peer.
+older daemons, which return no row for such a peer. An incomplete
+`ListNeighbors` page omits these rows and their `total_count` contribution;
+see [Partial neighbor listing](#partial-neighbor-listing).
 
 `outbound_resync_pending` is true while the peer missed outbound delivery and
 waits for the RIB's full export resync; `outbound_dirty_seconds` is the whole
@@ -1242,7 +1244,7 @@ added at runtime.
 |-----|-------------|
 | `AddNeighbor` | Add a peer dynamically through the presence-aware intent (starts session immediately); waits for the atomic config-file update and leaves no runtime change on persistence failure. Refused with `FAILED_PRECONDITION` naming the covering range when the address falls in a `[[dynamic_neighbors]]` range whose peer group applies `md5_password` or `ttl_security` on the startup-pinned BGP listener (add via the config file and SIGHUP instead) |
 | `DeleteNeighbor` | Remove a peer and tear down its session (Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR); waits for the atomic config-file update and rolls runtime back on persistence failure |
-| `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed |
+| `ListNeighbors` | List peers with session state and counters; supports optional keyset pagination via `page_size` (0 = full list; values above 1000 clamp, and responses trim to ~3 MiB while keeping at least one row) and signed `page_token` / `next_page_token` + `total_count` in canonical IP/interface order (`page_token` with `page_size = 0`, malformed, or foreign tokens return `INVALID_ARGUMENT`). Keyset paging has no snapshot generation or `ABORTED` path: stable keys appear once, while a row whose key changes mid-walk (such as an unnumbered neighbor that binds) can be missed. Check `rib_status` on each page, including the last ([Partial neighbor listing](#partial-neighbor-listing)) |
 | `GetNeighborState` | Get detailed state for a single peer |
 | `EnableNeighbor` | Re-enable a previously disabled peer. A disabled dynamic peer is removed, and its next connection creates it again |
 | `DisableNeighbor` | Administratively disable a peer (sends NOTIFICATION: Cease / Administrative Shutdown, inside a Cease / Hard Reset when the peer negotiated RFC 8538 Notification GR) |
@@ -1271,6 +1273,36 @@ response can therefore arrive after the transaction, and after
 `config reload complete`, while describing the configuration at admission. A
 session that does not answer within its query bound is reported `stale=true`.
 See the [ADR-0132 amendment](../adr/0132-operator-read-path.md#amendment-2026-10-10-reads-overlapping-reload-completion).
+
+### Partial neighbor listing
+
+`ListNeighbors` and `GetNeighborState` return the managed session even if the RIB
+takes more than two seconds to answer or its channel closes. The limit includes
+queue admission and the reply. A peer-manager failure or an inconsistent RIB
+reply still fails the RPC. Without a managed session, the daemon needs the RIB
+to find a retained peer. A comparison requires an actual RIB answer too.
+
+Check `NeighborState.rib_status` before using RIB data:
+
+| Status (without `NEIGHBOR_RIB_STATUS_`) | Meaning |
+|---|---|
+| `AVAILABLE` | The RIB answered. `prefixes_sent` is present, including a measured zero. |
+| `TIMEOUT` | The summary deadline expired on this page or earlier in the walk. |
+| `UNAVAILABLE` | The RIB channel closed or the reply was dropped. |
+| `UNBOUND` | This interface-only neighbor has no RIB identity yet. |
+| `UNSPECIFIED` | Old daemon: a missing sent count meant zero on bound peers. |
+
+When the RIB observation is missing, `prefixes_sent` is absent. Ignore defaults for
+`prefixes_sent_pending`, `update_group`, `effective_distribution_mode`,
+`selection_deferral`, `outbound_prefix_limits`, resync and retention. The session's
+`stale` flag and received counts are independent of the RIB read.
+
+Check `ListNeighborsResponse.rib_status` even on an empty page. On `TIMEOUT` or
+`UNAVAILABLE` the page and its `total_count` exclude peers known only through
+retained routes. The signed continuation skips further RIB waits. Earlier
+observations stay valid. Start a fresh list to retry the complete inventory.
+
+### Dynamic neighbor identity
 
 `ListNeighbors` and `GetNeighborState` set `is_dynamic` and, for a dynamic
 peer, include `accepted_dynamic_range` with the canonical prefix and peer group

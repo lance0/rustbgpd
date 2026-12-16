@@ -336,7 +336,8 @@ pub struct JsonNeighbor {
     pub slow_peer: bool,
     pub uptime_seconds: u64,
     pub prefixes_received: u64,
-    pub prefixes_sent: u64,
+    pub prefixes_sent: Option<u64>,
+    pub rib_status: &'static str,
     /// `prefixes_sent` is the update group's desired count while a grouped
     /// member awaits outbound resync. Omitted while false.
     #[serde(skip_serializing_if = "is_false")]
@@ -438,7 +439,8 @@ pub struct JsonNeighborDetail {
     pub prefixes_received: u64,
     pub prefixes_received_ipv4: u64,
     pub prefixes_received_ipv6: u64,
-    pub prefixes_sent: u64,
+    pub prefixes_sent: Option<u64>,
+    pub rib_status: &'static str,
     /// `Some(true)` while `prefixes_sent` is the update group's desired
     /// count for a member awaiting outbound resync, not the routes the peer
     /// is known to hold. `None` means an older daemon.
@@ -1102,12 +1104,13 @@ fn render_neighbor_table(neighbors: &[proto::NeighborState], wide: bool) -> Stri
                 state_colored: colored_neighbor_state(n),
                 uptime: format_duration(n.uptime_seconds),
                 rx: n.prefixes_received.to_string(),
-                // `~` marks a grouped member's desired count while its
-                // delivery awaits outbound resync.
-                tx: if n.prefixes_sent_pending == Some(true) {
-                    format!("~{}", n.prefixes_sent)
-                } else {
-                    n.prefixes_sent.to_string()
+                // A page whose RIB snapshot was unavailable has no observed
+                // prefix count; `~` marks a grouped member's desired count
+                // while its delivery awaits outbound resync.
+                tx: match n.observed_prefixes_sent() {
+                    None => "?".into(),
+                    Some(count) if n.prefixes_sent_pending == Some(true) => format!("~{count}"),
+                    Some(count) => count.to_string(),
                 },
                 desc: cfg.map(|c| c.description.clone()).unwrap_or_default(),
                 msg_rcvd,
@@ -1613,21 +1616,21 @@ pub(crate) use outln;
 /// Print a pretty JSON value through locked stdout.
 pub fn print_json_pretty<T: Serialize>(value: &T) -> Result<(), CliError> {
     let stdout = io::stdout();
-    write_json_document(&mut stdout.lock(), value, VERSIONED_JSON.get().is_some())
+    write_json_document(&mut stdout.lock(), value, VERSIONED_JSON.get().copied())
 }
 
 // One command runs per process. Selection is immutable after CLI validation;
 // low-level writers for streams, artifacts and daemon-owned JSON stay separate.
-static VERSIONED_JSON: OnceLock<()> = OnceLock::new();
+static VERSIONED_JSON: OnceLock<&'static str> = OnceLock::new();
 
-pub(crate) fn enable_versioned_json() {
-    VERSIONED_JSON.get_or_init(|| ());
+pub(crate) fn enable_versioned_json(version: &'static str) {
+    VERSIONED_JSON.get_or_init(|| version);
 }
 
 fn write_json_document<W: Write + ?Sized, T: Serialize>(
     writer: &mut W,
     value: &T,
-    versioned: bool,
+    version: Option<&'static str>,
 ) -> Result<(), CliError> {
     #[derive(Serialize)]
     struct Document<'a, T> {
@@ -1635,12 +1638,12 @@ fn write_json_document<W: Write + ?Sized, T: Serialize>(
         format_version: &'static str,
         data: &'a T,
     }
-    if versioned {
+    if let Some(format_version) = version {
         write_json_pretty(
             writer,
             &Document {
                 format: "rbgp-json",
-                format_version: "1.6",
+                format_version,
                 data: value,
             },
         )
@@ -1749,13 +1752,13 @@ mod tests {
             serde_json::json!({"complete": false, "routes": []}),
         ] {
             let mut legacy = Vec::new();
-            write_json_document(&mut legacy, &payload, false).unwrap();
+            write_json_document(&mut legacy, &payload, None).unwrap();
             assert_eq!(
                 legacy,
                 format!("{}\n", serde_json::to_string_pretty(&payload).unwrap()).as_bytes()
             );
             let mut bytes = Vec::new();
-            write_json_document(&mut bytes, &payload, true).unwrap();
+            write_json_document(&mut bytes, &payload, Some("1.6")).unwrap();
             let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert_json_shape(&document, contract, "rbgp-json/1.6");
             assert_eq!(
@@ -1765,6 +1768,29 @@ mod tests {
                 })
             );
         }
+    }
+
+    #[test]
+    fn versioned_neighbor_document_preserves_null_sent_count() {
+        let inventory: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/reference/v1-stable-surface.json"
+        ))
+        .unwrap();
+        let contract = inventory["cli"]["versioned_json_contracts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|contract| contract["id"] == "rbgp-json/2.0")
+            .unwrap();
+        let rows = serde_json::json!([{"prefixes_sent": null, "rib_status": "timeout"}]);
+        let mut bytes = Vec::new();
+        write_json_document(&mut bytes, &rows, Some("2.0")).unwrap();
+        let document: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_json_shape(&document, contract, "rbgp-json/2.0");
+        assert_eq!(
+            document,
+            serde_json::json!({"format": "rbgp-json", "format_version": "2.0", "data": rows})
+        );
     }
 
     #[test]
@@ -2230,7 +2256,8 @@ mod tests {
             prefixes_received: 11,
             prefixes_received_ipv4: 7,
             prefixes_received_ipv6: 3,
-            prefixes_sent: 2,
+            prefixes_sent: Some(2),
+            rib_status: "available",
             prefixes_sent_pending: None,
             outbound_resync_pending: None,
             outbound_dirty_seconds: None,
@@ -2396,7 +2423,7 @@ mod tests {
         // The inventory is the required-key/type floor. This assertion
         // deliberately allows additive fields while rejecting removal or
         // type drift of every currently promised field.
-        assert_inventory_json_contract(&value, "neighbor-detail-v1");
+        assert_inventory_json_contract(&value, "neighbor-detail-v2");
 
         assert_eq!(value["peer_group"], "rs-clients");
         assert_eq!(value["is_dynamic"], true);
@@ -2577,7 +2604,7 @@ mod tests {
         // Load-bearing: the nested shape is conditional on the optional
         // top-level field. Unconditionally indexing `effective_posture` makes
         // this inventory check panic against a valid rolling-upgrade payload.
-        assert_inventory_json_contract(&value, "neighbor-detail-v1");
+        assert_inventory_json_contract(&value, "neighbor-detail-v2");
         assert!(value.get("effective_posture").is_none());
 
         detail.negotiation_available = None;
@@ -2604,7 +2631,7 @@ mod tests {
                 state: proto::SessionState::Established as i32,
                 uptime_seconds: 3700,
                 prefixes_received: 100,
-                prefixes_sent: 5,
+                prefixes_sent: Some(5),
                 messages_received: 1234,
                 messages_sent: 567,
                 flap_count: 2,
@@ -2720,6 +2747,21 @@ Neighbor    AS    State       Uptime   Rx Pfx Tx Pfx Description    Source      
         let mut bytes = Vec::new();
         write_neighbor_table(&mut bytes, &table_fixture(), true).unwrap();
         assert_eq!(bytes, expected.as_bytes());
+    }
+
+    #[test]
+    fn neighbor_table_marks_only_unavailable_counts() {
+        for wide in [false, true] {
+            let mut peers = table_fixture();
+            peers[1].rib_status = proto::NeighborRibStatus::Timeout.into();
+            let rendered = render_neighbor_table(&peers, wide);
+            let tx: Vec<_> = rendered
+                .lines()
+                .skip(1)
+                .map(|row| row.split_whitespace().nth(5).unwrap())
+                .collect();
+            assert_eq!(tx, ["5", "?"]);
+        }
     }
 
     /// A stale row must never render its placeholder state as a

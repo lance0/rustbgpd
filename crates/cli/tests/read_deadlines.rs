@@ -545,11 +545,50 @@ async fn conditional_advertisement_status_text_names_the_settle_timer() {
 }
 
 #[tokio::test]
+async fn neighbor_json_preserves_sessions_with_a_null_sent_count() {
+    let server = test_support::spawn_mock_server(None).await;
+    for flags in [
+        &["--json", "neighbor"][..],
+        &["--json", "--json-version", "2", "summary"],
+    ] {
+        server
+            .state
+            .list_neighbors_pages
+            .lock()
+            .await
+            .push_back(proto::ListNeighborsResponse {
+                rib_status: proto::NeighborRibStatus::Timeout.into(),
+                neighbors: vec![proto::NeighborState {
+                    state: proto::SessionState::Established.into(),
+                    prefixes_received: 17,
+                    rib_status: proto::NeighborRibStatus::Timeout.into(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            });
+        let output = finish(start(&server.addr, flags)).await;
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr).contains("retention-only"));
+        let data: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let rows = if flags.contains(&"--json-version") {
+            assert_eq!(data["format_version"], "2.0");
+            &data["data"]
+        } else {
+            &data
+        };
+        assert_eq!(rows[0]["rib_status"], "timeout");
+        assert_eq!(rows[0]["prefixes_received"], 17);
+        assert_eq!(rows[0].get("prefixes_sent"), Some(&serde_json::Value::Null));
+    }
+}
+
+#[tokio::test]
 async fn versioned_json_wraps_existing_documents() {
     let server = test_support::spawn_mock_server(None).await;
     for command in [
         &["global"][..],
         &["neighbor"],
+        &["summary"],
         &["neighbor", "192.0.2.1"],
         &["peer-group", "list"],
         &["peer-group", "get", "customers"],
@@ -581,11 +620,17 @@ async fn versioned_json_wraps_existing_documents() {
         &["rib", "--limit", "1"],
         &["neighbor", "192.0.2.1", "enable"],
     ] {
+        let (version, format_version) =
+            if matches!(command.first().copied(), Some("neighbor" | "summary")) {
+                ("2", "2.0")
+            } else {
+                ("1", "1.6")
+            };
         let mut args = vec!["--json"];
         args.extend_from_slice(command);
         let legacy = finish(start(&server.addr, &args)).await;
         assert!(legacy.status.success(), "{args:?}: {legacy:?}");
-        args.extend(["--json-version", "1"]);
+        args.extend(["--json-version", version]);
         let versioned = finish(start(&server.addr, &args)).await;
         assert_eq!(
             versioned.status.code(),
@@ -597,7 +642,7 @@ async fn versioned_json_wraps_existing_documents() {
         assert_eq!(
             document,
             serde_json::json!({
-                "format": "rbgp-json", "format_version": "1.6", "data": payload
+                "format": "rbgp-json", "format_version": format_version, "data": payload
             }),
             "{args:?}"
         );
@@ -636,7 +681,8 @@ async fn versioned_json_rejects_other_formats_before_dispatch() {
     }
     for (args, code) in [
         (&["--json-version", "1", "health"][..], 1),
-        (&["--json", "--json-version", "2", "health"][..], 64),
+        (&["--json", "--json-version", "3", "health"][..], 64),
+        (&["--json", "--json-version", "0", "neighbor"][..], 64),
         (
             &["--json", "--json-version", "1", "--json-lines", "rib"][..],
             64,
@@ -645,6 +691,49 @@ async fn versioned_json_rejects_other_formats_before_dispatch() {
         let output = finish(start("unix:///nonexistent/rbgp.sock", args)).await;
         assert_eq!(output.status.code(), Some(code), "{output:?}");
         assert!(output.stdout.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn neighbor_json_version_requires_major_two_and_others_reject_it() {
+    for command in [
+        &["neighbor"][..],
+        &["summary"],
+        &["neighbor", "192.0.2.1"],
+        &["neighbor", "192.0.2.1", "enable"],
+    ] {
+        let mut args = vec!["--json", "--json-version", "1"];
+        args.extend_from_slice(command);
+        let output = finish(start("unix:///nonexistent/rbgp.sock", &args)).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--json-version 1 is not supported for `neighbor` or `summary`")
+                && stderr.contains("use --json-version 2"),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("cannot reach rustbgpd"),
+            "rejected before connect: {args:?}: {stderr}"
+        );
+    }
+    for command in [&["health"][..], &["rib"], &["global"]] {
+        let mut args = vec!["--json", "--json-version", "2"];
+        args.extend_from_slice(command);
+        let output = finish(start("unix:///nonexistent/rbgp.sock", &args)).await;
+        assert_eq!(output.status.code(), Some(1), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains("--json-version 2 is only supported for `neighbor` and `summary`")
+                && stderr.contains("use --json-version 1"),
+            "{args:?}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("cannot reach rustbgpd"),
+            "rejected before connect: {args:?}: {stderr}"
+        );
     }
 }
 

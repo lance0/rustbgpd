@@ -1520,6 +1520,21 @@ the stop, stops rustbgpd cleanly so the restart marker is written, checks the
 package manager's preserved-config files, and verifies the restarted daemon.
 The package hooks do not stop or restart a running service.
 
+`rbgp neighbor` (alias `summary`) and single-peer detail now return managed
+sessions even if the RIB times out or is unavailable. The table shows `?` for
+an unknown `Tx Pfx`. A list warning on stderr means dynamic peers known only
+through retained routes may be missing, even if the command succeeds with
+an empty list. Retry the list for a complete inventory.
+
+**Update scripts before upgrading.** Use `rbgp -j --json-version 2 neighbor`
+instead of version 1. In both plain JSON and version 2, `prefixes_sent` is now
+a number or `null`. Check `rib_status`: `available` includes a measured zero;
+`timeout`, `unavailable` and `unbound` mean no count. Skip those samples rather
+than converting them to zero. Other commands keep their existing version.
+Upgrade RPC clients with the daemon: older clients can read an absent count as
+zero. Older daemons still fail the whole call on timeout. See
+[Partial neighbor listing](api.md#partial-neighbor-listing).
+
 Native TLS expiry warnings remain off on upgrade unless
 `tls_expiry_warning_seconds` is positive. Enabling the setting requires a
 restart and makes matching expiry warnings fail `--check --strict`; ordinary

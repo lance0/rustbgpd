@@ -299,6 +299,8 @@ pub(crate) struct MockState {
     // gating. Empty = no neighbors configured on the daemon.
     pub(crate) list_neighbors_response: Mutex<Vec<server_proto::NeighborState>>,
     pub(crate) list_neighbors_page_size: Mutex<Option<usize>>,
+    pub(crate) list_neighbors_pages:
+        Mutex<std::collections::VecDeque<server_proto::ListNeighborsResponse>>,
     pub(crate) list_dynamic_neighbors_response: Mutex<Vec<server_proto::DynamicNeighborRange>>,
     pub(crate) list_dynamic_neighbors_page_size: Mutex<Option<usize>>,
     pub(crate) list_dynamic_neighbors_error: Mutex<Option<(Code, String)>>,
@@ -1371,6 +1373,9 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
             return Err(Status::unavailable("transient neighbor-list failure"));
         }
         let req = request.into_inner();
+        if let Some(page) = self.state.list_neighbors_pages.lock().await.pop_front() {
+            return Ok(Response::new(page));
+        }
         let all = self.state.list_neighbors_response.lock().await.clone();
         let cap = *self.state.list_neighbors_page_size.lock().await;
         let (neighbors, next_page_token, total_count) =
@@ -1379,6 +1384,7 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
             neighbors,
             next_page_token,
             total_count,
+            rib_status: server_proto::NeighborRibStatus::Available.into(),
         }))
     }
 
@@ -1420,7 +1426,8 @@ impl rustbgpd_api::proto::neighbor_service_server::NeighborService for MockNeigh
             reconnect_in_seconds: Some(0),
             prefixes_received: 1,
             rejected_routes_retained: None,
-            prefixes_sent: 1,
+            prefixes_sent: Some(1),
+            rib_status: server_proto::NeighborRibStatus::Available.into(),
             prefixes_sent_pending: Some(false),
             outbound_resync_pending: Some(false),
             outbound_dirty_seconds: None,

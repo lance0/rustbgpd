@@ -181,7 +181,8 @@ fn json_neighbor(n: &crate::proto::NeighborState) -> JsonNeighbor {
         slow_peer: n.slow_peer,
         uptime_seconds: n.uptime_seconds,
         prefixes_received: n.prefixes_received,
-        prefixes_sent: n.prefixes_sent,
+        prefixes_sent: n.observed_prefixes_sent(),
+        rib_status: n.rib_status_label(),
         prefixes_sent_pending: n.prefixes_sent_pending == Some(true),
         messages_received: n.messages_received,
         messages_sent: n.messages_sent,
@@ -224,11 +225,20 @@ async fn neighbor_list_view(
     connection: Connection,
     json: bool,
 ) -> Result<NeighborListView, CliError> {
+    read_neighbor_list(connection, json, |msg| eprintln!("{msg}")).await
+}
+
+async fn read_neighbor_list(
+    connection: Connection,
+    json: bool,
+    warn: impl FnOnce(&str),
+) -> Result<NeighborListView, CliError> {
     let mut client =
         NeighborServiceClient::with_interceptor(connection.channel(), connection.interceptor());
     let mut neighbors = Vec::new();
     let mut seen_tokens = std::collections::HashSet::new();
     let mut page_token = String::new();
+    let mut partial = false;
     loop {
         let page = read_rpc(
             "ListNeighbors",
@@ -240,6 +250,8 @@ async fn neighbor_list_view(
         .await?
         .into_inner();
         crate::commands::rib::check_page_token(&mut seen_tokens, &page.next_page_token)?;
+        partial |= crate::neighbor_observation::merge_rib_status("available", page.rib_status)
+            != "available";
         neighbors.extend(page.neighbors);
         if page.next_page_token.is_empty() {
             break;
@@ -247,9 +259,18 @@ async fn neighbor_list_view(
         page_token = page.next_page_token;
     }
 
+    if partial {
+        warn(
+            "warning: RIB summary unavailable; sent counts and retention are incomplete, and retention-only neighbors may be missing",
+        );
+    }
     if json {
-        let out: Vec<JsonNeighbor> = neighbors.iter().map(json_neighbor).collect();
+        let out = neighbors.iter().map(json_neighbor).collect();
         Ok(NeighborListView::Json(out))
+    } else if neighbors.is_empty() && partial {
+        Ok(NeighborListView::Empty(
+            "no managed neighbors; retention unknown".into(),
+        ))
     } else if neighbors.is_empty() {
         // The range count only refines the empty-state line, so its failure
         // degrades the line instead of failing the read; `-j` exits 0 here
@@ -397,6 +418,12 @@ async fn query_neighbor(
     .await?
     .into_inner();
     match compare {
+        Some(_) if matches!(state.rib_status_label(), "timeout" | "unavailable") => {
+            Err(CliError::Rpc(format!(
+                "update-group comparison unavailable (RIB: {})",
+                state.rib_status_label()
+            )))
+        }
         Some(comparison) => json_update_group_comparison(
             address,
             comparison,
@@ -509,7 +536,8 @@ fn json_neighbor_detail(n: &crate::proto::NeighborState) -> JsonNeighborDetail {
         prefixes_received: n.prefixes_received,
         prefixes_received_ipv4: n.prefixes_received_ipv4,
         prefixes_received_ipv6: n.prefixes_received_ipv6,
-        prefixes_sent: n.prefixes_sent,
+        prefixes_sent: n.observed_prefixes_sent(),
+        rib_status: n.rib_status_label(),
         prefixes_sent_pending: n.prefixes_sent_pending,
         outbound_resync_pending: n.outbound_resync_pending,
         outbound_dirty_seconds: n.outbound_dirty_seconds,
@@ -1195,10 +1223,12 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
 /// The update group's desired count is not delivery evidence for a member
 /// awaiting resync; `rbgp rib advertised` reads its admitted state instead.
 fn prefixes_sent_label(n: &crate::proto::NeighborState) -> String {
-    if n.prefixes_sent_pending == Some(true) {
-        format!("{} (pending outbound resync)", n.prefixes_sent)
-    } else {
-        n.prefixes_sent.to_string()
+    match n.observed_prefixes_sent() {
+        None => format!("? (RIB: {})", n.rib_status_label()),
+        Some(count) if n.prefixes_sent_pending == Some(true) => {
+            format!("{count} (pending outbound resync)")
+        }
+        Some(count) => count.to_string(),
     }
 }
 
@@ -2307,7 +2337,8 @@ mod tests {
             state: 6,
             uptime_seconds: u64::MAX,
             prefixes_received: 104,
-            prefixes_sent: 105,
+            prefixes_sent: Some(105),
+            rib_status: crate::proto::NeighborRibStatus::Available.into(),
             updates_received: 106,
             updates_sent: 107,
             notifications_received: 108,
@@ -2555,7 +2586,7 @@ mod tests {
                 address: "10.0.0.1".to_string(),
                 ..Default::default()
             }),
-            prefixes_sent: 42,
+            prefixes_sent: Some(42),
             prefixes_sent_pending: Some(true),
             outbound_resync_pending: Some(true),
             outbound_dirty_seconds: Some(75),
@@ -3687,6 +3718,116 @@ Last Error:               last_error-value
         };
         let json = serde_json::to_string_pretty(&neighbors).expect("serialize");
         assert_eq!(json, "[]");
+    }
+
+    #[tokio::test]
+    async fn neighbor_timeout_preserves_complete_rows_and_distinguishes_zero_from_null() {
+        use rustbgpd_api::proto::{ListNeighborsResponse, NeighborRibStatus, NeighborState};
+        let server = spawn_mock_server(None).await;
+        let mut pages = server.state.list_neighbors_pages.lock().await;
+        for (token, unavailable) in [("a", false), ("b", true), ("", true)] {
+            let status = if unavailable {
+                NeighborRibStatus::Timeout
+            } else {
+                NeighborRibStatus::Available
+            };
+            pages.push_back(ListNeighborsResponse {
+                neighbors: vec![NeighborState {
+                    prefixes_received: 17,
+                    rib_status: status.into(),
+                    prefixes_sent: (!unavailable).then_some(0),
+                    gr_retention_available: Some(!unavailable),
+                    ..Default::default()
+                }],
+                next_page_token: token.into(),
+                total_count: 3,
+                rib_status: status.into(),
+            });
+        }
+        drop(pages);
+        let NeighborListView::Json(rows) =
+            neighbor_list_view(connect(&server.addr, None).await.unwrap(), true)
+                .await
+                .unwrap()
+        else {
+            panic!("expected JSON");
+        };
+        let rows = serde_json::to_value(rows).unwrap();
+        assert_eq!(rows[0]["prefixes_sent"], 0);
+        assert_eq!(rows[0]["rib_status"], "available");
+        for i in [1, 2] {
+            assert_eq!(rows[i]["rib_status"], "timeout");
+            assert_eq!(rows[i]["gr_retention_available"], false);
+            assert_eq!(rows[i]["prefixes_received"], 17);
+            assert_eq!(rows[i].get("prefixes_sent"), Some(&serde_json::Value::Null));
+        }
+    }
+
+    #[test]
+    fn neighbor_detail_shows_legacy_zero_but_not_a_missing_rib_observation() {
+        let mut state = crate::proto::NeighborState::default();
+        assert_eq!(prefixes_sent_label(&state), "0");
+        state.rib_status = crate::proto::NeighborRibStatus::Unavailable.into();
+        let row = captured_neighbor_detail(&state);
+        assert_eq!(row.get("prefixes_sent"), Some(&serde_json::Value::Null));
+        assert_eq!(row["rib_status"], "unavailable");
+        assert!(render_neighbor_detail_human(&state).contains("? (RIB: unavailable)"));
+    }
+
+    #[tokio::test]
+    async fn empty_partial_suffix_warns_without_changing_the_complete_rows() {
+        use rustbgpd_api::proto::{ListNeighborsResponse, NeighborState};
+        let server = spawn_mock_server(None).await;
+        server.state.list_neighbors_pages.lock().await.extend([
+            ListNeighborsResponse {
+                neighbors: vec![NeighborState {
+                    prefixes_sent: Some(42),
+                    ..Default::default()
+                }],
+                next_page_token: "retained".into(),
+                total_count: 2,
+                ..Default::default()
+            },
+            ListNeighborsResponse {
+                rib_status: rustbgpd_api::proto::NeighborRibStatus::Timeout.into(),
+                total_count: 1,
+                ..Default::default()
+            },
+        ]);
+        let mut warning = String::new();
+        let NeighborListView::Json(rows) =
+            read_neighbor_list(connect(&server.addr, None).await.unwrap(), true, |s| {
+                warning.push_str(s)
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected JSON")
+        };
+        let rows = serde_json::to_value(rows).unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), 1);
+        assert_eq!(rows[0]["prefixes_sent"], 42);
+        assert_eq!(rows[0]["rib_status"], "available");
+        assert!(warning.contains("retention-only neighbors may be missing"));
+    }
+
+    #[tokio::test]
+    async fn empty_partial_neighbor_list_does_not_claim_nothing_is_configured() {
+        let server = spawn_mock_server(None).await;
+        server.state.list_neighbors_pages.lock().await.push_back(
+            rustbgpd_api::proto::ListNeighborsResponse {
+                rib_status: rustbgpd_api::proto::NeighborRibStatus::Timeout.into(),
+                ..Default::default()
+            },
+        );
+        let NeighborListView::Empty(message) =
+            neighbor_list_view(connect(&server.addr, None).await.unwrap(), false)
+                .await
+                .unwrap()
+        else {
+            panic!("expected empty result");
+        };
+        assert!(message.contains("retention unknown"));
     }
 
     /// Load-bearing mutation proof: replacing `slow_peer: n.slow_peer` with

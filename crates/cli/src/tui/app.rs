@@ -202,6 +202,7 @@ pub struct App {
     pub health_fresh: bool,
     pub neighbors: Vec<NeighborState>,
     pub neighbors_freshness: Option<Freshness>,
+    pub neighbors_rib_status: Option<&'static str>,
     pub dynamic_range_count: Option<usize>,
     pub dynamic_ranges_freshness: Option<Freshness>,
     pub route_events: VecDeque<RouteEventEntry>,
@@ -257,6 +258,7 @@ impl App {
             health_fresh: false,
             neighbors: Vec::new(),
             neighbors_freshness: None,
+            neighbors_rib_status: None,
             dynamic_range_count: None,
             dynamic_ranges_freshness: None,
             route_events: VecDeque::new(),
@@ -878,6 +880,7 @@ impl App {
         self.last_poll = now;
         self.health_fresh = snapshot.health_fresh;
         self.neighbors_freshness = Some(snapshot.neighbors_freshness);
+        self.neighbors_rib_status = Some(snapshot.neighbors_rib_status);
         self.dynamic_range_count = snapshot.dynamic_range_count;
         self.dynamic_ranges_freshness = Some(snapshot.dynamic_ranges_freshness);
         self.global_freshness = Some(snapshot.global_freshness);
@@ -1022,7 +1025,11 @@ impl App {
                 SortColumn::State => a.state.cmp(&b.state),
                 SortColumn::Uptime => a.uptime_seconds.cmp(&b.uptime_seconds),
                 SortColumn::RxPfx => a.prefixes_received.cmp(&b.prefixes_received),
-                SortColumn::TxPfx => a.prefixes_sent.cmp(&b.prefixes_sent),
+                SortColumn::TxPfx => match (a.observed_prefixes_sent(), b.observed_prefixes_sent())
+                {
+                    (Some(a), Some(b)) => a.cmp(&b),
+                    (a, b) => return a.is_none().cmp(&b.is_none()),
+                },
                 SortColumn::UpdateRate => {
                     let rate_a = rates
                         .get(neighbor_key(a).as_deref().unwrap_or(""))
@@ -1146,7 +1153,7 @@ mod tests {
             state: 6,
             uptime_seconds,
             prefixes_received: 0,
-            prefixes_sent: 0,
+            prefixes_sent: Some(0),
             updates_received: 0,
             updates_sent: 0,
             notifications_received: 0,
@@ -1179,6 +1186,7 @@ mod tests {
             health_fresh: true,
             neighbors,
             neighbors_freshness: Freshness::Fresh,
+            neighbors_rib_status: "available",
             dynamic_range_count: Some(0),
             dynamic_ranges_freshness: Freshness::Fresh,
             rpki_vrp_count: None,
@@ -2490,5 +2498,26 @@ mod tests {
         app.on_key(key(KeyCode::Enter));
         assert!(app.take_rib_intent().is_none());
         assert_eq!(app.view, View::RouteExplorer("198.51.100.1".into()));
+    }
+
+    #[test]
+    fn tx_prefix_sort_keeps_unknown_sent_count_out_of_zero() {
+        let mut app = App::new();
+        app.sort_column = SortColumn::TxPfx;
+        app.sort_ascending = true;
+        let mut missing = neighbor("192.0.2.10", 0);
+        missing.prefixes_sent = None;
+        missing.rib_status = crate::proto::NeighborRibStatus::Timeout as i32;
+        let mut zero = neighbor("192.0.2.2", 0);
+        zero.prefixes_sent = Some(0);
+        let mut positive = neighbor("192.0.2.3", 0);
+        positive.prefixes_sent = Some(5);
+        app.on_data(snapshot(vec![missing, positive, zero]));
+        let addresses: Vec<_> = app.neighbors.iter().filter_map(neighbor_key).collect();
+        assert_eq!(addresses, ["192.0.2.2", "192.0.2.3", "192.0.2.10"]);
+        app.sort_ascending = false;
+        app.sort_neighbors();
+        let addresses: Vec<_> = app.neighbors.iter().filter_map(neighbor_key).collect();
+        assert_eq!(addresses, ["192.0.2.3", "192.0.2.2", "192.0.2.10"]);
     }
 }

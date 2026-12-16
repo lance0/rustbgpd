@@ -464,9 +464,11 @@ separate inventory entry explicitly pins them. The exit-code entry pins the exit
 every command, so a usage error never reads as "changes present" or "red
 checks". `config diff` and `diff advertised` follow `diff`(1): 0 no
 differences, 1 differences, 2 an error. The versioned machine formats
-currently include `rbgp-json/1.6` (explicit `-j --json-version 1` documents),
+currently include `rbgp-json/2.0` (`-j --json-version 2` for `neighbor`, including
+`summary` and neighbor actions), `rbgp-json/1.6` (`-j --json-version 1` elsewhere),
 `rbgp-rib/1.1` (explicit `--json-lines` accepted-unicast
-listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. The RIB JSON-lines header
+listings), `rbgp-ribdiff/1`, and `rbgp-ribsnap/2`. Neighbor JSON reports
+`rib_status` and allows a null `prefixes_sent` in lists and detail. The RIB JSON-lines header
 declares `format: "rbgp-rib"` and `format_version: "1.1"`; additive optional
 fields increment the minor version, while incompatible types, meaning, or
 removal require a major version. Its header, route, and terminal count records
@@ -634,6 +636,10 @@ These meanings are part of the inventoried RPC contract:
   observation. The peer remains listed and its placeholder `Idle` is not an
   observed Idle/down state. Consumers must check `stale` before interpreting
   the state.
+- `ListNeighbors` and `GetNeighborState` keep managed sessions when the RIB
+  times out or is unavailable. Check [`rib_status`](api.md#partial-neighbor-listing)
+  on each row and list page. A missing sent count is not zero. A partial
+  page excludes retention-only neighbors from its rows and total.
 - `GetHealth`: `healthy=true` means the core snapshot was obtained, not that
   every session or the dataplane is healthy. `active_peers` counts
   configured peers whose session reports `Established`, from the state each
