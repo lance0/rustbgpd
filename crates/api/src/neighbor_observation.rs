@@ -1,8 +1,9 @@
 //! Shared by the server bindings and the CLI's client-only bindings.
 use crate::proto::{NeighborRibStatus as Status, NeighborState};
 
-/// Bounds RIB admission and reply together. The TUI allows this in addition
-/// to its normal refresh budget so a partial response can still arrive.
+/// Session inventory and RIB summary are consecutive reads. Each deadline
+/// covers admission and reply; the dashboard budgets both before delivery.
+pub(crate) const PEER_MANAGER_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 pub(crate) const RIB_SNAPSHOT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 impl NeighborState {

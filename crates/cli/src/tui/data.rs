@@ -563,7 +563,11 @@ async fn poll_once(
     else {
         return timed_out_snapshot(state, interval);
     };
-    let budget = interval + crate::neighbor_observation::RIB_SNAPSHOT_TIMEOUT;
+    // The health probe may itself have waited on the RIB. Start a fresh
+    // inventory deadline for the two sequential actor reads and delivery.
+    let budget = crate::neighbor_observation::PEER_MANAGER_READ_TIMEOUT
+        + crate::neighbor_observation::RIB_SNAPSHOT_TIMEOUT
+        + interval;
     let inventory = async {
         let neighbors_freshness = {
             let mut client = NeighborServiceClient::with_interceptor(
@@ -714,7 +718,7 @@ async fn poll_once(
             error,
         }
     };
-    match tokio::time::timeout_at(started + budget, inventory).await {
+    match tokio::time::timeout(budget, inventory).await {
         Ok(snapshot) => snapshot,
         Err(_) => timed_out_snapshot(state, budget),
     }
@@ -1941,6 +1945,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn default_poll_keeps_sessions_after_the_daemons_rib_deadline() {
         let server = spawn_mock_server(None).await;
+        let health = server.state.health_gate_reason.lock().await;
         let mut pages = server.state.list_neighbors_pages.lock().await;
         let connection = connect(&server.addr, None).await.unwrap();
         let poll = tokio::spawn(async move {
@@ -1951,11 +1956,23 @@ mod tests {
             )
             .await
         });
+        while server.state.health_calls.load(Ordering::SeqCst) == 0 {
+            assert!(!poll.is_finished());
+            tokio::task::yield_now().await;
+        }
+        // Spend most of the two-second tick delivering the core reads.
+        tokio::time::advance(Duration::from_millis(1800)).await;
+        drop(health);
         while server.state.list_neighbors_calls.load(Ordering::SeqCst) == 0 {
             assert!(!poll.is_finished());
             tokio::task::yield_now().await;
         }
-        tokio::time::advance(crate::neighbor_observation::RIB_SNAPSHOT_TIMEOUT).await;
+        // 1.9 s peer-manager read, 2 s RIB timeout and 500 ms of delivery.
+        // 6.2 s from poll start would exhaust even a six-second inventory
+        // deadline if it were anchored before the core reads.
+        tokio::time::advance(Duration::from_millis(4400)).await;
+        tokio::task::yield_now().await;
+        assert!(!poll.is_finished());
         pages.push_back(rustbgpd_api::proto::ListNeighborsResponse {
             neighbors: vec![rustbgpd_api::proto::NeighborState {
                 prefixes_received: 17,
