@@ -1547,11 +1547,9 @@ where
     let attempted = plan.ops.iter().filter(|op| {
         unresolved_op_kind(op).is_some() && !skips_unchanged_hold(op, unresolved, retry_held)
     });
-    let write_ahead_error = write_ahead_owned_state(owned, attempted).and_then(|record| {
-        let result = persist_owned_state(config, &record, metrics);
-        outcome.write_ahead_persisted = result.is_ok();
-        result.err()
-    });
+    let write_ahead = persist_write_ahead(config, owned, attempted, metrics);
+    outcome.write_ahead_persisted = matches!(write_ahead, Some(Ok(())));
+    let write_ahead_error = write_ahead.and_then(Result::err);
     // Stop after the first unconfirmed request rather than waiting once per
     // remaining route on an unresponsive dependency.
     let mut dependency_unresponsive = false;
@@ -1788,25 +1786,41 @@ fn skips_unchanged_hold(op: &FibOp, unresolved: &UnresolvedHolds, retry_held: &H
         && !retry_held.includes(route.key)
 }
 
-/// Prepare ownership for the batch. A replacement keeps the prior target
-/// plus an in-flight alternate. Only the post-pass rewrite can distinguish
-/// targets never attempted from those for which an ACK was lost.
-fn write_ahead_owned_state<'a>(
-    owned: &FibOwnedState,
+/// Stage just this batch under the actor's exclusive borrow. The preceding
+/// dump settled every alternate. `record_write_ahead` never overwrites a
+/// prior route, so undo needs only the keys added to a nonempty map.
+/// Keep this synchronous: restore ownership before any await or error return.
+fn persist_write_ahead<'a>(
+    config: &FibRuntimeConfig,
+    owned: &mut FibOwnedState,
     attempted: impl Iterator<Item = &'a FibOp>,
-) -> Option<FibOwnedState> {
-    let mut record: Option<FibOwnedState> = None;
+    metrics: &BgpMetrics,
+) -> Option<Result<(), AtomicPublishError>> {
+    debug_assert!(owned.in_flight.is_empty());
+    let prior = owned.routes.len();
+    let mut added = Vec::new();
     for op in attempted {
         let desired = op_route(op);
-        if owned
-            .routes
-            .get(&desired.key)
-            .is_none_or(|current| current.target != desired.target)
-        {
-            record_write_ahead(record.get_or_insert_with(|| owned.clone()), desired);
+        let before = owned.routes.len();
+        record_write_ahead(owned, desired);
+        if prior != 0 && owned.routes.len() != before {
+            added.push(&desired.key);
         }
     }
-    record
+    if owned.routes.len() == prior && owned.in_flight.is_empty() {
+        return None;
+    }
+
+    let result = persist_owned_state(config, owned, metrics);
+    owned.in_flight.clear();
+    if prior == 0 {
+        owned.routes.clear();
+    } else {
+        for key in added {
+            owned.routes.remove(key);
+        }
+    }
+    Some(result)
 }
 
 /// Record `desired` as a possible kernel value: as owned when the key is
@@ -6689,6 +6703,55 @@ metric = 200
 
         assert_eq!(statuses[0].state, FibRuntimeState::Installed);
         assert_eq!(load_owned_state(&config), owned);
+    }
+
+    #[test]
+    fn batch_receipt_stages_only_possible_targets_and_never_commits_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let mut config = config();
+        config.owned_state_path = Some(path.clone());
+        let metrics = metrics();
+        let old = fib_route(v4(24), ip("192.0.2.1"));
+        let new = fib_route(v4(25), ip("192.0.2.2"));
+        let repair = fib_route(v4(26), ip("192.0.2.3"));
+        let replacement = fib_route(v4(24), ip("192.0.2.4"));
+        let ops = [
+            FibOp::Add(new.clone()),
+            FibOp::Add(repair.clone()),
+            FibOp::Replace {
+                previous: old.clone(),
+                desired: replacement.clone(),
+            },
+        ];
+
+        let mut owned = FibOwnedState::default();
+        persist_write_ahead(&config, &mut owned, ops[..1].iter(), &metrics)
+            .unwrap()
+            .unwrap();
+        assert_eq!(load_owned_state(&config).routes[&new.key], new);
+        assert_eq!(owned, FibOwnedState::default());
+
+        owned.routes.insert(old.key, old);
+        owned.routes.insert(repair.key, repair);
+        let prior = owned.clone();
+        assert!(persist_write_ahead(&config, &mut owned, ops[1..2].iter(), &metrics).is_none());
+        persist_write_ahead(&config, &mut owned, ops.iter(), &metrics)
+            .unwrap()
+            .unwrap();
+        let mut expected = prior.clone();
+        expected.routes.insert(new.key, new);
+        expected.in_flight.insert(replacement.key, replacement);
+        assert_eq!(load_owned_state(&config), expected);
+        assert_eq!(owned, prior);
+
+        config.owned_state_path = Some(dir.path().to_path_buf());
+        assert!(
+            persist_write_ahead(&config, &mut owned, ops.iter(), &metrics)
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(owned, prior);
     }
 
     #[tokio::test]
