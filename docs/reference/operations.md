@@ -2391,8 +2391,9 @@ A cohort handoff counts once regardless of the number of members or routes.
 The `paced job fallback` debug event includes the job, cause and, for a
 peer-specific decision, the peer. [RIB lifecycle matrix](rib-lifecycle.md)
 
-An initial table below the pacing threshold (10,000 routes) is sent in one turn by
-design and is not counted, and neither is an initial table that carries no
+Below 10,000 routes, an eligible client joining a group that has shrunk
+can still receive its table in pages. Other small initial tables are sent
+in one turn and are not counted. Neither is an initial table that carries no
 unicast routes (an EVPN-only or VPN-only session, or unicast held by selection
 deferral), nor a reload batch that leaves every member's policy unchanged. A
 selection-held session is excluded even when it is sent locally injected

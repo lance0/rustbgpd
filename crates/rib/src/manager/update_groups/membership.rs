@@ -940,26 +940,38 @@ impl RibManager {
         threshold.max(crate::loc_rib::REGISTRATION_PAGE_SIZE + 1)
     }
 
+    pub(in crate::manager) fn sparse_replay_group(&self, gid: usize) -> bool {
+        let table = &self.group_ribs[&gid].table;
+        let slots = table.unicast_slot_count();
+        slots > crate::loc_rib::REGISTRATION_PAGE_SIZE && slots > table.len()
+    }
+
     pub(in crate::manager) fn eligible_initial_member_replay(&self, peer: PeerId) -> bool {
-        self.loc_rib.len() >= self.initial_member_replay_min_routes()
-            && self
-                .live_sessions
-                .get(&peer)
-                .and_then(|sessions| sessions.last())
-                .is_some_and(|record| {
-                    // Only an existing group can take this shortcut. At installation
-                    // there is no private rule to replay. Later rules use ordinary
-                    // FlowSpec delivery; replay and owed work hold the markers.
-                    if record
-                        .sendable_families
-                        .iter()
-                        .any(|f| f.1 == super::Safi::FlowSpec)
-                    {
-                        self.pending_replay_rows(peer).1.is_some()
-                    } else {
-                        self.eligible_paced_group_key(peer, record, false).is_some()
-                    }
-                })
+        self.live_sessions
+            .get(&peer)
+            .and_then(|sessions| sessions.last())
+            .is_some_and(|record| {
+                if self.loc_rib.len() < self.initial_member_replay_min_routes() {
+                    // Check only the session here. Installation resolves the group
+                    // anyway; don't search historical policy and group keys twice.
+                    return record.registration_wait_since.is_some()
+                        && !self.outbound_peers.contains_key(&peer)
+                        && record.suspended_policy_duties.is_none()
+                        && self.paced_shape(record, true);
+                }
+                // Only an existing group can take this shortcut. At installation
+                // there is no private rule to replay. Later rules use ordinary
+                // FlowSpec delivery; replay and owed work hold the markers.
+                if record
+                    .sendable_families
+                    .iter()
+                    .any(|f| f.1 == super::Safi::FlowSpec)
+                {
+                    self.pending_replay_rows(peer).1.is_some()
+                } else {
+                    self.eligible_paced_group_key(peer, record, false).is_some()
+                }
+            })
     }
 
     /// The rows of the published table a waiting paceable registration
