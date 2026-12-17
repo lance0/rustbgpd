@@ -1573,6 +1573,9 @@ mod tests {
             .build()
             .unwrap();
 
+        // An unsubscribed sibling can register the WARN callsite first. Keep
+        // two dispatchers live so tracing consults both, not just that thread.
+        let _quiet = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(async {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
