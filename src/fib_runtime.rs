@@ -378,7 +378,7 @@ async fn run_loop<F>(
         Kernel(Option<KernelRouteEvent>),
     }
 
-    let mut owned = load_owned_state(&config, &metrics);
+    let mut owned = load_owned_state(&config);
     let mut unresolved = UnresolvedHolds::default();
     let mut interval = tokio::time::interval(RECONCILE_INTERVAL);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2040,18 +2040,11 @@ fn emit_fib_event(
     });
 }
 
-/// Current owned-state envelope version. v4 and v5 landed together in the
-/// ADR-0069 link-local FIB slice — no on-disk v4 shipped on its own — and add
-/// the per-next-hop link-local output ifindexes (positional, conceptually v4)
-/// and the selected best next-hop's link-local ifindex (scalar, v5). v3
-/// persisted per-next-hop multipath `weights` (ADR-0068); v2 persisted the
-/// equal-cost `next_hops` set; v1 persisted a single `next_hop` scalar. Older
-/// files load with no scoped ifindex and all missing weights defaulting to 1.
+/// v5 records the chosen next hop and its link-local scope as well as the
+/// full weighted set. v0.87.0 was the last reader that upgraded older files.
 const OWNED_STATE_VERSION: u32 = 5;
-/// Oldest owned-state version this build can still load (and upgrade).
-const OWNED_STATE_MIN_VERSION: u32 = 1;
 
-// On read we need the decoded rows for validation and upgrades. On write,
+// On read we need the decoded rows for validation and recovery. On write,
 // serialize one row at a time into the same v5 envelope, in map order.
 trait ReceiptRows {
     fn is_empty(&self) -> bool;
@@ -2125,10 +2118,7 @@ struct PersistedFibRoute {
     metric: u32,
     prefix_addr: IpAddr,
     prefix_len: u8,
-    /// The best route's next-hop. In a v1 file this was the *only* next-hop;
-    /// v2 still writes it (as the best-path scalar) so reloads and v1 readers
-    /// recover a representative consistent with `peer` / `path_id`. The full
-    /// equal-cost set rides in `next_hops`.
+    /// The selected best, not necessarily the first hop in canonical order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     next_hop: Option<IpAddr>,
     /// v5 output ifindex for the scalar best next-hop when it is IPv6
@@ -2136,18 +2126,10 @@ struct PersistedFibRoute {
     /// different interfaces across crash-restart owned-state reloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     next_hop_ifindex: Option<u32>,
-    /// v2 equal-cost next-hop set (canonical). Empty on a v1 file, where
-    /// `into_route` upgrades the scalar `next_hop` into a one-element set.
-    #[serde(default)]
+    /// Canonical next hops with positionally aligned weights and scopes.
     next_hops: Vec<IpAddr>,
-    /// v3 per-next-hop multipath weights (ADR-0068), positionally aligned with
-    /// `next_hops`. `#[serde(default)]` so a v1/v2 file (no weights) loads as
-    /// all-equal: `into_route` fills weight 1 for any next-hop without a weight.
-    #[serde(default)]
     weights: Vec<u16>,
-    /// v4 per-next-hop output ifindexes for IPv6 link-local gateways (ADR-0069),
-    /// positionally aligned with `next_hops`. Zero/missing means unscoped.
-    #[serde(default)]
+    /// Zero means unscoped.
     next_hop_ifindexes: Vec<u32>,
     peer: IpAddr,
     /// Interface of a scoped (IPv6 link-local) `peer`, so a restored row
@@ -2277,44 +2259,17 @@ impl From<&FibTableConfig> for PersistedFibTableSignature {
 
 impl PersistedFibRoute {
     fn target(&self, prefix: Prefix) -> Option<FibRouteTarget> {
-        // v2/v3 carry `next_hops` (the full set) plus `next_hop` (the best); a v1
-        // file carried only the single scalar `next_hop` (which is the best).
-        // v3 also carries `weights` positionally aligned with `next_hops`; v4
-        // adds positional link-local ifindexes. Upgrade v1 to a one-element set,
-        // then drop any next-hop that is not installable for this prefix.
-        let paired: Vec<(IpAddr, u16, Option<FibNextHopScope>)> = if self.next_hops.is_empty() {
-            self.next_hop
-                .into_iter()
-                .map(|addr| (addr, 1, None))
-                .collect()
-        } else {
-            self.next_hops
-                .iter()
-                .enumerate()
-                // Clamp to the kernel-representable 1..=256 at the persistence
-                // boundary (the canonicalizer enforces it again downstream).
-                .map(|(i, &addr)| {
-                    let scope = self
-                        .next_hop_ifindexes
-                        .get(i)
-                        .copied()
-                        .filter(|_| is_ipv6_link_local(addr))
-                        .filter(|ifindex| *ifindex != 0)
-                        .map(|ifindex| FibNextHopScope { ifindex });
-                    (
-                        addr,
-                        self.weights.get(i).copied().unwrap_or(1).clamp(1, 256),
-                        scope,
-                    )
-                })
-                .collect()
-        };
-        let next_hops: Vec<FibNextHop> = paired
-            .into_iter()
-            .map(|(addr, weight, scope)| FibNextHop {
+        // The shape check validated both positional arrays before recovery.
+        let next_hops: Vec<FibNextHop> = self
+            .next_hops
+            .iter()
+            .zip(&self.weights)
+            .zip(&self.next_hop_ifindexes)
+            .map(|((&addr, &weight), &ifindex)| FibNextHop {
                 addr,
-                scope,
                 weight,
+                scope: (ifindex != 0 && is_ipv6_link_local(addr))
+                    .then_some(FibNextHopScope { ifindex }),
             })
             .filter(|next_hop| fib_next_hop_installable(prefix, next_hop).is_ok())
             .collect();
@@ -2363,42 +2318,9 @@ impl PersistedFibRoute {
     }
 }
 
-/// Generation-shape invariants for a persisted route, derived from the exact
-/// writer each envelope version shipped with (see the [`OWNED_STATE_VERSION`]
-/// doc comment):
-///
-/// - v1 wrote a required scalar `next_hop` and none of the newer fields.
-/// - v2 wrote a nonempty `next_hops` set; the scalar best is optional (the
-///   first v2 writer omitted it) but, when present, is always a member of the
-///   set. `weights`/ifindex fields did not exist yet.
-/// - v3 added `weights`, always emitted 1:1 with `next_hops` and always
-///   kernel-representable (`1..=256`).
-/// - v4 added `next_hop_ifindexes`, always emitted 1:1 with `next_hops`
-///   (`0` = unscoped). Values are NOT constrained to link-local hops: a
-///   released writer emitted stale scopes on non-link-local hops and the fix
-///   ignores them on read, so nonzero-on-non-link-local is tolerated here.
-/// - v5 added the optional scalar `next_hop_ifindex`, only ever emitted
-///   alongside the scalar `next_hop`.
-///
-/// A payload violating these for its declared version is ambiguous ownership
-/// evidence — e.g. a claimed-v5 file with no `next_hops` must not be
-/// reinterpreted through the v1 scalar upgrade path, and a claimed-v1 file
-/// must not smuggle newer positional fields. Returns the violated invariant
-/// as a bounded static category (no route data), or `None` when consistent.
-fn owned_state_shape_mismatch(version: u32, route: &PersistedFibRoute) -> Option<&'static str> {
-    if version == 1 {
-        if route.next_hop.is_none() {
-            return Some("v1_missing_scalar_next_hop");
-        }
-        if !route.next_hops.is_empty()
-            || !route.weights.is_empty()
-            || !route.next_hop_ifindexes.is_empty()
-            || route.next_hop_ifindex.is_some()
-        {
-            return Some("newer_fields_under_v1");
-        }
-        return None;
-    }
+/// Check both route lists before using either as ownership evidence. The
+/// category goes into a warning, never the contents of the route.
+fn owned_state_shape_mismatch(route: &PersistedFibRoute) -> Option<&'static str> {
     if route.next_hops.is_empty() {
         return Some("missing_next_hops");
     }
@@ -2406,15 +2328,6 @@ fn owned_state_shape_mismatch(version: u32, route: &PersistedFibRoute) -> Option
         && !route.next_hops.contains(&next_hop)
     {
         return Some("scalar_best_not_in_set");
-    }
-    if version < 3 {
-        if !route.weights.is_empty()
-            || !route.next_hop_ifindexes.is_empty()
-            || route.next_hop_ifindex.is_some()
-        {
-            return Some("newer_fields_under_v2");
-        }
-        return None;
     }
     if route.weights.len() != route.next_hops.len() {
         return Some("weights_misaligned");
@@ -2426,17 +2339,8 @@ fn owned_state_shape_mismatch(version: u32, route: &PersistedFibRoute) -> Option
     {
         return Some("weight_out_of_range");
     }
-    if version < 4 {
-        if !route.next_hop_ifindexes.is_empty() || route.next_hop_ifindex.is_some() {
-            return Some("newer_fields_under_v3");
-        }
-        return None;
-    }
     if route.next_hop_ifindexes.len() != route.next_hops.len() {
         return Some("ifindexes_misaligned");
-    }
-    if version < 5 && route.next_hop_ifindex.is_some() {
-        return Some("newer_fields_under_v4");
     }
     if route.next_hop_ifindex.is_some() && route.next_hop.is_none() {
         return Some("scalar_ifindex_without_scalar_next_hop");
@@ -2444,19 +2348,14 @@ fn owned_state_shape_mismatch(version: u32, route: &PersistedFibRoute) -> Option
     None
 }
 
-/// Cross-check every persisted route's payload shape against the declared
-/// generation. A mismatch means the file is ambiguous ownership evidence
-/// (corrupt or hand-edited), and reinterpreting it through legacy serde
-/// defaults would silently mis-claim ownership — so fail closed exactly like
-/// an unsupported version: warn, quarantine the evidence aside, own nothing.
-/// Returns `true` after quarantining.
+/// Quarantine the whole receipt on any malformed row, including in-flight rows.
 fn quarantine_on_shape_mismatch(
     config: &FibRuntimeConfig,
     path: &Path,
     persisted: &PersistedFibOwnedState,
 ) -> bool {
     for route in persisted.routes.iter().chain(&persisted.in_flight) {
-        if let Some(detail) = owned_state_shape_mismatch(persisted.version, route) {
+        if let Some(detail) = owned_state_shape_mismatch(route) {
             warn!(
                 path = %path.display(),
                 version = persisted.version,
@@ -2475,13 +2374,12 @@ fn quarantine_on_shape_mismatch(
     clippy::too_many_lines,
     reason = "one load path validates the envelope, table signatures, and both route lists"
 )]
-fn load_owned_state(config: &FibRuntimeConfig, metrics: &BgpMetrics) -> FibOwnedState {
+fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
     let Some(path) = &config.owned_state_path else {
         return FibOwnedState::default();
     };
     let directory = config.owned_state_directory.as_ref().map(|dir| &dir.file);
-    let read_receipt = || read_owned_state_file(path, directory);
-    let bytes = match read_receipt() {
+    let bytes = match read_owned_state_file(path, directory) {
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return FibOwnedState::default(),
         Err(e) => {
@@ -2507,7 +2405,7 @@ fn load_owned_state(config: &FibRuntimeConfig, metrics: &BgpMetrics) -> FibOwned
             return FibOwnedState::default();
         }
     };
-    let mut persisted = match serde_json::from_slice::<PersistedFibOwnedState>(&bytes) {
+    let persisted = match serde_json::from_slice::<PersistedFibOwnedState>(&bytes) {
         Ok(persisted) => persisted,
         Err(e) => {
             warn!(path = %path.display(), error = %e, "failed to parse general FIB owned-state file");
@@ -2515,16 +2413,11 @@ fn load_owned_state(config: &FibRuntimeConfig, metrics: &BgpMetrics) -> FibOwned
             return FibOwnedState::default();
         }
     };
-    // Accept every owned-state version this build understands. v1 (single
-    // `next_hop` scalar) and v2 (`next_hops` set) are both upgraded on load by
-    // `into_route`. A hard reject would orphan crash-restart state and turn
-    // our own rows into a foreign-route storm, so only quarantine versions
-    // newer than we can parse.
-    if !(OWNED_STATE_MIN_VERSION..=OWNED_STATE_VERSION).contains(&persisted.version) {
+    if persisted.version != OWNED_STATE_VERSION {
         warn!(
             path = %path.display(),
             version = persisted.version,
-            supported_max = OWNED_STATE_VERSION,
+            supported_version = OWNED_STATE_VERSION,
             "ignoring unsupported general FIB owned-state version"
         );
         quarantine_owned_state_file(config, "unsupported_version");
@@ -2532,9 +2425,6 @@ fn load_owned_state(config: &FibRuntimeConfig, metrics: &BgpMetrics) -> FibOwned
     }
     if quarantine_on_shape_mismatch(config, path, &persisted) {
         return FibOwnedState::default();
-    }
-    if persisted.version < OWNED_STATE_VERSION {
-        rewrite_legacy_owned_state(path, directory, &mut persisted, metrics, read_receipt);
     }
     // ADR-0079: per-table, set-wise signature comparison. A persisted
     // table's routes survive iff an IDENTICAL signature still exists in
@@ -2645,70 +2535,6 @@ fn load_owned_state(config: &FibRuntimeConfig, metrics: &BgpMetrics) -> FibOwned
         );
     }
     owned
-}
-
-/// Upgrade the recorded generations and both route lists before filtering for
-/// this boot's configuration. A restart may still use the other generation.
-fn rewrite_legacy_owned_state(
-    path: &Path,
-    directory: Option<&std::fs::File>,
-    persisted: &mut PersistedFibOwnedState,
-    metrics: &BgpMetrics,
-    read_back: impl FnOnce() -> io::Result<Vec<u8>>,
-) {
-    let old_version = persisted.version;
-    for route in persisted.routes.iter_mut().chain(&mut persisted.in_flight) {
-        if let Some(target) = prefix_from_addr_len(route.prefix_addr, route.prefix_len)
-            .and_then(|prefix| route.target(prefix))
-        {
-            let best = target.primary_next_hop();
-            route.next_hop = Some(best.addr);
-            route.next_hop_ifindex = best.scope.map(|scope| scope.ifindex);
-        }
-        if route.next_hops.is_empty() {
-            route.next_hops.extend(route.next_hop);
-        }
-        route.weights.resize(route.next_hops.len(), 1);
-        route.next_hop_ifindexes.resize(route.next_hops.len(), 0);
-    }
-    persisted.version = OWNED_STATE_VERSION;
-    let bytes = match serde_json::to_vec(persisted) {
-        Ok(bytes) => bytes,
-        Err(error) => {
-            metrics.record_fib_owned_state_persist_failure();
-            warn!(path = %path.display(), old_version, %error,
-                "failed to serialize general FIB owned-state rewrite");
-            return;
-        }
-    };
-    let published = publish_owned_state_bytes(path, directory, &bytes);
-    if let Err(error) = &published {
-        metrics.record_fib_owned_state_persist_failure();
-        match error {
-            AtomicPublishError::NotPublished(error) => {
-                warn!(path = %path.display(), old_version, %error,
-                    "general FIB owned-state rewrite failed before publication");
-                return;
-            }
-            AtomicPublishError::PublicationAmbiguous(error) => {
-                warn!(path = %path.display(), old_version, %error,
-                    "general FIB owned-state rewrite is visible but directory sync failed");
-            }
-        }
-    }
-    let error = match read_back() {
-        Ok(actual) if actual == bytes => return,
-        Ok(_) => io::Error::new(
-            io::ErrorKind::InvalidData,
-            "published receipt differs from the expected v5 bytes",
-        ),
-        Err(error) => error,
-    };
-    if published.is_ok() {
-        metrics.record_fib_owned_state_persist_failure();
-    }
-    warn!(path = %path.display(), old_version, %error,
-        "failed to verify general FIB owned-state rewrite on disk");
 }
 
 fn persist_owned_state(
@@ -5779,50 +5605,39 @@ metric = 200
     }
 
     #[test]
-    fn owned_state_v1_scalar_next_hop_loads_and_upgrades() {
+    fn owned_state_quarantines_retired_versions_without_taking_ownership() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fib-owned.json");
         let mut config = config();
         config.owned_state_path = Some(path.clone());
-        // A v1 file: envelope version 1, a table signature without the
-        // `maximum_paths` field, and a route carrying the legacy scalar
-        // `next_hop` (no `next_hops`). It must load and upgrade, not quarantine.
-        let v1 = r#"{
-          "version": 1,
-          "tables": [
-            {
-              "name": "edge",
-              "table_id": 1000,
-              "metric": 200,
-              "families": ["ipv4_unicast", "ipv6_unicast"],
-              "allowed_peer_groups": [],
-              "allowed_neighbors": [],
-              "max_routes": null
+        for version in 1..=4 {
+            let mut row = serde_json::to_value(persisted_v5_route()).unwrap();
+            for (since, name) in [
+                (2, "next_hops"),
+                (3, "weights"),
+                (4, "next_hop_ifindexes"),
+                (5, "next_hop_ifindex"),
+            ] {
+                if version < since {
+                    row.as_object_mut().unwrap().remove(name);
+                }
             }
-          ],
-          "routes": [
-            {
-              "table_name": "edge",
-              "table_id": 1000,
-              "metric": 200,
-              "prefix_addr": "203.0.113.0",
-              "prefix_len": 24,
-              "next_hop": "192.0.2.1",
-              "peer": "198.51.100.1",
-              "origin_type": "ebgp",
-              "path_id": 0
-            }
-          ]
-        }"#;
-        write_private_fixture(&path, v1).unwrap();
-
-        let owned = load_owned_state(&config);
-
-        let expected = fib_route(v4(24), ip("192.0.2.1"));
-        assert_eq!(owned.routes.len(), 1);
-        assert_eq!(owned.routes.get(&expected.key), Some(&expected));
-        assert_rewritten_and_restartable(&config, &owned);
-        assert!(!stale_owned_state_path(&path).exists());
+            let bytes = serde_json::to_vec(&serde_json::json!({
+                "version": version,
+                "tables": config.tables.iter().map(PersistedFibTableSignature::from).collect::<Vec<_>>(),
+                "routes": [row],
+            })).unwrap();
+            write_private_fixture(&path, &bytes).unwrap();
+            assert_eq!(
+                load_owned_state(&config),
+                FibOwnedState::default(),
+                "v{version}"
+            );
+            assert!(!path.exists());
+            let stale = stale_owned_state_path(&path);
+            assert_eq!(std::fs::read(&stale).unwrap(), bytes);
+            std::fs::remove_file(stale).unwrap();
+        }
     }
 
     /// The v0.75.0 release wrote this receipt for two installed routes. The
@@ -5883,329 +5698,6 @@ metric = 200
         );
     }
 
-    fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
-        super::load_owned_state(config, &BgpMetrics::new())
-    }
-
-    fn assert_rewritten_and_restartable(config: &FibRuntimeConfig, owned: &FibOwnedState) {
-        use std::os::unix::fs::MetadataExt as _;
-
-        let path = config.owned_state_path.as_ref().unwrap();
-        let bytes = std::fs::read(path).unwrap();
-        let stored: PersistedFibOwnedState = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(stored.version, OWNED_STATE_VERSION);
-        for route in stored.routes.iter().chain(&stored.in_flight) {
-            assert_eq!(owned_state_shape_mismatch(stored.version, route), None);
-        }
-        let file = std::fs::File::open(path).unwrap();
-        let restarted = load_owned_state(config);
-        assert_eq!(restarted, *owned);
-        for route in stored.routes {
-            let scalar = (route.next_hop, route.next_hop_ifindex);
-            let key = route.into_route().unwrap().key;
-            let best = owned.routes[&key].target.primary_next_hop();
-            assert_eq!(
-                scalar,
-                (Some(best.addr), best.scope.map(|scope| scope.ifindex))
-            );
-            assert_eq!(restarted.routes[&key].target.primary_next_hop(), best);
-        }
-        assert_eq!(
-            std::fs::metadata(path).unwrap().ino(),
-            file.metadata().unwrap().ino()
-        );
-    }
-
-    /// Owned-state envelope JSON around a single route, with the "edge" table
-    /// signature matching [`config`]. Optional signature keys are omitted:
-    /// they deserialize identically whether absent (v1 files) or `null`
-    /// (v2+ writers), and generation-shape validation ignores signatures.
-    fn owned_state_fixture(version: u32, route_json: &str) -> String {
-        format!(
-            r#"{{
-              "version": {version},
-              "tables": [
-                {{
-                  "name": "edge",
-                  "table_id": 1000,
-                  "metric": 200,
-                  "families": ["ipv4_unicast", "ipv6_unicast"],
-                  "allowed_peer_groups": [],
-                  "allowed_neighbors": [],
-                  "max_routes": null
-                }}
-              ],
-              "routes": [{route_json}]
-            }}"#
-        )
-    }
-
-    fn load_fixture(fixture: &str) -> (tempfile::TempDir, PathBuf, FibOwnedState) {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fib-owned.json");
-        let mut config = config();
-        config.owned_state_path = Some(path.clone());
-        write_private_fixture(&path, fixture).unwrap();
-        let owned = load_owned_state(&config);
-        assert_rewritten_and_restartable(&config, &owned);
-        (dir, path, owned)
-    }
-
-    #[test]
-    fn owned_state_v2_set_fixture_loads_and_upgrades() {
-        // The last shipped v2 writer (v0.28.0) emitted the scalar best plus
-        // the equal-cost set; the first v2 writer omitted the scalar. Both
-        // shapes must keep loading without quarantine, with weights defaulting
-        // to 1 and no interface scope.
-        let with_scalar = owned_state_fixture(
-            2,
-            r#"{
-              "table_name": "edge",
-              "table_id": 1000,
-              "metric": 200,
-              "prefix_addr": "203.0.113.0",
-              "prefix_len": 24,
-              "next_hop": "192.0.2.2",
-              "next_hops": ["192.0.2.1", "192.0.2.2"],
-              "peer": "198.51.100.1",
-              "origin_type": "ebgp",
-              "path_id": 0
-            }"#,
-        );
-        let (_dir, path, owned) = load_fixture(&with_scalar);
-        let mut expected = fib_route(v4(24), ip("192.0.2.1"));
-        expected.target = FibRouteTarget::from_set_with_best(
-            ip("192.0.2.2"),
-            [ip("192.0.2.1"), ip("192.0.2.2")].map(FibNextHop::equal),
-        );
-        assert_eq!(owned.routes.get(&expected.key), Some(&expected));
-        assert_eq!(
-            owned.routes[&expected.key].target.primary(),
-            ip("192.0.2.2")
-        );
-        assert!(path.exists());
-        assert!(!stale_owned_state_path(&path).exists());
-
-        let without_scalar = owned_state_fixture(
-            2,
-            r#"{
-              "table_name": "edge",
-              "table_id": 1000,
-              "metric": 200,
-              "prefix_addr": "203.0.113.0",
-              "prefix_len": 24,
-              "next_hops": ["192.0.2.1", "192.0.2.2"],
-              "peer": "198.51.100.1",
-              "origin_type": "ebgp",
-              "path_id": 0
-            }"#,
-        );
-        let (_dir, path, owned) = load_fixture(&without_scalar);
-        assert_eq!(owned.routes.len(), 1, "scalar-less v2 files must load");
-        assert!(!stale_owned_state_path(&path).exists());
-    }
-
-    #[test]
-    fn owned_state_v3_weighted_fixture_loads() {
-        // ADR-0068 v3 files carry weights positionally aligned with
-        // `next_hops` and no ifindex fields.
-        let fixture = owned_state_fixture(
-            3,
-            r#"{
-              "table_name": "edge",
-              "table_id": 1000,
-              "metric": 200,
-              "prefix_addr": "203.0.113.0",
-              "prefix_len": 24,
-              "next_hop": "192.0.2.1",
-              "next_hops": ["192.0.2.1", "192.0.2.2"],
-              "weights": [200, 100],
-              "peer": "198.51.100.1",
-              "origin_type": "ebgp",
-              "path_id": 0
-            }"#,
-        );
-        let (_dir, path, owned) = load_fixture(&fixture);
-        let mut expected = fib_route(v4(24), ip("192.0.2.1"));
-        expected.target = FibRouteTarget::from_set_with_best_hop(
-            FibNextHop {
-                addr: ip("192.0.2.1"),
-                scope: None,
-                weight: 200,
-            },
-            [
-                FibNextHop {
-                    addr: ip("192.0.2.1"),
-                    scope: None,
-                    weight: 200,
-                },
-                FibNextHop {
-                    addr: ip("192.0.2.2"),
-                    scope: None,
-                    weight: 100,
-                },
-            ],
-        );
-        assert_eq!(owned.routes.get(&expected.key), Some(&expected));
-        assert!(!stale_owned_state_path(&path).exists());
-    }
-
-    #[test]
-    fn owned_state_v4_scoped_fixture_loads() {
-        // No on-disk v4 shipped on its own (v4 and v5 landed together in the
-        // ADR-0069 slice), but a claimed-v4 receipt matching the v4 writer
-        // shape — positional ifindexes, no scalar ifindex — stays loadable.
-        let fixture = owned_state_fixture(
-            4,
-            r#"{
-              "table_name": "edge",
-              "table_id": 1000,
-              "metric": 200,
-              "prefix_addr": "203.0.113.0",
-              "prefix_len": 24,
-              "next_hop": "fe80::2",
-              "next_hops": ["fe80::2"],
-              "weights": [1],
-              "next_hop_ifindexes": [7],
-              "peer": "198.51.100.1",
-              "origin_type": "ebgp",
-              "path_id": 0
-            }"#,
-        );
-        let (_dir, path, owned) = load_fixture(&fixture);
-        let mut expected = fib_route(v4(24), ip("fe80::2"));
-        expected.target = FibRouteTarget::from_next_hops([FibNextHop::scoped(ip("fe80::2"), 7)]);
-        assert_eq!(owned.routes.get(&expected.key), Some(&expected));
-        assert!(!stale_owned_state_path(&path).exists());
-    }
-
-    #[test]
-    fn owned_state_rewrite_failure_keeps_old_bytes_and_loaded_ownership() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fib-owned.json");
-        let mut config = config();
-        config.owned_state_path = Some(path.clone());
-        let mut route = persisted_v5_route();
-        route.weights.clear();
-        route.next_hop_ifindexes.clear();
-        let fixture = owned_state_fixture(2, &serde_json::to_string(&route).unwrap());
-        write_private_fixture(&path, &fixture).unwrap();
-
-        let metrics = metrics();
-        crate::confirm_journal::FAIL_STAGE_PAYLOAD_SYNC.set(true);
-        let owned = super::load_owned_state(&config, &metrics);
-        crate::confirm_journal::FAIL_STAGE_PAYLOAD_SYNC.set(false);
-        assert_eq!(owned.routes.len(), 1);
-        assert!(persist_failures(&metrics) > 0.0);
-        assert_eq!(std::fs::read_to_string(&path).unwrap(), fixture);
-        assert_eq!(load_owned_state(&config), owned);
-        assert_rewritten_and_restartable(&config, &owned);
-    }
-
-    #[test]
-    fn owned_state_rewrite_reports_a_changed_or_missing_receipt_at_readback() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("fib-owned.json");
-        let mut route = persisted_v5_route();
-        route.next_hop_ifindexes.clear();
-        let fixture = owned_state_fixture(3, &serde_json::to_string(&route).unwrap());
-        for missing in [false, true] {
-            write_private_fixture(&path, &fixture).unwrap();
-            let mut legacy = serde_json::from_str(&fixture).unwrap();
-            let metrics = metrics();
-            let mut read_back = false;
-            rewrite_legacy_owned_state(&path, None, &mut legacy, &metrics, || {
-                let mut published: PersistedFibOwnedState =
-                    serde_json::from_slice(&read_owned_state_file(&path, None)?).unwrap();
-                assert_eq!(published.version, 5);
-                read_back = true;
-                if missing {
-                    std::fs::remove_file(&path)?;
-                } else {
-                    published.routes[0].path_id += 1;
-                    write_private_fixture(&path, serde_json::to_vec_pretty(&published).unwrap())?;
-                }
-                read_owned_state_file(&path, None)
-            });
-            assert!(read_back);
-            assert!(persist_failures(&metrics) >= 1.0);
-        }
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn owned_state_rewrite_directory_sync_failure_keeps_visible_v5_and_ownership() {
-        use nix::fcntl::{OFlag, open};
-        use nix::sys::stat::Mode;
-
-        let dir = tempfile::tempdir().unwrap();
-        let state_dir = dir.path().join("state");
-        let path = state_dir.join("fib-owned.json");
-        let mut config = config();
-        let mut pinned = crate::PinnedRuntimeStateDirectory::prepare(&state_dir).unwrap();
-        // O_PATH permits openat and renameat, but fsync on the directory fails.
-        pinned.file = open(
-            &state_dir,
-            OFlag::O_PATH | OFlag::O_DIRECTORY,
-            Mode::empty(),
-        )
-        .unwrap()
-        .into();
-        config.owned_state_directory = Some(Arc::new(pinned));
-        config.owned_state_path = Some(path.clone());
-        let mut route = persisted_v5_route();
-        route.next_hop_ifindexes.clear();
-        let fixture = owned_state_fixture(3, &serde_json::to_string(&route).unwrap());
-        write_private_fixture(&path, fixture).unwrap();
-
-        let metrics = metrics();
-        let owned = super::load_owned_state(&config, &metrics);
-        assert!(persist_failures(&metrics) >= 1.0);
-        assert_eq!(owned.routes.len(), 1);
-        assert_rewritten_and_restartable(&config, &owned);
-    }
-
-    #[test]
-    fn owned_state_rewrite_preserves_both_generations_in_the_pinned_directory() {
-        let state = crate::test_support::RuntimeStateRedirect::new();
-        let path = state.path.join("fib-owned.json");
-        let mut config = config();
-        config.owned_state_directory = Some(Arc::new(
-            crate::PinnedRuntimeStateDirectory::prepare(&state.path).unwrap(),
-        ));
-        config.owned_state_path = Some(path.clone());
-        let mut other = config.clone();
-        other.tables[0].max_routes = Some(100);
-        let mut route = persisted_v5_route();
-        route.next_hop = Some(ip("fe80::2"));
-        route.next_hops = vec![ip("fe80::2"); 2];
-        route.next_hop_ifindexes = vec![13, 7];
-        let legacy = PersistedFibOwnedState {
-            version: 4,
-            tables: table_signatures(&config.tables),
-            transition_tables: table_signatures(&other.tables),
-            routes: vec![route],
-            in_flight: vec![persisted_v5_route()],
-        };
-        write_private_fixture(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
-        state.redirect();
-
-        let metrics = metrics();
-        let owned = super::load_owned_state(&config, &metrics);
-        assert!(persist_failures(&metrics) < 1.0);
-        assert_eq!(owned.routes.len(), 1);
-        assert_eq!(owned.in_flight.len(), 1);
-        let stored: PersistedFibOwnedState =
-            serde_json::from_slice(&std::fs::read(state.original.join("fib-owned.json")).unwrap())
-                .unwrap();
-        assert_eq!(stored.version, 5);
-        assert_eq!(stored.routes[0].next_hop_ifindex, Some(13));
-        assert_eq!(stored.transition_tables, legacy.transition_tables);
-        assert_eq!(stored.tables, legacy.tables);
-        assert_eq!(load_owned_state(&other), owned);
-        assert!(state.replacement.read_dir().unwrap().next().is_none());
-    }
-
     /// A syntactically valid current-generation route for shape-mismatch
     /// mutation tests; must itself pass validation.
     fn persisted_v5_route() -> PersistedFibRoute {
@@ -6233,7 +5725,7 @@ metric = 200
     /// never mutated or deleted.
     fn assert_shape_quarantined(version: u32, route: PersistedFibRoute, detail: &str) {
         assert_eq!(
-            owned_state_shape_mismatch(version, &route),
+            owned_state_shape_mismatch(&route),
             Some(detail),
             "expected invariant category for v{version}"
         );
@@ -6270,15 +5762,6 @@ metric = 200
     }
 
     #[test]
-    fn owned_state_v5_payload_declaring_v1_is_quarantined() {
-        // The headline mismatch: a current-generation payload whose version
-        // field reads 1 must not run the legacy upgrade path (which would
-        // default weights to 1 and drop link-local scopes) — it is ambiguous
-        // evidence and fails closed.
-        assert_shape_quarantined(1, persisted_v5_route(), "newer_fields_under_v1");
-    }
-
-    #[test]
     fn owned_state_v1_payload_declaring_v5_is_quarantined() {
         // The inverse: claimed-current with only the v1 scalar shape must not
         // fall back to the scalar upgrade path.
@@ -6296,20 +5779,9 @@ metric = 200
     fn owned_state_misaligned_generation_shapes_are_quarantined() {
         let base = persisted_v5_route;
         assert_eq!(
-            owned_state_shape_mismatch(OWNED_STATE_VERSION, &base()),
+            owned_state_shape_mismatch(&base()),
             None,
             "mutation base must itself be valid"
-        );
-        assert_shape_quarantined(
-            1,
-            PersistedFibRoute {
-                next_hop: None,
-                next_hops: Vec::new(),
-                weights: Vec::new(),
-                next_hop_ifindexes: Vec::new(),
-                ..base()
-            },
-            "v1_missing_scalar_next_hop",
         );
         assert_shape_quarantined(
             5,
@@ -6358,32 +5830,6 @@ metric = 200
                 ..base()
             },
             "ifindexes_misaligned",
-        );
-        // Newer fields smuggled under intermediate declared generations.
-        assert_shape_quarantined(
-            2,
-            PersistedFibRoute {
-                weights: vec![1, 1],
-                next_hop_ifindexes: Vec::new(),
-                ..base()
-            },
-            "newer_fields_under_v2",
-        );
-        assert_shape_quarantined(
-            3,
-            PersistedFibRoute {
-                next_hop_ifindexes: vec![0, 0],
-                ..base()
-            },
-            "newer_fields_under_v3",
-        );
-        assert_shape_quarantined(
-            4,
-            PersistedFibRoute {
-                next_hop_ifindex: Some(9),
-                ..base()
-            },
-            "newer_fields_under_v4",
         );
         assert_shape_quarantined(
             5,
@@ -6583,7 +6029,7 @@ metric = 200
         let route = loaded.routes.values().next().unwrap();
         assert_eq!(
             route.target.next_hops[0].scope, None,
-            "corrupt v4 owned-state must not pin a non-link-local gateway to an interface"
+            "an old scope must not pin a non-link-local gateway to an interface"
         );
     }
 
