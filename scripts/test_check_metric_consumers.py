@@ -149,6 +149,22 @@ mod tests {
                 visibility,
             )
 
+    def test_lazy_gauge_must_return_the_literal_constructor(self):
+        source = '''
+static LIVE: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::with_opts(Opts::new("bgp_live", "help")).expect("valid")
+});
+'''
+        self.assertEqual(
+            CHECK.static_metric_definitions(source), {"LIVE": ("bgp_live", "ordinary")}
+        )
+        for broken in (
+            source.replace('"bgp_live"', "dynamic_name()"),
+            source.replace('expect("valid")', 'expect("valid"); other_gauge()'),
+        ):
+            with self.assertRaisesRegex(ValueError, "inventory is not fully static"):
+                CHECK.static_metric_definitions(broken)
+
     def test_metric_constructed_without_let_is_rejected(self):
         sources = dict(self.sources)
         sources[CHECK.TELEMETRY] = self.before_tests(

@@ -101,14 +101,30 @@ fn saturating_u32(len: usize) -> u32 {
 /// Routes hold it as `Arc<AttrSet>`. Equality and hashing cover the
 /// attribute list and whether export policy set MED. Both affect outbound
 /// encoding even when the two MED values happen to be equal.
-#[derive(Clone)]
 pub struct AttrSet {
     attrs: Vec<PathAttribute>,
     summary: SelectionSummary,
     export_policy_med: bool,
+    // Allocation provenance only, never part of equality or the cached hash.
+    export_lifetime: Option<rustbgpd_telemetry::metrics::LiveExportAttrSet>,
     /// The attribute list's hash, so a sharded intern lookup (shard choice
     /// plus table probe) and a rehash never walk the list again.
     hash: u64,
+}
+
+impl Clone for AttrSet {
+    fn clone(&self) -> Self {
+        // An interned export result can also be used by incoming routes.
+        // A fresh copy (e.g. LLGR promotion) is not another export result
+        // until export policy actually runs against it.
+        Self {
+            attrs: self.attrs.clone(),
+            summary: self.summary,
+            export_policy_med: self.export_policy_med,
+            export_lifetime: None,
+            hash: self.hash,
+        }
+    }
 }
 
 /// Fx over the attribute list, finished with the murmur3 64-bit mixer. The
@@ -135,6 +151,7 @@ impl AttrSet {
             attrs,
             summary,
             export_policy_med: false,
+            export_lifetime: None,
             hash,
         })
     }
@@ -187,6 +204,9 @@ impl AttrSet {
         let set = Arc::make_mut(this);
         let next_hop = set.edit_attrs(|attrs| rustbgpd_policy::apply_modifications(attrs, mods));
         set.export_policy_med |= mods.set_med.is_some();
+        if !mods.is_empty() {
+            set.export_lifetime.get_or_insert_default();
+        }
         next_hop
     }
 
