@@ -432,6 +432,72 @@ async fn action_only_repair_suppresses_only_the_already_admitted_key() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_late_owed_wake_does_not_skip_the_replay_page() {
+    use std::future::poll_fn;
+    use std::task::Poll;
+
+    let (mut manager, tx, _) = fixture(0);
+    manager.test_force_ungrouped = true;
+    let mut writers = Vec::new();
+    let mut charges = Vec::new();
+    let credit = manager.outbound_row_credit();
+    for i in 1..=8 {
+        let peer = receiver(i);
+        let mut writer = member(&mut manager, peer, 64, false, false);
+        while writer.try_recv().is_ok() {}
+        writers.push(writer);
+        charges.push(crate::OutboundCharge::new(
+            &manager.outbound_credit_handle(peer),
+            credit,
+        ));
+    }
+    let rows = (0..V4_ROWS)
+        .map(|i| route(prefixes(i)[0], SOURCE, 100))
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), rows));
+    drain_route_chunks(&mut manager);
+    assert_eq!(manager.owing_peers.len(), writers.len());
+    drop(charges);
+    manager.test_force_ungrouped = false;
+    manager.initial_member_replays.min_routes = Some(1);
+    let mut joining = member(&mut manager, receiver(9), 64, false, false);
+    drop(first_page(&mut manager, &mut joining));
+    assert!(manager.initial_member_replays.runnable());
+    manager.flush_poll_budget = Duration::ZERO;
+    let mut actor = Box::pin(manager.run_actor());
+    let mut poll_once = async || {
+        assert!(
+            poll_fn(|cx| Poll::Ready(actor.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+    };
+    // Prime the timer on a primary turn. The next owner slot owes a page.
+    for _ in 0..16 {
+        let (reply, _) = oneshot::channel();
+        tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    }
+    poll_once().await;
+    assert!(joining.is_empty());
+    for _ in 0..3 {
+        tokio::time::advance(Duration::from_millis(11)).await;
+        poll_once().await;
+        if !joining.is_empty() {
+            break;
+        }
+    }
+    let next = joining
+        .try_recv()
+        .expect("replay advances despite overdue ticks");
+    assert!(!next.announce.is_empty());
+    assert!(writers.iter().any(|out| !out.is_empty()));
+    assert!(
+        writers.last().unwrap().is_empty(),
+        "before the drain finishes"
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn one_credit_wakeup_finds_the_ready_writer_behind_a_stalled_member() {
     let (mut manager, _tx, _) = replay_fixture();
     let mut slow = member(&mut manager, receiver(1), 1, false, false);

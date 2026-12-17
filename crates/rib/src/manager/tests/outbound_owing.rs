@@ -1423,8 +1423,8 @@ async fn a_paused_flowspec_drain_resumes_on_the_actor_timer_alone() {
             .expect("the actor's timer resumes the paused drain")
             .unwrap();
         assert!(
-            refunded.elapsed() >= 2 * DIRTY_RESYNC_BACKLOG_INTERVAL,
-            "the first tick paused at the stopped receiver"
+            refunded.elapsed() >= DIRTY_RESYNC_BACKLOG_INTERVAL,
+            "the initial poll is still needed to notice the credit return"
         );
         let once = if withdraw {
             (vec![], vec![keys[2].clone()])
@@ -2344,8 +2344,21 @@ fn owed_key_drain_never_starves_the_dirty_ring() {
     send_all(&mut dirty_rx);
     assert_eq!(owed(&manager, owing, V4), 1);
     drop(charge);
+    let refresh = peer_v4(Ipv4Addr::new(10, 0, 18, 3));
+    let mut refresh_rx = up(&mut manager, refresh, ipv4_sendable());
+    let dump = held(&mut refresh_rx);
+    manager.handle_update(RibUpdate::RouteRefreshRequest {
+        peer: refresh,
+        session_id: 0,
+        afi: V4.0,
+        safi: V4.1,
+        queued: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    assert!(refresh_rx.is_empty());
+    drop(dump);
     manager.mark_outbound_dirty(dirty);
     manager.resync_dirty_peers_bounded();
+    assert_eq!(rows(&send_all(&mut refresh_rx)), 1, "refresh ran this tick");
     assert!(manager.owing(owing).is_none(), "the owed key drained");
     assert!(
         !manager.dirty_peers.contains(&dirty),
@@ -3773,6 +3786,198 @@ async fn whole_family_debt_behind_a_latch_drains_when_it_releases() {
     handle.await.unwrap();
 }
 
+/// A ready cut yields the actor, not a credit-poll interval. Queue primary
+/// work at the first cut, so none of it can run before the initial tick.
+#[tokio::test(start_paused = true)]
+async fn ready_owed_cuts_share_turns_without_idle_ticks() {
+    use std::cell::RefCell;
+    use tokio::time::Instant;
+
+    thread_local! {
+        static FEED: RefCell<Option<mpsc::Sender<RibUpdate>>> = const { RefCell::new(None) };
+        static CUTS: RefCell<Vec<(usize, Instant, usize)>> = const { RefCell::new(Vec::new()) };
+    }
+    for queued in [false, true] {
+        for count in [8_u8, 32] {
+            let (tx, rx) = mpsc::channel(128);
+            let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new())
+                .with_outbound_row_credit(8);
+            m.test_force_ungrouped = true;
+            m.flush_poll_budget = Duration::ZERO;
+            let _source = up(&mut m, peer_v4(SOURCE), ipv4_sendable());
+            let mut charges = Vec::new();
+            let mut outputs = Vec::new();
+            for i in 1..=count {
+                let peer = peer_v4(Ipv4Addr::new(10, 0, 31, i));
+                let mut out = up(&mut m, peer, ipv4_sendable());
+                send_all(&mut out);
+                charges.push(crate::OutboundCharge::new(
+                    &m.outbound_credit_handle(peer),
+                    8,
+                ));
+                outputs.push(out);
+            }
+            received(&mut m, vec![route(0, 0)], vec![], vec![], vec![]);
+            assert_eq!(m.owing_peers.len(), usize::from(count));
+            drop(charges);
+            // A sibling's refresh waits on a live operation. It must not
+            // impose its retry cadence on the ready peers.
+            let refresh = peer_v4(Ipv4Addr::new(10, 0, 32, 1));
+            let mut refresh_rx = up(&mut m, refresh, ipv4_sendable());
+            let dump = held(&mut refresh_rx);
+            m.handle_update(RibUpdate::RouteRefreshRequest {
+                peer: refresh,
+                session_id: 0,
+                afi: V4.0,
+                safi: V4.1,
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+            assert!(m.deferred_refresh_pending());
+            FEED.set(queued.then(|| tx.clone()));
+            m.actor_turn_check = Some(|m| {
+                CUTS.with_borrow_mut(|cuts| {
+                    let left = m.owing_peers.len();
+                    if cuts.last().is_some_and(|c| c.0 == left) {
+                        return;
+                    }
+                    if cuts.len() == 1
+                        && let Some(tx) = FEED.take()
+                    {
+                        for _ in 0..64 {
+                            let (reply, _response) = oneshot::channel();
+                            tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+                        }
+                    }
+                    cuts.push((left, Instant::now(), m.primary_backlog()));
+                });
+            });
+            let actor = tokio::spawn(m.run());
+            for out in &mut outputs {
+                let update = out.recv().await.unwrap();
+                assert_eq!(update.announce[0].prefix, route_prefix(0));
+            }
+            drop(tx);
+            actor.await.unwrap();
+            assert!(refresh_rx.is_empty());
+            drop(dump);
+            let cuts = CUTS.take();
+            assert_eq!(cuts.len(), usize::from(count) + 1, "one peer per slice");
+            let idle_ticks = cuts[1..].windows(2).filter(|w| w[0].1 != w[1].1).count();
+            assert_eq!(idle_ticks, 0, "K={count}, queued={queued}");
+            if queued {
+                for pair in cuts[1..].windows(2) {
+                    assert_eq!(pair[0].2 - pair[1].2, 1, "one primary unit per cut");
+                }
+            }
+        }
+    }
+}
+
+/// Keep the actor off the executor for longer than a poll interval after
+/// each cut. A new timeout cannot displace queued input or hide EOF.
+#[tokio::test(start_paused = true)]
+async fn a_late_owed_wake_serves_primary_then_observes_eof() {
+    for expire in [false, true] {
+        Box::pin(late_owed_wake(expire)).await;
+    }
+}
+
+async fn late_owed_wake(expire: bool) {
+    use std::future::poll_fn;
+    use std::task::Poll;
+
+    let (tx, rx) = mpsc::channel(8);
+    let mut m = manager(8);
+    m.rx = rx;
+    if expire {
+        // Due on the delayed wake, with two primary messages in its cutoff.
+        m = m.with_selection_deferral(SelectionDeferralConfig {
+            timeout: Duration::from_millis(20),
+            waiters: vec![SelectionDeferralWaiterConfig {
+                peer: peer_v4(Ipv4Addr::new(192, 0, 2, 83)).into(),
+                families: vec![EVPN],
+            }],
+        });
+    }
+    m.flush_poll_budget = Duration::ZERO;
+    let _source = up(&mut m, peer_v4(SOURCE), ipv4_sendable());
+    let mut receivers = Vec::new();
+    let mut spent = Vec::new();
+    for i in 1..=4 {
+        let peer = peer_v4(Ipv4Addr::new(10, 0, 33, i));
+        let mut out = up(&mut m, peer, ipv4_sendable());
+        send_all(&mut out);
+        spent.push(crate::OutboundCharge::new(
+            &m.outbound_credit_handle(peer),
+            8,
+        ));
+        receivers.push(out);
+    }
+    received(&mut m, vec![route(0, 0)], vec![], vec![], vec![]);
+    drop(spent);
+    let refresh = peer_v4(Ipv4Addr::new(10, 0, 33, 5));
+    let mut refresh_rx = up(&mut m, refresh, ipv4_sendable());
+    let dump = held(&mut refresh_rx);
+    m.handle_update(RibUpdate::RouteRefreshRequest {
+        peer: refresh,
+        session_id: 0,
+        afi: V4.0,
+        safi: V4.1,
+        queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+    });
+    assert!(m.deferred_refresh_pending());
+    let mut actor = std::pin::pin!(m.run_actor());
+    let mut poll_once = async || {
+        assert!(
+            poll_fn(|cx| Poll::Ready(actor.as_mut().poll(cx)))
+                .await
+                .is_pending()
+        );
+    };
+    poll_once().await;
+    tokio::time::advance(Duration::from_millis(11)).await;
+    poll_once().await;
+    assert_eq!(rows(&send_all(&mut receivers[0])), 1);
+    let (reply, mut response) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    let (reply, mut second) = oneshot::channel();
+    if expire {
+        tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    }
+    tokio::time::advance(Duration::from_millis(11)).await;
+    poll_once().await;
+    assert!(response.try_recv().is_ok(), "primary wins a late wake");
+    assert!(receivers[1].is_empty());
+    poll_once().await;
+    assert_eq!(rows(&send_all(&mut receivers[1])), 1);
+    if expire {
+        assert!(matches!(
+            second.try_recv(),
+            Err(oneshot::error::TryRecvError::Empty)
+        ));
+        poll_once().await;
+        assert!(second.try_recv().is_ok(), "resume the captured FIFO");
+    }
+    assert!(refresh_rx.is_empty());
+    drop(dump);
+    let (reply, mut buffered) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    drop(tx);
+    tokio::time::advance(Duration::from_millis(11)).await;
+    let stopped = actor.await;
+    assert!(buffered.try_recv().is_ok());
+    assert_eq!(
+        rows(&send_all(&mut refresh_rx)),
+        1,
+        "due refresh before EOF"
+    );
+    assert_eq!(
+        stopped.owing_peers.len(),
+        1,
+        "one shared tick, no continuation"
+    );
+}
+
 /// Owed keys drained by the actor across many poll slices: with a zero
 /// poll budget each tick drains one owing peer's step, a query is served
 /// between slices, the round-robin resumes after the last peer, and every
@@ -3784,6 +3989,9 @@ async fn whole_family_debt_behind_a_latch_drains_when_it_releases() {
     reason = "actor ordering, pacing assertions and convergence form one scenario"
 )]
 async fn owed_keys_drain_across_poll_slices_through_the_actor() {
+    thread_local! {
+        static ORDER: std::cell::RefCell<Vec<PeerId>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
     const PEERS: u8 = 3;
     const KEYS: u32 = 12;
     let (tx, rx) = mpsc::channel(64);
@@ -3792,6 +4000,15 @@ async fn owed_keys_drain_across_poll_slices_through_the_actor() {
         .with_owing_theta_floor(1 << 30);
     manager.test_force_ungrouped = true;
     manager.flush_poll_budget = Duration::ZERO;
+    manager.actor_turn_check = Some(|m| {
+        if let Some(peer) = m.owing_cursor {
+            ORDER.with_borrow_mut(|order| {
+                if order.last() != Some(&peer) {
+                    order.push(peer);
+                }
+            });
+        }
+    });
     let handle = tokio::spawn(manager.run());
     let (source_tx, mut source_rx) = mpsc::channel(4096);
     tx.send(peer_up_message(peer_v4(SOURCE), ipv4_sendable(), source_tx))
@@ -3836,34 +4053,21 @@ async fn owed_keys_drain_across_poll_slices_through_the_actor() {
         wire.apply(queued);
     }
     held_rows.clear();
-    // Each tick serves a query between slices and resumes after the last peer.
-    let mut order = Vec::new();
-    for _ in 0..PEERS {
-        tokio::time::advance(Duration::from_millis(11)).await;
-        actor_barrier(&tx).await;
-        let progressed: Vec<_> = receivers
-            .iter_mut()
-            .filter_map(|(peer, peer_rx, wire)| {
-                let sent = send_all(peer_rx);
-                wire.apply(&sent);
-                (!sent.is_empty()).then_some(*peer)
-            })
-            .collect();
-        assert_eq!(
-            progressed.len(),
-            1,
-            "a zero poll budget drains one peer per tick"
-        );
-        order.push(progressed[0]);
+    // Observe the cursor at actor boundaries: several slices now fit in
+    // one timer interval. Hold this round's credit until all three run.
+    let mut round = Vec::new();
+    for (_, peer_rx, wire) in &mut receivers {
+        let update = peer_rx.recv().await.unwrap();
+        wire.apply(std::slice::from_ref(&update));
+        round.push(update);
     }
-    assert_eq!(
-        order,
-        receivers
-            .iter()
-            .map(|(peer, _, _)| *peer)
-            .collect::<Vec<_>>(),
-        "the cursor resumes at the next peer while each still owes more than one step"
-    );
+    actor_barrier(&tx).await;
+    let order = ORDER.take();
+    assert!(order.len() >= receivers.len());
+    for (step, peer) in order.iter().enumerate() {
+        assert_eq!(*peer, receivers[step % receivers.len()].0, "step {step}");
+    }
+    drop(round);
     // Later ticks, with the receivers reading, converge every receiver.
     for _ in 0..64 {
         tokio::time::advance(Duration::from_millis(11)).await;

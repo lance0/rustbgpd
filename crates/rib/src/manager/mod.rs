@@ -836,6 +836,8 @@ pub struct RibManager {
     owing_peers: BTreeSet<PeerId>,
     /// Ring position of the owed-key drain: the last peer it visited.
     owing_cursor: Option<PeerId>,
+    /// A cut shares its next turn with normal intake, including expiry drains.
+    owed_resume: OwedResume,
     /// Per unicast and labeled-unicast AFI: the keys passes carried while a
     /// receiver owed the family whole, read by those receivers' cursors
     /// (`outbound_owing`).
@@ -1780,6 +1782,20 @@ const RTC_EOR_HOLD_CAP: std::time::Duration = std::time::Duration::from_secs(60)
 /// [`RTC_EOR_HOLD_CAP`]: a peer that never refreshes then deletes its stale
 /// routes, as it would at an immediate End-of-RIB.
 const ORF_EOR_HOLD_CAP: std::time::Duration = RTC_EOR_HOLD_CAP;
+
+/// Only an interrupted owed drain may use idle time before the next
+/// credit poll. Other work on the same timer keeps its retry cadence.
+#[derive(Default)]
+struct ResyncTick {
+    backlog: bool,
+    owed_cut: bool,
+}
+
+enum OwedResume {
+    Wait,
+    Ready,
+    Ingest(std::time::Instant),
+}
 
 /// What an intake seam's look at the overtake lane did.
 enum Overtake {
@@ -3493,6 +3509,7 @@ impl RibManager {
             outbound_stagings: HashMap::new(),
             owing_peers: BTreeSet::new(),
             owing_cursor: None,
+            owed_resume: OwedResume::Wait,
             owed_rows: Default::default(),
             owed_evpn_rows: outbound_owing::OwedRows::default(),
             owed_vpn_rows: Box::default(),
@@ -5217,7 +5234,7 @@ impl RibManager {
     /// Direct tick drivers advance the data and marker lanes together.
     #[cfg(any(test, feature = "bench-internals"))]
     fn resync_dirty_peers_bounded(&mut self) -> bool {
-        self.resync_dirty_peers(true)
+        self.resync_dirty_peers(true).backlog
     }
 
     /// Run one bounded resync-timer tick. ADR-0113 recovery replays at most
@@ -5227,7 +5244,7 @@ impl RibManager {
     /// [`Self::dirty_resync_cursor`] and never re-attempts a peer within the
     /// same tick.
     ///
-    /// Returns `true` after a successful recovery slice or when dirty work
+    /// Reports a backlog after a successful recovery slice or when dirty work
     /// was withheld without being attempted. The caller uses that result only
     /// when [`Self::resync_timer_pending`] still reports work, selecting the
     /// short backlog interval. A final successful recovery may therefore
@@ -5238,13 +5255,16 @@ impl RibManager {
     /// Safe to run partially: per-peer resync is idempotent — Adj-RIB-Out
     /// state and the dirty flag are committed/cleared only after a successful
     /// send, and withheld peers are not touched at all.
-    fn resync_dirty_peers(&mut self, include_markers: bool) -> bool {
+    fn resync_dirty_peers(&mut self, include_markers: bool) -> ResyncTick {
         let replay_woke = self.wake_initial_member_replay();
         if (replay_woke || self.initial_member_replays.parked())
             && !self.data_resync_pending()
             && !(include_markers && (self.marker_release_pending() || self.marker_retry_pending()))
         {
-            return replay_woke;
+            return ResyncTick {
+                backlog: replay_woke,
+                owed_cut: false,
+            };
         }
         // Owing peers keep the tick at the backlog cadence to see returned
         // credit; while none of them can progress and nothing else waits, a
@@ -5258,13 +5278,46 @@ impl RibManager {
             // Polling for returned credit at the backlog cadence; owed work
             // that waits only on a latch keeps the ordinary interval, and
             // the latch release wakes the tick.
-            return self.owing_runnable() || replay_woke;
+            return ResyncTick {
+                backlog: self.owing_runnable() || replay_woke,
+                owed_cut: false,
+            };
         }
         // A whole member replay can outlive the tick's peer-stride budget.
         // Activate its existing interior checkpoints on every timer arm.
-        self.with_resync_readiness(|manager| {
-            manager.resync_dirty_peers_with_readiness(include_markers)
-        }) || replay_woke
+        let mut tick = ResyncTick::default();
+        tick.backlog = self.with_resync_readiness(|manager| {
+            manager.resync_dirty_peers_with_readiness(include_markers, &mut tick.owed_cut)
+        }) || replay_woke;
+        tick
+    }
+
+    /// Resume only the interrupted lane. The shared timer remains the sole
+    /// driver of dirty retries, deferred refreshes and parked replays.
+    fn resume_owed_drain(&mut self) -> bool {
+        self.with_resync_readiness(|manager| manager.drain_owing_bounded(std::time::Instant::now()))
+    }
+
+    async fn after_owed_cut(&mut self) {
+        self.owed_resume = OwedResume::Ready;
+        self.drain_readiness_queries(None);
+        self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
+        // A held release read can keep the service deadline expired.
+        // Offer one normal general slot without releasing that read.
+        if self.service_due()
+            && !self.release_general_reads.is_empty()
+            && self.release_general_reads.len() < self.query_rx.max_capacity()
+            && !self.accepted_reload_build()
+            && self.can_receive_first_group_general()
+            && let Some(query) = self.try_recv_general()
+        {
+            if self.expiry_cutoffs.armed() && !Self::service_read(&query) {
+                self.parked_general = Some(Box::new(query));
+            } else {
+                self.serve_general_query(query);
+            }
+        }
+        tokio::task::yield_now().await;
     }
 
     fn with_resync_readiness<T>(&mut self, work: impl FnOnce(&mut Self) -> T) -> T {
@@ -5288,7 +5341,11 @@ impl RibManager {
         clippy::too_many_lines,
         reason = "the tick's lanes and its dirty-unit loop share one poll budget in one actor turn"
     )]
-    fn resync_dirty_peers_with_readiness(&mut self, include_markers: bool) -> bool {
+    fn resync_dirty_peers_with_readiness(
+        &mut self,
+        include_markers: bool,
+        owed_cut: &mut bool,
+    ) -> bool {
         self.recover_late_release_join();
         // ADR-0113 capacity recovery is family-scoped and already coalesced.
         // One live peer/family is replayed per timer tick; any runnable
@@ -5306,7 +5363,8 @@ impl RibManager {
         // Each lane takes at least one unit of work per tick before it
         // checks the shared budget, so owed keys never starve the dirty
         // ring or the refresh retries behind them.
-        let recovered = self.drain_owing_bounded(poll_start) || recovered;
+        *owed_cut = self.drain_owing_bounded(poll_start);
+        let recovered = *owed_cut || recovered;
         let recovered = self.owing_runnable() || self.owed_rows_trimming() || recovered;
         let recovered = self.retry_deferred_refreshes(poll_start) || recovered;
         self.promote_evicted_receiver();
@@ -5988,6 +6046,10 @@ impl RibManager {
     /// Apply one queued primary unit (one route chunk or one message) and
     /// serve the read seams after it, without yielding; the caller decides.
     fn drain_primary_unit(&mut self, retiring: bool) -> bool {
+        // Include the first dispatched unit in the budget, whichever owner
+        // admitted it. Read-ahead alone yields but does not spend the turn.
+        let mut started =
+            matches!(self.owed_resume, OwedResume::Ready).then(std::time::Instant::now);
         // Finish an older route batch before receiving its following EoR or
         // other primary message. One unit per call preserves that FIFO and
         // gives operator reads their ordinary seam between units.
@@ -6027,12 +6089,16 @@ impl RibManager {
                 {
                     self.traced_route_chunk();
                 }
-            } else if !read
-                && parked == self.first_group_deferred_intents.len()
+            } else if read {
+                started = None;
+            } else if parked == self.first_group_deferred_intents.len()
                 && caches == self.waiting_validation.len()
             {
                 return false;
             }
+        }
+        if let Some(started) = started {
+            self.owed_resume = OwedResume::Ingest(started);
         }
         let transition_elapsed = self
             .pending_clean_policy_transition
@@ -9592,18 +9658,32 @@ impl RibManager {
                     resync_sleep.as_mut().reset(soon);
                 }
             }
-            if resync_armed && resync_sleep.deadline() <= now {
+            let retry_due = marker_retry_armed && marker_retry_sleep.deadline() <= now;
+            let marker_due =
+                retry_due || (marker_release_armed && marker_release_sleep.deadline() <= now);
+            let resync_due = resync_armed && resync_sleep.deadline() <= now;
+            // Even on a delayed wake, go through the existing expiry and
+            // owner alternation below. A queued primary gets the first unit;
+            // without input, offer one turn, not an entire registration.
+            // On close, keep an already-due shared retry, but never start
+            // another continuation ahead of the remaining input and EOF.
+            if resync_due && matches!(self.owed_resume, OwedResume::Ready) && !self.rx.is_closed() {
+                if self.pending_route_batches.is_empty() && (!accept_primary || backlog == 0) {
+                    self.owed_resume = OwedResume::Wait;
+                }
+            } else if resync_due {
                 debug!(
                     count = self.dirty_peers.len(),
                     "resync timer fired for dirty peers"
                 );
-                let backlog = self.traced(PostCommitWork::ResyncTick, |manager| {
+                let tick = self.traced(PostCommitWork::ResyncTick, |manager| {
                     manager.resync_dirty_peers(false)
                 });
+                self.owed_resume = OwedResume::Wait;
                 if self.resync_timer_pending() {
                     self.metrics
                         .record_rib_dirty_resync(self.resync_rearm_outcome());
-                    let interval = if backlog {
+                    let interval = if tick.backlog {
                         DIRTY_RESYNC_BACKLOG_INTERVAL
                     } else {
                         DIRTY_RESYNC_INTERVAL
@@ -9611,14 +9691,16 @@ impl RibManager {
                     resync_sleep
                         .as_mut()
                         .reset(tokio::time::Instant::now() + interval);
+                    if tick.owed_cut && self.owing_tick_due() && !self.rx.is_closed() {
+                        self.after_owed_cut().await;
+                    }
                 } else {
                     self.metrics.record_rib_dirty_resync("cleared");
                     resync_armed = false;
                 }
                 continue;
             }
-            let retry_due = marker_retry_armed && marker_retry_sleep.deadline() <= now;
-            if retry_due || (marker_release_armed && marker_release_sleep.deadline() <= now) {
+            if marker_due {
                 let pass_open = self.traced(PostCommitWork::ResyncTick, |manager| {
                     manager.with_resync_readiness(|manager| {
                         if retry_due {
@@ -9843,6 +9925,34 @@ impl RibManager {
                 continue;
             }
 
+            // Borrow only the ordinary intake slot between polls. Check the
+            // live debt again: a primary unit can fence or drop a receiver.
+            if !matches!(self.owed_resume, OwedResume::Wait) && !self.rx.is_closed() {
+                if (!self.pending_route_batches.is_empty() || (accept_primary && backlog != 0))
+                    && !matches!(self.owed_resume, OwedResume::Ingest(start)
+                        if start.elapsed() >= self.flush_poll_budget)
+                    && self.drain_ready_updates().await
+                {
+                    continue;
+                }
+                self.owed_resume = OwedResume::Wait;
+                if !resync_due && self.owing_tick_due() {
+                    let cut = self.traced(PostCommitWork::ResyncTick, Self::resume_owed_drain);
+                    if !self.resync_timer_pending() {
+                        self.metrics.record_rib_dirty_resync("cleared");
+                        resync_armed = false;
+                    } else if cut && self.owing_tick_due() {
+                        self.after_owed_cut().await;
+                    }
+                    continue;
+                }
+            }
+
+            if resync_due && !self.rx.is_closed() {
+                // The ordinary tick owns the retry lanes. Recheck the timer
+                // rather than admitting more input through select.
+                continue;
+            }
             if self.traced_route_chunk() {
                 self.drain_readiness_queries(None);
                 self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
@@ -9934,30 +10044,7 @@ impl RibManager {
                         served_attr_gc = true;
                         tokio::task::yield_now().await;
                     }
-                    () = resync_sleep.as_mut(), if resync_armed => {
-                        debug!(
-                            count = self.dirty_peers.len(),
-                            "resync timer fired for dirty peers"
-                        );
-                        let backlog = self
-                            .traced(PostCommitWork::ResyncTick, |manager| manager.resync_dirty_peers(false));
-
-                        // Reset for next tick if work remains, otherwise disarm.
-                        if self.resync_timer_pending() {
-                            self.metrics.record_rib_dirty_resync(self.resync_rearm_outcome());
-                            let interval = if backlog {
-                                DIRTY_RESYNC_BACKLOG_INTERVAL
-                            } else {
-                                DIRTY_RESYNC_INTERVAL
-                            };
-                            resync_sleep.as_mut().reset(
-                                tokio::time::Instant::now() + interval,
-                            );
-                        } else {
-                            self.metrics.record_rib_dirty_resync("cleared");
-                            resync_armed = false;
-                        }
-                    }
+                    () = resync_sleep.as_mut(), if resync_armed => {}
                     // Each timer only wakes the loop: expiry is applied by
                     // the due checks above, under its admission cutoff.
                     () = marker_release_sleep.as_mut(), if marker_release_armed => {}
@@ -10034,6 +10121,7 @@ impl RibManager {
             if resync_armed && !self.resync_timer_pending() {
                 self.metrics.record_rib_dirty_resync("cleared");
                 resync_armed = false;
+                self.owed_resume = OwedResume::Wait;
             }
         }
 
