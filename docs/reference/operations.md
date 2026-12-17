@@ -2528,6 +2528,10 @@ disconnected. If a writer closes during the build, the other ready members
 keep their pages. The batch returns that peer for a separate policy check.
 The session end and any reconnect wait behind the batch, so the surviving
 members receive withdrawals for routes the old session supplied.
+A returning member that finishes its initial table during the build can
+share the policy change without receiving the whole table again. It must
+still have the same session and writer and be fully caught up. An unfinished
+replay or a build that falls back still requires a separate policy check.
 
 For `authoritative_cohort`, a refused cohort counts once per batch command.
 If 700 members of one cohort are submitted in seven batches of 100 and each

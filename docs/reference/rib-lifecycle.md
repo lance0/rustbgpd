@@ -1014,9 +1014,12 @@ changed sessions to the RIB, which moves them by one of three paths.
   the route or permit it with up to two literal standard-community additions.
   The RIB skips absent peers. Both the paged commit and its fallback hand
   members whose session closed or was replaced back to the remaining-members
-  path below. The same applies to members with an outbound prefix limit and
-  those still in an initial replay or a paced reconcile at the start, even
-  if the replay ended during the build. If none of the members that were ready at
+  path below. The same applies to members with an outbound prefix limit or
+  a paced reconcile at the start. A new member that finishes its initial
+  replay during the build can share the delta only on a successful paged
+  commit, on the same session and writer, with no outstanding changes,
+  refresh, refusal or End-of-RIB. A fallback still hands it back.
+  If none of the members that were ready at
   the start is still ready at the commit, the build is abandoned
   (`reload_build/source_changed`)
   (`a_joiner_does_not_make_the_build_synchronous` and

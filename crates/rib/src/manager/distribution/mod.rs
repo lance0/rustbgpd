@@ -9133,12 +9133,12 @@ impl RibManager {
             // The shared delta re-exports unicast only; a mover with any
             // other sendable family or private-family row takes the
             // per-member path, which re-exports every family.
-            // An accepted reload's commit hands back every member it left
-            // out at acceptance, even one whose replay has since ended.
+            // A completed join may share the paged result only with the
+            // same lag, writer and reservation checks as a ready member.
             let mut counted_refusal = false;
             members.retain(|&peer| {
                 if self.shared_policy_transition_member_ready(peer)
-                    && self.reload_session_member(peer)
+                    && self.reload_session_member(peer, defer_retries.then_some(destination))
                 {
                     // Keep OLD authoritative until this member's paced
                     // command can move it and give it one retry.

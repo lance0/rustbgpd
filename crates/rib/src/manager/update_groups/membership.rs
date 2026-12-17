@@ -1064,7 +1064,7 @@ impl RibManager {
                     .outbound_peers
                     .get(&r.peer)
                     .is_some_and(|sender| !sender.is_closed())
-                && self.reload_session_member(r.peer)
+                && self.reload_session_member(r.peer, None)
         })?;
         let first = &replacements[exemplar];
         let policy = first.export_policy.as_ref();

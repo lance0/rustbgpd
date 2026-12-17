@@ -92,9 +92,14 @@ pub(super) struct AuthoritativeReload {
     pub(super) started: tokio::time::Instant,
     pub(super) summary: Option<super::replacement_summaries::SummaryProjection>,
     destination: Option<Box<FirstGroupBuild>>,
-    // Sorted. Members ready and unlimited at acceptance; both commits hand
-    // back the others, whatever their replay state at the commit.
-    sessions: Vec<(PeerId, Waiter)>,
+    // Sorted by peer. Only originally ready members can anchor the build.
+    sessions: Vec<ReloadSession>,
+}
+
+struct ReloadSession {
+    peer: PeerId,
+    registration: Waiter,
+    joining: bool,
 }
 
 struct ReloadSource {
@@ -335,21 +340,21 @@ impl RibManager {
                 .iter()
                 .filter(|r| {
                     !self.outbound_prefix_limits.contains_key(&r.peer)
-                        && !self.is_initial_member_replay(r.peer)
+                        && self.resync_reconcile_since(r.peer).is_none()
                 })
                 .filter_map(|r| {
-                    let sender = self.outbound_peers.get(&r.peer)?;
-                    let &session_id = self.outbound_session_ids.get(&r.peer)?;
-                    Some((
-                        r.peer,
-                        Waiter {
-                            session_id,
-                            sender: sender.clone(),
+                    let peer = r.peer;
+                    Some(ReloadSession {
+                        peer,
+                        registration: Waiter {
+                            session_id: *self.outbound_session_ids.get(&peer)?,
+                            sender: self.outbound_peers.get(&peer)?.clone(),
                         },
-                    ))
+                        joining: self.is_initial_member_replay(peer),
+                    })
                 })
                 .collect();
-            sessions.sort_unstable_by_key(|&(peer, _)| peer);
+            sessions.sort_unstable_by_key(|session| session.peer);
             self.authoritative_reload = Some(Box::new(AuthoritativeReload {
                 started: accepted,
                 summary: None,
@@ -389,23 +394,40 @@ impl RibManager {
         self.authoritative_reload.is_some()
     }
 
-    /// Match the registration, not its liveness. The exemplar must be open;
-    /// the commit counts a closed accepted writer, but not its replacement.
-    pub(super) fn reload_session_member(&self, peer: PeerId) -> bool {
-        self.authoritative_reload.as_ref().is_none_or(|reload| {
-            let Ok(i) = reload
-                .sessions
-                .binary_search_by_key(&peer, |&(peer, _)| peer)
-            else {
+    /// `destination` is supplied only by a commit that can hand failed
+    /// deliveries back before moving them, never by the exemplar search.
+    pub(super) fn reload_session_member(&self, peer: PeerId, destination: Option<usize>) -> bool {
+        let Some(reload) = &self.authoritative_reload else {
+            return true;
+        };
+        let Ok(i) = reload.sessions.binary_search_by_key(&peer, |s| s.peer) else {
+            return false;
+        };
+        let session = &reload.sessions[i];
+        if session.joining {
+            // Only the paged commit can retire the emptied source in pages.
+            // Finishing the replay is not sufficient if OLD is still partial
+            // or the session owes a marker, a refresh or individual changes.
+            let Some(gid) = destination else {
                 return false;
             };
-            let waiter = &reload.sessions[i].1;
-            self.outbound_session_ids.get(&peer) == Some(&waiter.session_id)
-                && self
-                    .outbound_peers
-                    .get(&peer)
-                    .is_some_and(|sender| sender.same_channel(&waiter.sender))
-        })
+            if reload.destination.as_ref().is_none_or(|job| job.gid != gid)
+                || self.retain_initial_group_admitted(peer)
+                || self.eor.owes_peer(peer)
+                || self.pending_refresh.contains_key(&peer)
+                || self.owing(peer).is_some()
+                || self.peer_unexportable.contains_key(&peer)
+                || self.force_outbound_peers.contains(&peer)
+            {
+                return false;
+            }
+        }
+        let waiter = &session.registration;
+        self.outbound_session_ids.get(&peer) == Some(&waiter.session_id)
+            && self
+                .outbound_peers
+                .get(&peer)
+                .is_some_and(|sender| sender.same_channel(&waiter.sender))
     }
 
     fn reload_source_is_current(&mut self, job: &FirstGroupBuild, source: &ReloadSource) -> bool {

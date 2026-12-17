@@ -223,8 +223,7 @@ async fn joiners_that_finish_then_miss_a_change_are_handed_back() {
 }
 
 /// A ready member, the exemplar and a joiner each miss changes and reconcile
-/// twice before the commit. The two ready ones move on the shared delta;
-/// the joiner is handed back.
+/// twice before the commit. All three finish clean and take the shared delta.
 #[tokio::test(start_paused = true)]
 async fn members_that_change_state_twice() {
     for who in ["ready", "exemplar", "joiner"] {
@@ -263,20 +262,17 @@ async fn members_that_change_state_twice() {
         assert_eq!(turn, [0, 0], "{who}");
         at(&mut feeds, peer).read();
         let delta = at(&mut feeds, peer).sent[0] - mid[0];
-        if who == "joiner" {
-            assert_eq!((back, delta), (vec![j], 0), "{who}");
-            apply_back(&mut manager, &mut feeds, &[j], &case.table.policies[1]).await;
-        } else {
-            assert_eq!((back.clone(), delta), (vec![j], 1), "{who}");
-            apply_back(&mut manager, &mut feeds, &back, &case.table.policies[1]).await;
-        }
+        let expected_back = if who == "joiner" { vec![] } else { vec![j] };
+        assert_eq!(back, expected_back, "{who}");
+        assert_eq!(delta, 1, "{who}");
+        apply_back(&mut manager, &mut feeds, &back, &case.table.policies[1]).await;
         exact(&feeds, &expected(&case, NEW, &changed, &gone), &[j]);
     }
 }
 
 /// A refresh the joiner asked for before acceptance waits behind its replay.
 /// The replay ends during the build, and the refresh is answered before or
-/// after the commit. Either way the joiner is handed back and ends exact.
+/// after the commit. Only a pending answer keeps it on the handback path.
 #[tokio::test(start_paused = true)]
 async fn a_refresh_deferred_behind_the_joiners_replay() {
     for answered in ["before commit", "after commit"] {
@@ -301,8 +297,9 @@ async fn a_refresh_deferred_behind_the_joiners_replay() {
             assert!(!manager.pending_refresh.contains_key(&j));
         }
         let (back, turn) = commit(&mut manager, &mut reply);
-        assert_eq!((back, turn), (vec![j], [0, 0]), "{answered}");
-        apply_back(&mut manager, &mut feeds, &[j], &case.table.policies[1]).await;
+        assert_eq!(turn, [0, 0]);
+        assert_eq!(back.is_empty(), answered == "before commit");
+        apply_back(&mut manager, &mut feeds, &back, &case.table.policies[1]).await;
         assert!(!manager.pending_refresh.contains_key(&j), "{answered}");
         for f in &feeds {
             assert_eq!(
@@ -336,8 +333,7 @@ fn limit(manager: &mut RibManager, peers: &[PeerId]) {
 }
 
 /// A joiner that gets a limit mid-replay, and finishes its replay mid-build,
-/// is handed back. So are a limited ready member and a replaying joiner in
-/// one cohort: the others' build is still paged.
+/// is handed back. A limit on another member does not exclude the joiner.
 #[tokio::test(start_paused = true)]
 async fn limited_and_replaying_members_are_handed_back() {
     for limited_ready in [false, true] {
@@ -352,11 +348,7 @@ async fn limited_and_replaying_members_are_handed_back() {
         at(&mut feeds, j).held = None;
         finish_replay(&mut manager, &mut feeds, j);
         let (back, turn) = commit(&mut manager, &mut reply);
-        let want = if limited_ready {
-            vec![limited, j]
-        } else {
-            vec![j]
-        };
+        let want = vec![limited];
         assert_eq!((back.clone(), turn), (want, [0, 0]), "{limited_ready}");
         apply_back(&mut manager, &mut feeds, &back, &case.table.policies[1]).await;
         exact(&feeds, &expected(&case, NEW, &[], &[]), &[j]);
@@ -420,6 +412,44 @@ async fn fallback_commits_hand_the_joiner_back() {
                 assert_eq!(f.wire, want, "{cause} second reload {}", f.peer);
             }
         }
+    }
+}
+
+/// Finish OLD, then change just one part of the registration, or lose
+/// delivery capacity. No shared delta may escape on either writer.
+#[tokio::test(start_paused = true)]
+async fn completed_join_requires_the_original_registration() {
+    for change in ["session", "writer", "closed", "full"] {
+        let (mut m, mut feeds, case) = setup(2, 1, 1);
+        let j = joiner(0);
+        let old = m.grouped_member_of(j);
+        let mut reply = accept(&mut m, &feeds, &case.table.policies[1]);
+        m.advance_first_group_build();
+        at(&mut feeds, j).held = None;
+        finish_replay(&mut m, &mut feeds, j);
+        let (writer, mut rx) = mpsc::channel(8);
+        let original = m.outbound_peers[&j].clone();
+        let _permits = match change {
+            "session" => {
+                m.outbound_session_ids.insert(j, 1);
+                None
+            }
+            "writer" => {
+                m.outbound_peers.insert(j, writer);
+                None
+            }
+            "closed" => {
+                at(&mut feeds, j).rx.close();
+                None
+            }
+            "full" => Some(original.try_reserve_many(8).unwrap()),
+            _ => unreachable!(),
+        };
+        let (back, turn) = commit(&mut m, &mut reply);
+        assert_eq!((back, turn), (vec![j], [0, 0]));
+        assert_eq!(m.grouped_member_of(j), old);
+        assert!(rx.try_recv().is_err());
+        assert!(at(&mut feeds, j).rx.is_empty());
     }
 }
 
