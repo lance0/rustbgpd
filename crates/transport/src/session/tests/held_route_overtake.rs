@@ -34,8 +34,10 @@ const FILLERS: u32 = 20;
 enum Command {
     /// `UpdateExportPolicy`, then the peer manager's authoritative apply.
     ExportPolicy,
-    /// `PeerFamilySendable` for IPv6 unicast.
+    /// `PeerFamilySendable` for IPv6 unicast, queued directly.
     Ipv6Unlock,
+    /// Real `PeerCommand::UpdateRuntimeConfig` unlocking withheld IPv6 unicast.
+    Ipv6UnlockRuntimeConfig,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,7 +69,9 @@ struct Scenario {
 fn contested(command: Command) -> Prefix {
     match command {
         Command::ExportPolicy => Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 18, 7, 0), 24)),
-        Command::Ipv6Unlock => Prefix::V6(Ipv6Prefix::new("2001:db8:7::".parse().unwrap(), 48)),
+        Command::Ipv6Unlock | Command::Ipv6UnlockRuntimeConfig => {
+            Prefix::V6(Ipv6Prefix::new("2001:db8:7::".parse().unwrap(), 48))
+        }
     }
 }
 
@@ -148,9 +152,13 @@ struct Receiver {
 
 impl Receiver {
     /// An eBGP session registered with the RIB for IPv4 unicast, with IPv6
-    /// unicast negotiated but withheld for the unlock case.
+    /// unicast negotiated but withheld for the unlock cases.
     async fn register(rib_tx: &mpsc::Sender<RibUpdate>, scenario: Scenario) -> Self {
-        let ipv6 = matches!(scenario.command, Command::Ipv6Unlock);
+        let ipv6 = matches!(
+            scenario.command,
+            Command::Ipv6Unlock | Command::Ipv6UnlockRuntimeConfig
+        );
+        let runtime_config_unlock = matches!(scenario.command, Command::Ipv6UnlockRuntimeConfig);
         let mut families = vec![(Afi::Ipv4, Safi::Unicast)];
         if ipv6 {
             families.push((Afi::Ipv6, Safi::Unicast));
@@ -159,7 +167,9 @@ impl Receiver {
         peer_config.families.clone_from(&families);
         peer_config.add_path_send = scenario.add_path;
         let mut config = TransportConfig::new(peer_config, SocketAddr::new(IpAddr::V4(PEER), 179));
-        config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
+        if !runtime_config_unlock {
+            config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
+        }
         let (_cmd_tx, cmd_rx) = mpsc::channel(8);
         let mut session = PeerSession::new(
             config,
@@ -186,9 +196,34 @@ impl Receiver {
                 .effective_add_path_send_limits
                 .insert((Afi::Ipv4, Safi::Unicast), 2);
         }
-        install_test_negotiated_session(&mut session, negotiated);
-        session.publish_export_profile();
+        let exports = if runtime_config_unlock {
+            session
+                .execute_actions(vec![Action::SessionEstablished(Box::new(negotiated))])
+                .await;
+            assert!(
+                session.ipv6_unicast_withheld,
+                "IPv6 unicast must be withheld over IPv4 without local_ipv6_nexthop"
+            );
+            let (_, dummy_rx) = mpsc::channel(1);
+            std::mem::replace(&mut session.outbound_rx, dummy_rx)
+        } else {
+            install_test_negotiated_session(&mut session, negotiated);
+            session.publish_export_profile();
+            Self::register_direct_peer_up(rib_tx, &session, scenario.add_path).await
+        };
+        Self {
+            session,
+            socket,
+            exports,
+            add_path: scenario.add_path,
+        }
+    }
 
+    async fn register_direct_peer_up(
+        rib_tx: &mpsc::Sender<RibUpdate>,
+        session: &PeerSession,
+        add_path: bool,
+    ) -> mpsc::Receiver<OutboundRouteUpdate> {
         let peer = session.rib_peer();
         let session_id = session.session_identity.id;
         rib_tx
@@ -216,23 +251,18 @@ impl Receiver {
                 orr_vantage: None,
                 per_client_best: false,
                 interpret_rfc1997: true,
-                add_path_send_families: if scenario.add_path {
+                add_path_send_families: if add_path {
                     vec![((Afi::Ipv4, Safi::Unicast), 2)]
                 } else {
                     vec![]
                 },
-                add_path_send_max: if scenario.add_path { 2 } else { 0 },
+                add_path_send_max: if add_path { 2 } else { 0 },
                 negotiated_orf_recv: vec![],
                 negotiated_llgr_families: vec![],
             })
             .await
             .unwrap();
-        Self {
-            session,
-            socket,
-            exports,
-            add_path: scenario.add_path,
-        }
+        exports
     }
 
     /// Everything the peer has been sent since the last read, in wire order,
@@ -373,6 +403,13 @@ async fn run(scenario: Scenario, order: Order, two_paths: bool) -> (Vec<String>,
             .unwrap();
     }
     let before = receiver.read(&rib_tx).await;
+    if matches!(scenario.command, Command::Ipv6UnlockRuntimeConfig) {
+        assert_eq!(
+            about(&before, prefix),
+            vec!["end-of-rib Ipv4".to_owned(), "end-of-rib Ipv6".to_owned()],
+            "withheld IPv6 unicast must send only empty EoRs before unlock"
+        );
+    }
     if order == Order::Unread {
         return Box::pin(unread_run(scenario, receiver, rib_tx, actor, before)).await;
     }
@@ -405,7 +442,55 @@ async fn run(scenario: Scenario, order: Order, two_paths: bool) -> (Vec<String>,
     );
 
     let policy = tagging_policy(prefix);
-    let command = match scenario.command {
+    if order == Order::AheadMidBatch {
+        assert_eq!(
+            session.rib_backlog.len(),
+            1,
+            "the fillers' chunk is admitted, the session's path is held"
+        );
+    }
+    run_command_and_admit_held(session, scenario.command, order, &rib_tx, &policy, others).await;
+    assert!(receiver.session.rib_backlog.is_empty());
+    let after = receiver.read(&rib_tx).await;
+    drop(receiver);
+    drop(rib_tx);
+    actor.abort();
+    (before, after)
+}
+
+async fn run_command_and_admit_held(
+    session: &mut PeerSession,
+    command: Command,
+    order: Order,
+    rib_tx: &mpsc::Sender<RibUpdate>,
+    policy: &PolicyChain,
+    others: Option<tokio::sync::OwnedSemaphorePermit>,
+) {
+    let peer = session.rib_peer();
+    let session_id = session.session_identity.id;
+    if matches!(command, Command::Ipv6UnlockRuntimeConfig) {
+        match order {
+            Order::Ahead | Order::AheadMidBatch => {
+                let held = session.rib_backlog.len();
+                unlock_ipv6_via_runtime_config(session).await;
+                assert_eq!(
+                    session.rib_backlog.len(),
+                    held,
+                    "UpdateRuntimeConfig unlock must go ahead of held routes"
+                );
+                drop(others);
+                admit_held(session).await;
+            }
+            Order::Fifo => {
+                drop(others);
+                admit_held(session).await;
+                unlock_ipv6_via_runtime_config(session).await;
+            }
+            Order::Unread => unreachable!("run in `unread_run`"),
+        }
+        return;
+    }
+    let update = match command {
         Command::ExportPolicy => {
             session.export_policy = Some(policy.clone());
             RibUpdate::SetPeerSessionExportPolicy {
@@ -420,37 +505,25 @@ async fn run(scenario: Scenario, order: Order, two_paths: bool) -> (Vec<String>,
             family: (Afi::Ipv6, Safi::Unicast),
             add_path_send_limit: None,
         },
+        Command::Ipv6UnlockRuntimeConfig => unreachable!("handled above"),
     };
-    if order == Order::AheadMidBatch {
-        assert_eq!(
-            session.rib_backlog.len(),
-            1,
-            "the fillers' chunk is admitted, the session's path is held"
-        );
-    }
     match order {
         Order::Ahead | Order::AheadMidBatch => {
             let held = session.rib_backlog.len();
-            session.send_to_rib_ahead_of_held_routes(command).unwrap();
+            session.send_to_rib_ahead_of_held_routes(update).unwrap();
             assert_eq!(session.rib_backlog.len(), held, "the command went ahead");
-            apply_after_ack(scenario.command, &rib_tx, peer, &policy).await;
+            apply_after_ack(command, rib_tx, peer, policy).await;
             drop(others);
             admit_held(session).await;
         }
         Order::Fifo => {
-            session.send_to_rib(command).unwrap();
+            session.send_to_rib(update).unwrap();
             drop(others);
             admit_held(session).await;
-            apply_after_ack(scenario.command, &rib_tx, peer, &policy).await;
+            apply_after_ack(command, rib_tx, peer, policy).await;
         }
         Order::Unread => unreachable!("run in `unread_run`"),
     }
-    assert!(receiver.session.rib_backlog.is_empty());
-    let after = receiver.read(&rib_tx).await;
-    drop(receiver);
-    drop(rib_tx);
-    actor.abort();
-    (before, after)
 }
 
 /// Share `fleet` and take the epoch's free small envelopes, so a split
@@ -562,28 +635,37 @@ async fn unread_run(
     assert!(!session.read_buf.buf.is_empty(), "the UPDATE stays unread");
 
     let policy = tagging_policy(prefix);
-    let command = match scenario.command {
-        Command::ExportPolicy => {
-            session.export_policy = Some(policy.clone());
-            RibUpdate::SetPeerSessionExportPolicy {
+    if matches!(scenario.command, Command::Ipv6UnlockRuntimeConfig) {
+        unlock_ipv6_via_runtime_config(session).await;
+        assert!(
+            session.rib_backlog.is_empty(),
+            "nothing held: admitted at once"
+        );
+    } else {
+        let command = match scenario.command {
+            Command::ExportPolicy => {
+                session.export_policy = Some(policy.clone());
+                RibUpdate::SetPeerSessionExportPolicy {
+                    peer,
+                    session_id,
+                    export_policy: Some(policy.clone()),
+                }
+            }
+            Command::Ipv6Unlock => RibUpdate::PeerFamilySendable {
                 peer,
                 session_id,
-                export_policy: Some(policy.clone()),
-            }
-        }
-        Command::Ipv6Unlock => RibUpdate::PeerFamilySendable {
-            peer,
-            session_id,
-            family: (Afi::Ipv6, Safi::Unicast),
-            add_path_send_limit: None,
-        },
-    };
-    session.send_to_rib(command).unwrap();
-    assert!(
-        session.rib_backlog.is_empty(),
-        "nothing held: admitted at once"
-    );
-    apply_after_ack(scenario.command, &rib_tx, peer, &policy).await;
+                family: (Afi::Ipv6, Safi::Unicast),
+                add_path_send_limit: None,
+            },
+            Command::Ipv6UnlockRuntimeConfig => unreachable!("handled above"),
+        };
+        session.send_to_rib(command).unwrap();
+        assert!(
+            session.rib_backlog.is_empty(),
+            "nothing held: admitted at once"
+        );
+        apply_after_ack(scenario.command, &rib_tx, peer, &policy).await;
+    }
     // The RIB finishes the session's earlier routes: the gate reopens and
     // the UPDATE is read.
     drop(spent);
@@ -594,6 +676,51 @@ async fn unread_run(
     drop(rib_tx);
     actor.abort();
     (before, after)
+}
+
+/// Send a real `PeerCommand::UpdateRuntimeConfig` that supplies
+/// `local_ipv6_nexthop`, unlocking the session's withheld IPv6 unicast family.
+async fn unlock_ipv6_via_runtime_config(session: &mut PeerSession) {
+    assert!(
+        session.ipv6_unicast_withheld,
+        "IPv6 unicast must start withheld"
+    );
+    let nh: Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let config = &session.config;
+    let update = crate::handle::PeerRuntimeConfigUpdate {
+        max_prefixes: config.max_prefixes,
+        max_prefixes_ipv4: config.max_prefixes_ipv4,
+        max_prefixes_ipv6: config.max_prefixes_ipv6,
+        max_prefixes_received_ipv4: config.max_prefixes_received_ipv4,
+        max_prefixes_received_ipv6: config.max_prefixes_received_ipv6,
+        max_prefixes_family: config.max_prefixes_family,
+        max_prefix_action: config.max_prefix_action,
+        max_prefix_warning_percent: config.max_prefix_warning_percent,
+        gr_stale_routes_time: config.gr_stale_routes_time,
+        gr_peer_restart_time_max: config.gr_peer_restart_time_max,
+        local_ipv6_nexthop: Some(nh),
+        remove_private_as: config.remove_private_as,
+    };
+    let (reply, done) = oneshot::channel();
+    assert_eq!(
+        session
+            .handle_command(PeerCommand::UpdateRuntimeConfig {
+                refusable: true,
+                config: Box::new(update),
+                reply,
+            })
+            .await,
+        ControlFlow::Continue(())
+    );
+    assert!(
+        done.await.unwrap().unwrap(),
+        "UpdateRuntimeConfig must report ipv6_unlock_only = true"
+    );
+    assert!(
+        !session.ipv6_unicast_withheld,
+        "IPv6 unicast must be unlocked after UpdateRuntimeConfig"
+    );
+    assert_eq!(session.config.local_ipv6_nexthop, Some(nh));
 }
 
 /// The fleet returned rows: the held head takes them and the backlog is
@@ -847,6 +974,48 @@ async fn ipv6_unlock_ahead_of_a_held_worse_path_matches_fifo() {
     Box::pin(compare(
         Scenario {
             command: Command::Ipv6Unlock,
+            held_is_best: false,
+            add_path: false,
+        },
+        Expected {
+            ahead: table.clone(),
+            fifo: table.clone(),
+            unread: table,
+        },
+    ))
+    .await;
+}
+
+/// Real `UpdateRuntimeConfig` unlocking a session whose negotiated IPv6 unicast
+/// started withheld (no `local_ipv6_nexthop`) pins the exact same observable
+/// sequence (including End-of-RIB) and final Adj-RIB-Out rows as the direct
+/// `PeerFamilySendable` case, across both better and worse held paths.
+#[tokio::test]
+async fn ipv6_unlock_via_update_runtime_config_matches_direct_sequence() {
+    let p = contested(Command::Ipv6UnlockRuntimeConfig);
+    let transient = vec![
+        announce(p, 0, &VIA_B, false),
+        "end-of-rib Ipv6".to_owned(),
+        withdraw(p, 0),
+    ];
+    Box::pin(compare(
+        Scenario {
+            command: Command::Ipv6UnlockRuntimeConfig,
+            held_is_best: true,
+            add_path: false,
+        },
+        Expected {
+            ahead: transient.clone(),
+            fifo: vec!["end-of-rib Ipv6".to_owned()],
+            unread: transient,
+        },
+    ))
+    .await;
+
+    let table = vec![announce(p, 0, &VIA_B, false), "end-of-rib Ipv6".to_owned()];
+    Box::pin(compare(
+        Scenario {
+            command: Command::Ipv6UnlockRuntimeConfig,
             held_is_best: false,
             add_path: false,
         },
