@@ -249,7 +249,6 @@ def run_scope(
     last_sample = None
     owned = {}
     terminated_by_signal = False
-    previous_sigterm = signal.getsignal(signal.SIGTERM)
 
     def _on_sigterm(_signum, _frame):
         nonlocal terminated_by_signal
@@ -374,7 +373,6 @@ def run_scope(
     except (InvalidReceipt, ReceiptFailure, recovery_memory.InvalidReceipt, OSError, ValueError) as err:
         record["error"] = str(err)
     finally:
-        signal.signal(signal.SIGTERM, previous_sigterm)
         if child is not None:
             if child.poll() is None:
                 try:
@@ -383,6 +381,10 @@ def run_scope(
                     child.kill()
                     child.wait()
             record["exit"] = child.returncode
+        # This one-shot CLI owns SIGTERM until process exit. Forward it through
+        # the last wait, then ignore delayed OOMPolicy=stop signals even during
+        # interpreter shutdown, when Python resets callable signal handlers.
+        signal.signal(signal.SIGTERM, signal.SIG_IGN)
         if scope is not None and owned:
             try:
                 if last_sample is None or last_sample.get("phase") != "after":

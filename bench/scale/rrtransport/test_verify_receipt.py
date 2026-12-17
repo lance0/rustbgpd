@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import pathlib
+import signal
 import subprocess
 import sys
 import tempfile
@@ -892,6 +893,62 @@ class VerifyReceiptV3Tests(unittest.TestCase):
         )
         self.assertEqual(action, "reject")
         self.assertIn("lacked readable numeric VmRSS", reason)
+
+    @unittest.skipUnless(has_fenced_user_scope(), "fenced systemd user scope unavailable")
+    def test_scope_sigterm_through_settlement_and_exit(self) -> None:
+        # The workload asks its supervisor to terminate it. Then deliver a second
+        # SIGTERM at an exact boundary, without depending on systemd's OOM timing.
+        supervisor = """
+import atexit, os, signal, sys
+import verify_receipt as verifier
+
+point = sys.argv.pop(1)
+snapshot = verifier.read_scope_memory
+
+def deliver():
+    print(point, flush=True)
+    os.kill(os.getpid(), signal.SIGTERM)
+
+def before_final_snapshot(scope):
+    verifier.read_scope_memory = final_snapshot
+    return snapshot(scope)
+
+def final_snapshot(scope):
+    deliver()
+    return snapshot(scope)
+
+if point == "snapshot":
+    verifier.read_scope_memory = before_final_snapshot
+else:
+    atexit.register(deliver)
+sys.exit(verifier._main(sys.argv))
+"""
+        workload = "import os, signal; os.kill(os.getppid(), signal.SIGTERM); signal.pause()"
+        for point in ("snapshot", "exit"):
+            with self.subTest(point=point):
+                receipt = self._case(point)
+                unit = f"rrtransport-rr1000-{uuid.uuid4().hex[:12]}.scope"
+                proc = subprocess.run(
+                    [
+                        "systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}",
+                        "-p", "MemoryMax=128M", "-p", "MemorySwapMax=0", "--",
+                        sys.executable, "-c", supervisor, point, "--run-scope",
+                        str(receipt), unit, sys.executable, "--timeout-secs", "5",
+                        "--", "-c", workload,
+                    ],
+                    cwd=HERE,
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                self.assertEqual(proc.stdout.strip(), point, proc.stderr)
+                self.assertEqual(proc.returncode, 0, proc.stderr)
+                record = json.loads((receipt / "scope.json").read_text())
+                self.assertEqual(record["exit"], -signal.SIGTERM)
+                self.assertFalse(record["timeout"])
+                self.assertIsNone(record["error"])
+                self.assertGreater(record["memory_after"]["memory.peak"], 0)
 
     @unittest.skipUnless(has_fenced_user_scope(), "fenced systemd user scope unavailable")
     def test_live_controlled_allocation_unclipped_breach_and_oom_fail(self) -> None:
