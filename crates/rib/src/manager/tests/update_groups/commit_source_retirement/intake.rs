@@ -354,6 +354,25 @@ async fn session_events_follow_every_retained_prepare_and_shutdown_keeps_the_fif
             matches!(manager.first_group_primary_intake(&refresh), Intake::Apply),
             idx == 2
         );
+        for event in [
+            RibUpdate::EndOfRib {
+                peer,
+                session_id: 0,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            RibUpdate::PeerDown {
+                peer,
+                session_id: 0,
+            },
+        ] {
+            let intake = manager.first_group_primary_intake(&event);
+            if idx < 2 {
+                assert!(matches!(intake, Intake::Hold));
+            } else {
+                assert!(matches!(intake, Intake::Apply));
+            }
+        }
         let event = RibUpdate::PeerSlowState {
             peer,
             session_id: 0,
