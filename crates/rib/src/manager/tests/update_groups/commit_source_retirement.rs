@@ -414,6 +414,97 @@ fn cohort(
     (update, response)
 }
 
+/// A source batch terminal isn't a release. In particular a handoff can
+/// complete the clean command without installing anything on the wire.
+#[tokio::test(start_paused = true)]
+async fn source_trace_distinguishes_handoff_refusal_and_authoritative_residuals() {
+    use crate::manager::tests::CaptureSubscriber;
+    use crate::update::ExportPolicyCohortOutcome;
+
+    let next = one_prefix_chain(0xFDE8_2102);
+    for expected in ["deferred", "untracked", "failed", "handoff"] {
+        let (mut manager, peers, mut receivers) = rs_fixture(3, 8);
+        let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let _subscriber = CaptureSubscriber {
+            level: tracing::Level::INFO,
+            events: Arc::clone(&events),
+        }
+        .scoped();
+        let batch = match expected {
+            "deferred" | "untracked" => {
+                let mut replacements = batch_replacements(&peers[..1], &next);
+                // One source splitting between destinations needs per-peer
+                // work. A duplicate target instead selects serial fallback.
+                let second = usize::from(expected == "deferred");
+                replacements.extend(batch_replacements(
+                    &peers[second..=second],
+                    &one_prefix_chain(0xFDE8_2103),
+                ));
+                let (reply, mut response) = oneshot::channel();
+                manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                });
+                let mut deferred = response.try_recv().unwrap().unwrap();
+                if expected == "deferred" {
+                    deferred.sort_unstable();
+                    assert_eq!(deferred, peers[..2]);
+                } else {
+                    assert_eq!(deferred, Vec::<PeerId>::new());
+                }
+                manager.metrics.rib_policy_batch()
+            }
+            "failed" => {
+                // Fault injection: a second dispatch while a transition owns the fence.
+                let (first, _pending) = cohort(&peers, &next);
+                manager.handle_update(first);
+                assert!(manager.pending_clean_policy_transition.is_some());
+                let (second, mut response) = cohort(&peers, &next);
+                manager.handle_update(second);
+                assert!(response.try_recv().unwrap().is_err());
+                manager.metrics.rib_policy_batch()
+            }
+            "handoff" => {
+                let (first, response) = cohort(&peers, &next);
+                manager.handle_update(first);
+                let batch = manager.metrics.rib_policy_batch();
+                tokio::time::advance(crate::manager::MAX_PRECOMMIT_POLICY_TRANSITION_OWNERSHIP)
+                    .await;
+                let (tx, rx) = mpsc::channel(1);
+                manager.rx = rx;
+                let outcome = async {
+                    let answer = response.await.unwrap().unwrap();
+                    drop(tx);
+                    answer
+                };
+                let (_, answer) = tokio::join!(Box::pin(manager.run_actor()), outcome);
+                assert_eq!(
+                    answer,
+                    ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+                );
+                assert!(receivers.iter_mut().all(|rx| rx.try_recv().is_err()));
+                batch
+            }
+            _ => unreachable!(),
+        };
+        let events = events.lock().unwrap();
+        let mut rows = events.iter().map(|event| &event.0).filter(|fields| {
+            fields
+                .get("message")
+                .is_some_and(|msg| msg.starts_with("policy source "))
+        });
+        let only = rows.next().expect("missing source terminal");
+        assert_eq!(only["message"], "policy source batch complete");
+        assert_eq!(only["batch_id"], batch.to_string());
+        assert_eq!(only["groups"], "0");
+        assert_eq!(only["outcome"], expected);
+        assert!(
+            rows.next().is_none(),
+            "{expected} reported a source release"
+        );
+    }
+}
+
 #[tokio::test]
 async fn clean_policy_source_trace_links_fenced_commit_to_the_original_release() {
     use crate::manager::tests::CaptureSubscriber;
