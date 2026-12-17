@@ -19,9 +19,14 @@ Each cell (one mode at the campaign's shape) is PASS, FAIL or INVALID:
   binaries are not as scheduled, or the two arms ran identical binaries.
 - FAIL when the candidate mean UPDATE-to-Loc-RIB delay exceeds 0.50 of the
   parent mean in ABBA or in confirmation.
-- FAIL when end-to-end convergence or cgroup peak exceeds max(1.02, A/A + 0.01)
-  in both ABBA and confirmation. Ratios are candidate mean over parent mean
-  within one stage, over every run and repetition.
+- FAIL when end-to-end convergence exceeds max(1.02, A/A + 0.01) in both ABBA
+  and confirmation (directional timing ratio: candidate mean over parent mean,
+  with the second parent leg over the first in A/A).
+- FAIL when cgroup peak exceeds max(1.02, larger A/A mean / smaller A/A mean +
+  0.01) in both ABBA and confirmation. The direction-independent A/A spread
+  applies to relative peak and settled memory checks only; timing remains
+  directional. Ratios are candidate mean over parent mean within one stage,
+  over every run and repetition.
 The opt-in GR expiry cell reports timing and memory ratios without grading
 them. Its gates are exact withdrawals and UPDATE delivery, valid clocks, and
 zero swap; neither arm is required to apply the UPDATE before the last withdrawal.
@@ -49,8 +54,64 @@ WORK_BAR = 256
 FLOOR, MARGIN = 1.02, 0.01
 COSTS = {
     "convergence": lambda trial: uint(trial["observation"]["convergence_ns"], "convergence"),
-    "cgroup_peak": lambda trial: uint(trial["cgroup_peak_bytes"], "cgroup peak"),
+    "cgroup_peak": lambda trial: positive_bytes(trial.get("cgroup_peak_bytes"), "cgroup peak"),
 }
+
+
+def positive_bytes(value, name):
+    """A required positive integer byte reading."""
+    amount = uint(value, name)
+    require(amount > 0, f"{name} must be positive")
+    return amount
+
+
+def relative_memory_limit(first_values, second_values, name="memory"):
+    """Direction-independent A/A spread and limit for peak or settled memory.
+
+    Returns `(aa_ratio, aa_spread, threshold)` where `aa_ratio` is the signed
+    `second_mean / first_mean`, `aa_spread` is `larger_mean / smaller_mean`,
+    and `threshold` is `max(FLOOR, aa_spread + MARGIN)`.
+    """
+    first = [positive_bytes(value, f"aa first {name}") for value in first_values]
+    second = [positive_bytes(value, f"aa second {name}") for value in second_values]
+    require(bool(first) and bool(second), f"missing aa {name} readings")
+    first_mean = statistics.mean(first)
+    second_mean = statistics.mean(second)
+    smaller, larger = sorted((first_mean, second_mean))
+    spread = larger / smaller
+    return second_mean / first_mean, spread, max(FLOOR, spread + MARGIN)
+
+
+def grade_relative_memory(
+    aa_first,
+    aa_second,
+    abba_parent,
+    abba_candidate,
+    confirmation_parent,
+    confirmation_candidate,
+    *,
+    name="memory",
+):
+    """Grade a relative peak or settled memory reading.
+
+    Fails only when both ABBA and confirmation `candidate mean / parent mean`
+    exceed `max(FLOOR, larger A/A mean / smaller A/A mean + MARGIN)`.
+    """
+    aa, aa_spread, threshold = relative_memory_limit(aa_first, aa_second, name)
+    row = {"aa": aa, "aa_spread": aa_spread}
+    for stage, parent_values, candidate_values in (
+        ("abba", abba_parent, abba_candidate),
+        ("confirmation", confirmation_parent, confirmation_candidate),
+    ):
+        parent = [positive_bytes(value, f"{stage} parent {name}") for value in parent_values]
+        candidate = [
+            positive_bytes(value, f"{stage} candidate {name}") for value in candidate_values
+        ]
+        require(bool(parent) and bool(candidate), f"missing {stage} {name} readings")
+        row[stage] = statistics.mean(candidate) / statistics.mean(parent)
+    row["threshold"] = threshold
+    failed = row["abba"] > threshold and row["confirmation"] > threshold
+    return failed, row
 
 
 def load(root):
@@ -186,15 +247,33 @@ def grade(mode, loaded, shape):
         for stage, value in ratios["delay"].items()
         if value > DELAY_BAR
     ]
-    for name, measure in COSTS.items():
-        row = {stage: ratio(samples, stage, measure) for stage in STAGES}
-        row["threshold"] = max(FLOOR, row["aa"] + MARGIN)
-        ratios[name] = row
-        if row["abba"] > row["threshold"] and row["confirmation"] > row["threshold"]:
-            failures.append(
-                f"{name} ABBA {row['abba']:.3f} and confirmation {row['confirmation']:.3f}"
-                f" > {row['threshold']:.3f}"
-            )
+    convergence = {stage: ratio(samples, stage, COSTS["convergence"]) for stage in STAGES}
+    convergence["threshold"] = max(FLOOR, convergence["aa"] + MARGIN)
+    ratios["convergence"] = convergence
+    if (
+        convergence["abba"] > convergence["threshold"]
+        and convergence["confirmation"] > convergence["threshold"]
+    ):
+        failures.append(
+            f"convergence ABBA {convergence['abba']:.3f} and confirmation"
+            f" {convergence['confirmation']:.3f} > {convergence['threshold']:.3f}"
+        )
+
+    peak_failed, peak = grade_relative_memory(
+        [trial.get("cgroup_peak_bytes") for trial in samples[("aa", "parent")]],
+        [trial.get("cgroup_peak_bytes") for trial in samples[("aa", "candidate")]],
+        [trial.get("cgroup_peak_bytes") for trial in samples[("abba", "parent")]],
+        [trial.get("cgroup_peak_bytes") for trial in samples[("abba", "candidate")]],
+        [trial.get("cgroup_peak_bytes") for trial in samples[("confirmation", "parent")]],
+        [trial.get("cgroup_peak_bytes") for trial in samples[("confirmation", "candidate")]],
+        name="cgroup peak",
+    )
+    ratios["cgroup_peak"] = peak
+    if peak_failed:
+        failures.append(
+            f"cgroup_peak ABBA {peak['abba']:.3f} and confirmation {peak['confirmation']:.3f}"
+            f" > {peak['threshold']:.3f}"
+        )
     if failures:
         return "FAIL", "; ".join(failures), ratios
     delay = ratios["delay"]

@@ -144,6 +144,209 @@ class SummaryTests(unittest.TestCase):
         self.assertAlmostEqual(peak["threshold"], 1.06)
         self.assertEqual(cells["standard/grouped-unicast"]["verdict"], "PASS")
 
+    def test_memory_limit_is_symmetric_when_aa_legs_are_swapped(self):
+        # Warm-restore peak ratio from #4022: second parent at 93.86% of first.
+        high, low = 10_000_000, 9_386_000
+        expected_spread = high / low
+        expected_threshold = expected_spread + summary.MARGIN
+
+        results = {}
+        for label, first_peak, second_peak in (
+            ("second_lower", high, low),
+            ("second_higher", low, high),
+        ):
+            self.reset()
+
+            def edit(stage, index, arm, receipt, first=first_peak, second=second_peak):
+                if stage == "aa":
+                    receipt["trials"][0] = trial(
+                        MODES[0], arm, peak=first if index == 1 else second
+                    )
+                elif stage != "aa":
+                    # Candidate at +6% over parent: above 1.02 floor, inside symmetric ~1.0754.
+                    receipt["trials"][0] = trial(
+                        MODES[0], arm, peak=10_600_000 if arm == "candidate" else 10_000_000
+                    )
+
+            cells = self.campaign(edit)
+            cell = cells["standard/grouped-unicast"]
+            self.assertEqual(cell["verdict"], "PASS", label)
+            results[label] = cell["ratios"]["cgroup_peak"]
+
+        self.assertEqual(results["second_lower"]["aa_spread"], expected_spread)
+        self.assertEqual(
+            results["second_lower"]["aa_spread"], results["second_higher"]["aa_spread"]
+        )
+        self.assertEqual(results["second_lower"]["threshold"], expected_threshold)
+        self.assertEqual(
+            results["second_lower"]["threshold"], results["second_higher"]["threshold"]
+        )
+        self.assertAlmostEqual(results["second_lower"]["aa"], low / high)
+        self.assertAlmostEqual(results["second_higher"]["aa"], high / low)
+
+    def test_memory_equal_readings_take_floor_and_regression_beyond_both_limits_fails(self):
+        # Equal A/A readings take the 1.02 floor.
+        cells = self.campaign()
+        peak = cells["standard/grouped-unicast"]["ratios"]["cgroup_peak"]
+        self.assertEqual(peak["aa_spread"], 1.0)
+        self.assertEqual(peak["threshold"], 1.02)
+
+        # Noisy A/A (93.86% -> ~1.0754 limit): regression beyond both 1.02 and spread+0.01
+        # fails only when both ABBA and confirmation exceed the limit.
+        high, low = 10_000_000, 9_386_000
+        for stages, verdict in (
+            (("abba",), "PASS"),
+            (("confirmation",), "PASS"),
+            (("abba", "confirmation"), "FAIL"),
+        ):
+            with self.subTest(stages=stages):
+                self.reset()
+
+                def edit(stage, index, arm, receipt, stages=stages):
+                    if stage == "aa":
+                        receipt["trials"][0] = trial(
+                            MODES[0], arm, peak=high if index == 1 else low
+                        )
+                    elif stage in stages and arm == "candidate":
+                        receipt["trials"][0] = trial(MODES[0], arm, peak=10_800_000)
+                    else:
+                        receipt["trials"][0] = trial(MODES[0], arm, peak=10_000_000)
+
+                cells = self.campaign(edit)
+                cell = cells["standard/grouped-unicast"]
+                self.assertEqual(cell["verdict"], verdict)
+                if verdict == "FAIL":
+                    self.assertIn("cgroup_peak ABBA 1.080 and confirmation 1.080", cell["reason"])
+
+    def test_missing_or_zero_memory_reading_is_invalid(self):
+        for stage, index, label, mutate in (
+            ("aa", 2, "missing_aa_key", lambda t: t.pop("cgroup_peak_bytes")),
+            ("aa", 2, "none_aa_value", lambda t: t.__setitem__("cgroup_peak_bytes", None)),
+            ("aa", 2, "zero_aa_second", lambda t: t.__setitem__("cgroup_peak_bytes", 0)),
+            ("abba", 2, "missing_abba_candidate", lambda t: t.pop("cgroup_peak_bytes")),
+            (
+                "confirmation",
+                1,
+                "zero_confirmation_parent",
+                lambda t: t.__setitem__("cgroup_peak_bytes", 0),
+            ),
+        ):
+            with self.subTest(label=label):
+                self.reset()
+
+                def edit(cur_stage, cur_index, arm, receipt, s=stage, i=index, mutate=mutate):
+                    if cur_stage == s and cur_index == i:
+                        mutate(receipt["trials"][0])
+
+                cells = self.campaign(edit)
+                self.assertEqual(cells["standard/grouped-unicast"]["verdict"], "INVALID")
+                self.assertEqual(cells["standard/private-unicast"]["verdict"], "PASS")
+
+    def test_timing_remains_directional_when_second_aa_leg_is_faster(self):
+        def edit(stage, index, arm, receipt):
+            if stage == "aa":
+                receipt["trials"][0] = trial(
+                    MODES[0], arm, convergence=10_000 if index == 1 else 9_000
+                )
+            elif arm == "candidate":
+                # +5% convergence regression: must still fail under directional 1.02 floor.
+                receipt["trials"][0] = trial(MODES[0], arm, convergence=10_500)
+
+        cells = self.campaign(edit)
+        cell = cells["standard/grouped-unicast"]
+        self.assertEqual(cell["verdict"], "FAIL")
+        self.assertEqual(cell["ratios"]["convergence"]["threshold"], 1.02)
+        self.assertAlmostEqual(cell["ratios"]["convergence"]["aa"], 0.9)
+
+    def test_relative_memory_helper_covers_peak_and_settled_memory_cases(self):
+        # Warm-restore settled memory from #4022: second parent mean at 92.23% of first.
+        first_leg = [10_100_000, 9_900_000]  # mean 10_000_000
+        second_leg = [9_300_000, 9_146_000]  # mean 9_223_000
+        high, low = 10_000_000, 9_223_000
+        expected_spread = high / low
+        expected_threshold = expected_spread + summary.MARGIN
+
+        failed_a, row_a = summary.grade_relative_memory(
+            first_leg,
+            second_leg,
+            [10_000_000],
+            [10_800_000],
+            [10_000_000],
+            [10_800_000],
+            name="settled memory",
+        )
+        failed_b, row_b = summary.grade_relative_memory(
+            second_leg,
+            first_leg,
+            [10_000_000],
+            [10_800_000],
+            [10_000_000],
+            [10_800_000],
+            name="settled memory",
+        )
+        self.assertFalse(failed_a)
+        self.assertFalse(failed_b)
+        self.assertEqual(row_a["aa_spread"], expected_spread)
+        self.assertEqual(row_a["aa_spread"], row_b["aa_spread"])
+        self.assertEqual(row_a["threshold"], expected_threshold)
+        self.assertEqual(row_a["threshold"], row_b["threshold"])
+
+        # Candidate regression beyond both the 1.02 floor and ~1.0942 settled limit fails.
+        failed, row = summary.grade_relative_memory(
+            [high],
+            [low],
+            [10_000_000],
+            [11_000_000],
+            [10_000_000],
+            [11_000_000],
+            name="settled memory",
+        )
+        self.assertTrue(failed)
+        self.assertGreater(row["abba"], row["threshold"])
+        self.assertGreater(row["confirmation"], row["threshold"])
+
+        # Equal readings take the 1.02 floor.
+        failed_eq, row_eq = summary.grade_relative_memory(
+            [10_000_000],
+            [10_000_000],
+            [10_000_000],
+            [10_200_000],
+            [10_000_000],
+            [10_200_000],
+            name="settled memory",
+        )
+        self.assertFalse(failed_eq)
+        self.assertEqual(row_eq["aa_spread"], 1.0)
+        self.assertEqual(row_eq["threshold"], 1.02)
+
+        # Missing, empty, zero, negative, float, or boolean readings raise InvalidReceipt.
+        for bad in ([], [None], [0], [-1], [1.5], [True]):
+            with self.subTest(bad=bad):
+                with self.assertRaises(summary.InvalidReceipt):
+                    summary.grade_relative_memory(
+                        [10_000_000],
+                        bad,
+                        [10_000_000],
+                        [10_000_000],
+                        [10_000_000],
+                        [10_000_000],
+                        name="settled memory",
+                    )
+
+    def test_absolute_safeguards_still_fail_inside_symmetric_memory_limit(self):
+        def edit(stage, index, arm, receipt):
+            if stage == "aa":
+                receipt["trials"][0] = trial(
+                    MODES[0], arm, peak=10_000_000 if index == 1 else 9_000_000
+                )
+            elif stage == "abba" and arm == "candidate" and index == 2:
+                receipt["trials"][0] = trial(MODES[0], arm, peak=10_000_000)
+                receipt["trials"][0]["swap_peak_bytes"] = 4096
+
+        cells = self.campaign(edit)
+        self.assertEqual(cells["standard/grouped-unicast"]["verdict"], "FAIL")
+        self.assertIn("swap used", cells["standard/grouped-unicast"]["reason"])
+
     def test_plausible_broken_candidate_fails_its_hard_checks(self):
         breaks = {
             "work": lambda row, t: row.update(max_withdrawals_per_poll=257),

@@ -513,12 +513,17 @@ python3 bench/scale/source_departure_summary.py "$results"
 
 Each mode gets PASS, FAIL or INVALID with a one-line reason, and `summary.json`
 keeps the ratios. A cell FAILs when the candidate mean UPDATE-to-Loc-RIB delay
-exceeds half the parent's in ABBA or in confirmation. Convergence and cgroup
-peak FAIL only when ABBA and confirmation both exceed max(1.02, A/A + 0.01).
-Means span every run and repetition in a stage. Any failed trial, swap use, wrong
-application order, inexact inventory or a candidate poll publishing more than
-256 rows is a FAIL. A skipped or invalid trial, a missing mode, a misordered
-schedule or identical arm binaries make the cell or campaign INVALID.
+exceeds half the parent's in ABBA or in confirmation. Convergence FAILs only
+when ABBA and confirmation both exceed `max(1.02, A/A + 0.01)` (directional
+timing ratio: second parent mean over first parent mean). Cgroup peak FAILs
+only when ABBA and confirmation both exceed
+`max(1.02, larger A/A mean / smaller A/A mean + 0.01)` (direction-independent
+A/A spread; `summary.json` records both the signed `aa` ratio and the
+symmetric `aa_spread`). Means span every run and repetition in a stage. Any
+failed trial, swap use, wrong application order, inexact inventory or a
+candidate poll publishing more than 256 rows is a FAIL. A skipped or invalid
+trial, a missing mode, a missing or zero memory reading, a misordered schedule
+or identical arm binaries make the cell or campaign INVALID.
 
 For `gr-expiry`, `PASS` means the wire inventory and clocks are valid and no
 swap was used. Performance is report-only. Per-trial clocks are nanoseconds:
