@@ -298,7 +298,12 @@ async fn a_refresh_deferred_behind_the_joiners_replay() {
         }
         let (back, turn) = commit(&mut manager, &mut reply);
         assert_eq!(turn, [0, 0]);
-        assert_eq!(back.is_empty(), answered == "before commit");
+        let deferred = if answered == "before commit" {
+            vec![]
+        } else {
+            vec![j]
+        };
+        assert_eq!(back, deferred);
         apply_back(&mut manager, &mut feeds, &back, &case.table.policies[1]).await;
         assert!(!manager.pending_refresh.contains_key(&j), "{answered}");
         for f in &feeds {
@@ -517,6 +522,84 @@ async fn completed_join_needs_an_anchor_even_before_the_resync_tick() {
         apply_back(&mut m, &mut feeds, &back, target).await;
         exact(&feeds, &expected(&case, NEW, &[], &[5]), &[j]);
     }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_recovered_writer_was_not_ready_at_acceptance() {
+    let (mut m, mut feeds, case) = setup(1, 1, 1);
+    let (first, j) = (feeds[0].peer, joiner(0));
+    let tx = m.outbound_peers[&first].clone();
+    let full = tx.try_reserve_many(tx.max_capacity()).unwrap();
+    churn_fixture_source(&mut m, vec![], vec![Prefix::V4(row(5))]);
+    drop(full);
+    assert!(m.dirty_peers.contains(&first));
+    let target = &case.table.policies[1];
+    let mut reply = accept(&mut m, &feeds, target);
+    assert!(m.accepted_reload_build());
+    m.advance_first_group_build();
+    m.resync_dirty_peers_bounded();
+    assert!(m.is_initial_member_replay(first));
+    at(&mut feeds, j).held = None;
+    finish_replay(&mut m, &mut feeds, first);
+    finish_replay(&mut m, &mut feeds, j);
+    let (back, _) = commit(&mut m, &mut reply);
+    assert!(back.contains(&j));
+    apply_back(&mut m, &mut feeds, &back, target).await;
+    exact(&feeds, &expected(&case, NEW, &[], &[5]), &[j]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_original_member_must_reserve_the_delta() {
+    for ready in [1, 2] {
+        let (mut m, mut feeds, case) = setup(ready, 1, 1);
+        let (first, j) = (feeds[0].peer, joiner(0));
+        let target = &case.table.policies[1];
+        let mut reply = accept(&mut m, &feeds, target);
+        m.advance_first_group_build();
+        at(&mut feeds, j).held = None;
+        finish_replay(&mut m, &mut feeds, j);
+        let tx = m.outbound_peers[&first].clone();
+        let full = tx.try_reserve_many(tx.max_capacity()).unwrap();
+        let (back, turn) = commit(&mut m, &mut reply);
+        drop(full);
+        assert_eq!(turn, [0, 0]);
+        assert_eq!(back.first(), Some(&first));
+        assert_eq!(back.contains(&j), ready == 1);
+        assert_eq!(at(&mut feeds, j).rx.is_empty(), ready == 1);
+        apply_back(&mut m, &mut feeds, &back, target).await;
+        exact(&feeds, &case.table.wire(NEW, None), &[j]);
+    }
+}
+
+/// Cross the paging threshold during the build. The repaired destination
+/// denies a route the joiner held at End-of-RIB, distinct from the intervening loss.
+#[tokio::test(start_paused = true)]
+async fn crossing_the_threshold_keeps_the_paged_policy_withdrawal() {
+    let mut case = case(1, &[], Quiet);
+    case.table = Table::one_row(10_000);
+    let (mut m, mut feeds) = fleet(&case.table, 1, None);
+    feeds.push(join(&mut m, &case, 0, 1));
+    let j = joiner(0);
+    let target = PolicyChain::new(vec![Policy {
+        entries: vec![deny_statement(row(0))],
+        default_action: PolicyAction::Permit,
+    }]);
+    let mut reply = accept(&mut m, &feeds, &target);
+    assert!(m.accepted_reload_build());
+    m.advance_first_group_build();
+    at(&mut feeds, j).held = None;
+    finish_replay(&mut m, &mut feeds, j);
+    let denied = Prefix::V4(row(0));
+    assert!(at(&mut feeds, j).at_marker.contains_key(&denied));
+    churn_fixture_source(&mut m, vec![], vec![Prefix::V4(row(5))]);
+    feeds.iter_mut().for_each(Feed::read);
+    assert_eq!(m.loc_rib.len(), 9_999);
+    assert_eq!(at(&mut feeds, j).sent[1], 1);
+    assert!(at(&mut feeds, j).wire.contains_key(&denied));
+    assert_eq!(commit(&mut m, &mut reply), (vec![], [0, 0]));
+    settle(&mut m, &mut feeds);
+    exact(&feeds, &expected(&case, OLD, &[], &[0, 5]), &[j]);
+    assert!(feeds.iter().all(|f| f.sent[1] == 2));
 }
 
 /// The only ready member enters a reconcile during the build, after the

@@ -9117,7 +9117,10 @@ impl RibManager {
             u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         let large_table = self.loc_rib.len() >= self.initial_member_replay_min_routes();
-        let defer_retries = large_table && matches!(mode, ResidualMode::DeferChanged);
+        // A withdrawal can cross the threshold between build pages. Keep
+        // the reservation split for the destination we already repaired.
+        let defer_retries = matches!(mode, ResidualMode::DeferChanged)
+            && (large_table || self.reload_destination_ready());
         let mut retry_peers = Vec::new();
         let mut n_shared_members = 0_usize;
         let mut n_destination_groups = 0_usize;
@@ -9917,6 +9920,9 @@ impl RibManager {
                     receipt.emits_degraded += 1;
                 }
             }
+        }
+        if paged_build && handback.is_some() {
+            self.release_unanchored_joins(&mut prepared);
         }
         if let Some((residual, unused)) = handback
             && prepared.len() != members.len()

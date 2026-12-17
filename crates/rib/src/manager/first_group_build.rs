@@ -99,7 +99,14 @@ pub(super) struct AuthoritativeReload {
 struct ReloadSession {
     peer: PeerId,
     registration: Waiter,
-    joining: bool,
+    role: ReloadRole,
+}
+
+#[derive(PartialEq, Eq)]
+enum ReloadRole {
+    Ready,
+    Lagging,
+    Joining,
 }
 
 struct ReloadSource {
@@ -350,7 +357,13 @@ impl RibManager {
                             session_id: *self.outbound_session_ids.get(&peer)?,
                             sender: self.outbound_peers.get(&peer)?.clone(),
                         },
-                        joining: self.is_initial_member_replay(peer),
+                        role: if self.is_initial_member_replay(r.peer) {
+                            ReloadRole::Joining
+                        } else if self.policy_member_lagging(r.peer) {
+                            ReloadRole::Lagging
+                        } else {
+                            ReloadRole::Ready
+                        },
                     })
                 })
                 .collect();
@@ -404,7 +417,7 @@ impl RibManager {
             return false;
         };
         let session = &reload.sessions[i];
-        if session.joining {
+        if session.role == ReloadRole::Joining {
             // Only the paged commit can retire the emptied source in pages.
             // Finishing the replay is not sufficient if OLD is still partial
             // or the session owes a marker, a refresh or individual changes.
@@ -440,7 +453,7 @@ impl RibManager {
             reload
                 .sessions
                 .iter()
-                .any(|s| s.joining && !self.is_initial_member_replay(s.peer))
+                .any(|s| s.role == ReloadRole::Joining && !self.is_initial_member_replay(s.peer))
         });
         same_snapshot(source.vrp.as_ref(), self.vrp_table.as_ref())
             && same_snapshot(source.aspa.as_ref(), self.aspa_table.as_ref())
@@ -450,6 +463,34 @@ impl RibManager {
                     completed_join,
                 )
                 .is_some_and(|(old, new, _)| (old, new) == (source.gid, job.gid))
+    }
+
+    pub(super) fn reload_destination_ready(&self) -> bool {
+        self.authoritative_reload
+            .as_ref()
+            .is_some_and(|reload| reload.destination.is_some())
+    }
+
+    /// A last original mover can still fail the exact-export or writer
+    /// reservation after re-pairing. Drop the joins' unsent permits before
+    /// membership changes; the usual handback then keeps OLD authoritative.
+    pub(super) fn release_unanchored_joins<T>(
+        &self,
+        prepared: &mut std::collections::HashMap<PeerId, T>,
+    ) {
+        let reload = self.authoritative_reload.as_ref().expect("paged commit");
+        for s in &reload.sessions {
+            if s.role == ReloadRole::Ready && prepared.contains_key(&s.peer) {
+                return;
+            }
+            self.replacement_checkpoint(false);
+        }
+        for s in &reload.sessions {
+            self.replacement_checkpoint(false);
+            if s.role == ReloadRole::Joining {
+                prepared.remove(&s.peer);
+            }
+        }
     }
 
     pub(super) fn take_authoritative_destination(&mut self, gid: usize) -> Option<GroupRibOut> {
