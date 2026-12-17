@@ -437,6 +437,7 @@ for seam in \
   "timeout -k 10 1200 \"\$script\" --campaign-inner \"\$output\"" \
   "full_verify \"\$receipt\"" \
   "printf 'pass\\n' >\"\$output/COMPLETED\"" \
+  "run_scoped_rr1000 \"\$receipt\" \"\$run\"" \
   "sample_direct_rss \"\$pid\" \"\$tiny_validated_starttime\" \"\$receipt\"" \
   "resolve_direct_rss \"\$process\" \"\$expected_start\"" \
   "[[ \$direct_rss_action != exited ]] || break"; do

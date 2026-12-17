@@ -69,18 +69,37 @@ copied into each attempt.
 
 Each measured target records direct-PID `VmRSS`/`VmHWM` and jemalloc allocated,
 active, resident, and mapped bytes at established, staged, and wire
-checkpoints. The runner's process-tree target sampler remains separately named
-and reported. Receipts also retain per-peer evidence, logs, the exact source
-commit, workload and host conditions. A `COMPLETED` file containing `pass` is
-written only after all three attempts pass the semantic verifier. Results are
-not comparable to the historical unavailable scratch harness and must not be
-published as an A/B.
+checkpoints, together with stable process identity (`pid`, `start_ticks`,
+`exe_path`, `cgroup_path`), strictly increasing monotonic capture timestamps,
+and archived raw `/proc/self/status` snapshots (`status-{established,staged,wire}.txt`)
+with SHA-256 digests. The runner's process-tree target sampler remains
+separately named and reported. Receipts also retain per-peer evidence, logs,
+the exact source commit, workload and host conditions. A `COMPLETED` file
+containing `pass` is written only after all three attempts pass the semantic
+verifier. Results are not comparable to the historical unavailable scratch
+harness and must not be published as an A/B.
 
-Raw `VmHWM` checkpoints retain Linux's asynchronous `/proc` observations. The
-verifier always requires `VmHWM >= VmRSS`, permits at most a 4 MiB apparent
-high-water regression between checkpoints, and rejects any larger dip. The
-tolerance is 0.2% of the harness's 2 GiB RSS ceiling and matches the existing
-persisted-config receipt convention.
+Prospective schema-3 full runs execute inside a dedicated swap-fenced
+`systemd --user` scope (`MemorySwapMax=0`, `OOMPolicy=continue`, and an
+enforcement `MemoryMax` of 5 GiB set strictly above the provisional 4 GiB
+charged-peak grade ceiling so any exceedance is measured unclipped in
+`memory.peak`). Whole-scope `memory.peak` has a different domain from
+process-only `VmRSS`/`VmHWM`: it charges the scope supervisor, the target
+process, page cache, and kernel allocations (including loopback socket buffers)
+under zero swap (`memory.swap.max == memory.swap.peak == 0`). Periodic
+`ownership.jsonl` captures sample scope membership before launch, during
+execution, and after exit; sampling is explicitly non-exhaustive and does not
+claim continuous observation between polls. Every existing 2 GiB ceiling
+(`direct_pid_vmrss_kib`, `direct_pid_vmhwm_kib`, and
+`process_tree_sampler_max_rss_kib`), pointwise `VmHWM >= VmRSS`, and the
+historical `staged_ms <= 354` / `wire_ms <= 385` limits remain enforced.
+Any cgroup peak ceiling exceedance or `memory.events.{max,oom,oom_kill,oom_group_kill}`
+breach is graded `FAIL` even if the child exits or is OOM-killed before writing
+`phase.json`; missing or broken instrument evidence without a breach is graded
+`INVALID`. Raw `VmHWM` is never clamped: schema-3 receipts separately report
+the original 4,096 KiB cross-checkpoint `VmHWM` dip result (`vmhwm_dip_check`),
+while historical schema-2 receipts keep the immutable 4,096 KiB dip verifier
+path untouched.
 
 A three-attempt full campaign on 2026-08-29 ran at repository commit
 `05a71687ff3f4787eb1eb90a180fa7bd817e36c5`. Its three staged-convergence

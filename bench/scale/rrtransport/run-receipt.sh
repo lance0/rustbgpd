@@ -10,6 +10,8 @@ verifier="$root/bench/scale/rrtransport/verify_receipt.py"
 manifest="$root/bench/scale/rrtransport/Cargo.toml"
 binary="$root/target/scale/rrtransport"
 rss_limit_kib=$((2 * 1024 * 1024))
+cgroup_peak_limit_bytes=$((4 * 1024 * 1024 * 1024))
+cgroup_enforcement_max_bytes=$((5 * 1024 * 1024 * 1024))
 classify_rss() {
   local rss=$1 output=$2
   mkdir -p "$output"
@@ -602,13 +604,14 @@ stop_reap_fixture() {
 }
 
 check_seam() {
-  local script=$1 outer verify_call completion
+  local script=$1 outer verify_call completion scope_run_call
   local direct_rss_call direct_rss_exit direct_rss_resolver host_lock_source
   outer="timeout -k 10 1200 \"\$scr"
   outer+="ipt\" --campaign-inner \"\$output\""
   verify_call="full_ver"
   verify_call+="ify \"\$receipt\""
   completion="printf 'pass\\n' >\"\$output/COMPLETED\""
+  scope_run_call="run_scoped_rr1000 \"\$receipt\" \"\$run\""
   direct_rss_call="sample_direct_rss \"\$pid\" \"\$tiny_validated_starttime\" \"\$receipt\""
   direct_rss_exit="[[ \$direct_rss_action != exited ]] || break"
   direct_rss_resolver='resolve_direct_'
@@ -616,6 +619,7 @@ check_seam() {
   host_lock_source="source \"\$root/tests/soak/host-lock.sh\""
   if ! grep -Fq "$outer" "$script" || ! grep -Fq "$verify_call" "$script" ||
     ! grep -Fq "$completion" "$script" ||
+    ! grep -Fq "$scope_run_call" "$script" ||
     ! grep -Fq "$direct_rss_call" "$script" ||
     ! grep -Fq "$direct_rss_exit" "$script" ||
     ! grep -Fq "$direct_rss_resolver" "$script" ||
@@ -624,6 +628,34 @@ check_seam() {
     echo "runner lacks production verifier/completion/RSS/host-lock seam" >&2
     return 1
   fi
+}
+
+require_fenced_cgroup_scope() {
+  local probe_unit
+  probe_unit="rrtransport-rr1000-probe-$(cat /proc/sys/kernel/random/uuid).scope"
+  # shellcheck disable=SC2016 # Expanded inside the scoped shell, not here.
+  if systemd-run --user --scope --quiet --unit="$probe_unit" \
+    -p MemoryMax=64M -p MemorySwapMax=0 -p OOMPolicy=continue -- \
+    sh -c 'cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
+      test -r "$cg/memory.peak" && test -r "$cg/memory.events" &&
+      test "$(cat "$cg/memory.swap.max")" = 0' >/dev/null 2>&1; then
+    return 0
+  fi
+  echo "INVALID: dedicated systemd user scope with cgroup v2 memory.peak and memory.swap.max=0 is required" >&2
+  return 2
+}
+
+run_scoped_rr1000() {
+  local receipt=$1 _run=$2 unit
+  unit="rrtransport-rr1000-$(cat /proc/sys/kernel/random/uuid).scope"
+  systemd-run --user --scope --quiet --unit="$unit" \
+    -p "MemoryMax=$cgroup_enforcement_max_bytes" \
+    -p MemorySwapMax=0 \
+    -p OOMPolicy=continue -- \
+    python3 "$verifier" --run-scope "$receipt" "$unit" "$binary" \
+      --grade-limit-bytes "$cgroup_peak_limit_bytes" \
+      --enforcement-max-bytes "$cgroup_enforcement_max_bytes" \
+      --timeout-secs 300 -- rr1000 "$receipt"
 }
 
 full_verify() {
@@ -810,6 +842,7 @@ case ${1:-} in
     provenance_require_sha256 "$tiny_binary" "$tiny_binary_sha256" || exit 1
     rm -f "$tiny_ready" "$tiny_go"
     cp "$receipt/phase.json" "$receipt/phase.saved"
+    printf '{"schema":1,"scope_mode":"unavailable_smoke"}\n' >"$receipt/scope.json"
     python3 "$verifier" "$receipt" --write-rss "$max_rss"
     head=$(git -C "$root" rev-parse HEAD)
     printf '{"commit":"%s","governors":["performance"],"load_before":"fixture","load_after":"fixture","pswpin_before":0,"pswpin_after":0,"pswpout_before":0,"pswpout_after":0,"rustc":"fixture","host":"fixture","competitors":[],"rrtransport_binary_sha256":"%s"}\n' \
@@ -841,6 +874,7 @@ available=$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)
 [[ -z $(git -C "$root" status --porcelain) ]] || { echo "tree must be clean" >&2; exit 1; }
 
 head_before=$(git -C "$root" rev-parse HEAD)
+require_fenced_cgroup_scope
 timeout -k 10 300 cargo build --locked --profile scale -p rrtransport
 binary_sha256=$(provenance_sha256_file "$binary") || exit 1
 mkdir -p "$output"; campaign_started=$SECONDS
@@ -860,11 +894,11 @@ for run in 1 2 3; do
   cp "$output/grouped-commit.json" "$receipt/grouped-commit.json"
   printf 'observer\trss_kib\n' >"$receipt/rss.tsv"
   provenance_require_sha256 "$binary" "$binary_sha256" || exit 1
-  launch_supervised "$receipt/harness.log" timeout -k 10 300 "$binary" rr1000 "$receipt"
-  wait_exe "$pid" "$(command -v timeout)"
-  sampler_observation_reader=read_live_sampler_observation
-  sample_supervisor "$binary" "$receipt" "$run" || exit 1
-  python3 "$verifier" "$receipt" --write-rss "$max_rss"
+  run_scoped_rr1000 "$receipt" "$run" || true
+  if [[ -f $receipt/phase.json && -f $receipt/scope.json ]]; then
+    max_rss=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sampler_max_rss_kib"])' "$receipt/scope.json")
+    python3 "$verifier" "$receipt" --write-rss "$max_rss"
+  fi
   provenance_require_sha256 "$binary" "$binary_sha256" || exit 1
   head_after=$(git -C "$root" rev-parse HEAD)
   [[ -z $(git -C "$root" status --porcelain) ]] || { echo "tree dirtied during run" >&2; exit 1; }

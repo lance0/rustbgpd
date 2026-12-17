@@ -1,5 +1,8 @@
 use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::fs;
+use std::path::Path;
+use std::time::Instant;
 
 use anyhow::{ensure, Context, Result};
 use rustbgpd_evpn_load::{PeerError, PeerHandle as StubHandle};
@@ -7,39 +10,144 @@ use rustbgpd_fsm::SessionState;
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_transport::PeerHandle;
 use rustbgpd_wire::{Message, UpdateMessage};
+use sha2::{Digest as _, Sha256};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Debug)]
+pub struct ProcessIdentity {
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub exe_path: String,
+    pub cgroup_path: String,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct CgroupMemoryReading {
+    pub current_bytes: u64,
+    pub peak_bytes: u64,
+}
+
+#[derive(Clone, Debug)]
 pub struct Checkpoint {
+    pub captured_at_mono_ns: u64,
+    pub pid: u32,
+    pub start_ticks: u64,
+    pub raw_status_file: String,
+    pub raw_status_sha256: String,
     pub direct_pid_vmrss_kib: u64,
     pub direct_pid_vmhwm_kib: u64,
+    pub cgroup_scope_memory_current_bytes: Option<u64>,
+    pub cgroup_scope_memory_peak_bytes: Option<u64>,
     pub jemalloc_allocated_bytes: u64,
     pub jemalloc_active_bytes: u64,
     pub jemalloc_resident_bytes: u64,
     pub jemalloc_mapped_bytes: u64,
 }
 
-pub fn checkpoint(metrics: &BgpMetrics) -> Result<Checkpoint> {
+pub fn proc_pid_and_start_ticks() -> Result<(u32, u64)> {
+    let stat = fs::read_to_string("/proc/self/stat")?;
+    parse_stat_pid_and_start_ticks(&stat)
+}
+
+fn parse_stat_pid_and_start_ticks(stat: &str) -> Result<(u32, u64)> {
+    let (head, tail) = stat
+        .rsplit_once(')')
+        .context("malformed /proc/self/stat missing comm terminator")?;
+    let pid = head
+        .split_whitespace()
+        .next()
+        .context("missing pid in /proc/self/stat")?
+        .parse::<u32>()
+        .context("invalid pid in /proc/self/stat")?;
+    let start_ticks = tail
+        .split_whitespace()
+        .nth(19)
+        .context("missing starttime in /proc/self/stat")?
+        .parse::<u64>()
+        .context("invalid starttime in /proc/self/stat")?;
+    ensure!(start_ticks > 0, "process start_ticks must be positive");
+    Ok((pid, start_ticks))
+}
+
+pub fn process_identity() -> Result<ProcessIdentity> {
+    let (pid, start_ticks) = proc_pid_and_start_ticks()?;
+    let exe_path = fs::read_link("/proc/self/exe")?
+        .to_string_lossy()
+        .into_owned();
+    let cgroup_raw = fs::read_to_string("/proc/self/cgroup")?;
+    let cgroup_path = cgroup_raw
+        .lines()
+        .find_map(|line| line.strip_prefix("0::"))
+        .context("missing unified v2 cgroup entry in /proc/self/cgroup")?
+        .to_owned();
+    Ok(ProcessIdentity {
+        pid,
+        start_ticks,
+        exe_path,
+        cgroup_path,
+    })
+}
+
+pub fn cgroup_memory_reading(cgroup_path: &str) -> Result<Option<CgroupMemoryReading>> {
+    if !cgroup_path.ends_with(".scope") {
+        return Ok(None);
+    }
+    let dir = Path::new("/sys/fs/cgroup").join(cgroup_path.trim_start_matches('/'));
+    let current_path = dir.join("memory.current");
+    let peak_path = dir.join("memory.peak");
+    if !current_path.is_file() || !peak_path.is_file() {
+        return Ok(None);
+    }
+    let current_bytes = fs::read_to_string(&current_path)?
+        .trim()
+        .parse::<u64>()
+        .context("invalid cgroup memory.current")?;
+    let peak_bytes = fs::read_to_string(&peak_path)?
+        .trim()
+        .parse::<u64>()
+        .context("invalid cgroup memory.peak")?;
+    Ok(Some(CgroupMemoryReading {
+        current_bytes,
+        peak_bytes,
+    }))
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for byte in digest {
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+pub fn checkpoint(
+    metrics: &BgpMetrics,
+    output: &Path,
+    name: &str,
+    started: Instant,
+    cgroup_path: &str,
+) -> Result<Checkpoint> {
     let gathered = metrics.registry().gather();
-    let integer_gauge = |name: &str| -> Result<u64> {
+    let integer_gauge = |metric_name: &str| -> Result<u64> {
         let family = gathered
             .iter()
-            .find(|family| family.name() == name)
-            .with_context(|| format!("missing allocator metric {name}"))?;
+            .find(|family| family.name() == metric_name)
+            .with_context(|| format!("missing allocator metric {metric_name}"))?;
         ensure!(
             family.get_metric().len() == 1,
-            "allocator metric {name} has unexpected cardinality"
+            "allocator metric {metric_name} has unexpected cardinality"
         );
         let value = family.get_metric()[0].get_gauge().get_value();
         ensure!(
             value.is_finite() && value > 0.0 && value.fract() == 0.0,
-            "allocator metric {name} is not a positive integer"
+            "allocator metric {metric_name} is not a positive integer"
         );
         value
             .to_string()
             .parse()
-            .with_context(|| format!("allocator metric {name} is outside u64"))
+            .with_context(|| format!("allocator metric {metric_name} is outside u64"))
     };
     let allocated = integer_gauge("jemalloc_allocated_bytes")?;
     let active = integer_gauge("jemalloc_active_bytes")?;
@@ -47,10 +155,26 @@ pub fn checkpoint(metrics: &BgpMetrics) -> Result<Checkpoint> {
         allocated <= active,
         "jemalloc allocated bytes exceed active bytes"
     );
-    let (vmrss, vmhwm) = rss_kib()?;
+    let captured_at_mono_ns = u64::try_from(started.elapsed().as_nanos())
+        .context("monotonic capture timestamp exceeds u64")?
+        .max(1);
+    let (pid, start_ticks) = proc_pid_and_start_ticks()?;
+    let raw_status = fs::read_to_string("/proc/self/status")?;
+    let (vmrss, vmhwm) = parse_status_kib(&raw_status)?;
+    let raw_status_file = format!("status-{name}.txt");
+    fs::write(output.join(&raw_status_file), raw_status.as_bytes())?;
+    let raw_status_sha256 = sha256_hex(raw_status.as_bytes());
+    let cgroup = cgroup_memory_reading(cgroup_path)?;
     Ok(Checkpoint {
+        captured_at_mono_ns,
+        pid,
+        start_ticks,
+        raw_status_file,
+        raw_status_sha256,
         direct_pid_vmrss_kib: vmrss,
         direct_pid_vmhwm_kib: vmhwm,
+        cgroup_scope_memory_current_bytes: cgroup.map(|reading| reading.current_bytes),
+        cgroup_scope_memory_peak_bytes: cgroup.map(|reading| reading.peak_bytes),
         jemalloc_allocated_bytes: allocated,
         jemalloc_active_bytes: active,
         jemalloc_resident_bytes: integer_gauge("jemalloc_resident_bytes")?,
@@ -105,8 +229,7 @@ pub async fn start_after_keepalives(
     Ok(tokio::time::timeout_at(deadline, start).await??)
 }
 
-pub fn rss_kib() -> Result<(u64, u64)> {
-    let status = fs::read_to_string("/proc/self/status")?;
+pub fn parse_status_kib(status: &str) -> Result<(u64, u64)> {
     let field = |name: &str| -> Result<u64> {
         status
             .lines()
@@ -117,6 +240,11 @@ pub fn rss_kib() -> Result<(u64, u64)> {
             .context("invalid process RSS field")
     };
     Ok((field("VmRSS:")?, field("VmHWM:")?))
+}
+
+pub fn rss_kib() -> Result<(u64, u64)> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    parse_status_kib(&status)
 }
 
 pub async fn assert_established(
@@ -624,5 +752,23 @@ mod tests {
             observers.iter().all(tokio::task::AbortHandle::is_finished),
             "a completed handshake lost its reader/writer tasks"
         );
+    }
+
+    #[test]
+    fn parse_stat_handles_parentheses_in_comm() {
+        let stat = "4242 (rr (test)) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 987654 20";
+        assert_eq!(
+            parse_stat_pid_and_start_ticks(stat).unwrap(),
+            (4242, 987654)
+        );
+    }
+
+    #[test]
+    fn process_identity_reads_live_self_metadata() {
+        let id = process_identity().unwrap();
+        assert_eq!(id.pid, std::process::id());
+        assert!(id.start_ticks > 0);
+        assert!(!id.exe_path.is_empty());
+        assert!(id.cgroup_path.starts_with('/'));
     }
 }

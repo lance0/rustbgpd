@@ -528,6 +528,26 @@ class ExtractorFailsClosed(unittest.TestCase):
         self.assertIn("- `wire_vmrss`: KiB; the RR1000 target process's own VmRSS (direct PID", report)
         self.assertIn("- `wire_vmhwm`: KiB; the RR1000 target process's own VmHWM (direct PID", report)
 
+    def test_report_keeps_v3_wire_cg_peak_distinct_from_wire_vmhwm(self):
+        leg = self.tmp / "rr1000-ctrl-c1"
+        shutil.copytree(V0720 / "rr1000" / "rr1000-ctrl-c1", leg)
+        run1 = leg / "run-1"
+        phase = json.loads((run1 / "phase.json").read_text())
+        phase["schema"] = 3
+        (run1 / "phase.json").write_text(json.dumps(phase))
+        (run1 / "scope.json").write_text(json.dumps({
+            "schema": 1,
+            "scope_mode": "fenced_cgroup_v2",
+            "memory_after": {"memory.peak": 524288000, "memory.swap.max": 0, "memory.swap.peak": 0},
+        }))
+        rows, _, _ = summarize.extract(self.tmp)
+        self.assertIn(["rr1000", "ctrl", "c1r1", "wire_cg_peak", "", 512000, "KiB"], rows)
+        self.assertEqual(self.run_main(), 0)
+        report = (self.tmp / "out" / "report.md").read_text()
+        self.assertIn("| rr1000 | wire_cg_peak | ", report)
+        self.assertIn("| rr1000 | wire_vmhwm | ", report)
+        self.assertIn("- `wire_cg_peak`: KiB; memory.peak of the RR1000 swap-fenced systemd scope", report)
+
     def test_report_memory_values_stay_fixed_point(self):
         # Above seven digits, significant-digit formatting would print 1e+07.
         table = {("matrix-s2", "daemon_cg_peak"): {"a": [10000000.0, 12345678.0]},
