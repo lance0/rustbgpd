@@ -764,6 +764,56 @@ class VerifyReceiptV3Tests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stdout)
         self.assertTrue(proc.stdout.startswith("INVALID:"), proc.stdout)
 
+        # Independent systemd scope-outer.json OOM result grades FAIL even if supervisor died
+        # before writing scope.json; non-OOM outer error still grades INVALID.
+        d_outer_oom = self._case("v3-outer-oom-no-scope")
+        (d_outer_oom / "scope-outer.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "unit": "rrtransport-rr1000-0123456789abcdef.scope",
+                    "scope_rc": 137,
+                    "systemd_result": "oom-kill",
+                }
+            )
+            + "\n"
+        )
+        proc = run_verifier(str(d_outer_oom), "--full", "--v3")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertTrue(proc.stdout.startswith("FAIL:"), proc.stdout)
+        self.assertIn("systemd scope OOM-killed", proc.stdout)
+
+        # Partial/truncated scope.json MUST NOT mask independent scope-outer.json OOM.
+        d_outer_partial = self._case("v3-outer-oom-partial-scope")
+        (d_outer_partial / "scope-outer.json").write_text(
+            (d_outer_oom / "scope-outer.json").read_text()
+        )
+        (d_outer_partial / "scope.json").write_text('{"schema":1,"memory_after":null}\n')
+        proc = run_verifier(str(d_outer_partial), "--full", "--v3")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertTrue(proc.stdout.startswith("FAIL:"), proc.stdout)
+
+        (d_outer_partial / "scope.json").write_text("{truncated")
+        proc = run_verifier(str(d_outer_partial), "--full", "--v3")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertTrue(proc.stdout.startswith("FAIL:"), proc.stdout)
+
+        d_outer_err = self._case("v3-outer-err-no-scope")
+        (d_outer_err / "scope-outer.json").write_text(
+            json.dumps(
+                {
+                    "schema": 1,
+                    "unit": "rrtransport-rr1000-0123456789abcdef.scope",
+                    "scope_rc": 1,
+                    "systemd_result": "exit-code",
+                }
+            )
+            + "\n"
+        )
+        proc = run_verifier(str(d_outer_err), "--full", "--v3")
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertTrue(proc.stdout.startswith("INVALID:"), proc.stdout)
+
     def test_verified_child_rss_sampler_blocks_pid_reuse_and_live_unreadable(self) -> None:
         sys.path.insert(0, str(HERE))
         import verify_receipt
@@ -868,20 +918,21 @@ class VerifyReceiptV3Tests(unittest.TestCase):
         self.assertTrue(verdict.stdout.startswith("FAIL:"), verdict.stdout)
         self.assertIn("cgroup peak memory ceiling exceeded", verdict.stdout)
 
-        # 2. Controlled kernel OOM-kill inside a lowered 40 MiB MemoryMax scope (grade limit 24 MiB)
-        # where child raises its own oom_score_adj so kernel kills child before writing any receipt.
-        # Must prove ACTUAL oom_kill >= 1 and killed child (exit == -9), not merely peak > grade.
-        d_oom = self._case("live-oom-breach")
-        oom_grade = 24 * 1024 * 1024
-        oom_max = 40 * 1024 * 1024
-        unit_oom = f"rrtransport-rr1000-{uuid.uuid4().hex[:12]}.scope"
+        # 2. Controlled kernel OOM-kill inside a lowered 80 MiB MemoryMax scope (grade limit
+        # 48 MiB, ample headroom above supervisor baseline so workload dominates oom_score).
+        # Uses OOMPolicy=stop (matching run-receipt.sh) without altering child oom_score_adj;
+        # proves BOTH ordinary parent and +1000-inheriting parent with strict oom_kill >= 1
+        # and exit == -9 and no phase.json.
+        oom_grade = 48 * 1024 * 1024
+        oom_max = 80 * 1024 * 1024
         oom_script = (
-            "open('/proc/self/oom_score_adj', 'w').write('500')\n"
-            "buf = bytearray(96 * 1024 * 1024)\n"
+            "buf = bytearray(160 * 1024 * 1024)\n"
             "for i in range(0, len(buf), 4096): buf[i] = 1\n"
         )
-        proc_oom = subprocess.run(
-            [
+        for label, inherit_1000 in (("ordinary-parent", False), ("adj1000-parent", True)):
+            d_oom = self._case(f"live-oom-{label}")
+            unit_oom = f"rrtransport-rr1000-{uuid.uuid4().hex[:12]}.scope"
+            cmd = [
                 "systemd-run",
                 "--user",
                 "--scope",
@@ -892,7 +943,7 @@ class VerifyReceiptV3Tests(unittest.TestCase):
                 "-p",
                 "MemorySwapMax=0",
                 "-p",
-                "OOMPolicy=continue",
+                "OOMPolicy=stop",
                 "--",
                 sys.executable,
                 str(VERIFIER),
@@ -909,26 +960,108 @@ class VerifyReceiptV3Tests(unittest.TestCase):
                 "--",
                 "-c",
                 oom_script,
+            ]
+            if inherit_1000:
+                wrapper = (
+                    "import json, subprocess, sys\n"
+                    "open('/proc/self/oom_score_adj', 'w').write('1000')\n"
+                    "sys.exit(subprocess.call(json.loads(sys.argv[1])))\n"
+                )
+                proc_oom = subprocess.run(
+                    [sys.executable, "-c", wrapper, json.dumps(cmd)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            else:
+                proc_oom = subprocess.run(cmd, capture_output=True, text=True, check=False)
+            subprocess.run(
+                ["systemctl", "--user", "reset-failed", unit_oom],
+                capture_output=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc_oom.returncode, 0, f"{label}: {proc_oom.stdout}{proc_oom.stderr}"
+            )
+            scope_oom = json.loads((d_oom / "scope.json").read_text())
+            self.assertGreaterEqual(
+                scope_oom["memory_after"]["memory.events.oom_kill"], 1, f"{label}: {scope_oom}"
+            )
+            self.assertEqual(scope_oom["exit"], -9, f"{label}: {scope_oom}")
+            self.assertFalse((d_oom / "phase.json").exists(), label)
+            verdict_oom = run_verifier(
+                str(d_oom),
+                "--full",
+                "--v3",
+                "--grade-limit-bytes",
+                str(oom_grade),
+            )
+            self.assertEqual(
+                verdict_oom.returncode, 1, f"{label}: {verdict_oom.stdout}{verdict_oom.stderr}"
+            )
+            self.assertTrue(verdict_oom.stdout.startswith("FAIL:"), verdict_oom.stdout)
+            self.assertIn("cgroup memory pressure/OOM breach", verdict_oom.stdout)
+
+        # 2b. Live outer supervisor-loss OOM test via run-receipt.sh's own capture_outer_scope_result:
+        # the scoped process itself allocates past MemoryMax=64M under OOMPolicy=stop and is killed
+        # (rc=137) without ever writing scope.json; outer capture records Result=oom-kill and
+        # verifier MUST classify as FAIL (exit 1), even if a partial scope.json exists.
+        runner = HERE / "run-receipt.sh"
+        d_sup_loss = self._case("live-outer-supervisor-loss-oom")
+        unit_loss = f"rrtransport-rr1000-{uuid.uuid4().hex[:12]}.scope"
+        proc_loss = subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                f"--unit={unit_loss}",
+                "-p",
+                "MemoryMax=64M",
+                "-p",
+                "MemorySwapMax=0",
+                "-p",
+                "OOMPolicy=stop",
+                "--",
+                sys.executable,
+                "-c",
+                "b=bytearray(96*1024*1024)\nfor i in range(0,len(b),4096): b[i]=1\n",
             ],
             capture_output=True,
             text=True,
             check=False,
         )
-        self.assertEqual(proc_oom.returncode, 0, proc_oom.stdout + proc_oom.stderr)
-        scope_oom = json.loads((d_oom / "scope.json").read_text())
-        self.assertGreaterEqual(scope_oom["memory_after"]["memory.events.oom_kill"], 1, scope_oom)
-        self.assertEqual(scope_oom["exit"], -9, scope_oom)
-        self.assertFalse((d_oom / "phase.json").exists())
-        verdict_oom = run_verifier(
-            str(d_oom),
-            "--full",
-            "--v3",
-            "--grade-limit-bytes",
-            str(oom_grade),
+        self.assertEqual(proc_loss.returncode, -9, proc_loss.stdout + proc_loss.stderr)
+        cap = subprocess.run(
+            [
+                "bash",
+                str(runner),
+                "--capture-outer-scope-result",
+                unit_loss,
+                str(proc_loss.returncode),
+                str(d_sup_loss),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
         )
-        self.assertEqual(verdict_oom.returncode, 1, verdict_oom.stdout + verdict_oom.stderr)
-        self.assertTrue(verdict_oom.stdout.startswith("FAIL:"), verdict_oom.stdout)
-        self.assertIn("cgroup memory pressure/OOM breach", verdict_oom.stdout)
+        self.assertEqual(cap.returncode, 0, cap.stdout + cap.stderr)
+        outer_doc = json.loads((d_sup_loss / "scope-outer.json").read_text())
+        self.assertEqual(outer_doc["systemd_result"], "oom-kill", outer_doc)
+        self.assertFalse((d_sup_loss / "scope.json").exists())
+        verdict_loss = run_verifier(str(d_sup_loss), "--full", "--v3")
+        self.assertEqual(verdict_loss.returncode, 1, verdict_loss.stdout + verdict_loss.stderr)
+        self.assertTrue(verdict_loss.stdout.startswith("FAIL:"), verdict_loss.stdout)
+        self.assertIn("systemd scope OOM-killed", verdict_loss.stdout)
+        # Also verify a partial/truncated scope.json does not mask the outer OOM result.
+        (d_sup_loss / "scope.json").write_text("{partial")
+        verdict_loss_partial = run_verifier(str(d_sup_loss), "--full", "--v3")
+        self.assertEqual(
+            verdict_loss_partial.returncode,
+            1,
+            verdict_loss_partial.stdout + verdict_loss_partial.stderr,
+        )
+        self.assertTrue(verdict_loss_partial.stdout.startswith("FAIL:"), verdict_loss_partial.stdout)
 
         # 3. Live production run_scope RSS-ceiling termination & non-zero child exit coverage.
         d_rss = self._case("live-rss-ceiling")
@@ -951,7 +1084,7 @@ class VerifyReceiptV3Tests(unittest.TestCase):
                 "-p",
                 "MemorySwapMax=0",
                 "-p",
-                "OOMPolicy=continue",
+                "OOMPolicy=stop",
                 "--",
                 sys.executable,
                 str(VERIFIER),

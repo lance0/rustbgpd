@@ -766,12 +766,32 @@ def _validate_scope_ownership(directory, scope):
             invalid(f"sampled scope ownership check failed: {err}")
 
 
+def _check_outer_scope_oom(directory):
+    """Classify an independently recorded systemd oom-kill result as FAIL (never INVALID),
+    even when scope.json is missing, truncated, or partial because OOM killed the supervisor."""
+    outer_path = directory / "scope-outer.json"
+    if not outer_path.is_file():
+        return
+    outer = load_v3_json(outer_path, "scope-outer.json")
+    if outer.get("systemd_result") == "oom-kill":
+        fail(
+            f"systemd scope OOM-killed (independent scope-outer.json Result=oom-kill; "
+            f"unit={outer.get('unit')!r}, scope_rc={outer.get('scope_rc')!r})"
+        )
+
+
 def _check_scope_v3(directory, *, tiny, grade_limit_bytes):
     scope_path = directory / "scope.json"
     if not scope_path.is_file():
+        _check_outer_scope_oom(directory)
         invalid("missing scope.json for v3 receipt")
-    scope = load_v3_json(scope_path, "scope.json")
+    try:
+        scope = load_v3_json(scope_path, "scope.json")
+    except InvalidReceipt:
+        _check_outer_scope_oom(directory)
+        raise
     if scope.get("schema") != 1:
+        _check_outer_scope_oom(directory)
         invalid("malformed scope.json schema")
 
     mode = scope.get("scope_mode")
@@ -780,6 +800,7 @@ def _check_scope_v3(directory, *, tiny, grade_limit_bytes):
             invalid("fenced cgroup v2 scope is required for --full receipts")
         return scope, None, None
     if mode != "fenced_cgroup_v2":
+        _check_outer_scope_oom(directory)
         invalid(f"unsupported scope_mode {mode!r}")
 
     before = scope.get("memory_before")
@@ -795,7 +816,7 @@ def _check_scope_v3(directory, *, tiny, grade_limit_bytes):
         breach_limit = recorded_grade
 
     # Classify actual memory breaches and OOM/pressure events FIRST, even if the child was
-    # killed before writing phase.json or other receipt files: never downgrade a breach to INVALID.
+    # killed before writing phase.json or the supervisor died mid-write: never downgrade to INVALID.
     if isinstance(after, dict):
         for key in BREACH_EVENT_KEYS:
             val = after.get(f"memory.events.{key}")
@@ -810,6 +831,8 @@ def _check_scope_v3(directory, *, tiny, grade_limit_bytes):
                 f"cgroup peak memory ceiling exceeded: {after_peak} bytes > "
                 f"{breach_limit} bytes"
             )
+
+    _check_outer_scope_oom(directory)
 
     scope_sampler_max = scope.get("sampler_max_rss_kib")
     if type(scope_sampler_max) is int and scope_sampler_max > RSS_LIMIT_KIB:
@@ -1120,8 +1143,9 @@ def verify_v3(directory, *, tiny=False, grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTE
 def verify(directory, tiny=False, *, grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTES, require_v3=False):
     directory = pathlib.Path(directory)
     scope_path = directory / "scope.json"
+    outer_path = directory / "scope-outer.json"
     phase_path = directory / "phase.json"
-    if require_v3 or scope_path.is_file():
+    if require_v3 or scope_path.is_file() or outer_path.is_file():
         return verify_v3(directory, tiny=tiny, grade_limit_bytes=grade_limit_bytes)
     if phase_path.is_file():
         phase = load(phase_path)

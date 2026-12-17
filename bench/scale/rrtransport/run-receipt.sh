@@ -372,7 +372,7 @@ require_fenced_cgroup_scope() {
   probe_unit="rrtransport-rr1000-probe-$(cat /proc/sys/kernel/random/uuid).scope"
   # shellcheck disable=SC2016 # Expanded inside the scoped shell, not here.
   if systemd-run --user --scope --quiet --unit="$probe_unit" \
-    -p MemoryMax=64M -p MemorySwapMax=0 -p OOMPolicy=continue -- \
+    -p MemoryMax=64M -p MemorySwapMax=0 -p OOMPolicy=stop -- \
     sh -c 'cg=/sys/fs/cgroup$(sed -n "s/^0:://p" /proc/self/cgroup)
       test -r "$cg/memory.peak" && test -r "$cg/memory.events" &&
       test "$(cat "$cg/memory.swap.max")" = 0' >/dev/null 2>&1; then
@@ -382,17 +382,29 @@ require_fenced_cgroup_scope() {
   return 2
 }
 
+capture_outer_scope_result() {
+  local unit=$1 scope_rc=$2 receipt=$3 systemd_result
+  # Preserve independent systemd scope Result so an OOM that kills the supervisor
+  # before scope.json is written still classifies as FAIL, never INVALID.
+  systemd_result=$(systemctl --user show "$unit" -p Result --value 2>/dev/null || true)
+  printf '{"schema":1,"unit":"%s","scope_rc":%s,"systemd_result":"%s"}\n' \
+    "$unit" "$scope_rc" "${systemd_result:-unknown}" >"$receipt/scope-outer.json"
+  systemctl --user reset-failed "$unit" 2>/dev/null || true
+}
+
 run_scoped_rr1000() {
-  local receipt=$1 _run=$2 unit
+  local receipt=$1 _run=$2 unit scope_rc=0
   unit="rrtransport-rr1000-$(cat /proc/sys/kernel/random/uuid).scope"
   systemd-run --user --scope --quiet --unit="$unit" \
     -p "MemoryMax=$cgroup_enforcement_max_bytes" \
     -p MemorySwapMax=0 \
-    -p OOMPolicy=continue -- \
+    -p OOMPolicy=stop -- \
     python3 "$verifier" --run-scope "$receipt" "$unit" "$binary" \
       --grade-limit-bytes "$cgroup_peak_limit_bytes" \
       --enforcement-max-bytes "$cgroup_enforcement_max_bytes" \
-      --timeout-secs 300 -- rr1000 "$receipt"
+      --timeout-secs 300 -- rr1000 "$receipt" || scope_rc=$?
+  capture_outer_scope_result "$unit" "$scope_rc" "$receipt"
+  return "$scope_rc"
 }
 
 full_verify() {
@@ -508,6 +520,11 @@ case ${1:-} in
     printf '%s\t%s\t%s\n' "$direct_rss_action" "$direct_rss_kib" "$max_rss"
     exit "$sample_status"
     ;;
+  --capture-outer-scope-result)
+    [[ $# == 4 ]] || exit 2
+    capture_outer_scope_result "$2" "$3" "$4"
+    exit
+    ;;
   --stop-reap-fixture)
     [[ $# == 4 ]] || exit 2
     stop_reap_fixture "$2" "$3" "$4"
@@ -612,7 +629,9 @@ for run in 1 2 3; do
   scope_rc=0
   run_scoped_rr1000 "$receipt" "$run" || scope_rc=$?
   if [[ ! -f $receipt/scope.json ]]; then
-    echo "INVALID: scoped rr1000 launch failed without writing scope.json (rc=$scope_rc)" >&2
+    # Let full_verify inspect scope-outer.json first so a supervisor-losing OOM
+    # grades FAIL (exit 1) while any other launch failure grades INVALID (exit 2).
+    full_verify "$receipt"
     exit 2
   fi
   provenance_require_sha256 "$binary" "$binary_sha256" || exit 1

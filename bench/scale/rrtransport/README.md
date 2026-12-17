@@ -80,7 +80,7 @@ verifier. Results are not comparable to the historical unavailable scratch
 harness and must not be published as an A/B.
 
 Prospective schema-3 full runs execute inside a dedicated swap-fenced
-`systemd --user` scope (`MemorySwapMax=0`, `OOMPolicy=continue`, and an
+`systemd --user` scope (`MemorySwapMax=0`, `OOMPolicy=stop`, and an
 enforcement `MemoryMax` of 5 GiB set strictly above the provisional 4 GiB
 charged-peak grade ceiling so any exceedance is measured unclipped in
 `memory.peak`). Whole-scope `memory.peak` has a different domain from
