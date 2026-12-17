@@ -79,11 +79,12 @@ containing `pass` is written only after all three attempts pass the semantic
 verifier. Results are not comparable to the historical unavailable scratch
 harness and must not be published as an A/B.
 
-Prospective schema-3 full runs execute inside a dedicated swap-fenced
-`systemd --user` scope (`MemorySwapMax=0`, `OOMPolicy=stop`, and an
-enforcement `MemoryMax` of 5 GiB set strictly above the provisional 4 GiB
-charged-peak grade ceiling so any exceedance is measured unclipped in
-`memory.peak`). Whole-scope `memory.peak` has a different domain from
+Schema-3 full runs use a dedicated `systemd --user` scope with
+`MemorySwapMax=0` and `OOMPolicy=stop`. A run fails if `memory.peak`
+exceeds 4 GiB. The kernel enforces `MemoryMax=5 GiB` so the verifier can
+observe a breach before the kernel intervenes. If the supervisor itself
+dies, the runner records the unit result in `scope-outer.json` so an OOM
+still counts as a failure. Whole-scope `memory.peak` differs from
 process-only `VmRSS`/`VmHWM`: it charges the scope supervisor, the target
 process, page cache, and kernel allocations (including loopback socket buffers)
 under zero swap (`memory.swap.max == memory.swap.peak == 0`). Periodic

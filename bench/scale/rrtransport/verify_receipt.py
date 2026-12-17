@@ -23,7 +23,7 @@ SOURCES = 4
 WORKERS = 12
 TOTAL_NLRI = PEERS * PREFIXES
 RSS_LIMIT_KIB = 2 * 1024 * 1024
-# Whole-scope charged memory.peak ceiling (4 GiB, provisional until parent A/A headroom record).
+# Whole-scope charged memory.peak ceiling, separate from the process RSS limit.
 CGROUP_PEAK_LIMIT_BYTES = 4 * 1024 * 1024 * 1024
 # Scope hard cap (5 GiB) kept strictly above the 4 GiB grade limit so an overshoot is
 # observed unclipped in memory.peak instead of clipped at the grade ceiling.
@@ -47,13 +47,6 @@ SCOPE_UNIT_RE = re.compile(r"^rrtransport-rr1000-[0-9a-fA-F-]+\.scope$")
 BREACH_EVENT_KEYS = ("max", "oom", "oom_kill", "oom_group_kill")
 ALL_EVENT_KEYS = ("high", *BREACH_EVENT_KEYS)
 STAT_KEYS = ("anon", "file", "file_mapped")
-SCALAR_KEYS = (
-    "memory.peak",
-    "memory.current",
-    "memory.swap.max",
-    "memory.swap.current",
-    "memory.swap.peak",
-)
 PHASE_RANK = {"before": 0, "active": 1, "after": 2}
 SAMPLE_INTERVAL_SECS = 0.2
 
@@ -119,7 +112,8 @@ def read_scope_memory(scope):
     else:
         invalid(f"invalid memory.max: {max_text!r}")
 
-    for name in SCALAR_KEYS:
+    # Read current before peak: the supervisor can incur a charge between reads.
+    for name in recovery_memory.SCALARS:
         text = (scope / name).read_text(encoding="utf-8").strip()
         if not text.isdigit():
             invalid(f"missing numeric cgroup file {name}: {text!r}")
@@ -907,7 +901,7 @@ def _check_scope_v3(directory, *, tiny, grade_limit_bytes):
                 f"{label} memory.max ({mem_max} bytes) must exceed grade limit "
                 f"({grade_limit_bytes} bytes) so peaks are not clipped at the ceiling"
             )
-        for key in SCALAR_KEYS:
+        for key in recovery_memory.SCALARS:
             if type(snap.get(key)) is not int or snap[key] < 0:
                 invalid(f"{label} missing or invalid {key}")
         if snap["memory.swap.max"] != 0:

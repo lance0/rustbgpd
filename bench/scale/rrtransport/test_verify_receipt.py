@@ -814,6 +814,46 @@ class VerifyReceiptV3Tests(unittest.TestCase):
         self.assertEqual(proc.returncode, 2, proc.stdout)
         self.assertTrue(proc.stdout.startswith("INVALID:"), proc.stdout)
 
+    def test_scope_charge_between_usage_and_peak_reads(self) -> None:
+        sys.path.insert(0, str(HERE))
+        import verify_receipt
+
+        d = self._case("rising-charge")
+        write_v3_fixture(d)
+        receipt = d / "scope.json"
+        scope = json.loads(receipt.read_text())
+        before = scope["memory_before"]
+        files = self._case("cgroup")
+        for name in ("memory.max", "memory.swap.max", "memory.swap.current", "memory.swap.peak"):
+            (files / name).write_text(str(before[name]))
+        for name in ("memory.stat", "memory.events"):
+            (files / name).write_text(
+                "".join(f"{key.split('.')[-1]} {v}\n" for key, v in before.items() if key.startswith(name + "."))
+            )
+
+        class RisingScope:
+            # Both counters rise by 256 KiB between the two file observations.
+            charges = iter((11_382_784, 11_644_928))
+
+            def __truediv__(self, name: str) -> pathlib.Path:
+                path = files / name
+                if name in ("memory.current", "memory.peak"):
+                    path.write_text(str(next(self.charges)))
+                return path
+
+        sample = verify_receipt.read_scope_memory(RisingScope())
+        scope["memory_before"] = sample
+        receipt.write_text(json.dumps(scope))
+        proc = run_verifier(str(d), "--full", "--v3")
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        self.assertEqual((sample["memory.current"], sample["memory.peak"]), (11_382_784, 11_644_928))
+
+        sample["memory.current"] = sample["memory.peak"] + 1
+        receipt.write_text(json.dumps(scope))
+        proc = run_verifier(str(d), "--full", "--v3")
+        self.assertEqual(proc.returncode, 2, proc.stdout + proc.stderr)
+        self.assertIn("memory_before inconsistent memory.peak", proc.stdout + proc.stderr)
+
     def test_verified_child_rss_sampler_blocks_pid_reuse_and_live_unreadable(self) -> None:
         sys.path.insert(0, str(HERE))
         import verify_receipt
