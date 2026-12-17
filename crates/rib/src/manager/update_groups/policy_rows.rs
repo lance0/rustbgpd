@@ -8,6 +8,117 @@ use crate::fast_hash::{AddrMap, ShardedMap};
 
 use super::{PeerId, PolicyLabel};
 
+type Identity = (PeerId, u32);
+type Label = Option<PolicyLabel>;
+
+/// Staging replaces the entire prefix. Only a second distinct denied path
+/// needs a table, and replacing the prefix drops that table again.
+#[derive(Clone, Debug, Default)]
+pub(in crate::manager) enum GroupDenials {
+    #[default]
+    Empty,
+    One(Identity, Label),
+    Many(AddrMap<Identity, Label>),
+}
+
+impl GroupDenials {
+    pub(in crate::manager) fn insert(&mut self, key: Identity, label: Label) -> Option<Label> {
+        match self {
+            Self::Empty => *self = Self::One(key, label),
+            Self::One(old, prior) if *old == key => return Some(std::mem::replace(prior, label)),
+            Self::One(old, prior) => {
+                let mut map = AddrMap::default();
+                map.insert(*old, prior.take());
+                map.insert(key, label);
+                *self = Self::Many(map);
+            }
+            Self::Many(map) => return map.insert(key, label),
+        }
+        None
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(..) => 1,
+            Self::Many(map) => map.len(),
+        }
+    }
+
+    pub(super) fn capacity(&self) -> usize {
+        match self {
+            Self::Empty | Self::One(..) => 0,
+            Self::Many(map) => map.capacity(),
+        }
+    }
+
+    pub(super) fn get(&self, key: &Identity) -> Option<&Label> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, label) => (key == k).then_some(label),
+            Self::Many(map) => map.get(key),
+        }
+    }
+
+    pub(super) fn iter(&self) -> impl Iterator<Item = (&Identity, &Label)> {
+        let (one, many) = match self {
+            Self::Empty => (None, None),
+            Self::One(k, label) => (Some((k, label)), None),
+            Self::Many(map) => (None, Some(map)),
+        };
+        one.into_iter().chain(many.into_iter().flatten())
+    }
+
+    pub(super) fn release(self, checkpoint: &mut impl FnMut()) {
+        if let Self::Many(mut map) = self {
+            crate::adj_rib_out::release_hash_map(&mut map, checkpoint);
+        } else {
+            drop(self);
+            checkpoint();
+        }
+    }
+}
+
+/// Both PCB retirement and selection release charge each denied path
+/// against their page, including a singleton.
+pub(in crate::manager) enum RetiringDenials {
+    One(std::option::IntoIter<(Identity, Label)>),
+    Many(std::collections::hash_map::IntoIter<Identity, Label>),
+}
+
+impl IntoIterator for GroupDenials {
+    type Item = (Identity, Label);
+    type IntoIter = RetiringDenials;
+
+    fn into_iter(self) -> Self::IntoIter {
+        match self {
+            Self::Empty => RetiringDenials::One(None.into_iter()),
+            Self::One(k, v) => RetiringDenials::One(Some((k, v)).into_iter()),
+            Self::Many(map) => RetiringDenials::Many(map.into_iter()),
+        }
+    }
+}
+
+impl Iterator for RetiringDenials {
+    type Item = (Identity, Label);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::One(iter) => iter.next(),
+            Self::Many(iter) => iter.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::One(iter) => iter.size_hint(),
+            Self::Many(iter) => iter.size_hint(),
+        }
+    }
+}
+
+impl ExactSizeIterator for RetiringDenials {}
+
 /// Initial replay counts the group's current denials at enrollment, before
 /// a live change can replace a denial whose prefix has not been replayed.
 #[derive(Default)]
@@ -56,11 +167,7 @@ impl SingleBestDenials {
         }
     }
 
-    pub(super) fn retire_prefix(
-        &mut self,
-        denials: AddrMap<(PeerId, u32), Option<PolicyLabel>>,
-        checkpoint: &mut impl FnMut(),
-    ) {
+    pub(super) fn retire_prefix(&mut self, denials: GroupDenials, checkpoint: &mut impl FnMut()) {
         for ((source, _), label) in denials {
             checkpoint();
             self.remove(source, label);

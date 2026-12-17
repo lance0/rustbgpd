@@ -1277,7 +1277,10 @@ fn large_release_denials_page_old_keys_and_emit_only_new_member_events() {
                 polls >= (old_size + total).div_ceil(128),
                 "retired and inserted denial keys share one page budget"
             );
-            assert_eq!(group.policy_filtered.get(&p).map_or(0, AddrMap::len), total);
+            assert_eq!(
+                group.policy_filtered.get(&p).map_or(0, GroupDenials::len),
+                total
+            );
 
             // MEMBER did not source these paths and sees each newly denied key
             // exactly once. OTHER1 sourced all of them and receives no denial.
@@ -1317,6 +1320,8 @@ fn large_release_denials_page_old_keys_and_emit_only_new_member_events() {
     reconcile(0..513, 0..513, 0);
     reconcile(256..768, 513..768, 513);
     reconcile(0..0, 0..0, 512);
+    reconcile(0..1, 0..1, 0);
+    reconcile(0..128, 1..128, 1);
 }
 
 /// Winner = best permitted candidate, lane = first distinct-source
@@ -1383,7 +1388,7 @@ fn pcb_denied_best_walks_to_first_permitted() {
         group
             .policy_filtered
             .get(&p)
-            .is_some_and(|denials| denials.contains_key(&(OTHER1, 0)))
+            .is_some_and(|denials| denials.get(&(OTHER1, 0)).is_some())
     );
 }
 
@@ -6679,6 +6684,79 @@ fn add_stable_denials(group: &mut GroupRibOut, indices: std::ops::Range<u32>) {
 }
 
 #[test]
+fn singleton_denials_need_no_inner_table_after_replacement() {
+    for ordered in [false, true] {
+        for pages in [8, 32] {
+            let mut group = empty_group();
+            if ordered {
+                group.policy_filtered = PolicyRows::Ordered(std::collections::BTreeMap::new());
+            }
+            let count = pages * 1024;
+            add_stable_denials(&mut group, 0..count);
+            let prefix = growth_prefix(0);
+            let key = PolicyFilteredRouteKey {
+                prefix,
+                path_id: 0,
+                source_peer: OTHER1,
+                target_peer: GROUP_FILTERED_PLACEHOLDER,
+            };
+            let replace = |group: &mut GroupRibOut, second| {
+                group.record_policy_filtered(
+                    &HashSet::from([prefix]),
+                    &[(key, None), (second, Some(Arc::from("screen")))],
+                    &mut || {},
+                );
+            };
+            for other in [
+                PolicyFilteredRouteKey { path_id: 1, ..key },
+                PolicyFilteredRouteKey {
+                    source_peer: OTHER2,
+                    ..key
+                },
+            ] {
+                replace(&mut group, other);
+                let paths = group.policy_filtered.get(&prefix).unwrap();
+                assert_eq!(paths.len(), 2);
+                assert_eq!(paths.get(&(OTHER1, 0)), Some(&None));
+                assert_eq!(
+                    paths
+                        .get(&(other.source_peer, other.path_id))
+                        .unwrap()
+                        .as_deref(),
+                    Some("screen")
+                );
+                replace(&mut group, key);
+                let paths = group.policy_filtered.get(&prefix).unwrap();
+                assert_eq!(paths.len(), 1);
+                assert_eq!(paths.get(&(OTHER1, 0)).unwrap().as_deref(), Some("screen"));
+            }
+            let mut rows = Vec::new();
+            group
+                .single_best_denials
+                .extend_counter_rows(OTHER1, &mut rows);
+            assert!(rows.is_empty(), "the source sees none of its own denials");
+            group
+                .single_best_denials
+                .extend_counter_rows(MEMBER, &mut rows);
+            assert_eq!(
+                rows,
+                [
+                    (None, PolicyAction::Deny, u64::from(count - 1)),
+                    (Some("screen".to_owned()), PolicyAction::Deny, 1),
+                ]
+            );
+            assert_eq!(group.policy_filtered.len(), count as usize);
+            let slots: usize = group
+                .policy_filtered
+                .values()
+                .map(GroupDenials::capacity)
+                .sum();
+            assert_eq!(slots, 0, "ordered={ordered}, pages={pages}");
+        }
+    }
+}
+
+#[test]
 fn stable_denial_walk_limits_the_cheaper_table_by_physical_slots() {
     for (ordered, limit) in [(false, 14_336), (true, 16_384)] {
         let mut manager = staging_manager();
@@ -6832,11 +6910,12 @@ fn stable_denial_proof_needs_equal_counts_and_single_bounded_identities() {
         }
     }
     for group in &mut roomy {
+        let mut paths = AddrMap::default();
+        paths.reserve(64);
+        paths.insert((OTHER1, 0), None);
         group
             .policy_filtered
-            .get_mut(&prefix(1))
-            .unwrap()
-            .reserve(64);
+            .insert(prefix(1), GroupDenials::Many(paths));
     }
     let [old, new] = roomy;
     assert!(!admitted(old, new));
