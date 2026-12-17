@@ -455,6 +455,56 @@ fn a_rider_a_whole_log_behind_leaves_into_its_own_reconcile() {
     assert_eq!(manager.cohort_scan_riders(), Vec::new());
 }
 
+// One rider starts the proof walk before the others register. More than
+// a repair log of changes arrives before anyone has a page to repair.
+#[test]
+fn a_lone_enrollment_needs_no_rewind_before_discovery() {
+    let mut rewinds = Vec::new();
+    for joiners in [8, 32] {
+        const SIZE: u16 = 6 * 1024;
+        let mut group = published_with(usize::from(SIZE));
+        let manager = &mut group.manager;
+        let before = work("initial_replay_reconciles");
+        let proof = work("initial_member_proof_walk_rows");
+        let mut riders = vec![Rider::join(manager, 1, 64)];
+        settle(manager);
+        run(manager, &mut riders, &[], |_, _| {
+            work("initial_member_proof_walk_rows") > proof
+        });
+        assert!(riders[0].table.is_empty());
+        let start = buckets();
+
+        // Replace winners, insert a new tail key and withdraw the first.
+        let rows = (1..=SIZE)
+            .map(|i| route(prefixes(i)[0], OTHER, 200))
+            .collect();
+        manager.handle_update(test_routes_received(peer_v4(OTHER), rows));
+        drain_route_chunks(manager);
+        let mut loss = test_routes_received(peer_v4(SOURCE), vec![]);
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut loss else {
+            unreachable!()
+        };
+        withdrawn.push((prefixes(0)[0], 0));
+        manager.handle_update(loss);
+        drain_route_chunks(manager);
+        turn(manager);
+        assert_eq!(buckets(), start, "the lone rider was still preparing");
+        riders.extend((2..=joiners).map(|n| Rider::join(manager, n, 64)));
+        settle(manager);
+        let resolves = work("cohort_page_resolves");
+        run(manager, &mut riders, &[], complete);
+        assert_eq!(work("cohort_page_resolves") - resolves, usize::from(SIZE));
+        let mut expected = table_from(OTHER, usize::from(SIZE) + 1);
+        expected.remove(&prefixes(0)[0]);
+        for rider in &riders {
+            assert!(rider.table == expected, "wrong table for {}", rider.n);
+            assert_eq!(rider.private, 0, "rider {} left the shared scan", rider.n);
+        }
+        rewinds.push(work("initial_replay_reconciles") - before);
+    }
+    assert_eq!(rewinds, [0, 0], "pre-discovery reconciles at K=8,32");
+}
+
 // A source departure mid-cohort changes every winner. Its keys queue into
 // the cohort's one repair log, every rider reconciles them in pages, and
 // each ends with the surviving source's table. Nobody leaves the scan.

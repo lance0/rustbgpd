@@ -63,7 +63,7 @@ struct Cohort {
     // Every peer that enrolled with this universe, including one that has
     // since left the scan: only these can hold a proof that references it.
     enrolled: Vec<PeerId>,
-    // The cohort's Loc-RIB scan, live while a member rides it.
+    // Registered on the first send turn, not during the proof walk.
     scan: Option<u32>,
     riders: usize,
     // Pages taken from the scan that some rider has not worked through,
@@ -1433,7 +1433,18 @@ impl RibManager {
             return false;
         };
         if cohort.walked {
-            replays.members.get_mut(&peer).expect("live replay").phase = Phase::Send;
+            let replay = replays.members.get_mut(&peer).expect("live replay");
+            // No rider has sent anything before the first discovery page.
+            // A scan registered earlier would log changes already covered by
+            // that first pass and could overflow during proof preparation.
+            // A member that left for a reconcile has its own scan instead.
+            if replay.lap.is_some() && cohort.scan.is_none() {
+                let scan = replays.next_scan;
+                replays.next_scan = replays.next_scan.wrapping_add(1);
+                self.loc_rib.start_cohort_replay_scan(scan);
+                cohort.scan = Some(scan);
+            }
+            replay.phase = Phase::Send;
             return true;
         }
         let table = &self.group_ribs[&gid].table;
@@ -1466,7 +1477,6 @@ impl RibManager {
             cohort.after = last;
         } else {
             cohort.walked = true;
-            replays.members.get_mut(&peer).expect("live replay").phase = Phase::Send;
         }
         replays.ready.push_back(peer);
         false
@@ -1761,8 +1771,8 @@ impl RibManager {
         true
     }
 
-    /// Put a member on the scan of the cohort that owns `universe`, starting
-    /// the scan with its first rider. The member completes one pass later.
+    /// Reserve a place on the cohort scan. A late rider still needs a
+    /// complete pass from the current cursor, not from its first send.
     fn join_cohort_scan(&mut self, universe: SnapshotHandle) -> Lap {
         let replays = &mut self.initial_member_replays;
         let cohort = replays
@@ -1770,18 +1780,11 @@ impl RibManager {
             .iter_mut()
             .find(|cohort| cohort.handle == universe)
             .expect("enrolled cohort");
-        let scan = if let Some(scan) = cohort.scan {
-            scan
-        } else {
-            let scan = replays.next_scan;
-            replays.next_scan = replays.next_scan.wrapping_add(1);
-            self.loc_rib.start_cohort_replay_scan(scan);
-            cohort.scan = Some(scan);
-            scan
-        };
         cohort.riders += 1;
         Lap {
-            end: self.loc_rib.cohort_replay_lap_end(scan),
+            end: cohort.scan.map_or(ScanBoundary::FIRST_LAP, |scan| {
+                self.loc_rib.cohort_replay_lap_end(scan)
+            }),
             seq: cohort.base + cohort.log.len() as u64,
         }
     }
@@ -1845,8 +1848,8 @@ impl RibManager {
         }
     }
 
-    /// A rider's cohort, its scan and its place on it.
-    fn ride(&self, peer: PeerId) -> Option<(usize, u32, Lap)> {
+    /// A rider's cohort, its scan (once started) and its place on it.
+    fn ride(&self, peer: PeerId) -> Option<(usize, Option<u32>, Lap)> {
         let replays = &self.initial_member_replays;
         let replay = replays.members.get(&peer)?;
         let lap = replay.lap?;
@@ -1854,7 +1857,7 @@ impl RibManager {
             .cohorts
             .iter()
             .position(|cohort| Some(cohort.handle) == replay.universe)?;
-        Some((index, replays.cohorts[index].scan?, lap))
+        Some((index, replays.cohorts[index].scan, lap))
     }
 
     /// The state of the scan `peer` reads: its own, or its cohort's as the
@@ -1869,6 +1872,9 @@ impl RibManager {
         let Some((index, scan, lap)) = self.ride(peer) else {
             // The cohort is gone: the member reconciles on its own.
             return RegistrationScanStatus::Overflow;
+        };
+        let Some(scan) = scan else {
+            return RegistrationScanStatus::Scanning;
         };
         let cohort = &replays.cohorts[index];
         if self.loc_rib.cohort_replay_overflowed(scan) {
@@ -1890,7 +1896,8 @@ impl RibManager {
             return self.loc_rib.record_member_replay_change(peer, prefix);
         }
         self.ride(peer)
-            .is_some_and(|(_, scan, _)| self.loc_rib.record_cohort_replay_change(scan, prefix))
+            .and_then(|(_, scan, _)| scan)
+            .is_some_and(|scan| self.loc_rib.record_cohort_replay_change(scan, prefix))
     }
 
     /// Whether the scan `peer` reads holds a queued repair at `prefix`.
@@ -1899,7 +1906,8 @@ impl RibManager {
             return self.loc_rib.member_replay_change_recorded(peer, prefix);
         }
         self.ride(peer)
-            .is_some_and(|(_, scan, _)| self.loc_rib.cohort_replay_change_recorded(scan, prefix))
+            .and_then(|(_, scan, _)| scan)
+            .is_some_and(|scan| self.loc_rib.cohort_replay_change_recorded(scan, prefix))
     }
 
     pub(super) fn replay_scan_overflowed(&self, peer: PeerId) -> bool {
@@ -1910,20 +1918,20 @@ impl RibManager {
     pub(in crate::manager) fn cohort_scans_of(&self, targets: &HashSet<PeerId>) -> Vec<u32> {
         let mut scans: Vec<u32> = targets
             .iter()
-            .filter_map(|peer| Some(self.ride(*peer)?.1))
+            .filter_map(|peer| self.ride(*peer)?.1)
             .collect();
         scans.sort_unstable();
         scans.dedup();
         scans
     }
 
-    /// The riders of each live cohort scan and the pages its log holds.
+    /// The enrolled riders of each cohort and the pages its log holds.
     #[cfg(test)]
     pub(super) fn cohort_scan_riders(&self) -> Vec<(usize, usize)> {
         let cohorts = &self.initial_member_replays.cohorts;
         cohorts
             .iter()
-            .filter(|cohort| cohort.scan.is_some())
+            .filter(|cohort| cohort.riders != 0)
             .map(|cohort| (cohort.riders, cohort.log.len()))
             .collect()
     }
@@ -1940,6 +1948,7 @@ impl RibManager {
     /// scan had no keys for it this turn.
     fn next_cohort_page(&mut self, peer: PeerId) -> Option<(usize, u32, u64)> {
         let (index, scan, lap) = self.ride(peer).expect("rider");
+        let scan = scan.expect("discovery starts before the first send");
         let cohort = &self.initial_member_replays.cohorts[index];
         if lap.seq == cohort.base + cohort.log.len() as u64 {
             #[cfg(test)]
