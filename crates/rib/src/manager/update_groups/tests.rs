@@ -1278,8 +1278,8 @@ fn large_release_denials_page_old_keys_and_emit_only_new_member_events() {
                 "retired and inserted denial keys share one page budget"
             );
             assert_eq!(
-                group.policy_filtered.get(&p).map_or(0, GroupDenials::len),
-                total
+                group.policy_filtered.get(&p).map(GroupDenials::len),
+                (total != 0).then_some(total)
             );
 
             // MEMBER did not source these paths and sees each newly denied key
