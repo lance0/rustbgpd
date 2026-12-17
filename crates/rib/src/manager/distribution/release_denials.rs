@@ -2,15 +2,15 @@
 //! The group release transaction owns the old and new single-prefix views.
 
 use super::super::PolicyFilteredBucket;
-use super::super::update_groups::{GroupEvalAccumulator, GroupRibOut, PolicyLabel};
+use super::super::update_groups::{
+    GroupDenials, GroupEvalAccumulator, GroupRibOut, PolicyLabel, RetiringDenials,
+};
 use super::{HashSet, PeerId, PolicyFilteredRouteKey, Prefix, RibManager};
-use crate::fast_hash::AddrMap;
-use std::collections::{VecDeque, hash_map::IntoIter};
+use std::collections::VecDeque;
 
 pub(super) const DENIALS_PER_POLL: usize = 128;
 
 type LabelledKey = (PolicyFilteredRouteKey, Option<PolicyLabel>);
-type DenialMap = AddrMap<(PeerId, u32), Option<PolicyLabel>>;
 
 #[derive(Default, Clone, Copy)]
 pub(super) struct MemberVerdicts {
@@ -22,8 +22,8 @@ pub(in crate::manager) struct ReleaseDenials {
     prefix: Prefix,
     rows: Vec<PolicyFilteredRouteKey>,
     labelled: std::vec::IntoIter<LabelledKey>,
-    old_group: IntoIter<(PeerId, u32), Option<PolicyLabel>>,
-    new_group: DenialMap,
+    old_group: RetiringDenials,
+    new_group: GroupDenials,
     at: usize,
     member_keys: Option<PolicyFilteredBucket>,
     evals: VecDeque<GroupEvalAccumulator>,
@@ -41,7 +41,7 @@ impl ReleaseDenials {
             rows: Vec::with_capacity(rows.len()),
             labelled: rows.into_iter(),
             old_group: group.take_release_denials(prefix).into_iter(),
-            new_group: DenialMap::default(),
+            new_group: GroupDenials::default(),
             at: 0,
             member_keys: None,
             evals: VecDeque::new(),

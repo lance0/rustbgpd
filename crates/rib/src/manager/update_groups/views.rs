@@ -704,7 +704,7 @@ impl RibManager {
                 if !in_family(prefix) {
                     continue;
                 }
-                for (&(source_peer, path_id), label) in denials {
+                for (&(source_peer, path_id), label) in denials.iter() {
                     self.replacement_checkpoint(false);
                     if source_peer == peer
                         || !self.initial_unicast_denial_evaluated(

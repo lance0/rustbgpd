@@ -1205,7 +1205,7 @@ impl RibManager {
                     && group
                         .policy_filtered
                         .get(prefix)
-                        .is_some_and(|paths| paths.contains_key(&(key.source_peer, key.path_id)))
+                        .is_some_and(|paths| paths.get(&(key.source_peer, key.path_id)).is_some())
             })
     }
 
@@ -2026,7 +2026,7 @@ impl RibManager {
         }
         for (_, denials) in destination.policy_filtered.iter() {
             checkpoint(false);
-            for (&(source_peer, _), label) in denials {
+            for (&(source_peer, _), label) in denials.iter() {
                 checkpoint(false);
                 counters.record_deny(source_peer, label.clone());
             }

@@ -61,6 +61,7 @@ pub(in crate::manager) use optional_retirement::{
     OptionalGroupRetirement, RejectedBatchedInventory,
 };
 use policy_rows::PolicyRows;
+pub(in crate::manager) use policy_rows::{GroupDenials, RetiringDenials};
 mod payload;
 pub(in crate::manager) mod release_fallback;
 pub(in crate::manager) use release_fallback::{ReleaseFallback, RsFallback};
@@ -777,7 +778,7 @@ pub(in crate::manager) struct GroupRibOut {
     /// readers restamp the concrete member. Inner maps are never left
     /// empty ([`Self::record_policy_filtered`] removes whole prefixes),
     /// so outer emptiness remains "no denials".
-    policy_filtered: PolicyRows<Prefix, AddrMap<(PeerId, u32), Option<PolicyLabel>>>,
+    policy_filtered: PolicyRows<Prefix, GroupDenials>,
     /// Denial totals by source and label for a single-best member's initial replay.
     single_best_denials: policy_rows::SingleBestDenials,
     /// Default-Permit label for every staged unicast and VPN entry.
@@ -984,9 +985,9 @@ impl GroupRibOut {
         release_hash_map(&mut self.source_counts, checkpoint);
         release_hash_map(&mut self.visible_rejections, checkpoint);
         self.policy_filtered
-            .release_with(checkpoint, |(_, mut paths), checkpoint| {
+            .release_with(checkpoint, |(_, paths), checkpoint| {
                 if self.per_client_best {
-                    release_hash_map(&mut paths, checkpoint);
+                    paths.release(checkpoint);
                 } else {
                     self.single_best_denials.retire_prefix(paths, checkpoint);
                 }
@@ -2546,10 +2547,7 @@ impl GroupRibOut {
         snapshot
     }
 
-    pub(in crate::manager) fn take_release_denials(
-        &mut self,
-        prefix: Prefix,
-    ) -> AddrMap<(PeerId, u32), Option<PolicyLabel>> {
+    pub(in crate::manager) fn take_release_denials(&mut self, prefix: Prefix) -> GroupDenials {
         debug_assert!(
             self.per_client_best,
             "only PCB release pages denial histories"
@@ -2560,9 +2558,9 @@ impl GroupRibOut {
     pub(in crate::manager) fn set_release_denials(
         &mut self,
         prefix: Prefix,
-        denials: AddrMap<(PeerId, u32), Option<PolicyLabel>>,
+        denials: GroupDenials,
     ) {
-        if !denials.is_empty() {
+        if denials.len() != 0 {
             self.policy_filtered.insert(prefix, denials);
         }
     }
@@ -2579,11 +2577,11 @@ impl GroupRibOut {
     ) {
         for prefix in staged {
             checkpoint();
-            if let Some(mut denials) = self.policy_filtered.remove(prefix) {
+            if let Some(denials) = self.policy_filtered.remove(prefix) {
                 #[cfg(test)]
                 super::slice_timing::record_work("group_denials_removed", denials.len());
                 if self.per_client_best {
-                    crate::adj_rib_out::release_hash_map(&mut denials, checkpoint);
+                    denials.release(checkpoint);
                 } else {
                     self.single_best_denials.retire_prefix(denials, checkpoint);
                 }
@@ -2608,7 +2606,9 @@ impl GroupRibOut {
 
     /// Stored denials and fallback candidates that staging `prefix` replaces.
     pub(in crate::manager) fn release_history_len(&self, prefix: &Prefix) -> usize {
-        self.policy_filtered.get(prefix).map_or(0, AddrMap::len)
+        self.policy_filtered
+            .get(prefix)
+            .map_or(0, GroupDenials::len)
             + self.rs_fallback.get(prefix).map_or(0, |list| list.len())
     }
 
@@ -2696,7 +2696,9 @@ impl GroupRibOut {
                 .iter()
                 .map(|prefix| {
                     checkpoint();
-                    self.policy_filtered.get(prefix).map_or(0, AddrMap::len)
+                    self.policy_filtered
+                        .get(prefix)
+                        .map_or(0, GroupDenials::len)
                 })
                 .sum()
         } else {
@@ -2713,13 +2715,12 @@ impl GroupRibOut {
                 .sum()
         };
         let mut restamped = Vec::with_capacity(capacity);
-        let mut collect = |prefix: Prefix,
-                           denials: &AddrMap<(PeerId, u32), Option<PolicyLabel>>,
-                           checkpoint: &mut dyn FnMut()| {
+        let mut collect = |prefix: Prefix, denials: &GroupDenials, checkpoint: &mut dyn FnMut()| {
             checkpoint();
             restamped.extend(
                 denials
-                    .keys()
+                    .iter()
+                    .map(|(key, _)| key)
                     .inspect(|_| checkpoint())
                     .filter(|(source_peer, _)| *source_peer != member)
                     .map(|&(source_peer, path_id)| PolicyFilteredRouteKey {

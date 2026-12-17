@@ -226,7 +226,7 @@ pub(in crate::manager) struct OptionalGroupRetirement {
 #[derive(Default)]
 struct PcbRetirement {
     commit: super::FirstPcbCommit,
-    paths: Option<std::collections::hash_map::IntoIter<(PeerId, u32), Option<PolicyLabel>>>,
+    paths: Option<super::RetiringDenials>,
 }
 
 impl OptionalGroupRetirement {
