@@ -82,6 +82,11 @@ pub(crate) struct ScanBoundary {
     shard: usize,
 }
 
+impl ScanBoundary {
+    /// One complete pass for riders enrolled before discovery starts.
+    pub(crate) const FIRST_LAP: Self = Self { lap: 1, shard: 0 };
+}
+
 /// Changes behind the cursor include replacements and withdrawals, so callers
 /// stage each key against the live Loc-RIB even when it now has no winner.
 #[expect(
