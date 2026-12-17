@@ -55,6 +55,13 @@ async fn finished_joiners_need_no_extra_table_walk() {
         settle(&mut m, &mut feeds);
         exact(&feeds, &expected(&case, NEW, &[(5, 150)], &[6]), &joiners);
         assert!(feeds.iter().all(|f| f.sent[1] == 1));
+
+        // The next forward reload must see a single, fully moved group.
+        let next = submit(&mut m, &peers, &case.table.policies[0], false);
+        assert!(m.accepted_reload_build());
+        assert_eq!(finish(&mut m, next), Vec::<PeerId>::new());
+        settle(&mut m, &mut feeds);
+        exact(&feeds, &expected(&case, OLD, &[(5, 150)], &[6]), &joiners);
     }
     assert_eq!(
         costs,

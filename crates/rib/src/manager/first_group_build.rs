@@ -334,13 +334,13 @@ impl RibManager {
             && self.pending_clean_policy_transition.is_none()
             && !self.unicast_release_partial()
             && self.first_group_slot_available()
-            && let Some((source, gid, exemplar)) = self.reload_build_pair(replacements)
+            && let Some((source, gid, exemplar)) = self.reload_build_pair(replacements, false)
         {
             let mut sessions: Vec<_> = replacements
                 .iter()
                 .filter(|r| {
                     !self.outbound_prefix_limits.contains_key(&r.peer)
-                        && self.resync_reconcile_since(r.peer).is_none()
+                        && !self.is_member_reconcile(r.peer)
                 })
                 .filter_map(|r| {
                     let peer = r.peer;
@@ -434,12 +434,21 @@ impl RibManager {
         // Pages use the group's inputs, not the original exemplar's session.
         // Re-pair with a surviving member; the FIFO then processes any
         // queued departure (including its withdrawals) against the new table.
+        // A completed join must not qualify a move on its own while the
+        // original member is dirty but has not started recovery yet.
+        let completed_join = self.authoritative_reload.as_ref().is_some_and(|reload| {
+            reload
+                .sessions
+                .iter()
+                .any(|s| s.joining && !self.is_initial_member_replay(s.peer))
+        });
         same_snapshot(source.vrp.as_ref(), self.vrp_table.as_ref())
             && same_snapshot(source.aspa.as_ref(), self.aspa_table.as_ref())
             && self
-                .reload_build_pair(authoritative_replacements(
-                    job.writer.as_deref().expect("accepted reload"),
-                ))
+                .reload_build_pair(
+                    authoritative_replacements(job.writer.as_deref().expect("accepted reload")),
+                    completed_join,
+                )
                 .is_some_and(|(old, new, _)| (old, new) == (source.gid, job.gid))
     }
 

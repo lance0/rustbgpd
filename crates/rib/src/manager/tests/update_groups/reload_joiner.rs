@@ -900,7 +900,7 @@ async fn run(case: Case) -> Outcome {
     // An ungrouped member's registration is not paced.
     let registered = metrics(&manager.metrics);
     // A joiner whose replay ends during the build starts near its end.
-    let near = if matches!(event, ReplayEnds | MarkerWithheld) {
+    let near = if matches!(event, ReplayEnds | MarkerWithheld | ReadyDeparts) {
         table.rows as usize / 4 * 3
     } else {
         1
@@ -1032,6 +1032,17 @@ async fn run(case: Case) -> Outcome {
         let place = |peer| run.targets.iter().position(|&t| t == peer).unwrap();
         let (place, other) = (place(affected), place(*others.last().unwrap()));
         let [announced, withdrawn, _] = run.feeds[other].sent;
+        if event == ReadyDeparts && !joined.is_empty() {
+            // A queued departure blocks further replay. Land it between
+            // the joiner's marker and publication instead.
+            let rider = run.feeds.iter().position(|f| f.peer == joined[0]).unwrap();
+            run.feeds[rider].held = None;
+            run.until("join before departure", |feeds| {
+                (feeds[rider].sent[2] == 1).then_some(())
+            })
+            .await;
+            check("departure before commit", latest().accepted);
+        }
         restoring = run.apply(&case, place, &mut wire);
         if restoring.is_some() {
             response = None;
@@ -1234,6 +1245,14 @@ async fn run(case: Case) -> Outcome {
         check("exact wire", feed.wire == wire);
         check("one End-of-RIB", feed.sent[2] == markers(peer));
         // The marker follows every route of the initial table.
+        if event == ReadyDeparts && joined.contains(&peer) {
+            let extra = Prefix::V4(row(table.rows + 1));
+            check(
+                "source present at marker",
+                feed.at_marker.remove(&extra).is_some(),
+            );
+            check("withdrawn after marker", feed.sent[1] == 1);
+        }
         let initial = feed.at_marker.keys().eq(wire.keys());
         // The departure's withdrawals can follow the marker.
         let departed = matches!(event, SourceDeparts | PrivateDeparts);
@@ -1471,6 +1490,13 @@ async fn held_events_wait_for_the_commit() {
 #[tokio::test(start_paused = true)]
 async fn a_departing_exemplar_preserves_the_other_members_pages() {
     let mut cases = Vec::new();
+    let joined = run(case(8, &[4], ReadyDeparts)).await;
+    let rules = vec![
+        ("between pages", joined.landed),
+        ("paged", joined.paged()),
+        ("completed join shared", joined.split(&joined.others[..1])),
+    ];
+    cases.push((joined, rules));
     for k in [8, 32] {
         for restore in [false, true] {
             for event in [ReadyGone, ReadyDeparts, ReadyReplaced] {

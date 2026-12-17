@@ -9525,7 +9525,7 @@ impl RibManager {
         self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause, None);
     }
 
-    fn policy_member_lagging(&self, peer: PeerId) -> bool {
+    pub(super) fn policy_member_lagging(&self, peer: PeerId) -> bool {
         self.dirty_peers.contains(&peer)
             || self.pending_regroup_baseline.contains_key(&peer)
             || self.pending_extra_withdraws.contains_key(&peer)
