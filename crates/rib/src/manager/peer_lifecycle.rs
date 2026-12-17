@@ -3265,18 +3265,33 @@ impl RibManager {
     /// re-reads the live-session record so a deferred completion always
     /// registers the CURRENT session's negotiated state.
     pub(super) fn complete_outbound_registration(&mut self, peer: PeerId) {
-        let pace = self.eligible_initial_member_replay(peer);
-        let unpaced = if pace {
+        if self.install_initial_replay(peer).is_some() {
+            self.send_initial_table(peer);
+        }
+    }
+
+    /// `Some` when an inline dump remains, with whether it must run alone
+    /// because replay admission refused this member.
+    fn install_initial_replay(&mut self, peer: PeerId) -> Option<bool> {
+        let eligible = self.eligible_initial_member_replay(peer);
+        let unpaced = if eligible {
             None
         } else {
             self.unpaced_initial_table_cause(peer, false)
         };
-        if self.install_outbound_registration(peer)
-            && !(pace && self.start_initial_member_replay(peer))
-        {
-            self.note_unpaced_initial_table(peer, unpaced);
-            self.send_initial_table(peer);
+        if !self.install_outbound_registration(peer) {
+            return None;
         }
+        let pace = eligible
+            && (self.loc_rib.len() >= self.initial_member_replay_min_routes()
+                || self
+                    .grouped_member_of(peer)
+                    .is_some_and(|gid| self.sparse_replay_group(gid)));
+        if pace && self.start_initial_member_replay(peer) {
+            return None;
+        }
+        self.note_unpaced_initial_table(peer, unpaced);
+        Some(pace)
     }
 
     /// Everything [`Self::complete_outbound_registration`] does before the
@@ -3621,21 +3636,12 @@ impl RibManager {
     pub(super) fn complete_deferred_registration(&mut self, leader: PeerId) {
         self.set_registration_slot_wait(false);
         self.note_replay_slot_wait(leader, None);
-        let pace = self.eligible_initial_member_replay(leader);
-        let unpaced = if pace {
-            None
-        } else {
-            self.unpaced_initial_table_cause(leader, false)
-        };
-        if !self.install_outbound_registration(leader)
-            || (pace && self.start_initial_member_replay(leader))
-        {
+        let Some(alone) = self.install_initial_replay(leader) else {
             return;
-        }
-        self.note_unpaced_initial_table(leader, unpaced);
+        };
         super::with_executor_handoff(|| {
             self.with_replacement_readiness(|manager| {
-                let members = if pace {
+                let members = if alone {
                     Vec::new()
                 } else {
                     manager.take_join_cohort(leader)
@@ -3704,6 +3710,10 @@ impl RibManager {
         if !rs_inert(profile.rs_control_asn) {
             return Vec::new();
         }
+        // Compatible joiners land in this same group. A small dense group
+        // cannot page, so it needs no registry lookup for each joiner.
+        let can_page = self.loc_rib.len() >= self.initial_member_replay_min_routes()
+            || self.sparse_replay_group(gid);
         let queued = std::mem::take(&mut self.pending_initial_registrations);
         let mut members = Vec::new();
         for (examined, peer) in queued.into_iter().enumerate() {
@@ -3736,7 +3746,7 @@ impl RibManager {
                 && !self.slow_isolated_peers.contains(&peer)
                 && !self.peer_orf_filters.contains_key(&peer)
                 && !self.peer_has_conditional_advertisements(peer)
-                && self.paced_replay_room(peer).is_none();
+                && (!can_page || self.paced_replay_room(peer).is_none());
             if joins {
                 members.push(peer);
             } else {
@@ -3908,9 +3918,9 @@ impl RibManager {
     ) -> Vec<super::update_groups::AdvEntry<'a>> {
         let mut replay = Vec::new();
         let mut unicast_deferral_exemptions = crate::fast_hash::FastMap::default();
+        #[cfg(test)]
+        let before = crate::test_support::VISITED_SLAB_SLOTS.get();
         for staged in group.table.iter() {
-            #[cfg(test)]
-            super::slice_timing::record_work("initial_member_replay_visits", 1);
             checkpoint();
             // adv(m) resolves the slot ([`GroupRibOut::adv_entry`],
             // ADR-0126 Decision 4): the staged winner for a
@@ -3930,6 +3940,11 @@ impl RibManager {
             }
             replay.push(entry);
         }
+        #[cfg(test)]
+        super::slice_timing::record_work(
+            "initial_member_replay_visits",
+            crate::test_support::VISITED_SLAB_SLOTS.get() - before,
+        );
         replay
     }
 

@@ -167,9 +167,18 @@ async fn deferred_collision_successor_waits_for_predecessor_withdrawals_and_keep
         ));
         m.advance_pending_initial_registration();
         assert_eq!(m.outbound_session_ids.get(&p), Some(&2));
-        let mut updates: Vec<_> = std::iter::from_fn(|| successor.try_recv().ok())
-            .map(delivered)
-            .collect();
+        // Predecessor cleanup left one survivor in a multi-page table.
+        // Registration installs the session before replay sends its marker.
+        let mut updates = Vec::new();
+        for _ in 0..10 {
+            updates.extend(std::iter::from_fn(|| successor.try_recv().ok()).map(delivered));
+            if !m.is_initial_member_replay(p) {
+                break;
+            }
+            m.wake_initial_member_replay();
+            m.service_initial_member_replay();
+        }
+        assert!(!m.is_initial_member_replay(p));
         assert_eq!(
             updates
                 .iter()

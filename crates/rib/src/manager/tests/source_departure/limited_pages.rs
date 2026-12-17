@@ -306,8 +306,14 @@ async fn check(limit: Option<u32>, private: bool, events: &[(Event, usize)]) -> 
     let mut bench = Bench::new(limit, private);
     assert!(bench.run_until(|| !OWED.get()).await.is_none());
     let mut between = 0;
+    let mut limited_reconnects = 0_u32;
     for (txn, &(event, turns)) in (2..).zip(events) {
         between += usize::from(LIVE.get());
+        if matches!(event, Event::ClientReconnects)
+            && (bench.limit != ceiling(None) || bench.reloads.iter().any(|(l, _)| l.is_some()))
+        {
+            limited_reconnects += 1;
+        }
         bench.event(event, txn);
         for _ in 0..turns {
             bench.turn().await;
@@ -334,7 +340,23 @@ async fn check(limit: Option<u32>, private: bool, events: &[(Event, usize)]) -> 
     }
     let markers = [limited.markers, unlimited.markers];
     assert_eq!(markers, [bench.markers, 1], "{what}: End-of-RIB");
-    assert_paced_fallbacks(&manager.metrics, &[]);
+    // A reconnect can now find a sparse group even with fewer than 10k
+    // routes. A configured limit refuses that replay once per reconnect;
+    // no departure or other job may fall back.
+    let refused = counter_metric_value(
+        &manager.metrics,
+        "bgp_rib_paced_fallback_total",
+        &[("job", "initial_replay"), ("cause", "prefix_limit")],
+    );
+    if refused > 0.0 {
+        assert!(refused <= f64::from(limited_reconnects), "{what}");
+        assert_paced_fallbacks(
+            &manager.metrics,
+            &[("initial_replay", "prefix_limit", refused)],
+        );
+    } else {
+        assert_paced_fallbacks(&manager.metrics, &[]);
+    }
     between
 }
 

@@ -2459,6 +2459,21 @@ impl AdmittedRecovery {
         true
     }
 
+    fn snapshot_growth(&self) -> usize {
+        if self.snapshots.len() == self.snapshots.capacity() {
+            (self.snapshots.capacity() * 2).max(1) * size_of::<Snapshot>() + size_of::<Snapshots>()
+        } else {
+            0
+        }
+    }
+
+    /// The daemon can admit even a full peer charge plus pool growth.
+    /// This also covers a shared mask sized before the group shrank.
+    pub(in crate::manager) fn has_full_replay_room(&self) -> bool {
+        self.daemon_limit.saturating_sub(self.used)
+            >= self.peer_limit.saturating_add(self.snapshot_growth())
+    }
+
     /// Where an initial replay over `rows` table rows fits: in the daemon
     /// budget now, only once the live initial replays release theirs, or
     /// under neither limit. A member of a join cohort that already holds the
@@ -2475,11 +2490,7 @@ impl AdmittedRecovery {
             .map(|i| &self.snapshots[i])
             .filter(|s| s.keyed);
         let rows = shared.map_or(rows, |s| s.keys.capacity());
-        let growth = if self.snapshots.len() == self.snapshots.capacity() {
-            (self.snapshots.capacity() * 2).max(1) * size_of::<Snapshot>() + size_of::<Snapshots>()
-        } else {
-            0
-        };
+        let growth = self.snapshot_growth();
         let Some((member, universe)) = Self::shared_words(rows).ok().and_then(|words| {
             Some((
                 words

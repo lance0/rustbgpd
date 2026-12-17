@@ -399,6 +399,15 @@ impl RibManager {
         if replays.is_empty() || replays.contains_key(&peer) {
             return None;
         }
+        // Only resolve a pending group under pressure. The installed group
+        // decides whether to page; the ledger still checks actual admission.
+        if !behind_budget
+            && replays.len() < super::peer_lifecycle::MAX_JOIN_COHORT
+            && self.loc_rib.len() < self.initial_member_replay_min_routes()
+            && self.pending_group_admitted.has_full_replay_room()
+        {
+            return None;
+        }
         let room = self.paced_replay_room(peer)?;
         if replays.len() >= super::peer_lifecycle::MAX_JOIN_COHORT {
             return Some(SlotWait::Cap);
@@ -415,6 +424,11 @@ impl RibManager {
             return None;
         }
         let (rows, gid) = self.pending_replay_rows(peer);
+        if self.loc_rib.len() < self.initial_member_replay_min_routes()
+            && !gid.is_some_and(|gid| self.sparse_replay_group(gid))
+        {
+            return None;
+        }
         let shared = gid.and_then(|gid| self.replay_cohort(self.replay_cohort_key(peer, gid)?));
         let room = self
             .pending_group_admitted
@@ -426,16 +440,15 @@ impl RibManager {
     /// still waiting reads the RS-control setting its session will install.
     fn replay_cohort_key(&self, peer: PeerId, gid: usize) -> Option<CohortKey> {
         let stamp = self.group_ribs.get(&gid)?.evpn_table_stamp;
-        // The pending setting is consumed when the session installs: while it
-        // is there, the installed one belongs to an older session.
-        let pending = self
+        // PeerUp has already moved the staged setting into its record.
+        // Until registration installs it, the peer map may name an older view.
+        let view = match self
             .live_sessions
             .get(&peer)
             .and_then(|sessions| sessions.last())
-            .and_then(|record| self.pending_peer_rs_control.get(&(peer, record.session_id)));
-        let view = match pending {
-            Some(view) => *view,
-            None => self.peer_rs_control.get(&peer).copied(),
+        {
+            Some(record) if record.registration_wait_since.is_some() => record.rs_control_asn,
+            _ => self.peer_rs_control.get(&peer).copied(),
         };
         Some((gid, stamp, view))
     }

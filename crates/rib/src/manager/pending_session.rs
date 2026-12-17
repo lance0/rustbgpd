@@ -122,6 +122,7 @@ impl<V> PendingSessionMap<V> {
     }
 
     /// One session's staged value.
+    #[cfg(test)]
     pub(super) fn get(&self, key: &(PeerId, u64)) -> Option<&V> {
         let (peer, session_id) = *key;
         match self.by_peer.get(&peer)? {

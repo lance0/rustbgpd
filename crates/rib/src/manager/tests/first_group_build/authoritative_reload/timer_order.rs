@@ -286,6 +286,9 @@ async fn run(timer: ExpiryTimer, reload: bool, sealed: bool, count: u16) {
         }
     });
     let mut actor = Box::pin(m.run_actor());
+    // A timer can leave holes in the published table. Its new member
+    // then receives pages, each of which needs the previous send released.
+    let mut views = vec![Wire::new(); feeds.len()];
     let mut poll = || {
         assert!(
             actor
@@ -293,6 +296,9 @@ async fn run(timer: ExpiryTimer, reload: bool, sealed: bool, count: u16) {
                 .poll(&mut Context::from_waker(Waker::noop()))
                 .is_pending()
         );
+        for (rx, view) in feeds.iter_mut().zip(&mut views) {
+            fold(rx, view);
+        }
     };
     poll();
     assert!(!reply.received());
@@ -315,7 +321,10 @@ async fn run(timer: ExpiryTimer, reload: bool, sealed: bool, count: u16) {
     drop(tx);
     let mut m = actor.await;
     assert!(m.protocol_deadlines().iter().all(|(_, d)| d.is_none()));
-    check_exports(timer, reload, sealed, &mut feeds, &mut witness);
+    for (rx, view) in feeds.iter_mut().zip(&mut views) {
+        fold(rx, view);
+    }
+    check_exports(timer, reload, sealed, &views, &mut witness);
     let released = if timer == ExpiryTimer::SelectionDeferral {
         count
     } else {
@@ -344,7 +353,7 @@ fn check_exports(
     timer: ExpiryTimer,
     reload: bool,
     sealed: bool,
-    feeds: &mut [Feed],
+    views: &[Wire],
     witness: &mut Feed,
 ) {
     let expected: Wire = (0..ROWS)
@@ -359,12 +368,10 @@ fn check_exports(
             )
         })
         .collect();
-    for rx in feeds {
-        let mut view = Wire::new();
-        fold(rx, &mut view);
+    for (i, view) in views.iter().enumerate() {
         assert!(
-            view == expected,
-            "{timer:?} reload={reload} sealed={sealed}: {} rows",
+            view == &expected,
+            "{timer:?} reload={reload} sealed={sealed} client={i}: {} rows",
             view.len()
         );
     }

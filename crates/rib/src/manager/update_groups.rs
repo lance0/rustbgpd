@@ -500,6 +500,8 @@ impl UpdateGroupRegistry {
         key: &mut GroupKey,
         policy: Option<&PolicyChain>,
     ) -> Option<usize> {
+        #[cfg(test)]
+        super::slice_timing::record_work("pending_group_lookup", 1);
         if let Some(policy) = policy {
             key.chain = Some(
                 self.chains

@@ -276,7 +276,11 @@ impl<T> RouteSlab<T> {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
-        self.segments.iter().flatten().filter_map(Option::as_ref)
+        let slots = self.segments.iter().flatten();
+        #[cfg(test)]
+        let slots =
+            slots.inspect(|_| crate::test_support::VISITED_SLAB_SLOTS.with(|n| n.set(n.get() + 1)));
+        slots.filter_map(Option::as_ref)
     }
 
     #[cfg(test)]

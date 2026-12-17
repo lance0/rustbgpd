@@ -312,7 +312,7 @@ flowchart TD
     E --> F["First member: build group table"]
     E -->|"later member or queued joiner"| T
     F --> N["Eligible single-best unicast: paced turns. Other shapes: in the replay turn"]
-    N --> T["Replay group table: paged at 10,000+ routes for single-best or policy-free per-client-best members, otherwise one turn"]
+    N --> T["Replay group table: eligible at 10,000+ routes or when a sparse group spans more than one page"]
     T --> X["End-of-RIB per family"]
     V --> X
 ```
@@ -476,7 +476,10 @@ holds under [Restart](#restart)).
 - Paged replay: a member of a single-best group, or of a per-client-best
   group with no export policy, joining a table of at least 10,000 routes
   receives it in pages of about 1,024 keys, with other peers' updates
-  between pages. A client joining an existing single-best group can also
+  between pages. Below that threshold, the same replay applies when an
+  existing group has vacant slots and more than 1,024 slots in total. A
+  large withdrawal can leave such a group with very few live routes.
+  A client joining an existing single-best group can also
   negotiate IPv4 or IPv6 FlowSpec alongside unicast if the FlowSpec
   Loc-RIB is empty when it registers. A rule arriving during replay uses
   normal FlowSpec delivery. This exception does not apply to building

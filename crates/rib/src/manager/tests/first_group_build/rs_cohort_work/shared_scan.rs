@@ -128,6 +128,163 @@ fn table_from(source: Ipv4Addr, rows: usize) -> HashMap<Prefix, PeerId> {
         .collect()
 }
 
+fn after_shrink(original: u16, live: u16) -> Published {
+    let mut published = published_with(usize::from(original));
+    shrink(&mut published, original, live);
+    published
+}
+
+fn shrink(published: &mut Published, original: u16, live: u16) {
+    let Published {
+        manager,
+        _founder: founder,
+        ..
+    } = published;
+    let gid = manager.grouped_member_of(receiver(200)).unwrap();
+    let withdrawn: Vec<_> = (live..original).map(|i| (prefixes(i)[0], 0)).collect();
+    for chunk in withdrawn.chunks(128) {
+        let mut update = test_routes_received(peer_v4(SOURCE), Vec::new());
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+            unreachable!()
+        };
+        withdrawn.extend_from_slice(chunk);
+        manager.handle_update(update);
+        drain_route_chunks(manager);
+        while founder.try_recv().is_ok() {}
+    }
+    assert_eq!(manager.grouped_member_of(receiver(200)), Some(gid));
+    let group = &manager.group_ribs[&gid];
+    assert_eq!(group.table.unicast_slot_count(), usize::from(original));
+    assert_eq!(group.table.len(), usize::from(live));
+    assert_eq!(manager.loc_rib.len(), usize::from(live));
+    manager.first_group_build_min_routes = crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES;
+    manager.initial_dump_defer_min_routes = crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES;
+    manager.initial_member_replays.min_routes = None;
+}
+
+#[test]
+fn sparse_join_prices_the_older_cohorts_mask_after_withdrawals() {
+    let mut published = published_with(32_768);
+    let holder = rs_client(&mut published.manager, 1, 1);
+    settle(&mut published.manager);
+    assert!(published.manager.is_initial_member_replay(receiver(1)));
+    shrink(&mut published, 32_768, 1);
+    let manager = &mut published.manager;
+    let ledger = &mut manager.pending_group_admitted;
+    // A one-row proof fits. The mask over the holder's 32,768 keys does not.
+    ledger.set_test_daemon_limit(ledger.bytes() + 2_048);
+    let mut joiner = rs_client(manager, 2, 64);
+    assert!(joiner.try_recv().is_err(), "must not dump inline");
+    assert!(manager.pending_initial_registrations.contains(&receiver(2)));
+    drop(holder);
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: receiver(1),
+        session_id: 1,
+    });
+    let (_, paced) = advance_until_complete(manager, &mut [(2, joiner)], 1, 1);
+    assert!(paced[0]);
+}
+
+#[test]
+fn sparse_join_waits_for_proof_credit_for_its_own_control_view() {
+    let mut published = after_shrink(8_192, 1_142);
+    let manager = &mut published.manager;
+    let before = manager.pending_group_admitted.bytes();
+    let holder = client(manager, 1, 1, None, &V4);
+    assert!(manager.is_initial_member_replay(receiver(1)));
+    let ledger = &mut manager.pending_group_admitted;
+    // Room for a shared mask but not a second table. The RS-control client
+    // cannot use the transparent holder's proof even though it joins its group.
+    let charge = ledger.bytes() - before;
+    ledger.set_test_daemon_limit(ledger.bytes() + charge / 2);
+    let mut joiner = rs_client(manager, 2, 64);
+    settle(manager);
+    assert!(joiner.try_recv().is_err(), "must not dump inline");
+    assert!(manager.pending_initial_registrations.contains(&receiver(2)));
+    advance_until_complete(manager, &mut [(1, holder)], 1_142, 1);
+    let (peak, paced) = advance_until_complete(manager, &mut [(2, joiner)], 1_142, 1);
+    assert!(paced[0] && peak <= REGISTRATION_PAGE_SIZE);
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+}
+
+#[tokio::test]
+async fn a_warm_rs_join_bounds_slots_visited_after_the_group_shrinks() {
+    let mut counts = Vec::new();
+    for (original, live, joiners) in [
+        (128, 128, 1),
+        (8_192, 128, 1),
+        (32_768, 128, 1),
+        // Fourteen producers return together before restoring their routes.
+        (32_000, 1_142, 14),
+    ] {
+        let Published {
+            manager,
+            tx,
+            _founder,
+            ..
+        } = after_shrink(original, live);
+        let gid = manager.grouped_member_of(receiver(200)).unwrap();
+
+        let mut riders = Vec::new();
+        for n in 1..=joiners {
+            let peer = receiver(n);
+            tx.try_send(RibUpdate::SetPeerRsControl {
+                peer,
+                session_id: 1,
+                rs_control_asn: Some(RS_ASN),
+            })
+            .unwrap();
+            let (out, rx) = mpsc::channel(64);
+            let mut up = test_peer_up(peer, 1, out);
+            let RibUpdate::PeerUp { peer_asn, .. } = &mut up else {
+                unreachable!()
+            };
+            *peer_asn = 64_600 + u32::from(n);
+            tx.try_send(up).unwrap();
+            riders.push(Rider::new(n, rx));
+        }
+        let mut actor = Box::pin(manager.run_actor());
+        let mut tx = Some(tx);
+        let (mut peak, mut peak_rows) = (0, 0);
+        let lookups = work("pending_group_lookup");
+        let run = poll_fn(|cx| {
+            let before = work("initial_member_replay_visits");
+            let result = actor.as_mut().poll(cx);
+            peak = peak.max(work("initial_member_replay_visits") - before);
+            let mut rows = 0;
+            for rider in &mut riders {
+                let old = rider.rows.len();
+                rider.read();
+                rows += rider.rows.len() - old;
+            }
+            peak_rows = peak_rows.max(rows);
+            if riders.iter().all(|r| r.markers != 0) && tx.take().is_some() {
+                cx.waker().wake_by_ref();
+            }
+            result
+        });
+        let manager = tokio::time::timeout(std::time::Duration::from_secs(30), run)
+            .await
+            .expect("the warm join must finish");
+        assert_eq!(work("pending_group_lookup"), lookups, "no registry rescan");
+        let expected = table_from(SOURCE, usize::from(live));
+        for rider in riders {
+            let peer = receiver(rider.n);
+            assert_eq!(manager.grouped_member_of(peer), Some(gid));
+            assert_eq!(manager.peer_rs_control.get(&peer), Some(&RS_ASN));
+            assert_eq!(rider.table, expected);
+            assert_eq!((rider.rows.len(), rider.markers), (usize::from(live), 1));
+        }
+        crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+        counts.push((original, joiners, peak, peak_rows));
+    }
+    eprintln!("(original slots, joiners, peak visits, peak delivered): {counts:?}");
+    for (_, _, visits, delivered) in &counts {
+        assert!((1..=REGISTRATION_PAGE_SIZE).contains(visits), "{counts:?}");
+        assert!(*delivered <= REGISTRATION_PAGE_SIZE, "{counts:?}");
+    }
+}
+
 // The cohort resolves each page of its scan once: one universe lookup and
 // one winner per key, whatever the riders. Each rider then takes the page's
 // rows as one shared payload with one encode cell.
