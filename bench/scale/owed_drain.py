@@ -15,6 +15,18 @@ Per mode, in observation order within each record type:
 The keys record samples open rows at tick entry and held row credit on
 both sides. Neither is inferred from debt. A tick closes the distribution window
 before draining. All input prefixes are distinct; no split UPDATEs.
+
+Capture a parent trace in a disposable worktree (bash, from the repo root):
+  set -eo pipefail
+  git worktree add --detach ../owed-parent f1e3eaafbc359f981490fc0aa88768923b1e0d5d
+  git -C ../owed-parent apply - < docs/perf/artifacts/owed-drain-2026-12/parent-harness.patch
+  (cd ../owed-parent && CARGO_INCREMENTAL=0 cargo test --locked --profile scale \\
+    -p rustbgpd-rib --lib --features bench-internals measure_owed_schedule \\
+    -- --nocapture --test-threads=1) 2>&1 | tee parent.log
+  python3 bench/scale/owed_drain.py parent.log
+
+Use the patch only for this test. It removes the test-only checkpoint
+tally and full-table stale-counter scans from the measured path.
 """
 
 import argparse
@@ -35,14 +47,21 @@ SHAPES = {"idle": (SEED, 0), "bare": (0, BULK), "loaded": (SEED, BULK)}
 
 def _records(text):
     records = {mode: {tag: [] for tag in ("chunk", "tick", "keys", "exact")} for mode in SHAPES}
-    require(text.count("test result: ok. 1 passed; 0 failed;") == 1, "missing successful probe")
+    passed = False
     for line in text.splitlines():
+        if line.startswith("test result:"):
+            require(not passed and line.startswith("test result: ok. 1 passed; 0 failed;"),
+                    "expected one successful probe")
+            passed = True
+            continue
         fields = line.rsplit(" ... ", 1)[-1].split()
         if not fields or fields[0] not in ("tick", "keys", "chunk", "exact"):
             continue
+        require(not passed, "record after successful probe")
         require(len(fields) >= 2 and fields[1] in SHAPES, f"invalid record: {line}")
         tag, mode, *values = fields
         records[mode][tag].append(values)
+    require(passed, "missing successful probe")
     return records
 
 
@@ -87,9 +106,12 @@ def _drain(mode, records, spans, bulk):
                 and (total < bulk or not open_rows), f"{label}: invalid open window")
         # A receiver that caught up can stream subsequent inputs directly;
         # its share is already held credit, not more debt.
-        distributed = PEERS * (added - open_rows)
+        # Each such receiver must already hold its seed and all prior rows.
+        caught_up_limit = sent // (SEED + previous)
+        distributed = added - open_rows
         direct = credit_in - sent
-        require(0 <= direct <= distributed and entry == debt + distributed - direct,
+        require(0 <= direct <= caught_up_limit * distributed and direct % MESSAGE == 0
+                and entry == debt + PEERS * distributed - direct,
                 f"{label}: entry debt mismatch")
         settled = entry + PEERS * open_rows
         require(0 <= debt_out < settled and credit - credit_in == settled - debt_out,

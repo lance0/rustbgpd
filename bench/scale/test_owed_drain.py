@@ -58,6 +58,24 @@ class OwedDrainTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "conserve"):
             reduce_trace(tail.replace("392192", "393216"))
 
+    def test_paired_debt_and_credit_cannot_invent_direct_sends(self):
+        for old, new in [
+            # No receiver has received any seed rows before the first tick.
+            ("229376 176128 true 0 0", "228352 176128 true 0 1024"),
+            # 66,560 held copies can cover two complete receivers, not three.
+            ("326656 0 false 0 66560", "272896 0 false 0 120320"),
+        ]:
+            with self.subTest(new=new), self.assertRaisesRegex(ValueError, "entry debt"):
+                reduce_trace(trace().replace(old, new))
+
+    def test_success_must_follow_records_and_be_the_only_result(self):
+        records, success = trace().rsplit("\n", 1)
+        failed = "test result: FAILED. 0 passed; 1 failed;"
+        for log in (records, f"{success}\n{records}", f"{success}\n{records}\n{failed}",
+                    f"{trace()}\n{failed}", f"{trace()}\n{success}"):
+            with self.assertRaisesRegex(ValueError, "successful probe"):
+                reduce_trace(log)
+
     def test_reject_corruption(self):
         for old, new, reason in [
             ("192512", "192511", "entry debt"),
