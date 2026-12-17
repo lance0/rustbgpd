@@ -1355,8 +1355,12 @@ session end behind a claimed export-policy change:
   than half full on 64 build turns of one attempt, until the build
   commits (`BEHIND_TURNS_BEFORE_SEAL` in
   [`first_group_build.rs`](../../crates/rib/src/manager/first_group_build.rs)),
-  and after an overflow restarts the build. The count adds up over the
-  attempt. In the tested shape, an UPDATE of 16,378 routes (16 route
+  and after an overflow restarts the build. Even if repairs keep up, the
+  waiting writer holds the queue once table growth has forced it to rescan
+  64 pages of the current build. If a policy change needs a different
+  destination, the initial build gives up its slot instead. Each count
+  adds up over one attempt.
+  In the tested shape, an UPDATE of 16,378 routes (16 route
   chunks of 1,024) keeps the log past half for 13 turns, so four back to
   back fit the budget and five spend it. That is not the largest UPDATE:
   an Extended Message of 65,534 bytes can withdraw 21,837 distinct /16
