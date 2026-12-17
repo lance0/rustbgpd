@@ -1120,26 +1120,44 @@ impl RibManager {
         if !self.pending_group_admitted.begin_reconcile(peer) {
             return Err(Some(PacedFallbackCause::MissingProof));
         }
-        self.enroll_grouped_reconcile(peer, gid);
+        self.enroll_grouped_reconcile(peer, gid, 0);
         Ok(())
     }
 
-    /// Take over a dirty writer even if a slot opened since hand-back, or
-    /// redirect its ongoing resync. A join still owns its own scan and marker.
+    /// Take over a dirty writer or redirect a resync or partial join. The
+    /// join's End-of-RIB stays held until the new reconcile finishes.
     pub(super) fn move_blocked_policy_member(&mut self, peer: PeerId, destination: usize) -> bool {
-        let live = match self.initial_member_replays.members.get(&peer) {
-            Some(replay) if replay.resync => true,
-            None if self.dirty_peers.contains(&peer) => false,
-            _ => return false,
-        };
+        let replay = self.initial_member_replays.members.get(&peer);
+        let live = replay.is_some();
+        if !live && !self.dirty_peers.contains(&peer) {
+            return false;
+        }
         let Ok(source) = self.resync_reconcile_refusal(peer, live) else {
             return false;
         };
+        // Don't transfer an unfinished proof universe or another writer's
+        // admissions. The first page can still be using this writer's credit.
+        if let Some(job) = replay
+            && (!matches!(job.phase, Phase::Send)
+                || job.gid != source
+                || job.table_stamp != self.group_ribs[&source].evpn_table_stamp
+                || !self.replay_writer_current(peer, job))
+        {
+            return false;
+        }
         if source == destination
             || self.outbound_channel_gone(peer)
             || !self.shared_policy_transition_ready_but_replay(peer)
             || !self.can_move_reconciling_member(peer, source, destination)
         {
+            return false;
+        }
+
+        // A policy move discards the scan just like a repair overflow.
+        // Redirecting a still-pending rewind costs no second restart.
+        let rearms = replay.map_or(0, |job| job.rearms + u16::from(!job.rewind));
+        if rearms > MAX_REARMS {
+            self.recover_initial_member_replay(peer, PacedFallbackCause::Lag);
             return false;
         }
 
@@ -1155,11 +1173,11 @@ impl RibManager {
         self.drop_peer_owing(peer);
         self.set_selection_partial_caught_up(peer, false);
         self.move_reconciling_member(peer, source, destination);
-        self.enroll_grouped_reconcile(peer, destination);
+        self.enroll_grouped_reconcile(peer, destination, rearms);
         true
     }
 
-    fn enroll_grouped_reconcile(&mut self, peer: PeerId, gid: usize) {
+    fn enroll_grouped_reconcile(&mut self, peer: PeerId, gid: usize, rearms: u16) {
         let forced = self.force_outbound_peers.remove(&peer);
         self.dirty_peers.remove(&peer);
         self.initial_member_replays.one_turn.remove(&peer);
@@ -1183,7 +1201,7 @@ impl RibManager {
                 mode: Mode::Reconcile,
                 // R1 starts at the member's first turn, after any source departure.
                 rewind: true,
-                rearms: 0,
+                rearms,
                 forced,
                 swept: None,
                 sweep_done: false,
@@ -1264,6 +1282,15 @@ impl RibManager {
         self.loc_rib.start_member_replay_scan(peer);
     }
 
+    fn replay_writer_current(&self, peer: PeerId, job: &Replay) -> bool {
+        !job.sender.is_closed()
+            && self.outbound_session_ids.get(&peer) == Some(&job.session)
+            && self
+                .outbound_peers
+                .get(&peer)
+                .is_some_and(|tx| tx.same_channel(&job.sender))
+    }
+
     fn advance_initial_member_replay(&mut self, peer: PeerId) {
         // The ingest owner publishes accumulated Loc-RIB changes to the group at
         // its window boundary. Never consume their repairs against the old table.
@@ -1274,13 +1301,7 @@ impl RibManager {
         let Some(job) = self.initial_member_replays.members.get(&peer) else {
             return;
         };
-        if job.sender.is_closed()
-            || self.outbound_session_ids.get(&peer) != Some(&job.session)
-            || !self
-                .outbound_peers
-                .get(&peer)
-                .is_some_and(|tx| tx.same_channel(&job.sender))
-        {
+        if !self.replay_writer_current(peer, job) {
             self.abort_initial_member_replay(peer);
             return;
         }
@@ -1304,18 +1325,22 @@ impl RibManager {
                 self.group_recovery_fallback(peer)
                     .map_or(PacedFallbackCause::AlreadyDirty, Into::into),
             )
-        } else if self
-            .pending_group_admitted
-            .initial_replay_sparse_len(peer)
-            .is_none()
-        {
-            Some(PacedFallbackCause::MissingProof)
-        } else {
-            if rewind {
-                self.rewind_initial_member_replay(peer);
+        } else if let Some(sparse) = self.pending_group_admitted.initial_replay_sparse_len(peer) {
+            // A redirected join still owes End-of-RIB. Count actual admissions
+            // outside its original mask, not the current tables: either group
+            // can change while its writer waits. A page can shift the whole
+            // sparse run, so don't start another over more than a page.
+            if sparse > REGISTRATION_PAGE_SIZE && job.resync && self.eor.owes_peer(peer) {
+                Some(PacedFallbackCause::GroupChanged)
+            } else {
+                if rewind {
+                    self.rewind_initial_member_replay(peer);
+                }
+                (self.replay_scan_status(peer) == RegistrationScanStatus::Overflow)
+                    .then_some(PacedFallbackCause::ScanRepairLimit)
             }
-            (self.replay_scan_status(peer) == RegistrationScanStatus::Overflow)
-                .then_some(PacedFallbackCause::ScanRepairLimit)
+        } else {
+            Some(PacedFallbackCause::MissingProof)
         };
         if let Some(cause) = invalidation {
             // A reconcile is scheduled again and rewinds at its next turn.
