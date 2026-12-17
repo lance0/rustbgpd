@@ -59,8 +59,18 @@ An offline test or a reduced smoke does not replace a measured run.
   not detect a competitor that starts and finishes inside the cell.
 - Fix the cells and bars before measuring. For a new parent-relative timing
   qualification, build distinct parent/candidate binaries and run A/A, ABBA,
-  then confirmation. Follow a retained receipt's pinned protocol when replaying
-  it; a driver's default repetition count need not implement that schedule.
+  then confirmation; timing ratios remain directional
+  (`max(1.02, A/A + 0.01)`, second parent mean over first parent mean).
+  For a new parent-relative peak or settled memory qualification, freeze the
+  direction-independent A/A spread limit
+  `max(1.02, larger A/A mean / smaller A/A mean + 0.01)` before dispatch and
+  fail only when both ABBA and confirmation (`candidate mean / parent mean`)
+  exceed that limit; byte counts, memory ceilings, credit bounds, and
+  zero-swap safeguards remain strict. Apply this memory rule prospectively;
+  follow a retained receipt's pinned protocol when replaying it, and keep
+  earlier campaign verdicts, comparators, raw operands, and frozen limits as
+  history (a driver's default repetition count need not implement that
+  schedule).
 - `PASS` means the declared checks passed for that shape; `FAIL` means valid
   evidence missed a bar; `INVALID` means the instrument, provenance or host
   conditions cannot support a verdict. Consult the harness for its exact bars
