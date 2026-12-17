@@ -1124,17 +1124,27 @@ impl RibManager {
         Ok(())
     }
 
-    /// Take over a dirty writer even if a slot opened since hand-back, or
-    /// redirect its ongoing resync. A join still owns its own scan and marker.
+    /// Take over a dirty writer or redirect a resync or partial join. The
+    /// join's End-of-RIB stays held until the new reconcile finishes.
     pub(super) fn move_blocked_policy_member(&mut self, peer: PeerId, destination: usize) -> bool {
-        let live = match self.initial_member_replays.members.get(&peer) {
-            Some(replay) if replay.resync => true,
-            None if self.dirty_peers.contains(&peer) => false,
-            _ => return false,
-        };
+        let replay = self.initial_member_replays.members.get(&peer);
+        let live = replay.is_some();
+        if !live && !self.dirty_peers.contains(&peer) {
+            return false;
+        }
         let Ok(source) = self.resync_reconcile_refusal(peer, live) else {
             return false;
         };
+        // Don't transfer an unfinished proof universe or another writer's
+        // admissions. The first page can still be using this writer's credit.
+        if let Some(job) = replay
+            && (!matches!(job.phase, Phase::Send)
+                || job.gid != source
+                || job.table_stamp != self.group_ribs[&source].evpn_table_stamp
+                || !self.replay_writer_current(peer, job))
+        {
+            return false;
+        }
         if source == destination
             || self.outbound_channel_gone(peer)
             || !self.shared_policy_transition_ready_but_replay(peer)
@@ -1264,6 +1274,15 @@ impl RibManager {
         self.loc_rib.start_member_replay_scan(peer);
     }
 
+    fn replay_writer_current(&self, peer: PeerId, job: &Replay) -> bool {
+        !job.sender.is_closed()
+            && self.outbound_session_ids.get(&peer) == Some(&job.session)
+            && self
+                .outbound_peers
+                .get(&peer)
+                .is_some_and(|tx| tx.same_channel(&job.sender))
+    }
+
     fn advance_initial_member_replay(&mut self, peer: PeerId) {
         // The ingest owner publishes accumulated Loc-RIB changes to the group at
         // its window boundary. Never consume their repairs against the old table.
@@ -1274,13 +1293,7 @@ impl RibManager {
         let Some(job) = self.initial_member_replays.members.get(&peer) else {
             return;
         };
-        if job.sender.is_closed()
-            || self.outbound_session_ids.get(&peer) != Some(&job.session)
-            || !self
-                .outbound_peers
-                .get(&peer)
-                .is_some_and(|tx| tx.same_channel(&job.sender))
-        {
+        if !self.replay_writer_current(peer, job) {
             self.abort_initial_member_replay(peer);
             return;
         }

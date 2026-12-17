@@ -505,8 +505,11 @@ holds under [Restart](#restart)).
   once. A replay that rewinds more than 8 times (repair-log overflows, or
   dirty marks and refreshes arriving faster than its rescan finishes) takes
   one resync instead (counted as `lag`), so the repair log stays capped and
-  the join completes. A regroup or a lost
-  admitted-key proof still takes the resync, at the 10 ms backlog cadence,
+  the join completes. A policy reload can redirect a partial unicast
+  replay to an already published group. The member reconciles in pages
+  against the routes its current writer accepted, then sends End-of-RIB.
+  Other regroups and a lost admitted-key proof still take the resync,
+  at the 10 ms backlog cadence,
   and so does a dirty mark from another path that the member's resync could
   not reconcile either (see Group member, below); otherwise the replay
   reconciles that resync. Tests:

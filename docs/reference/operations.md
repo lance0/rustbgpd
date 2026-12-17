@@ -2532,6 +2532,9 @@ A returning member that finishes its initial table during the build can
 share the policy change without receiving the whole table again. It must
 still have the same session and writer and be fully caught up. An unfinished
 replay or a build that falls back still requires a separate policy check.
+If a unicast replay has started sending and its record of accepted routes
+is complete, that check can move it to an existing group in pages. The
+client receives End-of-RIB only after it has caught up under the new policy.
 
 For `authoritative_cohort`, a refused cohort counts once per batch command.
 If 700 members of one cohort are submitted in seven batches of 100 and each

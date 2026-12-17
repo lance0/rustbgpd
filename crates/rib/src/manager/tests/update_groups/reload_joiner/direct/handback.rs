@@ -5,6 +5,7 @@ use crate::manager::tests::grouped_move_work::measured;
 mod destinations;
 mod dirty_reconcile;
 mod dual_stack;
+mod live_replay;
 
 const N: u32 = 1536;
 
