@@ -8,6 +8,67 @@ mod dual_stack;
 
 const N: u32 = 1536;
 
+/// Count the caller's remaining commands too: an empty commit-turn resync
+/// count alone missed the last member doing a full recapture and resend.
+#[tokio::test(start_paused = true)]
+async fn finished_joiners_need_no_extra_table_walk() {
+    let mut costs = Vec::new();
+    for k in [8, 32] {
+        let (mut m, mut feeds, case) = setup(1, k, 1);
+        let joiners: Vec<_> = (0..k).map(joiner).collect();
+        let target = &case.table.policies[1];
+        let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
+        let reply = submit(&mut m, &peers, target, false);
+        assert!(m.accepted_reload_build());
+        m.advance_first_group_build();
+        for feed in &mut feeds {
+            feed.held = None;
+        }
+        for &peer in &joiners {
+            finish_replay(&mut m, &mut feeds, peer);
+        }
+        exact(&feeds, &case.table.wire(OLD, None), &joiners);
+
+        // A source update after replay but before publication must reach
+        // every writer and be present in the repaired destination.
+        churn_fixture_source(
+            &mut m,
+            vec![make_route_with_lp(row(5), OVERLAP_SOURCE, 150)],
+            vec![Prefix::V4(row(6))],
+        );
+        feeds.iter_mut().for_each(Feed::read);
+        exact(&feeds, &expected(&case, OLD, &[(5, 150)], &[6]), &joiners);
+        let before = m.adj_rib_out_commit_stats.group_capture_projections;
+        let back = finish(&mut m, reply);
+        let mut rows = 0;
+        for &peer in &back {
+            let ((), work) = measured(|| retry(&mut m, peer, target, false));
+            rows += work.total("resync table rows");
+            feeds.iter_mut().for_each(Feed::read);
+        }
+        let captures = m.adj_rib_out_commit_stats.group_capture_projections - before;
+        let mut largest = 0;
+        while m.optional_destination_retirement_active() {
+            largest = largest.max(m.advance_optional_destination_retirement());
+        }
+        costs.push((back.len(), captures, rows, largest));
+        settle(&mut m, &mut feeds);
+        exact(&feeds, &expected(&case, NEW, &[(5, 150)], &[6]), &joiners);
+        assert!(feeds.iter().all(|f| f.sent[1] == 1));
+
+        // The next forward reload must see a single, fully moved group.
+        let next = submit(&mut m, &peers, &case.table.policies[0], false);
+        assert!(m.accepted_reload_build());
+        assert_eq!(finish(&mut m, next), Vec::<PeerId>::new());
+        settle(&mut m, &mut feeds);
+        exact(&feeds, &expected(&case, OLD, &[(5, 150)], &[6]), &joiners);
+    }
+    assert_eq!(
+        costs,
+        [(0, 0, 0, crate::loc_rib::REGISTRATION_PAGE_SIZE); 2]
+    );
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Miss {
     Behind,

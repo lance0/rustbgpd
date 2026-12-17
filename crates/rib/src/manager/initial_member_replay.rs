@@ -291,6 +291,15 @@ impl RibManager {
         self.initial_member_replays.members.contains_key(&peer)
     }
 
+    /// A rider evicted from its cohort can be reconciling without a dirty
+    /// episode, even while it still owes the initial End-of-RIB.
+    pub(super) fn is_member_reconcile(&self, peer: PeerId) -> bool {
+        self.initial_member_replays
+            .members
+            .get(&peer)
+            .is_some_and(|replay| replay.mode == Mode::Reconcile)
+    }
+
     /// A queued change is already in the group table but not yet accepted by
     /// the member's writer, so its admission proof no longer describes the
     /// advertised attributes of that key.

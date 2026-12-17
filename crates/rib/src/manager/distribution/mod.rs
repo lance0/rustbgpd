@@ -9117,7 +9117,10 @@ impl RibManager {
             u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX);
 
         let large_table = self.loc_rib.len() >= self.initial_member_replay_min_routes();
-        let defer_retries = large_table && matches!(mode, ResidualMode::DeferChanged);
+        // A withdrawal can cross the threshold between build pages. Keep
+        // the reservation split for the destination we already repaired.
+        let defer_retries = matches!(mode, ResidualMode::DeferChanged)
+            && (large_table || self.reload_destination_ready());
         let mut retry_peers = Vec::new();
         let mut n_shared_members = 0_usize;
         let mut n_destination_groups = 0_usize;
@@ -9133,12 +9136,12 @@ impl RibManager {
             // The shared delta re-exports unicast only; a mover with any
             // other sendable family or private-family row takes the
             // per-member path, which re-exports every family.
-            // An accepted reload's commit hands back every member it left
-            // out at acceptance, even one whose replay has since ended.
+            // A completed join may share the paged result only with the
+            // same lag, writer and reservation checks as a ready member.
             let mut counted_refusal = false;
             members.retain(|&peer| {
                 if self.shared_policy_transition_member_ready(peer)
-                    && self.reload_session_member(peer)
+                    && self.reload_session_member(peer, defer_retries.then_some(destination))
                 {
                     // Keep OLD authoritative until this member's paced
                     // command can move it and give it one retry.
@@ -9525,7 +9528,7 @@ impl RibManager {
         self.note_paced_fallback(PacedJob::AuthoritativeCohort, cause, None);
     }
 
-    fn policy_member_lagging(&self, peer: PeerId) -> bool {
+    pub(super) fn policy_member_lagging(&self, peer: PeerId) -> bool {
         self.dirty_peers.contains(&peer)
             || self.pending_regroup_baseline.contains_key(&peer)
             || self.pending_extra_withdraws.contains_key(&peer)
@@ -9917,6 +9920,9 @@ impl RibManager {
                     receipt.emits_degraded += 1;
                 }
             }
+        }
+        if paged_build && handback.is_some() {
+            receipt.emits_degraded += self.release_unanchored_joins(&mut prepared);
         }
         if let Some((residual, unused)) = handback
             && prepared.len() != members.len()

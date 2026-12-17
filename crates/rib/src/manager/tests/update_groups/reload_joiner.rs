@@ -1,7 +1,6 @@
 //! Export-policy reloads whose cohort includes members still in their initial
-//! replay. The other members' table is built in pages. Both the paged and the
-//! fallback commit hand every member that was replaying at acceptance back to
-//! its own command, even one whose replay has since ended.
+//! replay. Only a successful paged commit can include a joiner that finished
+//! cleanly during the build. Fallbacks leave it for its own command.
 //!
 //! Each case sends the peer manager's messages, in its order, to the real
 //! actor, and polls it one turn at a time. Its validity (setup, the replays,
@@ -610,12 +609,27 @@ impl Run {
         settled
     }
 
+    fn change_limit(&mut self, peer: PeerId, rows: u32) {
+        let mut config = crate::update::OutboundPrefixLimitConfig::default();
+        let limit = crate::update::OutboundPrefixLimitPair {
+            ipv4: std::num::NonZeroU32::new(4 * rows),
+            ipv6: None,
+        };
+        config.neighbors.insert(peer.endpoint().unwrap(), limit);
+        let (reply, prepared) = oneshot::channel();
+        let (txn, activate) = (1, true);
+        self.send(RibUpdate::PrepareOutboundPrefixLimits { txn, config, reply });
+        let (reply, applied) = oneshot::channel();
+        self.send(RibUpdate::ApplyOutboundPrefixLimits {
+            txn,
+            activate,
+            reply,
+        });
+        self.limits.push((prepared, applied));
+    }
+
     /// Apply the event to the member at `place`, and any route change to
     /// `wire`. Returns the reply of a rollback it starts.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one arm per event, in the enum's order"
-    )]
     fn apply(&mut self, case: &Case, place: usize, wire: &mut Wire) -> Option<Reply> {
         let (peer, new) = (self.feeds[place].peer, &case.table.policies[1]);
         let down = RibUpdate::PeerDown {
@@ -672,24 +686,7 @@ impl Run {
                 });
                 self.send(test_routes_received(source, routes.collect()));
             }
-            LimitChange => {
-                let mut config = crate::update::OutboundPrefixLimitConfig::default();
-                let limit = crate::update::OutboundPrefixLimitPair {
-                    ipv4: std::num::NonZeroU32::new(4 * case.table.rows),
-                    ipv6: None,
-                };
-                config.neighbors.insert(peer.endpoint().unwrap(), limit);
-                let (reply, prepared) = oneshot::channel();
-                let (txn, activate) = (1, true);
-                self.send(RibUpdate::PrepareOutboundPrefixLimits { txn, config, reply });
-                let (reply, applied) = oneshot::channel();
-                self.send(RibUpdate::ApplyOutboundPrefixLimits {
-                    txn,
-                    activate,
-                    reply,
-                });
-                self.limits.push((prepared, applied));
-            }
+            LimitChange => self.change_limit(peer, case.table.rows),
             SourceDeparts => {
                 wire.clear();
                 self.send(RibUpdate::PeerDown {
@@ -903,7 +900,7 @@ async fn run(case: Case) -> Outcome {
     // An ungrouped member's registration is not paced.
     let registered = metrics(&manager.metrics);
     // A joiner whose replay ends during the build starts near its end.
-    let near = if matches!(event, ReplayEnds | MarkerWithheld) {
+    let near = if matches!(event, ReplayEnds | MarkerWithheld | ReadyDeparts) {
         table.rows as usize / 4 * 3
     } else {
         1
@@ -1035,6 +1032,17 @@ async fn run(case: Case) -> Outcome {
         let place = |peer| run.targets.iter().position(|&t| t == peer).unwrap();
         let (place, other) = (place(affected), place(*others.last().unwrap()));
         let [announced, withdrawn, _] = run.feeds[other].sent;
+        if event == ReadyDeparts && !joined.is_empty() {
+            // A queued departure blocks further replay. Land it between
+            // the joiner's marker and publication instead.
+            let rider = run.feeds.iter().position(|f| f.peer == joined[0]).unwrap();
+            run.feeds[rider].held = None;
+            run.until("join before departure", |feeds| {
+                (feeds[rider].sent[2] == 1).then_some(())
+            })
+            .await;
+            check("departure before commit", latest().accepted);
+        }
         restoring = run.apply(&case, place, &mut wire);
         if restoring.is_some() {
             response = None;
@@ -1095,6 +1103,15 @@ async fn run(case: Case) -> Outcome {
                     "summary count",
                     counts[0] < counts[1] && counts[1] == wire.len(),
                 );
+                // Commands that arrive after the marker but before the
+                // commit still observe the published policy in FIFO order.
+                if rollback {
+                    run.accept_policy(old);
+                    restoring = Some(run.batch(old, true));
+                } else if !restore && rs.is_none() {
+                    run.change_limit(affected, table.rows);
+                }
+                queued = run.tx.max_capacity() - run.tx.capacity();
             }
             run.until("commit", |_| {
                 reply = reply.take().or_else(|| response.as_mut()?.poll());
@@ -1164,8 +1181,11 @@ async fn run(case: Case) -> Outcome {
         tokio::time::advance(Duration::from_secs(10)).await;
     }
     for (mut prepared, mut applied) in std::mem::take(&mut run.limits) {
-        let answered = |_: &[Feed]| Some((prepared.try_recv().ok()?, applied.try_recv().ok()?));
-        let (prepare, apply) = run.until("limit change", answered).await;
+        // The actor can yield between the two replies.
+        let prepare = run
+            .until("limit prepare", |_| prepared.try_recv().ok())
+            .await;
+        let apply = run.until("limit apply", |_| applied.try_recv().ok()).await;
         check("limit change", prepare.is_ok() && apply.is_ok());
     }
     let replaced = matches!(event, JoinerReplaced | ReadyReplaced).then(|| {
@@ -1201,9 +1221,13 @@ async fn run(case: Case) -> Outcome {
     let group = manager.grouped_member_of(run.feeds[0].peer);
     let deleted = event == JoinerDeleted;
     let registered = |t| manager.outbound_peers.contains_key(t);
+    // When the last member moved, rollback recreates the old group, not
+    // necessarily its numeric ID. Check the table's actual policy instead.
+    let policy = if rollback { old } else { new };
     check(
         "final state",
-        group.is_some() && (group == source) == rollback && manager.dirty_peers.is_empty(),
+        group.is_some_and(|gid| manager.group_ribs[&gid].export_chain.as_ref() == Some(policy))
+            && manager.dirty_peers.is_empty(),
     );
     check("deleted", joined.iter().all(|t| registered(t) != deleted));
     if leaves {
@@ -1215,13 +1239,20 @@ async fn run(case: Case) -> Outcome {
             check("one source withdrawal", feed.sent[1] == 1);
         }
     }
-    let policy = if rollback { old } else { new };
     for feed in &mut run.feeds {
         feed.read();
         let peer = feed.peer;
         check("exact wire", feed.wire == wire);
         check("one End-of-RIB", feed.sent[2] == markers(peer));
         // The marker follows every route of the initial table.
+        if event == ReadyDeparts && joined.contains(&peer) {
+            let extra = Prefix::V4(row(table.rows + 1));
+            check(
+                "source present at marker",
+                feed.at_marker.remove(&extra).is_some(),
+            );
+            check("withdrawn after marker", feed.sent[1] == 1);
+        }
         let initial = feed.at_marker.keys().eq(wire.keys());
         // The departure's withdrawals can follow the marker.
         let departed = matches!(event, SourceDeparts | PrivateDeparts);
@@ -1373,11 +1404,9 @@ async fn a_joiner_does_not_make_a_one_row_change_synchronous() {
     joiner_places(Table::one_row).await;
 }
 
-/// Each event's outcome. None of these cancels the ready members' build, and
-/// both commits hand the joiner back, whatever its replay did meanwhile.
+/// None of these events cancels the ready members' build.
 ///
-/// - The replay ends, or ends with its End-of-RIB withheld: continue. The
-///   joiner's own command then moves it.
+/// - A completed join shares the delta unless its End-of-RIB is withheld.
 /// - The joiner falls back to dirty (`initial_replay/daemon_limit`):
 ///   continue. The commit turn does not resync it.
 /// - Its channel closes ahead of a replacement or a deletion: continue. The
@@ -1401,9 +1430,15 @@ async fn joiner_and_route_events_do_not_cancel_the_build() {
         let mut rules = vec![
             ("paged", o.paged()),
             ("landed", o.landed),
-            ("split", o.split(&o.joined)),
+            (
+                "split",
+                o.split(if event == ReplayEnds { &[] } else { &o.joined }),
+            ),
             ("fallback", fallback),
         ];
+        if event == ReplayEnds {
+            rules.push(("limit waits after replay", o.limited == [0, 1]));
+        }
         if matches!(
             event,
             ReplayEnds | MarkerWithheld | JoinerFallsBack | Routes
@@ -1455,6 +1490,13 @@ async fn held_events_wait_for_the_commit() {
 #[tokio::test(start_paused = true)]
 async fn a_departing_exemplar_preserves_the_other_members_pages() {
     let mut cases = Vec::new();
+    let joined = run(case(8, &[4], ReadyDeparts)).await;
+    let rules = vec![
+        ("between pages", joined.landed),
+        ("paged", joined.paged()),
+        ("completed join shared", joined.split(&joined.others[..1])),
+    ];
+    cases.push((joined, rules));
     for k in [8, 32] {
         for restore in [false, true] {
             for event in [ReadyGone, ReadyDeparts, ReadyReplaced] {
@@ -1642,17 +1684,15 @@ async fn an_rs_control_cohort_pages_past_a_joiner() {
             ..case(8, joiners, event)
         })
         .await;
-        let rules = vec![("paged", o.paged()), ("split", o.split(&o.joined))];
+        let back: &[PeerId] = if event == ReplayEnds { &[] } else { &o.joined };
+        let rules = vec![("paged", o.paged()), ("split", o.split(back))];
         cases.push((o, rules));
     }
     judge(&cases);
 }
 
-/// A rollback's batch pages its build past a joiner and hands it back. So does
-/// a batch that's rolled back before the joiner's own command, or whose reply
-/// closes during the build: the accepted build continues, the restore queues
-/// behind it, and the joiner never leaves its group. Every member ends on the
-/// old policy.
+/// A rollback may itself share a completed join, or undo one that already
+/// moved. A restore queued behind a live replay leaves that replay in place.
 #[tokio::test(start_paused = true)]
 async fn a_rollback_restores_the_ready_members_and_the_joiner() {
     let mut cases = Vec::new();
@@ -1661,6 +1701,7 @@ async fn a_rollback_restores_the_ready_members_and_the_joiner() {
         (&[4], Quiet, true, false),
         (&[4], ReplayEnds, true, false),
         (&[4], Quiet, false, true),
+        (&[4], ReplayEnds, false, true),
         (&[4], ReplyClosed, false, true),
     ] {
         let o = run(Case {
@@ -1670,13 +1711,15 @@ async fn a_rollback_restores_the_ready_members_and_the_joiner() {
         })
         .await;
         let mut rules = vec![("paged", o.paged())];
-        if rollback {
+        if rollback && event != ReplayEnds {
             // Its policy never changed, so its replay only continues.
             let aborted = o.metrics.keys().any(|k| k.contains("initial_replay"));
             rules.push(("the joiner's replay continues", !aborted));
         }
         if event == ReplyClosed {
             rules.push(("landed", o.landed));
+        } else if event == ReplayEnds {
+            rules.push(("completed join shared", o.landed && o.split(&[])));
         } else {
             rules.push(("split", o.split(&o.joined)));
         }

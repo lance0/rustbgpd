@@ -92,9 +92,21 @@ pub(super) struct AuthoritativeReload {
     pub(super) started: tokio::time::Instant,
     pub(super) summary: Option<super::replacement_summaries::SummaryProjection>,
     destination: Option<Box<FirstGroupBuild>>,
-    // Sorted. Members ready and unlimited at acceptance; both commits hand
-    // back the others, whatever their replay state at the commit.
-    sessions: Vec<(PeerId, Waiter)>,
+    // Sorted by peer. Only originally ready members can anchor the build.
+    sessions: Vec<ReloadSession>,
+}
+
+struct ReloadSession {
+    peer: PeerId,
+    registration: Waiter,
+    role: ReloadRole,
+}
+
+#[derive(PartialEq, Eq)]
+enum ReloadRole {
+    Ready,
+    Lagging,
+    Joining,
 }
 
 struct ReloadSource {
@@ -329,27 +341,33 @@ impl RibManager {
             && self.pending_clean_policy_transition.is_none()
             && !self.unicast_release_partial()
             && self.first_group_slot_available()
-            && let Some((source, gid, exemplar)) = self.reload_build_pair(replacements)
+            && let Some((source, gid, exemplar)) = self.reload_build_pair(replacements, false)
         {
             let mut sessions: Vec<_> = replacements
                 .iter()
                 .filter(|r| {
                     !self.outbound_prefix_limits.contains_key(&r.peer)
-                        && !self.is_initial_member_replay(r.peer)
+                        && !self.is_member_reconcile(r.peer)
                 })
                 .filter_map(|r| {
-                    let sender = self.outbound_peers.get(&r.peer)?;
-                    let &session_id = self.outbound_session_ids.get(&r.peer)?;
-                    Some((
-                        r.peer,
-                        Waiter {
-                            session_id,
-                            sender: sender.clone(),
+                    let peer = r.peer;
+                    Some(ReloadSession {
+                        peer,
+                        registration: Waiter {
+                            session_id: *self.outbound_session_ids.get(&peer)?,
+                            sender: self.outbound_peers.get(&peer)?.clone(),
                         },
-                    ))
+                        role: if self.is_initial_member_replay(r.peer) {
+                            ReloadRole::Joining
+                        } else if self.policy_member_lagging(r.peer) {
+                            ReloadRole::Lagging
+                        } else {
+                            ReloadRole::Ready
+                        },
+                    })
                 })
                 .collect();
-            sessions.sort_unstable_by_key(|&(peer, _)| peer);
+            sessions.sort_unstable_by_key(|session| session.peer);
             self.authoritative_reload = Some(Box::new(AuthoritativeReload {
                 started: accepted,
                 summary: None,
@@ -389,36 +407,96 @@ impl RibManager {
         self.authoritative_reload.is_some()
     }
 
-    /// Match the registration, not its liveness. The exemplar must be open;
-    /// the commit counts a closed accepted writer, but not its replacement.
-    pub(super) fn reload_session_member(&self, peer: PeerId) -> bool {
-        self.authoritative_reload.as_ref().is_none_or(|reload| {
-            let Ok(i) = reload
-                .sessions
-                .binary_search_by_key(&peer, |&(peer, _)| peer)
-            else {
+    /// `destination` is supplied only by a commit that can hand failed
+    /// deliveries back before moving them, never by the exemplar search.
+    pub(super) fn reload_session_member(&self, peer: PeerId, destination: Option<usize>) -> bool {
+        let Some(reload) = &self.authoritative_reload else {
+            return true;
+        };
+        let Ok(i) = reload.sessions.binary_search_by_key(&peer, |s| s.peer) else {
+            return false;
+        };
+        let session = &reload.sessions[i];
+        if session.role == ReloadRole::Joining {
+            // Only the paged commit can retire the emptied source in pages.
+            // Finishing the replay is not sufficient if OLD is still partial
+            // or the session owes a marker, a refresh or individual changes.
+            let Some(gid) = destination else {
                 return false;
             };
-            let waiter = &reload.sessions[i].1;
-            self.outbound_session_ids.get(&peer) == Some(&waiter.session_id)
-                && self
-                    .outbound_peers
-                    .get(&peer)
-                    .is_some_and(|sender| sender.same_channel(&waiter.sender))
-        })
+            if reload.destination.as_ref().is_none_or(|job| job.gid != gid)
+                || self.retain_initial_group_admitted(peer)
+                || self.eor.owes_peer(peer)
+                || self.pending_refresh.contains_key(&peer)
+                || self.owing(peer).is_some()
+                || self.peer_unexportable.contains_key(&peer)
+                || self.force_outbound_peers.contains(&peer)
+            {
+                return false;
+            }
+        }
+        let waiter = &session.registration;
+        self.outbound_session_ids.get(&peer) == Some(&waiter.session_id)
+            && self
+                .outbound_peers
+                .get(&peer)
+                .is_some_and(|sender| sender.same_channel(&waiter.sender))
     }
 
     fn reload_source_is_current(&mut self, job: &FirstGroupBuild, source: &ReloadSource) -> bool {
         // Pages use the group's inputs, not the original exemplar's session.
         // Re-pair with a surviving member; the FIFO then processes any
         // queued departure (including its withdrawals) against the new table.
+        // A completed join must not qualify a move on its own while the
+        // original member is dirty but has not started recovery yet.
+        let completed_join = self.authoritative_reload.as_ref().is_some_and(|reload| {
+            reload
+                .sessions
+                .iter()
+                .any(|s| s.role == ReloadRole::Joining && !self.is_initial_member_replay(s.peer))
+        });
         same_snapshot(source.vrp.as_ref(), self.vrp_table.as_ref())
             && same_snapshot(source.aspa.as_ref(), self.aspa_table.as_ref())
             && self
-                .reload_build_pair(authoritative_replacements(
-                    job.writer.as_deref().expect("accepted reload"),
-                ))
+                .reload_build_pair(
+                    authoritative_replacements(job.writer.as_deref().expect("accepted reload")),
+                    completed_join,
+                )
                 .is_some_and(|(old, new, _)| (old, new) == (source.gid, job.gid))
+    }
+
+    pub(super) fn reload_destination_ready(&self) -> bool {
+        self.authoritative_reload
+            .as_ref()
+            .is_some_and(|reload| reload.destination.is_some())
+    }
+
+    /// A last original mover can still fail the exact-export or writer
+    /// reservation after re-pairing. Drop the joins' unsent permits before
+    /// membership changes; the usual handback then keeps OLD authoritative.
+    pub(super) fn release_unanchored_joins<T>(
+        &self,
+        prepared: &mut std::collections::HashMap<PeerId, T>,
+    ) -> usize {
+        let reload = self.authoritative_reload.as_ref().expect("paged commit");
+        for s in &reload.sessions {
+            if s.role == ReloadRole::Ready && prepared.contains_key(&s.peer) {
+                return 0;
+            }
+            self.replacement_checkpoint(false);
+        }
+        let before = prepared.len();
+        for s in &reload.sessions {
+            self.replacement_checkpoint(false);
+            if s.role == ReloadRole::Joining && prepared.remove(&s.peer).is_some() {
+                self.note_paced_fallback(
+                    PacedJob::AuthoritativeCohort,
+                    PacedFallbackCause::SourceChanged,
+                    s.peer,
+                );
+            }
+        }
+        before - prepared.len()
     }
 
     pub(super) fn take_authoritative_destination(&mut self, gid: usize) -> Option<GroupRibOut> {

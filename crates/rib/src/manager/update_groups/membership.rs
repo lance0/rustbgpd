@@ -1052,6 +1052,7 @@ impl RibManager {
     pub(in crate::manager) fn reload_build_pair(
         &mut self,
         replacements: &[crate::update::PeerExportPolicyReplacement],
+        require_clean_anchor: bool,
     ) -> Option<(usize, usize, usize)> {
         use rustbgpd_wire::{Afi, Safi};
 
@@ -1064,7 +1065,8 @@ impl RibManager {
                     .outbound_peers
                     .get(&r.peer)
                     .is_some_and(|sender| !sender.is_closed())
-                && self.reload_session_member(r.peer)
+                && self.reload_session_member(r.peer, None)
+                && (!require_clean_anchor || !self.policy_member_lagging(r.peer))
         })?;
         let first = &replacements[exemplar];
         let policy = first.export_policy.as_ref();
