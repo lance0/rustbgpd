@@ -765,6 +765,9 @@ pub struct RibManager {
     /// route. Unicast UPDATE chunks amortize collection by displaced count
     /// and deadline; explicit teardown sweeps remain immediate.
     attr_intern: crate::attr_intern::AttrInternTable,
+    /// Weak unicast policy results, separate from the swept ingest and
+    /// admitted EVPN sets. This partition cannot pin a policy generation.
+    export_intern: distribution::ExportIntern,
     /// Bounded admission of single-use EVPN export outcomes into
     /// `attr_intern` once a second receiver produces an equal one.
     export_admission: distribution::ExportAdmission,
@@ -3474,6 +3477,7 @@ impl RibManager {
         Self {
             ribs: HashMap::new(),
             attr_intern: crate::attr_intern::AttrInternTable::new(),
+            export_intern: distribution::ExportIntern::default(),
             export_admission: distribution::ExportAdmission::default(),
             attr_intern_gc_displaced: 0,
             attr_intern_gc_deadline: None,

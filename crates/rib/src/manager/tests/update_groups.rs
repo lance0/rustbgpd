@@ -17621,6 +17621,61 @@ fn fixture_prefix(index: u8) -> Ipv4Prefix {
     Ipv4Prefix::new(Ipv4Addr::new(198, 51, index, 0), 24)
 }
 
+#[test]
+fn unicast_export_sets_share_across_passes_and_retire_with_their_generation() {
+    const NEXT: u32 = 0xFDE8_2102;
+    let mut counts = Vec::new();
+    for passes in [8_u8, 32] {
+        let (mut manager, peers, mut receivers) = direct_clean_transition_manager(2, 0, None);
+        let mut allocations = HashSet::new();
+        let mut old = Vec::new();
+        let prefixes: Vec<_> = (0..passes).map(|i| Prefix::V4(fixture_prefix(i))).collect();
+        for i in 0..passes {
+            let route =
+                crate::test_support::make_route(fixture_prefix(i), Ipv4Addr::new(192, 0, 2, 42));
+            churn_fixture_source(&mut manager, vec![route], vec![]);
+            for receiver in &mut receivers {
+                let update = delivered(receiver.try_recv().unwrap());
+                assert_eq!(update.announce.len(), 1);
+                let row = &update.announce[0];
+                assert_eq!(row.prefix, prefixes[usize::from(i)]);
+                assert!(row.communities().contains(&0xFDE8_2101));
+                allocations.insert(Arc::as_ptr(&row.attributes));
+                old.push(Arc::downgrade(&row.attributes));
+            }
+        }
+        assert!(old.iter().all(|set| set.upgrade().is_some()));
+        counts.push(allocations.len());
+
+        commit_source_retirement::commit_fenced(&mut manager, &peers, &community_chain(NEXT));
+        let mut current = Vec::new();
+        for receiver in &mut receivers {
+            while let Ok(update) = receiver.try_recv() {
+                for row in delivered(update).announce.iter() {
+                    assert!(row.communities().contains(&NEXT));
+                    assert!(!row.communities().contains(&0xFDE8_2101));
+                    current.push(Arc::downgrade(&row.attributes));
+                }
+            }
+        }
+        assert_eq!(current.len(), peers.len() * usize::from(passes));
+        // Commit detaches the old table. The actor then retires it in pages.
+        commit_source_retirement::drain_retirement(&mut manager);
+        assert!(old.iter().all(|set| set.upgrade().is_none()));
+        assert!(current.iter().all(|set| set.upgrade().is_some()));
+
+        churn_fixture_source(&mut manager, vec![], prefixes);
+        for receiver in &mut receivers {
+            assert_eq!(
+                drain_unicast_withdrawals(receiver).len(),
+                usize::from(passes)
+            );
+        }
+        assert!(current.iter().all(|set| set.upgrade().is_none()));
+    }
+    assert_eq!(counts, [1, 1], "live export sets after 8 and 32 passes");
+}
+
 /// Inventory rows in key order, for comparison independent of walk order.
 type InventoryRow = (
     Route,

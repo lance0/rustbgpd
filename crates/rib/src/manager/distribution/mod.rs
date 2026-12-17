@@ -75,7 +75,9 @@ mod rtc;
 mod unicast;
 mod vpn;
 
-pub(in crate::manager) use export_memo::{ExportAdmission, ExportMemo, PrestageBuffers};
+pub(in crate::manager) use export_memo::{
+    ExportAdmission, ExportIntern, ExportMemo, PrestageBuffers,
+};
 pub(in crate::manager) use unicast::{
     AddPathKeys, blackholing, exact_exportable, lease_rejection, multipath_candidate_suppressed,
 };
@@ -13506,6 +13508,7 @@ impl RibManager {
         // this outlives the per-peer iteration deliberately, since the
         // win is identical modified attrs across peers sharing a chain.
         let mut export_memo = ExportMemo::default();
+        export_memo.attach(&mut self.export_intern);
         // Update-group shared staging: ONE export-tail pass per (group,
         // changed prefix), committed to the group tables. The per-peer
         // loop below emits the deltas per member via the source-flip
@@ -16458,6 +16461,7 @@ impl RibManager {
                 *share += started.elapsed();
             }
         }
+        export_memo.detach(&mut self.export_intern);
         // Shared cleanup is owned when it releases inventory: an owned pass,
         // more memoized source attribute sets than staged prefixes (several
         // candidates per prefix, as Add-Path or per-client-best export
