@@ -2535,9 +2535,10 @@ replay or a build that falls back still requires a separate policy check.
 If a unicast replay has started sending and its record of accepted routes
 is complete, that check can move it to an existing group in pages. The
 client receives End-of-RIB only after it has caught up under the new policy.
-If the old group omits more than a page of live prefixes and the new
-group has more than a page to send, the joiner keeps the ordinary
-one-turn regroup instead (`group_changed`).
+If the joiner accepts more than a page of keys outside its original
+replay index, the next page gives way to the ordinary one-turn resync
+(`group_changed` under `grouped_resync`). This can happen after a
+policy starts allowing more routes or the source table changes.
 
 For `authoritative_cohort`, a refused cohort counts once per batch command.
 If 700 members of one cohort are submitted in seven batches of 100 and each

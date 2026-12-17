@@ -506,10 +506,11 @@ holds under [Restart](#restart)).
   dirty marks and refreshes arriving faster than its rescan finishes) takes
   one resync instead (counted as `lag`), so the repair log stays capped and
   the join completes. A policy reload can redirect a partial unicast
-  replay to an already published group when the move can add at most
-  a page of new keys to the old group's view. It counts against the same
+  replay to an already published group. The move counts against the same
   rewind limit. The member reconciles in pages against the routes its
-  current writer accepted, then sends End-of-RIB.
+  current writer accepted, then sends End-of-RIB. If more than a page
+  of accepted keys lie outside the original replay index, the ordinary
+  resync finishes the job instead.
   Other regroups and a lost admitted-key proof still take the resync,
   at the 10 ms backlog cadence,
   and so does a dirty mark from another path that the member's resync could

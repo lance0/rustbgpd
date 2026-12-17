@@ -1153,20 +1153,6 @@ impl RibManager {
             return false;
         }
 
-        // Both tables are single-best unicast. Each live prefix missing
-        // from OLD could become a sparse addition to the joiner's proof.
-        // A wide expansion would shift that growing overlay on every page.
-        if live
-            && self.eor.owes_peer(peer)
-            && self.group_ribs[&destination].table.len() > REGISTRATION_PAGE_SIZE
-            && self
-                .loc_rib
-                .len()
-                .saturating_sub(self.group_ribs[&source].table.len())
-                > REGISTRATION_PAGE_SIZE
-        {
-            return false;
-        }
         // A policy move discards the scan just like a repair overflow.
         // Redirecting a still-pending rewind costs no second restart.
         let rearms = replay.map_or(0, |job| job.rearms + u16::from(!job.rewind));
@@ -1339,18 +1325,22 @@ impl RibManager {
                 self.group_recovery_fallback(peer)
                     .map_or(PacedFallbackCause::AlreadyDirty, Into::into),
             )
-        } else if self
-            .pending_group_admitted
-            .initial_replay_sparse_len(peer)
-            .is_none()
-        {
-            Some(PacedFallbackCause::MissingProof)
-        } else {
-            if rewind {
-                self.rewind_initial_member_replay(peer);
+        } else if let Some(sparse) = self.pending_group_admitted.initial_replay_sparse_len(peer) {
+            // A redirected join still owes End-of-RIB. Count actual admissions
+            // outside its original mask, not the current tables: either group
+            // can change while its writer waits. A page can shift the whole
+            // sparse run, so don't start another over more than a page.
+            if sparse > REGISTRATION_PAGE_SIZE && job.resync && self.eor.owes_peer(peer) {
+                Some(PacedFallbackCause::GroupChanged)
+            } else {
+                if rewind {
+                    self.rewind_initial_member_replay(peer);
+                }
+                (self.replay_scan_status(peer) == RegistrationScanStatus::Overflow)
+                    .then_some(PacedFallbackCause::ScanRepairLimit)
             }
-            (self.replay_scan_status(peer) == RegistrationScanStatus::Overflow)
-                .then_some(PacedFallbackCause::ScanRepairLimit)
+        } else {
+            Some(PacedFallbackCause::MissingProof)
         };
         if let Some(cause) = invalidation {
             // A reconcile is scheduled again and rewinds at its next turn.

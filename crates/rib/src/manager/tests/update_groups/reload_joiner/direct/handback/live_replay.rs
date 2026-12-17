@@ -160,9 +160,38 @@ async fn alternating_policies_cannot_restart_the_partial_join_forever() {
     assert_eq!(at(&mut feeds, peer).at_marker, want);
 }
 
+fn finish_sparse_redirect(m: &mut RibManager, feeds: &mut [Feed], want: &Wire) {
+    let peer = joiner(0);
+    at(feeds, peer).held = None;
+    let shifts = || {
+        crate::manager::slice_timing::group_work()
+            .get("proof_keys_shifted_by_announce")
+            .copied()
+            .unwrap_or_default()
+    };
+    for _ in 0..512 {
+        if !m.is_initial_member_replay(peer) {
+            break;
+        }
+        m.wake_initial_member_replay();
+        let before = shifts();
+        m.service_initial_member_replay();
+        assert!(shifts() - before <= REGISTRATION_PAGE_SIZE);
+        at(feeds, peer).read();
+    }
+    assert!(!m.is_initial_member_replay(peer));
+    assert_eq!(
+        metrics(&m.metrics).get("group_changed/grouped_resync"),
+        Some(&1.0)
+    );
+    assert_eq!(at(feeds, peer).sent[2], 0);
+    settle(m, feeds);
+    exact(feeds, want, &[peer]);
+    assert_eq!(&at(feeds, peer).at_marker, want);
+}
+
 #[tokio::test(start_paused = true)]
 async fn widening_a_sparse_source_does_not_shift_a_table_per_page() {
-    let mut peaks = Vec::new();
     for rows in [24_576, 49_152] {
         let mut case = case(2, &[], Quiet);
         case.table = Table::denials(rows, 0);
@@ -185,35 +214,43 @@ async fn widening_a_sparse_source_does_not_shift_a_table_per_page() {
         let mut reply = accept(&mut m, &feeds, &new);
         assert_eq!(commit(&mut m, &mut reply).0, [peer]);
         retry(&mut m, peer, &new, false);
-        at(&mut feeds, peer).held = None;
-        let shifts = || {
-            crate::manager::slice_timing::group_work()
-                .get("proof_keys_shifted_by_announce")
-                .copied()
-                .unwrap_or_default()
-        };
-        let mut peak = 0;
-        for _ in 0..512 {
-            if !m.is_initial_member_replay(peer) {
-                break;
-            }
-            m.wake_initial_member_replay();
-            let before = shifts();
-            m.service_initial_member_replay();
-            peak = peak.max(shifts() - before);
-            at(&mut feeds, peer).read();
-        }
-        assert!(!m.is_initial_member_replay(peer));
-        assert_eq!(
-            metrics(&m.metrics).get("group_changed/initial_replay"),
-            Some(&1.0)
-        );
-        peaks.push(peak);
-        settle(&mut m, &mut feeds);
-        exact(&feeds, &want, &[peer]);
-        assert_eq!(at(&mut feeds, peer).at_marker, want);
+        finish_sparse_redirect(&mut m, &mut feeds, &want);
     }
-    assert_eq!(peaks, [0, 0]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_held_proof_can_lag_a_growing_or_same_sized_source() {
+    for replace in [false, true] {
+        let mut case = case(2, &[], Quiet);
+        let rows = 12_288;
+        case.table = Table::all_rows(rows);
+        let (mut m, mut feeds) = fleet(&case.table, 2, None);
+        let peer = joiner(0);
+        feeds.push(join(&mut m, &case, 0, 1));
+        // OLD and NEW will both contain every live prefix. Neither table
+        // tells us which prefixes the joiner can admit with its bit mask.
+        let mut want = Table::all_rows(rows * 2).wire(NEW, None);
+        for start in (0..rows).step_by(512) {
+            let additions = (start..start + 512)
+                .map(|i| make_route_with_lp(row(rows + i), OVERLAP_SOURCE, 100))
+                .collect();
+            let mut gone = Vec::new();
+            if replace {
+                for i in start..start + 512 {
+                    let prefix = Prefix::V4(row(i));
+                    want.remove(&prefix);
+                    gone.push(prefix);
+                }
+            }
+            churn_fixture_source(&mut m, additions, gone);
+            feeds.iter_mut().for_each(Feed::read);
+        }
+        let new = &case.table.policies[1];
+        let mut reply = accept(&mut m, &feeds, new);
+        assert_eq!(commit(&mut m, &mut reply).0, [peer]);
+        retry(&mut m, peer, new, false);
+        finish_sparse_redirect(&mut m, &mut feeds, &want);
+    }
 }
 
 #[tokio::test(start_paused = true)]
