@@ -14,7 +14,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
-use rustbgpd_evpn_load::{PeerConfig, establish, synth_esi, synth_mac, v4_next_hop};
+use rustbgpd_evpn_load::{
+    PeerConfig, PeerHandle, PeerIoControl, establish, settle_tasks, synth_esi, synth_mac,
+    v4_next_hop,
+};
 use rustbgpd_wire::attribute::{AsPath, MpReachNlri, Origin, PathAttribute};
 use rustbgpd_wire::capability::{Afi, Safi};
 use rustbgpd_wire::constants::MAX_MESSAGE_LEN;
@@ -161,8 +164,24 @@ async fn main() -> anyhow::Result<()> {
         extended_message: false,
     };
 
-    let mut handle = establish(cfg).await?;
+    let handle = establish(cfg).await?;
     tracing::info!("session established");
+
+    run_tester_session(handle, &args, route_params).await
+}
+
+async fn run_tester_session(
+    handle: PeerHandle,
+    args: &Args,
+    route_params: RouteParams,
+) -> anyhow::Result<()> {
+    let PeerHandle {
+        tx,
+        mut rx,
+        tasks: [writer_task, reader_task],
+        io_control,
+        ..
+    } = handle;
 
     // Drain inbound traffic so the reader task in evpn-load's
     // `establish()` doesn't back-pressure on its bounded `rx_tx`
@@ -176,60 +195,95 @@ async fn main() -> anyhow::Result<()> {
     // rustbgpd. The bug was always in this binary: a write-only
     // synthetic peer that ignored its rx side. See
     // `evpn_load::PeerHandle` rustdoc.
-    let mut rx = std::mem::replace(&mut handle.rx, {
-        let (_, rx_placeholder) = tokio::sync::mpsc::channel(1);
-        rx_placeholder
-    });
-    tokio::spawn(async move {
+    let drainer_task = tokio::spawn(async move {
         while rx.recv().await.is_some() {
             // discard — the tester is write-only.
         }
     });
 
-    // Build shared attribute set — identical across all routes except for
-    // the NLRI payload itself. That keeps per-route CPU to a minimum on
-    // the generator side so the RR's scale is what we measure.
-    inject_phase(
-        &handle.tx,
-        PhaseParams {
-            count: args.count,
-            rate: args.rate,
-            batch: args.batch,
-        },
+    run_tester_session_parts(
+        tx,
+        io_control,
+        [writer_task, reader_task, drainer_task],
+        args,
         route_params,
-        false,
     )
-    .await?;
+    .await
+}
 
-    tracing::info!(
-        "inject phase complete: {} routes advertised ({:?})",
-        args.count,
-        args.route_type
-    );
-
-    if args.churn_duration_sec > 0 {
-        tokio::time::sleep(Duration::from_secs(args.churn_delay_sec)).await;
-        tracing::info!(
-            duration_sec = args.churn_duration_sec,
-            rate = args.churn_rate,
-            "starting churn phase"
-        );
-        run_churn(
-            &handle.tx,
+async fn run_tester_session_parts(
+    tx: tokio::sync::mpsc::Sender<Message>,
+    mut io_control: PeerIoControl,
+    tasks: [tokio::task::JoinHandle<()>; 3],
+    args: &Args,
+    route_params: RouteParams,
+) -> anyhow::Result<()> {
+    let body_result: anyhow::Result<u64> = async {
+        // Build shared attribute set — identical across all routes except for
+        // the NLRI payload itself. That keeps per-route CPU to a minimum on
+        // the generator side so the RR's scale is what we measure.
+        let mut submitted = inject_phase(
+            &tx,
             PhaseParams {
                 count: args.count,
-                rate: args.churn_rate,
+                rate: args.rate,
                 batch: args.batch,
             },
             route_params,
-            Duration::from_secs(args.churn_duration_sec),
+            false,
         )
         .await?;
-        tracing::info!("churn phase complete");
+
+        tracing::info!(
+            "inject phase complete: {} routes advertised ({:?})",
+            args.count,
+            args.route_type
+        );
+
+        if args.churn_duration_sec > 0 {
+            tokio::time::sleep(Duration::from_secs(args.churn_delay_sec)).await;
+            tracing::info!(
+                duration_sec = args.churn_duration_sec,
+                rate = args.churn_rate,
+                "starting churn phase"
+            );
+            submitted += run_churn(
+                &tx,
+                PhaseParams {
+                    count: args.count,
+                    rate: args.churn_rate,
+                    batch: args.batch,
+                },
+                route_params,
+                Duration::from_secs(args.churn_duration_sec),
+            )
+            .await?;
+            tracing::info!("churn phase complete");
+        }
+
+        tokio::time::sleep(Duration::from_secs(args.linger_sec)).await;
+        Ok(submitted)
+    }
+    .await;
+
+    if let Ok(submitted) = body_result
+        && submitted > 0
+    {
+        let _ =
+            tokio::time::timeout(Duration::from_secs(5), io_control.drain_writes(submitted)).await;
     }
 
-    tokio::time::sleep(Duration::from_secs(args.linger_sec)).await;
-    Ok(())
+    drop(tx);
+    drop(io_control);
+    let settle_result = settle_tasks(tasks).await;
+    match (body_result, settle_result) {
+        (Ok(_), Ok(())) => Ok(()),
+        (Err(body_err), Ok(())) => Err(body_err),
+        (Ok(_), Err(settle_err)) => Err(settle_err.into()),
+        (Err(body_err), Err(settle_err)) => Err(anyhow::anyhow!(
+            "{body_err}; task settlement also failed: {settle_err}"
+        )),
+    }
 }
 
 fn validate_workload(args: &Args) -> anyhow::Result<()> {
@@ -429,9 +483,10 @@ async fn inject_phase(
     phase_params: PhaseParams,
     route_params: RouteParams,
     is_withdraw: bool,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     let start = Instant::now();
     let mut sent = 0u64;
+    let mut messages = 0u64;
     let mut idx = 0u32;
     let chunk_size = effective_chunk_size(phase_params.batch, phase_params.rate, 1);
 
@@ -452,6 +507,7 @@ async fn inject_phase(
         if tx.send(msg).await.is_err() {
             anyhow::bail!("send channel closed before inject complete");
         }
+        messages += 1;
         idx = end;
     }
     tracing::info!(
@@ -459,7 +515,7 @@ async fn inject_phase(
         elapsed_ms = start.elapsed().as_millis(),
         "batch injection done"
     );
-    Ok(())
+    Ok(messages)
 }
 
 async fn run_churn(
@@ -467,7 +523,7 @@ async fn run_churn(
     phase_params: PhaseParams,
     route_params: RouteParams,
     total: Duration,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<u64> {
     anyhow::ensure!(phase_params.count > 0, "cannot churn a zero-route workload");
     anyhow::ensure!(phase_params.batch > 0, "churn batch must be non-zero");
     anyhow::ensure!(phase_params.rate > 0, "churn rate must be non-zero");
@@ -475,6 +531,7 @@ async fn run_churn(
     let deadline = start_time + total;
     let mut idx = 0u32;
     let mut emitted_events = 0u64;
+    let mut messages = 0u64;
     let chunk_size = effective_chunk_size(phase_params.batch, phase_params.rate, 2);
 
     loop {
@@ -494,10 +551,11 @@ async fn run_churn(
         if tx.send(withdraw).await.is_err() || tx.send(advertise).await.is_err() {
             anyhow::bail!("send channel closed during churn");
         }
+        messages += 2;
         emitted_events = next_event_count;
         idx = end;
     }
-    Ok(())
+    Ok(messages)
 }
 
 fn pacing_offset(events: u64, rate: u32) -> Duration {
@@ -704,5 +762,149 @@ mod tests {
         assert!(scheduled_within_deadline(2, 2, Duration::from_secs(1)));
         assert!(!scheduled_within_deadline(4, 2, Duration::from_secs(1)));
         assert!(scheduled_within_deadline(1, 0, Duration::ZERO));
+    }
+
+    async fn connected_pair() -> (PeerHandle, PeerHandle, SocketAddr) {
+        use rustbgpd_evpn_load::{establish_on, establish_stream};
+        use tokio::net::{TcpListener, TcpStream};
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = PeerConfig {
+            listen: addr,
+            local_as: 65_000,
+            router_id: Ipv4Addr::new(192, 0, 2, 1),
+            hold_time: 30,
+            families: vec![(Afi::L2Vpn, Safi::Evpn)],
+            extended_message: false,
+        };
+        let (tester, rr) = tokio::join!(establish_on(listener, cfg.clone()), async {
+            establish_stream(TcpStream::connect(addr).await.unwrap(), cfg).await
+        });
+        (tester.unwrap(), rr.unwrap(), addr)
+    }
+
+    #[tokio::test]
+    async fn tester_settles_writer_reader_and_drainer_on_ordinary_exit() {
+        let (tester, mut rr, addr) = connected_pair().await;
+        // Send inbound traffic to exercise the tester's drainer task over real TCP.
+        rr.tx.send(Message::Keepalive).await.unwrap();
+
+        let mut input = args();
+        input.listen = addr;
+        input.count = 2;
+        input.rate = 0;
+        input.linger_sec = 0;
+        run_tester_session(tester, &input, route_params(RouteType::MacIp))
+            .await
+            .unwrap();
+
+        let mut updates_seen = 0_usize;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(msg) = rr.rx.recv().await {
+                if matches!(msg, Message::Update(_)) {
+                    updates_seen += 1;
+                }
+            }
+        })
+        .await
+        .expect("RR must observe injected UPDATE and TCP EOF after tester settles");
+        assert_eq!(updates_seen, 1);
+        rr.settle().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tester_settles_all_tasks_on_early_error_and_surfaces_panic() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        // 1. Early error: closed outbound tx must still settle live reader and drainer tasks.
+        let (tester, mut rr, addr) = connected_pair().await;
+        let PeerHandle {
+            tx: real_tx,
+            mut rx,
+            tasks: [writer_task, reader_task],
+            io_control,
+            ..
+        } = tester;
+        drop(real_tx);
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (dropped_tx, mut dropped_rx) = tokio::sync::oneshot::channel();
+        let drainer_task = tokio::spawn(async move {
+            let _guard = DropSignal(Some(dropped_tx));
+            let _ = started_tx.send(());
+            while rx.recv().await.is_some() {}
+        });
+        started_rx.await.unwrap();
+        let (closed_tx, closed_rx) = tokio::sync::mpsc::channel(1);
+        drop(closed_rx);
+        let mut input = args();
+        input.listen = addr;
+        input.count = 2;
+        input.rate = 0;
+        input.linger_sec = 0;
+        let err = run_tester_session_parts(
+            closed_tx,
+            io_control,
+            [writer_task, reader_task, drainer_task],
+            &input,
+            route_params(RouteType::MacIp),
+        )
+        .await
+        .expect_err("closed send channel must fail inject");
+        assert!(err.to_string().contains("send channel closed"), "{err}");
+        assert!(
+            dropped_rx.try_recv().is_ok(),
+            "drainer task must be settled on early error"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rr.rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("RR must observe TCP EOF after early-error settlement");
+        rr.settle().await.unwrap();
+
+        // 2. Unexpected drainer panic must surface after settling live reader and writer.
+        let (tester, mut rr, addr) = connected_pair().await;
+        let PeerHandle {
+            tx,
+            rx: _rx,
+            tasks: [writer_task, reader_task],
+            io_control,
+            ..
+        } = tester;
+        let panicked_drainer = tokio::spawn(async {
+            panic!("tester drainer panicked");
+        });
+        while !panicked_drainer.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let mut input = args();
+        input.listen = addr;
+        input.count = 0;
+        input.rate = 0;
+        input.linger_sec = 0;
+        let err = run_tester_session_parts(
+            tx,
+            io_control,
+            [writer_task, reader_task, panicked_drainer],
+            &input,
+            route_params(RouteType::MacIp),
+        )
+        .await
+        .expect_err("unexpected drainer panic must surface on settlement");
+        assert!(err.to_string().contains("panic"), "{err}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rr.rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("live TCP tasks must settle before surfacing drainer panic");
+        rr.settle().await.unwrap();
     }
 }

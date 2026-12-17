@@ -51,6 +51,8 @@ pub enum PeerError {
     InvalidHoldTime(u16),
     #[error("synthetic peer I/O control closed before acknowledgement")]
     IoControlClosed,
+    #[error("synthetic peer task failed during settlement: {0}")]
+    TaskFailed(String),
 }
 
 /// Peer session configuration.
@@ -127,6 +129,63 @@ pub struct PeerHandle {
     /// controlled recovery fixtures. Dropping it while paused closes the reader;
     /// dropping it during ordinary receiving leaves reads enabled.
     pub io_control: PeerIoControl,
+}
+
+impl PeerHandle {
+    /// Drop all session channels and settle the reader and writer tasks.
+    ///
+    /// Deliberate cancellation is ignored; unexpected task failures (such as a
+    /// panic) are reported only after both handles have been joined.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PeerError::TaskFailed`] if either background task failed
+    /// unexpectedly.
+    pub async fn settle(self) -> Result<(), PeerError> {
+        let Self {
+            tx,
+            rx,
+            tasks,
+            io_control,
+            ..
+        } = self;
+        drop(tx);
+        drop(rx);
+        drop(io_control);
+        settle_tasks(tasks).await
+    }
+}
+
+/// Abort any still-running background tasks and join every handle in `tasks`.
+///
+/// Deliberate cancellation ([`tokio::task::JoinError::is_cancelled`]) is
+/// ignored; unexpected task failures (such as panics) are collected and
+/// reported only after every remaining task handle has been joined.
+///
+/// # Errors
+///
+/// Returns [`PeerError::TaskFailed`] if any task terminated with a
+/// non-cancellation [`tokio::task::JoinError`].
+pub async fn settle_tasks(
+    tasks: impl IntoIterator<Item = tokio::task::JoinHandle<()>>,
+) -> Result<(), PeerError> {
+    let tasks: Vec<_> = tasks.into_iter().collect();
+    for task in &tasks {
+        task.abort();
+    }
+    let mut errors = Vec::new();
+    for task in tasks {
+        if let Err(error) = task.await
+            && !error.is_cancelled()
+        {
+            errors.push(error.to_string());
+        }
+    }
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(PeerError::TaskFailed(errors.join("; ")))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -774,5 +833,68 @@ mod tests {
             peer.await.unwrap(),
             Err(PeerError::PrematureClose)
         ));
+    }
+
+    #[tokio::test]
+    async fn settle_peer_handle_completes_tcp_tasks_and_ignores_deliberate_abort() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let cfg = PeerConfig {
+            listen: address,
+            local_as: 64512,
+            router_id: Ipv4Addr::LOCALHOST,
+            hold_time: 30,
+            families: vec![(Afi::L2Vpn, Safi::Evpn)],
+            extended_message: false,
+        };
+        let (server, client) = tokio::join!(establish_on(listener, cfg.clone()), async {
+            establish_stream(TcpStream::connect(address).await.unwrap(), cfg).await
+        });
+        let (mut server, client) = (server.unwrap(), client.unwrap());
+        // Settling the client tears down its active reader/writer over real TCP.
+        client.settle().await.unwrap();
+        // Server observes TCP EOF cleanly once the client closes its socket.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while server.rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("server must observe TCP EOF after client settles");
+        server.settle().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn settle_tasks_surfaces_panics_after_settling_all_remaining_owners() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel::<()>();
+        let (dropped_tx, mut dropped_rx) = tokio::sync::oneshot::channel::<()>();
+        let panicked = tokio::spawn(async {
+            panic!("synthetic task failure");
+        });
+        // Wait until the panicked task has actually finished before settling so
+        // its panic is deterministically recorded prior to deliberate abort.
+        while !panicked.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let live = tokio::spawn(async move {
+            let _guard = DropSignal(Some(dropped_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        });
+        started_rx.await.unwrap();
+        let err = settle_tasks([panicked, live])
+            .await
+            .expect_err("panicked task must surface an error");
+        assert!(matches!(err, PeerError::TaskFailed(_)), "{err}");
+        assert!(
+            dropped_rx.try_recv().is_ok(),
+            "remaining live owner must be settled before returning the panic error"
+        );
     }
 }

@@ -19,7 +19,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use clap::{Parser, ValueEnum};
-use rustbgpd_evpn_load::{PeerConfig, establish};
+use rustbgpd_evpn_load::{PeerConfig, PeerHandle, establish};
 use rustbgpd_wire::attribute::PathAttribute;
 use rustbgpd_wire::capability::{Afi, Safi};
 use rustbgpd_wire::evpn::{EvpnRoute, EvpnRouteKey};
@@ -200,9 +200,19 @@ async fn main() -> anyhow::Result<()> {
         extended_message: false,
     };
 
-    let mut handle = establish(cfg).await?;
+    let handle = establish(cfg).await?;
     tracing::info!("session established, observing");
 
+    let report = run_monitor_session(handle, &args).await?;
+    println!("{}", serde_json::to_string_pretty(&report)?);
+
+    if !report.converged {
+        std::process::exit(2);
+    }
+    Ok(())
+}
+
+async fn run_monitor_session(mut handle: PeerHandle, args: &Args) -> anyhow::Result<Report> {
     let session_start = Instant::now();
     let mut live_keys: HashSet<EvpnRouteKey> = HashSet::new();
     let mut announcements: u64 = 0;
@@ -361,12 +371,8 @@ async fn main() -> anyhow::Result<()> {
         timed_out: converged_at.is_none(),
         stats: lifetime,
     };
-    println!("{}", serde_json::to_string_pretty(&report)?);
-
-    if !report.converged {
-        std::process::exit(2);
-    }
-    Ok(())
+    handle.settle().await?;
+    Ok(report)
 }
 
 /// Instrumented variant of the original `apply_evpn`. Returns:
@@ -424,4 +430,145 @@ fn apply_evpn_instrumented(
         }
     }
     (a, w, nlris, false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustbgpd_evpn_load::{establish_on, establish_stream, synth_mac, v4_next_hop};
+    use rustbgpd_wire::attribute::{AsPath, MpReachNlri, Origin};
+    use rustbgpd_wire::evpn::{
+        EthernetSegmentIdentifier, EthernetTagId, EvpnMacIp, MacAddress, MplsLabel,
+        RouteDistinguisher,
+    };
+    use tokio::net::{TcpListener, TcpStream};
+
+    fn test_args(listen: SocketAddr, expect: u32) -> Args {
+        Args {
+            listen,
+            local_as: 65_000,
+            router_id: Ipv4Addr::new(192, 0, 2, 10),
+            expect,
+            stable_sec: 0,
+            timeout_sec: 5,
+            observe_sec: 0,
+            hold_time: 30,
+            route_type: RouteType::MacIp,
+            no_live_set: false,
+            no_parse: false,
+            stats_period_sec: 0,
+        }
+    }
+
+    fn one_type2_update() -> Message {
+        let route = EvpnRoute::MacIp(EvpnMacIp {
+            rd: RouteDistinguisher::new([0, 1, 192, 0, 2, 1, 0, 1]),
+            esi: EthernetSegmentIdentifier([0u8; 10]),
+            ethernet_tag: EthernetTagId(0),
+            mac: MacAddress(synth_mac(1)),
+            ip: None,
+            label1: MplsLabel::new(100),
+            label2: None,
+        });
+        let attrs = vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+            PathAttribute::LocalPref(100),
+            PathAttribute::MpReachNlri(Box::new(MpReachNlri {
+                afi: Afi::L2Vpn,
+                safi: Safi::Evpn,
+                next_hop: v4_next_hop(Ipv4Addr::new(192, 0, 2, 1)),
+                link_local_next_hop: None,
+                announced: vec![],
+                flowspec_announced: vec![],
+                evpn_announced: vec![route],
+                bgpls_announced: vec![],
+                vpn_announced: vec![],
+                labeled_announced: vec![],
+                rtc_announced: vec![],
+                vpn_flowspec_announced: vec![],
+            })),
+        ];
+        Message::Update(UpdateMessage::build(
+            &[],
+            &[],
+            &attrs,
+            true,
+            false,
+            rustbgpd_wire::update::Ipv4UnicastMode::Body,
+        ))
+    }
+
+    async fn connected_pair() -> (PeerHandle, PeerHandle, SocketAddr) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let cfg = PeerConfig {
+            listen: addr,
+            local_as: 65_000,
+            router_id: Ipv4Addr::new(192, 0, 2, 10),
+            hold_time: 30,
+            families: vec![(Afi::L2Vpn, Safi::Evpn)],
+            extended_message: false,
+        };
+        let (monitor, rr) = tokio::join!(establish_on(listener, cfg.clone()), async {
+            establish_stream(TcpStream::connect(addr).await.unwrap(), cfg).await
+        });
+        (monitor.unwrap(), rr.unwrap(), addr)
+    }
+
+    #[tokio::test]
+    async fn monitor_settles_peer_tasks_on_converged_and_early_peer_close() {
+        // 1. Converged exit: monitor receives the expected route and settles its TCP tasks.
+        let (monitor, mut rr, addr) = connected_pair().await;
+        rr.tx.send(one_type2_update()).await.unwrap();
+        let report = run_monitor_session(monitor, &test_args(addr, 1))
+            .await
+            .unwrap();
+        assert!(report.converged);
+        assert_eq!(report.final_count, 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rr.rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("RR must observe TCP EOF after monitor settles");
+        rr.settle().await.unwrap();
+
+        // 2. Early peer close (non-converged): monitor still settles its TCP tasks cleanly.
+        let (monitor, rr, addr) = connected_pair().await;
+        rr.settle().await.unwrap();
+        let report = run_monitor_session(monitor, &test_args(addr, 1))
+            .await
+            .unwrap();
+        assert!(!report.converged);
+        assert!(report.timed_out);
+    }
+
+    #[tokio::test]
+    async fn monitor_surfaces_unexpected_task_panic_after_settling_remaining_task() {
+        let (mut monitor, mut rr, addr) = connected_pair().await;
+        let panicked = tokio::spawn(async {
+            panic!("monitor background task panic");
+        });
+        while !panicked.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        // Replace the writer slot with the panicked task while keeping the real TCP reader live.
+        let replaced_writer = std::mem::replace(&mut monitor.tasks[0], panicked);
+        replaced_writer.abort();
+        let _ = replaced_writer.await;
+
+        rr.tx.send(one_type2_update()).await.unwrap();
+        let err = run_monitor_session(monitor, &test_args(addr, 1))
+            .await
+            .expect_err("monitor must surface unexpected task panic even after converging");
+        assert!(err.to_string().contains("panic"), "{err}");
+
+        // The live TCP reader task must have been settled (closing TCP) before returning Err.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rr.rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("remaining live reader task must settle before surfacing panic");
+        rr.settle().await.unwrap();
+    }
 }
