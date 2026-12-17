@@ -1868,7 +1868,7 @@ fn check_tls_expiry_warnings(listeners: &[GrpcListenerConfig]) -> usize {
     warnings
 }
 
-/// `--check` warnings for credential files readable beyond the daemon.
+/// `--check` warnings from the same files used for credential staging.
 fn check_credential_file_warnings(listeners: &[GrpcListenerConfig]) -> usize {
     let Some(listener) = listeners.first() else {
         return 0;
@@ -1882,7 +1882,10 @@ fn check_credential_file_warnings(listeners: &[GrpcListenerConfig]) -> usize {
             ),
         );
     }
-    generation.file_warnings().len()
+    for warning in generation.trust_anchor_warnings() {
+        print_framed_warning("gRPC client CA is a trust anchor", warning);
+    }
+    generation.file_warnings().len() + generation.trust_anchor_warnings().len()
 }
 
 /// Log the staged generation's credential-file warnings, once per load or
@@ -1892,6 +1895,13 @@ fn warn_grpc_credential_files(credentials: &rustbgpd_api::credentials::Credentia
     for warning in generation.file_warnings() {
         warn!(
             event = "grpc_credential_file_permissions",
+            generation = generation.sequence(),
+            "{warning}"
+        );
+    }
+    for warning in generation.trust_anchor_warnings() {
+        warn!(
+            event = "grpc_client_ca_trust_anchor",
             generation = generation.sequence(),
             "{warning}"
         );

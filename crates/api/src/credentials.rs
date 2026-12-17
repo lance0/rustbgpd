@@ -151,6 +151,7 @@ pub struct CredentialGeneration {
     listeners: Arc<[ListenerCredentials]>,
     /// Permission warnings for the files this generation was staged from.
     file_warnings: Arc<[String]>,
+    trust_anchor_warnings: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -191,6 +192,12 @@ impl CredentialGeneration {
     #[must_use]
     pub fn file_warnings(&self) -> &[String] {
         &self.file_warnings
+    }
+
+    /// Non-self-issued client trust anchors on listeners with CRLs enabled.
+    #[must_use]
+    pub fn trust_anchor_warnings(&self) -> &[String] {
+        &self.trust_anchor_warnings
     }
 
     pub(crate) fn listener(&self, index: usize) -> &ListenerCredentials {
@@ -285,6 +292,7 @@ fn stage_generation(
 ) -> Result<CredentialGeneration, String> {
     let daemon = DaemonIdentity::current();
     let mut warnings = Vec::new();
+    let mut trust_anchor_warnings = Vec::new();
     let listeners = sources
         .iter()
         .enumerate()
@@ -293,6 +301,7 @@ fn stage_generation(
                 index,
                 daemon,
                 warnings: &mut warnings,
+                trust_anchor_warnings: &mut trust_anchor_warnings,
             };
             stage_listener(&mut files, source)
         })
@@ -301,6 +310,7 @@ fn stage_generation(
         sequence,
         listeners: listeners.into(),
         file_warnings: warnings.into(),
+        trust_anchor_warnings,
     })
 }
 
@@ -310,6 +320,7 @@ struct Files<'a> {
     index: usize,
     daemon: DaemonIdentity,
     warnings: &'a mut Vec<String>,
+    trust_anchor_warnings: &'a mut Vec<String>,
 }
 
 impl Files<'_> {
@@ -438,10 +449,31 @@ fn build_tls(
             .collect::<Option<Vec<_>>>()
             .and_then(|dates| dates.into_iter().min())
     };
+    // Visit every anchor even when one certificate has no expiry metadata.
+    // Subject/issuer inequality identifies non-self-issued certificates; it
+    // says nothing about signatures or which CRL entries actually match.
+    let mut client_ca_bundle_min = Some(i64::MAX);
+    for (position, der) in ca_certs.iter().enumerate() {
+        let Ok((_, cert)) = X509Certificate::from_der(der.as_ref()) else {
+            client_ca_bundle_min = None;
+            continue;
+        };
+        client_ca_bundle_min =
+            client_ca_bundle_min.map(|min| min.min(cert.validity().not_after.timestamp()));
+        if source.client_crl_file.is_some() && cert.issuer() != cert.subject() {
+            files.trust_anchor_warnings.push(format!(
+                "listener {index}: tls_client_ca_file certificate {} (serial {}) has a different \
+                 issuer and subject. A CRL cannot revoke a trust anchor. To check this CA for \
+                 revocation, remove it from the bundle and have clients present it.",
+                position + 1,
+                cert.raw_serial_as_string(),
+            ));
+        }
+    }
     let tls_expiry = TlsExpiry {
         server_leaf: certificate_not_after(&certs[0]),
         server_bundle_min: bundle_min(&certs),
-        client_ca_bundle_min: bundle_min(&ca_certs),
+        client_ca_bundle_min,
     };
     let mut roots = RootCertStore::empty();
     let (accepted, rejected) = roots.add_parsable_certificates(ca_certs);
@@ -1336,6 +1368,7 @@ mod tests {
     struct ChainFixture {
         root: RevocationFixture,
         intermediate: Issuer<'static, KeyPair>,
+        intermediate_pem: String,
         client: Arc<ClientConfig>,
     }
 
@@ -1384,6 +1417,7 @@ mod tests {
             Self {
                 root,
                 intermediate,
+                intermediate_pem: intermediate_cert.pem(),
                 client: Arc::new(client),
             }
         }
@@ -1478,6 +1512,35 @@ mod tests {
             chain
                 .refusal(Some(&[ChainFixture::INTERMEDIATE_SERIAL]), Some(&[]))
                 .await,
+            Some(CertificateError::Revoked)
+        );
+    }
+
+    #[tokio::test]
+    async fn crl_chain_warns_when_an_intermediate_is_itself_a_trust_anchor() {
+        let mut chain = ChainFixture::new();
+        let roots = chain.root.ca_pem.clone();
+        chain.root.ca_pem.push_str(&chain.intermediate_pem);
+        let (plain, _files) = chain.root.stage(None);
+        assert_eq!(plain.load().trust_anchor_warnings(), &[] as &[String]);
+
+        let crl = token_file(&chain.crls(Some(&[ChainFixture::INTERMEDIATE_SERIAL]), Some(&[])));
+        let (store, files) = chain.root.stage(Some(&crl));
+        let generation = store.load();
+        let [warning] = generation.trust_anchor_warnings() else {
+            panic!("only the intermediate should be flagged");
+        };
+        assert!(warning.contains("listener 0: tls_client_ca_file certificate 2 (serial 20:00)"));
+        assert!(warning.contains("A CRL cannot revoke a trust anchor"));
+        assert_eq!(mtls_refusal(&store, chain.client.clone()).await, None);
+
+        // Same CRLs and same client. Removing the intermediate from the
+        // trust store puts it back below the anchor on the verified path.
+        std::fs::write(files[2].path(), roots).unwrap();
+        store.reload().unwrap();
+        assert_eq!(store.load().trust_anchor_warnings(), &[] as &[String]);
+        assert_eq!(
+            mtls_refusal(&store, chain.client).await,
             Some(CertificateError::Revoked)
         );
     }
