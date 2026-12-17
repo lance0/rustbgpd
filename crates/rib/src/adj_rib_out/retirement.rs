@@ -1,10 +1,10 @@
 //! Detached private advertisement storage. All readers and writers use the live table.
 use super::{
     AdjRibOut, BgpLsRibRoute, BgpLsRouteKey, EvpnRibRoute, EvpnRouteKey, FamilyPrefixMap,
-    FlowSpecKey, FlowSpecRoute, LabeledRibRoute, LabeledRibRouteKey, LargeShardedMap,
-    LocalExportSource, NextHopAction, PathCell, PathList, Prefix, RetirementCheckpoint,
-    RetirementProgress, Route, RouteRows, RouteSlab, RtcRibRoute, RtcRibRouteKey, ShardedMap,
-    SmallVec, VpnKeyLog, VpnRibRoute, VpnRibRouteKey,
+    FlowSpecKey, FlowSpecRoute, LabeledBodySlab, LabeledRibRouteKey, LocalExportSource,
+    NextHopAction, PathCell, PathList, Prefix, RetirementCheckpoint, RetirementProgress, Route,
+    RouteRows, RouteSlab, RtcRibRoute, RtcRibRouteKey, ShardedMap, SmallVec, VpnKeyLog,
+    VpnRibRoute, VpnRibRouteKey,
 };
 use std::collections::hash_map;
 
@@ -181,8 +181,9 @@ pub(crate) struct RetiringAdjRibOut {
     bgpls: Option<hash_map::IntoIter<BgpLsRouteKey, BgpLsRibRoute>>,
     vpn: Option<ShardedMap<VpnRibRouteKey, VpnRibRoute>>,
     vpn_paths: Option<ShardedMap<rustbgpd_wire::VpnRouteKey, SmallVec<[u32; 1]>>>,
-    labeled: Option<LargeShardedMap<LabeledRibRouteKey, LabeledRibRoute>>,
-    labeled_paths: Option<LargeShardedMap<Prefix, SmallVec<[u32; 1]>>>,
+    labeled_index: Option<ShardedMap<LabeledRibRouteKey, u32>>,
+    labeled_bodies: Option<LabeledBodySlab>,
+    labeled_paths: Option<ShardedMap<Prefix, SmallVec<[u32; 1]>>>,
     rtc: Option<hash_map::IntoIter<RtcRibRouteKey, RtcRibRoute>>,
     vpn_key_log: Option<Box<VpnKeyLog>>,
     cursor: BucketCursor,
@@ -229,7 +230,8 @@ impl RetiringAdjRibOut {
             bgpls: Some(rib.bgpls_routes.into_iter()),
             vpn: Some(rib.vpn_routes),
             vpn_paths: Some(rib.vpn_key_path_ids),
-            labeled: Some(rib.labeled_routes),
+            labeled_index: Some(rib.labeled_index),
+            labeled_bodies: Some(rib.labeled_bodies),
             labeled_paths: Some(rib.labeled_key_path_ids),
             rtc: Some(rib.rtc_routes.into_iter()),
             vpn_key_log: rib.vpn_key_log,
@@ -243,8 +245,15 @@ impl RetiringAdjRibOut {
             + self.evpn_bodies.as_ref().map_or(0, RouteSlab::len)
             + self.bgpls.as_ref().map_or(0, ExactSizeIterator::len)
             + self.vpn.as_ref().map_or(0, ShardedMap::len)
-            + self.labeled.as_ref().map_or(0, ShardedMap::len)
+            + self.labeled_bodies.as_ref().map_or(0, LabeledBodySlab::len)
             + self.rtc.as_ref().map_or(0, ExactSizeIterator::len)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn labeled_directory_len(&self) -> usize {
+        self.labeled_bodies
+            .as_ref()
+            .map_or(0, LabeledBodySlab::directory_len)
     }
 
     pub(crate) fn retire_page(
@@ -274,12 +283,43 @@ impl RetiringAdjRibOut {
             && retire_owned_iter(&mut self.bgpls, budget, checkpoint)
             && self.cursor.release(&mut self.vpn, budget, checkpoint)
             && self.cursor.release(&mut self.vpn_paths, budget, checkpoint)
-            && self.cursor.release(&mut self.labeled, budget, checkpoint)
+            && self.retire_labeled(budget, checkpoint)
             && self
                 .cursor
                 .release(&mut self.labeled_paths, budget, checkpoint)
             && retire_owned_iter(&mut self.rtc, budget, checkpoint)
             && retire_field(&mut self.vpn_key_log, budget, |log, b| log.retire(b))
+    }
+
+    /// Retire live labeled entries via `labeled_index` so vacant body chunks
+    /// are never scanned, then release empty index shards and any pre-allocated
+    /// empty body chunks.
+    fn retire_labeled(
+        &mut self,
+        budget: &mut usize,
+        checkpoint: &mut impl RetirementCheckpoint,
+    ) -> bool {
+        if let Some(index) = self.labeled_index.as_mut() {
+            while let Some((_key, handle)) = self.cursor.next(index, budget) {
+                if let Some(bodies) = self.labeled_bodies.as_mut() {
+                    let live = bodies.discard(handle);
+                    debug_assert!(live, "labeled index names a live slot");
+                }
+                checkpoint.checkpoint(RetirementProgress::Progress);
+            }
+            if !index.is_empty() {
+                return false;
+            }
+        }
+        self.cursor
+            .release(&mut self.labeled_index, budget, checkpoint)
+            && retire_field(&mut self.labeled_bodies, budget, |bodies, budget| {
+                while *budget > 0 && bodies.pop_retiring_dir_slot() {
+                    *budget -= 1;
+                    checkpoint.checkpoint(RetirementProgress::Boundary);
+                }
+                bodies.directory_empty()
+            })
     }
 }
 

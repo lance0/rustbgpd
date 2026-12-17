@@ -63,9 +63,13 @@ The split itself moves at most 16,384 entries. This bounds the amount of data
 rehash moves; it does not guarantee a fixed elapsed time for every insertion.
 Maps that only fill an empty snapshot can instead reserve their known upper
 bound before the walk. Retirement must retain its per-entry checkpoints.
-Per-receiver labeled-unicast Adj-RIB-Out tables, which hold routes inline,
-use `LargeShardedMap` instead: one table until 114,688 entries, then eight
-shards.
+Per-receiver EVPN Adj-RIB-Out tables keep route bodies in a `RouteSlab`
+behind a `ShardedMap` handle index; labeled-unicast Adj-RIB-Out tables keep
+route bodies in bounded 4,096-slot `RouteSlab` chunks behind `ShardedMap`
+handle and prefix-path-ID indexes so table growth moves handles, free lists
+stay bounded per chunk, emptied chunks release promptly (keeping at most one
+warm empty chunk), and retirement walks live index entries rather than vacant
+slots.
 
 The update-group and manager inventory has these boundaries:
 
