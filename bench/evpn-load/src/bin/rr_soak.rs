@@ -981,9 +981,9 @@ fn cease(subcode: u8) -> Message {
 }
 
 async fn wait_down(client: &Client, cap: Duration) -> bool {
-    let deadline = Instant::now() + cap;
+    let deadline = tokio::time::Instant::now() + cap;
     while client.up.load(Ordering::SeqCst) {
-        if Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -1070,11 +1070,12 @@ async fn finish(args: &Args, shape: Shape, clients: &mut [Client]) -> anyhow::Re
     }
     let mut close_error = None;
     for client in clients.iter() {
-        if !wait_down(client, Duration::from_secs(30)).await && close_error.is_none() {
+        if !wait_down(client, Duration::from_secs(30)).await {
             close_error = Some(anyhow::anyhow!(
                 "client {} did not close after Cease",
                 client.index
             ));
+            break;
         }
     }
     let settled = settle_all_clients(clients).await;
@@ -1677,12 +1678,19 @@ mod tests {
     }
 
     async fn accept_bgp_peer(listener: &tokio::net::TcpListener) -> rustbgpd_evpn_load::PeerHandle {
+        accept_bgp_peer_with_hold(listener, 30).await
+    }
+
+    async fn accept_bgp_peer_with_hold(
+        listener: &tokio::net::TcpListener,
+        hold_time: u16,
+    ) -> rustbgpd_evpn_load::PeerHandle {
         let (stream, _) = listener.accept().await.unwrap();
         let cfg = PeerConfig {
             listen: listener.local_addr().unwrap(),
             local_as: 64512,
             router_id: Ipv4Addr::new(10, 0, 0, 1),
-            hold_time: 30,
+            hold_time,
             families: vec![(Afi::L2Vpn, Safi::Evpn)],
             extended_message: false,
         };
@@ -1866,5 +1874,113 @@ mod tests {
         .await
         .expect("client 0's live tasks must be settled before surfacing client 1's panic");
         s0.settle().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finish_breaks_on_first_close_timeout_and_settles_all_clients_and_panics() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon = listener.local_addr().unwrap();
+        let args = soak_args(daemon);
+        let s = small_shape();
+        let lost = Arc::new(AtomicBool::new(false));
+        let mut clients = vec![Client::new(0, s), Client::new(1, s)];
+
+        // Hold time 0 disables hold/keepalive timers on the negotiated TCP
+        // sessions so paused time exercises only the finish close-wait cap.
+        let ((mut s0, mut s1), ()) = tokio::join!(
+            async {
+                let s0 = accept_bgp_peer_with_hold(&listener, 0).await;
+                let s1 = accept_bgp_peer_with_hold(&listener, 0).await;
+                (s0, s1)
+            },
+            async {
+                connect(&args, s, &mut clients[0], &lost, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                connect(&args, s, &mut clients[1], &lost, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            }
+        );
+
+        let (c0_started_tx, c0_started_rx) = tokio::sync::oneshot::channel();
+        let (c0_dropped_tx, mut c0_dropped_rx) = tokio::sync::oneshot::channel();
+        clients[0].tasks.push(tokio::spawn(async move {
+            let _guard = DropSignal(Some(c0_dropped_tx));
+            let _ = c0_started_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        c0_started_rx.await.unwrap();
+
+        let (c1_started_tx, c1_started_rx) = tokio::sync::oneshot::channel();
+        let (c1_dropped_tx, mut c1_dropped_rx) = tokio::sync::oneshot::channel();
+        clients[1].tasks.push(tokio::spawn(async move {
+            let _guard = DropSignal(Some(c1_dropped_tx));
+            let _ = c1_started_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        c1_started_rx.await.unwrap();
+
+        let panicked = tokio::spawn(async {
+            panic!("client 1 task panicked before finish close timeout");
+        });
+        while !panicked.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        clients[1].tasks.push(panicked);
+
+        // Neither server closes its write half, so both clients remain up past
+        // the 30 s wait_down cap. finish() must break after the first cap,
+        // settle every task on both clients, and report both errors.
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let err = finish(&args, s, &mut clients)
+            .await
+            .expect_err("stuck clients must fail finish after first close timeout");
+        let elapsed = start.elapsed();
+        tokio::time::resume();
+
+        assert!(
+            elapsed >= Duration::from_secs(30) && elapsed < Duration::from_secs(35),
+            "finish must break after the first 30 s close cap, took {elapsed:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("client 0 did not close after Cease"),
+            "{text}"
+        );
+        assert!(text.contains("task settlement also failed"), "{text}");
+        assert!(text.contains("panic"), "{text}");
+        assert!(
+            clients.iter().all(|c| c.tasks.is_empty()),
+            "finish must drain and settle all task handles on both clients"
+        );
+        assert!(
+            c0_dropped_rx.try_recv().is_ok(),
+            "client 0 tasks must be settled after first timeout"
+        );
+        assert!(
+            c1_dropped_rx.try_recv().is_ok(),
+            "client 1 tasks must be settled after first timeout"
+        );
+
+        for server in [&mut s0, &mut s1] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while server.rx.recv().await.is_some() {}
+            })
+            .await
+            .expect("server peer must observe TCP EOF after finish settlement");
+        }
+        s0.settle().await.unwrap();
+        s1.settle().await.unwrap();
     }
 }

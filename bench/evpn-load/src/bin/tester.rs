@@ -211,6 +211,8 @@ async fn run_tester_session(
     .await
 }
 
+const WRITE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
 async fn run_tester_session_parts(
     tx: tokio::sync::mpsc::Sender<Message>,
     mut io_control: PeerIoControl,
@@ -218,7 +220,7 @@ async fn run_tester_session_parts(
     args: &Args,
     route_params: RouteParams,
 ) -> anyhow::Result<()> {
-    let body_result: anyhow::Result<u64> = async {
+    let body_result: anyhow::Result<()> = async {
         // Build shared attribute set — identical across all routes except for
         // the NLRI payload itself. That keeps per-route CPU to a minimum on
         // the generator side so the RR's scale is what we measure.
@@ -262,24 +264,36 @@ async fn run_tester_session_parts(
         }
 
         tokio::time::sleep(Duration::from_secs(args.linger_sec)).await;
-        Ok(submitted)
+
+        if submitted > 0 {
+            match tokio::time::timeout(WRITE_DRAIN_TIMEOUT, io_control.drain_writes(submitted))
+                .await
+            {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    anyhow::bail!(
+                        "writer exited before completing all {submitted} submitted messages: {err}"
+                    );
+                }
+                Err(_) => {
+                    anyhow::bail!(
+                        "timed out after {} s waiting for writer to complete {submitted} submitted messages",
+                        WRITE_DRAIN_TIMEOUT.as_secs()
+                    );
+                }
+            }
+        }
+        Ok(())
     }
     .await;
-
-    if let Ok(submitted) = body_result
-        && submitted > 0
-    {
-        let _ =
-            tokio::time::timeout(Duration::from_secs(5), io_control.drain_writes(submitted)).await;
-    }
 
     drop(tx);
     drop(io_control);
     let settle_result = settle_tasks(tasks).await;
     match (body_result, settle_result) {
-        (Ok(_), Ok(())) => Ok(()),
+        (Ok(()), Ok(())) => Ok(()),
         (Err(body_err), Ok(())) => Err(body_err),
-        (Ok(_), Err(settle_err)) => Err(settle_err.into()),
+        (Ok(()), Err(settle_err)) => Err(settle_err.into()),
         (Err(body_err), Err(settle_err)) => Err(anyhow::anyhow!(
             "{body_err}; task settlement also failed: {settle_err}"
         )),
@@ -765,6 +779,10 @@ mod tests {
     }
 
     async fn connected_pair() -> (PeerHandle, PeerHandle, SocketAddr) {
+        connected_pair_with_hold(30).await
+    }
+
+    async fn connected_pair_with_hold(hold_time: u16) -> (PeerHandle, PeerHandle, SocketAddr) {
         use rustbgpd_evpn_load::{establish_on, establish_stream};
         use tokio::net::{TcpListener, TcpStream};
 
@@ -774,7 +792,7 @@ mod tests {
             listen: addr,
             local_as: 65_000,
             router_id: Ipv4Addr::new(192, 0, 2, 1),
-            hold_time: 30,
+            hold_time,
             families: vec![(Afi::L2Vpn, Safi::Evpn)],
             extended_message: false,
         };
@@ -905,6 +923,208 @@ mod tests {
         })
         .await
         .expect("live TCP tasks must settle before surfacing drainer panic");
+        rr.settle().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tester_fails_when_writer_exits_without_acknowledging_submitted_write() {
+        // 150 Type-2 routes exceed the standard 4096-byte BGP message limit,
+        // so the real writer task pops the single enqueued UPDATE, hits an
+        // encode error, and returns normally without incrementing
+        // `write_completed` (closing the watch with 0 acknowledged writes).
+        let (tester, mut rr, addr) = connected_pair().await;
+        let mut input = args();
+        input.listen = addr;
+        input.count = 150;
+        input.batch = 150;
+        input.rate = 0;
+        input.linger_sec = 0;
+        let err = run_tester_session(tester, &input, route_params(RouteType::MacIp))
+            .await
+            .expect_err("unacknowledged write after writer exit must fail tester");
+        assert!(
+            err.to_string().contains("writer exited before completing"),
+            "{err}"
+        );
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rr.rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("RR must observe TCP EOF after unacknowledged-write settlement");
+        rr.settle().await.unwrap();
+
+        // Same unacknowledged-write failure combined with a panicked drainer
+        // must preserve both errors and settle all remaining tasks.
+        let (tester, mut rr, addr) = connected_pair().await;
+        let PeerHandle {
+            tx,
+            rx: _rx,
+            tasks: [writer_task, reader_task],
+            io_control,
+            ..
+        } = tester;
+        let panicked_drainer = tokio::spawn(async {
+            panic!("tester drainer panicked alongside writer exit");
+        });
+        while !panicked_drainer.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        let mut input = args();
+        input.listen = addr;
+        input.count = 150;
+        input.batch = 150;
+        input.rate = 0;
+        input.linger_sec = 0;
+        let err = run_tester_session_parts(
+            tx,
+            io_control,
+            [writer_task, reader_task, panicked_drainer],
+            &input,
+            route_params(RouteType::MacIp),
+        )
+        .await
+        .expect_err("unacknowledged write plus drainer panic must fail");
+        let text = err.to_string();
+        assert!(text.contains("writer exited before completing"), "{text}");
+        assert!(text.contains("task settlement also failed"), "{text}");
+        assert!(text.contains("panic"), "{text}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rr.rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("live reader/writer must settle before returning joined error");
+        rr.settle().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tester_fails_when_blocked_writer_exceeds_drain_timeout() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        // Hold time 0 disables periodic keepalive/hold timers so paused time
+        // advances cleanly to the write-drain timeout without unrelated timer
+        // expiry on the real TCP peer.
+        let (tester, mut rr, addr) = connected_pair_with_hold(0).await;
+        let PeerHandle {
+            tx: real_tx,
+            mut rx,
+            tasks: [real_writer_task, reader_task],
+            io_control,
+            ..
+        } = tester;
+        let (stalled_tx, mut stalled_rx) = tokio::sync::mpsc::channel(4);
+        let (writer_dropped_tx, mut writer_dropped_rx) = tokio::sync::oneshot::channel();
+        let stalled_writer = tokio::spawn(async move {
+            let _guard = DropSignal(Some(writer_dropped_tx));
+            // Keep the real writer alive so `io_control.write_completed` stays
+            // open at 0 until settlement aborts this task.
+            let _keep_real_tx = real_tx;
+            let _ = stalled_rx.recv().await;
+            std::future::pending::<()>().await;
+        });
+        let (drainer_started_tx, drainer_started_rx) = tokio::sync::oneshot::channel();
+        let (drainer_dropped_tx, mut drainer_dropped_rx) = tokio::sync::oneshot::channel();
+        let drainer_task = tokio::spawn(async move {
+            let _guard = DropSignal(Some(drainer_dropped_tx));
+            let _ = drainer_started_tx.send(());
+            while rx.recv().await.is_some() {}
+        });
+        drainer_started_rx.await.unwrap();
+
+        tokio::time::pause();
+        let mut input = args();
+        input.listen = addr;
+        input.count = 1;
+        input.batch = 1;
+        input.rate = 0;
+        input.linger_sec = 0;
+        let err = run_tester_session_parts(
+            stalled_tx,
+            io_control,
+            [stalled_writer, reader_task, drainer_task],
+            &input,
+            route_params(RouteType::MacIp),
+        )
+        .await
+        .expect_err("blocked writer exceeding drain timeout must fail tester");
+        tokio::time::resume();
+
+        assert!(err.to_string().contains("timed out"), "{err}");
+        assert!(
+            writer_dropped_rx.try_recv().is_ok(),
+            "blocked writer must be aborted and settled after drain timeout"
+        );
+        assert!(
+            drainer_dropped_rx.try_recv().is_ok(),
+            "drainer task must be settled after drain timeout"
+        );
+        real_writer_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rr.rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("RR must observe TCP EOF after drain-timeout settlement");
+        rr.settle().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tester_preserves_drain_timeout_and_drainer_panic() {
+        // Drain timeout combined with a panicked drainer must preserve both errors.
+        let (tester, mut rr, addr) = connected_pair_with_hold(0).await;
+        let PeerHandle {
+            tx: real_tx,
+            rx: _rx,
+            tasks: [real_writer_task, reader_task],
+            io_control,
+            ..
+        } = tester;
+        let (stalled_tx, mut stalled_rx) = tokio::sync::mpsc::channel(4);
+        let stalled_writer = tokio::spawn(async move {
+            let _keep_real_tx = real_tx;
+            let _ = stalled_rx.recv().await;
+            std::future::pending::<()>().await;
+        });
+        let panicked_drainer = tokio::spawn(async {
+            panic!("tester drainer panicked alongside drain timeout");
+        });
+        while !panicked_drainer.is_finished() {
+            tokio::task::yield_now().await;
+        }
+
+        tokio::time::pause();
+        let mut input = args();
+        input.listen = addr;
+        input.count = 1;
+        input.batch = 1;
+        input.rate = 0;
+        input.linger_sec = 0;
+        let err = run_tester_session_parts(
+            stalled_tx,
+            io_control,
+            [stalled_writer, reader_task, panicked_drainer],
+            &input,
+            route_params(RouteType::MacIp),
+        )
+        .await
+        .expect_err("drain timeout plus drainer panic must fail");
+        tokio::time::resume();
+
+        let text = err.to_string();
+        assert!(text.contains("timed out"), "{text}");
+        assert!(text.contains("task settlement also failed"), "{text}");
+        assert!(text.contains("panic"), "{text}");
+        real_writer_task.await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while rr.rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("RR must observe TCP EOF after drain-timeout + panic settlement");
         rr.settle().await.unwrap();
     }
 }

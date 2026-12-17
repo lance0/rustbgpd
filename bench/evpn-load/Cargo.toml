@@ -20,6 +20,9 @@ serde_json.workspace = true
 thiserror.workspace = true
 anyhow = "1.0.102"
 
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }
+
 [[bin]]
 name = "evpn-tester"
 path = "src/bin/tester.rs"
