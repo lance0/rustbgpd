@@ -146,7 +146,7 @@ async fn source_barrier(clients: &mut [Client]) -> anyhow::Result<()> {
         rustbgpd_wire::Ipv4UnicastMode::Body,
     ));
     for client in &mut *clients {
-        send_all(client, vec![marker.clone()]).await;
+        send_all(client, vec![marker.clone()]).await?;
     }
     drained(clients).await
 }
@@ -160,7 +160,7 @@ async fn churn_round(
     let mut events = 0;
     let count = clients.len();
     for (index, client) in clients.iter_mut().enumerate() {
-        events += churn(shape, client).await;
+        events += churn(shape, client).await?;
         if overlap {
             drained(std::slice::from_mut(client)).await?;
             if index + 1 < count {
@@ -216,7 +216,7 @@ async fn settle_clients(
     refresh_before: Option<&[u64]>,
 ) -> anyhow::Result<()> {
     let started = std::time::Instant::now();
-    let (ok, result, _) = converge(shape, clients, lost, cap).await;
+    let (ok, result, _) = converge(shape, clients, lost, cap).await?;
     anyhow::ensure!(
         ok,
         "controlled inventory did not converge: invalid={} parse_errors={} self_reflected={}",
@@ -398,26 +398,66 @@ impl Probe {
         }
         Ok(serde_json::json!({"samples": samples}))
     }
+
+    async fn abort_and_settle(self) -> anyhow::Result<()> {
+        self.stop.store(true, Ordering::SeqCst);
+        self.task.abort();
+        let res = match self.task.await {
+            Ok(Ok(_)) => Ok(()),
+            Ok(Err(error)) => Err(error),
+            Err(error) if error.is_cancelled() => Ok(()),
+            Err(error) => Err(anyhow::anyhow!("qualification probe task failed: {error}")),
+        };
+        for view in &self.views {
+            view.lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .watched
+                .clear();
+        }
+        res
+    }
 }
 
 /// Commands are acknowledged after actual work, never merely queue admission.
 /// `connected` precedes all route injection so the runner can prove both groups
 /// exist before the bench constructor's initial-registration window closes.
-#[expect(
-    clippy::too_many_lines,
-    reason = "the controlled workload keeps command-state guards and acknowledgements in one dispatcher"
-)]
 pub(super) async fn run(
     args: &Args,
     shape: Shape,
     clients: &mut [Client],
     lost: &Arc<AtomicBool>,
 ) -> anyhow::Result<()> {
+    let mut probe: Option<(String, Probe)> = None;
+    let outcome = run_commands(args, shape, clients, lost, &mut probe).await;
+    let probe_cleanup = if let Some((_, running)) = probe.take() {
+        running.abort_and_settle().await
+    } else {
+        Ok(())
+    };
+    match (outcome, probe_cleanup) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+        (Err(err), Err(probe_err)) => Err(anyhow::anyhow!(
+            "{err}; probe settlement also failed: {probe_err}"
+        )),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the controlled workload keeps command-state guards and acknowledgements in one dispatcher"
+)]
+async fn run_commands(
+    args: &Args,
+    shape: Shape,
+    clients: &mut [Client],
+    lost: &Arc<AtomicBool>,
+    probe: &mut Option<(String, Probe)>,
+) -> anyhow::Result<()> {
     let mut input = BufReader::new(tokio::io::stdin()).lines();
     let (mut loaded, mut paused, mut rounds) = (false, false, 0_u32);
     let mut refresh_before = None;
     let mut input_barrier_generation = 0_u64;
-    let mut probe: Option<(String, Probe)> = None;
     println!(
         "evpn_control {}",
         serde_json::json!({"command": "connected", "clients": shape.clients})
@@ -434,7 +474,7 @@ pub(super) async fn run(
         let result = match fields.as_slice() {
             ["load"] if !loaded => {
                 for client in &mut *clients {
-                    announce_window(shape, client).await;
+                    announce_window(shape, client).await?;
                 }
                 drained(clients).await?;
                 settle_clients(
@@ -475,7 +515,7 @@ pub(super) async fn run(
                             rustbgpd_wire::RouteRefreshMessage::new(Afi::L2Vpn, Safi::Evpn),
                         )],
                     )
-                    .await;
+                    .await?;
                 }
                 drained(clients).await?;
                 serde_json::json!({"refreshes": clients.len(), "writers_drained": clients.len(),
@@ -496,7 +536,7 @@ pub(super) async fn run(
             }
             ["probe-start", generation @ ("a" | "b")] if loaded && !paused && probe.is_none() => {
                 let cap = Duration::from_secs(args.converge_cap_secs);
-                probe = Some((
+                *probe = Some((
                     (*generation).to_string(),
                     Probe::start(shape, clients, lost, cap)?,
                 ));
@@ -544,7 +584,7 @@ pub(super) async fn run(
                     converged(&check(shape, clients), shape),
                     "final inventory changed"
                 );
-                finish(args, shape, clients).await;
+                finish(args, shape, clients).await?;
                 println!(
                     "evpn_control {}",
                     serde_json::json!({"command": "finish", "result": result})
@@ -597,6 +637,7 @@ mod tests {
                     shifts: 0,
                     io_control: None,
                     submitted_messages: 0,
+                    tasks: Vec::new(),
                 }
             })
             .collect();
@@ -657,6 +698,7 @@ mod tests {
                 shifts: 0,
                 io_control: None,
                 submitted_messages: 0,
+                tasks: Vec::new(),
             })
             .collect();
         (clients, rx)

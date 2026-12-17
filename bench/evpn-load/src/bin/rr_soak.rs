@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use clap::Parser;
-use rustbgpd_evpn_load::{PeerConfig, establish_stream, synth_mac};
+use rustbgpd_evpn_load::{PeerConfig, establish_stream, settle_tasks, synth_mac};
 use rustbgpd_wire::attribute::{
     AsPath, ExtendedCommunity, MpReachNlri, MpUnreachNlri, Origin, PathAttribute,
 };
@@ -504,6 +504,52 @@ struct Client {
     shifts: u64,
     io_control: Option<rustbgpd_evpn_load::PeerIoControl>,
     submitted_messages: u64,
+    tasks: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl Client {
+    fn new(index: u32, shape: Shape) -> Self {
+        Self {
+            index,
+            tx: None,
+            view: Arc::new(Mutex::new(View::new(shape))),
+            up: Arc::new(AtomicBool::new(false)),
+            expect_down: Arc::new(AtomicBool::new(false)),
+            shifts: 0,
+            io_control: None,
+            submitted_messages: 0,
+            tasks: Vec::new(),
+        }
+    }
+
+    async fn settle(&mut self) -> anyhow::Result<()> {
+        drop(self.tx.take());
+        drop(self.io_control.take());
+        settle_tasks(self.tasks.drain(..)).await?;
+        Ok(())
+    }
+}
+
+async fn settle_all_clients(clients: &mut [Client]) -> anyhow::Result<()> {
+    let mut all_tasks = Vec::new();
+    for client in clients.iter_mut() {
+        drop(client.tx.take());
+        drop(client.io_control.take());
+        all_tasks.append(&mut client.tasks);
+    }
+    settle_tasks(all_tasks).await?;
+    Ok(())
+}
+
+async fn settle_reload_task(
+    task: tokio::task::JoinHandle<anyhow::Result<()>>,
+) -> anyhow::Result<()> {
+    task.abort();
+    match task.await {
+        Ok(result) => result,
+        Err(error) if error.is_cancelled() => Ok(()),
+        Err(error) => Err(anyhow::anyhow!("reload settlement task failed: {error}")),
+    }
 }
 
 fn wall_us() -> u128 {
@@ -547,6 +593,7 @@ async fn connect(
     lost: &Arc<AtomicBool>,
     cap: Duration,
 ) -> anyhow::Result<()> {
+    client.settle().await?;
     // One deadline bounds the whole loop, including a single dial whose
     // TCP connect or OPEN wait never completes.
     let mut last_error = String::from("no attempt completed");
@@ -571,20 +618,58 @@ async fn connect(
     };
     let mut view = View::new(shape);
     if let Some(directory) = &args.qualification_control_dir {
-        view.capture = Some(qualification::WireCapture::new(directory, client.index)?);
-        view.qualification_communities = Some(vec![0; shape.clients as usize * shape.block()]);
+        match qualification::WireCapture::new(directory, client.index) {
+            Ok(capture) => {
+                view.capture = Some(capture);
+                view.qualification_communities =
+                    Some(vec![0; shape.clients as usize * shape.block()]);
+            }
+            Err(error) => {
+                if let Err(settle_err) = handle.settle().await {
+                    anyhow::bail!("{error}; task settlement also failed: {settle_err}");
+                }
+                return Err(error.into());
+            }
+        }
     }
     let view = Arc::new(Mutex::new(view));
     let up = Arc::new(AtomicBool::new(true));
     let expect_down = Arc::new(AtomicBool::new(false));
-    let mut rx = handle.rx;
-    let (me, task_view, task_up, task_expect, task_lost) = (
+    let rustbgpd_evpn_load::PeerHandle {
+        tx,
+        rx,
+        tasks: [writer_task, reader_task],
+        io_control,
+        ..
+    } = handle;
+    let consumer_task = spawn_client_consumer(
         client.index,
+        shape,
+        rx,
         view.clone(),
         up.clone(),
         expect_down.clone(),
         lost.clone(),
     );
+    client.tx = Some(tx);
+    client.view = view;
+    client.up = up;
+    client.expect_down = expect_down;
+    client.io_control = Some(io_control);
+    client.submitted_messages = 0;
+    client.tasks = vec![writer_task, reader_task, consumer_task];
+    Ok(())
+}
+
+fn spawn_client_consumer(
+    me: u32,
+    shape: Shape,
+    mut rx: mpsc::Receiver<Message>,
+    task_view: Arc<Mutex<View>>,
+    task_up: Arc<AtomicBool>,
+    task_expect: Arc<AtomicBool>,
+    task_lost: Arc<AtomicBool>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         while let Some(message) = rx.recv().await {
             let Message::Update(update) = message else {
@@ -597,7 +682,9 @@ async fn connect(
             if let Some(capture) = &mut view.capture
                 && let Err(error) = capture.update(&update)
             {
-                fail(&format!("receiver {me} wire capture: {error}"));
+                task_up.store(false, Ordering::SeqCst);
+                task_lost.store(true, Ordering::SeqCst);
+                panic!("receiver {me} wire capture: {error}");
             }
             let Ok(parsed) = parsed else {
                 view.parse_errors += 1;
@@ -633,14 +720,7 @@ async fn connect(
             println!("evpn_session_lost client={me} wall_us={}", wall_us());
             task_lost.store(true, Ordering::SeqCst);
         }
-    });
-    client.tx = Some(handle.tx);
-    client.view = view;
-    client.up = up;
-    client.expect_down = expect_down;
-    client.io_control = Some(handle.io_control);
-    client.submitted_messages = 0;
-    Ok(())
+    })
 }
 
 fn qualification_community(attributes: &[PathAttribute]) -> u16 {
@@ -657,30 +737,31 @@ fn qualification_community(attributes: &[PathAttribute]) -> u16 {
         .unwrap_or(0)
 }
 
-async fn send_all(client: &mut Client, messages: Vec<Message>) {
+async fn send_all(client: &mut Client, messages: Vec<Message>) -> anyhow::Result<()> {
     let Some(tx) = &client.tx else {
-        fail(&format!("client {} has no session", client.index));
+        anyhow::bail!("client {} has no session", client.index);
     };
     for message in messages {
         if tx.send(message).await.is_err() {
-            fail(&format!("client {} writer closed", client.index));
+            anyhow::bail!("client {} writer closed", client.index);
         }
         client.submitted_messages += 1;
     }
+    Ok(())
 }
 
-async fn announce_window(shape: Shape, client: &mut Client) {
+async fn announce_window(shape: Shape, client: &mut Client) -> anyhow::Result<()> {
     let i = client.index;
     let routes: Vec<EvpnRoute> = shape
         .window2(client.shifts)
         .map(|idx| type2_route(i, idx))
         .chain(shape.window5(client.shifts).map(|idx| type5_route(i, idx)))
         .collect();
-    send_all(client, updates(i, &routes, false)).await;
+    send_all(client, updates(i, &routes, false)).await
 }
 
 /// Replace the oldest `shift` routes of each type with the next ones.
-async fn churn(shape: Shape, client: &mut Client) -> u64 {
+async fn churn(shape: Shape, client: &mut Client) -> anyhow::Result<u64> {
     let i = client.index;
     let pool2 = shape.pool2();
     let pool5 = shape.pool5();
@@ -696,9 +777,9 @@ async fn churn(shape: Shape, client: &mut Client) -> u64 {
         .collect();
     let mut messages = updates(i, &new, false);
     messages.extend(updates(i, &old, true));
-    send_all(client, messages).await;
+    send_all(client, messages).await?;
     client.shifts += 1;
-    u64::from(shape.shift2 + shape.shift5) * 2
+    Ok(u64::from(shape.shift2 + shape.shift5) * 2)
 }
 
 struct Check {
@@ -791,16 +872,16 @@ async fn converge(
     clients: &[Client],
     lost: &AtomicBool,
     cap: Duration,
-) -> (bool, Check, u128) {
+) -> anyhow::Result<(bool, Check, u128)> {
     let started = Instant::now();
     loop {
         if lost.load(Ordering::SeqCst) {
-            fail("a client session was lost unexpectedly");
+            anyhow::bail!("a client session was lost unexpectedly");
         }
         let result = check(shape, clients);
         let ok = converged(&result, shape);
         if ok || started.elapsed() >= cap {
-            return (ok, result, started.elapsed().as_millis());
+            return Ok((ok, result, started.elapsed().as_millis()));
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
@@ -836,56 +917,56 @@ fn reload_outcomes(body: &str) -> anyhow::Result<[u64; 5]> {
     Ok(out)
 }
 
-async fn issue_reload(args: &Args, n: u32) -> [u64; 5] {
+async fn issue_reload(args: &Args, n: u32) -> anyhow::Result<[u64; 5]> {
     let metrics = args
         .metrics
-        .unwrap_or_else(|| fail("reload without --metrics"));
+        .ok_or_else(|| anyhow::anyhow!("reload without --metrics"))?;
     let before = fetch_metrics(metrics)
         .await
         .and_then(|body| reload_outcomes(&body))
-        .unwrap_or_else(|error| fail(&format!("reload {n} baseline evidence: {error}")));
+        .map_err(|error| anyhow::anyhow!("reload {n} baseline evidence: {error}"))?;
     let gen_path = &args.config_gens[(n as usize - 1) % 2];
     let live = args.config_live.as_deref().unwrap_or_else(|| Path::new(""));
     if let Err(error) = std::fs::copy(gen_path, live) {
-        fail(&format!("reload {n} config copy: {error}"));
+        anyhow::bail!("reload {n} config copy: {error}");
     }
     let pid = args
         .daemon_pid
-        .unwrap_or_else(|| fail("reload without --daemon-pid"));
+        .ok_or_else(|| anyhow::anyhow!("reload without --daemon-pid"))?;
     let status = std::process::Command::new("kill")
         .args(["-HUP", &pid.to_string()])
         .status();
     if !status.is_ok_and(|s| s.success()) {
-        fail(&format!("reload {n} could not deliver SIGHUP to {pid}"));
+        anyhow::bail!("reload {n} could not deliver SIGHUP to {pid}");
     }
     println!("reload {n} issued");
-    before
+    Ok(before)
 }
 
-async fn settle_reload(metrics: SocketAddr, n: u32, before: [u64; 5]) {
+async fn settle_reload(metrics: SocketAddr, n: u32, before: [u64; 5]) -> anyhow::Result<()> {
     let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let after = fetch_metrics(metrics)
             .await
             .and_then(|body| reload_outcomes(&body))
-            .unwrap_or_else(|error| fail(&format!("reload {n} settlement evidence: {error}")));
+            .map_err(|error| anyhow::anyhow!("reload {n} settlement evidence: {error}"))?;
         for (index, outcome) in RELOAD_OUTCOMES.iter().enumerate() {
             let Some(delta) = after[index].checked_sub(before[index]) else {
-                fail(&format!("reload {n}: outcome counter {outcome} decreased"));
+                anyhow::bail!("reload {n}: outcome counter {outcome} decreased");
             };
             if index > 0 && delta > 0 {
-                fail(&format!("reload {n}: daemon outcome {outcome} (+{delta})"));
+                anyhow::bail!("reload {n}: daemon outcome {outcome} (+{delta})");
             }
             if index == 0 && delta > 1 {
-                fail(&format!("reload {n}: multiple completions for one SIGHUP"));
+                anyhow::bail!("reload {n}: multiple completions for one SIGHUP");
             }
         }
         if after[0] > before[0] {
             println!("reload {n} complete");
-            return;
+            return Ok(());
         }
         if Instant::now() >= deadline {
-            fail(&format!("reload {n} did not complete within 120 s"));
+            anyhow::bail!("reload {n} did not complete within 120 s");
         }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
@@ -900,9 +981,9 @@ fn cease(subcode: u8) -> Message {
 }
 
 async fn wait_down(client: &Client, cap: Duration) -> bool {
-    let deadline = Instant::now() + cap;
+    let deadline = tokio::time::Instant::now() + cap;
     while client.up.load(Ordering::SeqCst) {
-        if Instant::now() >= deadline {
+        if tokio::time::Instant::now() >= deadline {
             return false;
         }
         tokio::time::sleep(Duration::from_millis(50)).await;
@@ -910,7 +991,13 @@ async fn wait_down(client: &Client, cap: Duration) -> bool {
     true
 }
 
-async fn flap(args: &Args, shape: Shape, client: &mut Client, n: u32, lost: &Arc<AtomicBool>) {
+async fn flap(
+    args: &Args,
+    shape: Shape,
+    client: &mut Client,
+    n: u32,
+    lost: &Arc<AtomicBool>,
+) -> anyhow::Result<()> {
     let i = client.index;
     client.expect_down.store(true, Ordering::SeqCst);
     let started = Instant::now();
@@ -918,32 +1005,41 @@ async fn flap(args: &Args, shape: Shape, client: &mut Client, n: u32, lost: &Arc
         let _ = tx.send(cease(cease_subcode::ADMINISTRATIVE_RESET)).await;
     }
     println!("evpn_flap n={n} client={i} down wall_us={}", wall_us());
-    if !wait_down(client, Duration::from_secs(30)).await {
-        fail(&format!("flap {n}: client {i} session did not close"));
+    let closed = wait_down(client, Duration::from_secs(30)).await;
+    let settled = client.settle().await;
+    if !closed {
+        if let Err(settle_err) = settled {
+            anyhow::bail!(
+                "flap {n}: client {i} session did not close; task settlement failed: {settle_err}"
+            );
+        }
+        anyhow::bail!("flap {n}: client {i} session did not close");
     }
+    settled.map_err(|error| anyhow::anyhow!("flap {n}: client {i} old tasks failed: {error}"))?;
     let cap = Duration::from_secs(args.reestablish_cap_secs);
-    if let Err(error) = connect(args, shape, client, lost, cap).await {
-        fail(&format!("flap {n}: {error}"));
-    }
-    announce_window(shape, client).await;
+    connect(args, shape, client, lost, cap)
+        .await
+        .map_err(|error| anyhow::anyhow!("flap {n}: {error}"))?;
+    announce_window(shape, client).await?;
     println!(
         "evpn_flap n={n} client={i} up wall_us={} reestablish_ms={}",
         wall_us(),
         started.elapsed().as_millis()
     );
+    Ok(())
 }
 
-async fn finish(args: &Args, shape: Shape, clients: &mut [Client]) {
+async fn finish(args: &Args, shape: Shape, clients: &mut [Client]) -> anyhow::Result<()> {
     if let Some(dir) = &args.evidence_dir {
         if let Err(error) = std::fs::create_dir_all(dir)
             .and_then(|()| std::fs::write(dir.join("ready"), b"ready\n"))
         {
-            fail(&format!("finish handshake: {error}"));
+            anyhow::bail!("finish handshake: {error}");
         }
         let deadline = Instant::now() + Duration::from_secs(args.finish_ack_secs);
         while !dir.join("ack").is_file() {
             if Instant::now() >= deadline {
-                fail("finish handshake: no ack");
+                anyhow::bail!("finish handshake: no ack");
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
@@ -963,7 +1059,7 @@ async fn finish(args: &Args, shape: Shape, clients: &mut [Client]) {
             result.self_reflected,
         );
         if !converged(&result, shape) {
-            fail("receiver state changed before finish acknowledgement");
+            anyhow::bail!("receiver state changed before finish acknowledgement");
         }
     }
     for client in clients.iter_mut() {
@@ -972,21 +1068,27 @@ async fn finish(args: &Args, shape: Shape, clients: &mut [Client]) {
             let _ = tx.send(cease(cease_subcode::ADMINISTRATIVE_SHUTDOWN)).await;
         }
     }
+    let mut close_error = None;
     for client in clients.iter() {
         if !wait_down(client, Duration::from_secs(30)).await {
-            fail(&format!(
+            close_error = Some(anyhow::anyhow!(
                 "client {} did not close after Cease",
                 client.index
             ));
+            break;
         }
+    }
+    let settled = settle_all_clients(clients).await;
+    match (close_error, settled) {
+        (None, Ok(())) => Ok(()),
+        (Some(err), Ok(())) | (None, Err(err)) => Err(err),
+        (Some(close_err), Err(settle_err)) => Err(anyhow::anyhow!(
+            "{close_err}; task settlement also failed: {settle_err}"
+        )),
     }
 }
 
 #[tokio::main]
-#[expect(
-    clippy::too_many_lines,
-    reason = "the soak schedule reads top to bottom in one entrypoint"
-)]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -1009,32 +1111,44 @@ async fn main() -> anyhow::Result<()> {
     };
     let lost = Arc::new(AtomicBool::new(false));
     let mut clients: Vec<Client> = (0..args.clients)
-        .map(|index| Client {
-            index,
-            tx: None,
-            view: Arc::new(Mutex::new(View::new(shape))),
-            up: Arc::new(AtomicBool::new(false)),
-            expect_down: Arc::new(AtomicBool::new(false)),
-            shifts: 0,
-            io_control: None,
-            submitted_messages: 0,
-        })
+        .map(|index| Client::new(index, shape))
         .collect();
 
+    let run_result = run_driver(&args, shape, &mut clients, &lost).await;
+    let cleanup_result = settle_all_clients(&mut clients).await;
+    match (run_result, cleanup_result) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(error), Ok(())) | (Ok(()), Err(error)) => fail(&error.to_string()),
+        (Err(run_err), Err(cleanup_err)) => fail(&format!(
+            "{run_err}; task settlement also failed: {cleanup_err}"
+        )),
+    }
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "the soak schedule reads top to bottom in one driver function"
+)]
+async fn run_driver(
+    args: &Args,
+    shape: Shape,
+    clients: &mut [Client],
+    lost: &Arc<AtomicBool>,
+) -> anyhow::Result<()> {
     let started = Instant::now();
     let initial_cap = Duration::from_secs(args.initial_cap_secs);
-    for client in &mut clients {
-        connect(&args, shape, client, &lost, initial_cap).await?;
+    for client in clients.iter_mut() {
+        connect(args, shape, client, lost, initial_cap).await?;
     }
     if args.qualification_control_dir.is_some() {
-        return qualification::run(&args, shape, &mut clients, &lost).await;
+        return qualification::run(args, shape, clients, lost).await;
     }
-    for client in &mut clients {
-        announce_window(shape, client).await;
+    for client in clients.iter_mut() {
+        announce_window(shape, client).await?;
     }
-    let (ok, result, _) = converge(shape, &clients, &lost, initial_cap).await;
+    let (ok, result, _) = converge(shape, clients, lost, initial_cap).await?;
     if !ok {
-        fail(&format!(
+        anyhow::bail!(
             "initial convergence: receivers={} min_live={} max_live={} expected={} invalid={} parse_errors={}",
             result.receivers,
             result.min_live,
@@ -1042,7 +1156,7 @@ async fn main() -> anyhow::Result<()> {
             shape.expected(),
             result.invalid,
             result.parse_errors
-        ));
+        );
     }
     println!(
         "converged (initial) clients={} expected={} ms={}",
@@ -1061,7 +1175,7 @@ async fn main() -> anyhow::Result<()> {
         let deadline = Instant::now() + Duration::from_secs(300);
         while !start.is_file() {
             if Instant::now() >= deadline {
-                fail("start handshake: the runner never started sampling");
+                anyhow::bail!("start handshake: the runner never started sampling");
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
         }
@@ -1076,12 +1190,12 @@ async fn main() -> anyhow::Result<()> {
         });
         // Settlement is polled concurrently with the churn below, so the
         // recorded reload window is the reload's own duration.
-        let settling = match reload {
+        let mut settling = match reload {
             Some(r) => {
-                let before = issue_reload(&args, r).await;
+                let before = issue_reload(args, r).await?;
                 let metrics = args
                     .metrics
-                    .unwrap_or_else(|| fail("reload without --metrics"));
+                    .ok_or_else(|| anyhow::anyhow!("reload without --metrics"))?;
                 Some(tokio::spawn(settle_reload(metrics, r, before)))
             }
             None => None,
@@ -1090,7 +1204,14 @@ async fn main() -> anyhow::Result<()> {
             flaps += 1;
             // Client 0 is the management-plane query subject and never flaps.
             let target = 1 + (flaps - 1) % (args.clients - 1);
-            flap(&args, shape, &mut clients[target as usize], flaps, &lost).await;
+            if let Err(err) = flap(args, shape, &mut clients[target as usize], flaps, lost).await {
+                if let Some(task) = settling.take()
+                    && let Err(reload_err) = settle_reload_task(task).await
+                {
+                    anyhow::bail!("{err}; reload settlement also failed: {reload_err}");
+                }
+                return Err(err);
+            }
             Some(target)
         } else {
             None
@@ -1102,14 +1223,26 @@ async fn main() -> anyhow::Result<()> {
             }
             let offset = churn_window * u32::try_from(k)? / args.clients;
             tokio::time::sleep_until((t0 + offset).into()).await;
-            churned += churn(shape, client).await;
+            match churn(shape, client).await {
+                Ok(count) => churned += count,
+                Err(err) => {
+                    if let Some(task) = settling.take()
+                        && let Err(reload_err) = settle_reload_task(task).await
+                    {
+                        anyhow::bail!("{err}; reload settlement also failed: {reload_err}");
+                    }
+                    return Err(err);
+                }
+            }
         }
-        if let Some(task) = settling
-            && task.await.is_err()
-        {
-            fail("reload settlement task failed");
+        if let Some(task) = settling.take() {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => return Err(err),
+                Err(err) => anyhow::bail!("reload settlement task failed: {err}"),
+            }
         }
-        let (ok, result, converge_ms) = converge(shape, &clients, &lost, converge_cap).await;
+        let (ok, result, converge_ms) = converge(shape, clients, lost, converge_cap).await?;
         converged_epochs += u32::from(ok);
         println!(
             "evpn_epoch n={n} check_wall_us={} receivers={} expected={} min_live={} \
@@ -1133,9 +1266,9 @@ async fn main() -> anyhow::Result<()> {
     // window covers the whole planned duration.
     tokio::time::sleep_until((schedule + epoch * args.epochs).into()).await;
     if lost.load(Ordering::SeqCst) {
-        fail("a client session was lost unexpectedly");
+        anyhow::bail!("a client session was lost unexpectedly");
     }
-    let terminal = check(shape, &clients);
+    let terminal = check(shape, clients);
     println!(
         "evpn_receipt clients={} expected={} epochs={} converged_epochs={converged_epochs} \
          flaps={flaps} reloads={reloads} receivers={} min_live={} max_live={} invalid={} \
@@ -1150,8 +1283,7 @@ async fn main() -> anyhow::Result<()> {
         terminal.parse_errors,
         terminal.self_reflected,
     );
-    finish(&args, shape, &mut clients).await;
-    Ok(())
+    finish(args, shape, clients).await
 }
 
 #[cfg(test)]
@@ -1326,6 +1458,7 @@ mod tests {
                     shifts: 0,
                     io_control: None,
                     submitted_messages: 0,
+                    tasks: Vec::new(),
                 }
             })
             .collect()
@@ -1472,16 +1605,7 @@ mod tests {
             shift2: 1,
             shift5: 1,
         };
-        let mut client = Client {
-            index: 1,
-            tx: None,
-            view: Arc::new(Mutex::new(View::new(s))),
-            up: Arc::new(AtomicBool::new(false)),
-            expect_down: Arc::new(AtomicBool::new(false)),
-            shifts: 0,
-            io_control: None,
-            submitted_messages: 0,
-        };
+        let mut client = Client::new(1, s);
         let lost = Arc::new(AtomicBool::new(false));
         let outcome = tokio::time::timeout(
             Duration::from_secs(10),
@@ -1514,5 +1638,349 @@ mod tests {
         assert_eq!(reload_outcomes(&body).unwrap(), [3; 5]);
         let missing = body.replace("task_failed", "other");
         assert!(reload_outcomes(&missing).is_err());
+    }
+
+    fn soak_args(daemon: SocketAddr) -> Args {
+        Args::try_parse_from([
+            "evpn-rr-soak",
+            "--daemon",
+            &daemon.to_string(),
+            "--clients",
+            "3",
+            "--type2",
+            "2",
+            "--type5",
+            "1",
+            "--shift2",
+            "1",
+            "--shift5",
+            "1",
+            "--epochs",
+            "1",
+            "--epoch-secs",
+            "2",
+            "--churn-secs",
+            "1",
+            "--reestablish-cap-secs",
+            "5",
+        ])
+        .unwrap()
+    }
+
+    fn small_shape() -> Shape {
+        Shape {
+            clients: 3,
+            type2: 2,
+            type5: 1,
+            shift2: 1,
+            shift5: 1,
+        }
+    }
+
+    async fn accept_bgp_peer(listener: &tokio::net::TcpListener) -> rustbgpd_evpn_load::PeerHandle {
+        accept_bgp_peer_with_hold(listener, 30).await
+    }
+
+    async fn accept_bgp_peer_with_hold(
+        listener: &tokio::net::TcpListener,
+        hold_time: u16,
+    ) -> rustbgpd_evpn_load::PeerHandle {
+        let (stream, _) = listener.accept().await.unwrap();
+        let cfg = PeerConfig {
+            listen: listener.local_addr().unwrap(),
+            local_as: 64512,
+            router_id: Ipv4Addr::new(10, 0, 0, 1),
+            hold_time,
+            families: vec![(Afi::L2Vpn, Safi::Evpn)],
+            extended_message: false,
+        };
+        establish_stream(stream, cfg).await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn connect_flap_and_finish_settle_reader_writer_and_consumer_over_tcp() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon = listener.local_addr().unwrap();
+        let args = soak_args(daemon);
+        let s = small_shape();
+        let lost = Arc::new(AtomicBool::new(false));
+        let mut clients = vec![Client::new(1, s)];
+
+        // 1. Real TCP connect: retains [writer, reader, consumer].
+        let server_accept = tokio::spawn(async move {
+            let mut first = accept_bgp_peer(&listener).await;
+            let got_reset = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(msg) = first.rx.recv().await {
+                    if matches!(msg, Message::Notification(_)) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap();
+            assert!(got_reset, "flap must send Cease before closing session 1");
+            first.settle().await.unwrap();
+
+            // Accept reconnected session 2 after flap.
+            let mut second = accept_bgp_peer(&listener).await;
+            let mut saw_update = false;
+            let mut saw_shutdown = false;
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(msg) = second.rx.recv().await {
+                    match msg {
+                        Message::Update(_) => saw_update = true,
+                        Message::Notification(_) => {
+                            saw_shutdown = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .unwrap();
+            assert!(saw_update, "reconnected client must re-announce its window");
+            assert!(saw_shutdown, "finish must send Cease on session 2");
+            second.settle().await.unwrap();
+        });
+
+        connect(&args, s, &mut clients[0], &lost, Duration::from_secs(5))
+            .await
+            .unwrap();
+        assert_eq!(
+            clients[0].tasks.len(),
+            3,
+            "connect must retain writer, reader, and consumer handles"
+        );
+
+        // Attach a controlled drop-signal task to the old client's owned tasks
+        // to prove flap() settles old tasks before replacing them on reconnect.
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let (old_settled_tx, mut old_settled_rx) = tokio::sync::oneshot::channel();
+        clients[0].tasks.push(tokio::spawn(async move {
+            let _guard = DropSignal(Some(old_settled_tx));
+            let _ = started_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        started_rx.await.unwrap();
+
+        flap(&args, s, &mut clients[0], 1, &lost).await.unwrap();
+        assert!(
+            old_settled_rx.try_recv().is_ok(),
+            "flap must settle all old client tasks before reconnecting"
+        );
+        assert_eq!(
+            clients[0].tasks.len(),
+            3,
+            "reconnected client must retain the new writer, reader, and consumer handles"
+        );
+
+        finish(&args, s, &mut clients).await.unwrap();
+        assert!(
+            clients[0].tasks.is_empty(),
+            "finish must drain and settle all client tasks"
+        );
+        server_accept.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn flap_and_early_error_surface_panics_after_settling_all_remaining_owners() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon = listener.local_addr().unwrap();
+        let args = soak_args(daemon);
+        let s = small_shape();
+        let lost = Arc::new(AtomicBool::new(false));
+        let mut clients = vec![Client::new(0, s), Client::new(1, s)];
+
+        let (c0_server, c1_server) = tokio::join!(
+            async {
+                let s0 = accept_bgp_peer(&listener).await;
+                let s1 = accept_bgp_peer(&listener).await;
+                (s0, s1)
+            },
+            async {
+                connect(&args, s, &mut clients[0], &lost, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                connect(&args, s, &mut clients[1], &lost, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            }
+        );
+        let (mut s0, mut s1) = c0_server;
+        let () = c1_server;
+
+        // Inject a panicked task into client 1 while client 0 has live real TCP tasks.
+        let panicked = tokio::spawn(async {
+            panic!("client 1 consumer panic");
+        });
+        while !panicked.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        clients[1].tasks.push(panicked);
+
+        // Close server side of client 1 when it receives Cease so wait_down succeeds
+        // and flap reaches settlement of client 1's old tasks.
+        let s1_close = tokio::spawn(async move {
+            let _ = tokio::time::timeout(Duration::from_secs(5), async {
+                while let Some(msg) = s1.rx.recv().await {
+                    if matches!(msg, Message::Notification(_)) {
+                        break;
+                    }
+                }
+            })
+            .await;
+            s1.settle().await.unwrap();
+        });
+
+        let flap_err = flap(&args, s, &mut clients[1], 1, &lost)
+            .await
+            .expect_err("flap must surface unexpected panic from old client tasks");
+        assert!(flap_err.to_string().contains("panic"), "{flap_err}");
+        assert!(
+            clients[1].tasks.is_empty(),
+            "flap must settle all of client 1's tasks even when one panicked"
+        );
+        s1_close.await.unwrap();
+
+        // Now attach a panicked task to client 1 and verify settle_all_clients settles
+        // client 0's live real TCP tasks BEFORE returning the panic error.
+        let panicked2 = tokio::spawn(async {
+            panic!("client 1 exit panic");
+        });
+        while !panicked2.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        clients[1].tasks.push(panicked2);
+        let settle_err = settle_all_clients(&mut clients)
+            .await
+            .expect_err("settle_all_clients must surface unexpected task panic");
+        assert!(settle_err.to_string().contains("panic"), "{settle_err}");
+        assert!(clients.iter().all(|c| c.tasks.is_empty()));
+
+        // Client 0's server peer must observe TCP EOF proving client 0's live tasks settled.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while s0.rx.recv().await.is_some() {}
+        })
+        .await
+        .expect("client 0's live tasks must be settled before surfacing client 1's panic");
+        s0.settle().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn finish_breaks_on_first_close_timeout_and_settles_all_clients_and_panics() {
+        struct DropSignal(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for DropSignal {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let daemon = listener.local_addr().unwrap();
+        let args = soak_args(daemon);
+        let s = small_shape();
+        let lost = Arc::new(AtomicBool::new(false));
+        let mut clients = vec![Client::new(0, s), Client::new(1, s)];
+
+        // Hold time 0 disables hold/keepalive timers on the negotiated TCP
+        // sessions so paused time exercises only the finish close-wait cap.
+        let ((mut s0, mut s1), ()) = tokio::join!(
+            async {
+                let s0 = accept_bgp_peer_with_hold(&listener, 0).await;
+                let s1 = accept_bgp_peer_with_hold(&listener, 0).await;
+                (s0, s1)
+            },
+            async {
+                connect(&args, s, &mut clients[0], &lost, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+                connect(&args, s, &mut clients[1], &lost, Duration::from_secs(5))
+                    .await
+                    .unwrap();
+            }
+        );
+
+        let (c0_started_tx, c0_started_rx) = tokio::sync::oneshot::channel();
+        let (c0_dropped_tx, mut c0_dropped_rx) = tokio::sync::oneshot::channel();
+        clients[0].tasks.push(tokio::spawn(async move {
+            let _guard = DropSignal(Some(c0_dropped_tx));
+            let _ = c0_started_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        c0_started_rx.await.unwrap();
+
+        let (c1_started_tx, c1_started_rx) = tokio::sync::oneshot::channel();
+        let (c1_dropped_tx, mut c1_dropped_rx) = tokio::sync::oneshot::channel();
+        clients[1].tasks.push(tokio::spawn(async move {
+            let _guard = DropSignal(Some(c1_dropped_tx));
+            let _ = c1_started_tx.send(());
+            std::future::pending::<()>().await;
+        }));
+        c1_started_rx.await.unwrap();
+
+        let panicked = tokio::spawn(async {
+            panic!("client 1 task panicked before finish close timeout");
+        });
+        while !panicked.is_finished() {
+            tokio::task::yield_now().await;
+        }
+        clients[1].tasks.push(panicked);
+
+        // Neither server closes its write half, so both clients remain up past
+        // the 30 s wait_down cap. finish() must break after the first cap,
+        // settle every task on both clients, and report both errors.
+        tokio::time::pause();
+        let start = tokio::time::Instant::now();
+        let err = finish(&args, s, &mut clients)
+            .await
+            .expect_err("stuck clients must fail finish after first close timeout");
+        let elapsed = start.elapsed();
+        tokio::time::resume();
+
+        assert!(
+            elapsed >= Duration::from_secs(30) && elapsed < Duration::from_secs(35),
+            "finish must break after the first 30 s close cap, took {elapsed:?}"
+        );
+        let text = err.to_string();
+        assert!(
+            text.contains("client 0 did not close after Cease"),
+            "{text}"
+        );
+        assert!(text.contains("task settlement also failed"), "{text}");
+        assert!(text.contains("panic"), "{text}");
+        assert!(
+            clients.iter().all(|c| c.tasks.is_empty()),
+            "finish must drain and settle all task handles on both clients"
+        );
+        assert!(
+            c0_dropped_rx.try_recv().is_ok(),
+            "client 0 tasks must be settled after first timeout"
+        );
+        assert!(
+            c1_dropped_rx.try_recv().is_ok(),
+            "client 1 tasks must be settled after first timeout"
+        );
+
+        for server in [&mut s0, &mut s1] {
+            tokio::time::timeout(Duration::from_secs(5), async {
+                while server.rx.recv().await.is_some() {}
+            })
+            .await
+            .expect("server peer must observe TCP EOF after finish settlement");
+        }
+        s0.settle().await.unwrap();
+        s1.settle().await.unwrap();
     }
 }
