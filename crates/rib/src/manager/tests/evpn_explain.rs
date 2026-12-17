@@ -233,10 +233,14 @@ fn exact_evpn_explain_preserves_policy_counters_events_and_committed_state() {
             .registry()
             .gather()
             .into_iter()
-            // Every query is an actor turn, so only the turn timing moves.
+            // Queries take actor turns. The staged answer also owns a live
+            // export allocation, counted process-wide rather than per RIB.
             .filter(|family| {
                 family.name().starts_with("bgp_")
-                    && family.name() != "bgp_rib_actor_turn_duration_seconds"
+                    && !matches!(
+                        family.name(),
+                        "bgp_rib_actor_turn_duration_seconds" | "bgp_rib_export_attr_sets"
+                    )
             })
             .map(|family| (family.name().to_string(), format!("{family:?}")))
             .collect::<BTreeMap<_, _>>()

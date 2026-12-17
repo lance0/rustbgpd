@@ -301,6 +301,13 @@ STATIC_DEFINITION = re.compile(
     r"(?:(?:Opts|HistogramOpts)::new\(\s*)?__RUST_STRING_(\d+)__",
     re.DOTALL,
 )
+# Process-wide gauges can exist before the first registry. Only recognize
+# the literal constructor returned directly by the lazy initializer.
+LAZY_GAUGE_DEFINITION = re.compile(
+    r"\bstatic\s+(\w+)\s*:\s*LazyLock<IntGauge>\s*=\s*LazyLock::new\(\|\|\s*\{\s*"
+    r"(IntGauge)::with_opts\(Opts::new\(\s*__RUST_STRING_(\d+)__\s*,\s*"
+    r"__RUST_STRING_\d+__\s*,?\s*\)\)\s*\.expect\(__RUST_STRING_\d+__\)\s*\}\s*\);"
+)
 RAW_VEC_DEFINITION = re.compile(
     r"let\s+\w+\s*=\s*(IntCounterVec|IntGaugeVec|CounterVec|GaugeVec|HistogramVec)::new\("
     r"(.*?)\)\s*\.(?:expect|unwrap)\(",
@@ -353,12 +360,14 @@ def production_source(source: str) -> str:
 
 
 def static_metric_definitions(source: str) -> dict[str, tuple[str, str]]:
-    """Return statically named metric constructors keyed by local variable."""
+    """Return statically named metric constructors keyed by registration variable."""
     source = production_source(source)
     syntax, strings = DASHBOARD_CHECK.rust_lex(source)
     definitions: dict[str, tuple[str, str]] = {}
     names: set[str] = set()
-    for variable, constructor, string_index in STATIC_DEFINITION.findall(syntax):
+    for variable, constructor, string_index in (
+        STATIC_DEFINITION.findall(syntax) + LAZY_GAUGE_DEFINITION.findall(syntax)
+    ):
         name = strings[int(string_index)]
         if variable in definitions:
             raise ValueError(f"duplicate metric constructor variable {variable}")

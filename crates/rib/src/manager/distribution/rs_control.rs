@@ -486,9 +486,7 @@ pub(in crate::manager) fn apply_rs_control_egress(
         as_path_prepend,
         ..RouteModifications::default()
     };
-    AttrSet::edit(&mut route.attributes, |attrs| {
-        rustbgpd_policy::apply_modifications(attrs, &mods)
-    });
+    AttrSet::apply_export_modifications(&mut route.attributes, &mods);
 }
 
 #[cfg(test)]

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::reason_labels::{PacedFallbackCause, PacedJob};
@@ -358,6 +358,32 @@ where
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(peer)
             .map_or(0, Vec::len)
+    }
+}
+
+// Attribute sets can outlive a RIB and cross task boundaries. Count their
+// lifetimes process-wide, without storing a registry handle in every set.
+static LIVE_EXPORT_ATTR_SETS: LazyLock<IntGauge> = LazyLock::new(|| {
+    IntGauge::with_opts(Opts::new(
+        "bgp_rib_export_attr_sets",
+        "Live export-modified attribute sets in this process. Separate copies count separately; shared references count once.",
+    ))
+    .expect("valid metric definition")
+});
+
+/// One live allocation produced by export policy, regardless of owner count.
+pub struct LiveExportAttrSet(());
+
+impl Default for LiveExportAttrSet {
+    fn default() -> Self {
+        LIVE_EXPORT_ATTR_SETS.inc();
+        Self(())
+    }
+}
+
+impl Drop for LiveExportAttrSet {
+    fn drop(&mut self) {
+        LIVE_EXPORT_ATTR_SETS.dec();
     }
 }
 
@@ -4061,6 +4087,9 @@ impl BgpMetrics {
             .expect("metric not already registered");
         registry
             .register(Box::new(rib_attr_intern_global_size.clone()))
+            .expect("metric not already registered");
+        registry
+            .register(Box::new(LIVE_EXPORT_ATTR_SETS.clone()))
             .expect("metric not already registered");
         registry
             .register(Box::new(injection_lease_expiries.clone()))
