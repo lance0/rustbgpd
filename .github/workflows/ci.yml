@@ -771,6 +771,7 @@ jobs:
           bash bench/tests/test-rrharness-driver.sh
           bash bench/tests/test-cold-join-churn-verdict.sh
           python3 -m unittest discover -s bench/scale -p 'test_source_departure*.py' -v
+          python3 -m unittest discover -s bench/scale -p test_owed_drain.py -v
           python3 -m unittest discover \
             -s bench/scale/enhanced-route-refresh -p 'test_*.py'
           python3 -m unittest discover \

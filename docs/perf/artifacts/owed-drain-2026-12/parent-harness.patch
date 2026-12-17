@@ -1,0 +1,229 @@
+diff --git a/crates/rib/src/manager/distribution/mod.rs b/crates/rib/src/manager/distribution/mod.rs
+index 45dc5a020..e621f760b 100644
+--- a/crates/rib/src/manager/distribution/mod.rs
++++ b/crates/rib/src/manager/distribution/mod.rs
+@@ -11585,6 +11585,7 @@ impl RibManager {
+             .started
+             .get_or_insert(chunk_started);
+         self.distribution_window.routes += chunk.len();
++        let attribution_rows = chunk.len();
+
+         if matches!(
+             &chunk,
+@@ -11658,8 +11659,6 @@ impl RibManager {
+
+         // A re-advertised or withdrawn stale route lowers the peer's count.
+         self.republish_gr_stale_routes_if_moved(peer, stale_before);
+-        #[cfg(test)]
+-        self.assert_stale_counters_match_scan();
+
+         // Measured before the drained-batch tail so ingest is attributable
+         // separately from the coalesced outbound pass it triggers.
+@@ -11677,6 +11676,13 @@ impl RibManager {
+         }
+         self.metrics
+             .observe_rib_actor_work(RibActorWorkUnit::RouteChunk, ingest);
++        super::DRAIN_TRACE.with_borrow_mut(|trace| {
++            if let Some(trace) = trace {
++                trace.rows += attribution_rows;
++                trace.chunks.push((chunk_started, std::time::Instant::now(), trace.rows));
++                if trace.rows == trace.target { trace.complete.notify_one(); }
++            }
++        });
+         true
+     }
+
+diff --git a/crates/rib/src/manager/mod.rs b/crates/rib/src/manager/mod.rs
+index 566dbbe0c..22e2f853f 100644
+--- a/crates/rib/src/manager/mod.rs
++++ b/crates/rib/src/manager/mod.rs
+@@ -5239,6 +5239,32 @@ impl RibManager {
+     /// state and the dirty flag are committed/cleared only after a successful
+     /// send, and withheld peers are not touched at all.
+     fn resync_dirty_peers(&mut self, include_markers: bool) -> bool {
++        let queued = self.rx.len() + self.parked.len() + self.pending_route_batches.len();
++        let debt = |m: &Self| m.owing_peers.iter().map(|p| m.owed_key_count(*p, outbound_owing::OwedFamily::of((Afi::Ipv4,Safi::Unicast)).unwrap())).sum::<usize>();
++        let before = debt(self);
++        let pending = self.distribution_window.routes;
++        let held = self.outbound_credit.values().map(|e| e.credit.rows()).sum::<usize>();
++        let start = std::time::Instant::now();
++        let result = self.instrumented_resync(include_markers);
++        let end = std::time::Instant::now();
++        DRAIN_TRACE.with_borrow_mut(|trace| {
++            if let Some(trace) = trace {
++                let ready = self.owing_tick_due();
++                let finished = self.owing_peers.is_empty();
++                trace.ticks.push((start, end, queued, trace.rows, ready, finished));
++                let sent = self.outbound_credit.values().map(|entry| {
++                    assert!(entry.credit.units() <= self.outbound_row_credit());
++                    entry.credit.rows()
++                }).sum::<usize>();
++                assert_eq!(self.distribution_window.routes, 0);
++                trace.counts.push((before, debt(self), self.service_due(), pending, held, sent));
++                if finished { trace.complete.notify_one(); }
++            }
++        });
++        result
++    }
++
++    fn instrumented_resync(&mut self, include_markers: bool) -> bool {
+         let replay_woke = self.wake_initial_member_replay();
+         if (replay_woke || self.initial_member_replays.parked())
+             && !self.data_resync_pending()
+@@ -5306,7 +5332,12 @@ impl RibManager {
+         // Each lane takes at least one unit of work per tick before it
+         // checks the shared budget, so owed keys never starve the dirty
+         // ring or the refresh retries behind them.
+-        let recovered = self.drain_owing_bounded(poll_start) || recovered;
++        let cut = self.drain_owing_bounded(poll_start);
++        let done = std::time::Instant::now();
++        DRAIN_TRACE.with_borrow_mut(|trace| {
++            if let Some(trace) = trace { trace.drains.push((poll_start, done, cut)); }
++        });
++        let recovered = cut || recovered;
+         let recovered = self.owing_runnable() || self.owed_rows_trimming() || recovered;
+         let recovered = self.retry_deferred_refreshes(poll_start) || recovered;
+         self.promote_evicted_receiver();
+@@ -6147,8 +6178,6 @@ impl RibManager {
+         }
+         self.settle_eor_after_pass();
+         #[cfg(test)]
+-        self.assert_stale_counters_match_scan();
+-        #[cfg(test)]
+         self.assert_eor_settled();
+     }
+
+@@ -9372,6 +9401,9 @@ impl RibManager {
+                         .as_mut()
+                         .reset(tokio::time::Instant::now() + interval);
+                     resync_armed = true;
++                    DRAIN_TRACE.with_borrow_mut(|trace| {
++                        if let Some(trace) = trace { trace.arm = Some(std::time::Instant::now()); }
++                    });
+                 } else if resync_armed && self.owing_runnable() {
+                     let soon = tokio::time::Instant::now() + DIRTY_RESYNC_BACKLOG_INTERVAL;
+                     if resync_sleep.deadline() > soon {
+@@ -10052,3 +10084,17 @@ impl RibManager {
+         self
+     }
+ }
++
++struct DrainTrace {
++    arm: Option<std::time::Instant>,
++    counts: Vec<(usize,usize,bool,usize,usize,usize)>,
++    rows: usize,
++    target: usize,
++    complete: Arc<tokio::sync::Notify>,
++    ticks: Vec<(std::time::Instant, std::time::Instant, usize, usize, bool, bool)>,
++    drains: Vec<(std::time::Instant, std::time::Instant, bool)>,
++    chunks: Vec<(std::time::Instant, std::time::Instant, usize)>,
++}
++thread_local! {
++    static DRAIN_TRACE: std::cell::RefCell<Option<DrainTrace>> = const { std::cell::RefCell::new(None) };
++}
+diff --git a/crates/rib/src/manager/slice_timing.rs b/crates/rib/src/manager/slice_timing.rs
+index ebeac1fc7..3c377aaf6 100644
+--- a/crates/rib/src/manager/slice_timing.rs
++++ b/crates/rib/src/manager/slice_timing.rs
+@@ -150,9 +150,6 @@ pub(crate) fn record_work(stage: &'static str, units: usize) {
+ /// unit-test calls, other threads) this records no slice.
+ #[inline]
+ pub(super) fn checkpoint(stage: Stage) {
+-    #[cfg(test)]
+-    CHECKPOINTS
+-        .with_borrow_mut(|counts| *counts.entry(stage.unwrap_or_default()).or_default() += 1);
+     COUNTDOWN.with(|countdown| match countdown.get().remaining {
+         0 => {}
+         1 => {
+diff --git a/crates/rib/src/manager/tests/outbound_owing.rs b/crates/rib/src/manager/tests/outbound_owing.rs
+index c7e663121..821d129aa 100644
+--- a/crates/rib/src/manager/tests/outbound_owing.rs
++++ b/crates/rib/src/manager/tests/outbound_owing.rs
+@@ -15,6 +15,87 @@ const SOURCE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
+ const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+ const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
+
++#[tokio::test]
++async fn measure_owed_schedule() {
++    use super::super::{DRAIN_TRACE, DrainTrace};
++    use std::{collections::HashSet, sync::Arc, time::Instant};
++    const CREDIT: usize = 131_072;
++    const KEYS: u32 = 16_384;
++    const BULK: u32 = 32_768;
++    for (mode, debt, bulk) in [("idle", KEYS, 0), ("bare", 0, BULK), ("loaded", KEYS, BULK)] {
++        let (tx, rx) = mpsc::channel(512);
++        let mut m = RibManager::new(rx, dummy_query_rx(), None, Some(Ipv4Addr::new(10,0,0,100)), BgpMetrics::new())
++            .with_outbound_row_credit(CREDIT).with_owing_theta_floor(1<<30);
++        m.test_force_ungrouped = true;
++        assert_eq!(m.flush_poll_budget, Duration::from_millis(25));
++        let mut source = up(&mut m, peer_v4(SOURCE), ipv4_sendable());
++        let mut peers = Vec::new();
++        let mut spent = Vec::new();
++        for i in 1..=8 {
++            let peer = peer_v4(Ipv4Addr::new(10,0,19,i));
++            let mut out = up(&mut m, peer, ipv4_sendable());
++            send_all(&mut out);
++            spent.push(crate::OutboundCharge::new(&m.outbound_credit_handle(peer), CREDIT));
++            peers.push((peer,out));
++        }
++        if debt == 0 { spent.clear(); }
++        received(&mut m, (0..KEYS).map(|i| route(i,0)).collect(),vec![],vec![],vec![]);
++        let mut seed = Vec::new();
++        for (peer,out) in &mut peers {
++            assert!(m.outbound_credit_handle(*peer).units() <= CREDIT);
++            assert_eq!(owed(&m,*peer,V4),debt as usize);
++            let sent=send_all(out);
++            assert_eq!(rows(&sent),(KEYS-debt) as usize);
++            seed.push(sent);
++        }
++        send_all(&mut source);
++        for off in (0..bulk).step_by(128) {
++            tx.try_send(RibUpdate::RoutesReceived {
++                session_id:0, peer:peer_v4(SOURCE),
++                announced:(KEYS+off..KEYS+off+128).map(|i| route(i,0)).collect(),
++                withdrawn:vec![], flowspec_announced:vec![],flowspec_withdrawn:vec![],
++                evpn_announced:vec![],evpn_withdrawn:vec![], validated_with:None,
++            }).unwrap();
++        }
++        let credits: Vec<_> = peers.iter().map(|(peer,_)| m.outbound_credit_handle(*peer)).collect();
++        let complete=Arc::new(tokio::sync::Notify::new());
++        tokio::time::sleep_until(tokio::time::Instant::now()).await;
++        DRAIN_TRACE.set(Some(DrainTrace{arm:None,counts:Vec::with_capacity(128),rows:0,target:bulk as usize,complete:complete.clone(),
++            ticks:Vec::with_capacity(128),drains:Vec::with_capacity(128),chunks:Vec::with_capacity(256)}));
++        drop(spent);
++        let t0=Instant::now();
++        let actor=tokio::spawn(m.run());
++        tokio::time::timeout(Duration::from_secs(30),async {
++            loop {
++                complete.notified().await;
++                if DRAIN_TRACE.with_borrow(|v|{
++                    let tr=v.as_ref().unwrap();
++                    tr.target==tr.rows && (debt==0 || tr.ticks.last().is_some_and(|t|t.5))
++                }) { break; }
++            }
++        }).await.unwrap();
++        let tr=DRAIN_TRACE.take().unwrap();
++        drop(tx);
++        actor.await.unwrap();
++        let expected:HashSet<_>=(0..KEYS+bulk).map(route_prefix).collect();
++        for credit in credits { assert_eq!(credit.units(), (debt+bulk) as usize); assert!(credit.units() <= CREDIT); }
++        for ((_,out),mut sent) in peers.iter_mut().zip(seed) {
++            sent.extend(send_all(out));
++            assert_eq!(rows(&sent),expected.len());
++            let actual:HashSet<_>=sent.iter().flat_map(|u|u.announce.iter().map(|r|r.prefix)).collect();
++            assert_eq!(actual,expected);
++        }
++        let us=|t:Instant| t.duration_since(t0).as_micros();
++        assert_eq!(tr.ticks.len(),tr.drains.len());
++        if let Some(t) = tr.arm { eprintln!("arm {mode} {}",us(t)); }
++        for (before,after,due,pending,held,sent) in tr.counts { eprintln!("keys {mode} {before} {after} {due} {pending} {held} {sent}"); }
++        for ((start,end,q,n,ready,finished),(ds,de,cut)) in tr.ticks.into_iter().zip(tr.drains) {
++            eprintln!("tick {mode} {} {} {q} {n} {ready} {finished} {} {} {cut}",us(start),us(end),us(ds),us(de));
++        }
++        for (s,e,n) in tr.chunks { eprintln!("chunk {mode} {} {} {n}",us(s),us(e)); }
++        eprintln!("exact {mode} {debt} {bulk} {}",expected.len());
++    }
++}
+ /// A manager whose peers stay ungrouped (private unicast) at `credit` rows.
+ fn manager(credit: usize) -> RibManager {
+     let (_tx, rx) = mpsc::channel(8);
