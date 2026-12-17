@@ -92,189 +92,14 @@ sample_direct_rss() {
   esac
 }
 
-classify_child_observation() {
-  local executable=$1 state=$2
-  if [[ $state == X || $state == Z ]]; then
-    [[ $executable == expected || $executable == empty ]] && echo exited || echo reject
-  elif [[ $state == absent ]]; then
-    case $executable in
-      expected) echo retry_expected_absent ;;
-      empty) echo exited ;;
-      *) echo reject ;;
-    esac
-  else
-    case $executable in
-      expected) echo sample ;;
-      empty) echo retry_live_empty ;;
-      *) echo reject ;;
-    esac
-  fi
-}
-
-classify_child_exe() {
-  local expected=$1 actual=$2 state=$3 executable=foreign
-  [[ $actual == "$expected" ]] && executable=expected
-  [[ -z $actual ]] && executable=empty
-  classify_child_observation "$executable" "$state"
-}
-
 child_identity() {
   local process=$1 stat_line stat_fields
   stat_line=$(command cat -- "/proc/$process/stat" 2>/dev/null) || return 1
   stat_line=${stat_line##*) }
   read -r -a stat_fields <<<"$stat_line"
   (( ${#stat_fields[@]} >= 20 )) || return 1
-  identity_ppid=${stat_fields[1]}
   identity_pgrp=${stat_fields[2]}
   identity_starttime=${stat_fields[19]}
-}
-
-read_live_sampler_observation() {
-  local supervisor=$1 expected=$2 actual_exe
-  mapfile -t observed_children < <(pgrep -P "$supervisor" || true)
-  observed_child_count=${#observed_children[@]}
-  observed_child_pid=absent
-  observed_ppid_before=absent
-  observed_start_before=absent
-  observed_exe_kind=empty
-  observed_state=absent
-  observed_rss=0
-  observed_ppid_after=absent
-  observed_start_after=absent
-  observed_supervisor_alive=false
-  if kill -0 "$supervisor" 2>/dev/null; then
-    observed_supervisor_alive=true
-  fi
-  (( observed_child_count == 1 )) || return
-
-  observed_child_pid=${observed_children[0]}
-  if child_identity "$observed_child_pid"; then
-    observed_ppid_before=$identity_ppid
-    observed_start_before=$identity_starttime
-  fi
-  actual_exe=$(readlink -f "/proc/$observed_child_pid/exe" 2>/dev/null || true)
-  if [[ $actual_exe == "$expected" ]]; then
-    observed_exe_kind=expected
-  elif [[ -n $actual_exe ]]; then
-    observed_exe_kind=foreign
-  fi
-  observed_state=$(awk '$1=="State:" {print substr($2,1,1)}' \
-    "/proc/$observed_child_pid/status" 2>/dev/null || true)
-  [[ -n $observed_state ]] || observed_state=absent
-  observed_rss=$(awk '/VmRSS:/ {print $2}' \
-    "/proc/$observed_child_pid/status" 2>/dev/null || echo 0)
-  [[ $observed_rss =~ ^[0-9]+$ ]] || observed_rss=0
-  if child_identity "$observed_child_pid"; then
-    observed_ppid_after=$identity_ppid
-    observed_start_after=$identity_starttime
-  fi
-  observed_supervisor_alive=false
-  if kill -0 "$supervisor" 2>/dev/null; then
-    observed_supervisor_alive=true
-  fi
-}
-
-read_scripted_sampler_observation() {
-  local supervisor=$1 _expected=$2 snapshot
-  snapshot=${scripted_observations[$scripted_observation_index]}
-  (( scripted_observation_index += 1 ))
-  IFS=, read -r observed_child_count observed_child_pid observed_ppid_before \
-    observed_start_before observed_exe_kind observed_state observed_rss \
-    observed_ppid_after observed_start_after observed_supervisor_alive <<<"$snapshot"
-  [[ $observed_ppid_before != supervisor ]] || observed_ppid_before=$supervisor
-  [[ $observed_ppid_after != supervisor ]] || observed_ppid_after=$supervisor
-}
-
-sampler_diagnostic() {
-  local log=$1 run=$2 observation=$3 resolution=$4 reason=$5 parent_match=$6 message
-  message=$(printf 'sampler_observation run=%s observation=%s supervisor_pid=%s supervisor_alive=%s child_count=%s child_pid=%s child_starttime=%s parent_match=%s executable=%s state=%s resolution=%s reason=%s' \
-    "$run" "$observation" "$sampler_supervisor" "$observed_supervisor_alive" \
-    "$observed_child_count" "$observed_child_pid" "$observed_start_before" \
-    "$parent_match" "$observed_exe_kind" "$observed_state" "$resolution" "$reason")
-  printf '%s\n' "$message" >&2
-  printf '%s\n' "$message" >>"$log"
-}
-
-resolve_sampler_child() {
-  local supervisor=$1 expected=$2 log=$3 run=$4 seen_expected=$5
-  local observation_attempt classification parent_match reason
-  sampler_supervisor=$supervisor
-  sampler_action=reject
-  sampler_child=absent
-  sampler_rss=0
-  for observation_attempt in 1 2 3; do
-    "$sampler_observation_reader" "$supervisor" "$expected"
-    parent_match=false
-    if (( observed_child_count > 1 )); then
-      sampler_diagnostic "$log" "$run" "$observation_attempt" reject multiple_children false
-      return
-    fi
-    if (( observed_child_count == 0 )); then
-      if [[ $seen_expected == true ]]; then
-        sampler_action=exited
-        sampler_diagnostic "$log" "$run" "$observation_attempt" exited child_disappeared false
-      else
-        sampler_action=startup_wait
-      fi
-      return
-    fi
-    if [[ $observed_ppid_before == "$supervisor" &&
-      $observed_ppid_after == "$supervisor" ]]; then
-      parent_match=true
-    fi
-    if [[ $parent_match != true || $observed_start_before == absent ||
-      $observed_start_before != "$observed_start_after" ]]; then
-      if (( observation_attempt < 3 )); then
-        sampler_diagnostic "$log" "$run" "$observation_attempt" retry identity_changed "$parent_match"
-        sleep 0.01
-        continue
-      fi
-      sampler_diagnostic "$log" "$run" "$observation_attempt" reject identity_changed "$parent_match"
-      return
-    fi
-
-    classification=$(classify_child_observation "$observed_exe_kind" "$observed_state")
-    case $classification in
-      sample)
-        sampler_action=sample
-        sampler_child=$observed_child_pid
-        sampler_rss=$observed_rss
-        if (( observation_attempt > 1 )); then
-          sampler_diagnostic "$log" "$run" "$observation_attempt" sample stable_after_retry true
-        fi
-        return
-        ;;
-      exited)
-        sampler_action=exited
-        reason=expected_terminal
-        [[ $observed_exe_kind == empty ]] && reason=empty_terminal
-        sampler_diagnostic "$log" "$run" "$observation_attempt" exited "$reason" true
-        return
-        ;;
-      reject)
-        sampler_diagnostic "$log" "$run" "$observation_attempt" reject foreign_executable true
-        return
-        ;;
-      retry_live_empty)
-        if (( observation_attempt < 3 )); then
-          sampler_diagnostic "$log" "$run" "$observation_attempt" retry live_empty true
-          sleep 0.01
-          continue
-        fi
-        sampler_diagnostic "$log" "$run" "$observation_attempt" reject persistent_live_empty true
-        return
-        ;;
-      retry_expected_absent)
-        if (( observation_attempt < 3 )); then
-          sampler_diagnostic "$log" "$run" "$observation_attempt" retry expected_absent true
-          sleep 0.01
-          continue
-        fi
-        sampler_diagnostic "$log" "$run" "$observation_attempt" reject persistent_expected_absent true
-        return
-        ;;
-    esac
-  done
 }
 
 launch_supervised() {
@@ -392,12 +217,6 @@ report_tiny_startup_failure() {
   return 1
 }
 
-fail_supervised_attempt() {
-  local reason=$1
-  stop_and_reap true "$reason"
-  return 1
-}
-
 startup_gate_fixture() {
   local mode=$1 fixture_dir=$2 wrong_binary result group_pid live_members
   rm -rf "$fixture_dir"
@@ -467,81 +286,8 @@ startup_gate_fixture() {
   printf '%s\tpass\n' "$mode"
 }
 
-sample_supervisor() {
-  local expected=$1 receipt=$2 run=$3
-  local seen_expected_child=false rss
-  max_rss=0
-  while kill -0 "$pid" 2>/dev/null; do
-    resolve_sampler_child "$pid" "$expected" "$receipt/harness.log" "$run" "$seen_expected_child"
-    [[ $sampler_action == exited ]] && break
-    [[ $sampler_action != startup_wait ]] || { sleep 0.05; continue; }
-    if [[ $sampler_action != sample ]]; then
-      fail_supervised_attempt sampler_rejected
-      return 1
-    fi
-    seen_expected_child=true
-    rss=$sampler_rss
-    (( rss > max_rss )) && max_rss=$rss
-    printf 'process_tree_target_rss_sample\t%s\n' "$rss" >>"$receipt/rss.tsv"
-    if ! classify_rss "$rss" "$receipt"; then
-      fail_supervised_attempt rss_ceiling
-      return 1
-    fi
-    sleep 0.2
-  done
-  stop_and_reap false completed
-  if (( attempt_wait_status != 0 )); then
-    echo "rr1000 attempt failed" >&2
-    return 1
-  fi
-}
-
-sampler_control_fixture() {
-  local mode=$1 expected_status=$2 fixture_dir=$3 result
-  mkdir -p "$fixture_dir"
-  receipt=$fixture_dir
-  printf 'observer\trss_kib\n' >"$receipt/rss.tsv"
-  if [[ $mode == normal ]]; then
-    # shellcheck disable=SC2016 # Expanded by the fixture's bash.
-    launch_supervised "$receipt/harness.log" bash -c \
-      'printf "harness-before\n"; sleep 0.05; exit "$1"' bash "$expected_status"
-    scripted_observations=(
-      "1,200,supervisor,11,expected,X,0,supervisor,11,true"
-    )
-  else
-    # shellcheck disable=SC2016 # Expanded by the fixture's bash.
-    launch_supervised "$receipt/harness.log" bash -c \
-      'status=$1; trap '\''printf "harness-after\n"; exit "$status"'\'' TERM; printf "harness-before\n"; while :; do sleep 0.05; done' \
-      bash "$expected_status"
-    for _ in {1..100}; do
-      grep -Fq harness-before "$receipt/harness.log" && break
-      sleep 0.01
-    done
-    if [[ $mode == sampler_rejected ]]; then
-      scripted_observations=(
-        "1,200,supervisor,11,foreign,R,0,supervisor,11,true"
-      )
-    elif [[ $mode == rss_ceiling ]]; then
-      scripted_observations=(
-        "1,200,supervisor,11,expected,R,2097153,supervisor,11,true"
-      )
-    else
-      return 2
-    fi
-  fi
-  scripted_observation_index=0
-  sampler_observation_reader=read_scripted_sampler_observation
-  if sample_supervisor /expected "$receipt" 1; then
-    result=0
-  else
-    result=$?
-  fi
-  [[ -z $pid ]]
-  printf '%s\t%s\t%s\n' "$mode" "$result" "$attempt_wait_status"
-}
-
 stop_reap_fixture() {
-  local reason=$1 expected_status=$2 fixture_dir=$3 result group_pid live_members signal_trace
+  local reason=$1 expected_status=$2 fixture_dir=$3 group_pid live_members signal_trace
   mkdir -p "$fixture_dir"
   # Preserve the already-dead leader proof.
   # shellcheck disable=SC2016 # Expanded by the fixture's bash.
@@ -562,14 +308,9 @@ stop_reap_fixture() {
     fi
     builtin kill "$@"
   }
-  if fail_supervised_attempt "$reason"; then
-    result=0
-  else
-    result=$?
-  fi
+  stop_and_reap true "$reason"
   unset -f kill
-  [[ $result == 1 && $attempt_wait_status == "$expected_status" && -z $pid &&
-    ! -s $signal_trace ]]
+  [[ $attempt_wait_status == "$expected_status" && -z $pid && ! -s $signal_trace ]]
 
   # Prove that a TERM-ignoring descendant cannot survive its leader.
   # shellcheck disable=SC2016 # Expanded by the fixture's bash.
@@ -583,12 +324,8 @@ stop_reap_fixture() {
     sleep 0.01
   done
   [[ -s $fixture_dir/descendant.pid ]]
-  if fail_supervised_attempt "$reason"; then
-    result=0
-  else
-    result=$?
-  fi
-  [[ $result == 1 && $attempt_wait_status == "$expected_status" && -z $pid ]]
+  stop_and_reap true "$reason"
+  [[ $attempt_wait_status == "$expected_status" && -z $pid ]]
   for _ in {1..100}; do
     live_members=$(ps -eo pgid=,stat= --no-headers |
       awk -v group="$group_pid" '$1 == group && $2 !~ /^[XZ]/ {print}')
@@ -600,7 +337,7 @@ stop_reap_fixture() {
     echo "live process-group member survived stop" >&2
     return 1
   fi
-  printf '%s\t%s\t%s\n' "$reason" "$result" "$attempt_wait_status"
+  printf '%s\t1\t%s\n' "$reason" "$attempt_wait_status"
 }
 
 check_seam() {
@@ -660,7 +397,7 @@ run_scoped_rr1000() {
 
 full_verify() {
   local receipt=$1
-  python3 "$verifier" "$receipt" --full
+  python3 "$verifier" "$receipt" --full --v3
 }
 
 run_grouped_commit_fixture() {
@@ -749,11 +486,6 @@ case ${1:-} in
     classify_rss "$2" "$3"
     exit
     ;;
-  --classify-child-exe)
-    [[ $# == 4 ]] || exit 2
-    classify_child_exe "$2" "$3" "$4"
-    exit
-    ;;
   --child-identity-fixture)
     [[ $# == 2 ]] || exit 2
     if child_identity "$2"; then
@@ -775,23 +507,6 @@ case ${1:-} in
     sample_direct_rss 4242 "$3" "$receipt" || sample_status=$?
     printf '%s\t%s\t%s\n' "$direct_rss_action" "$direct_rss_kib" "$max_rss"
     exit "$sample_status"
-    ;;
-  --resolve-child-observations)
-    (( $# >= 4 )) || exit 2
-    diagnostic_log=$2
-    seen_expected=$3
-    scripted_observations=("${@:4}")
-    scripted_observation_index=0
-    sampler_observation_reader=read_scripted_sampler_observation
-    : >"$diagnostic_log"
-    resolve_sampler_child 4242 /expected "$diagnostic_log" 1 "$seen_expected"
-    printf '%s\t%s\t%s\n' "$sampler_action" "$sampler_child" "$sampler_rss"
-    exit
-    ;;
-  --sampler-control-fixture)
-    [[ $# == 4 ]] || exit 2
-    sampler_control_fixture "$2" "$3" "$4"
-    exit
     ;;
   --stop-reap-fixture)
     [[ $# == 4 ]] || exit 2
@@ -847,7 +562,7 @@ case ${1:-} in
     head=$(git -C "$root" rev-parse HEAD)
     printf '{"commit":"%s","governors":["performance"],"load_before":"fixture","load_after":"fixture","pswpin_before":0,"pswpin_after":0,"pswpout_before":0,"pswpout_after":0,"rustc":"fixture","host":"fixture","competitors":[],"rrtransport_binary_sha256":"%s"}\n' \
       "$head" "$tiny_binary_sha256" >"$receipt/provenance.json"
-    python3 "$verifier" "$receipt" --tiny
+    python3 "$verifier" "$receipt" --tiny --v3
     exit
     ;;
   --campaign-inner)
@@ -894,10 +609,11 @@ for run in 1 2 3; do
   cp "$output/grouped-commit.json" "$receipt/grouped-commit.json"
   printf 'observer\trss_kib\n' >"$receipt/rss.tsv"
   provenance_require_sha256 "$binary" "$binary_sha256" || exit 1
-  run_scoped_rr1000 "$receipt" "$run" || true
-  if [[ -f $receipt/phase.json && -f $receipt/scope.json ]]; then
-    max_rss=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sampler_max_rss_kib"])' "$receipt/scope.json")
-    python3 "$verifier" "$receipt" --write-rss "$max_rss"
+  scope_rc=0
+  run_scoped_rr1000 "$receipt" "$run" || scope_rc=$?
+  if [[ ! -f $receipt/scope.json ]]; then
+    echo "INVALID: scoped rr1000 launch failed without writing scope.json (rc=$scope_rc)" >&2
+    exit 2
   fi
   provenance_require_sha256 "$binary" "$binary_sha256" || exit 1
   head_after=$(git -C "$root" rev-parse HEAD)
@@ -908,6 +624,12 @@ for run in 1 2 3; do
   [[ $before_pswpin == "$after_pswpin" && $before_pswpout == "$after_pswpout" ]] || { echo "swap I/O changed" >&2; exit 1; }
   printf '{"commit":"%s","governors":["performance"],"load_before":"%s","load_after":"%s","pswpin_before":%s,"pswpin_after":%s,"pswpout_before":%s,"pswpout_after":%s,"rustc":"%s","host":"%s","competitors":[],"rrtransport_binary_sha256":"%s"}\n' \
     "$head_before" "$before_load" "$after_load" "$before_pswpin" "$after_pswpin" "$before_pswpout" "$after_pswpout" "$(rustc -V)" "$(uname -srvmo)" "$binary_sha256" >"$receipt/provenance.json"
+  # Only assemble rss.json when the scoped child exited cleanly without a recorded breach/OOM;
+  # otherwise let full_verify classify any surviving scope breach/OOM as FAIL before checking phase.json.
+  if [[ -f $receipt/phase.json ]] && python3 -c 'import json,sys; s=json.load(open(sys.argv[1])); a=s.get("memory_after") or {}; sys.exit(0 if s.get("exit")==0 and all((a.get("memory.events."+k) or 0)==0 for k in ("max","oom","oom_kill","oom_group_kill")) and (a.get("memory.peak") or 0)<=s.get("grade_limit_bytes",0) else 1)' "$receipt/scope.json" 2>/dev/null; then
+    max_rss=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["sampler_max_rss_kib"])' "$receipt/scope.json")
+    python3 "$verifier" "$receipt" --write-rss "$max_rss" || true
+  fi
   full_verify "$receipt"
 done
 printf 'pass\n' >"$output/COMPLETED"

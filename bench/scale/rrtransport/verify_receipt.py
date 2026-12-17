@@ -23,7 +23,7 @@ SOURCES = 4
 WORKERS = 12
 TOTAL_NLRI = PEERS * PREFIXES
 RSS_LIMIT_KIB = 2 * 1024 * 1024
-# Provisional whole-scope charged memory.peak ceiling (4 GiB) pending parent A/A headroom record.
+# Whole-scope charged memory.peak ceiling (4 GiB, provisional until parent A/A headroom record).
 CGROUP_PEAK_LIMIT_BYTES = 4 * 1024 * 1024 * 1024
 # Scope hard cap (5 GiB) kept strictly above the 4 GiB grade limit so an overshoot is
 # observed unclipped in memory.peak instead of clipped at the grade ceiling.
@@ -54,6 +54,7 @@ SCALAR_KEYS = (
     "memory.swap.current",
     "memory.swap.peak",
 )
+PHASE_RANK = {"before": 0, "active": 1, "after": 2}
 SAMPLE_INTERVAL_SECS = 0.2
 
 
@@ -76,6 +77,17 @@ def invalid(message):
 def load(path):
     with path.open(encoding="utf-8") as stream:
         return json.load(stream)
+
+
+def load_v3_json(path, label):
+    try:
+        with path.open(encoding="utf-8") as stream:
+            data = json.load(stream)
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as err:
+        invalid(f"unreadable or malformed {label}: {err}")
+    if not isinstance(data, dict):
+        invalid(f"malformed {label}: expected JSON object")
+    return data
 
 
 def compute_vmhwm_dip_check(observer):
@@ -138,15 +150,63 @@ def read_proc_status_fields(text):
         parts = line.split()
         if len(parts) >= 2 and parts[0] in ("Pid:", "VmRSS:", "VmHWM:") and parts[1].isdigit():
             fields[parts[0][:-1]] = int(parts[1])
+        elif len(parts) >= 2 and parts[0] == "State:" and parts[1]:
+            fields["State"] = parts[1][0]
     return fields
 
 
-def sample_child_vmrss_kib(pid):
+def _read_proc_start_ticks(pid):
     try:
-        text = pathlib.Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+        stat = pathlib.Path(f"/proc/{pid}/stat").read_text(encoding="utf-8")
     except OSError:
         return None
-    return read_proc_status_fields(text).get("VmRSS")
+    parts = stat.rsplit(")", 1)
+    if len(parts) != 2:
+        return None
+    fields = parts[1].split()
+    if len(fields) <= 19 or not fields[19].isdigit():
+        return None
+    return int(fields[19])
+
+
+def _read_live_child_observation(pid):
+    start_before = _read_proc_start_ticks(pid)
+    try:
+        status_text = pathlib.Path(f"/proc/{pid}/status").read_text(encoding="utf-8")
+    except OSError:
+        status_text = None
+    parsed = read_proc_status_fields(status_text) if status_text is not None else {}
+    start_after = _read_proc_start_ticks(pid)
+    return start_before, parsed.get("State"), parsed.get("VmRSS"), start_after
+
+
+def sample_verified_child_vmrss_kib(pid, expected_start_ticks, *, reader=None, sleep_fn=time.sleep):
+    """Bracket a child VmRSS read with start_ticks verification to block PID-reuse samples.
+
+    Returns ("sample", vmrss_kib, None), ("exited", None, None), or ("reject", None, reason).
+    Never silently skips an unreadable/malformed VmRSS while the expected process stays alive.
+    """
+    observe = reader or _read_live_child_observation
+    for attempt in range(3):
+        start_before, state, vmrss_kib, start_after = observe(pid)
+        if start_before is None and start_after is None:
+            return "exited", None, None
+        if start_before == expected_start_ticks and start_after is None:
+            return "exited", None, None
+        if start_before != expected_start_ticks or start_after != expected_start_ticks:
+            return (
+                "reject",
+                None,
+                f"child start_ticks mismatch during RSS sample "
+                f"(expected {expected_start_ticks}, before={start_before}, after={start_after})",
+            )
+        if state in ("X", "Z"):
+            return "exited", None, None
+        if type(vmrss_kib) is int and vmrss_kib > 0:
+            return "sample", vmrss_kib, None
+        if attempt < 2:
+            sleep_fn(0.01)
+    return "reject", None, "live child lacked readable numeric VmRSS"
 
 
 def run_scope(
@@ -157,6 +217,7 @@ def run_scope(
     *,
     grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTES,
     enforcement_max_bytes=CGROUP_ENFORCEMENT_MAX_BYTES,
+    rss_limit_kib=RSS_LIMIT_KIB,
     timeout_secs=300,
 ):
     """Supervise one rrtransport execution inside a swap-fenced systemd user scope.
@@ -207,6 +268,18 @@ def run_scope(
 
     signal.signal(signal.SIGTERM, _on_sigterm)
     try:
+        if int(grade_limit_bytes) <= 0 or int(grade_limit_bytes) > CGROUP_PEAK_LIMIT_BYTES:
+            invalid(
+                f"grade_limit_bytes ({grade_limit_bytes}) must be in 1..={CGROUP_PEAK_LIMIT_BYTES}"
+            )
+        if int(enforcement_max_bytes) <= int(grade_limit_bytes):
+            invalid(
+                f"enforcement_max_bytes ({enforcement_max_bytes}) must exceed "
+                f"grade_limit_bytes ({grade_limit_bytes})"
+            )
+        if int(rss_limit_kib) <= 0 or int(rss_limit_kib) > RSS_LIMIT_KIB:
+            invalid(f"rss_limit_kib ({rss_limit_kib}) must be in 1..={RSS_LIMIT_KIB}")
+
         cg_lines = [
             line[3:]
             for line in pathlib.Path("/proc/self/cgroup").read_text(encoding="utf-8").splitlines()
@@ -225,10 +298,7 @@ def run_scope(
         owned = {sup_identity["pid"]: sup_identity}
         last_sample = recovery_memory.capture_ownership(scope, receipt, owned, "before")
 
-        with open(binary, "rb") as exe_file:
-            exe_sha256 = hashlib.file_digest(exe_file, "sha256").hexdigest()
         resolved_binary = os.path.realpath(binary)
-
         deadline = time.monotonic() + float(timeout_secs)
         with (receipt / "harness.log").open("w", encoding="utf-8") as log_stream:
             child = subprocess.Popen(
@@ -239,39 +309,55 @@ def run_scope(
             try:
                 bin_identity = recovery_memory.proc_identity(child.pid, executable_digest=True)
             except FileNotFoundError:
-                bin_identity = {
-                    "pid": child.pid,
-                    "parent_pid": sup_identity["pid"],
-                    "start_ticks": 0,
-                    "cgroup": sup_identity["cgroup"],
-                    "executable": resolved_binary,
-                    "exe_sha256": exe_sha256,
-                }
-            record["binary_process"] = bin_identity
-            active_expected = dict(owned)
-            active_expected[child.pid] = bin_identity
+                record["error"] = "child exited before process identity capture"
+                bin_identity = None
 
-            while child.poll() is None:
-                try:
-                    last_sample = recovery_memory.capture_ownership(
-                        scope, receipt, active_expected, "active", workload=child, previous=last_sample
+            if bin_identity is not None:
+                record["binary_process"] = bin_identity
+                active_expected = dict(owned)
+                active_expected[child.pid] = bin_identity
+
+                while child.poll() is None:
+                    try:
+                        last_sample = recovery_memory.capture_ownership(
+                            scope,
+                            receipt,
+                            active_expected,
+                            "active",
+                            workload=child,
+                            previous=last_sample,
+                        )
+                    except (recovery_memory.InvalidReceipt, OSError) as err:
+                        if record["error"] is None:
+                            record["error"] = str(err)
+                        break
+                    # capture_ownership may reap an exited child and transition to "after";
+                    # never sample /proc/<pid> after exit or reap.
+                    if last_sample.get("phase") == "after" or child.poll() is not None:
+                        break
+
+                    action, rss_kib, reject_reason = sample_verified_child_vmrss_kib(
+                        child.pid, bin_identity["start_ticks"]
                     )
-                except (recovery_memory.InvalidReceipt, OSError) as err:
-                    if record["error"] is None:
-                        record["error"] = str(err)
-                rss_kib = sample_child_vmrss_kib(child.pid)
-                if rss_kib is not None:
+                    if action == "exited":
+                        break
+                    if action == "reject":
+                        if record["error"] is None:
+                            record["error"] = reject_reason
+                        child.terminate()
+                        break
+
                     if rss_kib > record["sampler_max_rss_kib"]:
                         record["sampler_max_rss_kib"] = rss_kib
                     with rss_tsv.open("a", encoding="utf-8") as stream:
                         stream.write(f"process_tree_target_rss_sample\t{rss_kib}\n")
-                    if rss_kib > RSS_LIMIT_KIB:
+                    if rss_kib > int(rss_limit_kib):
                         (receipt / "failure.json").write_text(
                             json.dumps(
                                 {
                                     "root_failure": "rss_ceiling",
                                     "observed_kib": rss_kib,
-                                    "limit_kib": RSS_LIMIT_KIB,
+                                    "limit_kib": int(rss_limit_kib),
                                 }
                             )
                             + "\n",
@@ -280,17 +366,17 @@ def run_scope(
                         child.terminate()
                         break
 
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    record["timeout"] = True
-                    child.terminate()
-                    break
-                if terminated_by_signal:
-                    break
-                try:
-                    child.wait(timeout=min(SAMPLE_INTERVAL_SECS, remaining))
-                except subprocess.TimeoutExpired:
-                    continue
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        record["timeout"] = True
+                        child.terminate()
+                        break
+                    if terminated_by_signal:
+                        break
+                    try:
+                        child.wait(timeout=min(SAMPLE_INTERVAL_SECS, remaining))
+                    except subprocess.TimeoutExpired:
+                        continue
     except (InvalidReceipt, ReceiptFailure, recovery_memory.InvalidReceipt, OSError, ValueError) as err:
         record["error"] = str(err)
     finally:
@@ -362,7 +448,10 @@ def write_rss(directory, sampler_max):
     (directory / "rss.json").write_text(json.dumps(payload) + "\n", encoding="utf-8")
 
 
-def _verify_common_semantics(directory, phase, peers, prefixes, shape, shape_digest, bitmap_digest, tiny):
+def _verify_common_semantics(
+    directory, phase, peers, prefixes, shape, shape_digest, bitmap_digest, tiny, *, v3=False
+):
+    err_fn = invalid if v3 else fail
     expected_phase = dict(
         shape=shape,
         shape_digest=shape_digest,
@@ -395,7 +484,11 @@ def _verify_common_semantics(directory, phase, peers, prefixes, shape, shape_dig
             f"{WIRE_MS_LIMIT} ms"
         )
 
-    grouped = load(directory / "grouped-commit.json")
+    grouped = (
+        load_v3_json(directory / "grouped-commit.json", "grouped-commit.json")
+        if v3
+        else load(directory / "grouped-commit.json")
+    )
     expected_grouped = {
         "schema": 2,
         "timing": "test_profile_untimed_rpol_community_transition",
@@ -443,9 +536,12 @@ def _verify_common_semantics(directory, phase, peers, prefixes, shape, shape_dig
         if grouped.get(key) != expected:
             fail(f"grouped commit {key}: expected {expected!r}, got {grouped.get(key)!r}")
 
-    with (directory / "per-peer.tsv").open(encoding="utf-8", newline="") as stream:
-        rows = list(csv.DictReader(stream, delimiter="\t"))
-    if len(rows) != peers or len({row["peer"] for row in rows}) != peers:
+    try:
+        with (directory / "per-peer.tsv").open(encoding="utf-8", newline="") as stream:
+            rows = list(csv.DictReader(stream, delimiter="\t"))
+    except (OSError, UnicodeDecodeError, csv.Error) as error:
+        err_fn(f"unreadable per-peer.tsv: {error}")
+    if len(rows) != peers or len({row.get("peer") for row in rows}) != peers:
         fail(f"fleet cardinality is not exactly {peers}")
     expected_peers = {f"127.{2 + index // 254}.{1 + index % 254}.1" for index in range(peers)}
     if {row["peer"] for row in rows} != expected_peers:
@@ -458,8 +554,8 @@ def _verify_common_semantics(directory, phase, peers, prefixes, shape, shape_dig
         for key in totals:
             try:
                 totals[key] += int(row[key])
-            except (KeyError, ValueError) as error:
-                fail(f"invalid per-peer {key}: {error}")
+            except (KeyError, TypeError, ValueError) as error:
+                err_fn(f"invalid per-peer {key}: {error}")
         if int(row["staged"]) != prefixes or int(row["nlri"]) != prefixes:
             fail(f"peer {row['peer']} lacks exact staged/wire coverage")
         if int(row["messages"]) <= 0:
@@ -479,38 +575,47 @@ def _verify_common_semantics(directory, phase, peers, prefixes, shape, shape_dig
             fail(f"{key} must be zero, got {totals[key]}")
 
 
-def _verify_provenance(directory):
-    provenance = load(directory / "provenance.json")
+def _verify_provenance(directory, *, v3=False):
+    err_fn = invalid if v3 else fail
+    provenance = (
+        load_v3_json(directory / "provenance.json", "provenance.json")
+        if v3
+        else load(directory / "provenance.json")
+    )
     binary_sha256 = provenance.get("rrtransport_binary_sha256")
     if not isinstance(binary_sha256, str) or not re.fullmatch(r"[0-9a-f]{64}", binary_sha256):
-        fail("rrtransport binary digest is missing or malformed")
+        err_fn("rrtransport binary digest is missing or malformed")
     for key in ("commit", "governors", "load_before", "load_after"):
         if not provenance.get(key):
-            fail(f"provenance {key} is missing")
+            err_fn(f"provenance {key} is missing")
     for key in ("pswpin_before", "pswpin_after", "pswpout_before", "pswpout_after"):
         if key not in provenance:
-            fail(f"provenance {key} is missing")
+            err_fn(f"provenance {key} is missing")
     if not provenance.get("rustc") or not provenance.get("host") or provenance.get("competitors") != []:
-        fail("toolchain, host, or empty competitor provenance is missing")
+        err_fn("toolchain, host, or empty competitor provenance is missing")
     if not isinstance(provenance["commit"], str) or not re.fullmatch(
         r"[0-9a-f]{40}", provenance["commit"]
     ):
-        fail("provenance commit is not an exact lowercase commit SHA")
+        err_fn("provenance commit is not an exact lowercase commit SHA")
     if provenance["governors"] != ["performance"]:
-        fail("not all CPU governors were performance")
+        err_fn("not all CPU governors were performance")
     if (provenance["pswpin_before"], provenance["pswpout_before"]) != (
         provenance["pswpin_after"],
         provenance["pswpout_after"],
     ):
-        fail("kernel swap I/O changed during run")
+        err_fn("kernel swap I/O changed during run")
     return provenance
 
 
-def _verify_rss_tsv(directory, observer, sampler_max):
-    with (directory / "rss.tsv").open(encoding="utf-8") as stream:
-        lines = stream.read().splitlines()
+def _verify_rss_tsv(directory, observer, sampler_max, *, v3=False):
+    err_fn = invalid if v3 else fail
+    try:
+        with (directory / "rss.tsv").open(encoding="utf-8") as stream:
+            lines = stream.read().splitlines()
+    except (OSError, UnicodeDecodeError) as error:
+        err_fn(f"unreadable rss.tsv: {error}")
     if not lines or lines[0] != "observer\trss_kib":
-        fail("RSS TSV is missing its observer header")
+        err_fn("RSS TSV is missing its observer header")
     samples = [line.split("\t") for line in lines[1:]]
     try:
         external = [
@@ -520,15 +625,15 @@ def _verify_rss_tsv(directory, observer, sampler_max):
             kind: int(value) for kind, value in samples if kind != "process_tree_target_rss_sample"
         }
     except (TypeError, ValueError) as error:
-        fail(f"invalid RSS TSV value: {error}")
+        err_fn(f"invalid RSS TSV value: {error}")
     if not external or max(external) != sampler_max:
-        fail("process-tree RSS samples are absent or their maximum disagrees")
+        err_fn("process-tree RSS samples are absent or their maximum disagrees")
     expected_checkpoints = {
         f"direct_pid_{name}_vmrss": observer[name]["direct_pid_vmrss_kib"]
         for name in ("established", "staged", "wire")
     }
     if checkpoints != expected_checkpoints:
-        fail("direct-PID RSS TSV checkpoints disagree")
+        err_fn("direct-PID RSS TSV checkpoints disagree")
 
 
 def verify_v2(directory, tiny=False):
@@ -628,39 +733,45 @@ def _validate_scope_ownership(directory, scope):
             invalid("invalid scoped process start_ticks")
     owned = {sup["pid"]: sup}
     active = {sup["pid"]: sup, binary["pid"]: binary}
-    lines = ownership_path.read_text(encoding="utf-8").splitlines()
+    try:
+        lines = ownership_path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError) as err:
+        invalid(f"unreadable sampled ownership log: {err}")
     if not lines:
         invalid("empty sampled ownership log")
-    samples = [json.loads(line) for line in lines]
+    try:
+        samples = [json.loads(line) for line in lines]
+    except json.JSONDecodeError as err:
+        invalid(f"malformed sampled ownership log ownership.jsonl: {err}")
+    if not all(isinstance(sample, dict) for sample in samples):
+        invalid("malformed sampled ownership entry in ownership.jsonl")
     if (
         samples[0].get("phase") != "before"
         or samples[-1].get("phase") != "after"
         or not any(sample.get("phase") == "active" for sample in samples)
     ):
         invalid("incomplete sampled scope ownership phases (need before, active, after)")
-    ended = False
+    prev_rank = -1
     for sample in samples:
         phase = sample.get("phase")
-        if phase not in ("before", "active", "after"):
+        rank = PHASE_RANK.get(phase)
+        if rank is None:
             invalid(f"unknown sampled ownership phase {phase!r}")
-        if ended and phase != "after":
-            invalid("workload ownership restarted after exit")
+        if rank < prev_rank:
+            invalid(f"out-of-order sampled ownership phase {phase!r}")
+        prev_rank = rank
         try:
             recovery_memory.check_ownership(sample, active if phase == "active" else owned, cgroup)
         except (recovery_memory.InvalidReceipt, KeyError, TypeError, ValueError) as err:
             invalid(f"sampled scope ownership check failed: {err}")
-        ended = ended or phase == "after"
 
 
 def _check_scope_v3(directory, *, tiny, grade_limit_bytes):
     scope_path = directory / "scope.json"
     if not scope_path.is_file():
         invalid("missing scope.json for v3 receipt")
-    try:
-        scope = load(scope_path)
-    except (OSError, json.JSONDecodeError) as err:
-        invalid(f"unreadable scope.json: {err}")
-    if not isinstance(scope, dict) or scope.get("schema") != 1:
+    scope = load_v3_json(scope_path, "scope.json")
+    if scope.get("schema") != 1:
         invalid("malformed scope.json schema")
 
     mode = scope.get("scope_mode")
@@ -674,6 +785,15 @@ def _check_scope_v3(directory, *, tiny, grade_limit_bytes):
     before = scope.get("memory_before")
     after = scope.get("memory_after")
 
+    # Compute the strictest applicable peak ceiling for breach precedence so a CLI option
+    # or tampered scope field can NEVER turn a real breach green.
+    breach_limit = CGROUP_PEAK_LIMIT_BYTES
+    if type(grade_limit_bytes) is int and 0 < grade_limit_bytes < breach_limit:
+        breach_limit = grade_limit_bytes
+    recorded_grade = scope.get("grade_limit_bytes")
+    if type(recorded_grade) is int and 0 < recorded_grade < breach_limit:
+        breach_limit = recorded_grade
+
     # Classify actual memory breaches and OOM/pressure events FIRST, even if the child was
     # killed before writing phase.json or other receipt files: never downgrade a breach to INVALID.
     if isinstance(after, dict):
@@ -685,11 +805,18 @@ def _check_scope_v3(directory, *, tiny, grade_limit_bytes):
                     f"(child exit={scope.get('exit')})"
                 )
         after_peak = after.get("memory.peak")
-        if type(after_peak) is int and after_peak > grade_limit_bytes:
+        if type(after_peak) is int and after_peak > breach_limit:
             fail(
                 f"cgroup peak memory ceiling exceeded: {after_peak} bytes > "
-                f"{grade_limit_bytes} bytes"
+                f"{breach_limit} bytes"
             )
+
+    scope_sampler_max = scope.get("sampler_max_rss_kib")
+    if type(scope_sampler_max) is int and scope_sampler_max > RSS_LIMIT_KIB:
+        fail(
+            f"RSS ceiling exceeded in scope supervisor: "
+            f"sampler_max_rss_kib={scope_sampler_max} KiB > {RSS_LIMIT_KIB} KiB"
+        )
 
     failure_path = directory / "failure.json"
     if failure_path.is_file():
@@ -703,25 +830,60 @@ def _check_scope_v3(directory, *, tiny, grade_limit_bytes):
                 f"limit_kib={failure_doc.get('limit_kib')}"
             )
 
+    # Reject any attempt to loosen the frozen 4 GiB ceiling via CLI or scope.json.
+    if type(grade_limit_bytes) is not int or grade_limit_bytes <= 0 or grade_limit_bytes > CGROUP_PEAK_LIMIT_BYTES:
+        invalid(
+            f"--grade-limit-bytes ({grade_limit_bytes}) may only lower the limit for negative "
+            f"controls, never exceed the frozen {CGROUP_PEAK_LIMIT_BYTES} byte ceiling"
+        )
+    if recorded_grade != grade_limit_bytes:
+        invalid(
+            f"scope.json grade_limit_bytes ({recorded_grade!r}) disagrees with "
+            f"expected limit ({grade_limit_bytes})"
+        )
+    recorded_enforcement = scope.get("enforcement_max_bytes")
+    if grade_limit_bytes == CGROUP_PEAK_LIMIT_BYTES:
+        if recorded_enforcement != CGROUP_ENFORCEMENT_MAX_BYTES:
+            invalid(
+                f"scope.json enforcement_max_bytes ({recorded_enforcement!r}) must equal "
+                f"approved {CGROUP_ENFORCEMENT_MAX_BYTES} bytes on full runs"
+            )
+    elif type(recorded_enforcement) is not int or recorded_enforcement <= grade_limit_bytes:
+        invalid(
+            f"scope.json enforcement_max_bytes ({recorded_enforcement!r}) must exceed "
+            f"grade_limit_bytes ({grade_limit_bytes})"
+        )
+
     # Now enforce scope instrument integrity (missing/broken evidence -> INVALID).
     unit = scope.get("unit")
+    cgroup_path = scope.get("cgroup_path")
     if not isinstance(unit, str) or not SCOPE_UNIT_RE.fullmatch(unit):
         invalid(f"invalid or missing systemd scope unit {unit!r}")
+    if (
+        not isinstance(cgroup_path, str)
+        or not cgroup_path.startswith("/sys/fs/cgroup/")
+        or pathlib.Path(cgroup_path).name != unit
+    ):
+        invalid(f"scope.json cgroup_path ({cgroup_path!r}) disagrees with unit ({unit!r})")
     if scope.get("ownership_sampling") != "periodic_non_exhaustive":
         invalid("scope.json must declare non-exhaustive periodic ownership sampling")
+    if type(scope_sampler_max) is not int or scope_sampler_max <= 0:
+        invalid("scope.json sampler_max_rss_kib is missing or invalid")
     if not isinstance(before, dict) or not isinstance(after, dict):
         invalid("missing cgroup memory_before or memory_after snapshot")
 
     for label, snap in (("memory_before", before), ("memory_after", after)):
         mem_max = snap.get("memory.max")
-        if mem_max != "max":
-            if type(mem_max) is not int or mem_max <= 0:
-                invalid(f"{label} invalid memory.max {mem_max!r}")
-            if mem_max <= grade_limit_bytes:
-                invalid(
-                    f"{label} memory.max ({mem_max} bytes) must exceed grade limit "
-                    f"({grade_limit_bytes} bytes) so peaks are not clipped at the ceiling"
-                )
+        if type(mem_max) is not int or mem_max != recorded_enforcement:
+            invalid(
+                f"{label} memory.max ({mem_max!r}) disagrees with "
+                f"scope enforcement_max_bytes ({recorded_enforcement})"
+            )
+        if mem_max <= grade_limit_bytes:
+            invalid(
+                f"{label} memory.max ({mem_max} bytes) must exceed grade limit "
+                f"({grade_limit_bytes} bytes) so peaks are not clipped at the ceiling"
+            )
         for key in SCALAR_KEYS:
             if type(snap.get(key)) is not int or snap[key] < 0:
                 invalid(f"{label} missing or invalid {key}")
@@ -733,7 +895,9 @@ def _check_scope_v3(directory, *, tiny, grade_limit_bytes):
                 f"current={snap['memory.swap.current']} peak={snap['memory.swap.peak']}"
             )
         if snap["memory.peak"] < snap["memory.current"] or snap["memory.peak"] <= 0:
-            invalid(f"{label} inconsistent memory.peak={snap['memory.peak']} vs current={snap['memory.current']}")
+            invalid(
+                f"{label} inconsistent memory.peak={snap['memory.peak']} vs current={snap['memory.current']}"
+            )
         for key in ALL_EVENT_KEYS:
             ev = snap.get(f"memory.events.{key}")
             if type(ev) is not int or ev < 0:
@@ -789,11 +953,11 @@ def verify_v3(directory, *, tiny=False, grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTE
     shape_digest = hashlib.sha256(shape.encode()).hexdigest()[:16]
     bitmap_digest = "d4e22dcde16f2746" if tiny else BITMAP_DIGEST
 
-    phase = load(directory / "phase.json")
+    phase = load_v3_json(directory / "phase.json", "phase.json")
     if phase.get("schema") != 3:
         invalid(f"phase schema: expected 3, got {phase.get('schema')!r}")
     _verify_common_semantics(
-        directory, phase, peers, prefixes, shape, shape_digest, bitmap_digest, tiny
+        directory, phase, peers, prefixes, shape, shape_digest, bitmap_digest, tiny, v3=True
     )
 
     identity = phase.get("process_identity")
@@ -820,6 +984,11 @@ def verify_v3(directory, *, tiny=False, grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTE
         expected_rel_cg = scope["cgroup_path"].removeprefix("/sys/fs/cgroup")
         if (id_pid, id_ticks) != (bin_proc["pid"], bin_proc["start_ticks"]):
             invalid("phase process_identity does not match scoped binary process")
+        if id_exe != bin_proc.get("executable"):
+            invalid(
+                f"phase process_identity exe_path ({id_exe!r}) disagrees with "
+                f"scoped binary executable ({bin_proc.get('executable')!r})"
+            )
         if id_cg != expected_rel_cg:
             invalid(f"phase cgroup_path {id_cg!r} disagrees with scope {expected_rel_cg!r}")
 
@@ -853,11 +1022,15 @@ def verify_v3(directory, *, tiny=False, grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTE
         status_path = directory / expected_file
         if not status_path.is_file():
             invalid(f"missing archived raw status file {expected_file}")
-        raw_bytes = status_path.read_bytes()
+        try:
+            raw_bytes = status_path.read_bytes()
+            raw_text = raw_bytes.decode("utf-8")
+        except (OSError, UnicodeDecodeError) as err:
+            invalid(f"unreadable archived status file {expected_file}: {err}")
         digest = hashlib.sha256(raw_bytes).hexdigest()
         if point.get("raw_status_sha256") != digest:
             invalid(f"checkpoint {name} raw_status_sha256 mismatch")
-        parsed_status = read_proc_status_fields(raw_bytes.decode("utf-8"))
+        parsed_status = read_proc_status_fields(raw_text)
         if parsed_status.get("Pid") != id_pid:
             invalid(f"checkpoint {name} archived status Pid mismatch")
 
@@ -908,7 +1081,7 @@ def verify_v3(directory, *, tiny=False, grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTE
             f"scope after memory.peak ({after_peak}) regressed below wire checkpoint ({prev_cg_peak})"
         )
 
-    rss = load(directory / "rss.json")
+    rss = load_v3_json(directory / "rss.json", "rss.json")
     if rss.get("schema") != 3 or rss.get("checkpoints") != observer:
         invalid("phase and RSS JSON v3 resource checkpoints disagree")
     if rss.get("process_identity") != identity:
@@ -924,9 +1097,14 @@ def verify_v3(directory, *, tiny=False, grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTE
         invalid("process-tree RSS maximum is missing or invalid")
     if sampler_max > RSS_LIMIT_KIB:
         fail(f"RSS ceiling exceeded: process_tree_sampler_max_rss_kib={sampler_max} KiB")
+    if fenced and scope["sampler_max_rss_kib"] != sampler_max:
+        invalid(
+            f"scope.json sampler_max_rss_kib ({scope['sampler_max_rss_kib']}) disagrees with "
+            f"rss.json process_tree_sampler_max_rss_kib ({sampler_max})"
+        )
 
-    _verify_rss_tsv(directory, observer, sampler_max)
-    provenance = _verify_provenance(directory)
+    _verify_rss_tsv(directory, observer, sampler_max, v3=True)
+    provenance = _verify_provenance(directory, v3=True)
     if fenced:
         if scope["binary_process"].get("exe_sha256") != provenance["rrtransport_binary_sha256"]:
             invalid("scoped binary exe_sha256 disagrees with provenance rrtransport_binary_sha256")
@@ -939,11 +1117,11 @@ def verify_v3(directory, *, tiny=False, grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTE
     )
 
 
-def verify(directory, tiny=False, *, grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTES):
+def verify(directory, tiny=False, *, grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTES, require_v3=False):
     directory = pathlib.Path(directory)
     scope_path = directory / "scope.json"
     phase_path = directory / "phase.json"
-    if scope_path.is_file():
+    if require_v3 or scope_path.is_file():
         return verify_v3(directory, tiny=tiny, grade_limit_bytes=grade_limit_bytes)
     if phase_path.is_file():
         phase = load(phase_path)
@@ -954,12 +1132,13 @@ def verify(directory, tiny=False, *, grade_limit_bytes=CGROUP_PEAK_LIMIT_BYTES):
 
 def _parse_run_scope_args(argv):
     # --run-scope RECEIPT UNIT BINARY [--grade-limit-bytes N] [--enforcement-max-bytes N]
-    #             [--timeout-secs N] -- ARGS...
+    #             [--rss-limit-kib N] [--timeout-secs N] -- ARGS...
     if len(argv) < 4:
         invalid("usage: verify_receipt.py --run-scope RECEIPT UNIT BINARY [OPTIONS] -- ARGS...")
     receipt, unit, binary = argv[1], argv[2], argv[3]
     grade_limit = CGROUP_PEAK_LIMIT_BYTES
     enforcement_max = CGROUP_ENFORCEMENT_MAX_BYTES
+    rss_limit_kib = RSS_LIMIT_KIB
     timeout_secs = 300
     idx = 4
     while idx < len(argv) and argv[idx] != "--":
@@ -971,6 +1150,8 @@ def _parse_run_scope_args(argv):
             grade_limit = val
         elif opt == "--enforcement-max-bytes":
             enforcement_max = val
+        elif opt == "--rss-limit-kib":
+            rss_limit_kib = val
         elif opt == "--timeout-secs":
             timeout_secs = val
         else:
@@ -979,14 +1160,30 @@ def _parse_run_scope_args(argv):
     if idx >= len(argv) or argv[idx] != "--":
         invalid("missing -- separator before child arguments")
     child_args = argv[idx + 1 :]
-    return receipt, unit, binary, child_args, grade_limit, enforcement_max, timeout_secs
+    return (
+        receipt,
+        unit,
+        binary,
+        child_args,
+        grade_limit,
+        enforcement_max,
+        rss_limit_kib,
+        timeout_secs,
+    )
 
 
 def _main(argv):
     if len(argv) >= 2 and argv[1] == "--run-scope":
-        receipt, unit, binary, child_args, grade_limit, enforcement_max, timeout_secs = (
-            _parse_run_scope_args(argv[1:])
-        )
+        (
+            receipt,
+            unit,
+            binary,
+            child_args,
+            grade_limit,
+            enforcement_max,
+            rss_limit_kib,
+            timeout_secs,
+        ) = _parse_run_scope_args(argv[1:])
         run_scope(
             receipt,
             unit,
@@ -994,6 +1191,7 @@ def _main(argv):
             child_args,
             grade_limit_bytes=grade_limit,
             enforcement_max_bytes=enforcement_max,
+            rss_limit_kib=rss_limit_kib,
             timeout_secs=timeout_secs,
         )
         return 0
@@ -1004,11 +1202,12 @@ def _main(argv):
 
     if len(argv) < 2:
         fail(
-            "usage: verify_receipt.py RECEIPT [--tiny|--full] [--grade-limit-bytes N] "
+            "usage: verify_receipt.py RECEIPT [--tiny|--full] [--v3] [--grade-limit-bytes N] "
             "| RECEIPT --write-rss SAMPLER_MAX | --run-scope ..."
         )
     receipt = argv[1]
     tiny = False
+    require_v3 = False
     grade_limit = CGROUP_PEAK_LIMIT_BYTES
     idx = 2
     while idx < len(argv):
@@ -1019,12 +1218,17 @@ def _main(argv):
         elif arg == "--full":
             tiny = False
             idx += 1
+        elif arg == "--v3":
+            require_v3 = True
+            idx += 1
         elif arg == "--grade-limit-bytes" and idx + 1 < len(argv):
             grade_limit = int(argv[idx + 1])
             idx += 2
         else:
             fail(f"unknown argument: {arg}")
-    message = verify(receipt, tiny=tiny, grade_limit_bytes=grade_limit)
+    message = verify(
+        receipt, tiny=tiny, grade_limit_bytes=grade_limit, require_v3=require_v3
+    )
     print(message)
     return 0
 

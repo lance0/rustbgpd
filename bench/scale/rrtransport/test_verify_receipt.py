@@ -357,6 +357,7 @@ def write_v3_fixture(
         "ownership_sampling": "periodic_non_exhaustive",
         "scope_process": sup_proc,
         "binary_process": bin_proc,
+        "sampler_max_rss_kib": sampler_max,
         "memory_before": mem_snap(before_peak, before_peak - 1_000_000),
         "memory_after": mem_snap(after_peak, before_peak),
         "exit": 0,
@@ -662,6 +663,146 @@ class VerifyReceiptV3Tests(unittest.TestCase):
         )
         self.assertEqual(run_verifier(str(d_pt), "--full").returncode, 1)
 
+    def test_v3_review_regressions_bound_limits_cross_agreement_and_invalid_classification(
+        self,
+    ) -> None:
+        # Finding 1: CLI --grade-limit-bytes cannot loosen the frozen 4 GiB limit or turn a breach green.
+        d_loosen_breach = self._case("v3-loosen-breach")
+        write_v3_fixture(d_loosen_breach, after_peak=4_400_000_000)
+        proc = run_verifier(
+            str(d_loosen_breach), "--full", "--grade-limit-bytes", "4500000000"
+        )
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertTrue(proc.stdout.startswith("FAIL:"), proc.stdout)
+
+        # CLI --grade-limit-bytes > 4 GiB rejected even on a clean receipt.
+        d_loosen_clean = self._case("v3-loosen-clean")
+        write_v3_fixture(d_loosen_clean)
+        proc = run_verifier(
+            str(d_loosen_clean), "--full", "--grade-limit-bytes", "4500000000"
+        )
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertTrue(proc.stdout.startswith("INVALID:"), proc.stdout)
+
+        # memory.max disagreeing with recorded enforcement_max_bytes -> INVALID.
+        d_memmax = self._case("v3-memmax-mismatch")
+        write_v3_fixture(d_memmax)
+        scope = json.loads((d_memmax / "scope.json").read_text())
+        scope["memory_after"]["memory.max"] = 6 * 1024 * 1024 * 1024
+        (d_memmax / "scope.json").write_text(json.dumps(scope))
+        self.assertEqual(run_verifier(str(d_memmax), "--full").returncode, 2)
+
+        # Finding 2: scope.json sampler_max_rss_kib > 2 GiB must FAIL even when rss.json/tsv say 380000.
+        d_sup_rss = self._case("v3-scope-sampler-breach")
+        write_v3_fixture(d_sup_rss)
+        scope = json.loads((d_sup_rss / "scope.json").read_text())
+        scope["sampler_max_rss_kib"] = 2 * 1024 * 1024 + 1
+        (d_sup_rss / "scope.json").write_text(json.dumps(scope))
+        proc = run_verifier(str(d_sup_rss), "--full")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertTrue(proc.stdout.startswith("FAIL:"), proc.stdout)
+
+        # scope.json sampler_max_rss_kib disagreeing with rss.json (both <= 2 GiB) -> INVALID.
+        d_sup_disagree = self._case("v3-scope-sampler-disagree")
+        write_v3_fixture(d_sup_disagree)
+        scope = json.loads((d_sup_disagree / "scope.json").read_text())
+        scope["sampler_max_rss_kib"] = 380_001
+        (d_sup_disagree / "scope.json").write_text(json.dumps(scope))
+        self.assertEqual(run_verifier(str(d_sup_disagree), "--full").returncode, 2)
+
+        # Changing scope.unit alone -> INVALID.
+        d_unit = self._case("v3-unit-mismatch")
+        write_v3_fixture(d_unit)
+        scope = json.loads((d_unit / "scope.json").read_text())
+        scope["unit"] = "rrtransport-rr1000-deadbeef.scope"
+        (d_unit / "scope.json").write_text(json.dumps(scope))
+        self.assertEqual(run_verifier(str(d_unit), "--full").returncode, 2)
+
+        # Changing process_identity.exe_path in both phase.json and rss.json -> INVALID.
+        d_exe = self._case("v3-exe-mismatch")
+        write_v3_fixture(d_exe)
+        for fname in ("phase.json", "rss.json"):
+            doc = json.loads((d_exe / fname).read_text())
+            doc["process_identity"]["exe_path"] = "/other/rrtransport"
+            (d_exe / fname).write_text(json.dumps(doc))
+        self.assertEqual(run_verifier(str(d_exe), "--full").returncode, 2)
+
+        # Out-of-order ownership phases (before -> after -> active -> after) -> INVALID.
+        d_phase_ord = self._case("v3-ownership-phase-order")
+        write_v3_fixture(d_phase_ord)
+        lines = (d_phase_ord / "ownership.jsonl").read_text().splitlines()
+        (d_phase_ord / "ownership.jsonl").write_text(
+            "\n".join([lines[0], lines[2], lines[1], lines[2]]) + "\n"
+        )
+        self.assertEqual(run_verifier(str(d_phase_ord), "--full").returncode, 2)
+
+        # Finding 3: malformed ownership.jsonl ('{'), truncated phase.json/rss.json, and missing
+        # phase+scope under --v3 must classify as INVALID (exit 2), NEVER FAIL (exit 1).
+        d_bad_own = self._case("v3-malformed-ownership")
+        write_v3_fixture(d_bad_own)
+        (d_bad_own / "ownership.jsonl").write_text("{\n")
+        proc = run_verifier(str(d_bad_own), "--full", "--v3")
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertTrue(proc.stdout.startswith("INVALID:"), proc.stdout)
+
+        d_trunc_phase = self._case("v3-truncated-phase")
+        write_v3_fixture(d_trunc_phase)
+        (d_trunc_phase / "phase.json").write_text("{truncated")
+        proc = run_verifier(str(d_trunc_phase), "--full", "--v3")
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertTrue(proc.stdout.startswith("INVALID:"), proc.stdout)
+
+        d_trunc_rss = self._case("v3-truncated-rss")
+        write_v3_fixture(d_trunc_rss)
+        (d_trunc_rss / "rss.json").write_text("{truncated")
+        proc = run_verifier(str(d_trunc_rss), "--full", "--v3")
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertTrue(proc.stdout.startswith("INVALID:"), proc.stdout)
+
+        d_empty = self._case("v3-missing-both-phase-and-scope")
+        proc = run_verifier(str(d_empty), "--full", "--v3")
+        self.assertEqual(proc.returncode, 2, proc.stdout)
+        self.assertTrue(proc.stdout.startswith("INVALID:"), proc.stdout)
+
+    def test_verified_child_rss_sampler_blocks_pid_reuse_and_live_unreadable(self) -> None:
+        sys.path.insert(0, str(HERE))
+        import verify_receipt
+
+        # Stable sample succeeds.
+        action, rss, reason = verify_receipt.sample_verified_child_vmrss_kib(
+            4242, 11, reader=lambda _pid: (11, "R", 1234, 11), sleep_fn=lambda _s: None
+        )
+        self.assertEqual((action, rss, reason), ("sample", 1234, None))
+
+        # Clean exit stops sampling.
+        for obs in ((None, None, None, None), (11, "R", None, None), (11, "Z", None, 11)):
+            action, rss, reason = verify_receipt.sample_verified_child_vmrss_kib(
+                4242, 11, reader=lambda _pid, o=obs: o, sleep_fn=lambda _s: None
+            )
+            self.assertEqual((action, rss, reason), ("exited", None, None))
+
+        # Reused PID (start_ticks changed) is rejected immediately, never sampled.
+        for obs in ((12, "R", 500, 12), (11, "R", 500, 12), (12, "R", None, None)):
+            action, rss, reason = verify_receipt.sample_verified_child_vmrss_kib(
+                4242, 11, reader=lambda _pid, o=obs: o, sleep_fn=lambda _s: None
+            )
+            self.assertEqual(action, "reject")
+            self.assertIsNone(rss)
+            self.assertIn("start_ticks", reason)
+
+        # Transient unreadable VmRSS recovers on retry; persistent unreadable while alive rejects.
+        seq = iter([(11, "R", None, 11), (11, "R", 987, 11)])
+        action, rss, reason = verify_receipt.sample_verified_child_vmrss_kib(
+            4242, 11, reader=lambda _pid: next(seq), sleep_fn=lambda _s: None
+        )
+        self.assertEqual((action, rss, reason), ("sample", 987, None))
+
+        action, rss, reason = verify_receipt.sample_verified_child_vmrss_kib(
+            4242, 11, reader=lambda _pid: (11, "R", None, 11), sleep_fn=lambda _s: None
+        )
+        self.assertEqual(action, "reject")
+        self.assertIn("lacked readable numeric VmRSS", reason)
+
     @unittest.skipUnless(has_fenced_user_scope(), "fenced systemd user scope unavailable")
     def test_live_controlled_allocation_unclipped_breach_and_oom_fail(self) -> None:
         # 1. Unclipped peak breach above a lowered 24 MiB grade limit inside a 96 MiB MemoryMax scope.
@@ -707,9 +848,11 @@ class VerifyReceiptV3Tests(unittest.TestCase):
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
         scope = json.loads((d_breach / "scope.json").read_text())
+        self.assertEqual(scope["exit"], 0)
         self.assertEqual(scope["scope_mode"], "fenced_cgroup_v2")
         self.assertEqual(scope["memory_after"]["memory.swap.max"], 0)
         self.assertEqual(scope["memory_after"]["memory.swap.peak"], 0)
+        self.assertEqual(scope["memory_after"]["memory.events.max"], 0)
         self.assertEqual(scope["memory_after"]["memory.events.oom_kill"], 0)
         self.assertGreater(scope["memory_after"]["memory.peak"], grade_limit)
         self.assertLess(scope["memory_after"]["memory.peak"], enforcement_max)
@@ -717,14 +860,17 @@ class VerifyReceiptV3Tests(unittest.TestCase):
         verdict = run_verifier(
             str(d_breach),
             "--full",
+            "--v3",
             "--grade-limit-bytes",
             str(grade_limit),
         )
         self.assertEqual(verdict.returncode, 1, verdict.stdout + verdict.stderr)
         self.assertTrue(verdict.stdout.startswith("FAIL:"), verdict.stdout)
+        self.assertIn("cgroup peak memory ceiling exceeded", verdict.stdout)
 
-        # 2. Controlled OOM-kill inside a lowered 40 MiB MemoryMax scope (grade limit 24 MiB)
+        # 2. Controlled kernel OOM-kill inside a lowered 40 MiB MemoryMax scope (grade limit 24 MiB)
         # where child raises its own oom_score_adj so kernel kills child before writing any receipt.
+        # Must prove ACTUAL oom_kill >= 1 and killed child (exit == -9), not merely peak > grade.
         d_oom = self._case("live-oom-breach")
         oom_grade = 24 * 1024 * 1024
         oom_max = 40 * 1024 * 1024
@@ -770,21 +916,77 @@ class VerifyReceiptV3Tests(unittest.TestCase):
         )
         self.assertEqual(proc_oom.returncode, 0, proc_oom.stdout + proc_oom.stderr)
         scope_oom = json.loads((d_oom / "scope.json").read_text())
-        self.assertTrue(
-            scope_oom["memory_after"]["memory.events.oom_kill"] > 0
-            or scope_oom["memory_after"]["memory.events.max"] > 0
-            or scope_oom["memory_after"]["memory.peak"] > oom_grade,
-            scope_oom,
-        )
+        self.assertGreaterEqual(scope_oom["memory_after"]["memory.events.oom_kill"], 1, scope_oom)
+        self.assertEqual(scope_oom["exit"], -9, scope_oom)
         self.assertFalse((d_oom / "phase.json").exists())
         verdict_oom = run_verifier(
             str(d_oom),
             "--full",
+            "--v3",
             "--grade-limit-bytes",
             str(oom_grade),
         )
         self.assertEqual(verdict_oom.returncode, 1, verdict_oom.stdout + verdict_oom.stderr)
         self.assertTrue(verdict_oom.stdout.startswith("FAIL:"), verdict_oom.stdout)
+        self.assertIn("cgroup memory pressure/OOM breach", verdict_oom.stdout)
+
+        # 3. Live production run_scope RSS-ceiling termination & non-zero child exit coverage.
+        d_rss = self._case("live-rss-ceiling")
+        unit_rss = f"rrtransport-rr1000-{uuid.uuid4().hex[:12]}.scope"
+        rss_script = (
+            "import time\n"
+            "buf = bytearray(32 * 1024 * 1024)\n"
+            "for i in range(0, len(buf), 4096): buf[i] = 1\n"
+            "time.sleep(10)\n"
+        )
+        proc_rss = subprocess.run(
+            [
+                "systemd-run",
+                "--user",
+                "--scope",
+                "--quiet",
+                f"--unit={unit_rss}",
+                "-p",
+                "MemoryMax=128M",
+                "-p",
+                "MemorySwapMax=0",
+                "-p",
+                "OOMPolicy=continue",
+                "--",
+                sys.executable,
+                str(VERIFIER),
+                "--run-scope",
+                str(d_rss),
+                unit_rss,
+                sys.executable,
+                "--grade-limit-bytes",
+                str(96 * 1024 * 1024),
+                "--enforcement-max-bytes",
+                str(128 * 1024 * 1024),
+                "--rss-limit-kib",
+                str(16 * 1024),
+                "--timeout-secs",
+                "30",
+                "--",
+                "-c",
+                rss_script,
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_rss.returncode, 0, proc_rss.stdout + proc_rss.stderr)
+        self.assertTrue((d_rss / "failure.json").is_file())
+        self.assertEqual(json.loads((d_rss / "failure.json").read_text())["root_failure"], "rss_ceiling")
+        verdict_rss = run_verifier(
+            str(d_rss),
+            "--full",
+            "--v3",
+            "--grade-limit-bytes",
+            str(96 * 1024 * 1024),
+        )
+        self.assertEqual(verdict_rss.returncode, 1, verdict_rss.stdout + verdict_rss.stderr)
+        self.assertIn("RSS ceiling exceeded", verdict_rss.stdout)
 
 
 if __name__ == "__main__":

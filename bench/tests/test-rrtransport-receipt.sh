@@ -233,16 +233,6 @@ fi
 grep -Fq "$shared_host_lock is held by another process (soak or bench)" \
   "$tmp/held-host-lock.stderr"
 [[ ! -e $tmp/held-host-lock-output ]]
-[[ $("$runner" --classify-child-exe /expected /expected R) == sample ]]
-[[ $("$runner" --classify-child-exe /expected /foreign R) == reject ]]
-[[ $("$runner" --classify-child-exe /expected /foreign X) == reject ]]
-[[ $("$runner" --classify-child-exe /expected "" R) == retry_live_empty ]]
-[[ $("$runner" --classify-child-exe /expected "" X) == exited ]]
-[[ $("$runner" --classify-child-exe /expected "" Z) == exited ]]
-[[ $("$runner" --classify-child-exe /expected "" absent) == exited ]]
-[[ $("$runner" --classify-child-exe /expected /expected X) == exited ]]
-[[ $("$runner" --classify-child-exe /expected /expected Z) == exited ]]
-[[ $("$runner" --classify-child-exe /expected /expected absent) == retry_expected_absent ]]
 
 # Exercise the real /proc reader after a process has exited. This goes red if
 # child_identity reverts to Bash's fatal optimized $(<file) reader; scripted
@@ -301,77 +291,6 @@ grep -Fq '"root_failure":"rss_ceiling"' "$tmp/over-limit/failure.json"
 [[ $(<"$tmp/over-limit/rss.tsv") == \
   $'checkpoint\trss_kib\nprocess_tree_target_rss_sample\t2097153' ]]
 
-resolve_observations() {
-  local name=$1 seen=$2 expected=$3
-  shift 3
-  local log="$tmp/$name.log" stderr="$tmp/$name.stderr" actual
-  actual=$("$runner" --resolve-child-observations "$log" "$seen" "$@" 2>"$stderr")
-  [[ $actual == "$expected" ]] || {
-    echo "unexpected sampler result: $name: $actual" >&2
-    exit 1
-  }
-}
-
-resolve_observations expected-live false $'sample\t200\t77' \
-  "1,200,4242,11,expected,R,77,4242,11,true"
-resolve_observations expected-terminal true $'exited\tabsent\t0' \
-  "1,200,4242,11,expected,X,0,4242,11,true"
-resolve_observations expected-z true $'exited\tabsent\t0' \
-  "1,200,4242,11,expected,Z,0,4242,11,true"
-for state in X Z absent; do
-  resolve_observations "empty-$state" true $'exited\tabsent\t0' \
-    "1,200,4242,11,empty,$state,0,4242,11,true"
-done
-resolve_observations foreign-live true $'reject\tabsent\t0' \
-  "1,200,4242,11,foreign,R,0,4242,11,true"
-resolve_observations foreign-terminal true $'reject\tabsent\t0' \
-  "1,200,4242,11,foreign,X,0,4242,11,true"
-resolve_observations multiple-children true $'reject\tabsent\t0' \
-  "2,absent,absent,absent,empty,absent,0,absent,absent,true"
-resolve_observations startup-no-child false $'startup_wait\tabsent\t0' \
-  "0,absent,absent,absent,empty,absent,0,absent,absent,true"
-resolve_observations exit-no-child true $'exited\tabsent\t0' \
-  "0,absent,absent,absent,empty,absent,0,absent,absent,true"
-resolve_observations empty-resolves true $'exited\tabsent\t0' \
-  "1,200,4242,11,empty,R,0,4242,11,true" \
-  "1,200,4242,11,empty,X,0,4242,11,true"
-resolve_observations persistent-live-empty true $'reject\tabsent\t0' \
-  "1,200,4242,11,empty,R,0,4242,11,true" \
-  "1,200,4242,11,empty,S,0,4242,11,true" \
-  "1,200,4242,11,empty,D,0,4242,11,true"
-resolve_observations transient-expected-absent true $'sample\t200\t77' \
-  "1,200,4242,11,expected,absent,0,4242,11,true" \
-  "1,200,4242,11,expected,R,77,4242,11,true"
-resolve_observations exhausted-expected-absent true $'reject\tabsent\t0' \
-  "1,200,4242,11,expected,absent,0,4242,11,true" \
-  "1,200,4242,11,expected,absent,0,4242,11,true" \
-  "1,200,4242,11,expected,absent,0,4242,11,true"
-resolve_observations identity-resolves true $'sample\t201\t88' \
-  "1,200,4242,11,expected,R,77,4242,12,true" \
-  "1,201,4242,13,expected,S,88,4242,13,true"
-resolve_observations parent-resolves true $'sample\t201\t88' \
-  "1,200,9999,11,expected,R,77,9999,11,true" \
-  "1,201,4242,13,expected,S,88,4242,13,true"
-resolve_observations identity-exhausted true $'reject\tabsent\t0' \
-  "1,200,4242,11,expected,R,77,4242,12,true" \
-  "1,201,4242,13,expected,R,88,4242,14,true" \
-  "1,202,4242,15,expected,R,99,4242,16,true"
-[[ $(wc -l <"$tmp/persistent-live-empty.log") == 3 ]]
-[[ $(wc -l <"$tmp/identity-exhausted.log") == 3 ]]
-[[ $(wc -l <"$tmp/exhausted-expected-absent.log") == 3 ]]
-[[ $(wc -l <"$tmp/foreign-live.log") == 1 ]]
-cmp "$tmp/persistent-live-empty.log" "$tmp/persistent-live-empty.stderr"
-grep -Fq "run=1 observation=3 supervisor_pid=4242 supervisor_alive=true child_count=1 child_pid=200 child_starttime=11 parent_match=true executable=empty state=D resolution=reject reason=persistent_live_empty" \
-  "$tmp/persistent-live-empty.log"
-grep -Fq "resolution=sample reason=stable_after_retry" "$tmp/identity-resolves.log"
-grep -Fq "resolution=reject reason=persistent_expected_absent" \
-  "$tmp/exhausted-expected-absent.log"
-grep -Fq "resolution=reject reason=foreign_executable" "$tmp/foreign-live.log"
-if grep -Eq '/expected|/foreign|cmdline|cwd=|user=|host=' "$tmp/"*.log; then
-  echo "unsafe sampler diagnostic field" >&2
-  exit 1
-fi
-
 [[ $("$runner" --stop-reap-fixture sampler_rejected 37 "$tmp/reap-rejected" \
   2>"$tmp/reap-rejected.stderr") == $'sampler_rejected\t1\t37' ]]
 [[ $("$runner" --stop-reap-fixture rss_ceiling 43 "$tmp/reap-rss" \
@@ -382,27 +301,6 @@ grep -Fq "sampler_reap reason=rss_ceiling supervisor_status=43" \
   "$tmp/reap-rss/harness.log"
 [[ ! -s $tmp/reap-rejected/already-dead-signals.log ]]
 [[ ! -s $tmp/reap-rss/already-dead-signals.log ]]
-mkdir -p "$tmp/control-rejected"
-printf 'stale-log\n' >"$tmp/control-rejected/harness.log"
-[[ $("$runner" --sampler-control-fixture sampler_rejected 37 "$tmp/control-rejected" \
-  2>"$tmp/control-rejected.stderr") == $'sampler_rejected\t1\t37' ]]
-[[ $("$runner" --sampler-control-fixture rss_ceiling 43 "$tmp/control-rss" \
-  2>"$tmp/control-rss.stderr") == $'rss_ceiling\t1\t43' ]]
-[[ $("$runner" --sampler-control-fixture normal 0 "$tmp/control-normal" \
-  2>"$tmp/control-normal.stderr") == $'normal\t0\t0' ]]
-grep -Fq harness-before "$tmp/control-rejected/harness.log"
-grep -Fq "resolution=reject reason=foreign_executable" "$tmp/control-rejected/harness.log"
-grep -Fq harness-after "$tmp/control-rejected/harness.log"
-if grep -Fq stale-log "$tmp/control-rejected/harness.log"; then
-  echo "harness log was not truncated before launch" >&2
-  exit 1
-fi
-before_line=$(grep -nF harness-before "$tmp/control-rejected/harness.log" | cut -d: -f1)
-diagnostic_line=$(grep -nF "resolution=reject reason=foreign_executable" \
-  "$tmp/control-rejected/harness.log" | cut -d: -f1)
-after_line=$(grep -nF harness-after "$tmp/control-rejected/harness.log" | cut -d: -f1)
-(( before_line < diagnostic_line && diagnostic_line < after_line ))
-grep -Fq '"root_failure":"rss_ceiling"' "$tmp/control-rss/failure.json"
 
 "$runner" --startup-gate-fixture delayed-expected "$tmp/startup-delayed"
 grep -Fq "startup_gate resolution=release" "$tmp/startup-delayed/receipt/harness.log"
@@ -447,28 +345,6 @@ for seam in \
   if "$runner" --check-seam "$tmp/runner"; then echo "false green: $seam" >&2; exit 1; fi
 done
 
-mutate_runner_red() {
-  local name=$1 seam=$2 mode=$3 status=$4
-  cp "$runner" "$tmp/$name"
-  grep -Fv "$seam" "$tmp/$name" >"$tmp/mutated"
-  mv "$tmp/mutated" "$tmp/$name"
-  chmod +x "$tmp/$name"
-  printf '# decoy: %s\n' "$seam" >>"$tmp/$name"
-  if "$tmp/$name" --sampler-control-fixture "$mode" "$status" "$tmp/$name-fixture" \
-    >"$tmp/$name.stdout" 2>"$tmp/$name.stderr"; then
-    echo "false green executable seam: $name" >&2
-    exit 1
-  fi
-}
-# shellcheck disable=SC2016 # Exact production source text for destructive proof.
-mutate_runner_red no-production-resolver \
-  'resolve_sampler_child "$pid" "$expected" "$receipt/harness.log" "$run" "$seen_expected_child"' \
-  sampler_rejected 37
-# shellcheck disable=SC2016 # Exact production source text for destructive proof.
-mutate_runner_red no-failure-reap 'stop_and_reap true "$reason"' sampler_rejected 37
-# shellcheck disable=SC2016 # Exact production source text for destructive proof.
-mutate_runner_red no-rss-failure-reap 'stop_and_reap true "$reason"' rss_ceiling 43
-mutate_runner_red no-normal-reap 'stop_and_reap false completed' normal 0
 cp "$runner" "$tmp/no-group-kill"
 # shellcheck disable=SC2016 # Exact production source text for destructive proof.
 mutate -c 'import pathlib,sys;p=pathlib.Path(sys.argv[1]);s=p.read_text();seam='\''    kill -KILL -- "-$pid" 2>/dev/null || true\n'\'';assert s.count(seam)>=1;p.write_text(s.replace(seam,"",1))' \
