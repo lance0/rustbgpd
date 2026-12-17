@@ -102,6 +102,8 @@ pub(crate) struct RegistrationScan {
     // passes it has completed.
     lap: Option<u32>,
     rewinds: u16,
+    // Growth is geometric: a few rewinds can discard many pages of work.
+    rewound_pages: usize,
     repair_due: bool,
     track_candidates: bool,
     repairs: VecDeque<Prefix>,
@@ -132,6 +134,9 @@ impl RegistrationScan {
             && routes.insert_may_move_buckets(&prefix, self.shard)
         {
             // A split of the original single table rewinds its only cursor, shard 0.
+            self.rewound_pages = self
+                .rewound_pages
+                .saturating_add(self.bucket.div_ceil(REGISTRATION_PAGE_SIZE));
             self.bucket = 0;
             self.rewinds = self.rewinds.saturating_add(1);
         }
@@ -524,6 +529,13 @@ impl LocRib {
             .as_ref()
             .and_then(|scans| scans.build.as_ref())
             .is_some_and(|scan| scan.discovery_finished)
+    }
+
+    pub(crate) fn registration_rewound_pages(&self) -> usize {
+        self.registration_scans
+            .as_ref()
+            .and_then(|scans| scans.build.as_ref())
+            .map_or(0, |scan| scan.rewound_pages)
     }
 
     pub(crate) fn registration_scan_rewinds(&self) -> u16 {

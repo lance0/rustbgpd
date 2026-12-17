@@ -2315,6 +2315,8 @@ enum Passing {
     Bursts(u32, u32),
     /// Endless messages of this many new prefixes.
     Endless(u32),
+    /// Keep growing the founder's first shard, optionally after a large burst.
+    Growing { burst: bool },
     /// Endless messages that each replace the best paths of this many
     /// prefixes of the 16,384-route table, in rotating blocks. The table
     /// keeps its size, so a founder can finish its build during the feed.
@@ -2329,6 +2331,25 @@ impl Passing {
             Passing::Bursts(rows, quiet) if message.is_multiple_of(quiet + 1) => Some(rows),
             Passing::Bursts(..) => Some(1),
             Passing::Endless(rows) | Passing::Replacing(rows) => Some(rows),
+            Passing::Growing { burst } => Some(if burst && message == 0 { 16_378 } else { 1_357 }),
+        }
+    }
+
+    fn updates(self) -> impl FnMut(u32, u32, u32) -> RibUpdate {
+        let mut growth = (0u32..)
+            .map(|n| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0c00_0000 + n), 32)))
+            .filter(|key| crate::fast_hash::shard_index(key) == 0);
+        move |message, from, rows| {
+            if matches!(self, Passing::Growing { .. }) {
+                let routes = growth
+                    .by_ref()
+                    .take(rows as usize)
+                    .map(|key| route(key, OTHER, 100))
+                    .collect();
+                test_routes_received(peer_v4(OTHER), routes)
+            } else {
+                self.update(message, from, rows)
+            }
         }
     }
 
@@ -2459,12 +2480,13 @@ async fn sealing(
     let (marker, marker_update) = other_marker();
     let mut marker_update = Some(marker_update);
     let (mut sent_rows, mut message) = (0u32, 0u32);
+    let mut update = feed.updates();
     let mut send = |manager: &RibManager| {
         while manager.primary_backlog() < 2 {
             let Some(rows) = feed.rows(message) else {
                 break;
             };
-            if primary.try_send(new_prefixes(sent_rows, rows)).is_err() {
+            if primary.try_send(update(message, sent_rows, rows)).is_err() {
                 break;
             }
             sent_rows += rows;
@@ -2615,6 +2637,25 @@ async fn input_the_build_keeps_up_with_spends_none_of_the_seal_budget() {
     let commit = seen.commit_turn.expect("the writer commits");
     assert_eq!((seen.max_behind_turns, seen.discards), (0, 0), "{seen:?}");
     assert!(seen.first_sealed_turn.unwrap() + 4 >= commit, "{seen:?}");
+}
+
+// Repairs keep up, but repeated table growth discards discovery work.
+// A held writer and its retained end must finish before the feed stops.
+#[tokio::test]
+async fn repeated_shard_growth_cannot_hold_the_policy_writer_and_session_end() {
+    for burst in [false, true] {
+        let seen = sealing(Passing::Growing { burst }, 8_192, true, 12, 1_024).await;
+        eprintln!("burst={burst}: {seen:?}");
+        let committed = seen.commit_turn.expect("writer still waiting");
+        let end = seen.end_applied_turn.expect("session end still waiting");
+        assert_eq!(end, committed + 1);
+        assert_eq!(seen.discards, 0);
+        assert!(usize::from(seen.max_behind_turns) < SEAL_BUDGET);
+        let sealed = seen.first_sealed_turn.expect("growth sealed the writer");
+        // Even with the initial burst in flight the unrelated marker
+        // arrives before the seal, not behind the rest of the build.
+        assert!(12 + seen.marker_wait.unwrap() < sealed);
+    }
 }
 
 // Without a retained session end nothing is postponed behind the writer, so
@@ -2815,6 +2856,7 @@ async fn waiting_destination(
     let abandon_turn = abandoned.as_ref().map(|(turn, _)| *turn);
     let endless = feed.rows(u32::MAX).is_some();
     let (mut sent_rows, mut message) = (0u32, 0u32);
+    let mut update = feed.updates();
     let mut seen = Waiting::default();
     let (mut primary_due, mut search, mut retiring) = (true, 0usize, false);
     for turn in 1..=limit {
@@ -2823,10 +2865,7 @@ async fn waiting_destination(
             let Some(rows) = feed.rows(message) else {
                 break;
             };
-            if primary
-                .try_send(feed.update(message, sent_rows, rows))
-                .is_err()
-            {
+            if primary.try_send(update(message, sent_rows, rows)).is_err() {
                 break;
             }
             sent_rows += rows;
@@ -2878,10 +2917,9 @@ async fn waiting_destination(
             seen.restarted_turn = Some(turn);
         }
         if seen.replied_turn.is_none()
-            && response
-                .as_mut()
-                .is_some_and(|response| response.try_recv().is_ok())
+            && let Some(Ok(reply)) = response.as_mut().map(oneshot::Receiver::try_recv)
         {
+            reply.expect("waiting policy replacement failed");
             seen.replied_turn = Some(turn);
         }
         if seen.end_applied_turn.is_none() && !manager.outbound_peers.contains_key(&incumbent) {
@@ -2898,6 +2936,35 @@ async fn waiting_destination(
         }
     }
     seen
+}
+
+#[tokio::test]
+async fn repeated_shard_growth_hands_the_slot_to_a_different_destination() {
+    let seen =
+        waiting_destination(Passing::Growing { burst: false }, Parked::Live, true, 1_500).await;
+    eprintln!("growing shard: {seen:?}");
+    let replied = seen
+        .replied_turn
+        .expect("the waiting policy change replies");
+    assert!(
+        seen.end_applied_turn
+            .is_some_and(|turn| turn <= replied + 2)
+    );
+    assert_eq!((seen.ownerless_sealed_turns, seen.sealed_turns), (0, 0));
+    assert_eq!((seen.discards, seen.reload_discards), (1, 1));
+    assert!(seen.restarted_turn.is_some());
+}
+
+#[tokio::test]
+async fn repeated_shard_growth_does_not_seal_a_founder_without_a_waiter() {
+    let seen = waiting_destination(
+        Passing::Growing { burst: false },
+        Parked::Nothing,
+        false,
+        400,
+    )
+    .await;
+    assert_eq!((seen.discards, seen.ownerless_sealed_turns), (0, 0));
 }
 
 // A policy change that needs a different cold destination waits for the
