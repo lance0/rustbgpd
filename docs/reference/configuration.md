@@ -777,16 +777,29 @@ last-known-good generation active. Changing a path or TLS/auth mode remains
 
 <a id="grpc-client-certificate-revocation"></a>
 **Client certificate revocation.** `tls_client_crl_file` names a PEM file of
-one or more CRLs. When it is set, a client whose certificate chain includes a
-revoked certificate is refused at the TLS handshake. Without it, revocation is
-not checked, as before. Once configured, the daemon fails closed:
+one or more CRLs. With this file set, the TLS handshake checks the client
+certificate and each intermediate below the first trust anchor. Without it,
+the listener does not check revocation.
+
+Every certificate in `tls_client_ca_file` is a **trust anchor**. A CRL does
+not revoke an anchor. If you put an intermediate in this file, a client can
+still authenticate through it even if the root's CRL lists that intermediate.
+To check the intermediate, trust only the root, have clients present the
+intermediate, and load CRLs from both issuers. To stop trusting an anchor,
+remove it from the bundle and reload.
+
+With CRLs enabled, startup, successful credential reload and `--check` warn
+about each anchor whose subject differs from its issuer. The warning names
+the listener, certificate position and serial number. It flags the trust
+configuration, not a match in a CRL. Plain `--check` still succeeds;
+`--check --strict` returns 1 on the warning.
+
+With a CRL file configured:
 
 - a missing, empty, or unparsable CRL file fails startup and `--check`, and
   rejects a SIGHUP credential reload, which keeps the last good generation;
-- a CRL past its `nextUpdate` refuses every client until a fresh CRL is
-  installed and reloaded;
-- every certificate in a client chain must be covered by a CRL from its
-  issuer, so a deployment with intermediate CAs needs a CRL from each;
+- the handshake fails if a certificate is revoked, its issuer's CRL is
+  missing, or the applicable CRL is past its `nextUpdate`;
 - the listener offers no TLS session resumption, because a resumed session
   skips the certificate check, so every connection runs a full handshake
   against the current CRL.

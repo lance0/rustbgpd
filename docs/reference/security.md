@@ -82,9 +82,13 @@ Preferred posture:
   certificate signed by `tls_client_ca_file`, and rejects unverified
   clients at the TLS layer before any gRPC handler runs. There is
   no "TLS-without-mTLS" half-mode by design. Set `tls_client_crl_file` to
-  refuse revoked client certificates; once set, a missing, unparsable, or
-  expired CRL fails closed (see
-  [client certificate revocation](configuration.md#grpc-client-certificate-revocation)). Config loading checks file
+  check revocation below the first trust anchor. Every certificate in
+  `tls_client_ca_file` is an anchor, including an intermediate CA. Listing
+  an anchor in a CRL does not revoke it. Remove it from the trust bundle
+  and reload. To check an intermediate against the root's CRL, trust the
+  root alone and have clients present the intermediate (see
+  [client certificate revocation](configuration.md#grpc-client-certificate-revocation)).
+  Config loading checks file
   readability and PEM framing. After staging replacement files at the
   configured paths, run `rustbgpd --check --strict /etc/rustbgpd/config.toml`
   before SIGHUP or restart: both `--check`
