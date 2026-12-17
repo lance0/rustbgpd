@@ -566,6 +566,19 @@ async fn an_original_member_must_reserve_the_delta() {
         assert_eq!(back.first(), Some(&first));
         assert_eq!(back.contains(&j), ready == 1);
         assert_eq!(at(&mut feeds, j).rx.is_empty(), ready == 1);
+        let receipt = m.authoritative_transition_receipts.last().unwrap();
+        assert_eq!(receipt.emits_attempted, ready + 1);
+        assert_eq!(receipt.emits_succeeded, if ready == 1 { 0 } else { 2 });
+        assert_eq!(receipt.emits_degraded, if ready == 1 { 2 } else { 1 });
+        let counts = metrics(&m.metrics);
+        assert_eq!(
+            counts.get("writer_unavailable/authoritative_cohort"),
+            Some(&1.0)
+        );
+        assert_eq!(
+            counts.get("source_changed/authoritative_cohort"),
+            (ready == 1).then_some(&1.0)
+        );
         apply_back(&mut m, &mut feeds, &back, target).await;
         exact(&feeds, &case.table.wire(NEW, None), &[j]);
     }

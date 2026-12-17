@@ -477,20 +477,26 @@ impl RibManager {
     pub(super) fn release_unanchored_joins<T>(
         &self,
         prepared: &mut std::collections::HashMap<PeerId, T>,
-    ) {
+    ) -> usize {
         let reload = self.authoritative_reload.as_ref().expect("paged commit");
         for s in &reload.sessions {
             if s.role == ReloadRole::Ready && prepared.contains_key(&s.peer) {
-                return;
+                return 0;
             }
             self.replacement_checkpoint(false);
         }
+        let before = prepared.len();
         for s in &reload.sessions {
             self.replacement_checkpoint(false);
-            if s.role == ReloadRole::Joining {
-                prepared.remove(&s.peer);
+            if s.role == ReloadRole::Joining && prepared.remove(&s.peer).is_some() {
+                self.note_paced_fallback(
+                    PacedJob::AuthoritativeCohort,
+                    PacedFallbackCause::SourceChanged,
+                    s.peer,
+                );
             }
         }
+        before - prepared.len()
     }
 
     pub(super) fn take_authoritative_destination(&mut self, gid: usize) -> Option<GroupRibOut> {

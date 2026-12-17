@@ -9922,7 +9922,7 @@ impl RibManager {
             }
         }
         if paged_build && handback.is_some() {
-            self.release_unanchored_joins(&mut prepared);
+            receipt.emits_degraded += self.release_unanchored_joins(&mut prepared);
         }
         if let Some((residual, unused)) = handback
             && prepared.len() != members.len()
