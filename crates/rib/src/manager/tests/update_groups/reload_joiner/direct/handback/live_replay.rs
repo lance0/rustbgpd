@@ -119,6 +119,104 @@ async fn replacement_session_does_not_inherit_the_partial_join() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn alternating_policies_cannot_restart_the_partial_join_forever() {
+    use crate::manager::initial_member_replay::MAX_REARMS;
+
+    let (mut m, mut feeds, table) = partial(12_288, false);
+    let peer = joiner(0);
+    let peers: Vec<_> = feeds.iter().map(|f| f.peer).collect();
+    for turn in 0..=MAX_REARMS {
+        let restore = turn % 2 == 1;
+        let policy = &table.policies[usize::from(!restore)];
+        if turn > 0 {
+            let reply = submit(&mut m, &peers, policy, restore);
+            assert_eq!(finish(&mut m, reply), [peer]);
+        }
+        retry(&mut m, peer, policy, restore);
+        if turn == MAX_REARMS {
+            break;
+        }
+        while m.optional_destination_retirement_active() {
+            m.advance_optional_destination_retirement();
+        }
+        at(&mut feeds, peer).held = None;
+        feeds.iter_mut().for_each(Feed::read);
+        let before = at(&mut feeds, peer).sent[0];
+        for _ in 0..4 {
+            m.wake_initial_member_replay();
+            m.service_initial_member_replay();
+            at(&mut feeds, peer).read();
+            if at(&mut feeds, peer).sent[0] > before {
+                break;
+            }
+        }
+        assert!(at(&mut feeds, peer).sent[0] > before);
+        assert!(m.eor.owes_peer(peer));
+    }
+    assert_eq!(metrics(&m.metrics).get("lag/grouped_resync"), Some(&1.0));
+    settle(&mut m, &mut feeds);
+    let want = table.wire(NEW, None);
+    exact(&feeds, &want, &[peer]);
+    assert_eq!(at(&mut feeds, peer).at_marker, want);
+}
+
+#[tokio::test(start_paused = true)]
+async fn widening_a_sparse_source_does_not_shift_a_table_per_page() {
+    let mut peaks = Vec::new();
+    for rows in [24_576, 49_152] {
+        let mut case = case(2, &[], Quiet);
+        case.table = Table::denials(rows, 0);
+        let (mut m, mut feeds) = fleet(&case.table, 2, None);
+        let new = community_chain(NEW);
+        let mut want = case.table.wire(NEW, None);
+        for start in (0..rows).step_by(1024) {
+            let changes = (start..start + 1024)
+                .step_by(2)
+                .map(|i| {
+                    want.get_mut(&Prefix::V4(row(i))).unwrap().3 = 50;
+                    make_route_with_lp(row(i), OVERLAP_SOURCE, 50)
+                })
+                .collect();
+            churn_fixture_source(&mut m, changes, vec![]);
+            feeds.iter_mut().for_each(Feed::read);
+        }
+        let peer = joiner(0);
+        feeds.push(join(&mut m, &case, 0, 1));
+        let mut reply = accept(&mut m, &feeds, &new);
+        assert_eq!(commit(&mut m, &mut reply).0, [peer]);
+        retry(&mut m, peer, &new, false);
+        at(&mut feeds, peer).held = None;
+        let shifts = || {
+            crate::manager::slice_timing::group_work()
+                .get("proof_keys_shifted_by_announce")
+                .copied()
+                .unwrap_or_default()
+        };
+        let mut peak = 0;
+        for _ in 0..512 {
+            if !m.is_initial_member_replay(peer) {
+                break;
+            }
+            m.wake_initial_member_replay();
+            let before = shifts();
+            m.service_initial_member_replay();
+            peak = peak.max(shifts() - before);
+            at(&mut feeds, peer).read();
+        }
+        assert!(!m.is_initial_member_replay(peer));
+        assert_eq!(
+            metrics(&m.metrics).get("group_changed/initial_replay"),
+            Some(&1.0)
+        );
+        peaks.push(peak);
+        settle(&mut m, &mut feeds);
+        exact(&feeds, &want, &[peer]);
+        assert_eq!(at(&mut feeds, peer).at_marker, want);
+    }
+    assert_eq!(peaks, [0, 0]);
+}
+
+#[tokio::test(start_paused = true)]
 async fn rollback_redirects_the_join_again_before_its_marker() {
     let (mut m, mut feeds, table) = partial(12_288, false);
     let peer = joiner(0);

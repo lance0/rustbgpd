@@ -1120,7 +1120,7 @@ impl RibManager {
         if !self.pending_group_admitted.begin_reconcile(peer) {
             return Err(Some(PacedFallbackCause::MissingProof));
         }
-        self.enroll_grouped_reconcile(peer, gid);
+        self.enroll_grouped_reconcile(peer, gid, 0);
         Ok(())
     }
 
@@ -1153,6 +1153,28 @@ impl RibManager {
             return false;
         }
 
+        // Both tables are single-best unicast. Each live prefix missing
+        // from OLD could become a sparse addition to the joiner's proof.
+        // A wide expansion would shift that growing overlay on every page.
+        if live
+            && self.eor.owes_peer(peer)
+            && self.group_ribs[&destination].table.len() > REGISTRATION_PAGE_SIZE
+            && self
+                .loc_rib
+                .len()
+                .saturating_sub(self.group_ribs[&source].table.len())
+                > REGISTRATION_PAGE_SIZE
+        {
+            return false;
+        }
+        // A policy move discards the scan just like a repair overflow.
+        // Redirecting a still-pending rewind costs no second restart.
+        let rearms = replay.map_or(0, |job| job.rearms + u16::from(!job.rewind));
+        if rearms > MAX_REARMS {
+            self.recover_initial_member_replay(peer, PacedFallbackCause::Lag);
+            return false;
+        }
+
         // Only the writer's actual admissions cover keys absent from BOTH
         // tables. Adopt them before leaving OLD, including pages already sent
         // by an earlier reconcile. From here to enrollment nothing can refuse.
@@ -1165,11 +1187,11 @@ impl RibManager {
         self.drop_peer_owing(peer);
         self.set_selection_partial_caught_up(peer, false);
         self.move_reconciling_member(peer, source, destination);
-        self.enroll_grouped_reconcile(peer, destination);
+        self.enroll_grouped_reconcile(peer, destination, rearms);
         true
     }
 
-    fn enroll_grouped_reconcile(&mut self, peer: PeerId, gid: usize) {
+    fn enroll_grouped_reconcile(&mut self, peer: PeerId, gid: usize, rearms: u16) {
         let forced = self.force_outbound_peers.remove(&peer);
         self.dirty_peers.remove(&peer);
         self.initial_member_replays.one_turn.remove(&peer);
@@ -1193,7 +1215,7 @@ impl RibManager {
                 mode: Mode::Reconcile,
                 // R1 starts at the member's first turn, after any source departure.
                 rewind: true,
-                rearms: 0,
+                rearms,
                 forced,
                 swept: None,
                 sweep_done: false,
