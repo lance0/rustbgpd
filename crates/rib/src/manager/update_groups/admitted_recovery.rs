@@ -1428,9 +1428,46 @@ impl AdmittedRecovery {
                 .iter()
                 .any(|r| r.snapshot == Some(handle))
         });
+        self.reserve_mask(
+            index,
+            actual_words,
+            if shared_pin { 0 } else { snapshot_charge },
+            checkpoint,
+        )?;
+        for _ in 0..actual_words {
+            checkpoint(false);
+            self.records[index].words.push(0);
+        }
+        let handle = match reused {
+            Some(handle) => handle,
+            None => self
+                .create_snapshot(peer, count, keys, slot_source, replay, checkpoint)
+                .inspect_err(|_| self.release_mask(index, checkpoint))?,
+        };
+        let snapshot_index = self
+            .snapshot_index(handle)
+            .ok_or_else(|| self.missing_proof(peer))?;
+        self.records[index].snapshot = Some(handle);
+        self.snapshots[snapshot_index].references += 1;
+        Ok(Some(handle))
+    }
+
+    // Reserve before pool growth, the last fallible step. Refusal must not
+    // strand an expanded pool or destroy an already exact flat proof.
+    fn reserve_mask(
+        &mut self,
+        index: usize,
+        actual_words: usize,
+        snapshot_charge: usize,
+        checkpoint: &mut impl FnMut(bool),
+    ) -> Result<(), Failure> {
+        let peer = self.records[index].peer;
+        let bytes = actual_words
+            .checked_mul(size_of::<u64>())
+            .ok_or_else(Self::overflow)?;
         let attempted_peer = self
             .peer_charge(index)
-            .checked_add(if shared_pin { 0 } else { snapshot_charge })
+            .checked_add(snapshot_charge)
             .and_then(|n| n.checked_add(bytes))
             .and_then(|n| n.checked_add(size_of::<Words>()))
             .ok_or_else(Self::overflow)?;
@@ -1454,38 +1491,16 @@ impl AdmittedRecovery {
                 attempted_daemon_bytes: daemon,
             });
         }
-        for _ in 0..actual_words {
-            checkpoint(false);
-            self.records[index].words.push(0);
-        }
         self.used -= size_of::<Words>();
-        // The mask precedes the key/pool allocations. Pool growth is the last
-        // fallible step, so a refusal cannot strand an expanded shared pool.
-        let handle = match reused {
-            Some(handle) => handle,
-            None => {
-                match self.create_snapshot(peer, count, keys, slot_source, replay, checkpoint) {
-                    Ok(handle) => handle,
-                    Err(error) => {
-                        checkpoint(true);
-                        self.records[index].words.clear();
-                        self.records[index]
-                            .words
-                            .try_grow(0)
-                            .expect("empty pinned SmallVec deallocation cannot fail");
-                        self.used -= bytes;
-                        checkpoint(true);
-                        return Err(error);
-                    }
-                }
-            }
-        };
-        let snapshot_index = self
-            .snapshot_index(handle)
-            .ok_or_else(|| self.missing_proof(peer))?;
-        self.records[index].snapshot = Some(handle);
-        self.snapshots[snapshot_index].references += 1;
-        Ok(Some(handle))
+        Ok(())
+    }
+
+    fn release_mask(&mut self, index: usize, checkpoint: &mut impl FnMut(bool)) {
+        checkpoint(true);
+        let words = std::mem::take(&mut self.records[index].words);
+        self.used -= words.capacity() * size_of::<u64>();
+        drop(words);
+        checkpoint(true);
     }
 
     fn walk_full_old<U, V, C>(
@@ -2442,20 +2457,76 @@ impl AdmittedRecovery {
         snapshot.keyed.then(|| snapshot.keys.capacity())
     }
 
-    /// Adopt a member's captured proof, empty or not, for a paced reconcile.
-    /// Its admitted keys stay as they are and no universe is built: the
-    /// reconcile reads admission from this proof, sweeps it, and commits its
-    /// pages into it as an initial replay's do. `false` without a complete
-    /// proof.
+    /// Move the sealed, sorted allocation into an unindexed universe. Mask
+    /// edits then leave the captured keys in place; only additions outside
+    /// that set need sparse storage. No second copy of the keys is charged.
+    fn mask_flat_proof(&mut self, index: usize) -> Result<(), Failure> {
+        let record = &self.records[index];
+        let rows = record.keys.0.len();
+        let peer = record.peer;
+        let words = Self::shared_words(rows)?;
+        self.reserve_mask(index, words, size_of::<Snapshot>(), &mut |_| {})?;
+        // Reserve one page of new keys plus merge scratch before moving the
+        // vector. Under pressure the flat path can reuse withdrawn slots;
+        // a mask alone would strand them. Swap the two charged allocations.
+        let handle = self
+            .create_snapshot(
+                peer,
+                2 * crate::loc_rib::REGISTRATION_PAGE_SIZE,
+                std::iter::empty(),
+                None,
+                false,
+                &mut |_| {},
+            )
+            .inspect_err(|_| self.release_mask(index, &mut |_| {}))?;
+
+        let pool = self.snapshots.last_mut().expect("just created");
+        debug_assert_eq!(pool.handle, handle);
+        let record = &mut self.records[index];
+        std::mem::swap(&mut pool.keys, &mut record.keys.0);
+        pool.references = 1;
+        record.snapshot = Some(handle);
+        record.masked = rows;
+        record.words.resize(words, u64::MAX);
+        if !rows.is_multiple_of(64) {
+            record.words[words - 1] = (1_u64 << (rows % 64)) - 1;
+        }
+        Ok(())
+    }
+
+    /// A held policy handback can already have reserved live announcements
+    /// against the flat allocation. Enroll without moving that allocation.
     pub(in crate::manager) fn begin_reconcile(&mut self, peer: PeerId) -> bool {
-        let Ok(index) = self.index(peer) else {
-            return false;
-        };
+        self.adopt_proof(peer).is_some()
+    }
+
+    fn adopt_proof(&mut self, peer: PeerId) -> Option<usize> {
+        let index = self.index(peer).ok()?;
         let record = &mut self.records[index];
         if record.state != State::Complete(None) {
-            return false;
+            return None;
         }
         record.initial_replay = true;
+        Some(index)
+    }
+
+    /// A paged resync owns the proof before reserving the first page.
+    /// Small proofs and those without room for a mask and edit page stay flat.
+    pub(in crate::manager) fn begin_paged_reconcile(&mut self, peer: PeerId) -> bool {
+        let Some(index) = self.adopt_proof(peer) else {
+            return false;
+        };
+        let record = &self.records[index];
+        // A full OLD capture reserves its exact row count. Keep a growable
+        // proof flat if it has spare slots: moving them into an immutable
+        // pool could force an otherwise unnecessary allocation on the next page.
+        if record.snapshot.is_none()
+            && record.keys.0.len() == record.keys.0.capacity()
+            && record.keys.0.len() > crate::loc_rib::REGISTRATION_PAGE_SIZE
+        {
+            // An allocation refusal leaves the original proof authoritative.
+            let _ = self.mask_flat_proof(index);
+        }
         true
     }
 
@@ -2469,6 +2540,7 @@ impl AdmittedRecovery {
         peer: PeerId,
         rows: usize,
         shared: Option<SnapshotHandle>,
+        live: impl Fn(PeerId) -> bool,
     ) -> ReplayRoom {
         let shared = shared
             .and_then(|h| self.snapshot_index(h))
@@ -2524,10 +2596,26 @@ impl AdmittedRecovery {
         // Slot arrays retain their capacity until their last entry retires.
         // Never promise their headers as free while a parked owner remains.
         let mut replays = 0;
+        let mut retiring_pools = 0;
         let mut all_records = true;
         for r in &self.records {
-            if r.initial_replay && !r.parked() {
+            // A failed replay can leave its proof with a dirty peer.
+            // Only the active jobs can free credit for this registration.
+            if r.initial_replay && !r.parked() && live(r.peer) {
                 replays += r.charge() - size_of::<Record>();
+                // A private unindexed allocation retires with its only
+                // owner, just as it did before moving out of r.keys.
+                if let Some(pool) = r
+                    .snapshot
+                    .and_then(|h| self.snapshot_index(h))
+                    .map(|i| &self.snapshots[i])
+                    && !pool.keyed
+                    && !pool.indexed
+                    && pool.references == 1
+                {
+                    replays += pool.charge() - size_of::<Snapshot>();
+                    retiring_pools += 1;
+                }
             } else {
                 all_records = false;
             }
@@ -2535,15 +2623,13 @@ impl AdmittedRecovery {
         if all_records {
             replays += self.records.capacity() * size_of::<Record>();
         }
-        let mut all_pools = true;
         for pool in &self.snapshots {
             if pool.keyed && pool.parked_references == 0 {
                 replays += pool.charge() - size_of::<Snapshot>();
-            } else {
-                all_pools = false;
+                retiring_pools += 1;
             }
         }
-        if all_pools {
+        if retiring_pools == self.snapshots.len() {
             replays += self.snapshots.capacity() * size_of::<Snapshot>();
         }
         let stays_shared = shared.is_some_and(|pool| pool.parked_references != 0);
@@ -3507,17 +3593,17 @@ mod tests {
         let budget = ledger.bytes() + pool / 2;
         ledger.set_test_daemon_limit(budget);
         assert_eq!(
-            ledger.initial_replay_room(peer(2), rows, None),
+            ledger.initial_replay_room(peer(2), rows, None, |_| true),
             ReplayRoom::Never
         );
         ledger.set_test_daemon_limit(DAEMON_LIMIT_BYTES);
         ledger.set_test_peer_limit(pool + pool / 2);
         assert_eq!(
-            ledger.initial_replay_room(who, rows, None),
+            ledger.initial_replay_room(who, rows, None, |_| true),
             ReplayRoom::Never
         );
         assert_eq!(
-            ledger.initial_replay_room(who, rows, Some(universe)),
+            ledger.initial_replay_room(who, rows, Some(universe), |_| true),
             ReplayRoom::Fits
         );
         ledger.insert_empty(who).unwrap();
@@ -3807,6 +3893,217 @@ mod tests {
         assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
     }
 
+    #[test]
+    fn held_move_keeps_its_reserved_announcement_across_enrollment() {
+        let mut ledger = AdmittedRecovery::new();
+        let who = peer(1);
+        ledger.begin_capture(who).unwrap();
+        for n in 1..=1_025 {
+            ledger.push_capture(who, slot_key(n)).unwrap();
+        }
+        ledger.seal_capture(who).unwrap();
+        // A successful handback reserves its live-family delta, then enrolls
+        // for OLD before recording the writer permits it already holds.
+        let delta = [slot_key(0)];
+        assert!(
+            ledger
+                .reserve_admitted_with_checkpoint(
+                    who,
+                    delta.into_iter(),
+                    OnReservationRefusal::StopBeforeSend,
+                    &mut |_| {},
+                )
+                .unwrap()
+        );
+        assert!(ledger.begin_reconcile(who));
+        assert!(
+            ledger
+                .apply_reserved_admitted_with_checkpoint(
+                    who,
+                    delta.into_iter(),
+                    [].into_iter(),
+                    &mut |_| {},
+                )
+                .unwrap()
+        );
+        assert!(
+            ledger
+                .get(&who)
+                .unwrap()
+                .iter()
+                .eq((0..=1_025).map(|n| slot_key(n).into()))
+        );
+        assert_retained_credit(&ledger);
+    }
+
+    #[test]
+    fn adopting_a_flat_capture_does_not_strand_spare_slots_under_pressure() {
+        let mut ledger = AdmittedRecovery::new();
+        let who = peer(1);
+        ledger.begin_capture(who).unwrap();
+        for i in 0..10_000 {
+            ledger.push_capture(who, slot_key(i)).unwrap();
+        }
+        ledger.seal_capture(who).unwrap();
+        // The flat allocation already has room for this whole page plus
+        // merge scratch. A separate sparse allocation would not fit.
+        ledger.set_test_daemon_limit(ledger.bytes() + 4_096);
+        assert!(ledger.begin_paged_reconcile(who));
+        let page = (10_000..11_024).map(slot_key);
+        assert!(ledger.reserve_admitted(who, page.clone()).unwrap());
+        assert!(
+            ledger
+                .apply_reserved_admitted_with_checkpoint(who, page, [].into_iter(), &mut |_| {},)
+                .unwrap()
+        );
+        assert_eq!(ledger.get(&who).unwrap().len(), 11_024);
+        assert_retained_credit(&ledger);
+    }
+
+    #[test]
+    fn a_tight_reconcile_reuses_the_slots_freed_by_its_first_page() {
+        let mut ledger = AdmittedRecovery::new();
+        let who = peer(1);
+        ledger.begin_capture(who).unwrap();
+        for i in 0..8_192 {
+            ledger.push_capture(who, slot_key(i)).unwrap();
+        }
+        ledger.seal_capture(who).unwrap();
+        let before = ledger.bytes();
+        ledger.set_test_daemon_limit(before + 4_096);
+        assert!(ledger.begin_paged_reconcile(who));
+        assert!(
+            ledger
+                .apply_admitted_with_checkpoint(
+                    who,
+                    [].into_iter(),
+                    (0..1_024).map(slot_key),
+                    &mut |_| {},
+                )
+                .unwrap()
+        );
+        let added = (8_192..8_704).map(slot_key);
+        // Exactly 512 additions and 512 merge slots fit in the old vector.
+        assert!(ledger.reserve_admitted(who, added.clone()).unwrap());
+        assert!(
+            ledger
+                .apply_reserved_admitted_with_checkpoint(who, added, [].into_iter(), &mut |_| {})
+                .unwrap()
+        );
+        let proof = ledger.get(&who).unwrap();
+        assert!(proof.iter().eq((1_024..8_704).map(|n| slot_key(n).into())));
+        assert_eq!(proof.sparse.len(), 7_680);
+        assert_eq!(ledger.bytes(), before);
+        assert_retained_credit(&ledger);
+    }
+
+    #[test]
+    fn a_join_can_wait_for_an_adopted_flat_allocation_but_not_a_parked_one() {
+        let mut ledger = AdmittedRecovery::new();
+        let who = peer(1);
+        ledger.begin_capture(who).unwrap();
+        for i in 0..8_192 {
+            ledger.push_capture(who, slot_key(i)).unwrap();
+        }
+        ledger.seal_capture(who).unwrap();
+        assert!(ledger.begin_paged_reconcile(who));
+        assert_eq!(ledger.get(&who).unwrap().sparse, []);
+        ledger.set_test_daemon_limit(ledger.bytes() + 4_096);
+        assert_eq!(
+            ledger.initial_replay_room(peer(2), 4_096, None, |p| p == who),
+            ReplayRoom::AfterReplays
+        );
+        // The owner fell back. A different active job does not make
+        // this dirty peer's private pool reclaimable.
+        assert_eq!(
+            ledger.initial_replay_room(peer(2), 4_096, None, |p| p == peer(3)),
+            ReplayRoom::Never
+        );
+        assert!(ledger.park_policy_proof(who, 1));
+        assert_eq!(
+            ledger.initial_replay_room(peer(2), 4_096, None, |_| true),
+            ReplayRoom::Never
+        );
+        assert!(ledger.drop_parked_policy_proof(who, 1, &mut |_| {}));
+        assert_eq!(
+            ledger.initial_replay_room(peer(2), 4_096, None, |_| true),
+            ReplayRoom::Fits
+        );
+    }
+
+    #[test]
+    fn masked_adoption_preserves_a_partial_word_and_survives_allocation_refusal() {
+        let who = peer(1);
+        for fail in [None, Some(0), Some(1), Some(2)] {
+            let mut ledger = AdmittedRecovery::new();
+            ledger.begin_capture(who).unwrap();
+            ledger
+                .reserve_capture_with_checkpoint(who, 1_025, &mut |_| {})
+                .unwrap();
+            for n in 0..1_025 {
+                ledger.push_capture(who, slot_key(n)).unwrap();
+            }
+            ledger.seal_capture(who).unwrap();
+            ledger.allocation_countdown = fail;
+            let before = ledger.bytes();
+            assert!(ledger.begin_paged_reconcile(who));
+            let proof = ledger.get(&who).unwrap();
+            assert_eq!(proof.len(), 1_025);
+            assert!(proof.iter().eq((0..1_025).map(|n| slot_key(n).into())));
+            if fail.is_some() {
+                assert_eq!(proof.sparse.len(), 1_025);
+                assert_eq!(ledger.bytes(), before);
+            } else {
+                assert_eq!(proof.words.last(), Some(&1));
+            }
+            assert_retained_credit(&ledger);
+            assert!(ledger.remove(&who));
+            assert_eq!(ledger.bytes(), size_of::<AdmittedRecovery>());
+        }
+    }
+
+    #[test]
+    fn adopted_front_edits_do_not_move_the_rest_of_the_proof() {
+        let mut moved = Vec::new();
+        let movement = || {
+            let work = crate::manager::slice_timing::group_work();
+            [
+                "proof_keys_shifted_by_withdraw",
+                "proof_keys_shifted_by_announce",
+            ]
+            .iter()
+            .map(|&k| work.get(k).copied().unwrap_or(0))
+            .sum::<usize>()
+        };
+        for rows in [8_192, 32_768] {
+            let mut ledger = AdmittedRecovery::new();
+            let who = peer(1);
+            ledger.begin_capture(who).unwrap();
+            for n in 1..=rows {
+                ledger.push_capture(who, slot_key(n)).unwrap();
+            }
+            ledger.seal_capture(who).unwrap();
+            assert!(ledger.begin_paged_reconcile(who));
+            let before = movement();
+            ledger
+                .apply_admitted_with_checkpoint(
+                    who,
+                    [slot_key(0)].into_iter(),
+                    [slot_key(1)].into_iter(),
+                    &mut |_| {},
+                )
+                .unwrap();
+            let view = ledger.get(&who).unwrap();
+            assert_eq!(view.len(), rows as usize);
+            assert!(view.contains(&slot_key(0).into()));
+            assert!(!view.contains(&slot_key(1).into()));
+            assert!(view.contains(&slot_key(rows).into()));
+            moved.push((movement() - before) * size_of::<Key>());
+            assert_retained_credit(&ledger);
+        }
+        assert_eq!(moved, [0, 0], "bytes moved by the same front edit");
+    }
+
     // A reconcile's commits edit an adopted flat proof a page at a time,
     // and its repairs admit single new keys low in it. Each commit touches
     // about its own keys, from 8 to 32 pages of proof, and the proof stays
@@ -3832,7 +4129,7 @@ mod tests {
                 model.insert(wide(2 * i));
             }
             ledger.seal_capture(who).unwrap();
-            assert!(ledger.begin_reconcile(who));
+            assert!(ledger.begin_paged_reconcile(who));
             let mut peak = 0;
             for round in 0..8 {
                 // A page of withdrawals across the whole proof, and new keys
@@ -3885,6 +4182,21 @@ mod tests {
                 }
             }
             eprintln!("pages={pages}: peak proof visits per commit={peak}");
+            // The withdrawal sweep must advance past holes and merge
+            // interleaved additions in key order across page boundaries.
+            let mut after = None;
+            let mut expected_keys = model.iter().copied();
+            loop {
+                let (keys, next, visits) = ledger.get(&who).unwrap().sweep_unicast(after, 1_024);
+                assert!(visits <= 1_024);
+                for key in keys {
+                    assert_eq!(expected_keys.next(), Some(key));
+                }
+                let Some(cursor) = next else { break };
+                assert!(Some(cursor) > after);
+                after = next;
+            }
+            assert_eq!(expected_keys.next(), None);
             let proof: Vec<ExactExportKey> = ledger.get(&who).unwrap().iter().collect();
             let expected: Vec<ExactExportKey> = model.into_iter().map(Into::into).collect();
             assert_eq!(proof, expected, "pages={pages}: the proof");
@@ -4152,11 +4464,11 @@ mod tests {
         let table = ledger.bytes() - before;
         ledger.set_test_daemon_limit(ledger.bytes() + table / 2);
         assert_eq!(
-            ledger.initial_replay_room(peer(2), rows, None),
+            ledger.initial_replay_room(peer(2), rows, None, |_| true),
             ReplayRoom::AfterReplays
         );
         assert_eq!(
-            ledger.initial_replay_room(peer(2), rows, universe),
+            ledger.initial_replay_room(peer(2), rows, universe, |_| true),
             ReplayRoom::Fits
         );
         // Sixty-three more members fit the room half a table leaves.
@@ -6313,7 +6625,7 @@ mod tests {
         assert_retained_credit(&ledger);
         // Adopt the surviving proof, as the paced writer does. A short
         // page removes separated low identities with one bulk mutation.
-        assert!(ledger.begin_reconcile(peer(2)));
+        assert!(ledger.begin_paged_reconcile(peer(2)));
         let shifted = || {
             crate::manager::slice_timing::group_work()
                 .get("proof_keys_shifted_by_withdraw")
@@ -6345,10 +6657,7 @@ mod tests {
             "flat OLD bulk withdrawal: logical=2 shifted={moved} bytes={}",
             moved * size_of::<Key>()
         );
-        assert!(
-            moved <= proof.len(),
-            "one bulk page shifted a survivor twice"
-        );
+        assert_eq!(moved, 0);
         let before = crate::manager::slice_timing::group_work()
             .get("proof_keys_shifted_by_announce")
             .copied()
@@ -6367,9 +6676,12 @@ mod tests {
         let proof = ledger.get(&peer(2)).unwrap();
         assert_eq!(proof.len(), 10_000);
         assert!(new.into_iter().all(|k| proof.contains(&k.into())));
-        let shifts =
-            crate::manager::slice_timing::group_work()["proof_keys_shifted_by_announce"] - before;
-        assert_eq!(shifts, 9_998);
+        let shifts = crate::manager::slice_timing::group_work()
+            .get("proof_keys_shifted_by_announce")
+            .copied()
+            .unwrap_or_default()
+            - before;
+        assert_eq!(shifts, 0);
         eprintln!(
             "flat NEW outside-universe bulk insert: logical=2 shifted={shifts} bytes={}",
             shifts * size_of::<Key>()

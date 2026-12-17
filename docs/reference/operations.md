@@ -2523,6 +2523,14 @@ starts counts its own cause once, as an `initial_replay` does. A selection
 hold, an owed-row cap eviction and a table below the threshold are not
 counted.
 
+When a grouped client catches up, the RIB can track edits to a full,
+sorted record of its advertised routes without shifting the record on each
+edit. If the recovery budget cannot cover the membership bits and one page
+of additions plus merge space, it keeps editing the original record. Neither
+choice alone counts as a fallback. Repeated replacements with new prefixes
+can still exhaust the budget. A return to a single-turn resync then counts
+under `grouped_resync` with the cause above.
+
 A paged export-policy reload or rollback skips peers that have already
 disconnected. If a writer closes during the build, the other ready members
 keep their pages. The batch returns that peer for a separate policy check.
