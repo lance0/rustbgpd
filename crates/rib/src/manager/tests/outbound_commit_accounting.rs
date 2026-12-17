@@ -446,7 +446,7 @@ fn peer_up(
     }
 }
 
-async fn barrier(tx: &mpsc::Sender<RibUpdate>) {
+pub(super) async fn barrier(tx: &mpsc::Sender<RibUpdate>) {
     let (reply, response) = oneshot::channel();
     tx.send(RibUpdate::QueryLocRibCount { reply })
         .await
@@ -463,7 +463,10 @@ async fn barrier(tx: &mpsc::Sender<RibUpdate>) {
 /// yields before its due-timer check and this task resumes ahead of the
 /// tick. The actor fires the tick as soon as it resumes, before it serves
 /// the next barrier, so the second barrier always follows the tick.
-async fn barrier_after_still_dirty_tick(tx: &mpsc::Sender<RibUpdate>, metrics: &BgpMetrics) {
+pub(super) async fn barrier_after_still_dirty_tick(
+    tx: &mpsc::Sender<RibUpdate>,
+    metrics: &BgpMetrics,
+) {
     for _ in 0..2 {
         barrier(tx).await;
         if dirty_resync(metrics, "still_dirty") >= 1.0 {

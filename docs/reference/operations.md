@@ -2405,6 +2405,9 @@ for its initial table. Check the peer and cause in the debug event
 busy. For `proof_budget`, compare `bgp_update_group_recovery_bytes` with
 `bgp_update_group_recovery_limit_bytes{scope="daemon"}`. A smaller table
 can wait behind a larger one even if it would fit. Waiting is not a fallback.
+If a peer in recovery still needs a shared proof, finishing the other
+replays won't free it. A table that still wouldn't fit takes the existing
+one-turn fallback rather than waiting for that space.
 
 **The queue has no time limit.** When a replay finishes or its session
 ends, the RIB admits waiting peers in arrival order as room permits. A
