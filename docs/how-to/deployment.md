@@ -1757,9 +1757,10 @@ running daemon, not the file on disk.
    for every expected session to return to `Established`; `systemd` active
    alone does not prove routing convergence.
 
-   If the general FIB installer has a v1–v4 `fib-owned.json`, start a release
-   with the verified v5 rewrite using the existing FIB configuration and
-   runtime state directory before upgrading to one that requires v5.
+   If the general FIB installer has a v1–v4 `fib-owned.json`, first start
+   v0.87.0, the last release that reads those versions, with the existing FIB
+   configuration and runtime state directory. Otherwise the new daemon
+   quarantines the receipt and treats the installed routes as foreign.
    The v5 writer shipped in v0.29.0, but later releases could leave older
    receipts untouched when routes stayed the same. After startup, check the
    version in the configured `runtime_state_dir` with `jq -e '.version == 5' fib-owned.json`.

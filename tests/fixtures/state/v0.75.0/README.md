@@ -84,7 +84,7 @@ current reader and refuses a copy declaring the next version:
 
 | Artifact | Accepted | Next version |
 |----------|----------|--------------|
-| FIB receipt | Both routes adopted under the archived `[[fib_tables]]` entry | Version 6 is quarantined to `.stale`; nothing owned |
+| FIB receipt | Both routes adopted under the archived `[[fib_tables]]` entry (v5, the only supported version) | Version 6 and the separate v1–v4 controls are quarantined to `.stale`; nothing owned |
 | BLACKHOLE receipt | Prefix adopted, kernel mutations available | `/v2` schema disables mutations; file untouched |
 | Commit-confirm v3 | Locator and metadata decode, linkage and raw digest pass; the retained prior is refused because it carries the removed `[event_history]` section | Version 4 locator and metadata refused |
 | Event store | Not read: the durable event history was removed after v0.78.0 | — |

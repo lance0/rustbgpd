@@ -607,7 +607,7 @@ lists every file, and [Format and version namespaces](format-version-namespaces.
 lists each file's version marker and reader behavior. What holds today:
 
 - **Upgrade:** a reader accepts the older versions that page lists, such as
-  GR marker v1–v3 and FIB owned state v1–v5. A format that has had one version
+  GR marker v1–v3. FIB owned state requires v5. A format that has had one version
   has nothing older to read. Retired commit-confirm journals refuse boot by
   design; the persistent-state table gives their recovery path.
 - **Newer state under an older binary:** a reader that meets a version it does
