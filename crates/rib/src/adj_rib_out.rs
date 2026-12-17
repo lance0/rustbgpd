@@ -15,7 +15,7 @@ use rustbgpd_wire::{Afi, EvpnRouteKey, Prefix, Safi};
 // Aliased to the std name so the storage types read unchanged.
 use smallvec::SmallVec;
 
-use crate::fast_hash::{FastMap as HashMap, FastState, LargeShardedMap, ShardedMap};
+use crate::fast_hash::{FastMap as HashMap, FastState, ShardedMap};
 use crate::loc_rib::{FamilyLens, REGISTRATION_PAGE_SIZE, SecondFamilyCounts, split, track};
 use crate::prefix_map::FamilyPrefixMap;
 use crate::route::{
@@ -218,28 +218,33 @@ thread_local! {
 #[cfg(test)]
 type EvpnGrowthProbe = (Vec<usize>, usize, Vec<usize>);
 
-/// Most EVPN route slots the slab's first segment holds before it is given
-/// the whole segment: see [`reserve_evpn_slots`].
-const EVPN_FIRST_SEGMENT_AT: usize = 1 << 13;
+#[cfg(test)]
+type LabeledGrowthProbe = (Vec<usize>, usize, Vec<usize>, usize, Vec<usize>);
 
-// One stored EVPN route and one index entry. A change to either changes the
-// memory per advertised route and the bytes an index rehash moves.
+/// Most EVPN or labeled route slots the slab's first segment holds before
+/// it is given the whole segment: see [`reserve_body_slots`].
+const FIRST_SEGMENT_AT: usize = 1 << 13;
+
+// One stored EVPN or labeled route and one index entry. A change to either
+// changes the memory per advertised route and the bytes an index rehash moves.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
 const _: () = {
     assert!(std::mem::size_of::<Option<EvpnRibRoute>>() == 144);
     assert!(std::mem::size_of::<(EvpnRouteKey, u32)>() == 68);
+    assert!(std::mem::size_of::<Option<LabeledRibRoute>>() == 136);
+    assert!(std::mem::size_of::<(LabeledRibRouteKey, u32)>() == 28);
 };
 
-/// Give the EVPN slab room for `additional` routes that are new to the
-/// index. Both the batch reserve and a single insert size it here.
+/// Give a per-receiver route-body slab room for `additional` routes that are
+/// new to its index. Both the batch reserve and a single insert size it here.
 ///
 /// Growing the first segment can copy its routes, so its capacity is a power
-/// of two of at most `EVPN_FIRST_SEGMENT_AT` slots, or the whole segment.
+/// of two of at most `FIRST_SEGMENT_AT` slots, or the whole segment.
 /// The first request past that threshold grows the segment once, with at
-/// most `EVPN_FIRST_SEGMENT_AT` initialized slots (1.18 MB). Vacant slots
+/// most `FIRST_SEGMENT_AT` initialized slots (1.18 MB). Vacant slots
 /// count toward the room available for new routes.
-fn reserve_evpn_slots(
-    bodies: &mut RouteSlab<EvpnRibRoute>,
+fn reserve_body_slots<T>(
+    bodies: &mut RouteSlab<T>,
     additional: usize,
     checkpoint: &mut impl FnMut(),
 ) {
@@ -247,7 +252,7 @@ fn reserve_evpn_slots(
     if rows <= bodies.slot_count() {
         return;
     }
-    let slots = if rows > EVPN_FIRST_SEGMENT_AT {
+    let slots = if rows > FIRST_SEGMENT_AT {
         rows.max(SEGMENT)
     } else {
         rows.next_power_of_two().max(4)
@@ -255,12 +260,12 @@ fn reserve_evpn_slots(
     bodies.reserve_with(slots - bodies.len(), checkpoint);
 }
 
-/// Store the route of a key that is new to the EVPN index.
-fn new_evpn_slot(bodies: &mut RouteSlab<EvpnRibRoute>, route: &mut Option<EvpnRibRoute>) -> u32 {
-    if bodies.slot_count() == EVPN_FIRST_SEGMENT_AT {
+/// Store the route of a key that is new to its slab-backed index.
+fn new_body_slot<T>(bodies: &mut RouteSlab<T>, route: &mut Option<T>) -> u32 {
+    if bodies.slot_count() == FIRST_SEGMENT_AT {
         // No reserve covered this insert. Below this the slab doubles the
         // first segment itself, to the sizes the policy allows.
-        reserve_evpn_slots(bodies, 1, &mut || {});
+        reserve_body_slots(bodies, 1, &mut || {});
     }
     bodies.insert(route.take().expect("a new key stores its route once"))
 }
@@ -268,6 +273,11 @@ fn new_evpn_slot(bodies: &mut RouteSlab<EvpnRibRoute>, route: &mut Option<EvpnRi
 /// The route an EVPN index entry names.
 fn evpn_body(bodies: &RouteSlab<EvpnRibRoute>, handle: u32) -> &EvpnRibRoute {
     bodies.get(handle).expect("EVPN index names a live slot")
+}
+
+/// The route a labeled-unicast index entry names.
+fn labeled_body(bodies: &RouteSlab<LabeledRibRoute>, handle: u32) -> &LabeledRibRoute {
+    bodies.get(handle).expect("labeled index names a live slot")
 }
 
 /// `(path ID, route handle)` pairs of a prefix advertised with two or more
@@ -384,13 +394,17 @@ pub struct AdjRibOut {
     /// (the SAFI 128 analog of `prefix_path_ids`). `SmallVec<[u32; 1]>` inlines
     /// the single-best case (`path_id=0`) without heap allocation.
     vpn_key_path_ids: ShardedMap<rustbgpd_wire::VpnRouteKey, SmallVec<[u32; 1]>>,
-    /// Labeled-unicast routes advertised to this peer, keyed by prefix +
-    /// path-id identity. Deliberately separate from the unicast `routes` map
-    /// (ADR-0077 §2).
-    labeled_routes: LargeShardedMap<LabeledRibRouteKey, LabeledRibRoute>,
+    /// Labeled-unicast route identity → slot in `labeled_bodies`. The two
+    /// change together in the labeled methods below and a handle never leaves
+    /// this struct, so the index cannot name a freed or reused slot.
+    /// Deliberately separate from the unicast `routes` map (ADR-0077 §2).
+    labeled_index: ShardedMap<LabeledRibRouteKey, u32>,
+    /// Labeled-unicast routes advertised to this peer, behind the handles in
+    /// `labeled_index`: a growing index moves 28-byte entries and no route.
+    labeled_bodies: RouteSlab<LabeledRibRoute>,
     /// Secondary index: labeled prefix → advertised Add-Path path IDs (the
     /// SAFI 4 analog of `vpn_key_path_ids`).
-    labeled_key_path_ids: LargeShardedMap<Prefix, SmallVec<[u32; 1]>>,
+    labeled_key_path_ids: ShardedMap<Prefix, SmallVec<[u32; 1]>>,
     /// RT-Constrain routes advertised to this peer, keyed by RFC 4684 identity.
     rtc_routes: HashMap<RtcRibRouteKey, RtcRibRoute>,
     /// Changes whenever the set of VPN keys may have changed.
@@ -619,8 +633,9 @@ impl AdjRibOut {
             bgpls_routes: HashMap::default(),
             vpn_routes: ShardedMap::default(),
             vpn_key_path_ids: ShardedMap::default(),
-            labeled_routes: LargeShardedMap::default(),
-            labeled_key_path_ids: LargeShardedMap::default(),
+            labeled_index: ShardedMap::default(),
+            labeled_bodies: RouteSlab::default(),
+            labeled_key_path_ids: ShardedMap::default(),
             rtc_routes: HashMap::default(),
             vpn_keys: VpnKeyVersion::new(),
             vpn_key_log: None,
@@ -1550,7 +1565,8 @@ impl AdjRibOut {
         self.vpn_keys_changed(None);
         self.vpn_routes.clear();
         self.vpn_key_path_ids.clear();
-        self.labeled_routes.clear();
+        self.labeled_index.clear();
+        self.labeled_bodies.clear();
         self.labeled_key_path_ids.clear();
         self.rtc_routes.clear();
     }
@@ -1579,7 +1595,8 @@ impl AdjRibOut {
         self.vpn_keys_released();
         retire_sharded_map(&mut self.vpn_routes, checkpoint);
         retire_sharded_map(&mut self.vpn_key_path_ids, checkpoint);
-        retire_sharded_map(&mut self.labeled_routes, checkpoint);
+        self.labeled_bodies.retire_with(checkpoint);
+        retire_sharded_map(&mut self.labeled_index, checkpoint);
         retire_sharded_map(&mut self.labeled_key_path_ids, checkpoint);
         retire_hash_map(&mut self.rtc_routes, checkpoint);
     }
@@ -1604,7 +1621,7 @@ impl AdjRibOut {
             ),
             flowspec_vpn: second.flowspec_vpn,
             vpn: split(self.vpn_routes.len(), second.vpn),
-            labeled: split(self.labeled_routes.len(), second.labeled),
+            labeled: split(self.labeled_bodies.len(), second.labeled),
             bgpls: split(self.bgpls_routes.len(), second.bgpls),
         }
     }
@@ -1754,7 +1771,7 @@ impl AdjRibOut {
     /// Reserve the EVPN index and route slots for a known outbound batch.
     pub(crate) fn reserve_evpn_with(&mut self, additional: usize, checkpoint: &mut impl FnMut()) {
         self.evpn_index.reserve_count_with(additional, checkpoint);
-        reserve_evpn_slots(&mut self.evpn_bodies, additional, checkpoint);
+        reserve_body_slots(&mut self.evpn_bodies, additional, checkpoint);
     }
 
     /// Insert or replace an advertised EVPN route.
@@ -1762,7 +1779,7 @@ impl AdjRibOut {
         let bodies = &mut self.evpn_bodies;
         let key = route.key();
         let mut route = Some(route);
-        let new_slot = || new_evpn_slot(bodies, &mut route);
+        let new_slot = || new_body_slot(bodies, &mut route);
         let handle = *self.evpn_index.get_or_insert_with(key, new_slot);
         if let Some(route) = route {
             bodies.set(handle, route);
@@ -1947,15 +1964,16 @@ impl AdjRibOut {
         self.reserve_labeled_count_with(additional, additional, checkpoint);
     }
 
-    /// Reserve the labeled-unicast indexes for `rows` more routes under
-    /// `keys` more prefixes.
+    /// Reserve the labeled-unicast indexes and route slab for `rows` more
+    /// routes under `keys` more prefixes.
     pub(crate) fn reserve_labeled_count_with(
         &mut self,
         rows: usize,
         keys: usize,
         checkpoint: &mut impl FnMut(),
     ) {
-        self.labeled_routes.reserve_count_with(rows, checkpoint);
+        self.labeled_index.reserve_count_with(rows, checkpoint);
+        reserve_body_slots(&mut self.labeled_bodies, rows, checkpoint);
         self.labeled_key_path_ids
             .reserve_count_with(keys, checkpoint);
     }
@@ -1969,15 +1987,46 @@ impl AdjRibOut {
     #[cfg(test)]
     pub(crate) fn labeled_capacities(&self) -> (usize, usize) {
         (
-            self.labeled_routes.capacity(),
+            self.labeled_index.capacity(),
             self.labeled_key_path_ids.capacity(),
+        )
+    }
+
+    /// What one labeled insert can move: route index capacities & entry size,
+    /// prefix-path-ID index capacities & entry size, and slab segment capacities.
+    #[cfg(test)]
+    fn labeled_growth_probe(&self) -> LabeledGrowthProbe {
+        (
+            self.labeled_index
+                .shards()
+                .iter()
+                .map(crate::fast_hash::Shard::capacity)
+                .collect(),
+            std::mem::size_of::<(LabeledRibRouteKey, u32)>(),
+            self.labeled_key_path_ids
+                .shards()
+                .iter()
+                .map(crate::fast_hash::Shard::capacity)
+                .collect(),
+            std::mem::size_of::<(Prefix, SmallVec<[u32; 1]>)>(),
+            self.labeled_bodies.segment_capacities(),
         )
     }
 
     /// Insert or replace an advertised labeled route.
     pub fn insert_labeled(&mut self, route: LabeledRibRoute) {
+        let bodies = &mut self.labeled_bodies;
         let key = route.key();
-        if self.labeled_routes.insert(key, route).is_none() {
+        let mut route = Some(route);
+        let mut added = false;
+        let handle = *self.labeled_index.get_or_insert_with(key, || {
+            added = true;
+            new_body_slot(bodies, &mut route)
+        });
+        if let Some(route) = route {
+            bodies.set(handle, route);
+        }
+        if added {
             let v6 = matches!(key.prefix, Prefix::V6(_));
             track(&mut self.second_family.labeled, v6, true, false);
             let ids = self.labeled_key_path_ids.get_or_default(key.prefix);
@@ -1990,16 +2039,20 @@ impl AdjRibOut {
     /// Remove an advertised labeled route by key. Returns `true` if it
     /// existed.
     pub fn remove_labeled(&mut self, key: &LabeledRibRouteKey) -> bool {
-        let removed = self.labeled_routes.remove(key).is_some();
+        let Some(handle) = self.labeled_index.remove(key) else {
+            return false;
+        };
+        let live = self.labeled_bodies.discard(handle);
+        debug_assert!(live, "labeled index names a live slot");
         let v6 = matches!(key.prefix, Prefix::V6(_));
-        track(&mut self.second_family.labeled, v6, false, removed);
-        if removed && let Some(ids) = self.labeled_key_path_ids.get_mut(&key.prefix) {
+        track(&mut self.second_family.labeled, v6, false, true);
+        if let Some(ids) = self.labeled_key_path_ids.get_mut(&key.prefix) {
             ids.retain(|id| *id != key.path_id);
             if ids.is_empty() {
                 self.labeled_key_path_ids.remove(&key.prefix);
             }
         }
-        removed
+        true
     }
 
     /// Return all Add-Path path IDs currently advertised for a labeled
@@ -2014,18 +2067,27 @@ impl AdjRibOut {
     /// Look up an advertised labeled route by key.
     #[must_use]
     pub fn get_labeled(&self, key: &LabeledRibRouteKey) -> Option<&LabeledRibRoute> {
-        self.labeled_routes.get(key)
+        let route = self.labeled_bodies.get(*self.labeled_index.get(key)?);
+        debug_assert!(
+            route.is_some_and(|route| route.key() == *key),
+            "labeled index names the live slot of its own route"
+        );
+        route
     }
 
-    /// Iterate over all advertised labeled routes.
+    /// Iterate over all advertised labeled routes, in the index's unspecified
+    /// hash order: a walk visits live rows only, never slab vacancies.
     pub fn iter_labeled(&self) -> impl Iterator<Item = &LabeledRibRoute> {
-        self.labeled_routes.values()
+        let bodies = &self.labeled_bodies;
+        self.labeled_index
+            .values()
+            .map(|&handle| labeled_body(bodies, handle))
     }
 
     /// Return the number of advertised labeled routes.
     #[must_use]
     pub fn labeled_len(&self) -> usize {
-        self.labeled_routes.len()
+        self.labeled_bodies.len()
     }
 
     // --- RT-Constrain methods (RFC 4684 outbound reflection substrate) ---
@@ -2136,7 +2198,7 @@ impl AdjRibOut {
         for key in self.vpn_routes.keys() {
             bump(key.afi_safi());
         }
-        for key in self.labeled_routes.keys() {
+        for key in self.labeled_index.keys() {
             bump(key.afi_safi());
         }
         for key in self.bgpls_routes.keys() {
@@ -2688,17 +2750,247 @@ mod tests {
         }
     }
 
-    /// A distinct advertised labeled /32 per `i`.
+    /// A distinct advertised labeled IPv4 /32 per `i`.
     fn labeled_host(i: u32) -> LabeledRibRoute {
         let mut route = make_labeled_route([0; 4], 32, 0, 2);
         route.nlri.prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(i), 32));
         route
     }
 
-    /// Inserts past a plain map's 229,376-entry doubling, which would
-    /// rehash that many entries at once.
-    const PAST_LARGE_DOUBLING: usize =
-        2 * crate::fast_hash::LARGE_SHARD_SPLIT_AT + crate::fast_hash::LARGE_SHARD_SPLIT_AT / 8;
+    /// A distinct advertised labeled IPv6 /128 per `i`.
+    fn labeled_v6_host(i: u32) -> LabeledRibRoute {
+        let mut route = make_labeled_route([0; 4], 32, 0, 2);
+        let addr = std::net::Ipv6Addr::from(
+            0x2001_0db8_0000_0000_0000_0000_0000_0000_u128 | u128::from(i),
+        );
+        route.nlri.prefix = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(addr, 128));
+        route.next_hop = IpAddr::V6(std::net::Ipv6Addr::LOCALHOST);
+        route
+    }
+
+    fn labeled_moved_bytes(
+        before: &LabeledGrowthProbe,
+        after: &LabeledGrowthProbe,
+        rows: usize,
+    ) -> usize {
+        let regrown = |old: &[usize], new: &[usize]| -> usize {
+            old.iter()
+                .zip(new)
+                .filter(|(old, new)| old != new)
+                .map(|(old, _)| *old)
+                .sum()
+        };
+        let route_rows = if before.0.len() == after.0.len() {
+            regrown(&before.0, &after.0)
+        } else {
+            rows
+        };
+        let path_rows = if before.2.len() == after.2.len() {
+            regrown(&before.2, &after.2)
+        } else {
+            rows
+        };
+        route_rows * before.1
+            + path_rows * before.3
+            + regrown(&before.4, &after.4) * size_of::<Option<LabeledRibRoute>>()
+    }
+
+    #[test]
+    fn labeled_growth_moves_at_most_two_mebibytes_per_insert() {
+        const BOUNDED_ROWS: u32 = 250_000;
+        for (label, make_route) in [
+            ("ipv4", labeled_host as fn(u32) -> LabeledRibRoute),
+            ("ipv6", labeled_v6_host as fn(u32) -> LabeledRibRoute),
+        ] {
+            let mut rib = AdjRibOut::new(PeerId::from_addr(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+            let mut before = rib.labeled_growth_probe();
+            let mut worst = (0_usize, 0_usize);
+            let mut late_body_move = false;
+            for i in 0..BOUNDED_ROWS {
+                rib.insert_labeled(make_route(i));
+                let rows = i as usize;
+                let after = rib.labeled_growth_probe();
+                let bytes = labeled_moved_bytes(&before, &after, rows);
+                if bytes > worst.1 {
+                    worst = (rows, bytes);
+                }
+                late_body_move |=
+                    rows >= SEGMENT && before.4.iter().zip(&after.4).any(|(old, new)| old != new);
+                before = after;
+            }
+            assert!(
+                worst.1 <= 2 << 20,
+                "{label}: the insert after {} rows moved {} bytes of stored labeled entries",
+                worst.0,
+                worst.1
+            );
+            assert!(
+                !late_body_move,
+                "{label}: a labeled route body moved after slot {SEGMENT}"
+            );
+            assert!(
+                rib.labeled_bodies.segment_capacities().len() >= 4,
+                "{label}: expected multiple slab segments"
+            );
+        }
+    }
+
+    #[test]
+    fn labeled_slab_reserves_its_first_segment_once() {
+        let mut rib = AdjRibOut::new(PeerId::from_addr(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let at = u32::try_from(FIRST_SEGMENT_AT).unwrap();
+        (0..at).for_each(|i| rib.insert_labeled(labeled_host(i)));
+        assert_eq!(rib.labeled_bodies.capacity(), FIRST_SEGMENT_AT);
+        rib.insert_labeled(labeled_host(at));
+        assert_eq!(rib.labeled_bodies.capacity(), SEGMENT);
+    }
+
+    #[test]
+    fn labeled_reserve_sizes_the_slab_for_the_batch() {
+        const BATCH: u32 = 100_000;
+        let mut rib = AdjRibOut::new(PeerId::from_addr(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        rib.reserve_labeled_count_with(BATCH as usize, BATCH as usize, &mut || {});
+        let reserved = rib.labeled_bodies.segment_capacities();
+        assert!(reserved.iter().sum::<usize>() >= BATCH as usize);
+        (0..BATCH).for_each(|i| rib.insert_labeled(labeled_host(i)));
+        assert_eq!(rib.labeled_bodies.segment_capacities(), reserved);
+    }
+
+    fn make_labeled_v4_or_v6(v6: bool, idx: u32, path_id: u32, version: u32) -> LabeledRibRoute {
+        let mut route = if v6 {
+            labeled_v6_host(idx)
+        } else {
+            labeled_host(idx)
+        };
+        route.path_id = path_id;
+        route.peer_router_id = Ipv4Addr::from(version);
+        route
+    }
+
+    fn assert_labeled_matches_model(
+        rib: &AdjRibOut,
+        model: &std::collections::BTreeMap<(bool, u32, u32), u32>,
+    ) {
+        assert_eq!(rib.labeled_len(), model.len());
+        assert_eq!(rib.labeled_index.len(), model.len());
+        assert_eq!(
+            rib.labeled_bodies.iter().count(),
+            model.len(),
+            "orphan slot"
+        );
+        let v4_expected = model.keys().filter(|(v6, _, _)| !v6).count();
+        let v6_expected = model.keys().filter(|(v6, _, _)| *v6).count();
+        assert_eq!(rib.family_lens().labeled, [v4_expected, v6_expected]);
+        let counts: std::collections::HashMap<_, _> = rib.family_counts().into_iter().collect();
+        let maintained: std::collections::HashMap<_, _> =
+            rib.maintained_family_counts().into_iter().collect();
+        assert_eq!(maintained, counts);
+        let walked: std::collections::HashSet<_> =
+            rib.iter_labeled().map(LabeledRibRoute::key).collect();
+        assert_eq!(walked.len(), model.len());
+        for (&(v6, idx, path_id), &version) in model {
+            let key = make_labeled_v4_or_v6(v6, idx, path_id, 0).key();
+            assert!(walked.contains(&key));
+            assert_eq!(
+                u32::from(rib.get_labeled(&key).unwrap().peer_router_id),
+                version
+            );
+            assert!(rib.labeled_path_ids_for_key(&key.prefix).contains(&path_id));
+        }
+    }
+
+    #[test]
+    fn labeled_index_and_slab_agree_through_churn_v4_and_v6() {
+        use super::retirement::RetiringAdjRibOut;
+        const KEYS: u32 = 12_000;
+        let mut rib = AdjRibOut::new(PeerId::from_addr(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        let mut model: std::collections::BTreeMap<(bool, u32, u32), u32> =
+            std::collections::BTreeMap::new();
+        let mut pinned: std::collections::BTreeMap<(bool, u32, u32), *const LabeledRibRoute> =
+            std::collections::BTreeMap::new();
+
+        // Negative checks on absent keys before any insert.
+        let absent_v4 = make_labeled_v4_or_v6(false, 999_999, 0, 0).key();
+        let absent_v6 = make_labeled_v4_or_v6(true, 999_999, 1, 0).key();
+        assert!(!rib.remove_labeled(&absent_v4));
+        assert!(!rib.remove_labeled(&absent_v6));
+        assert!(rib.get_labeled(&absent_v4).is_none());
+        assert!(rib.get_labeled(&absent_v6).is_none());
+
+        let mut high = 0_usize;
+        let mut state = 0x517c_c1b7_2722_0a95_u64;
+        for step in 0..80_000_u32 {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let v6 = (state & 1) != 0;
+            let idx = u32::try_from((state >> 1) % u64::from(KEYS)).unwrap();
+            let path_id = u32::try_from((state >> 20) % 2).unwrap();
+            let key_tuple = (v6, idx, path_id);
+            let key = make_labeled_v4_or_v6(v6, idx, path_id, 0).key();
+            if (state >> 24).is_multiple_of(4) {
+                assert_eq!(rib.remove_labeled(&key), model.remove(&key_tuple).is_some());
+                assert!(rib.get_labeled(&key).is_none());
+                assert!(!rib.remove_labeled(&key));
+                pinned.remove(&key_tuple);
+            } else {
+                let replaced = model.insert(key_tuple, step).is_some();
+                let slots_before = rib.labeled_bodies.slot_count();
+                rib.insert_labeled(make_labeled_v4_or_v6(v6, idx, path_id, step));
+                high = high.max(model.len());
+                let stored = rib.get_labeled(&key).unwrap();
+                assert_eq!(u32::from(stored.peer_router_id), step);
+                if replaced {
+                    assert_eq!(
+                        rib.labeled_bodies.slot_count(),
+                        slots_before,
+                        "replace took slot"
+                    );
+                    if let Some(&addr) = pinned.get(&key_tuple) {
+                        assert!(std::ptr::eq(addr, stored), "replace moved stored route");
+                    }
+                }
+                if rib.labeled_bodies.capacity() >= SEGMENT {
+                    pinned.insert(key_tuple, std::ptr::from_ref(stored));
+                } else {
+                    pinned.clear();
+                }
+            }
+            assert!(rib.labeled_bodies.slot_count() <= high);
+            if step == 39_999 || step == 59_999 {
+                assert_labeled_matches_model(&rib, &model);
+                if step == 39_999 {
+                    rib.clear();
+                } else {
+                    rib.retire_with(&mut || {});
+                }
+                model.clear();
+                pinned.clear();
+                high = 0;
+                assert_labeled_matches_model(&rib, &model);
+                assert!(rib.is_empty_all_families());
+            }
+        }
+        assert_labeled_matches_model(&rib, &model);
+        assert!(rib.labeled_len() > 0);
+
+        // Verify paged RetiringAdjRibOut drains both labeled slab and indexes completely.
+        let mut retiring = RetiringAdjRibOut::new(rib);
+        assert_eq!(retiring.remaining_rows(), model.len());
+        let mut pages = 0_usize;
+        loop {
+            let mut budget = 256_usize;
+            pages += 1;
+            if retiring.retire_page(&mut budget, &mut || {}) {
+                break;
+            }
+            assert!(pages < 10_000, "paged labeled retirement did not terminate");
+        }
+        assert_eq!(retiring.remaining_rows(), 0);
+    }
+
+    /// Inserts past a plain map's doubling so sharded growth is exercised.
+    const PAST_SHARD_DOUBLING: usize = 2 * crate::fast_hash::SHARD_SPLIT_AT + 1024;
 
     /// Work-count proxy for growth between two probes. Charge the whole
     /// old capacity of a resized index table or slab segment, including
@@ -2833,9 +3125,9 @@ mod tests {
     #[test]
     fn evpn_slab_reserves_its_first_segment_once() {
         let mut rib = AdjRibOut::new(PeerId::from_addr(IpAddr::V4(Ipv4Addr::LOCALHOST)));
-        let at = u32::try_from(EVPN_FIRST_SEGMENT_AT).unwrap();
+        let at = u32::try_from(FIRST_SEGMENT_AT).unwrap();
         (0..at).for_each(|i| rib.insert_evpn(evpn_mac_ip(i)));
-        assert_eq!(rib.evpn_bodies.capacity(), EVPN_FIRST_SEGMENT_AT);
+        assert_eq!(rib.evpn_bodies.capacity(), FIRST_SEGMENT_AT);
         rib.insert_evpn(evpn_mac_ip(at));
         assert_eq!(rib.evpn_bodies.capacity(), SEGMENT);
     }
@@ -2914,7 +3206,7 @@ mod tests {
             let (slab, index) =
                 self.moved(|rib| rib.reserve_evpn_with(additional, &mut || checkpoints += 1));
             assert!(
-                slab <= EVPN_FIRST_SEGMENT_AT * EVPN_SLOT_BYTES,
+                slab <= FIRST_SEGMENT_AT * EVPN_SLOT_BYTES,
                 "the reserve of {additional} after {rows} rows moved {slab} bytes of routes"
             );
             if self.rib.evpn_index.shards().len() != tables {
@@ -2957,7 +3249,7 @@ mod tests {
         /// The first segment was made whole once if the table passed
         /// `EVPN_FIRST_SEGMENT_AT` slots, and never otherwise.
         fn assert_promoted_once(&self) {
-            let passed = self.rib.evpn_bodies.slot_count() > EVPN_FIRST_SEGMENT_AT;
+            let passed = self.rib.evpn_bodies.slot_count() > FIRST_SEGMENT_AT;
             assert!(self.promotions <= 1, "{} promotions", self.promotions);
             assert!(!passed || self.promotions == 1, "never promoted");
         }
@@ -2983,16 +3275,13 @@ mod tests {
                 println!("EVPN_COMMIT rows={rows} slab_bytes={slab} index_bytes={index}");
             }
         }
-        let crossing = run.commits[EVPN_FIRST_SEGMENT_AT / BATCH];
+        let crossing = run.commits[FIRST_SEGMENT_AT / BATCH];
         assert_eq!(
             (crossing.0, crossing.1),
-            (
-                EVPN_FIRST_SEGMENT_AT,
-                EVPN_FIRST_SEGMENT_AT * EVPN_SLOT_BYTES
-            )
+            (FIRST_SEGMENT_AT, FIRST_SEGMENT_AT * EVPN_SLOT_BYTES)
         );
         let routes_moved: usize = run.commits.iter().map(|commit| commit.1).sum();
-        assert!(routes_moved < 2 * EVPN_FIRST_SEGMENT_AT * EVPN_SLOT_BYTES);
+        assert!(routes_moved < 2 * FIRST_SEGMENT_AT * EVPN_SLOT_BYTES);
     }
 
     /// One reserve larger than `EVPN_FIRST_SEGMENT_AT` on an empty table
@@ -3054,7 +3343,7 @@ mod tests {
     fn evpn_reserve_counts_freed_slots_before_promoting() {
         const BATCH: usize = 1024;
         let mut run = EvpnCommits::new();
-        for _ in 0..EVPN_FIRST_SEGMENT_AT / BATCH {
+        for _ in 0..FIRST_SEGMENT_AT / BATCH {
             run.reserve(BATCH);
             run.insert_new(BATCH);
         }
@@ -3062,17 +3351,17 @@ mod tests {
         assert_eq!(run.reserve(BATCH), (0, 0));
         assert_eq!(run.promotions, 0, "freed slots covered the reserve");
         run.insert_new(BATCH);
-        assert_eq!(run.rib.evpn_bodies.slot_count(), EVPN_FIRST_SEGMENT_AT);
+        assert_eq!(run.rib.evpn_bodies.slot_count(), FIRST_SEGMENT_AT);
         // 976 slots are free: this batch needs 48 new ones.
         let (slab, _) = run.reserve(BATCH);
-        assert_eq!(slab, EVPN_FIRST_SEGMENT_AT * EVPN_SLOT_BYTES);
+        assert_eq!(slab, FIRST_SEGMENT_AT * EVPN_SLOT_BYTES);
         run.insert_new(BATCH);
         run.assert_promoted_once();
 
         // Without a reserve, an insert promotes only when no slot is free.
         let mut run = EvpnCommits::new();
         run.reserve(0);
-        run.insert_new(EVPN_FIRST_SEGMENT_AT);
+        run.insert_new(FIRST_SEGMENT_AT);
         run.remove(0..10);
         run.insert_new(10);
         assert_eq!(run.promotions, 0, "freed slots took the inserts");
@@ -3201,7 +3490,7 @@ mod tests {
             // Freed slots are reused: the slab never outgrows the most rows
             // held since it was last emptied.
             assert!(rib.evpn_bodies.slot_count() <= high);
-            if rib.evpn_bodies.slot_count() > EVPN_FIRST_SEGMENT_AT {
+            if rib.evpn_bodies.slot_count() > FIRST_SEGMENT_AT {
                 assert!(rib.evpn_bodies.capacity() >= SEGMENT);
             }
             if step % 64 == 0
@@ -3233,16 +3522,14 @@ mod tests {
         assert!(peak > SEGMENT, "the large run held only {peak} rows");
     }
 
-    /// The labeled route map and its prefix index are plain tables up to the
-    /// large split point and then grow one shard at a time: no insert rehashes
-    /// more than `LARGE_SHARD_SPLIT_AT` entries. Red proof: a plain map fails
-    /// at its doubling past 229,376 entries.
+    /// The labeled handle index and its prefix index are sharded maps: no
+    /// insert rehashes more than `SHARD_SPLIT_AT` entries.
     #[test]
-    fn labeled_maps_grow_by_at_most_one_large_split_per_insert() {
+    fn labeled_maps_grow_by_at_most_one_shard_split_per_insert() {
         for (name, capacity) in [
             (
-                "Adj-RIB-Out labeled routes",
-                (|rib: &AdjRibOut| rib.labeled_routes.capacity()) as fn(&AdjRibOut) -> usize,
+                "Adj-RIB-Out labeled index",
+                (|rib: &AdjRibOut| rib.labeled_index.capacity()) as fn(&AdjRibOut) -> usize,
             ),
             ("Adj-RIB-Out labeled prefix index", |rib: &AdjRibOut| {
                 rib.labeled_key_path_ids.capacity()
@@ -3253,8 +3540,8 @@ mod tests {
                 &mut AdjRibOut::new(PeerId::from_addr(IpAddr::V4(Ipv4Addr::LOCALHOST))),
                 |rib, i| rib.insert_labeled(labeled_host(i)),
                 capacity,
-                PAST_LARGE_DOUBLING,
-                crate::fast_hash::LARGE_SHARD_SPLIT_AT,
+                PAST_SHARD_DOUBLING,
+                crate::fast_hash::SHARD_SPLIT_AT,
             );
         }
     }

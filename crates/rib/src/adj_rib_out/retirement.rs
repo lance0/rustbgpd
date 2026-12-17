@@ -1,10 +1,10 @@
 //! Detached private advertisement storage. All readers and writers use the live table.
 use super::{
     AdjRibOut, BgpLsRibRoute, BgpLsRouteKey, EvpnRibRoute, EvpnRouteKey, FamilyPrefixMap,
-    FlowSpecKey, FlowSpecRoute, LabeledRibRoute, LabeledRibRouteKey, LargeShardedMap,
-    LocalExportSource, NextHopAction, PathCell, PathList, Prefix, RetirementCheckpoint,
-    RetirementProgress, Route, RouteRows, RouteSlab, RtcRibRoute, RtcRibRouteKey, ShardedMap,
-    SmallVec, VpnKeyLog, VpnRibRoute, VpnRibRouteKey,
+    FlowSpecKey, FlowSpecRoute, LabeledRibRoute, LabeledRibRouteKey, LocalExportSource,
+    NextHopAction, PathCell, PathList, Prefix, RetirementCheckpoint, RetirementProgress, Route,
+    RouteRows, RouteSlab, RtcRibRoute, RtcRibRouteKey, ShardedMap, SmallVec, VpnKeyLog,
+    VpnRibRoute, VpnRibRouteKey,
 };
 use std::collections::hash_map;
 
@@ -181,8 +181,9 @@ pub(crate) struct RetiringAdjRibOut {
     bgpls: Option<hash_map::IntoIter<BgpLsRouteKey, BgpLsRibRoute>>,
     vpn: Option<ShardedMap<VpnRibRouteKey, VpnRibRoute>>,
     vpn_paths: Option<ShardedMap<rustbgpd_wire::VpnRouteKey, SmallVec<[u32; 1]>>>,
-    labeled: Option<LargeShardedMap<LabeledRibRouteKey, LabeledRibRoute>>,
-    labeled_paths: Option<LargeShardedMap<Prefix, SmallVec<[u32; 1]>>>,
+    labeled_index: Option<ShardedMap<LabeledRibRouteKey, u32>>,
+    labeled_bodies: Option<RouteSlab<LabeledRibRoute>>,
+    labeled_paths: Option<ShardedMap<Prefix, SmallVec<[u32; 1]>>>,
     rtc: Option<hash_map::IntoIter<RtcRibRouteKey, RtcRibRoute>>,
     vpn_key_log: Option<Box<VpnKeyLog>>,
     cursor: BucketCursor,
@@ -229,7 +230,8 @@ impl RetiringAdjRibOut {
             bgpls: Some(rib.bgpls_routes.into_iter()),
             vpn: Some(rib.vpn_routes),
             vpn_paths: Some(rib.vpn_key_path_ids),
-            labeled: Some(rib.labeled_routes),
+            labeled_index: Some(rib.labeled_index),
+            labeled_bodies: Some(rib.labeled_bodies),
             labeled_paths: Some(rib.labeled_key_path_ids),
             rtc: Some(rib.rtc_routes.into_iter()),
             vpn_key_log: rib.vpn_key_log,
@@ -243,7 +245,7 @@ impl RetiringAdjRibOut {
             + self.evpn_bodies.as_ref().map_or(0, RouteSlab::len)
             + self.bgpls.as_ref().map_or(0, ExactSizeIterator::len)
             + self.vpn.as_ref().map_or(0, ShardedMap::len)
-            + self.labeled.as_ref().map_or(0, ShardedMap::len)
+            + self.labeled_bodies.as_ref().map_or(0, RouteSlab::len)
             + self.rtc.as_ref().map_or(0, ExactSizeIterator::len)
     }
 
@@ -274,7 +276,10 @@ impl RetiringAdjRibOut {
             && retire_owned_iter(&mut self.bgpls, budget, checkpoint)
             && self.cursor.release(&mut self.vpn, budget, checkpoint)
             && self.cursor.release(&mut self.vpn_paths, budget, checkpoint)
-            && self.cursor.release(&mut self.labeled, budget, checkpoint)
+            && retire_slab(&mut self.labeled_bodies, budget, checkpoint)
+            && self
+                .cursor
+                .release(&mut self.labeled_index, budget, checkpoint)
             && self
                 .cursor
                 .release(&mut self.labeled_paths, budget, checkpoint)

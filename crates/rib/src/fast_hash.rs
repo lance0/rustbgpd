@@ -17,32 +17,6 @@ pub(crate) const SHARD_SPLIT_AT: usize = 1 << 14;
 /// of a 1.23M-key load.
 pub(crate) const SHARDS: usize = 16;
 
-/// Entries a [`LargeShardedMap`] holds in one table before it splits: a full
-/// 131,072-bucket table, whose doubling would rehash every entry at once.
-///
-/// jemalloc returns a freed allocation of 8 MiB or more at once and keeps a
-/// smaller one for up to its 10 s decay. Splitting early, as [`ShardedMap`]
-/// does, makes every replaced shard table small; with routes stored inline
-/// in one map per receiver, those retained tables raised the daemon
-/// high-water mark by about 0.95 GiB at 150 receivers of 75k EVPN routes
-/// each. Below this size the map is one table, exactly a plain map.
-pub(crate) const LARGE_SHARD_SPLIT_AT: usize = 114_688;
-/// Tables in a split [`LargeShardedMap`]: each shard rehashes at most about
-/// 1/8 of the entries. The split itself moves every entry, routes included:
-/// about 25 ms for 114,688 inline 208-byte entries, and every receiver of
-/// the family pays it in the same inbound message. EVPN Adj-RIB-Out
-/// therefore keeps its routes in a slab behind a [`ShardedMap`] of handles;
-/// this map still holds the labeled-unicast routes inline.
-pub(crate) const LARGE_SHARDS: usize = 8;
-/// A [`LargeShardedMap`] splits into shards sized for twice its entries,
-/// exactly the room the plain map's doubling would allocate.
-pub(crate) const LARGE_SHARD_PRESIZE: usize = 2;
-
-/// A [`ShardedMap`] for one receiver's labeled-unicast tables: one table
-/// until a doubling would rehash [`LARGE_SHARD_SPLIT_AT`] entries at once.
-pub(crate) type LargeShardedMap<K, V> =
-    ShardedMap<K, V, LARGE_SHARD_SPLIT_AT, LARGE_SHARDS, LARGE_SHARD_PRESIZE>;
-
 /// The one hash a [`ShardedMap`] computes per operation. It picks the shard
 /// and probes, inserts into and regrows the shard's table, so the two can
 /// never disagree.
@@ -141,8 +115,7 @@ pub(crate) type Shard<K, V> = hashbrown::HashTable<(K, V)>;
 /// Iteration order is unspecified, as for any hash map.
 ///
 /// `SPLIT` entries fill the single table before it splits into `N` shards,
-/// each sized for `PRESIZE` times its share of the entries. The defaults are
-/// the general-purpose map; [`LargeShardedMap`] is the per-receiver one.
+/// each sized for `PRESIZE` times its share of the entries.
 #[derive(Debug)]
 pub(crate) enum ShardedMap<
     K,
@@ -620,10 +593,7 @@ mod tests {
 
     use rustbgpd_wire::{Ipv6Prefix, Prefix, RouteDistinguisher, VpnPrefix, VpnRouteKey};
 
-    use super::{
-        AddrState, FastMap, FastState, LARGE_SHARD_SPLIT_AT, LARGE_SHARDS, LargeShardedMap,
-        SHARD_SPLIT_AT, SHARDS, ShardedMap,
-    };
+    use super::{AddrState, FastMap, FastState, SHARD_SPLIT_AT, SHARDS, ShardedMap};
 
     /// The defaults are the general-purpose layout every existing map uses.
     #[test]
@@ -682,27 +652,6 @@ mod tests {
             2,
             "replacement split the original shard"
         );
-    }
-
-    /// A large map stays one plain table through its split point, then
-    /// splits into shards sized for twice the entries, as a doubling would.
-    #[test]
-    fn large_map_splits_late_into_presized_shards() {
-        let mut map = LargeShardedMap::<u32, u32>::default();
-        let split = u32::try_from(LARGE_SHARD_SPLIT_AT).unwrap();
-        for i in 0..split {
-            map.insert(i, i);
-        }
-        assert_eq!(map.shards().len(), 1);
-        assert_eq!(map.capacity(), LARGE_SHARD_SPLIT_AT);
-        map.insert(split, split);
-        assert_eq!(map.shards().len(), LARGE_SHARDS);
-        // The room a doubling of the full single table would have made, no
-        // more than twice over.
-        let share = (2 * LARGE_SHARD_SPLIT_AT).div_ceil(LARGE_SHARDS);
-        assert!(map.shards().iter().all(|shard| shard.capacity() >= share));
-        assert!(map.capacity() <= 4 * LARGE_SHARD_SPLIT_AT);
-        assert!((0..=split).all(|i| map.get(&i) == Some(&i)));
     }
 
     const RD: RouteDistinguisher = RouteDistinguisher([0, 0, 0xfd, 0xe8, 0, 0, 0, 1]);
