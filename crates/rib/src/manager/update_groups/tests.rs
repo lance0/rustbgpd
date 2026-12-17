@@ -8120,6 +8120,31 @@ fn first_group_retirement_pages_policy_denials_and_source_attributes() {
 }
 
 #[test]
+fn pcb_retirement_keeps_the_inline_denial_until_its_path_is_charged() {
+    let mut group = per_client_best_group(None);
+    let label: PolicyLabel = Arc::from("denied");
+    let live = Arc::downgrade(&label);
+    let mut paths = GroupDenials::default();
+    paths.insert((OTHER1, 0), Some(label));
+    group.set_release_denials(prefix(1), paths);
+    let mut owner = OptionalGroupRetirement::new(group);
+
+    // The last unit went to the prefix bucket, not to its path.
+    for _ in 0..64 {
+        if owner.visible_entries() == 0 {
+            break;
+        }
+        assert!(!owner.retire_page(&mut 1));
+    }
+    assert_eq!(owner.visible_entries(), 0);
+    assert_eq!(live.strong_count(), 1);
+    let mut budget = 1;
+    owner.retire_page(&mut budget);
+    assert_eq!(budget, 0);
+    assert_eq!(live.strong_count(), 0);
+}
+
+#[test]
 fn optional_group_retirement_charges_sparse_denials_without_advertised_rows() {
     fn last_bucket<V>(map: &ShardedMap<Prefix, V>) -> (usize, Prefix) {
         let [shard] = map.shards() else {
