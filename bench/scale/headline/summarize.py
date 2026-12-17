@@ -161,6 +161,7 @@ MEMORY_SOURCES = {
     "flap_heap_resident": "MiB; jemalloc resident bytes after each flap round (rustbgpd only)",
     "wire_vmrss": "KiB; the RR1000 target process's own VmRSS (direct PID, not its process tree) at the wire checkpoint",
     "wire_vmhwm": "KiB; the RR1000 target process's own VmHWM (direct PID, not its process tree) at the wire checkpoint, its resident peak up to then",
+    "wire_cg_peak": "KiB; memory.peak of the RR1000 swap-fenced systemd scope (supervisor, target, page cache, and kernel charges; zero swap peak; distinct domain from wire_vmhwm)",
 }
 
 
@@ -459,6 +460,17 @@ def rr_rows(source, exclusions):
                 rows.append(["rr1000", arm, run, key, "", phase[key], "ms"])
             rows.append(["rr1000", arm, run, "wire_vmrss", "", wire["direct_pid_vmrss_kib"], "KiB"])
             rows.append(["rr1000", arm, run, "wire_vmhwm", "", wire["direct_pid_vmhwm_kib"], "KiB"])
+            scope_path = path.parent / "scope.json"
+            if phase.get("schema") == 3 and scope_path.is_file():
+                scope = json.loads(read_text(scope_path))
+                after = scope.get("memory_after") or {}
+                if (
+                    scope.get("scope_mode") == "fenced_cgroup_v2"
+                    and after.get("memory.swap.max") == 0
+                    and after.get("memory.swap.peak") == 0
+                    and isinstance(after.get("memory.peak"), int)
+                ):
+                    rows.append(["rr1000", arm, run, "wire_cg_peak", "", after["memory.peak"] // 1024, "KiB"])
     return rows
 
 

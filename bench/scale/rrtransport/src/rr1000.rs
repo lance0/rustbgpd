@@ -1,7 +1,7 @@
 use super::{
     rr1000_support::{
-        assert_established, checkpoint, is_eor, next_task, send_before, start_after_keepalives,
-        Checkpoint, HarnessTasks,
+        assert_established, checkpoint, is_eor, next_task, process_identity, send_before,
+        start_after_keepalives, Checkpoint, HarnessTasks,
     },
     transport_config,
 };
@@ -163,18 +163,22 @@ fn route(prefix: Ipv4Prefix, peer: Ipv4Addr) -> Route {
     }
 }
 
-fn checkpoint_json(name: &str, value: Checkpoint) -> String {
-    format!(
-        "\"{name}\":{{\"direct_pid_vmrss_kib\":{},\"direct_pid_vmhwm_kib\":{},\
-         \"jemalloc_allocated_bytes\":{},\"jemalloc_active_bytes\":{},\
-         \"jemalloc_resident_bytes\":{},\"jemalloc_mapped_bytes\":{}}}",
-        value.direct_pid_vmrss_kib,
-        value.direct_pid_vmhwm_kib,
-        value.jemalloc_allocated_bytes,
-        value.jemalloc_active_bytes,
-        value.jemalloc_resident_bytes,
-        value.jemalloc_mapped_bytes,
-    )
+fn checkpoint_value(value: &Checkpoint) -> serde_json::Value {
+    serde_json::json!({
+        "captured_at_mono_ns": value.captured_at_mono_ns,
+        "pid": value.pid,
+        "start_ticks": value.start_ticks,
+        "raw_status_file": value.raw_status_file,
+        "raw_status_sha256": value.raw_status_sha256,
+        "direct_pid_vmrss_kib": value.direct_pid_vmrss_kib,
+        "direct_pid_vmhwm_kib": value.direct_pid_vmhwm_kib,
+        "cgroup_scope_memory_current_bytes": value.cgroup_scope_memory_current_bytes,
+        "cgroup_scope_memory_peak_bytes": value.cgroup_scope_memory_peak_bytes,
+        "jemalloc_allocated_bytes": value.jemalloc_allocated_bytes,
+        "jemalloc_active_bytes": value.jemalloc_active_bytes,
+        "jemalloc_resident_bytes": value.jemalloc_resident_bytes,
+        "jemalloc_mapped_bytes": value.jemalloc_mapped_bytes,
+    })
 }
 
 async fn collect(
@@ -397,8 +401,16 @@ async fn run_owned(
         tasks.background.extend(stub.tasks);
         stubs.push((stub.tx, stub.rx));
     }
+    let run_started = Instant::now();
+    let identity = process_identity()?;
     assert_established(&tasks.sessions, run_deadline).await?;
-    let established_resources = checkpoint(metrics)?;
+    let established_resources = checkpoint(
+        metrics,
+        output,
+        "established",
+        run_started,
+        &identity.cgroup_path,
+    )?;
     let peers = addresses
         .iter()
         .map(|address| address.ip())
@@ -488,7 +500,13 @@ async fn run_owned(
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
     let staged_ms = t0.elapsed().as_millis();
-    let staged_resources = checkpoint(metrics)?;
+    let staged_resources = checkpoint(
+        metrics,
+        output,
+        "staged",
+        run_started,
+        &identity.cgroup_path,
+    )?;
     let mut rows = Vec::with_capacity(shape.peers);
     while !tasks.collectors.is_empty() {
         rows.push(next_task(&mut tasks.collectors, run_deadline).await??);
@@ -500,7 +518,7 @@ async fn run_owned(
                 .all(|row| format!("{:016x}", row.bitmap.digest()) == shape.bitmap_digest)
     );
     let wire_ms = rows.iter().map(|row| row.wire_ms).max().unwrap_or_default();
-    let wire_resources = checkpoint(metrics)?;
+    let wire_resources = checkpoint(metrics, output, "wire", run_started, &identity.cgroup_path)?;
     assert_established(&tasks.sessions, run_deadline).await?;
     let mut file = BufWriter::new(File::create(output.join("per-peer.tsv"))?);
     writeln!(file, "peer\tstaged\tnlri\tmessages\twithdrawals\tduplicates\toutside\tdecode_failures\tcoverage\tbitmap_digest\tinitial_eor\twire_ms")?;
@@ -521,12 +539,36 @@ async fn run_owned(
             row.wire_ms
         )?;
     }
-    fs::write(output.join("phase.json"), format!(
-        "{{\"schema\":2,\"shape\":\"{}\",\"shape_digest\":\"{}\",\"wire_completion\":\"first_exact_bitmap\",\"sessions\":{},\"established_before\":{},\"established_after\":{},\"prefixes\":{},\"sources\":{SOURCES},\"workers\":{WORKERS},\"groups\":1,\"initial_eors\":{},\"injection_ms\":{injection_ms},\"staged_ms\":{staged_ms},\"wire_ms\":{wire_ms},\"resource_observer_schema\":1,\"resource_observer\":{{{},{},{}}}}}\n",
-        shape.name, shape.digest, shape.peers, shape.peers, shape.peers, shape.prefixes, shape.peers,
-        checkpoint_json("established", established_resources),
-        checkpoint_json("staged", staged_resources),
-        checkpoint_json("wire", wire_resources)))?;
+    let phase_json = serde_json::json!({
+        "schema": 3,
+        "shape": shape.name,
+        "shape_digest": shape.digest,
+        "wire_completion": "first_exact_bitmap",
+        "sessions": shape.peers,
+        "established_before": shape.peers,
+        "established_after": shape.peers,
+        "prefixes": shape.prefixes,
+        "sources": SOURCES,
+        "workers": WORKERS,
+        "groups": 1,
+        "initial_eors": shape.peers,
+        "injection_ms": injection_ms,
+        "staged_ms": staged_ms,
+        "wire_ms": wire_ms,
+        "process_identity": {
+            "pid": identity.pid,
+            "start_ticks": identity.start_ticks,
+            "exe_path": identity.exe_path,
+            "cgroup_path": identity.cgroup_path,
+        },
+        "resource_observer_schema": 2,
+        "resource_observer": {
+            "established": checkpoint_value(&established_resources),
+            "staged": checkpoint_value(&staged_resources),
+            "wire": checkpoint_value(&wire_resources),
+        },
+    });
+    fs::write(output.join("phase.json"), format!("{phase_json}\n"))?;
     Ok(())
 }
 
