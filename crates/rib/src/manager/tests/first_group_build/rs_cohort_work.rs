@@ -1311,6 +1311,84 @@ async fn one_peer_down_wakes_slot_and_budget_waiters() {
     }
 }
 
+// A and B share a keyed pool. A falls back to dirty recovery with a full
+// writer; B is still replaying. Ending B could release a mask, not the
+// pool, so the dual-stack joiner must not wait for either writer.
+#[tokio::test(start_paused = true)]
+async fn a_failed_replay_pinning_a_shared_pool_does_not_block_a_join() {
+    use crate::manager::initial_member_replay::PacedFallbackCause;
+    use crate::manager::tests::outbound_commit_accounting::{
+        barrier, barrier_after_still_dirty_tick,
+    };
+
+    let (published, failed, table) = budget_shape();
+    let Published {
+        mut manager,
+        tx,
+        _founder,
+        _dual_founder,
+    } = published;
+    let blocked = rs_client(&mut manager, 2, 1);
+    settle(&mut manager);
+    while manager.service_initial_member_replay() {}
+    assert_eq!((failed.capacity(), blocked.capacity()), (0, 0));
+    assert!(!manager.recover_initial_member_replay(receiver(1), PacedFallbackCause::Lag));
+    assert!(manager.dirty_peers.contains(&receiver(1)));
+    assert!(manager.is_initial_member_replay(receiver(2)));
+    let ledger = &mut manager.pending_group_admitted;
+    assert!(ledger.get(&receiver(1)).is_some());
+    assert_eq!(ledger.replay_universes(), 1);
+    ledger.set_test_daemon_limit(ledger.bytes() + table * 3 / 2);
+    let mut joiner = client(&mut manager, 3, 64, Some(RS_ASN), &DUAL);
+    let metrics = manager.metrics.clone();
+    let actor = tokio::spawn(manager.run_actor());
+    barrier(&tx).await;
+    tokio::time::advance(crate::manager::DIRTY_RESYNC_INTERVAL).await;
+    barrier_after_still_dirty_tick(&tx, &metrics).await;
+    let mut expected = initial_inventory(u16::try_from(ROWS).unwrap());
+    let mut ends = HashSet::new();
+    let delivery = tokio::time::timeout(crate::manager::DIRTY_RESYNC_INTERVAL, async {
+        while ends.len() < DUAL.len() {
+            let update = joiner.recv().await.unwrap();
+            for row in update.announce.iter() {
+                assert_eq!(
+                    expected.remove(&row.prefix),
+                    Some((row.peer, row.local_pref()))
+                );
+                assert!(!ends.contains(&prefix_family(&row.prefix)));
+            }
+            for family in update.end_of_rib {
+                assert!(ends.insert(family));
+            }
+        }
+    })
+    .await;
+    for n in [1, 2] {
+        tx.send(RibUpdate::PeerDown {
+            peer: receiver(n),
+            session_id: 1,
+        })
+        .await
+        .unwrap();
+    }
+    drop(tx);
+    let manager = actor.await.unwrap();
+    for n in [1, 2] {
+        assert!(!manager.pending_group_admitted.contains_key(&receiver(n)));
+    }
+    assert_eq!(manager.pending_group_admitted.replay_universes(), 0);
+    delivery.expect("join stalled across dirty ticks");
+    crate::manager::tests::assert_paced_fallbacks(
+        &manager.metrics,
+        &[
+            ("initial_replay", "lag", 1.0),
+            ("initial_replay", "daemon_limit", 1.0),
+        ],
+    );
+    assert!(expected.is_empty());
+    assert_eq!(ends, HashSet::from(DUAL));
+}
+
 // A dual-stack joiner waits for proof budget its table needs. A later IPv4
 // joiner whose smaller table would fit must not start ahead of it: budget
 // waits are first come, first served.

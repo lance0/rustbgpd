@@ -13,6 +13,7 @@ use smallvec::SmallVec;
 
 use crate::adj_rib_out::{AdjRibOut, VpnKeyVersion};
 use crate::fast_hash::FastState;
+use crate::manager::peer_lifecycle::MAX_JOIN_COHORT;
 use crate::route::{Route, VpnRibRoute, VpnRibRouteKey};
 use crate::update::ExactExportKey;
 
@@ -2602,48 +2603,44 @@ impl AdmittedRecovery {
         if self.used.saturating_add(now) <= self.daemon_limit {
             return ReplayRoom::Fits;
         }
-        // A parked registration does not retire with the live replays, and
-        // its pin keeps even a shared replay pool from being reclaimed.
-        // Slot arrays retain their capacity until their last entry retires.
-        // Never promise their headers as free while a parked owner remains.
+        // Only live jobs release credit. A dirty peer after a failed replay
+        // can pin a universe just as a parked registration can. Group the
+        // live references (at most one per replay slot) in one record walk.
+        let mut owners = SmallVec::<[usize; MAX_JOIN_COHORT]>::new();
         let mut replays = 0;
-        let mut retiring_pools = 0;
         let mut all_records = true;
         for r in &self.records {
-            // A failed replay can leave its proof with a dirty peer.
-            // Only the active jobs can free credit for this registration.
             if r.initial_replay && !r.parked() && live(r.peer) {
                 replays += r.charge() - size_of::<Record>();
-                // A private unindexed allocation retires with its only
-                // owner, just as it did before moving out of r.keys.
-                if let Some(pool) = r
-                    .snapshot
-                    .and_then(|h| self.snapshot_index(h))
-                    .map(|i| &self.snapshots[i])
-                    && !pool.keyed
-                    && !pool.indexed
-                    && pool.references == 1
-                {
-                    replays += pool.charge() - size_of::<Snapshot>();
-                    retiring_pools += 1;
+                if let Some(index) = r.snapshot.and_then(|h| self.snapshot_index(h)) {
+                    owners.push(index);
                 }
             } else {
                 all_records = false;
             }
         }
+        // Slot arrays retain their capacity until their last entry retires.
         if all_records {
             replays += self.records.capacity() * size_of::<Record>();
         }
-        for pool in &self.snapshots {
-            if pool.keyed && pool.parked_references == 0 {
+        let mut retiring_pools = 0;
+        let mut stays_shared = shared.is_some();
+        owners.sort_unstable();
+        for refs in owners.chunk_by(|a, b| a == b) {
+            let pool = &self.snapshots[refs[0]];
+            // Count a keyed universe once, or a private unindexed allocation
+            // with its sole owner. Group capture pools are not replay credit.
+            if refs.len() == pool.references && (pool.keyed || (!pool.indexed && refs.len() == 1)) {
                 replays += pool.charge() - size_of::<Snapshot>();
                 retiring_pools += 1;
+                if shared.is_some_and(|s| s.handle == pool.handle) {
+                    stays_shared = false;
+                }
             }
         }
         if retiring_pools == self.snapshots.len() {
             replays += self.snapshots.capacity() * size_of::<Snapshot>();
         }
-        let stays_shared = shared.is_some_and(|pool| pool.parked_references != 0);
         let after = if stays_shared {
             member
         } else {
@@ -4461,6 +4458,56 @@ mod tests {
             .unwrap();
         assert_ne!(fresh, universe);
         assert_eq!(ledger.replay_universe_capacity(fresh), Some(64));
+    }
+
+    #[test]
+    fn only_the_last_live_reference_can_release_a_replay_universe() {
+        let rows = 4096;
+        for members in [8, 32] {
+            let mut ledger = AdmittedRecovery::new();
+            let mut shared = None;
+            for n in 1..=members {
+                ledger.insert_empty(peer(n)).unwrap();
+                shared = ledger.begin_initial_replay(peer(n), rows, shared).unwrap();
+            }
+            assert_eq!(ledger.replay_universes(), 1);
+            let pool = ledger.pool_charge(shared.unwrap());
+            ledger.set_test_daemon_limit(ledger.bytes() + pool / 2);
+            let joiner = peer(100);
+            let visits = std::cell::Cell::new(0);
+            let room = ledger.initial_replay_room(joiner, rows, None, |_| {
+                visits.set(visits.get() + 1);
+                true
+            });
+            assert_eq!(room, ReplayRoom::AfterReplays);
+            assert_eq!(visits.get(), usize::from(members));
+            // Even a full cohort frees just one universe, not two.
+            assert_eq!(
+                ledger.initial_replay_room(joiner, rows * 2, None, |_| true),
+                ReplayRoom::Never
+            );
+            assert_eq!(
+                ledger.initial_replay_room(joiner, rows, None, |p| p != peer(1)),
+                ReplayRoom::Never
+            );
+            // With no spare bytes, the remaining live masks can still fund
+            // another mask over the pinned universe, not a new universe.
+            ledger.set_test_daemon_limit(ledger.bytes());
+            assert_eq!(
+                ledger.initial_replay_room(joiner, rows, shared, |p| p != peer(1)),
+                ReplayRoom::AfterReplays
+            );
+            assert!(ledger.park_policy_proof(peer(1), 1));
+            assert_eq!(
+                ledger.initial_replay_room(joiner, rows, None, |_| true),
+                ReplayRoom::Never
+            );
+            assert_eq!(
+                ledger.initial_replay_room(joiner, rows, shared, |_| true),
+                ReplayRoom::AfterReplays
+            );
+            assert_retained_credit(&ledger);
+        }
     }
 
     // A joiner whose cohort already holds its universe needs room for its
