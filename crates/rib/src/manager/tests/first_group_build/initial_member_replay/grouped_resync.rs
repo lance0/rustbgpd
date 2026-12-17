@@ -719,6 +719,39 @@ fn a_forced_resync_reconcile_keeps_its_force_through_a_fallback() {
     );
 }
 
+#[test]
+fn exhausting_the_edit_page_of_a_flat_proof_counts_one_daemon_limit() {
+    use crate::manager::update_groups::admitted_recovery::Key;
+
+    let mut lagged = Lagged::new(4_096, 2, 0);
+    let peer = lagged.peer;
+    // Start from the exact flat capture a sparse table leaves. Over two
+    // pages of brand-new keys arrived while the member was dirty.
+    let ledger = &mut lagged.manager.pending_group_admitted;
+    assert!(ledger.remove(&peer));
+    ledger.begin_capture(peer).unwrap();
+    for &prefix in lagged.state.keys() {
+        ledger.push_capture(peer, Key::Unicast(prefix, 0)).unwrap();
+    }
+    ledger.seal_capture(peer).unwrap();
+    for i in 4_096..6_145 {
+        lagged.set(i, OTHER, Some(100));
+    }
+    lagged.tick();
+    assert!(lagged.reconciling());
+    // Allow the edit page already reserved, but no further growth.
+    let ledger = &mut lagged.manager.pending_group_admitted;
+    assert_eq!(ledger.initial_replay_sparse_len(peer), Some(0));
+    ledger.set_test_daemon_limit(ledger.bytes());
+    lagged.settle(|_, _| {});
+    lagged.assert_exact();
+    assert_eq!(lagged.units()[0], 1);
+    crate::manager::tests::assert_paced_fallbacks(
+        &lagged.manager.metrics,
+        &[("grouped_resync", "daemon_limit", 1.0)],
+    );
+}
+
 // A member that cannot reconcile takes the one-turn resync and counts why,
 // once, when the resync is built: a tick that finds its writer full builds
 // nothing and counts nothing. A table below the pacing threshold takes the

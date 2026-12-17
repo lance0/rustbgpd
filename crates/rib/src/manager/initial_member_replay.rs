@@ -432,7 +432,7 @@ impl RibManager {
         let shared = gid.and_then(|gid| self.replay_cohort(self.replay_cohort_key(peer, gid)?));
         let room = self
             .pending_group_admitted
-            .initial_replay_room(peer, rows, shared);
+            .initial_replay_room(peer, rows, shared, |p| self.is_initial_member_replay(p));
         (room != ReplayRoom::Never).then_some(room)
     }
 
@@ -1130,7 +1130,7 @@ impl RibManager {
             }
         }
         let gid = self.resync_reconcile_refusal(peer, false)?;
-        if !self.pending_group_admitted.begin_reconcile(peer) {
+        if !self.pending_group_admitted.begin_paged_reconcile(peer) {
             return Err(Some(PacedFallbackCause::MissingProof));
         }
         self.enroll_grouped_reconcile(peer, gid, 0);
@@ -1177,7 +1177,7 @@ impl RibManager {
         // Only the writer's actual admissions cover keys absent from BOTH
         // tables. Adopt them before leaving OLD, including pages already sent
         // by an earlier reconcile. From here to enrollment nothing can refuse.
-        if !self.pending_group_admitted.begin_reconcile(peer) {
+        if !self.pending_group_admitted.begin_paged_reconcile(peer) {
             return false;
         }
         if live {
