@@ -293,8 +293,11 @@ async fn a_vpn_eviction_then_refresh_while_dirty_through_the_actor_loop_settles_
         rx: waiter_rx,
         wire: Wire::default(),
     });
-    models[0].rows.insert(3, 300);
-    tx.send(vpn_update(P4, &[(3, 300)], &[])).await.unwrap();
+    // Change more rows than a stopped receiver can admit. A single
+    // relabel lets the release cursor finish without waiting for credit.
+    let relabeled: Vec<_> = (0..ROWS).map(|key| (key, 300)).collect();
+    models[0].rows.extend(relabeled.iter().copied());
+    tx.send(vpn_update(P4, &relabeled, &[])).await.unwrap();
     models[1].rows.remove(&5);
     tx.send(vpn_update(P6, &[], &[5])).await.unwrap();
     let mut reading = [true; 4];

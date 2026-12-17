@@ -1261,6 +1261,28 @@ async fn a_queue_exactly_at_the_row_cap_is_not_read_past() {
     assert_eq!(manager.rx.len(), 1, "the next message stays queued");
 }
 
+#[tokio::test(start_paused = true)]
+async fn an_owed_cut_does_not_spend_its_primary_turn_on_read_ahead() {
+    let (tx, mut manager, log) = fleet(2, 2);
+    manager.flush_poll_budget = Duration::ZERO;
+    tx.try_send(rows(source(0), 0, MEMBER_ROWS)).unwrap();
+    tx.try_send(rows(source(1), 1_000, MEMBER_ROWS)).unwrap();
+    tx.try_send(rows(OTHER, 0, 1)).unwrap();
+    manager.after_owed_cut().await;
+    assert!(manager.drain_ready_updates().await);
+    assert!(log.lock().unwrap().is_empty(), "inspection must yield");
+    assert!(matches!(
+        manager.owed_resume,
+        crate::manager::OwedResume::Ready
+    ));
+    assert!(manager.drain_ready_updates().await);
+    assert_eq!(manager.primary_backlog(), 2);
+    assert!(matches!(
+        manager.owed_resume,
+        crate::manager::OwedResume::Ingest(_)
+    ));
+}
+
 /// Rows are hashed only for a message that could pass, a read-ahead that
 /// hashed rows ends its poll even when nothing passes, and a burst of tables
 /// with no small UPDATE behind it is never hashed.

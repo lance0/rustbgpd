@@ -442,8 +442,57 @@ impl InitialTable {
     }
 }
 
-#[test]
-fn rearmed_collision_stage_keeps_the_private_cursor_open_until_its_live_replay_finishes() {
+// A held IPv4 read keeps service overdue, but a cut in another
+// family's drain must still offer ordinary unfenced reads a turn.
+async fn check_reads_after_owed_cut(manager: &mut RibManager, pending: Prefix) {
+    let (queries, rx) = mpsc::channel(4);
+    manager.query_rx = rx;
+    let (reply, mut lookup) = oneshot::channel();
+    manager.serve_general_query(RibUpdate::LookupBestPath {
+        prefix: pending,
+        reply,
+    });
+    let now = tokio::time::Instant::now();
+    manager.service_deadline = Some(now);
+    let timer = ExpiryTimer::GrStale;
+    for blocked in [false, true] {
+        if blocked {
+            manager.expiry_cutoffs.observe(timer, Some(now), now, 1);
+        }
+        let (reply, mut groups) = oneshot::channel();
+        queries
+            .try_send(RibUpdate::QueryPeerGroups { reply })
+            .unwrap();
+        assert!(!manager.offer_paced_service());
+        manager.after_owed_cut().await;
+        assert!(groups.try_recv().is_ok());
+    }
+    let (reply, mut mutation) = oneshot::channel();
+    queries
+        .try_send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
+            replacements: vec![],
+            reply,
+        })
+        .unwrap();
+    manager.after_owed_cut().await;
+    assert_eq!(manager.expiry_cutoffs.remaining(timer), 1);
+    assert!(matches!(
+        mutation.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    manager.expiry_cutoffs.clear(timer);
+    manager.after_owed_cut().await;
+    assert!(mutation.try_recv().is_ok());
+    assert!(matches!(
+        lookup.try_recv(),
+        Err(oneshot::error::TryRecvError::Empty)
+    ));
+    manager.service_deadline = None;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rearmed_collision_stage_keeps_the_private_cursor_open_until_its_live_replay_finishes() {
     let survivor = peer_v4(Ipv4Addr::new(203, 0, 113, 10));
     let new_waiter = peer_v4(Ipv4Addr::new(203, 0, 113, 11));
     let evpn_waiter = peer_v4(Ipv4Addr::new(203, 0, 113, 12));
@@ -489,6 +538,8 @@ fn rearmed_collision_stage_keeps_the_private_cursor_open_until_its_live_replay_f
     assert!(manager.selection_deferred(FAMILY));
     assert!(!manager.unicast_release_runnable());
     assert!(manager.unicast_release_in_progress(FAMILY.0));
+
+    check_reads_after_owed_cut(&mut manager, pending).await;
     let late_address = Ipv4Addr::new(192, 0, 2, 3);
     let mut late = private_receiver(&mut manager, late_address);
     manager.handle_update(update(vec![], vec![(processed, 0), (pending, 0)]));
