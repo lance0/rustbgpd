@@ -1573,6 +1573,9 @@ mod tests {
             .build()
             .unwrap();
 
+        // An unsubscribed sibling can register the WARN callsite first. Keep
+        // two dispatchers live so tracing consults both, not just that thread.
+        let _quiet = tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
         tracing::subscriber::with_default(subscriber, || {
             rt.block_on(async {
                 let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1608,14 +1611,13 @@ mod tests {
                 // second stays debug, then shutdown terminates the loop.
                 levels.lock().unwrap().clear();
                 let attempts2 = Arc::new(AtomicUsize::new(0));
-                let shutdown_tx2 = shutdown_tx.clone();
                 let stream2 = connect_with_reconnect_shutdown(
                     addr,
                     Duration::from_secs(2),
                     &mut shutdown_rx,
                     |_target| {
                         let attempts2 = Arc::clone(&attempts2);
-                        let shutdown_tx2 = shutdown_tx2.clone();
+                        let shutdown_tx2 = shutdown_tx.clone();
                         async move {
                             let n = attempts2.fetch_add(1, Ordering::SeqCst);
                             if n >= 1 {
