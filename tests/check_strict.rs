@@ -748,6 +748,65 @@ wQ==
 "#;
 
 #[test]
+fn check_tls_counts_a_non_root_trust_anchor_only_with_crls() {
+    // CHECK_CERT issued this intermediate and revoked it in the CRL.
+    const INTERMEDIATE: &str = r#"-----BEGIN CERTIFICATE-----
+MIIBgzCCASqgAwIBAgICIAAwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSY2hlY2st
+b25seS5pbnZhbGlkMCAXDTI2MTIxNzEyNDQzOFoYDzIxMjYxMTIzMTI0NDM4WjAS
+MRAwDgYDVQQDDAdDbGllbnRzMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEfqJq
+W5jG1HixIcGrI8f5cRkC75GhbGivl9cYCZROgePj4OhjxaAzQ2PsZqlMdCgxY0Wd
+yrHbSQvKttQkz9/C2aNjMGEwDwYDVR0TAQH/BAUwAwEB/zAOBgNVHQ8BAf8EBAMC
+AQYwHQYDVR0OBBYEFL1hknKlvlBj7UYG2moy9hJc6UpeMB8GA1UdIwQYMBaAFLPD
+kE4WBz/fK/t/7Nry31DQ49UxMAoGCCqGSM49BAMCA0cAMEQCIHiQofSvYUs81tBU
++a0GgBMjc2PIf7bvto143wgzhchLAiBkGvkLFDYDOVO/FzB/hsun4YZm+nHMJZIO
+RdhWCJN/Kg==
+-----END CERTIFICATE-----
+"#;
+    const CRL: &str = r#"-----BEGIN X509 CRL-----
+MIHOMHYCAQEwCgYIKoZIzj0EAwIwHTEbMBkGA1UEAwwSY2hlY2stb25seS5pbnZh
+bGlkFw0yNjEyMTcxMjQ0MzhaGA8yMTI2MTEyMzEyNDQzOFowFTATAgIgABcNMjYx
+MjE3MTI0NDM4WqAPMA0wCwYDVR0UBAQCAhAAMAoGCCqGSM49BAMCA0gAMEUCIQCn
+b/kxShwr9nWjzW3qFE1feCagaS1Taa63uMyHkTNcpAIgXKZp36RzdQnw2f8kOkuH
+psYbLSJ/qj+EzqwnI1ltaBs=
+-----END X509 CRL-----
+"#;
+    let dir = tempfile::tempdir().unwrap();
+    let cert = dir.path().join("server.pem");
+    let key = dir.path().join("server.key");
+    let ca = dir.path().join("client-ca.pem");
+    let crl = dir.path().join("client.crl");
+    std::fs::write(&cert, CHECK_CERT).unwrap();
+    std::fs::write(&key, CHECK_KEY).unwrap();
+    write_private(&key);
+    std::fs::write(&crl, CRL).unwrap();
+    let base = format!(
+        "{CLEAN}\n[global.telemetry.grpc_tcp]\naddress = \"127.0.0.1:50051\"\n\
+         tls_cert_file = {cert:?}\ntls_key_file = {key:?}\ntls_client_ca_file = {ca:?}\n"
+    );
+    let checked = format!("{base}tls_client_crl_file = {crl:?}\n");
+    for (extra, config, warns) in [
+        ("", &checked, false),
+        (INTERMEDIATE, &base, false),
+        (INTERMEDIATE, &checked, true),
+    ] {
+        std::fs::write(&ca, format!("{CHECK_CERT}{extra}")).unwrap();
+        for args in [&["--check"][..], &["--check", "--strict"][..]] {
+            let (code, stdout, stderr) = run(config, args);
+            let expected = i32::from(warns && args.contains(&"--strict"));
+            assert_eq!(code, Some(expected), "{args:?}: {stdout}\n{stderr}");
+            if warns {
+                assert!(stdout.contains("config VALID, 1 WARNING"), "{stdout}");
+                assert!(stderr.contains("certificate 2 (serial 20:00)"), "{stderr}");
+                assert!(stderr.contains("trust anchor"), "{stderr}");
+            } else {
+                assert!(stdout.contains("config OK"), "{stdout}");
+                assert!(stderr.is_empty(), "{stderr}");
+            }
+        }
+    }
+}
+
+#[test]
 fn check_tls_expiry_warnings_are_opt_in_and_strict_sensitive() {
     for (cert, window, expected_warning) in [
         (CHECK_CERT, Some(1), false),
