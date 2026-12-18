@@ -1,4 +1,5 @@
 use crate::PeerId;
+use crate::adj_rib_out::is_unicast_host;
 use crate::fast_hash::FastSet;
 
 use super::{
@@ -25,6 +26,39 @@ pub(super) fn decrement_refused_count(count: &mut usize, gid: usize, peer: PeerI
             counter = "visible_rejections",
             "refused-view count underflow; clamped at zero"
         );
+    }
+}
+
+/// One selection activation only. Every receiver except the winner's
+/// source sees the same uncontrolled slot. Only sources in the group
+/// need a correction, so storage is bounded by membership, not routes.
+#[derive(Default)]
+pub(super) struct HoldHosts {
+    winners: [i64; 2],
+    own: crate::fast_hash::AddrMap<PeerId, [i64; 2]>,
+}
+
+impl HoldHosts {
+    fn collect(manager: &RibManager, group: &GroupRibOut) -> Self {
+        let mut hosts = Self::default();
+        for row in group.table.iter() {
+            manager.replacement_checkpoint_at("grouped_advertised_input", false);
+            if !is_unicast_host(&row.prefix) {
+                continue;
+            }
+            let slot = GroupRibOut::count_slot(&row.prefix);
+            let winner = !crate::manager::distribution::otc_egress_blocked(row, group.local_role);
+            hosts.winners[slot] += i64::from(winner);
+            if group.members.contains(&row.peer) {
+                let substitute = group.per_client_best
+                    && group
+                        .adv_entry_post_backstop_for(row.peer, &row.prefix, row.path_id, None)
+                        .is_some();
+                hosts.own.entry(row.peer).or_default()[slot] +=
+                    i64::from(substitute) - i64::from(winner);
+            }
+        }
+        hosts
     }
 }
 
@@ -758,6 +792,86 @@ impl RibManager {
         self.bump_export_counters(peer, &rows);
         crate::manager::retire_vec(&mut rows, &mut || self.replacement_checkpoint(false));
         self.replacement_checkpoint(true);
+    }
+
+    /// After a failed proof, count hosts from one group pass plus only
+    /// the member's control postings, refusals and limited prefix sets.
+    /// The grouped unicast slot has path ID zero (no Add-Path send).
+    pub(super) fn refused_group_hosts(
+        &self,
+        peer: PeerId,
+        summaries: &mut FastMap<usize, HoldHosts>,
+    ) -> Option<[usize; 2]> {
+        let gid = self.grouped_member_of(peer)?;
+        let group = self.group_ribs.get(&gid)?;
+        let control = self.rs_control_context(peer);
+        if control.is_some() && group.rs_members.get(&peer).copied() != control {
+            // Without a matching index the posting lists aren't proof.
+            let mut counts = [0; 2];
+            for row in self.grouped_advertised_routes_iter(peer)? {
+                if is_unicast_host(&row.prefix) {
+                    counts[GroupRibOut::count_slot(&row.prefix)] += 1;
+                }
+            }
+            return Some(counts);
+        }
+        let limits = self.outbound_prefix_limits.get(&peer);
+        let limited = [Afi::Ipv4, Afi::Ipv6].map(|afi| {
+            limits
+                .and_then(|limits| limits.family(afi))
+                .is_some_and(|family| family.limit.is_some())
+        });
+        let rejected = self.peer_unexportable.get(&peer);
+        let checkpoint = || self.replacement_checkpoint_at("hold_host_overlay", false);
+        let mut counts = [0_i64; 2];
+        if let Some(limits) = limits {
+            for prefix in limits.grouped_prefixes() {
+                checkpoint();
+                let slot = GroupRibOut::count_slot(&prefix);
+                if limited[slot]
+                    && is_unicast_host(&prefix)
+                    && !rejected
+                        .is_some_and(|keys| keys.contains(&ExactExportKey::Unicast(prefix, 0)))
+                    && group
+                        .adv_entry_post_backstop_for(peer, &prefix, 0, control)
+                        .is_some()
+                {
+                    counts[slot] += 1;
+                }
+            }
+        }
+        if (0..2).any(|i| !limited[i] && group.family_totals[i] != 0) {
+            let shared = summaries
+                .entry(gid)
+                .or_insert_with(|| HoldHosts::collect(self, group));
+            let own = shared.own.get(&peer).copied().unwrap_or_default();
+            for slot in 0..2 {
+                if !limited[slot] {
+                    counts[slot] = shared.winners[slot] + own[slot];
+                }
+            }
+            if let Some(rs) = control {
+                group.visit_rs_member_keys(rs, checkpoint, |key| {
+                    let slot = GroupRibOut::count_slot(&key.0);
+                    if !limited[slot] && is_unicast_host(&key.0) {
+                        counts[slot] += group.rs_slot_adjust(peer, rs, key);
+                    }
+                });
+            }
+            for key in rejected.into_iter().flatten() {
+                checkpoint();
+                if let ExactExportKey::Unicast(prefix, path) = key
+                    && !limited[GroupRibOut::count_slot(prefix)]
+                    && is_unicast_host(prefix)
+                    && group
+                        .adv_entry_post_backstop_for(peer, prefix, *path, control)
+                        .is_some()
+                {
+                    counts[GroupRibOut::count_slot(prefix)] -= 1;
+                }
+            }
+        }
+        Some(counts.map(|n| usize::try_from(n).unwrap_or(usize::MAX)))
     }
 
     /// Borrowed synthesized advertised-route view for a grouped peer
