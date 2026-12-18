@@ -16,7 +16,7 @@ use crate::proto;
 use crate::route_distinguisher::{format_rd, parse_family_rd, parse_rd};
 use rustbgpd_rib::manager::ROUTE_QUERY_MAX_PAGE_SIZE;
 use rustbgpd_rib::update::{
-    family_route_query_filter, ordered_route_query_filter, prefix_route_query_filter,
+    family_route_query_filter, ordered_route_query_filter, prefix_route_query_filter_with_total,
 };
 use rustbgpd_rib::{
     BgpLsFamily, BgpLsRibRoute, EvpnRibRoute, EvpnRouteQueryKey, ExplainAdvertisedRoute,
@@ -1114,6 +1114,18 @@ impl RouteFilters {
             && self.origin_asn == 0
             && self.communities.is_empty()
             && !self.large_community_filter_active
+            && self.rpki_validation.is_none()
+            && self.aspa_validation.is_none()
+            && self.as_path_contains.is_none()
+    }
+
+    fn is_exact_prefix_only(&self) -> bool {
+        self.prefix.is_some()
+            && !self.longer
+            && self.origin_asn == 0
+            && self.communities.is_empty()
+            && !self.large_community_filter_active
+            && self.large_communities.is_empty()
             && self.rpki_validation.is_none()
             && self.aspa_validation.is_none()
             && self.as_path_contains.is_none()
@@ -2546,6 +2558,17 @@ fn build_route_query_filter(
         return Some(ordered_route_query_filter(Some(family), known_total));
     }
     let prefix = filters.prefix.filter(|_| !filters.longer);
+    let prefix_only = filters.is_exact_prefix_only()
+        && match afi_safi {
+            0 => true,
+            x if x == proto::AddressFamily::Ipv4Unicast as i32 => {
+                matches!(prefix, Some(Prefix::V4(_)))
+            }
+            x if x == proto::AddressFamily::Ipv6Unicast as i32 => {
+                matches!(prefix, Some(Prefix::V6(_)))
+            }
+            _ => false,
+        };
     // The family whose `releasing` flag the reply shows, as
     // `query_routes_page` masks it.
     let family = if afi_safi == proto::AddressFamily::Ipv4Unicast as i32 {
@@ -2561,7 +2584,9 @@ fn build_route_query_filter(
     let matches =
         move |route: &Route| route_matches_family(route, afi_safi) && filters.matches(route);
     Some(match (prefix, family) {
-        (Some(prefix), _) => prefix_route_query_filter(prefix, matches),
+        (Some(prefix), _) => {
+            prefix_route_query_filter_with_total(prefix, matches, known_total, prefix_only)
+        }
         (None, Some(family)) => family_route_query_filter(family, matches),
         (None, None) => Box::new(matches),
     })

@@ -2353,9 +2353,16 @@ pub type RouteQueryFilter = Box<dyn Fn(&Route) -> bool + Send + Sync>;
 type OrderedRouteQuery = (Option<Afi>, Option<u64>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixRouteQuery {
+    pub(crate) prefix: Prefix,
+    pub(crate) known_total: Option<u64>,
+    pub(crate) filter_is_prefix_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RouteQueryPlan {
     Ordered(OrderedRouteQuery),
-    Prefix(Prefix),
+    Prefix(PrefixRouteQuery),
     /// An opaque filter that matches only this unicast family.
     Family(Afi),
 }
@@ -2409,9 +2416,26 @@ pub fn prefix_route_query_filter(
     prefix: Prefix,
     filter: impl Fn(&Route) -> bool + Send + Sync + 'static,
 ) -> RouteQueryFilter {
+    prefix_route_query_filter_with_total(prefix, filter, None, false)
+}
+
+/// Build an exact-prefix filter that carries a continuation page's known total
+/// and whether the predicate is only the prefix equality.
+#[doc(hidden)]
+#[must_use = "the filter must be passed to a paged route query"]
+pub fn prefix_route_query_filter_with_total(
+    prefix: Prefix,
+    filter: impl Fn(&Route) -> bool + Send + Sync + 'static,
+    known_total: Option<u64>,
+    filter_is_prefix_only: bool,
+) -> RouteQueryFilter {
     registered_route_query_filter(
         move |route| route.prefix == prefix && filter(route),
-        RouteQueryPlan::Prefix(prefix),
+        RouteQueryPlan::Prefix(PrefixRouteQuery {
+            prefix,
+            known_total,
+            filter_is_prefix_only,
+        }),
     )
 }
 
@@ -2472,8 +2496,12 @@ pub(crate) fn ordered_route_query(filter: &RouteQueryFilter) -> Option<OrderedRo
 }
 
 pub(crate) fn prefix_route_query(filter: &RouteQueryFilter) -> Option<Prefix> {
+    prefix_route_query_plan(filter).map(|query| query.prefix)
+}
+
+pub(crate) fn prefix_route_query_plan(filter: &RouteQueryFilter) -> Option<PrefixRouteQuery> {
     match route_query_plan(filter)? {
-        RouteQueryPlan::Prefix(prefix) => Some(prefix),
+        RouteQueryPlan::Prefix(query) => Some(query),
         RouteQueryPlan::Ordered(_) | RouteQueryPlan::Family(_) => None,
     }
 }
@@ -2483,8 +2511,14 @@ pub(crate) fn prefix_route_query(filter: &RouteQueryFilter) -> Option<Prefix> {
 pub(crate) fn route_query_family(filter: &RouteQueryFilter) -> Option<Afi> {
     match route_query_plan(filter)? {
         RouteQueryPlan::Ordered((family, _)) => family,
-        RouteQueryPlan::Prefix(Prefix::V4(_)) => Some(Afi::Ipv4),
-        RouteQueryPlan::Prefix(Prefix::V6(_)) => Some(Afi::Ipv6),
+        RouteQueryPlan::Prefix(PrefixRouteQuery {
+            prefix: Prefix::V4(_),
+            ..
+        }) => Some(Afi::Ipv4),
+        RouteQueryPlan::Prefix(PrefixRouteQuery {
+            prefix: Prefix::V6(_),
+            ..
+        }) => Some(Afi::Ipv6),
         RouteQueryPlan::Family(family) => Some(family),
     }
 }
