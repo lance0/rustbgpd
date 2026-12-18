@@ -1055,8 +1055,9 @@ pub struct PeerManager {
     /// `Some` while a resolved policy snapshot's walk owns the actor (set and
     /// cleared by `apply_resolved_policy_snapshot_with_prestage_reads`).
     /// While it is, the walk serves BFD, link and session events at its
-    /// seams ([`Self::serve_owned_walk_events`]) and its waits serve link
-    /// changes; a notification that would retire a dynamic peer is held.
+    /// seams ([`Self::serve_owned_walk_events`]); a notification that would
+    /// retire a dynamic peer is held. Link changes are served by every
+    /// readiness wait, walk or not.
     owned_walk: Option<OwnedWalkEvents>,
     /// Notifications a nested drain left for the outermost handler because
     /// they belong to a different peer, with the peer their session resolved
@@ -1719,10 +1720,11 @@ impl PeerManager {
         F: Future,
     {
         tokio::pin!(future);
-        // A policy walk's waits can be long (one RIB unit, or the cohort's
-        // whole clean transition): fast external failover does not wait
-        // behind them. Both arms are non-blocking, as in the budget variant.
-        let serve_links = self.owned_walk.is_some();
+        // An owned step's waits can be long (a policy walk's RIB unit or
+        // clean transition, a dataset reload's export re-evaluation, a full
+        // RIB queue): fast external failover does not wait behind them. Both
+        // link arms are non-blocking and change no peer, as in the budget
+        // variant.
         loop {
             tokio::select! {
                 biased;
@@ -1751,7 +1753,7 @@ impl PeerManager {
                         None => self.operator_rx = None,
                     }
                 }
-                changed = Self::receive_link_change(&mut self.link_check.changes), if serve_links => {
+                changed = Self::receive_link_change(&mut self.link_check.changes) => {
                     if changed {
                         self.handle_links_changed();
                     }
@@ -1761,7 +1763,7 @@ impl PeerManager {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending::<()>().await,
                     }
-                }, if serve_links => self.retry_link_checks(),
+                } => self.retry_link_checks(),
             }
         }
     }
