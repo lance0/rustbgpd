@@ -1875,8 +1875,10 @@ impl RibManager {
     }
 
     /// A resync committed (or found nothing to send) for `peer`: it covered
-    /// every family it enumerated. A selection hold hides rows, and an
-    /// open producer can still append more; both retain the debt.
+    /// every family it enumerated. A selection hold can hide rows, and an
+    /// open producer can still append more. `FlowSpec` always diffs against
+    /// every admitted rule, even during a hold. Discard its old position
+    /// (possibly evicted); release enrolls a fresh walk of all winners.
     pub(super) fn owing_resync_covered(&mut self, peer: PeerId) {
         self.settle_limit_inventory(peer, None);
         let Some(mut owing) = self.take_owing(peer) else {
@@ -1884,9 +1886,11 @@ impl RibManager {
         };
         let cursors = OwedFamily::CURSORS.map(|family| owing.is_whole(family));
         for family in OwedFamily::ALL {
-            if !family.afi_safis().iter().any(|&afi_safi| {
-                self.selection_deferred(afi_safi) || self.owed_release_open(afi_safi)
-            }) {
+            if family.is_flowspec()
+                || !family.afi_safis().iter().any(|&afi_safi| {
+                    self.selection_deferred(afi_safi) || self.owed_release_open(afi_safi)
+                })
+            {
                 owing.clear_family(family);
             } else if let Some(index) = family.cursor_index() {
                 // The resync restaged the table under what the receiver
@@ -3093,11 +3097,10 @@ impl RibManager {
             .any(|&pair| self.selection_deferred(pair))
     }
 
-    /// Paced unicast waits for the producer. A cap eviction also needs the
-    /// selection of every sendable cursor family that a group member can
-    /// hold privately to be open. Unicast and VPN are not among them: a
-    /// unit inside their hold stays dirty for the held family by the
-    /// selection-partial rule.
+    /// Paced unicast waits for the producer. An eviction waits for EVPN
+    /// and labeled selection because a held resync skips those tables.
+    /// Unicast and VPN stay dirty by the selection-partial rule. `FlowSpec`
+    /// still sends local rules and withdrawals during its hold.
     pub(super) fn resync_unit_held(&self, peer: PeerId) -> bool {
         if self.release_resync_waits(peer) {
             return true;
@@ -3105,6 +3108,7 @@ impl RibManager {
         self.owed_row_evicted.contains(&peer)
             && OwedFamily::GROUPED_CURSORS
                 .into_iter()
+                .filter(|family| !family.is_flowspec())
                 .flat_map(OwedFamily::afi_safis)
                 .any(|pair| {
                     self.selection_deferred(*pair)

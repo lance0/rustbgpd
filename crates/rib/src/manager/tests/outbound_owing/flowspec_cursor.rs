@@ -278,6 +278,26 @@ fn assert_settled(manager: &RibManager, receiver: &Receiver, expected: &Table, c
         manager.owing(receiver.peer).is_none(),
         "{case}: no owed state left"
     );
+    assert!(
+        manager
+            .owed_flowspec_rows
+            .iter()
+            .all(|rows| rows.len() == 0)
+    );
+}
+
+#[test]
+fn empty_flowspec_release_settles_the_marker_without_a_row() {
+    for family in FAMILIES {
+        let mut manager = cursor_manager(8);
+        let mut receiver = connect(&mut manager, 1, family);
+        // Release enrolls receivers before it knows whether there are any keys.
+        manager.owe_whole_family(receiver.peer, OwedFamily::of(family).unwrap());
+        manager.owe_eor(receiver.peer, family);
+        drain(&mut manager, &mut receiver);
+        assert_settled(&manager, &receiver, &Table::new(), "empty release");
+        assert_eq!(receiver.wire.envelopes_with_rows, 0);
+    }
 }
 
 fn key_index(all_rules: &[FlowSpecRoute]) -> HashMap<FlowSpecKey, u32> {
@@ -506,6 +526,12 @@ fn flowspec_flap_mid_walk_drops_the_cursor() {
             session_id: 0,
         });
         assert!(!manager.owes(peer, family), "{family:?}: debt dropped");
+        assert!(
+            manager
+                .owed_flowspec_rows
+                .iter()
+                .all(|rows| rows.len() == 0)
+        );
         assert!(manager.owing(peer).is_none(), "{family:?}");
         let mut rx = super::up_session(&mut manager, peer, 1, vec![family], 4096);
         let mut wire = Wire::new(family);
@@ -564,6 +590,149 @@ fn flowspec_dirty_receiver_mid_walk_is_resynced() {
     }
 }
 
+#[test]
+fn flowspec_reload_mid_walk_withdraws_only_delivered_rules() {
+    use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
+
+    for family in FAMILIES {
+        let (mut manager, mut receiver) = start_owed(family, 40, 8);
+        tick(&mut manager, &mut receiver);
+        assert_eq!(receiver.wire.table.len(), 8);
+        let (reply, mut result) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            peer: receiver.peer,
+            expected_registration: None,
+            export_policy: Some(PolicyChain::new(vec![Policy {
+                entries: vec![],
+                default_action: PolicyAction::Deny,
+            }])),
+            reply,
+        });
+        result.try_recv().unwrap().unwrap();
+        drain(&mut manager, &mut receiver);
+        assert_eq!(receiver.wire.announced.len(), 8);
+        assert_eq!(receiver.wire.withdrawn.len(), 8);
+        assert!(receiver.wire.table.is_empty());
+        assert_eq!(receiver.wire.markers, 1);
+        assert_eq!(receiver.wire.rows_after_marker, 0);
+        assert!(manager.owing(receiver.peer).is_none());
+        assert!(
+            manager
+                .owed_flowspec_rows
+                .iter()
+                .all(|rows| rows.len() == 0)
+        );
+    }
+}
+
+fn inject(manager: &mut RibManager, family: (Afi, Safi), index: u32) -> FlowSpecKey {
+    let mut route = rule(family, index, 0);
+    route.peer = PeerId::LOCAL;
+    route.origin_type = crate::RouteOrigin::Local;
+    let key = route.selection_key();
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::InjectFlowSpec { route, reply });
+    result.try_recv().unwrap().unwrap();
+    key
+}
+
+fn revoke(manager: &mut RibManager, key: FlowSpecKey) {
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::WithdrawFlowSpec {
+        key,
+        allow_missing: false,
+        owner: String::new(),
+        override_owner: false,
+        reply,
+    });
+    result.try_recv().unwrap().unwrap();
+}
+
+/// A stalled reader loses its cursor while a GR waiter holds selection.
+/// Recovery must retract its local rules now, not at the waiter's deadline.
+#[test]
+fn flowspec_cap_eviction_mid_walk_recovers_revocations_inside_the_hold() {
+    check_held_eviction((Afi::Ipv4, Safi::FlowSpec), false);
+    check_held_eviction((Afi::Ipv6, Safi::FlowSpecVpn), true);
+}
+
+fn check_held_eviction(family: (Afi, Safi), grouped: bool) {
+    let mut manager = deferral_manager(vec![family], CHUNK_ROWS);
+    manager.test_force_ungrouped = !grouped;
+    manager.flush_poll_budget = Duration::ZERO;
+    register_test_peer(&mut manager, peer_v4(SRC), 0);
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 60, 1));
+    let mut rx = up(&mut manager, peer, vec![V4, family]);
+    send_all(&mut rx);
+    assert_eq!(manager.grouped_member_of(peer).is_some(), grouped);
+    let mut receiver = Receiver {
+        peer,
+        rx,
+        wire: Wire::new(family),
+    };
+    let mut waiter = connect_families(
+        &mut manager,
+        Ipv4Addr::new(192, 0, 2, 83),
+        vec![family],
+        true,
+    );
+    manager.owe_eor(peer, family);
+    let credit = manager.outbound_credit_handle(peer);
+    let partial = OutboundCharge::new(&credit, CHUNK_ROWS - 8);
+    let hold = OutboundCharge::new(&credit, 8);
+    let keys: Vec<_> = (0..9)
+        .map(|index| {
+            let key = inject(&mut manager, family, index);
+            send_all(&mut waiter);
+            key
+        })
+        .collect();
+    drop(hold);
+    tick(&mut manager, &mut receiver);
+    assert_eq!(receiver.wire.table.len(), 8);
+    assert!(manager.owes(peer, family));
+
+    let hold = OutboundCharge::new(&credit, 8);
+    for key in keys {
+        revoke(&mut manager, key);
+        send_all(&mut waiter);
+    }
+    // Rotate fresh keys through a one-rule table past the stalled reader.
+    for index in 9..4300 {
+        let key = inject(&mut manager, family, index);
+        revoke(&mut manager, key);
+        send_all(&mut waiter);
+        if manager.owed_row_evicted.contains(&peer) {
+            break;
+        }
+    }
+    assert!(manager.owed_row_evicted.contains(&peer));
+    assert_paced_fallbacks(&manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
+    let remote = rule(family, 5000, 0);
+    let expected = table(family, &[(5000, 0)]);
+    send(&mut manager, vec![remote], vec![]);
+    assert!(receiver.rx.is_empty());
+    drop((partial, hold));
+    tick(&mut manager, &mut receiver);
+    assert!(manager.selection_deferred(family));
+    assert_eq!(receiver.wire.withdrawn.len(), 8, "revoke before release");
+    assert!(receiver.wire.table.is_empty(), "received rule still held");
+    assert_eq!(receiver.wire.markers, 0);
+    assert!(!manager.owes(peer, family), "no dead cursor after resync");
+    manager.expire_selection_deferral();
+    drain(&mut manager, &mut receiver);
+    assert_eq!(receiver.wire.table, expected);
+    assert_eq!(receiver.wire.markers, 1);
+    assert_eq!(receiver.wire.rows_after_marker, 0);
+    assert!(!manager.owed_row_evicted.contains(&peer));
+    assert!(
+        manager
+            .owed_flowspec_rows
+            .iter()
+            .all(|rows| rows.len() == 0)
+    );
+}
+
 /// A ROUTE-REFRESH mid-walk absorbs the rest of the walk into its own
 /// operation: the owed rules, then the End-of-RIB that waited for them,
 /// then the answer behind its `BoRR`. The cursor is gone afterwards.
@@ -620,28 +789,34 @@ fn flowspec_refresh_mid_walk_absorbs_the_rest_of_the_walk() {
 }
 
 #[test]
-fn weighted_cursor_stops_at_the_last_affordable_rule() {
+fn weighted_cursor_finishes_the_rule_that_reaches_or_crosses_credit() {
     for safi in [Safi::FlowSpec, Safi::FlowSpecVpn] {
-        let family = (Afi::Ipv4, safi);
-        let mut manager = cursor_manager(12);
-        let mut receiver = connect(&mut manager, 1, family);
-        let credit = manager.outbound_credit_handle(receiver.peer);
-        let hold = OutboundCharge::new(&credit, 12);
-        let rules: Vec<_> = (0..5).map(|i| super::credit_rule(safi, i, 32)).collect();
-        let expected: Table = rules
-            .iter()
-            .map(|r| (r.selection_key(), r.attributes.clone()))
-            .collect();
-        send(&mut manager, rules, vec![]);
-        drop(hold);
-        for count in [2, 2, 1] {
-            manager.resync_dirty_peers_bounded();
-            assert_eq!(credit.units(), 6 * count);
-            assert_eq!(credit.rows(), count);
-            receiver.write();
+        // Six units per rule: exact fit, partial remainder, oversized first rule.
+        for limit in [12, 11, 5] {
+            let family = (Afi::Ipv4, safi);
+            let mut manager = cursor_manager(limit);
+            let mut receiver = connect(&mut manager, 1, family);
+            let credit = manager.outbound_credit_handle(receiver.peer);
+            let hold = OutboundCharge::new(&credit, limit);
+            let rules: Vec<_> = (0..5).map(|i| super::credit_rule(safi, i, 32)).collect();
+            let expected: Table = rules
+                .iter()
+                .map(|r| (r.selection_key(), r.attributes.clone()))
+                .collect();
+            send(&mut manager, rules, vec![]);
+            drop(hold);
+            let mut remaining = expected.len();
+            while remaining != 0 {
+                let count = remaining.min(limit.div_ceil(6));
+                manager.resync_dirty_peers_bounded();
+                assert_eq!(credit.units(), 6 * count);
+                assert_eq!(credit.rows(), count);
+                receiver.write();
+                remaining -= count;
+            }
+            assert_eq!(receiver.wire.table, expected);
+            assert_eq!(receiver.wire.announced.len(), 5);
+            assert!(manager.owing(receiver.peer).is_none());
         }
-        assert_eq!(receiver.wire.table, expected);
-        assert_eq!(receiver.wire.announced.len(), 5);
-        assert!(manager.owing(receiver.peer).is_none());
     }
 }

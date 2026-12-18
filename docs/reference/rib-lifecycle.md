@@ -780,13 +780,15 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
 - An ungrouped receiver is marked dirty in the pass, with no table walk
   (`a_stalled_vpn_receiver_is_evicted_in_the_pass_and_rebuilt_one_a_tick`
   in [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs)).
-- A group member evicted from an EVPN or labeled cursor waits clean; the
-  resync tick makes it dirty and captures what its group sent it, for one
+- A group member evicted from an EVPN, labeled or FlowSpec cursor waits
+  clean. The resync tick marks it dirty and captures what its group sent it, for one
   such receiver per tick and never in the pass
   (`a_labeled_eviction_of_group_members_walks_no_group_table_in_its_turn`
   in [`tests/owed_labeled_cursor.rs`](../../crates/rib/src/manager/tests/owed_labeled_cursor.rs)).
 - Neither is rebuilt inside a selection hold of an EVPN or labeled family
-  it is sent; its resync follows the release.
+  it is sent; its resync follows the release. A FlowSpec hold alone does
+  not delay recovery: local rules and withdrawals go out during the hold.
+  Received rules wait for release, then drain from a fresh inventory.
 
 Owed rows that cannot drain for a reason other than credit or channel
 space (a missing encoder, EVPN recovery, a selection gate) are dropped,
