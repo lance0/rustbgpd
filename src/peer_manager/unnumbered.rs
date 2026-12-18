@@ -290,6 +290,33 @@ pub(super) struct GtsmCompletion {
     outcome: LearnedGtsmOutcome,
 }
 
+/// Ensures an off-actor listener GTSM task settles its slot into the normal
+/// retry path (`Unconfirmed`) if the inner future panics instead of leaving
+/// the slot stuck in `gtsm_in_flight`.
+struct GtsmCompletionGuard {
+    tx: Option<tokio::sync::mpsc::UnboundedSender<GtsmCompletion>>,
+    request: Option<ListenerGtsmRequest>,
+}
+
+impl GtsmCompletionGuard {
+    fn complete(&mut self, outcome: LearnedGtsmOutcome) {
+        if let (Some(tx), Some(request)) = (self.tx.take(), self.request.take()) {
+            let _ = tx.send(GtsmCompletion { request, outcome });
+        }
+    }
+}
+
+impl Drop for GtsmCompletionGuard {
+    fn drop(&mut self) {
+        if let (Some(tx), Some(request)) = (self.tx.take(), self.request.take()) {
+            let _ = tx.send(GtsmCompletion {
+                request,
+                outcome: LearnedGtsmOutcome::Unconfirmed,
+            });
+        }
+    }
+}
+
 enum GtsmDispatch {
     Completed(LearnedGtsmOutcome),
     Deferred,
@@ -1963,7 +1990,9 @@ impl PeerManager {
             return Ok(());
         }
         let Some(endpoint) = desired else {
-            self.clear_unbound_gtsm_selector(name);
+            if !self.port_wants_gtsm(name) {
+                self.clear_unbound_gtsm_selector(name);
+            }
             // A refusal with no binding behind it, such as an inbound
             // connection from a router that sends no RAs, stands while its
             // conflict does: a recheck or configuration change re-reads it.
@@ -2645,8 +2674,12 @@ impl PeerManager {
             std::task::Poll::Pending => {
                 let tx = self.unnumbered_runtime.gtsm_completions_tx.clone();
                 let handle = tokio::spawn(async move {
+                    let mut guard = GtsmCompletionGuard {
+                        tx: Some(tx),
+                        request: Some(request),
+                    };
                     let outcome = future.await;
-                    let _ = tx.send(GtsmCompletion { request, outcome });
+                    guard.complete(outcome);
                 });
                 self.unnumbered_runtime.gtsm_in_flight.insert(slot, handle);
                 GtsmDispatch::Deferred

@@ -8441,6 +8441,43 @@ async fn steady_state_listener_gtsm_update_completes_under_full_accept_and_forwa
     listener_task.abort();
 }
 
+fn observed_listener_gtsm_update(
+    control: rustbgpd_transport::TcpAoListenerHandle,
+) -> (
+    LearnedGtsmUpdate,
+    mpsc::UnboundedReceiver<ListenerGtsmRequest>,
+    mpsc::UnboundedReceiver<(ListenerGtsmRequest, LearnedGtsmOutcome)>,
+) {
+    let (dispatched_tx, dispatched_rx) = mpsc::unbounded_channel();
+    let (completed_tx, completed_rx) = mpsc::unbounded_channel();
+    let update: LearnedGtsmUpdate = Arc::new(move |request| {
+        let control = control.clone();
+        let dispatched_tx = dispatched_tx.clone();
+        let completed_tx = completed_tx.clone();
+        Box::pin(async move {
+            use rustbgpd_transport::listener::ReloadDispatch;
+            let _ = dispatched_tx.send(request.clone());
+            let dispatch = match request.clone() {
+                ListenerGtsmRequest::Selector {
+                    interface,
+                    selector,
+                } => control.set_learned_ttl_security(interface, selector).await,
+                ListenerGtsmRequest::RaiseOutboundV6 => control.raise_gtsm_outbound_v6().await,
+            };
+            let outcome = match dispatch {
+                ReloadDispatch::Replied(Ok(())) => LearnedGtsmOutcome::Applied,
+                ReloadDispatch::Replied(Err(error)) | ReloadDispatch::NotAccepted(error) => {
+                    LearnedGtsmOutcome::Failed(error.to_string())
+                }
+                ReloadDispatch::AcknowledgementLost => LearnedGtsmOutcome::Unconfirmed,
+            };
+            let _ = completed_tx.send((request, outcome.clone()));
+            outcome
+        })
+    });
+    (update, dispatched_rx, completed_rx)
+}
+
 /// Deterministic bare-wait proof: while a listener GTSM update has not replied
 /// yet (unstarted `BgpListener`), `set_learned_gtsm`, `raise_gtsm_outbound_v6`,
 /// and `remove_stale_gtsm_selectors` must defer off-actor without blocking
@@ -8458,9 +8495,10 @@ async fn gtsm_listener_update_does_not_starve_readiness() {
     .expect("bind loopback IPv6 listener");
     let control = listener.tcp_ao_rotation_handle();
     let _hold_listener = listener;
+    let (update, mut dispatched_rx, _completed_rx) = observed_listener_gtsm_update(control);
 
     let mut f = gtsm_actor_fixture();
-    f.mgr = f.mgr.with_listener_gtsm(Some(control));
+    f.mgr = f.mgr.with_gtsm_update(update);
     let mgr_task = tokio::spawn(f.mgr.run());
 
     (f.send_event)(DiscoveryEvent::BindingChanged {
@@ -8468,9 +8506,20 @@ async fn gtsm_listener_update_does_not_starve_readiness() {
         previous: None,
         current: Some(endpoint(2, 7)),
     });
-    for _ in 0..8 {
-        tokio::task::yield_now().await;
-    }
+    let dispatched = tokio::time::timeout(Duration::from_secs(2), dispatched_rx.recv())
+        .await
+        .expect("selector update dispatched")
+        .expect("dispatch channel open");
+    assert!(
+        matches!(
+            dispatched,
+            ListenerGtsmRequest::Selector {
+                selector: Some(_),
+                ..
+            }
+        ),
+        "expected selector install dispatch, got {dispatched:?}"
+    );
 
     let (ready_reply_tx, ready_reply_rx) = oneshot::channel();
     f.readiness_tx
@@ -8595,9 +8644,10 @@ async fn startup_ra_for_gtsm_neighbor_does_not_deadlock_add_configured_peers_bef
     .await
     .expect("bind loopback IPv6 listener");
     let control = listener.tcp_ao_rotation_handle();
+    let (update, mut dispatched_rx, mut completed_rx) = observed_listener_gtsm_update(control);
 
     let mut f = gtsm_actor_fixture();
-    f.mgr = f.mgr.with_listener_gtsm(Some(control));
+    f.mgr = f.mgr.with_gtsm_update(update);
     let mut rib_rx = f.rib_rx;
     let rib_task = tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
@@ -8614,13 +8664,25 @@ async fn startup_ra_for_gtsm_neighbor_does_not_deadlock_add_configured_peers_bef
     });
 
     let mgr_task = tokio::spawn(f.mgr.run());
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    let dispatched = tokio::time::timeout(Duration::from_secs(2), dispatched_rx.recv())
+        .await
+        .expect("selector update dispatched before AddConfiguredPeers")
+        .expect("dispatch channel open");
+    assert!(
+        matches!(
+            dispatched,
+            ListenerGtsmRequest::Selector {
+                selector: Some(_),
+                ..
+            }
+        ),
+        "expected selector install dispatch, got {dispatched:?}"
+    );
 
+    let static_peer = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
     let (reply_tx, reply_rx) = oneshot::channel();
     f.tx.send(PeerManagerCommand::AddConfiguredPeers {
-        configs: Vec::new(),
+        configs: vec![make_config(static_peer, 65002)],
         reply: reply_tx,
     })
     .await
@@ -8632,6 +8694,20 @@ async fn startup_ra_for_gtsm_neighbor_does_not_deadlock_add_configured_peers_bef
     add_result
         .expect("AddConfiguredPeers reply channel open")
         .expect("AddConfiguredPeers succeeded");
+
+    let (list_tx, list_rx) = oneshot::channel();
+    f.tx.send(PeerManagerCommand::ListPeers { reply: list_tx })
+        .await
+        .expect("send ListPeers after AddConfiguredPeers");
+    let peers = list_rx.await.expect("list peers");
+    assert!(
+        peers.iter().any(|peer| peer.address == static_peer),
+        "startup static peer must be registered while GTSM selector is pending"
+    );
+    assert!(
+        peers.iter().all(|peer| peer.address != IpAddr::V6(ll(2))),
+        "GTSM peer must remain unbound until listener starts"
+    );
 
     let (ready_tx, ready_rx) = oneshot::channel();
     f.readiness_tx
@@ -8645,26 +8721,12 @@ async fn startup_ra_for_gtsm_neighbor_does_not_deadlock_add_configured_peers_bef
 
     // Once `main.rs` spawns `listener.run()`, the deferred GTSM binding settles.
     let listener_task = tokio::spawn(listener.run());
-    let mut bound = false;
-    for _ in 0..40 {
-        tokio::time::advance(Duration::from_millis(100)).await;
-        tokio::task::yield_now().await;
-        let (list_tx, list_rx) = oneshot::channel();
-        f.tx.send(PeerManagerCommand::ListPeers { reply: list_tx })
-            .await
-            .expect("send ListPeers");
-        let peers = list_rx.await.expect("list peers");
-        if peers.iter().any(|peer| {
-            peer.address == IpAddr::V6(ll(2)) && peer.interface.as_deref() == Some("swp1")
-        }) {
-            bound = true;
-            break;
-        }
-    }
-    assert!(
-        bound,
-        "deferred GTSM binding must complete once BgpListener::run starts"
-    );
+    let (_, outcome) = tokio::time::timeout(Duration::from_secs(2), completed_rx.recv())
+        .await
+        .expect("deferred selector update completed once listener started")
+        .expect("completion channel open");
+    assert_eq!(outcome, LearnedGtsmOutcome::Applied);
+    wait_for_swp1_bound(&f.tx, ll(2)).await;
 
     let _ = f.tx.send(PeerManagerCommand::Shutdown).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
@@ -8719,4 +8781,138 @@ async fn deleting_multiple_gtsm_neighbors_with_unstarted_listener_does_not_block
     );
     let _hold_readiness = readiness_tx;
     let _hold_listener = listener;
+}
+
+/// Regression: an interface-only GTSM neighbor learned solely from an inbound
+/// connection (no RA, `desired == None`) must bind on the retry connection
+/// once the off-actor listener selector install completes — reconciling with
+/// `desired == None` must not immediately delete the just-confirmed selector.
+#[tokio::test]
+async fn inbound_only_gtsm_neighbor_binds_on_second_connection_after_async_selector_install() {
+    let (accept_tx, _accept_rx) = mpsc::channel(4);
+    let listener = rustbgpd_transport::BgpListener::bind(
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+        accept_tx,
+    )
+    .await
+    .expect("bind loopback IPv6 listener");
+    let control = listener.tcp_ao_rotation_handle();
+    let listener_task = tokio::spawn(listener.run());
+
+    let (update, _dispatched_rx, mut applied_rx) = observed_listener_gtsm_update(control);
+
+    let mut f = gtsm_actor_fixture();
+    f.mgr = f.mgr.with_gtsm_update(update);
+    let mgr_task = tokio::spawn(f.mgr.run());
+
+    let send_inbound = |tx: mpsc::Sender<PeerManagerCommand>| async move {
+        let srv = tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
+            .await
+            .unwrap();
+        let addr = srv.local_addr().unwrap();
+        let (client, accepted) = tokio::join!(TcpStream::connect(addr), srv.accept());
+        let (client_stream, server) = (client.unwrap(), accepted.unwrap().0);
+        let source = SocketAddr::V6(std::net::SocketAddrV6::new(ll(2), 50179, 0, 7));
+        tx.send(PeerManagerCommand::AcceptInbound {
+            stream: server,
+            peer_addr: source,
+            tcp_ao_info: None,
+            tcp_ao_generation: None,
+        })
+        .await
+        .expect("send AcceptInbound");
+        client_stream
+    };
+
+    // First inbound connection triggers off-actor selector install (no RA).
+    let _c1 = send_inbound(f.tx.clone()).await;
+    let (req, outcome) = tokio::time::timeout(Duration::from_secs(2), applied_rx.recv())
+        .await
+        .expect("selector install completed")
+        .expect("applied event");
+    assert!(
+        matches!(
+            req,
+            ListenerGtsmRequest::Selector {
+                selector: Some(_),
+                ..
+            }
+        ),
+        "expected selector install, got {req:?}"
+    );
+    assert_eq!(outcome, LearnedGtsmOutcome::Applied);
+
+    // Barrier: let `PeerManager::run()` process the completion and run
+    // `reconcile_unnumbered()` (which has `bound == None, desired == None`).
+    let (list_tx, list_rx) = oneshot::channel();
+    f.tx.send(PeerManagerCommand::ListPeers { reply: list_tx })
+        .await
+        .expect("barrier ListPeers");
+    let _ = list_rx.await.expect("barrier reply");
+
+    // Second inbound connection must find the confirmed selector and bind.
+    let _c2 = send_inbound(f.tx.clone()).await;
+    wait_for_swp1_bound(&f.tx, ll(2)).await;
+
+    let _ = f.tx.send(PeerManagerCommand::Shutdown).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
+    listener_task.abort();
+}
+
+/// Regression: if a spawned off-actor GTSM update task panics, its slot must
+/// settle into the normal retry path (`Unconfirmed`) instead of remaining in
+/// `gtsm_in_flight` forever.
+#[tokio::test(start_paused = true)]
+async fn panicking_gtsm_update_clears_slot_and_retries() {
+    let attempts = Arc::new(AtomicU32::new(0));
+    let (dispatched_tx, mut dispatched_rx) = mpsc::unbounded_channel();
+    let update: LearnedGtsmUpdate = {
+        let attempts = Arc::clone(&attempts);
+        Arc::new(move |request| {
+            let ListenerGtsmRequest::Selector { .. } = request else {
+                return Box::pin(async { LearnedGtsmOutcome::Applied });
+            };
+            let attempt = attempts.fetch_add(1, Ordering::SeqCst);
+            let dispatched_tx = dispatched_tx.clone();
+            Box::pin(async move {
+                // Yield once so `dispatch_gtsm_request` spawns this future
+                // off-actor into `gtsm_in_flight`.
+                tokio::task::yield_now().await;
+                let _ = dispatched_tx.send(attempt);
+                assert!(attempt > 0, "injected panic in spawned GTSM update task");
+                LearnedGtsmOutcome::Applied
+            })
+        })
+    };
+
+    let mut f = gtsm_actor_fixture();
+    f.mgr = f.mgr.with_gtsm_update(update);
+    let mgr_task = tokio::spawn(f.mgr.run());
+
+    (f.send_event)(DiscoveryEvent::BindingChanged {
+        interface: "swp1".into(),
+        previous: None,
+        current: Some(endpoint(2, 7)),
+    });
+
+    let first = tokio::time::timeout(Duration::from_secs(2), dispatched_rx.recv())
+        .await
+        .expect("first off-actor attempt dispatched")
+        .expect("dispatch channel open");
+    assert_eq!(first, 0);
+
+    // Paused time auto-advances past `RECONCILE_RETRY` (1 s): without the
+    // completion drop guard the slot stays stuck in `gtsm_in_flight` and no
+    // retry runs.
+    let second = tokio::time::timeout(Duration::from_secs(3), dispatched_rx.recv())
+        .await
+        .expect("retry attempt dispatched after panic settled slot")
+        .expect("dispatch channel open");
+    assert_eq!(second, 1);
+
+    wait_for_swp1_bound(&f.tx, ll(2)).await;
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+
+    let _ = f.tx.send(PeerManagerCommand::Shutdown).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
 }
