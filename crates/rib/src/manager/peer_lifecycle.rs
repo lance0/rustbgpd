@@ -519,6 +519,15 @@ impl RibManager {
     /// negotiated Route Refresh, inbound state stays empty until the
     /// peer's natural re-advertisement (its next own route change) — that
     /// staleness window is logged by the session task.
+    ///
+    /// Limit: not replay-exact if the survivor was ever Established (the
+    /// successor's withdrawals are missing); unreachable today because
+    /// `fsm.rs::expire_collision_verdict_wait` releases only after
+    /// `inbound.rs::finish_inbound_promotion` calls
+    /// `commit_collision_promotion`. In `rustbgpd-transport`,
+    /// `session::tests::collision_hold`'s
+    /// `claimed_uncommitted_candidate_closes_on_verdict_timeout` test fails
+    /// if `promotion_committed()` is removed.
     pub(super) fn fail_over_registration(&mut self, peer: PeerId, down_id: u64, event: &str) {
         let Some(survivor_session_id) = self
             .live_sessions

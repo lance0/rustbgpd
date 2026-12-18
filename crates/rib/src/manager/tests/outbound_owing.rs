@@ -7,6 +7,8 @@ use std::collections::BTreeMap;
 
 use super::super::eor_hold::EorHold;
 use super::super::outbound_owing::OwedFamily;
+use super::ingest_readiness::{CountedTurn, counted_turn};
+use super::llgr_promotion::PRE_QUEUED;
 use super::*;
 use crate::outbound_credit::CHUNK_ROWS;
 use crate::route::FlowSpecKey;
@@ -854,6 +856,142 @@ fn begin_close_flushes_owed_withdrawals() {
     wire.apply(&queued);
     assert!(wire.evpn.is_empty());
     drop(charge);
+}
+
+fn readiness_manager(credit: usize) -> (RibManager, mpsc::Sender<crate::RibReadinessQuery>) {
+    let (_tx, rx) = mpsc::channel(8);
+    let (readiness_tx, readiness_rx) = mpsc::channel(2);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 0, 0, 100)),
+        BgpMetrics::new(),
+    )
+    .with_outbound_row_credit(credit)
+    .with_readiness_queries(readiness_rx);
+    manager.test_force_ungrouped = true;
+    (manager, readiness_tx)
+}
+
+fn begin_close_owing_flush_count(receivers: usize, table: u32) -> (CountedTurn, usize, usize) {
+    let (mut manager, readiness_tx) = readiness_manager(1 << 20);
+    let mut source = up(&mut manager, peer_v4(SOURCE), ipv4_sendable());
+    let peers: Vec<_> = (0..receivers)
+        .map(|index| {
+            peer_v4(Ipv4Addr::new(
+                10,
+                0,
+                9,
+                u8::try_from(index + 1).expect("receiver fits one octet"),
+            ))
+        })
+        .collect();
+    let mut outputs: Vec<_> = peers
+        .iter()
+        .map(|&peer| up(&mut manager, peer, ipv4_sendable()))
+        .collect();
+    let table_rows = usize::try_from(table).expect("table fits usize");
+    let initial: Vec<_> = (0..table).map(|key| route(key, 0)).collect();
+    received(&mut manager, initial, vec![], vec![], vec![]);
+    send_all(&mut source);
+    for output in &mut outputs {
+        assert_eq!(
+            rows(&send_all(output)),
+            table_rows,
+            "each receiver holds the table"
+        );
+    }
+    manager.outbound_row_credit_override = Some(1);
+    let handles: Vec<_> = peers
+        .iter()
+        .map(|&peer| manager.outbound_credit_handle(peer))
+        .collect();
+    let charges: Vec<_> = handles
+        .iter()
+        .map(|handle| crate::outbound_credit::OutboundCharge::new(handle, 1))
+        .collect();
+    let changed = table / 2;
+    let changed_rows = usize::try_from(changed).expect("changed rows fit usize");
+    let update: Vec<_> = (0..changed).map(|key| route(key, 1)).collect();
+    received(&mut manager, update, vec![], vec![], vec![]);
+    send_all(&mut source);
+    for (output, peer) in outputs.iter_mut().zip(&peers) {
+        assert!(output.try_recv().is_err(), "spent credit queues nothing");
+        assert_eq!(
+            manager.owed_key_count(*peer, OwedFamily::IPV4_UNICAST),
+            changed_rows,
+            "each receiver owes the largest allowed keyed set"
+        );
+    }
+    assert!(manager.dirty_peers.is_empty(), "receivers stay clean");
+    assert!(
+        manager.force_outbound_peers.is_empty(),
+        "receivers are not forced"
+    );
+    assert!(
+        peers
+            .iter()
+            .all(|&peer| manager.owes_whole(peer, OwedFamily::IPV4_UNICAST)),
+        "the keyed set is at the byte cap"
+    );
+    let turn = counted_turn(&mut manager, readiness_tx, "", |manager| {
+        manager.handle_update(RibUpdate::BeginClose);
+    });
+    let serviced: usize = manager
+        .replacement_readiness_receipts
+        .iter()
+        .map(|receipt| receipt.serviced)
+        .sum();
+    drop(charges);
+    (turn, changed_rows * receivers, serviced)
+}
+
+/// The shutdown-only owing-key flush runs in one `BeginClose` turn. The
+/// MED-only fixture owes announcements only: these counts cover the
+/// announcement-key flush, not withdrawals (`begin_close_flushes_owed_withdrawals`
+/// covers withdrawal correctness). Count unnamed checkpoints, per-stage
+/// answered readiness queries, and readiness owners for K = 8 and 32
+/// receivers at a 1,024-route table, each holding the largest allowed keyed
+/// set (512 keys).
+#[test]
+fn begin_close_owing_flush_count_at_table_size() {
+    for receivers in [8usize, 32] {
+        let (turn, keys, serviced) = begin_close_owing_flush_count(receivers, 1_024);
+        eprintln!(
+            "BeginClose owing flush: receivers={receivers} keys={keys} visited={} answered={} stages={:?} serviced={serviced} owners={} kinds={:?}",
+            turn.visited,
+            turn.answered,
+            turn.stages,
+            turn.owners.len(),
+            turn.owners
+        );
+        assert_eq!(
+            turn.stages.get(PRE_QUEUED).copied().unwrap_or(0),
+            1,
+            "the pre-queued readiness query is answered inside the turn"
+        );
+        assert_eq!(
+            turn.stages.get("retirement").copied().unwrap_or(0),
+            8 * receivers,
+            "retirement readiness queries answered inside the flush"
+        );
+        assert_eq!(
+            turn.stages.get("terminal_cleanup").copied().unwrap_or(0),
+            2 * receivers - 1,
+            "terminal_cleanup readiness queries answered inside the flush"
+        );
+        assert!(turn.visited > 0, "the flush checkpoints");
+        assert_eq!(turn.owners.len(), 2 * receivers, "per-drain owners");
+        assert!(
+            turn.owners
+                .iter()
+                .all(|kind| *kind == ReadinessOwnerKind::Replacement),
+            "the flush's readiness owners are all replacement owners: {:?}",
+            turn.owners
+        );
+        assert!(serviced > 0, "the pre-queued readiness query was answered");
+    }
 }
 
 #[test]

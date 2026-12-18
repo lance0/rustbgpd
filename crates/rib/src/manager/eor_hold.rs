@@ -1064,14 +1064,12 @@ impl RibManager {
             && !(family == EVPN && self.evpn_feed_owed_markers(peer).0)
     }
 
-    /// Production fallback of the tick's marker lane: the markers of `peer`
-    /// a release left behind ([`Self::eor_unsettled`]), unless the peer's
-    /// writer is gone or its EVPN recovery reset is pending. Every release
-    /// sends the markers it frees, so this is empty unless one missed a
-    /// marker. The tick then sends it within one interval, where it would
-    /// otherwise stay owed until the session ended, and logs it. A test
-    /// build fails instead, here and at every checked point
-    /// (`assert_eor_settled`).
+    /// Markers a release left behind for this peer. The retry pass offers
+    /// and reports them only when it visits the peer through the retry
+    /// index or a visible EVPN receipt. It does not scan all owed markers.
+    /// A release that skips both settlement and `refresh_eor_retry` can
+    /// leave a peer unscheduled. In tests `assert_eor_settled` checks all
+    /// debt independently of the index at the end of each turn.
     fn eor_unsettled_ready(&self, peer: PeerId, offer: Offer) -> Vec<(Afi, Safi)> {
         if self.outbound_channel_gone(peer) || self.evpn_recovery_reset_pending(peer) {
             return Vec::new();
