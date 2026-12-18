@@ -442,6 +442,27 @@ impl crate::update::ExactExportSnapshot for PermissiveTestExactExport {
         })
     }
 
+    fn reuse_successful_probes(
+        &self,
+        source: &dyn crate::update::ExactExportSnapshot,
+        encoded_lengths: &[usize],
+    ) -> Option<Vec<Result<crate::update::ExactExportResult, crate::update::ExactExportError>>>
+    {
+        source.as_any().downcast_ref::<Self>()?;
+        Some(
+            encoded_lengths
+                .iter()
+                .map(|&encoded_len| {
+                    Ok(crate::update::ExactExportResult {
+                        encoded_len,
+                        max_len: usize::MAX,
+                        generation: 0,
+                    })
+                })
+                .collect(),
+        )
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
