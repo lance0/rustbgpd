@@ -278,11 +278,11 @@ fn commit_length_work(
             .copied()
             .unwrap_or(0)
     };
-    let unnamed_checkpoints = || {
+    let all_checkpoints = || {
         crate::manager::slice_timing::checkpoints()
-            .get("")
+            .values()
             .copied()
-            .unwrap_or(0)
+            .sum::<usize>()
     };
     let mut peak_visits = 0;
     let mut peak_probe_checkpoints = 0;
@@ -290,17 +290,22 @@ fn commit_length_work(
     let mut reply = start_clean_transition(manager, peers, target);
     peak_visits = peak_visits.max(max_visits() - visits_before);
     loop {
+        let phase_name = manager
+            .pending_clean_policy_transition
+            .as_ref()
+            .expect("parked transition")
+            .phase_name();
         let visits_before = max_visits();
-        let cp_before = unnamed_checkpoints();
-        let (phase, outcome) = step_parked_transition(manager);
+        let cp_before = all_checkpoints();
+        let (poll_kind, outcome) = step_parked_transition(manager);
         peak_visits = peak_visits.max(max_visits() - visits_before);
-        if phase == "bounded" {
-            peak_probe_checkpoints = peak_probe_checkpoints.max(unnamed_checkpoints() - cp_before);
+        if phase_name == "probe" {
+            peak_probe_checkpoints = peak_probe_checkpoints.max(all_checkpoints() - cp_before);
         }
         match outcome {
             "continue" => {}
             "committed" => break,
-            other => panic!("{phase} reached {other}"),
+            other => panic!("{phase_name}/{poll_kind} reached {other}"),
         }
     }
     assert_eq!(
@@ -319,14 +324,6 @@ fn route_with_large_community(
     let mut route = crate::test_support::make_route_with_lp(p, from, lp);
     AttrSet::edit(&mut route.attributes, |attrs| {
         attrs.push(PathAttribute::LargeCommunities(vec![lc]));
-    });
-    route
-}
-
-fn route_with_community(p: Ipv4Prefix, from: Ipv4Addr, community: u32) -> crate::route::Route {
-    let mut route = crate::test_support::make_route(p, from);
-    AttrSet::edit(&mut route.attributes, |attrs| {
-        attrs.push(PathAttribute::Communities(vec![community]));
     });
     route
 }
@@ -466,6 +463,177 @@ fn cold_invalidated_and_variant_reloads_bound_fenced_length_visits() {
     }
 }
 
+#[derive(Clone)]
+enum LengthRule {
+    Prefixes(Arc<std::sync::Mutex<std::collections::HashSet<Prefix>>>),
+    PrependedIsLong,
+    UnprependedIsLong,
+}
+
+struct RecordingProbeEncoder {
+    owner: u64,
+    max_len: usize,
+    rule: LengthRule,
+    probes: Arc<AtomicUsize>,
+    reused_maxima: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+struct RecordingProbeSnapshot {
+    owner: u64,
+    max_len: usize,
+    rule: LengthRule,
+    probes: Arc<AtomicUsize>,
+    reused_maxima: Arc<std::sync::Mutex<Vec<usize>>>,
+}
+
+fn route_as_path_len(route: &crate::route::Route) -> usize {
+    route
+        .attributes
+        .iter()
+        .find_map(|attr| match attr {
+            PathAttribute::AsPath(path) => Some(
+                path.segments
+                    .iter()
+                    .map(|seg| match seg {
+                        rustbgpd_wire::AsPathSegment::AsSequence(asns)
+                        | rustbgpd_wire::AsPathSegment::AsSet(asns) => asns.len(),
+                    })
+                    .sum(),
+            ),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+impl crate::update::ExactExportSnapshot for RecordingProbeSnapshot {
+    fn owner_id(&self) -> u64 {
+        self.owner
+    }
+
+    fn generation(&self) -> u64 {
+        1
+    }
+
+    fn probe_announcement(
+        &self,
+        candidate: crate::update::ExactExportCandidate<'_>,
+    ) -> Result<crate::update::ExactExportResult, crate::update::ExactExportError> {
+        self.probes.fetch_add(1, Ordering::Relaxed);
+        let encoded_len = match candidate {
+            crate::update::ExactExportCandidate::Unicast { route, .. } => match &self.rule {
+                LengthRule::Prefixes(long) => {
+                    if long.lock().unwrap().contains(&route.prefix) {
+                        256
+                    } else {
+                        64
+                    }
+                }
+                LengthRule::PrependedIsLong => {
+                    if route_as_path_len(route) > 1 {
+                        256
+                    } else {
+                        64
+                    }
+                }
+                LengthRule::UnprependedIsLong => {
+                    if route_as_path_len(route) <= 1 {
+                        256
+                    } else {
+                        64
+                    }
+                }
+            },
+            _ => 64,
+        };
+        if encoded_len > self.max_len {
+            Err(crate::update::ExactExportError::new(
+                crate::update::ExactExportErrorCode::MessageTooLong,
+                "synthetic recorded ceiling",
+            ))
+        } else {
+            Ok(crate::update::ExactExportResult {
+                encoded_len,
+                max_len: self.max_len,
+                generation: 1,
+            })
+        }
+    }
+
+    fn reuse_successful_probes(
+        &self,
+        source: &dyn crate::update::ExactExportSnapshot,
+        encoded_lengths: &[usize],
+    ) -> Option<Vec<Result<crate::update::ExactExportResult, crate::update::ExactExportError>>>
+    {
+        source.as_any().downcast_ref::<Self>()?;
+        self.reused_maxima
+            .lock()
+            .unwrap()
+            .extend_from_slice(encoded_lengths);
+        Some(
+            encoded_lengths
+                .iter()
+                .map(|&encoded_len| {
+                    if encoded_len > self.max_len {
+                        Err(crate::update::ExactExportError::new(
+                            crate::update::ExactExportErrorCode::MessageTooLong,
+                            "synthetic recorded reuse ceiling",
+                        ))
+                    } else {
+                        Ok(crate::update::ExactExportResult {
+                            encoded_len,
+                            max_len: self.max_len,
+                            generation: 1,
+                        })
+                    }
+                })
+                .collect(),
+        )
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl crate::update::ExactExportEncoder for RecordingProbeEncoder {
+    fn owner_id(&self) -> u64 {
+        self.owner
+    }
+
+    fn snapshot(&self) -> Arc<dyn crate::update::ExactExportSnapshot> {
+        Arc::new(RecordingProbeSnapshot {
+            owner: self.owner,
+            max_len: self.max_len,
+            rule: self.rule.clone(),
+            probes: Arc::clone(&self.probes),
+            reused_maxima: Arc::clone(&self.reused_maxima),
+        })
+    }
+}
+
+fn install_recording_encoder(
+    manager: &mut RibManager,
+    peer: PeerId,
+    owner: u64,
+    max_len: usize,
+    rule: LengthRule,
+) -> (Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<usize>>>) {
+    let probes = Arc::new(AtomicUsize::new(0));
+    let reused_maxima = Arc::new(std::sync::Mutex::new(Vec::new()));
+    manager.peer_export_encoders.insert(
+        peer,
+        Arc::new(RecordingProbeEncoder {
+            owner,
+            max_len,
+            rule,
+            probes: Arc::clone(&probes),
+            reused_maxima: Arc::clone(&reused_maxima),
+        }),
+    );
+    (probes, reused_maxima)
+}
+
 #[test]
 fn cold_folded_maximum_handles_ties_slice_position_and_empty_payload() {
     let from = Ipv4Addr::new(192, 0, 2, 42);
@@ -481,55 +649,57 @@ fn cold_folded_maximum_handles_ties_slice_position_and_empty_payload() {
         }
     }
 
-    // Long route in slice 0 only, last slice only, and tied across the 1024-row slice seam.
-    let rows = 2050_usize;
-    let long_prefix = |index: usize| {
-        // Even third octet -> CohortExactEncoder returns 256 for community 0xFDE8_0002.
-        Ipv4Prefix::new(
-            Ipv4Addr::new(
-                10,
-                160,
-                u8::try_from((index / 256) * 2).unwrap(),
-                u8::try_from(index % 256).unwrap(),
-            ),
-            32,
-        )
-    };
+    // With one-row test slices (`POLICY_TRANSITION_ROUTE_SLICE == 1`), pick the long
+    // prefixes directly from the parked probe inventory's staged `announce` order so
+    // first-slice, last-slice, and tied maxima span the real slice sequence.
+    let rows = 64_usize;
     let cases: [(&str, &[usize]); 3] = [
         ("first_slice_only", &[0]),
         ("last_slice_only", &[rows - 1]),
-        ("ties_across_slices", &[0, 1500, rows - 1]),
+        ("ties_across_slices", &[0, rows / 2, rows - 1]),
     ];
     for (case, long_indices) in cases {
         for (sibling_ceiling, expected) in [(192, "fallback"), (256, "committed")] {
             let (mut manager, peers, mut receivers) = direct_clean_transition_manager(2, 0, None);
-            for start in (0..rows).step_by(256) {
-                churn_fixture_source(
-                    &mut manager,
-                    (start..(start + 256).min(rows))
-                        .map(|index| {
-                            if long_indices.contains(&index) {
-                                route_with_community(long_prefix(index), from, 0xFDE8_0002)
-                            } else {
-                                crate::test_support::make_route_with_lp(
-                                    long_prefix(index),
-                                    from,
-                                    100,
-                                )
-                            }
-                        })
-                        .collect(),
-                    vec![],
-                );
-                for rx in &mut receivers {
-                    while rx.try_recv().map(delivered).is_ok() {}
-                }
+            churn_fixture_source(
+                &mut manager,
+                (0..rows)
+                    .map(|index| crate::test_support::make_route_with_lp(prefix(index), from, 100))
+                    .collect(),
+                vec![],
+            );
+            for rx in &mut receivers {
+                while rx.try_recv().map(delivered).is_ok() {}
             }
-            let probes0 = Arc::new(AtomicUsize::new(0));
-            let probes1 = Arc::new(AtomicUsize::new(0));
-            install_prestage_test_encoder(&mut manager, peers[0], 1, 65_535, &probes0);
-            install_prestage_test_encoder(&mut manager, peers[1], 2, sibling_ceiling, &probes1);
+            let long_prefixes = Arc::new(std::sync::Mutex::new(std::collections::HashSet::new()));
+            let (_probes0, _) = install_recording_encoder(
+                &mut manager,
+                peers[0],
+                1,
+                65_535,
+                LengthRule::Prefixes(Arc::clone(&long_prefixes)),
+            );
+            let (probes1, reused1) = install_recording_encoder(
+                &mut manager,
+                peers[1],
+                2,
+                sibling_ceiling,
+                LengthRule::Prefixes(Arc::clone(&long_prefixes)),
+            );
             let _reply = start_clean_transition(&mut manager, &peers, &policy);
+            // Step to the start of ProbeAndPrepare and mark exact staged announce positions.
+            loop {
+                let pending = manager.pending_clean_policy_transition.as_ref().unwrap();
+                if let Some(inventory) = pending.probe_inventory() {
+                    assert_eq!(inventory.announce.len(), rows);
+                    let mut guard = long_prefixes.lock().unwrap();
+                    for &idx in long_indices {
+                        guard.insert(inventory.announce[idx].prefix);
+                    }
+                    break;
+                }
+                assert_eq!(step_parked_transition(&mut manager).1, "continue");
+            }
             let outcome = loop {
                 let (_, outcome) = step_parked_transition(&mut manager);
                 if outcome != "continue" {
@@ -545,6 +715,82 @@ fn cold_folded_maximum_handles_ties_slice_position_and_empty_payload() {
                 0,
                 "sibling must decide via cached folded maximum without full re-probing ({case})"
             );
+            assert_eq!(
+                *reused1.lock().unwrap(),
+                vec![256],
+                "sibling must receive the folded 256-byte maximum ({case})"
+            );
+        }
+    }
+}
+
+#[test]
+fn cold_probe_variant_maximum_enforced_independently_of_raw() {
+    let old = community_chain(0xFDE8_2101);
+    let next = community_chain(0xFDE8_2102);
+    let from = Ipv4Addr::new(192, 0, 2, 42);
+    let variant_lc = rustbgpd_wire::LargeCommunity::new(RS_ASN, 101, 0);
+    let private_lc = rustbgpd_wire::LargeCommunity::new(RS_ASN, 101, 65_000);
+
+    // Rewritten AS_PATH gives Raw max 64B (unprepended) and Variant max 256B
+    // (prepended). The sibling accepts Raw (64 <= 192) and rejects only Variant (256 > 192).
+    for (sibling_ceiling, expected) in [(192, "fallback"), (256, "committed")] {
+        let (mut manager, peers, mut receivers) =
+            direct_clean_transition_fixture(&old, 2, 0, None, Some(RS_ASN));
+        let raw_p = Ipv4Prefix::new(Ipv4Addr::new(10, 170, 0, 1), 32);
+        let var_p = Ipv4Prefix::new(Ipv4Addr::new(10, 170, 0, 2), 32);
+        let priv_p = Ipv4Prefix::new(Ipv4Addr::new(10, 170, 0, 3), 32);
+        churn_fixture_source(
+            &mut manager,
+            vec![
+                crate::test_support::make_route_with_lp(raw_p, from, 100),
+                route_with_large_community(var_p, from, 100, variant_lc),
+                route_with_large_community(priv_p, from, 100, private_lc),
+            ],
+            vec![],
+        );
+        for rx in &mut receivers {
+            while rx.try_recv().map(delivered).is_ok() {}
+        }
+        let (_probes0, _) = install_recording_encoder(
+            &mut manager,
+            peers[0],
+            1,
+            65_535,
+            LengthRule::PrependedIsLong,
+        );
+        let (probes1, reused1) = install_recording_encoder(
+            &mut manager,
+            peers[1],
+            2,
+            sibling_ceiling,
+            LengthRule::PrependedIsLong,
+        );
+        let _reply = start_clean_transition(&mut manager, &peers, &next);
+        let outcome = loop {
+            let (_, outcome) = step_parked_transition(&mut manager);
+            if outcome != "continue" {
+                break outcome;
+            }
+        };
+        assert_eq!(
+            outcome, expected,
+            "raw_max=64 variant_max=256 ceiling={sibling_ceiling}"
+        );
+        assert_eq!(
+            *reused1.lock().unwrap(),
+            vec![64, 256],
+            "sibling must observe distinct cached maxima [Raw=64, Variant=256]"
+        );
+        if expected == "committed" {
+            assert_eq!(probes1.load(Ordering::Relaxed), 1);
+            let expected_prefixes: std::collections::BTreeSet<Prefix> =
+                [Prefix::V4(raw_p), Prefix::V4(var_p), Prefix::V4(priv_p)]
+                    .into_iter()
+                    .collect();
+            assert_announced_prefixes(&mut receivers, &expected_prefixes, None);
+        } else {
+            assert_eq!(probes1.load(Ordering::Relaxed), 0);
         }
     }
 }
@@ -555,96 +801,65 @@ fn cold_probe_advance_resets_maximum_across_raw_variant_and_private() {
     let next = community_chain(0xFDE8_2102);
     let from = Ipv4Addr::new(192, 0, 2, 42);
     let variant_lc = rustbgpd_wire::LargeCommunity::new(RS_ASN, 101, 0);
-    let private_lc = rustbgpd_wire::LargeCommunity::new(RS_ASN, 101, 65_000);
+    let private_lc = rustbgpd_wire::LargeCommunity::new(RS_ASN, 102, 65_000);
 
-    // Case 1: Raw has short (64B) routes, Variant has a 256B route, Private has a 64B route.
-    // A sibling with ceiling 192 must reject Variant; ceiling 256 must commit with exact rows.
-    for (sibling_ceiling, expected) in [(192, "fallback"), (256, "committed")] {
-        let (mut manager, peers, mut receivers) =
-            direct_clean_transition_fixture(&old, 2, 0, None, Some(RS_ASN));
-        let raw_p = Ipv4Prefix::new(Ipv4Addr::new(10, 170, 0, 1), 32);
-        let var_p = Ipv4Prefix::new(Ipv4Addr::new(10, 170, 0, 2), 32);
-        let priv_p = Ipv4Prefix::new(Ipv4Addr::new(10, 170, 0, 3), 32);
-        let mut var_route = route_with_large_community(var_p, from, 100, variant_lc);
-        AttrSet::edit(&mut var_route.attributes, |attrs| {
-            attrs.push(PathAttribute::Communities(vec![0xFDE8_0002]));
-        });
-        let priv_route = route_with_large_community(priv_p, from, 100, private_lc);
-        churn_fixture_source(
-            &mut manager,
-            vec![
-                crate::test_support::make_route_with_lp(raw_p, from, 100),
-                var_route,
-                priv_route,
-            ],
-            vec![],
-        );
-        for rx in &mut receivers {
-            while rx.try_recv().map(delivered).is_ok() {}
+    // Rewritten AS_PATH gives Raw max 256B (unprepended, len 1) and Variant max 64B
+    // (every ruled row generically prepended, len 2). Variant must NOT inherit Raw's
+    // 256B maximum, and Private (member-specific prepend, len 3) is never cached.
+    let (mut manager, peers, mut receivers) =
+        direct_clean_transition_fixture(&old, 2, 0, None, Some(RS_ASN));
+    let raw_p = Ipv4Prefix::new(Ipv4Addr::new(10, 171, 0, 1), 32);
+    let var_p = Ipv4Prefix::new(Ipv4Addr::new(10, 171, 0, 2), 32);
+    let priv_p = Ipv4Prefix::new(Ipv4Addr::new(10, 171, 0, 3), 32);
+    let mut priv_route = route_with_large_community(priv_p, from, 100, variant_lc);
+    AttrSet::edit(&mut priv_route.attributes, |attrs| {
+        if let Some(PathAttribute::LargeCommunities(lcs)) = attrs
+            .iter_mut()
+            .find(|attr| matches!(attr, PathAttribute::LargeCommunities(_)))
+        {
+            lcs.push(private_lc);
         }
-        let probes0 = Arc::new(AtomicUsize::new(0));
-        let probes1 = Arc::new(AtomicUsize::new(0));
-        install_prestage_test_encoder(&mut manager, peers[0], 1, 65_535, &probes0);
-        install_prestage_test_encoder(&mut manager, peers[1], 2, sibling_ceiling, &probes1);
-        let _reply = start_clean_transition(&mut manager, &peers, &next);
-        let outcome = loop {
-            let (_, outcome) = step_parked_transition(&mut manager);
-            if outcome != "continue" {
-                break outcome;
-            }
-        };
-        assert_eq!(
-            outcome, expected,
-            "variant_max=256 ceiling={sibling_ceiling}"
-        );
-        if expected == "committed" {
-            let expected_prefixes: std::collections::BTreeSet<Prefix> =
-                [Prefix::V4(raw_p), Prefix::V4(var_p), Prefix::V4(priv_p)]
-                    .into_iter()
-                    .collect();
-            assert_announced_prefixes(&mut receivers, &expected_prefixes, None);
-        }
+    });
+    churn_fixture_source(
+        &mut manager,
+        vec![
+            crate::test_support::make_route_with_lp(raw_p, from, 100),
+            route_with_large_community(var_p, from, 100, variant_lc),
+            priv_route,
+        ],
+        vec![],
+    );
+    for rx in &mut receivers {
+        while rx.try_recv().map(delivered).is_ok() {}
     }
-
-    // Case 2: Raw has a 256B route, Variant has only 64B routes, Private has a 256B route.
-    // Raw's 256 must not bleed into Variant, and Private must not be cached at all (both peers
-    // probe their own Private row).
-    {
-        let (mut manager, peers, mut receivers) =
-            direct_clean_transition_fixture(&old, 2, 0, None, Some(RS_ASN));
-        let raw_p = Ipv4Prefix::new(Ipv4Addr::new(10, 171, 0, 1), 32);
-        let var_p = Ipv4Prefix::new(Ipv4Addr::new(10, 171, 0, 2), 32);
-        let priv_p = Ipv4Prefix::new(Ipv4Addr::new(10, 171, 0, 3), 32);
-        let mut priv_route = route_with_large_community(priv_p, from, 100, private_lc);
-        AttrSet::edit(&mut priv_route.attributes, |attrs| {
-            attrs.push(PathAttribute::Communities(vec![0xFDE8_0002]));
-        });
-        churn_fixture_source(
-            &mut manager,
-            vec![
-                route_with_community(raw_p, from, 0xFDE8_0002),
-                route_with_large_community(var_p, from, 100, variant_lc),
-                priv_route,
-            ],
-            vec![],
-        );
-        for rx in &mut receivers {
-            while rx.try_recv().map(delivered).is_ok() {}
-        }
-        let probes0 = Arc::new(AtomicUsize::new(0));
-        let probes1 = Arc::new(AtomicUsize::new(0));
-        install_prestage_test_encoder(&mut manager, peers[0], 1, 65_535, &probes0);
-        install_prestage_test_encoder(&mut manager, peers[1], 2, 65_535, &probes1);
-        let (peak_visits, _) = commit_length_work(&mut manager, &peers, &next);
-        assert_eq!(peak_visits, 1);
-        // Peer 0 probes Raw(3) + Variant(2) + Private(1) = 6; peer 1 reuses Raw and Variant,
-        // so peer 1 only probes its own Private(1).
-        assert_eq!(probes0.load(Ordering::Relaxed), 6);
-        assert_eq!(probes1.load(Ordering::Relaxed), 1);
-        let expected_prefixes: std::collections::BTreeSet<Prefix> =
-            [Prefix::V4(raw_p), Prefix::V4(var_p), Prefix::V4(priv_p)]
-                .into_iter()
-                .collect();
-        assert_announced_prefixes(&mut receivers, &expected_prefixes, None);
-    }
+    let (probes0, _) = install_recording_encoder(
+        &mut manager,
+        peers[0],
+        1,
+        65_535,
+        LengthRule::UnprependedIsLong,
+    );
+    let (probes1, reused1) = install_recording_encoder(
+        &mut manager,
+        peers[1],
+        2,
+        65_535,
+        LengthRule::UnprependedIsLong,
+    );
+    let (peak_visits, _) = commit_length_work(&mut manager, &peers, &next);
+    assert_eq!(peak_visits, 1);
+    assert_eq!(
+        *reused1.lock().unwrap(),
+        vec![256, 64],
+        "Variant must store its own 64B maximum rather than inheriting Raw's 256B"
+    );
+    // Peer 0 probes Raw(3) + Variant(2) + Private(1) = 6; peer 1 reuses Raw and Variant,
+    // so peer 1 only probes its own Private(1).
+    assert_eq!(probes0.load(Ordering::Relaxed), 6);
+    assert_eq!(probes1.load(Ordering::Relaxed), 1);
+    let expected_prefixes: std::collections::BTreeSet<Prefix> =
+        [Prefix::V4(raw_p), Prefix::V4(var_p), Prefix::V4(priv_p)]
+            .into_iter()
+            .collect();
+    assert_announced_prefixes(&mut receivers, &expected_prefixes, None);
 }
