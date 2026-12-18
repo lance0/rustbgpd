@@ -3043,22 +3043,23 @@ fn retire_policy_filtered_routes_with_readiness(
     routes: &mut HashSet<PolicyFilteredRouteKey>,
     readiness: &Option<Arc<ReplacementReadinessContext>>,
 ) {
-    retire_policy_filtered_routes_with_checkpoint(routes, |force| {
-        replacement_readiness_checkpoint_at(readiness, "policy_filtered_retirement", force);
+    retire_policy_filtered_routes_with_checkpoint(routes, |row| {
+        replacement_readiness_checkpoint_at(readiness, "policy_filtered_retirement", row.is_none());
     });
 }
 
+// None marks an allocation boundary (forced readiness checkpoint).
 fn retire_policy_filtered_routes_with_checkpoint(
     routes: &mut HashSet<PolicyFilteredRouteKey>,
-    mut checkpoint: impl FnMut(bool),
+    mut checkpoint: impl FnMut(Option<&Prefix>),
 ) {
-    checkpoint(true);
-    for _ in routes.drain() {
-        checkpoint(false);
+    checkpoint(None);
+    for row in routes.drain() {
+        checkpoint(Some(&row.prefix));
     }
-    checkpoint(true);
+    checkpoint(None);
     drop(std::mem::take(routes));
-    checkpoint(true);
+    checkpoint(None);
 }
 
 enum PendingRouteChunk {

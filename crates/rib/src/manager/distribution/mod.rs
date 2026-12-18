@@ -9444,6 +9444,49 @@ impl RibManager {
                 })
     }
 
+    /// A refused key suppressed its withdrawal. Only after this member's
+    /// handoff can we forget it, and only if no replacement occupies its
+    /// slot. A denied candidate alone says nothing about a runner-up.
+    pub(in crate::manager) fn retire_member_denials(
+        &mut self,
+        peer: PeerId,
+        current: &mut HashSet<PolicyFilteredRouteKey>,
+        settled: bool,
+    ) {
+        let group = if settled
+            && !current.is_empty()
+            && self.peer_unexportable.contains_key(&peer)
+            && self.held_policy_mask(peer) == 0
+        {
+            self.grouped_member_of(peer)
+        } else {
+            None
+        };
+        super::retire_policy_filtered_routes_with_checkpoint(current, |prefix| {
+            self.replacement_checkpoint_at("policy_filtered_retirement", prefix.is_none());
+            let (Some(gid), Some(prefix)) = (group, prefix) else {
+                return;
+            };
+            // The denial names an input path; grouped output is single-best.
+            let key = ExactExportKey::Unicast(*prefix, 0);
+            #[cfg(test)]
+            super::slice_timing::record_work("denied_refusal_probe", 1);
+            if self
+                .peer_unexportable
+                .get(&peer)
+                .is_some_and(|keys| keys.contains(&key))
+                && !self.group_ribs[&gid].member_retains(
+                    peer,
+                    prefix,
+                    0,
+                    self.rs_control_context(peer),
+                )
+            {
+                self.set_exact_export_rejection_with_view(peer, key, false, Some((gid, false)));
+            }
+        });
+    }
+
     /// Retire only refusals covered by this member's reserved announcements.
     /// A shared winner is never advertised to its source. Its private lane, if
     /// changed, has a separate supplement with its own send reservation.
@@ -10136,9 +10179,7 @@ impl RibManager {
                     );
                 }
                 self.update_policy_filtered_routes_for_prefixes(peer, &filtered_scope, &current);
-                super::retire_policy_filtered_routes_with_checkpoint(&mut current, |force| {
-                    self.replacement_checkpoint_at("policy_filtered_retirement", force);
-                });
+                self.retire_member_denials(peer, &mut current, !held_peers.contains_key(&peer));
             }
             receipt.filtered_scope_member_visits += scope_len;
             let advertised = self
@@ -16386,9 +16427,10 @@ impl RibManager {
                         current_policy_filtered_routes.len(),
                         current_policy_filtered_routes.capacity(),
                     );
-                    super::retire_policy_filtered_routes_with_checkpoint(
+                    self.retire_member_denials(
+                        peer,
                         &mut current_policy_filtered_routes,
-                        |force| self.replacement_checkpoint_at("policy_filtered_retirement", force),
+                        is_dirty && !commit_refused && !self.dirty_peers.contains(&peer),
                     );
                     super::retire_hash_set(&mut effective_flowspec_rules, &mut || {
                         self.replacement_checkpoint(false);

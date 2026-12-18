@@ -16488,10 +16488,6 @@ fn batched_policy_withdraw_skips_a_route_the_member_never_received() {
             .is_some_and(|keys| keys.contains(&withheld_key)),
         "the refusal record backs the wire fact"
     );
-    let records_before = manager
-        .peer_unexportable
-        .get(&member)
-        .map_or(0, HashSet::len);
 
     let next = deny_prefixes_chain(&[Prefix::V4(withheld)]);
     let (reply, mut response) = oneshot::channel();
@@ -16542,14 +16538,8 @@ fn batched_policy_withdraw_skips_a_route_the_member_never_received() {
             .is_some(),
         "the retained route stays advertised"
     );
-    assert_eq!(
-        manager
-            .peer_unexportable
-            .get(&member)
-            .map_or(0, HashSet::len),
-        records_before,
-        "the refused record is not rewritten by the withdrawal batch"
-    );
+    assert!(!manager.peer_unexportable.contains_key(&member));
+    assert!(manager.clean_policy_transition_peer_ready(member));
 }
 
 /// A refusal record only suppresses a withdrawal while the client genuinely
@@ -16880,6 +16870,7 @@ fn batched_policy_withdraw_uses_a_prebuilt_destination() {
         receipt.destination_adoptions, 1,
         "the prebuilt destination was adopted"
     );
+    assert!(!manager.peer_unexportable.contains_key(&member));
     assert_eq!(
         drain_unicast_withdrawals(&mut member_rx),
         vec![],
@@ -17052,6 +17043,11 @@ fn batched_policy_withdraw_skips_a_refused_lane_supplement() {
         refusal_events(&mut receivers[0]),
         vec![],
         "a never-sent lane route must not be withdrawn"
+    );
+    assert!(!manager.peer_unexportable.contains_key(&peers[0]));
+    assert!(
+        !manager.clean_policy_transition_peer_ready(peers[0]),
+        "per-client best independently excludes a clean move"
     );
 }
 
