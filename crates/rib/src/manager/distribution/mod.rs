@@ -1541,8 +1541,10 @@ enum CleanPolicyTransitionPhase {
     BuildInventory {
         source: usize,
         destination: usize,
-        keys: Option<Vec<(Prefix, u32)>>,
+        slot_limit: Option<usize>,
         cursor: usize,
+        live_seen: usize,
+        rs_asns: Vec<u32>,
         inventory: Box<super::update_groups::CleanPolicyTransitionInventoryBuilder>,
     },
     /// Take every rule's verdicts per cohort RS ASN, then rewrite the tagged
@@ -1610,11 +1612,9 @@ impl CleanPolicyTransitionPhase {
                 memo.retire_with(&mut || checkpoint(false));
             }
             Self::BuildInventory {
-                keys, inventory, ..
+                rs_asns, inventory, ..
             } => {
-                if let Some(keys) = keys {
-                    super::retire_vec(keys, &mut || checkpoint(false));
-                }
+                super::retire_vec(rs_asns, &mut || checkpoint(false));
                 inventory.retire_with(checkpoint);
             }
             Self::BuildRuleVariants {
@@ -2106,7 +2106,9 @@ impl PendingCleanPolicyTransition {
         match self.phase.as_ref() {
             Some(
                 CleanPolicyTransitionPhase::StageDestination { prefixes: None, .. }
-                | CleanPolicyTransitionPhase::BuildInventory { keys: None, .. },
+                | CleanPolicyTransitionPhase::BuildInventory {
+                    slot_limit: None, ..
+                },
             ) => CleanPolicyTransitionPollKind::PrefixSnapshot,
             Some(CleanPolicyTransitionPhase::Validate { .. }) => {
                 CleanPolicyTransitionPollKind::Finalize
@@ -2116,6 +2118,14 @@ impl PendingCleanPolicyTransition {
             }
             _ => CleanPolicyTransitionPollKind::Bounded,
         }
+    }
+
+    #[cfg(test)]
+    pub(super) fn in_build_inventory(&self) -> bool {
+        matches!(
+            self.phase.as_ref(),
+            Some(CleanPolicyTransitionPhase::BuildInventory { .. })
+        )
     }
 
     #[cfg(test)]
@@ -3570,8 +3580,10 @@ impl RibManager {
                             pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
                                 source,
                                 destination,
-                                keys: None,
+                                slot_limit: None,
                                 cursor: 0,
+                                live_seen: 0,
+                                rs_asns: Vec::new(),
                                 inventory: Box::default(),
                             });
                         }
@@ -3619,123 +3631,218 @@ impl RibManager {
                 pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
                     source,
                     destination,
-                    keys: None,
+                    slot_limit: None,
                     cursor: 0,
-                    inventory:
-                        Box::default(),
+                    live_seen: 0,
+                    rs_asns: Vec::new(),
+                    inventory: Box::default(),
                 });
                 CleanPolicyTransitionAdvance::Continue(pending)
             }
             CleanPolicyTransitionPhase::BuildInventory {
                 source,
                 destination,
-                mut keys,
+                mut slot_limit,
                 mut cursor,
+                mut live_seen,
+                mut rs_asns,
                 mut inventory,
             } => {
-                // The cohort's RS ASNs (typically zero or one distinct
-                // value): the inventory walk interns control rules for
-                // them so rs-control members can ride the shared cohort.
-                let mut rs_asns = pending
-                    .replacements
-                    .iter().inspect(|_| checkpoint())
-                    .filter_map(|replacement| manager.peer_rs_control.get(&replacement.peer).copied())
-                    .collect::<Vec<u32>>();
-                rs_asns.sort_unstable();
-                rs_asns.dedup();
-                if keys.is_none() {
+                if slot_limit.is_none() {
+                    // Compute the cohort's RS ASNs once on entry instead of
+                    // rescanning and sorting every mover on each slot page.
+                    rs_asns.clear();
+                    rs_asns.extend(
+                        pending
+                            .replacements
+                            .iter()
+                            .inspect(|_| checkpoint())
+                            .filter_map(|replacement| {
+                                manager.peer_rs_control.get(&replacement.peer).copied()
+                            }),
+                    );
+                    rs_asns.sort_unstable();
+                    rs_asns.dedup();
+                    #[cfg(test)]
+                    super::slice_timing::record_work(
+                        "inventory_rs_asn_scans",
+                        pending.replacements.len(),
+                    );
                     // A prestaged inventory re-checked against the churned
                     // keys equals this fenced walk. Seal the reconciled
                     // vectors once, then validate their aligned proof.
-                    match manager.take_prestaged_transition_inventory(source, destination, &rs_asns) {
-                        super::update_groups::PrestagedInventoryOutcome::Ready(prestaged, probe) => {
-                            let inventory = Box::new(prestaged.finish(&mut |force| manager.replacement_checkpoint(force)));
-                            let probe_cache = manager.prestaged_transition_probe_cache(destination, &inventory, probe);
-                            debug!(announce_len = inventory.announce.len(), "clean policy transition entering ProbeAndPrepare with prestaged inventory");
+                    match manager.take_prestaged_transition_inventory(source, destination, &rs_asns)
+                    {
+                        super::update_groups::PrestagedInventoryOutcome::Ready(
+                            prestaged,
+                            probe,
+                        ) => {
+                            let inventory = Box::new(
+                                prestaged
+                                    .finish(&mut |force| manager.replacement_checkpoint(force)),
+                            );
+                            let probe_cache = manager.prestaged_transition_probe_cache(
+                                destination,
+                                &inventory,
+                                probe,
+                            );
+                            debug!(
+                                announce_len = inventory.announce.len(),
+                                "clean policy transition entering ProbeAndPrepare with prestaged inventory"
+                            );
                             pending.phase = Some(clean_inventory_ready(
-                                source, destination, inventory, probe_cache, &rs_asns,
-                                pending.replacements.len(), &mut || checkpoint(),
+                                source,
+                                destination,
+                                inventory,
+                                probe_cache,
+                                &rs_asns,
+                                pending.replacements.len(),
+                                &mut || checkpoint(),
                             ));
                             super::retire_vec(&mut rs_asns, &mut || checkpoint());
                             return CleanPolicyTransitionAdvance::Continue(pending);
                         }
                         super::update_groups::PrestagedInventoryOutcome::Degraded(cause) => {
                             manager.debug_refused_clean_inventory(source, destination, None);
-                            pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
+                            pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
+                                source,
+                                destination,
+                                slot_limit,
+                                cursor,
+                                live_seen,
+                                rs_asns,
+                                inventory,
+                            });
                             return CleanPolicyTransitionAdvance::Fallback(pending, cause);
                         }
                         super::update_groups::PrestagedInventoryOutcome::Unusable(cause) => {
                             if matches!(pending.preparation, Some(CohortPreparation::Resume(_))) {
                                 // Never rebuild an invalidated retry inventory in one fenced turn.
-                                pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
+                                pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
+                                    source,
+                                    destination,
+                                    slot_limit,
+                                    cursor,
+                                    live_seen,
+                                    rs_asns,
+                                    inventory,
+                                });
                                 return CleanPolicyTransitionAdvance::Fallback(pending, cause);
                             }
-                            let Some(snapshot) =
-                                manager.begin_clean_policy_transition_inventory(source, destination)
+                            let Some(limit) = manager
+                                .begin_clean_policy_transition_inventory(source, destination)
                             else {
                                 manager.debug_refused_clean_inventory(source, destination, None);
-                                pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
-                                return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
+                                pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
+                                    source,
+                                    destination,
+                                    slot_limit,
+                                    cursor,
+                                    live_seen,
+                                    rs_asns,
+                                    inventory,
+                                });
+                                return CleanPolicyTransitionAdvance::Fallback(
+                                    pending,
+                                    PacedFallbackCause::InventoryRejected,
+                                );
                             };
                             manager.note_paced_fallback(PacedJob::PolicyInventory, cause, None);
-                            keys = Some(snapshot);
+                            slot_limit = Some(limit);
                             pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
                                 source,
                                 destination,
-                                keys,
+                                slot_limit,
                                 cursor,
+                                live_seen,
+                                rs_asns,
                                 inventory,
                             });
                             return CleanPolicyTransitionAdvance::Continue(pending);
                         }
                     }
                 }
-                let snapshot = keys.as_ref().expect("initialized above");
-                // Budgeted stride loop (see the probe phase): extend the
-                // inventory by route-slices until the poll budget elapses.
-                let poll_start = std::time::Instant::now();
-                loop {
+                let limit = slot_limit.expect("initialized above");
+                // One physical-slot page per poll, even across a sparse slab,
+                // so vacant holes cannot inflate a single fenced actor turn.
+                if cursor < limit {
                     checkpoint();
                     let end = super::policy_transition_slice_end(
                         cursor,
-                        snapshot.len(),
+                        limit,
                         super::POLICY_TRANSITION_ROUTE_SLICE,
                     );
-                    if let Err(cause) = manager.extend_clean_policy_transition_inventory(
+                    match manager.extend_clean_policy_transition_inventory(
                         source,
                         destination,
-                        &snapshot[cursor..end],
+                        cursor..end,
+                        limit,
                         &rs_asns,
                         &mut inventory,
                     ) {
-                        manager.debug_refused_clean_inventory(source, destination, None);
-                        pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
-                        return CleanPolicyTransitionAdvance::Fallback(pending, cause);
-                    }
-                    cursor = end;
-                    if cursor == snapshot.len() || manager.poll_budget_spent(poll_start) {
-                        break;
+                        Ok(seen) => {
+                            live_seen += seen;
+                            cursor = end;
+                        }
+                        Err(cause) => {
+                            manager.debug_refused_clean_inventory(source, destination, None);
+                            pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
+                                source,
+                                destination,
+                                slot_limit,
+                                cursor,
+                                live_seen,
+                                rs_asns,
+                                inventory,
+                            });
+                            return CleanPolicyTransitionAdvance::Fallback(pending, cause);
+                        }
                     }
                 }
-                if cursor < snapshot.len() {
+                if cursor < limit {
                     pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
                         source,
                         destination,
-                        keys,
+                        slot_limit,
                         cursor,
+                        live_seen,
+                        rs_asns,
                         inventory,
                     });
                 } else {
-                    if let Some(keys) = keys.as_mut() {
-                        super::retire_vec(keys, &mut || manager.replacement_checkpoint_at("retirement", false));
+                    // Defense-in-depth cardinality check; the pre-seal fence is
+                    // the freshness guarantee across `BuildInventory` pages.
+                    if manager
+                        .group_ribs
+                        .get(&destination)
+                        .is_none_or(|dest| dest.table.len() != live_seen)
+                    {
+                        manager.debug_refused_clean_inventory(source, destination, None);
+                        pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
+                            source,
+                            destination,
+                            slot_limit,
+                            cursor,
+                            live_seen,
+                            rs_asns,
+                            inventory,
+                        });
+                        return CleanPolicyTransitionAdvance::Fallback(
+                            pending,
+                            PacedFallbackCause::InventoryRejected,
+                        );
                     }
                     manager.replacement_checkpoint(true);
                     if !rs_asns.is_empty() {
-                        manager.group_ribs.get_mut(&destination)
+                        manager
+                            .group_ribs
+                            .get_mut(&destination)
                             .expect("inventory checked the group")
                             .seal_empty_rs_index();
                     }
-                    let inventory = Box::new(inventory.finish(&mut |force| manager.replacement_checkpoint(force)));
+                    let inventory = Box::new(
+                        inventory.finish(&mut |force| manager.replacement_checkpoint(force)),
+                    );
                     debug!(
                         announce_len = inventory.announce.len(),
                         elapsed_ms =
@@ -3762,7 +3869,7 @@ impl RibManager {
                 probe_cache,
                 mut builder,
             } => {
-                // Budgeted stride loop, as in the inventory walk: each stride
+                // Budgeted stride loop (see the probe phase): each stride
                 // takes one route slice of rules' verdicts, then rewrites one
                 // route slice of raw rows into every variant.
                 let poll_start = std::time::Instant::now();

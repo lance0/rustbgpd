@@ -1007,6 +1007,16 @@ fn next_hop_edit(hops: [Ipv4Prefix; 2]) -> PolicyChain {
     }])
 }
 
+fn assert_stopped_walk(walked: usize, rows: usize, add: bool, case: &str) {
+    // Direct slot paging stops at `joined` when `add` is set, without snapshotting behind it.
+    // `joined` may be inserted before `stopped` is withdrawn, adding at most one slab slot.
+    let min_walked = if add { 1 } else { rows - 1 };
+    assert!(
+        walked >= min_walked && (!add || walked <= rows + 1),
+        "{case}: {walked}"
+    );
+}
+
 fn assert_stopped_row_recheck(rows: usize, clear: bool, add: bool) {
     let old = one_prefix_chain(0xFDE8_2101);
     let [stopped, joined] = [5000, 5001].map(overlap_prefix);
@@ -1072,7 +1082,7 @@ fn assert_stopped_row_recheck(rows: usize, clear: bool, add: bool) {
     };
     let walked = fenced_rows() - before;
     let fallbacks: &[_] = if clear {
-        assert!(walked >= rows - 1, "{case}: {walked}");
+        assert_stopped_walk(walked, rows, add, &case);
         &[("policy_inventory", "inventory_incomplete", 1.0)]
     } else {
         assert_eq!(walked, 0, "{case}");

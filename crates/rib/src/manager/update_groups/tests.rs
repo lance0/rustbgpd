@@ -7207,18 +7207,22 @@ fn clean_prestaged_first_adoption_trims_complete_table_without_wire_drift() {
 const CLEAN_SOURCE: usize = 1;
 const CLEAN_DESTINATION: usize = 2;
 
-/// Run one inventory chunk over `keys` against the manager's current
-/// group tables.
+/// Run one inventory chunk over all physical destination slots against the
+/// manager's current group tables.
 fn extend_inventory(
     m: &RibManager,
-    keys: &[(Prefix, u32)],
     rs_asns: &[u32],
-) -> Result<(), rustbgpd_telemetry::reason_labels::PacedFallbackCause> {
+) -> Result<usize, rustbgpd_telemetry::reason_labels::PacedFallbackCause> {
+    let slot_limit = m
+        .group_ribs
+        .get(&CLEAN_DESTINATION)
+        .map_or(0, |group| group.table.unicast_slot_count());
     let mut inventory = CleanPolicyTransitionInventoryBuilder::default();
     m.extend_clean_policy_transition_inventory(
         CLEAN_SOURCE,
         CLEAN_DESTINATION,
-        keys,
+        0..slot_limit,
+        slot_limit,
         rs_asns,
         &mut inventory,
     )
@@ -7247,7 +7251,6 @@ fn clean_transition_inventory_degrades_on_source_flip_and_control_tag() {
     // well-known space: a pure wire-form change, no per-target
     // divergence.
     const PLAIN_COMM: u32 = (64513 << 16) | 7;
-    let keys = [(prefix(1), 0)];
     let staged = |src, comm: Option<u32>| match comm {
         Some(comm) => group_with(&[announce_route_delta(route_with_comm(prefix(1), src, comm))]),
         None => group_with(&[announce_delta(prefix(1), src, None)]),
@@ -7255,24 +7258,24 @@ fn clean_transition_inventory_degrades_on_source_flip_and_control_tag() {
 
     let m = inventory_manager(staged(OTHER1, None), staged(OTHER2, None));
     assert!(
-        extend_inventory(&m, &keys, &[]).is_err(),
+        extend_inventory(&m, &[]).is_err(),
         "a source flip under the snapshot degrades the cohort"
     );
 
     let m = inventory_manager(staged(OTHER1, None), staged(OTHER1, Some(PLAIN_COMM)));
     assert!(
-        extend_inventory(&m, &keys, &[RS_ASN]).is_ok(),
+        extend_inventory(&m, &[RS_ASN]).is_ok(),
         "the same-source wire-form change alone stays on the shared path"
     );
 
     let m = inventory_manager(staged(OTHER1, None), staged(OTHER1, Some(TAGGED_COMM)));
     assert_eq!(
-        extend_inventory(&m, &keys, &[RS_ASN]),
+        extend_inventory(&m, &[RS_ASN]),
         Err(rustbgpd_telemetry::reason_labels::PacedFallbackCause::RsControlChanged),
         "a control set changed between the generations degrades the cohort"
     );
     assert!(
-        extend_inventory(&m, &keys, &[]).is_ok(),
+        extend_inventory(&m, &[]).is_ok(),
         "with no rs-control ASN in the cohort the same delta stays shared"
     );
 
@@ -7286,15 +7289,17 @@ fn clean_transition_inventory_degrades_on_source_flip_and_control_tag() {
     };
     let m = inventory_manager(tagged(100), tagged(200));
     let mut inventory = CleanPolicyTransitionInventoryBuilder::default();
+    let slot_limit = m.group_ribs[&CLEAN_DESTINATION].table.unicast_slot_count();
     assert_eq!(
         m.extend_clean_policy_transition_inventory(
             CLEAN_SOURCE,
             CLEAN_DESTINATION,
-            &keys,
+            0..slot_limit,
+            slot_limit,
             &[RS_ASN],
             &mut inventory,
         ),
-        Ok(())
+        Ok(1)
     );
     assert_eq!(
         inventory.rules,
@@ -7359,10 +7364,10 @@ fn clean_transition_source_flip_emits_one_structured_info_event() {
         // Sibling tests may register this process-wide callsite without a
         // subscriber. Warm it inside this scope, then refresh its cached
         // interest before measuring the real degradation.
-        assert!(extend_inventory(&manager, &[key], &[]).is_err());
+        assert!(extend_inventory(&manager, &[]).is_err());
         tracing::callsite::rebuild_interest_cache();
         captured.lock().unwrap().clear();
-        assert!(extend_inventory(&manager, &[key], &[]).is_err());
+        assert!(extend_inventory(&manager, &[]).is_err());
     });
 
     let events = captured.lock().unwrap();
@@ -7389,24 +7394,23 @@ fn clean_transition_source_flip_emits_one_structured_info_event() {
 /// longer describe the old-to-new wire delta and degrades.
 #[test]
 fn clean_transition_inventory_degrades_on_table_drift() {
-    let keys = [(prefix(1), 0)];
     let staged = || group_with(&[announce_delta(prefix(1), OTHER1, None)]);
 
     let m = inventory_manager(staged(), group_with(&[]));
     assert!(
-        extend_inventory(&m, &keys, &[]).is_err(),
+        extend_inventory(&m, &[]).is_err(),
         "the destination no longer stages the snapshot key"
     );
 
     let m = inventory_manager(group_with(&[]), staged());
     assert!(
-        extend_inventory(&m, &keys, &[]).is_err(),
+        extend_inventory(&m, &[]).is_err(),
         "the source no longer stages the snapshot key"
     );
 
     let m = inventory_manager(staged(), staged());
     assert!(
-        extend_inventory(&m, &keys, &[]).is_ok(),
+        extend_inventory(&m, &[]).is_ok(),
         "an undrifted pair completes the chunk"
     );
 }
