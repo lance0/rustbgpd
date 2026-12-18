@@ -1,10 +1,10 @@
+use super::export_memo::TypedExport;
 use super::{
     AdjRibOut, Afi, BgpMetrics, HashMap, HashSet, Ipv4Addr, LocRib, NeighborPolicyStats,
     OutboundCommitBatch, PolicyChain, RibManager, RouteContext, RouteFamily, Safi, gauge_val,
     record_export_policy_eval, route_type, rtc_routes_equal, should_suppress_ibgp_inner, warn,
 };
 use crate::PeerId;
-use crate::attr_set::AttrSet;
 
 impl RibManager {
     /// Resolve the RFC 4684 outbound filter for `peer`, shared by VPN and
@@ -62,8 +62,11 @@ impl RibManager {
         rtc_announce: &mut Vec<crate::route::RtcRibRoute>,
         rtc_withdraw: &mut Vec<crate::route::RtcRibRouteKey>,
         force: bool,
+        partition: &mut super::ExportIntern,
         checkpoint: &mut impl FnMut(),
     ) {
+        let mut export = None;
+        let mut partition = Some(partition);
         let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string);
         let family = crate::route::RtcRibRouteKey::afi_safi();
         let family_sendable = sendable.is_some_and(|f| f.contains(&family));
@@ -186,10 +189,9 @@ impl RibManager {
             modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
             if !result.modifications.is_empty() {
                 checkpoint();
-                let nh = AttrSet::apply_export_modifications(
-                    &mut modified.attributes,
-                    &result.modifications,
-                );
+                let nh = export
+                    .get_or_insert_with(|| TypedExport::new(partition.take(), keys.len()))
+                    .apply(&mut modified.attributes, &result.modifications, checkpoint);
                 checkpoint();
                 debug_assert!(
                     !matches!(nh, Some(rustbgpd_policy::NextHopAction::Self_)),
@@ -220,6 +222,9 @@ impl RibManager {
             checkpoint();
             rtc_announce.push(modified);
             checkpoint();
+        }
+        if let Some(export) = export {
+            export.retire(checkpoint);
         }
     }
 
@@ -359,6 +364,7 @@ impl RibManager {
                 &mut rtc_announce,
                 &mut rtc_withdraw,
                 false,
+                &mut self.export_intern,
                 &mut checkpoint,
             );
             crate::manager::add_export_tally(&mut self.export_policy_counters, peer, export_tally);

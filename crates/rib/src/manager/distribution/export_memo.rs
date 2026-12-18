@@ -1,4 +1,4 @@
-//! Memo for the unicast export tail and EVPN export staging.
+//! Memo for policy-modified export attributes.
 //!
 //! A policy-modified export fanout used to deep-clone the route's
 //! `Arc<AttrSet>` once per (route, peer) — 76% of live heap in
@@ -97,7 +97,67 @@ impl ExportIntern {
 pub(in crate::manager) struct ExportMemo {
     entries: ShardedMap<usize, MemoEntry>,
     /// Lent by the actor only for synchronous staging, never parked with a job.
-    unicast: Option<ExportIntern>,
+    partition: Option<ExportIntern>,
+}
+
+/// One target's VPN, labeled, RTC or BGP-LS staging call. Bound the strong
+/// scratch by modified rows, not keys (Add-Path), even on a full dump.
+/// Only the actor's weak partition survives across targets and calls.
+pub(super) struct TypedExport<'a> {
+    partition: Option<&'a mut ExportIntern>,
+    memo: ExportMemo,
+    remaining: usize,
+}
+
+impl<'a> TypedExport<'a> {
+    pub(super) fn new(partition: Option<&'a mut ExportIntern>, keys: usize) -> Self {
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work("typed_export_starts", 1);
+        Self {
+            partition,
+            memo: ExportMemo::default(),
+            remaining: if keys > 1 {
+                crate::loc_rib::REGISTRATION_PAGE_SIZE
+            } else {
+                0
+            },
+        }
+    }
+
+    pub(super) fn apply(
+        &mut self,
+        attrs: &mut Arc<AttrSet>,
+        mods: &RouteModifications,
+        checkpoint: &mut impl FnMut(),
+    ) -> Option<NextHopAction> {
+        let Some(partition) = self.partition.as_deref_mut() else {
+            // Explain must not perturb the live index.
+            return AttrSet::apply_export_modifications(attrs, mods);
+        };
+        if self.remaining == 0 {
+            // Single-key staging (including group deltas) needs no memo.
+            let nh = AttrSet::apply_export_modifications(attrs, mods);
+            partition.intern(attrs);
+            return nh;
+        }
+        // Prefix-dependent policies can yield a different edit for every
+        // row of one source. Bound the scan; excess outcomes still intern.
+        let (result, nh) =
+            ExportMemo::apply_outcome(&mut self.memo.entries, attrs, mods, Some(partition), 4);
+        *attrs = result;
+        self.remaining -= 1;
+        if self.remaining == 0 {
+            self.memo.retire_with(checkpoint);
+            self.remaining = crate::loc_rib::REGISTRATION_PAGE_SIZE;
+        }
+        nh
+    }
+
+    pub(super) fn retire(mut self, checkpoint: &mut impl FnMut()) {
+        if !self.memo.entries.is_empty() {
+            self.memo.retire_with(checkpoint);
+        }
+    }
 }
 
 struct MemoEntry {
@@ -217,15 +277,19 @@ impl PrestageBuffers {
 
 impl ExportMemo {
     pub(in crate::manager) fn attach(&mut self, partition: &mut ExportIntern) -> bool {
-        if self.unicast.is_some() {
+        if self.partition.is_some() {
             return false; // Group staging inside an ordinary fanout.
         }
-        self.unicast = Some(std::mem::take(partition));
+        self.partition = Some(std::mem::take(partition));
         true
     }
 
     pub(in crate::manager) fn detach(&mut self, partition: &mut ExportIntern) {
-        *partition = self.unicast.take().expect("attached export partition");
+        *partition = self.partition.take().expect("attached export partition");
+    }
+
+    pub(super) fn partition(&mut self) -> &mut ExportIntern {
+        self.partition.as_mut().expect("attached export partition")
     }
 
     #[cfg(feature = "bench-internals")]
@@ -311,7 +375,8 @@ impl ExportMemo {
             &mut self.entries,
             &route.attributes,
             mods,
-            self.unicast.as_mut(),
+            self.partition.as_mut(),
+            usize::MAX,
         );
         modified.attributes = attrs;
         if let Some(NextHopAction::Specific(addr)) = &nh {
@@ -328,7 +393,7 @@ impl ExportMemo {
         source: &Arc<AttrSet>,
         mods: &RouteModifications,
     ) -> (Arc<AttrSet>, Option<NextHopAction>) {
-        Self::apply_outcome(&mut self.entries, source, mods, None)
+        Self::apply_outcome(&mut self.entries, source, mods, None, usize::MAX)
     }
 
     fn apply_outcome(
@@ -336,6 +401,7 @@ impl ExportMemo {
         source: &Arc<AttrSet>,
         mods: &RouteModifications,
         partition: Option<&mut ExportIntern>,
+        max_outcomes: usize,
     ) -> (Arc<AttrSet>, Option<NextHopAction>) {
         let entry = Self::entry(entries, source);
         let found = entry.modified.iter().position(|(m, _, _)| m == mods);
@@ -353,9 +419,11 @@ impl ExportMemo {
         if let Some(partition) = partition {
             partition.intern(&mut attrs);
         }
-        entry
-            .modified
-            .push((mods.clone(), Arc::clone(&attrs), nh.clone()));
+        if entry.modified.len() < max_outcomes {
+            entry
+                .modified
+                .push((mods.clone(), Arc::clone(&attrs), nh.clone()));
+        }
         (attrs, nh)
     }
 }
@@ -659,6 +727,69 @@ mod tests {
         // Same content from the same source: shared.
         let (a2, _) = memo.apply(&r1, &med100);
         assert!(Arc::ptr_eq(&a.attributes, &a2.attributes));
+    }
+
+    #[test]
+    fn typed_export_prefix_specific_edits_bound_lookup_work() {
+        let scans = || {
+            crate::manager::slice_timing::group_work()
+                .get("export_memo_outcome_scans")
+                .copied()
+                .unwrap_or_default()
+        };
+        let mut index = ExportIntern::default();
+        let mut export = TypedExport::new(Some(&mut index), 256);
+        let source = AttrSet::new(attrs(100));
+        let before = scans();
+        for med in 0..256 {
+            let edits = RouteModifications {
+                set_med: Some(med),
+                ..Default::default()
+            };
+            let mut result = Arc::clone(&source);
+            export.apply(&mut result, &edits, &mut || {});
+            assert!(result.contains(&PathAttribute::Med(med)));
+            assert!(result.export_policy_med());
+        }
+        assert!(scans() - before <= 4 * 256);
+        export.retire(&mut || {});
+    }
+
+    #[test]
+    fn typed_export_page_releases_scratch_but_reuses_live_results() {
+        let mut index = ExportIntern::default();
+        let mut export = TypedExport::new(Some(&mut index), 2);
+        let source = AttrSet::new(attrs(100));
+        let edits = RouteModifications {
+            set_med: Some(99),
+            ..Default::default()
+        };
+        let mut held = Arc::clone(&source);
+        export.apply(&mut held, &edits, &mut || {});
+        let mut transient = Arc::clone(&source);
+        export.apply(
+            &mut transient,
+            &RouteModifications {
+                set_med: Some(98),
+                ..Default::default()
+            },
+            &mut || {},
+        );
+        assert_ne!(held, transient);
+        let expired = Arc::downgrade(&transient);
+        drop(transient);
+        for _ in 2..crate::loc_rib::REGISTRATION_PAGE_SIZE {
+            let mut next = Arc::clone(&source);
+            export.apply(&mut next, &edits, &mut || {});
+            assert!(Arc::ptr_eq(&held, &next));
+        }
+        assert!(expired.upgrade().is_none());
+        let mut next = Arc::clone(&source);
+        export.apply(&mut next, &edits, &mut || {});
+        assert!(Arc::ptr_eq(&held, &next));
+        assert!(next.export_policy_med());
+        export.retire(&mut || {});
+        assert_eq!(Arc::strong_count(&source), 1);
     }
 
     #[test]

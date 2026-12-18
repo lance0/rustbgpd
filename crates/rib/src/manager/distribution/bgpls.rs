@@ -1,10 +1,10 @@
+use super::export_memo::TypedExport;
 use super::{
     AdjRibOut, Afi, BgpMetrics, HashMap, HashSet, Ipv4Addr, LocRib, NeighborPolicyStats,
     OutboundCommitBatch, PolicyChain, RibManager, RouteContext, Safi, bgpls_route_family,
     bgpls_routes_equal, record_export_policy_eval, route_type, should_suppress_ibgp_inner, warn,
 };
 use crate::PeerId;
-use crate::attr_set::AttrSet;
 
 impl RibManager {
     /// Stage BGP-LS announces and withdrawals for a set of affected opaque keys.
@@ -41,8 +41,11 @@ impl RibManager {
         bgpls_announce: &mut Vec<crate::route::BgpLsRibRoute>,
         bgpls_withdraw: &mut Vec<crate::route::BgpLsRouteKey>,
         force: bool,
+        partition: &mut super::ExportIntern,
         checkpoint: &mut impl FnMut(),
     ) {
+        let mut export = None;
+        let mut partition = Some(partition);
         let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string);
         for key in keys {
             checkpoint();
@@ -164,10 +167,9 @@ impl RibManager {
             modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
             if !result.modifications.is_empty() {
                 checkpoint();
-                let nh = AttrSet::apply_export_modifications(
-                    &mut modified.attributes,
-                    &result.modifications,
-                );
+                let nh = export
+                    .get_or_insert_with(|| TypedExport::new(partition.take(), keys.len()))
+                    .apply(&mut modified.attributes, &result.modifications, checkpoint);
                 checkpoint();
                 debug_assert!(
                     !matches!(nh, Some(rustbgpd_policy::NextHopAction::Self_)),
@@ -198,6 +200,9 @@ impl RibManager {
             checkpoint();
             bgpls_announce.push(modified);
             checkpoint();
+        }
+        if let Some(export) = export {
+            export.retire(checkpoint);
         }
     }
 
@@ -377,6 +382,7 @@ impl RibManager {
                 &mut bgpls_announce,
                 &mut bgpls_withdraw,
                 false,
+                &mut self.export_intern,
                 &mut checkpoint,
             );
             crate::manager::add_export_tally(&mut self.export_policy_counters, peer, export_tally);

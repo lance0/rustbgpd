@@ -1145,6 +1145,7 @@ impl RibManager {
                     None,
                     &mut announce,
                     &mut withdraw,
+                    Some(&mut self.export_intern),
                 );
                 // Single-best stages at most one eval per key: a Permit
                 // labels the staged entry; a Deny lands in the persistent

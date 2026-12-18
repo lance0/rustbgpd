@@ -1523,6 +1523,165 @@ fn evpn_add_community_policy(community: u32) -> rustbgpd_policy::PolicyChain {
 const EXPORT_COMMUNITY_A: u32 = (65400 << 16) + 1000;
 const EXPORT_COMMUNITY_B: u32 = (65400 << 16) + 2000;
 
+/// Each update carries just one key: sharing must survive the staging pass.
+/// A peer-dependent term keeps VPN receivers off the shared group path.
+fn typed_export_receivers(
+    family: &[(Afi, Safi)],
+    receivers: u8,
+    modify: bool,
+) -> (RibManager, Vec<mpsc::Receiver<OutboundRouteUpdate>>) {
+    let mut manager = RibManager::new(
+        mpsc::channel(8).1,
+        dummy_query_rx(),
+        None,
+        None,
+        BgpMetrics::new(),
+    );
+    let mut outputs = Vec::new();
+    for i in 1..=receivers {
+        let (tx, mut rx) = mpsc::channel(16);
+        let peer = peer_v4(Ipv4Addr::new(10, 1, 0, i));
+        let mut up = super::lifecycle::test_peer_up(peer, 0, tx);
+        let RibUpdate::PeerUp {
+            export_policy,
+            sendable_families,
+            peer_asn,
+            ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        let mut term = add_community_statement(
+            None,
+            if i == 1 {
+                EXPORT_COMMUNITY_B
+            } else {
+                EXPORT_COMMUNITY_A
+            },
+        );
+        term.match_neighbor_set = Some(rustbgpd_policy::NeighborSetMatch {
+            addresses: Vec::new(),
+            remote_asns: vec![*peer_asn],
+            peer_groups: Vec::new(),
+        });
+        if modify {
+            *export_policy = Some(add_community_chain(vec![term]));
+        } else if i % 2 == 0 {
+            // Cover a matching permit with no edits as well as no policy.
+            term.modifications = rustbgpd_policy::RouteModifications::default();
+            *export_policy = Some(add_community_chain(vec![term]));
+        }
+        family.clone_into(sendable_families);
+        manager.handle_update(up);
+        while rx.try_recv().is_ok() {}
+        outputs.push(rx);
+    }
+    (manager, outputs)
+}
+
+macro_rules! typed_export_test {
+    ($test:ident, $families:ident, $receive:ident, $ann:ident, $wd:ident, $make:expr) => {
+        #[test]
+        fn $test() {
+            let mut counts = Vec::new();
+            for k in [8, 32] {
+                let source = Ipv4Addr::new(10, 0, 0, 1);
+                let peer = peer_v4(source);
+                let work = || {
+                    let counts = crate::manager::slice_timing::group_work();
+                    ["typed_export_starts", "export_intern_lookups"]
+                        .map(|name| counts.get(name).copied().unwrap_or_default())
+                };
+                {
+                    let (mut manager, mut receivers) =
+                        typed_export_receivers(&$families(), k, false);
+                    let before = work();
+                    manager.$receive(peer, vec![$make(source, 1), $make(source, 2)], vec![]);
+                    for rx in &mut receivers {
+                        let update = rx.try_recv().unwrap();
+                        assert_eq!(update.$ann.len(), 2);
+                        assert!(update.$ann.iter().all(|row| row.communities().is_empty()));
+                    }
+                    assert_eq!(work(), before, "plain sends must bypass sharing");
+                }
+                let (mut manager, mut receivers) = typed_export_receivers(&$families(), k, true);
+                let before = work();
+                let mut live = HashMap::new();
+                for i in [1, 2] {
+                    let route = $make(source, i);
+                    let key = route.key();
+                    manager.$receive(peer, vec![route], vec![]);
+                    for (index, rx) in receivers.iter_mut().enumerate() {
+                        let update = rx.try_recv().unwrap();
+                        let [row] = update.$ann.as_slice() else {
+                            panic!("expected one announcement")
+                        };
+                        assert_eq!(row.key(), key);
+                        assert_eq!(
+                            row.communities(),
+                            &[if index == 0 {
+                                EXPORT_COMMUNITY_B
+                            } else {
+                                EXPORT_COMMUNITY_A
+                            }]
+                        );
+                        live.insert(
+                            Arc::as_ptr(&row.attributes),
+                            Arc::downgrade(&row.attributes),
+                        );
+                    }
+                }
+                let after = work();
+                assert!(after[0] > before[0] && after[1] > before[1]);
+                counts.push(live.len());
+                assert!(live.values().all(|set| set.upgrade().is_some()));
+                for i in [1, 2] {
+                    let key = $make(source, i).key();
+                    manager.$receive(peer, vec![], vec![key.clone()]);
+                    for rx in &mut receivers {
+                        assert_eq!(rx.try_recv().unwrap().$wd, std::slice::from_ref(&key));
+                    }
+                }
+                assert!(live.values().all(|set| set.upgrade().is_none()));
+            }
+            assert_eq!(counts, [2, 2], "live allocations for two policy outcomes");
+        }
+    };
+}
+
+typed_export_test!(
+    typed_export_vpn,
+    vpn_sendable,
+    handle_vpn_routes_received,
+    vpn_announce,
+    vpn_withdraw,
+    |src, i| make_vpn_rib_route(src, i, 100, 100)
+);
+typed_export_test!(
+    typed_export_labeled,
+    labeled_sendable,
+    handle_labeled_routes_received,
+    labeled_announce,
+    labeled_withdraw,
+    |src, i| make_labeled_rib_route(src, i, 100, 100)
+);
+typed_export_test!(
+    typed_export_rtc,
+    rtc_sendable,
+    handle_rtc_routes_received,
+    rtc_announce,
+    rtc_withdraw,
+    |src, i| make_rtc_rib_route(src, i, 100)
+);
+typed_export_test!(
+    typed_export_bgpls,
+    bgpls_sendable,
+    handle_bgpls_routes_received,
+    bgpls_announce,
+    bgpls_withdraw,
+    |src, i| make_bgpls_route(src, i, 100)
+);
+
 /// One source and three private eBGP EVPN receivers, each with its own export
 /// policy. The source announces two keys with the same inbound attribute set.
 /// By default two receivers add community A on export and one adds B.
