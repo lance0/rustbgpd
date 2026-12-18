@@ -2100,7 +2100,7 @@ async fn run(row: &WaitSite) {
     let (handle, _) = spawn_session(second, true, gate.clone(), answer_all, false);
     insert_test_managed_peer_with_asn(&mut manager, second, 65003, handle, false);
     let _unnumbered = if matches!(row.drive, Drive::UnboundRetention) {
-        let (attached, channels) = super::unnumbered::attach_unbound_port(manager).await;
+        let (attached, channels) = Box::pin(super::unnumbered::attach_unbound_port(manager)).await;
         manager = attached;
         Some(channels)
     } else {
