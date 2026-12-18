@@ -4513,7 +4513,7 @@ mod tests {
             key(7),
             malformed.clone(),
             key(8),
-            bad_length,
+            bad_length.clone(),
             malformed.clone(),
         ];
         let detailed = |response: &proto::BatchListPathExportDispositionsResponse| {
@@ -4635,6 +4635,62 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(fenced.code(), tonic::Code::Aborted);
+
+        // An all-invalid key list still pages by position, with no rows and
+        // one error per key.
+        let all_invalid = vec![malformed.clone(), bad_length.clone(), malformed, bad_length];
+        let all_first = list(all_invalid.clone(), 2, false, "")
+            .await
+            .unwrap()
+            .into_inner();
+        let all_first_rows = detailed(&all_first);
+        assert_eq!(all_first_rows.len(), 2);
+        assert!(all_first_rows.iter().all(|(_, found, error, peers)| {
+            !*found
+                && error
+                    .as_ref()
+                    .is_some_and(|(code, _)| code == "invalid_key")
+                && *peers == 0
+        }));
+        assert!(
+            all_first_rows[0]
+                .2
+                .as_ref()
+                .unwrap()
+                .1
+                .starts_with("keys[0]: invalid prefix address:")
+        );
+        assert!(
+            all_first_rows[1]
+                .2
+                .as_ref()
+                .unwrap()
+                .1
+                .starts_with("keys[1]: prefix_length must be 0..=32")
+        );
+        let all_second = list(all_invalid, 2, false, &all_first.next_page_token)
+            .await
+            .unwrap()
+            .into_inner();
+        let all_second_rows = detailed(&all_second);
+        assert_eq!(all_second_rows.len(), 2);
+        assert_eq!(all_second.next_page_token, "");
+        assert!(
+            all_second_rows[0]
+                .2
+                .as_ref()
+                .unwrap()
+                .1
+                .starts_with("keys[2]: invalid prefix address:")
+        );
+        assert!(
+            all_second_rows[1]
+                .2
+                .as_ref()
+                .unwrap()
+                .1
+                .starts_with("keys[3]: prefix_length must be 0..=32")
+        );
 
         drop((svc, rib_tx, outbound, roster));
         manager_task.await.unwrap();

@@ -4199,10 +4199,11 @@ as one entry with `found = false`, no rows and `error` set: `code` is
 duplicates, even of each other.
 
 A key with no local route is listed with `found = false` and no rows; the
-call does not fail with `NOT_FOUND`. `found = false` means the key had no
-local route when the page that lists it was read. Each resumed page also
-checks that every key has a route exactly when it had one on the first page,
-so a key that gains or loses its route between those reads returns `ABORTED`.
+call does not fail with `NOT_FOUND`. When `error` is unset, `found = false`
+means the key had no local route when the page that lists it was read; a
+malformed key also has `found = false` with `error` set. Each resumed page
+also checks that every key has a route exactly when it had one on the first
+page, so a key that gains or loses its route between those reads returns `ABORTED`.
 The check compares reads, not the history between them: a route added and
 removed again between two pages leaves nothing to compare and does not abort
 the walk.
