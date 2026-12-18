@@ -7879,6 +7879,81 @@ mod coverage {
         );
     }
 
+    /// User-defined functions are not automatically strict in their arguments:
+    /// a call whose return expression ignores a potentially missing argument
+    /// (directly, through a `let`, or through a nested call) is not flagged by
+    /// `optional-field-negation`, whereas one that depends on the argument and
+    /// strict builtins (`min`/`max`/`clamp`) still are.
+    #[test]
+    fn optional_field_negation_follows_user_fn_return_dependencies() {
+        let messages_for = |defs: &str, body: &str| -> Vec<String> {
+            let source = format!(
+                "{defs}\n\
+                 policy p {{ term t {{ {body} accept }} }}\n\
+                 test absent {{ route {{ med 0 }} expect p == accept }}"
+            );
+            coverage_of(&source)
+                .lints
+                .into_iter()
+                .filter(|lint| lint.kind == LintKind::OptionalFieldNegation)
+                .map(|lint| lint.message)
+                .collect()
+        };
+        let defs = "\
+            fn fixed(x: u32) -> u32 { 0 }\n\
+            fn fixed_with_unused_let(x: u32) -> u32 { let unused = x + 1; 0 }\n\
+            fn shadowed(x: u32) -> u32 { let x = 0; x }\n\
+            fn outer_fixed(x: u32) -> u32 { fixed(x) }\n\
+            fn keep_second(a: u32, b: u32) -> u32 { b }\n\
+            fn id(x: u32) -> u32 { x }\n\
+            fn via_let(x: u32) -> u32 { let y = x + 1; y }\n\
+            fn outer_id(x: u32) -> u32 { id(x) }";
+
+        // Functions whose return expression does not depend on the missing arg:
+        // neither direct calls nor `let`-bound calls should lint.
+        for body in [
+            "if !(fixed(route.as-path.unique-len) == 0) { reject }",
+            "let v = fixed(route.as-path.unique-len); if !(v == 0) { reject }",
+            "let u = route.as-path.unique-len; if !(fixed(u) == 0) { reject }",
+            "if !(fixed_with_unused_let(route.as-path.unique-len) == 0) { reject }",
+            "let v = fixed_with_unused_let(route.as-path.unique-len); if !(v == 0) { reject }",
+            "if !(shadowed(route.as-path.unique-len) == 0) { reject }",
+            "let v = shadowed(route.as-path.unique-len); if !(v == 0) { reject }",
+            "if !(outer_fixed(route.as-path.unique-len) == 0) { reject }",
+            "let v = outer_fixed(route.as-path.unique-len); if !(v == 0) { reject }",
+            "if !(keep_second(route.as-path.unique-len, 0) == 0) { reject }",
+        ] {
+            assert_eq!(
+                messages_for(defs, body),
+                Vec::<String>::new(),
+                "must not lint when return ignores missing arg: {body}"
+            );
+        }
+
+        // Functions whose return expression depends on the missing arg, plus
+        // strict builtins, must lint.
+        let expected = "negated equality matches when route.as-path.unique-len is absent; \
+                        use != to require its presence, or test `exists route.as-path.unique-len` explicitly";
+        for body in [
+            "if !(id(route.as-path.unique-len) == 0) { accept }",
+            "let v = id(route.as-path.unique-len); if !(v == 0) { accept }",
+            "let u = route.as-path.unique-len; if !(id(u) == 0) { accept }",
+            "if !(via_let(route.as-path.unique-len) == 0) { accept }",
+            "let v = via_let(route.as-path.unique-len); if !(v == 0) { accept }",
+            "if !(outer_id(route.as-path.unique-len) == 0) { accept }",
+            "let v = outer_id(route.as-path.unique-len); if !(v == 0) { accept }",
+            "if !(keep_second(0, route.as-path.unique-len) == 0) { accept }",
+            "if !(min(route.as-path.unique-len, 100) == 0) { accept }",
+            "let v = min(route.as-path.unique-len, 100); if !(v == 0) { accept }",
+        ] {
+            assert_eq!(
+                messages_for(defs, body),
+                [expected],
+                "must lint when return depends on missing field: {body}"
+            );
+        }
+    }
+
     /// An origin AS or peer ASN compared against a binding, with any
     /// operator, or against a parameter is false when the field is absent,
     /// so its negation is flagged. `route.med` and `route.local-pref` read

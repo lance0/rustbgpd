@@ -627,6 +627,7 @@ type MissingBindings<'a> = HashMap<&'a str, (Field, String)>;
 fn negated_optional(
     inner: &Expr,
     missing: &MissingBindings<'_>,
+    file: &SourceFile,
 ) -> Option<(&'static str, Field, String)> {
     match inner {
         Expr::Cmp { field, op, rhs, .. } => {
@@ -682,8 +683,8 @@ fn negated_optional(
             optional.then(|| ("equality", resolved, field.render()))
         }
         Expr::ValueCmp { lhs, op, rhs, .. } => {
-            let (from, written) = optional_value_field(lhs, missing)
-                .or_else(|| optional_value_field(rhs, missing))?;
+            let (from, written) = optional_value_field(lhs, missing, file)
+                .or_else(|| optional_value_field(rhs, missing, file))?;
             let noun = if *op == CmpOp::Eq {
                 "equality"
             } else {
@@ -705,10 +706,24 @@ fn negated_optional(
 }
 
 /// The first value in `value` that can be missing: a `route.origin-as` /
-/// `peer.asn` read, or a binding whose value can be missing.
+/// `peer.asn` / `route.as-path.{first,unique-len}` read, or a binding whose
+/// value can be missing. Builtins (`min`, `max`, `clamp`) are strict in every
+/// argument; user-defined `fn` calls follow the dependencies of their return
+/// expression through their parameters and body `let`s.
 fn optional_value_field(
     value: &ValueExprAst,
     missing: &MissingBindings<'_>,
+    file: &SourceFile,
+) -> Option<(Field, String)> {
+    let mut visiting = HashSet::new();
+    optional_value_field_inner(value, missing, file, &mut visiting)
+}
+
+fn optional_value_field_inner<'a>(
+    value: &ValueExprAst,
+    missing: &MissingBindings<'_>,
+    file: &'a SourceFile,
+    visiting: &mut HashSet<&'a str>,
 ) -> Option<(Field, String)> {
     match value {
         ValueExprAst::Field(field) => match resolve_field(field) {
@@ -718,11 +733,35 @@ fn optional_value_field(
             _ => None,
         },
         ValueExprAst::Binary { lhs, rhs, .. } => {
-            optional_value_field(lhs, missing).or_else(|| optional_value_field(rhs, missing))
+            optional_value_field_inner(lhs, missing, file, visiting)
+                .or_else(|| optional_value_field_inner(rhs, missing, file, visiting))
         }
-        ValueExprAst::Call { args, .. } => args
-            .iter()
-            .find_map(|arg| optional_value_field(arg, missing)),
+        ValueExprAst::Call { name, args, .. } => {
+            if let Some(def) = file.fn_def(&name.node) {
+                if !visiting.insert(def.name.node.as_str()) {
+                    return None;
+                }
+                let mut fn_missing: MissingBindings<'_> = HashMap::new();
+                for (param, arg) in def.params.iter().zip(args) {
+                    if let Some(from) = optional_value_field_inner(arg, missing, file, visiting) {
+                        fn_missing.insert(param.node.as_str(), from);
+                    }
+                }
+                for binding in &def.lets {
+                    match optional_value_field_inner(&binding.init, &fn_missing, file, visiting) {
+                        Some(from) => fn_missing.insert(binding.name.node.as_str(), from),
+                        None => fn_missing.remove(binding.name.node.as_str()),
+                    };
+                }
+                let result = optional_value_field_inner(&def.result, &fn_missing, file, visiting);
+                visiting.remove(def.name.node.as_str());
+                result
+            } else {
+                // Builtins (`min`, `max`, `clamp`) are strict in every argument.
+                args.iter()
+                    .find_map(|arg| optional_value_field_inner(arg, missing, file, visiting))
+            }
+        }
         ValueExprAst::Ident(name) => missing.get(name.node.as_str()).cloned(),
         ValueExprAst::Lit(..) | ValueExprAst::Community(..) => None,
     }
@@ -963,8 +1002,8 @@ fn const_truth(expr: &Expr) -> Option<bool> {
 }
 
 /// Names the compilation unit references, by namespace.
-#[derive(Default)]
 struct Refs<'a> {
+    file: &'a SourceFile,
     /// Negated optional-field tests found during the same AST walk.
     optional_negations: Vec<Lint>,
     /// The term walk's `let` bindings in scope whose value can be missing.
@@ -980,7 +1019,14 @@ struct Refs<'a> {
 
 impl<'a> Refs<'a> {
     fn collect(file: &'a SourceFile) -> Self {
-        let mut refs = Refs::default();
+        let mut refs = Refs {
+            file,
+            optional_negations: Vec::new(),
+            missing: MissingBindings::new(),
+            sets: HashSet::new(),
+            fns: HashSet::new(),
+            policies: HashSet::new(),
+        };
         for def in &file.policies {
             for term in &def.terms {
                 refs.missing.clear();
@@ -1047,7 +1093,7 @@ impl<'a> Refs<'a> {
         match action {
             ActionStmt::Let { name, init, .. } => {
                 self.value(init);
-                match optional_value_field(init, &self.missing) {
+                match optional_value_field(init, &self.missing, self.file) {
                     Some(from) => self.missing.insert(&name.node, from),
                     None => self.missing.remove(name.node.as_str()),
                 };
@@ -1077,7 +1123,9 @@ impl<'a> Refs<'a> {
                 self.expr(rhs);
             }
             Expr::Not(inner, span) => {
-                if let Some((noun, field, written)) = negated_optional(inner, &self.missing) {
+                if let Some((noun, field, written)) =
+                    negated_optional(inner, &self.missing, self.file)
+                {
                     self.optional_negations.push(Lint {
                         kind: LintKind::OptionalFieldNegation,
                         span: *span,
