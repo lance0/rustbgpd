@@ -301,9 +301,13 @@ const PEER_SHUTDOWN_CONCURRENCY: usize = 64;
 /// `ceil(W / PEER_SHUTDOWN_CONCURRENCY)` chain windows however many peers the
 /// sweep covers. A single command per peer needs no cap: send them all at
 /// once with `join_all` and they share one window.
-fn bounded_fan_out<F: Future>(
-    chains: impl IntoIterator<Item = F>,
-) -> impl Future<Output = Vec<F::Output>> {
+fn bounded_fan_out<F, I>(chains: I) -> impl Future<Output = Vec<F::Output>>
+where
+    F: Future + Send,
+    F::Output: Send,
+    I: IntoIterator<Item = F>,
+    I::IntoIter: Send,
+{
     use futures::StreamExt as _;
     let chains = futures::stream::iter(chains.into_iter().enumerate())
         .map(|(index, chain)| async move { (index, chain.await) })

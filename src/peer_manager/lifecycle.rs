@@ -826,12 +826,13 @@ impl PeerManager {
         }
         self.recompute_next_max_prefix_restart_deadline();
 
-        let attempts = starts
+        let attempts: Vec<_> = starts
             .iter()
-            .map(|(_, commands)| send_max_prefix_start_before(commands.clone(), attempt_deadline));
+            .map(|(_, commands)| send_max_prefix_start_before(commands.clone(), attempt_deadline))
+            .collect();
         let results = self
             .await_with_readiness(
-                futures::future::join_all(attempts),
+                super::bounded_fan_out(attempts),
                 OperatorReadAdmission::Fenced {
                     reason: "bounded max-prefix restart fan-out outside any policy transaction",
                 },
@@ -3137,7 +3138,7 @@ impl PeerManager {
             }));
         }
         let admitted = self
-            .await_session_sweep(futures::future::join_all(purges))
+            .await_session_sweep(super::bounded_fan_out(purges))
             .await;
 
         let mut results = Vec::with_capacity(peers.len());

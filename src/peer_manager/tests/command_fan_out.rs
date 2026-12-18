@@ -1012,3 +1012,111 @@ async fn a_reconfigure_without_effect_keeps_the_max_prefix_countdown() {
         assert!(!mgr.max_prefix_latches.contains_key(&key(addr)));
     }
 }
+
+/// A max-prefix restart sweep with more due peers than
+/// `PEER_SHUTDOWN_CONCURRENCY` polls at most the cap at once. The 65th peer's
+/// channel opens while the first 64 are still waiting; on main's unbounded
+/// `join_all` its pending send completes, while the capped sweep does not
+/// start it until the shared deadline has already expired.
+#[tokio::test(start_paused = true)]
+async fn max_prefix_restarts_pin_the_in_flight_cap() {
+    const CAP: u8 = 64;
+    let (open, gate) = oneshot::channel();
+    let starts = Arc::new(AtomicU32::new(0));
+    let mut gate = Some(gate);
+    let mut mgr = test_peer_manager();
+    let mut due = Vec::with_capacity(usize::from(CAP) + 1);
+    for index in 0..=CAP {
+        let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 6, index));
+        let handle = if index == CAP {
+            gated_session(gate.take().expect("one gated session"), starts.clone())
+        } else {
+            wedged_session()
+        };
+        insert_test_managed_peer(&mut mgr, addr, handle, false);
+        let peer = key(addr);
+        let managed = mgr.peers.get_mut(&peer).unwrap();
+        managed.enabled = false;
+        managed.max_prefix_restart_seconds = Some(60);
+        assert!(mgr.install_max_prefix_latch(peer.clone(), 1, "max-prefix".to_string(), Some(1),));
+        due.push(peer);
+    }
+    tokio::time::advance(Duration::from_secs(1)).await;
+    settle().await;
+
+    let sweep = tokio::spawn(async move {
+        mgr.handle_due_max_prefix_restarts().await;
+        mgr
+    });
+    settle().await;
+    advance_settled(Duration::from_millis(100)).await;
+    open.send(()).unwrap();
+    settle().await;
+    assert!(
+        !sweep.is_finished(),
+        "the first 64 sends wait for the window"
+    );
+    advance_settled(WINDOW.saturating_sub(Duration::from_millis(100))).await;
+    assert!(
+        sweep.is_finished(),
+        "one shared deadline finishes the sweep"
+    );
+    let mgr = sweep.await.unwrap();
+    assert_eq!(
+        starts.load(Ordering::SeqCst),
+        0,
+        "the 65th send must not start while 64 chains hold the slots"
+    );
+    let last = due.last().unwrap();
+    assert!(!mgr.peers[last].enabled);
+    assert!(mgr.max_prefix_latches.contains_key(last));
+}
+
+/// A purge-reset sweep over more peers than `PEER_SHUTDOWN_CONCURRENCY`
+/// starts the 65th chain only when an earlier slot frees. The 65th session
+/// opens after the first chain window; only the capped sweep reaches its
+/// fresh 500 ms command window, while an unbounded `join_all` has already
+/// timed it out at the first deadline.
+#[tokio::test(start_paused = true)]
+async fn purge_reset_chains_beyond_the_cap_start_after_a_slot_frees() {
+    const CAP: u8 = 64;
+    let (open, gate) = oneshot::channel();
+    let starts = Arc::new(AtomicU32::new(0));
+    let mut gate = Some(gate);
+    let mut mgr = test_peer_manager();
+    let mut peers = Vec::with_capacity(usize::from(CAP) + 1);
+    for index in 0..=CAP {
+        let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 7, index));
+        let handle = if index == CAP {
+            gated_session(gate.take().expect("one gated session"), starts.clone())
+        } else {
+            wedged_session()
+        };
+        insert_test_managed_peer(&mut mgr, addr, handle, false);
+        peers.push(key(addr));
+    }
+
+    let sweep = tokio::spawn(async move {
+        let outcome = mgr.purge_reset_for_delete(&peers).await;
+        (mgr, outcome)
+    });
+    settle().await;
+    advance_settled(WINDOW).await;
+    assert!(!sweep.is_finished(), "the 65th chain waits for a free slot");
+    advance_settled(Duration::from_millis(100)).await;
+    open.send(()).unwrap();
+    settle().await;
+    let (mgr, outcome) = sweep.await.unwrap();
+    assert!(
+        outcome.results[..usize::from(CAP)]
+            .iter()
+            .all(Result::is_err)
+    );
+    assert!(
+        outcome.results[usize::from(CAP)].is_ok(),
+        "the 65th chain must start after a slot frees: {:?}",
+        outcome.results[usize::from(CAP)]
+    );
+    assert_eq!(starts.load(Ordering::SeqCst), 0);
+    drop(mgr);
+}
