@@ -3160,65 +3160,55 @@ fn orr_vantage_bind_pays_owed_rebuild_before_binding_new_peer() {
     );
 }
 
+/// Drive one poll of a pinned future, returning `true` if it completed.
+async fn poll_once<F: std::future::Future + Unpin>(future: &mut F) -> bool {
+    std::future::poll_fn(|cx| {
+        std::task::Poll::Ready(std::pin::Pin::new(&mut *future).poll(cx).is_ready())
+    })
+    .await
+}
+
 /// The actor loop runs nothing but the queued BGP-LS UPDATEs while a
-/// rebuild is owed. A dirty client's resync tick that comes due during the
-/// first UPDATE of a burst must not restage it from the pre-burst cache:
-/// the client is sent the post-burst best only.
-#[tokio::test]
+/// rebuild is owed. A dirty client's resync tick that comes due during a
+/// burst must not restage it from the pre-burst cache: the client is sent
+/// the post-burst best only.
+#[tokio::test(start_paused = true)]
 async fn resync_tick_due_inside_a_bgpls_burst_waits_for_the_orr_rebuild() {
     // The initial End-of-RIB fills the one-slot channel, so the scenario
-    // prefix is never sent and the client waits on a resync tick. Keep that
-    // slot occupied until the first BGP-LS UPDATE runs: even if a resync
-    // tick fires before the burst under load (e.g. a 10 ms backlog tick),
-    // the full channel rejects it so no pre-burst route can land ahead of
-    // the burst.
-    let burst = OrrClientBurst::new(1);
+    // prefix is never sent and the client waits on a resync tick.
+    let mut burst = OrrClientBurst::new(1);
     assert!(burst.manager.resync_tick_pending());
     assert!(
         burst.manager.owing_runnable(),
-        "fixture arms the 10 ms backlog resync interval, so holding the one-slot channel full until UPDATE #1 prevents a pre-burst tick from sending"
+        "fixture arms the 10 ms backlog resync interval"
     );
-    let OrrClientBurst {
-        mut manager,
-        tx,
-        out,
-    } = burst;
-    let out = Arc::new(std::sync::Mutex::new(out));
-    let out_for_hook = Arc::clone(&out);
-    let first = std::sync::atomic::AtomicBool::new(true);
-    manager.test_primary_update_hook = Some(Arc::new(move |update| {
-        if matches!(update, RibUpdate::BgpLsRoutesReceived { .. })
-            && first.swap(false, std::sync::atomic::Ordering::Relaxed)
-        {
-            // Open the one-slot channel only once the burst has begun.
-            let mut rx = out_for_hook.lock().unwrap();
-            while let Ok(update) = rx.try_recv() {
-                assert!(
-                    !update
-                        .announce
-                        .iter()
-                        .any(|route| route.prefix == Prefix::V4(orr_prefix())),
-                    "pre-burst channel must hold only the initial End-of-RIB"
-                );
-            }
-            drop(rx);
-            // The tick armed when the loop started comes due in this turn.
-            std::thread::sleep(DIRTY_RESYNC_INTERVAL + Duration::from_millis(50));
-        }
-    }));
+    assert_eq!(burst.announced_next_hops(), Vec::<IpAddr>::new());
+
     for update in [
         feed_update(vec![a_x_link(100)], vec![]),
+        feed_update(vec![a_x_link(101)], vec![]),
         feed_update(vec![b_y_link(2)], vec![]),
     ] {
-        tx.try_send(update).unwrap();
+        burst.tx.try_send(update).unwrap();
     }
+    let OrrClientBurst {
+        manager,
+        tx,
+        mut out,
+    } = burst;
     drop(tx);
-    // The loop returns once the queue is drained and closed. The one-slot
-    // channel keeps the first envelope staged after the burst began.
-    drop(Box::pin(manager.run_actor()).await);
+    // Poll 1 arms `resync_sleep` at t=0, dispatches UPDATE #1 and UPDATE #2,
+    // peeks UPDATE #3 (`orr_rebuild_owed_updates == 2`), and yields mid-burst
+    // inside `drain_ready_updates`.
+    let mut actor = Box::pin(manager.run_actor());
+    assert!(!poll_once(&mut actor).await, "actor must yield mid-burst");
+    // Advance paused time strictly past any resync interval while the burst
+    // is suspended between UPDATE #2 and UPDATE #3.
+    tokio::time::advance(DIRTY_RESYNC_INTERVAL + Duration::from_millis(50)).await;
+    drop(actor.await);
+
     let mut next_hops = Vec::new();
-    let mut rx = out.lock().unwrap();
-    while let Ok(update) = rx.try_recv() {
+    while let Ok(update) = out.try_recv() {
         next_hops.extend(
             update
                 .announce
@@ -3302,20 +3292,20 @@ fn arm_gr_stale_peer_for_burst(
 /// cutoff before the burst's loop-top `continue` drains the next queued
 /// UPDATE, so post-deadline BGP-LS UPDATEs do not enlarge the cutoff and
 /// cannot delay the expiry behind the burst.
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn expiry_cutoff_is_captured_mid_bgpls_burst_before_post_deadline_updates() {
     let mut burst = OrrClientBurst::new(64);
     assert_eq!(burst.announced_next_hops(), vec![orr_nh_x()]);
 
-    // Arm a GR stale route from a third source whose deadline passes during
-    // UPDATE #1 while only UPDATE #2 is queued ahead of it.
+    // Arm a GR stale route at t=1s; paused time stays at t=0 until the test
+    // advances it mid-burst so OS scheduling cannot make the timer due early.
     let gr_peer = peer_v4(Ipv4Addr::new(10, 0, 99, 1));
     let gr_prefix = Ipv4Prefix::new(Ipv4Addr::new(10, 99, 0, 0), 24);
     arm_gr_stale_peer_for_burst(
         &mut burst,
         gr_peer,
         gr_prefix,
-        tokio::time::Instant::now() + Duration::from_millis(200),
+        tokio::time::Instant::now() + Duration::from_secs(1),
     );
 
     let OrrClientBurst {
@@ -3333,21 +3323,18 @@ async fn expiry_cutoff_is_captured_mid_bgpls_burst_before_post_deadline_updates(
     manager.test_primary_update_hook = Some(Arc::new(move |update| {
         if matches!(update, RibUpdate::BgpLsRoutesReceived { .. }) {
             let n = seen_for_hook.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
-            if n == 1 {
-                // Deadline passes during UPDATE #1 while only UPDATE #2 is queued.
-                std::thread::sleep(Duration::from_millis(250));
-            } else if n == 2 {
-                // Post-deadline UPDATE #3 restores A→X to metric 1: if the
-                // cutoff was not captured before UPDATE #2, #3 coalesces into
+            if n == 3 {
+                // Post-deadline UPDATE #4 restores A→X to metric 1: if the
+                // cutoff was not captured before UPDATE #3, #4 coalesces into
                 // the burst and cancels #1's flip to NH-Y before expiry fires.
                 if let Some(sender) = tx_hook.lock().unwrap().take() {
                     sender
                         .try_send(feed_update(vec![a_x_link(1)], vec![]))
                         .unwrap();
                 }
-            } else if n == 3 {
+            } else if n == 4 {
                 // Drain the pre-expiry resync and expiry withdrawal so the
-                // whole-table operation latch is free for UPDATE #3's resync.
+                // whole-table operation latch is free for UPDATE #4's resync.
                 drain_orr_and_gr_events(
                     &mut out_for_hook.lock().unwrap(),
                     gr_prefix,
@@ -3358,13 +3345,22 @@ async fn expiry_cutoff_is_captured_mid_bgpls_burst_before_post_deadline_updates(
     }));
     for update in [
         feed_update(vec![a_x_link(100)], vec![]),
+        feed_update(vec![a_x_link(101)], vec![]),
         feed_update(vec![b_y_link(2)], vec![]),
     ] {
         tx.try_send(update).unwrap();
     }
     drop(tx);
-    let manager = Box::pin(manager.run_actor()).await;
-    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 3);
+    // Poll 1 dispatches UPDATE #1 and UPDATE #2 at t=0 (before GrStale is due)
+    // and yields mid-burst with only pre-deadline UPDATE #3 queued.
+    let mut actor = Box::pin(manager.run_actor());
+    assert!(!poll_once(&mut actor).await, "actor must yield mid-burst");
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
+    // Advance paused time past the GrStale deadline while only UPDATE #3 is
+    // queued; Poll 2 must capture cutoff=1 before draining UPDATE #3.
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let manager = actor.await;
+    assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 4);
     assert!(!manager.gr_stale_deadlines.contains_key(&gr_peer));
 
     drain_orr_and_gr_events(
