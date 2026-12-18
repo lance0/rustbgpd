@@ -299,14 +299,15 @@ class RetryDockerImageTests(unittest.TestCase):
         (self.path / "bin" / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
         (self.path / "bin" / "containerlab").write_text(textwrap.dedent("""\
             #!/bin/sh
+            prefix="${FAKE_LAB_PREFIX:-clab-lab-}"
             printf '%s\\n' "$1" >>"$FAKE_LOG/clab"
             if [ "$1" = "deploy" ]; then
               if [ "${FAKE_LAB_FAIL_FIRST_DEPLOY:-}" = "1" ] && [ ! -f "$FAKE_LOG/deploy_failed_once" ]; then
                 : >"$FAKE_LOG/deploy_failed_once"
-                printf '%s\\n' clab-lab-a >>"$FAKE_LOG/containers"
+                printf '%s\\n' "${prefix}a" >>"$FAKE_LOG/containers"
                 exit 1
               fi
-              if [ -f "$FAKE_LOG/containers" ] && awk 'index($0, "clab-lab-") == 1 { found = 1 } END { exit !found }' "$FAKE_LOG/containers"; then
+              if [ -f "$FAKE_LOG/containers" ] && awk -v prefix="$prefix" 'index($0, prefix) == 1 { found = 1 } END { exit !found }' "$FAKE_LOG/containers"; then
                 echo "Conflict. The container name is already in use" >&2
                 exit 1
               fi
@@ -391,6 +392,28 @@ class RetryDockerImageTests(unittest.TestCase):
         self.assertIn("containerlab deploy failed on attempt 1", result.stdout)
         self.assertEqual((self.path / "containers").read_text().splitlines(), ["clab-other-keep"])
         self.assertEqual((self.path / "clab").read_text().splitlines().count("deploy"), 2)
+
+    def test_retry_uses_topology_name_field_for_cleanup(self):
+        body = action_step("run-interop-test", "Run interop test with retry")["run"]
+        env = self.lab_env()
+        original = Path(env["INTEROP_TOPOLOGY"])
+        topology = self.path / "file-basename.clab.yml"
+        topology.write_text("name: configured-topology\n" + original.read_text())
+        env = {
+            **env,
+            "INTEROP_TOPOLOGY": str(topology),
+            "FAKE_LAB_PREFIX": "clab-configured-topology-",
+        }
+        (self.path / "containers").write_text(
+            "clab-configured-topology-a\nclab-file-basename-a\n"
+        )
+        result = subprocess.run(
+            ["bash", "-c", body], cwd=ROOT, env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertEqual(
+            (self.path / "containers").read_text().splitlines(), ["clab-file-basename-a"]
+        )
 
     def test_bad_metadata_fails_before_pull(self):
         for label in ("9.1", "9.3"):

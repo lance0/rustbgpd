@@ -42,8 +42,32 @@ runs:
         topology="${INTEROP_TOPOLOGY}"
         script="${INTEROP_SCRIPT}"
         max_attempts="${INTEROP_MAX_ATTEMPTS}"
-        topology_name="$(basename "$topology" .clab.yml)"
-        label="${INTEROP_LABEL:-$topology_name}"
+        label="${INTEROP_LABEL:-$(basename "$topology" .clab.yml)}"
+
+        if [ ! -f "$topology" ]; then
+          echo "::error::interop test topology not found: $topology"
+          exit 2
+        fi
+        if [ ! -f "$script" ]; then
+          echo "::error::interop test script not found: $script"
+          exit 2
+        fi
+
+        # Containerlab names containers clab-<topology name>-<node>. The
+        # top-level `name:` field can differ from the file basename.
+        topology_name="$(
+          awk '
+            /^name:[[:space:]]*/ {
+              value = $0
+              sub(/^name:[[:space:]]*/, "", value)
+              sub(/[[:space:]]*$/, "", value)
+              gsub(/^["\047]|["\047]$/, "", value)
+              print value
+              exit
+            }
+          ' "$topology"
+        )"
+        topology_name="${topology_name:-$(basename "$topology" .clab.yml)}"
         clab_prefix="clab-${topology_name}-"
 
         # A deploy that times out during container creation can leave containers
@@ -59,15 +83,6 @@ runs:
             docker rm -f "${leftovers[@]}" >/dev/null 2>&1 || true
           fi
         }
-
-        if [ ! -f "$topology" ]; then
-          echo "::error::interop test topology not found: $topology"
-          exit 2
-        fi
-        if [ ! -f "$script" ]; then
-          echo "::error::interop test script not found: $script"
-          exit 2
-        fi
 
         # Pull each topology image that is not already local through the
         # bounded registry retry: containerlab's own deploy-time pull makes
