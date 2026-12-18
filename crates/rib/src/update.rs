@@ -3975,11 +3975,13 @@ pub enum RibUpdate {
     /// Destinations are the sessions registered for outbound updates plus,
     /// when `managed` is set, every managed peer without one, in
     /// destination order per key, keys in query order, at most `page_size`
-    /// entries per page. The caller bounds `keys` (non-empty, unique, at most
-    /// [`crate::manager::LOCAL_ROUTE_EXPORT_MAX_KEYS`]).
+    /// entries per page. The caller bounds `keys` (non-empty, unique parsed
+    /// keys, at most [`crate::manager::LOCAL_ROUTE_EXPORT_MAX_KEYS`]).
     QueryLocalRouteExport {
-        /// Local route keys, in walk order.
-        keys: Vec<(Prefix, u32)>,
+        /// Local route keys, in walk order. `None` holds the place of a key
+        /// the caller could not parse: it lists like a key with no local
+        /// route.
+        keys: Vec<Option<(Prefix, u32)>>,
         /// Managed peers, listed as not Established unless registered.
         managed: Option<Vec<ExportDestination>>,
         /// Resume here, provided the walk's state still matches the version
