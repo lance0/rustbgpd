@@ -774,6 +774,81 @@ async fn writers_closed_during_reload_leave_a_paged_departure() {
     }
 }
 
+/// A collision `PeerUp` for a moving member, queued while the reload build
+/// pages and its old session is still registered, waits for the commit. The
+/// old session moves on the shared delta and the reply hands back nobody.
+/// Then the new session replaces the old output and is sent the new table,
+/// then one End-of-RIB.
+#[tokio::test(start_paused = true)]
+async fn a_collision_peer_up_waits_for_the_reload_build_commit() {
+    let mut fleet = Fleet::new(4096, false, OLD);
+    fleet.manager.first_group_build_min_routes = 1;
+    let peer = receiver(1);
+    let source = fleet.manager.grouped_member_of(peer).unwrap();
+    let mut reply = start(&mut fleet, &policy(NEW), false);
+    fleet.manager.advance_first_group_build();
+    assert!(fleet.manager.accepted_reload_build());
+    let (out, mut fresh) = mpsc::channel(128);
+    let mut up = test_peer_up(peer, 2, out);
+    let RibUpdate::PeerUp { export_policy, .. } = &mut up else {
+        unreachable!()
+    };
+    *export_policy = Some(policy(NEW));
+    fleet.tx.try_send(up).unwrap();
+    fleet.manager.actor_turn_check = Some(|m| {
+        if m.accepted_reload_build() {
+            assert_eq!(
+                m.current_session_id(receiver(1)),
+                Some(1),
+                "the collision PeerUp was applied mid-build"
+            );
+        }
+    });
+    let Fleet {
+        manager,
+        tx,
+        mut feeds,
+        mut wire,
+        ..
+    } = fleet;
+    drop(tx);
+    let manager = tokio::time::timeout(Duration::from_secs(1), Box::pin(manager.run_actor()))
+        .await
+        .expect("the reload and the PeerUp must both finish");
+    assert!(reply.received(), "the reload replied");
+    let expected = expected_table(&manager, NEW);
+    for (rx, view) in feeds.iter_mut().zip(&mut wire) {
+        fold(rx, view);
+        assert_eq!(
+            view, &expected,
+            "the old sessions moved on the shared delta"
+        );
+    }
+    let mut table = Wire::new();
+    let mut markers = 0;
+    while let Ok(update) = fresh.try_recv().map(delivered) {
+        assert_eq!(update.unicast_withdrawals().count(), 0);
+        for row in update.announce.iter() {
+            assert_eq!(markers, 0, "row after the End-of-RIB");
+            table.insert(
+                row.prefix,
+                (row.peer, row.local_pref(), row.communities().to_vec()),
+            );
+        }
+        markers += update.end_of_rib.len();
+    }
+    assert_eq!(table, expected, "the new session's table");
+    assert_eq!(markers, 1);
+    assert_eq!(manager.current_session_id(peer), Some(2));
+    let destination = manager.grouped_member_of(receiver(2));
+    assert!(destination.is_some() && destination != Some(source));
+    assert_eq!(manager.grouped_member_of(peer), destination);
+    assert!(manager.first_group_build.is_none());
+    assert!(manager.dirty_peers.is_empty());
+    assert!(manager.eor_pending(peer).is_empty());
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+}
+
 fn apply_empty_clean_batch(manager: &mut RibManager) {
     let (reply, mut rx) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {

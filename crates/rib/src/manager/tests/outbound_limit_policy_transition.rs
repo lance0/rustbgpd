@@ -1328,3 +1328,114 @@ async fn one_reload_transaction_moves_the_limit_and_the_export_policy_together()
         );
     }
 }
+
+/// A limit change queued behind a clean transition waits for its commit
+/// (the run loop's fence) and replies after the cohort. It raises the
+/// blocked member's limit and gives its unlimited sibling a first one. The
+/// commit uses the limits in force when the transition began: it sets the
+/// blocked member aside and moves the sibling. Then the raised member is
+/// sent the prefix it was denied, its paced move gives it the new
+/// attributes, and both members end admitted to both prefixes.
+#[tokio::test]
+async fn a_limit_change_queued_mid_clean_transition_waits_for_the_commit() {
+    let mut lab = Lab::new(Limit::Live, false, &community_chain(OLD));
+    lab.announce("initial", &[(1, 100), (2, 100)]);
+    assert_eq!(lab.row(LIMITED), (1, Some(1), true), "FIXTURE: blocking");
+    let both = BTreeSet::from([prefix(1), prefix(2)]);
+    let policy = community_chain(NEW);
+    let (tx, rx) = mpsc::channel(4);
+    lab.manager.rx = rx;
+    let (reply, prepared) = oneshot::channel();
+    tx.try_send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
+        peer: lab.peers[0],
+        export_policy: Some(policy.clone()),
+        reply,
+    })
+    .unwrap();
+    let (_idle_tx, idle) = mpsc::channel(1);
+    let spare = RibManager::new(idle, dummy_query_rx(), None, None, BgpMetrics::new());
+    let actor = tokio::spawn(std::mem::replace(&mut lab.manager, spare).run_actor());
+    prepared.await.unwrap().expect("FIXTURE: prepare");
+    let replacements = lab
+        .peers
+        .iter()
+        .map(|&peer| PeerExportPolicyReplacement {
+            original_registration: None,
+            peer,
+            export_policy: Some(policy.clone()),
+        })
+        .collect();
+    let (reply, mut cohort) = oneshot::channel();
+    let (prepare_reply, limit_prepared) = oneshot::channel();
+    let (apply_reply, limit_applied) = oneshot::channel();
+    for message in [
+        RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
+            replacements,
+            reply,
+        },
+        RibUpdate::PrepareOutboundPrefixLimits {
+            txn: 2,
+            config: limit_config(
+                &[
+                    (lab.peers[LIMITED], Some(2), None),
+                    (lab.peers[SIBLING], Some(2), None),
+                ],
+                &[],
+            ),
+            reply: prepare_reply,
+        },
+        RibUpdate::ApplyOutboundPrefixLimits {
+            txn: 2,
+            activate: true,
+            reply: apply_reply,
+        },
+    ] {
+        tx.try_send(message).unwrap();
+    }
+    // The actor yields between transition polls, so a change applied at a
+    // poll would reply while the cohort reply is still unsent.
+    assert_eq!(limit_prepared.await.unwrap(), Ok(()));
+    assert_eq!(
+        cohort
+            .try_recv()
+            .expect("the limit change replied before the commit"),
+        Ok(ExportPolicyCohortOutcome::CommittedExcept {
+            peers: vec![lab.peers[LIMITED]],
+            prepared_batch: None,
+        }),
+        "the commit read the limits in force when the transition began"
+    );
+    assert_eq!(limit_applied.await.unwrap(), Ok(()));
+    drop(tx);
+    lab.manager = actor.await.unwrap();
+    lab.ticks("raised");
+    assert_eq!(
+        lab.holds(LIMITED),
+        both,
+        "the raise admits the denied prefix"
+    );
+    assert!(lab.held[LIMITED].values().all(|tags| tags.contains(&OLD)));
+    assert!(lab.held[SIBLING].values().all(|tags| tags.contains(&NEW)));
+    lab.apply_returned(vec![lab.peers[LIMITED]], &policy);
+    lab.ticks("moved");
+    for index in [LIMITED, SIBLING] {
+        assert_eq!(lab.holds(index), both, "member {index}");
+        assert!(
+            lab.held[index].values().all(|tags| tags.contains(&NEW)),
+            "member {index} under the new chain"
+        );
+        assert_eq!(lab.listed(index), both, "listed {index}");
+    }
+    for index in [LIMITED, SIBLING] {
+        assert_eq!(lab.row(index), (2, Some(2), false), "limit {index}");
+        lab.assert_admitted(index, &both);
+    }
+    assert_eq!(
+        lab.manager.grouped_member_of(lab.peers[LIMITED]),
+        lab.manager.grouped_member_of(lab.peers[SIBLING])
+    );
+    assert!(lab.manager.dirty_peers.is_empty());
+    assert_paced_fallbacks(&lab.manager.metrics, &[]);
+}
