@@ -1086,6 +1086,7 @@ impl PeerManager {
             slow_peer_isolation: tc.slow_peer_isolation,
             fast_external_failover: tc.fast_external_failover,
             interpret_rfc1997: tc.interpret_rfc1997,
+            accept_origin_validation_state: tc.accept_origin_validation_state,
             rs_control_communities: tc.rs_control_communities,
             remove_private_as: tc.remove_private_as,
             discard_path_attributes: tc.discard_path_attributes.clone(),

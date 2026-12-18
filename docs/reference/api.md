@@ -795,8 +795,9 @@ and headroom reporting.
 
 `NeighborState.effective_posture` is a read-only snapshot of the resolved
 running neighbor posture: NEXT_HOP ownership enforcement, RFC 1997
-interpretation, route-server control-community handling, and the optional ORR
-vantage. The containing message is always present from a current daemon, so
+interpretation, RFC 8097 Origin Validation State acceptance, route-server
+control-community handling, and the optional ORR vantage. The containing
+message is always present from a current daemon, so
 explicit `false` remains distinguishable from an older daemon that omitted the
 field. Clients must render an absent message, `UNSPECIFIED`, and unrecognized
 future ownership modes as unknown rather than disabled.

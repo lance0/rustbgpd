@@ -2617,6 +2617,10 @@ pub enum ConfigFieldImpact {
 ///   `RestartRequired`. Only the SIGHUP coordinator can prove that a complete
 ///   candidate is a supported ordered generation shape and apply it
 ///   across the listener plus every affected managed session.
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat reload-matrix field-to-impact mapping"
+)]
 fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)> {
     Some(match field {
         "description"
@@ -2704,6 +2708,7 @@ fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)>
         | "per_client_best"
         | "next_hop_ownership"
         | "interpret_rfc1997"
+        | "accept_origin_validation_state"
         | "rs_control_communities"
         | "slow_peer_threshold_pct"
         | "slow_peer_duration"
@@ -2902,6 +2907,7 @@ pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldCha
     cmp_field!(per_client_best);
     cmp_field!(next_hop_ownership);
     cmp_field!(interpret_rfc1997);
+    cmp_field!(accept_origin_validation_state);
     cmp_field!(rs_control_communities);
     cmp_field!(role);
     cmp_field!(strict_role);
@@ -3057,6 +3063,7 @@ fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
         && old.per_client_best == new.per_client_best
         && old.next_hop_ownership == new.next_hop_ownership
         && old.interpret_rfc1997 == new.interpret_rfc1997
+        && old.accept_origin_validation_state == new.accept_origin_validation_state
         && old.rs_control_communities == new.rs_control_communities
         && old.role == new.role
         && old.strict_role == new.strict_role
@@ -4202,6 +4209,12 @@ impl Config {
                     .interpret_rfc1997
                     .or_else(|| group.and_then(|g| g.interpret_rfc1997))
                     .unwrap_or_else(|| neighbor.route_server_client != Some(true)),
+            );
+            neighbor.accept_origin_validation_state = Some(
+                neighbor
+                    .accept_origin_validation_state
+                    .or_else(|| group.and_then(|g| g.accept_origin_validation_state))
+                    .unwrap_or(false),
             );
             neighbor.rs_control_communities = Some(
                 neighbor
@@ -7834,6 +7847,7 @@ pub fn describe_peer_group_changes(
     cmp_field!(per_client_best);
     cmp_field!(next_hop_ownership);
     cmp_field!(interpret_rfc1997);
+    cmp_field!(accept_origin_validation_state);
     cmp_field!(rs_control_communities);
     cmp_field!(role);
     cmp_field!(strict_role);
@@ -7903,6 +7917,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
         send_non_transitive_extended_communities,
         next_hop_ownership,
         interpret_rfc1997,
+        accept_origin_validation_state,
         rs_control_communities,
         role,
         strict_role,
@@ -7970,6 +7985,7 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
     target.send_non_transitive_extended_communities = send_non_transitive_extended_communities;
     target.next_hop_ownership = next_hop_ownership;
     target.interpret_rfc1997 = interpret_rfc1997;
+    target.accept_origin_validation_state = accept_origin_validation_state;
     target.rs_control_communities = rs_control_communities;
     target.role = role;
     target.strict_role = strict_role;
