@@ -69,9 +69,14 @@ mod unnumbered {
 
     pub(crate) enum Unnumbered {}
     pub(crate) enum DiscoveryEvent {}
+    pub(super) enum GtsmCompletion {}
     #[derive(Default)]
     pub(crate) struct UnnumberedRuntime {
         pub(crate) config_due: bool,
+    }
+
+    impl UnnumberedRuntime {
+        pub(super) fn clear_gtsm_in_flight(&mut self) {}
     }
 
     impl Unnumbered {
@@ -92,6 +97,12 @@ mod unnumbered {
         }
         pub(super) fn handle_discovery_event(&mut self, event: DiscoveryEvent) {
             match event {}
+        }
+        pub(super) async fn receive_gtsm_completion(_: &mut UnnumberedRuntime) -> GtsmCompletion {
+            std::future::pending().await
+        }
+        pub(super) fn finish_gtsm_completion(&mut self, completion: GtsmCompletion) {
+            match completion {}
         }
         pub(super) fn unnumbered_reconcile_due(&self) -> bool {
             false
@@ -3686,6 +3697,7 @@ impl PeerManager {
                     }
                 }
                 // Final lifetime-0 Router Advertisements (RFC 4861 §6.2.5).
+                self.unnumbered_runtime.clear_gtsm_in_flight();
                 if let Some(unnumbered) = self.unnumbered.take() {
                     unnumbered.shutdown().await;
                 }
@@ -4102,6 +4114,9 @@ impl PeerManager {
                     if let Some(event) = event {
                         self.handle_discovery_event(event);
                     }
+                }
+                completion = Self::receive_gtsm_completion(&mut self.unnumbered_runtime) => {
+                    self.finish_gtsm_completion(completion);
                 }
                 () = async {
                     match unnumbered_retry_at {
