@@ -621,11 +621,12 @@ async fn takeover_respects_range_removal_and_admission_gates() {
     rib_task.abort();
 }
 
-/// Case 3 (disable, post-promotion range removal, and rollback reap):
+/// Case 3 (disable, post-promotion range removal, and idle release):
 /// disabling during takeover stops pending and primary; deleting the range
-/// after promotion or reaping via rollback cleans up the dormant retention.
+/// after promotion preserves an enabled member until it goes idle, and idle
+/// release of a disabled member cleans up the dormant retention.
 #[tokio::test]
-async fn takeover_respects_disable_post_promotion_removal_and_rollback() {
+async fn takeover_respects_disable_post_promotion_removal_and_idle_release() {
     // Disabling during takeover closes the pending candidate and stops primary.
     let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
     let mut old = accept(&mut mgr).await;

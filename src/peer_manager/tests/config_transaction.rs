@@ -1284,7 +1284,7 @@ async fn stage_config_snapshot_rebuilds_matcher_and_returns_previous_toml() {
 }
 
 #[tokio::test]
-async fn staged_snapshot_fences_dynamic_accept_and_commit_admits_candidate_range() {
+async fn staged_snapshot_fences_dynamic_accept_and_rollback_restores_prior_ranges() {
     let (tx, rx) = mpsc::channel(16);
     let (internal_tx, internal_rx) = mpsc::channel(1);
     let (rib_tx, _rib_rx) = mpsc::channel(64);
@@ -1388,6 +1388,90 @@ async fn staged_snapshot_fences_dynamic_accept_and_commit_admits_candidate_range
 
     drop(client_stream);
     drop(client_stream2);
+    tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn committed_snapshot_stage_admits_dynamic_inbound_with_candidate_peer_group() {
+    let (tx, rx) = mpsc::channel(16);
+    let (internal_tx, internal_rx) = mpsc::channel(1);
+    let (rib_tx, _rib_rx) = mpsc::channel(64);
+    let mut initial = make_dynamic_manager_config();
+    initial.dynamic_neighbors.clear();
+
+    let mut candidate = initial.clone();
+    candidate.dynamic_neighbors = vec![crate::config::DynamicNeighborConfig {
+        prefix: "127.0.0.0/8".to_string(),
+        peer_group: "ix-members".to_string(),
+        remote_asn: 0,
+        description: Some("candidate-only".to_string()),
+        tcp_ao: None,
+        bfd: None,
+    }];
+
+    let manager = PeerManager::new_with_config(
+        rx,
+        internal_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        initial,
+    );
+    let handle = tokio::spawn(manager.run());
+
+    let (stage_tx, stage_rx) = oneshot::channel();
+    internal_tx
+        .send(InternalCommand::StageTransactionConfig {
+            candidate: Box::new(candidate),
+            scope: TransactionConfigScope::Full,
+            reply: stage_tx,
+        })
+        .await
+        .unwrap();
+    let _rollback = stage_rx.await.unwrap().unwrap();
+
+    let (commit_tx, commit_rx) = oneshot::channel();
+    tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply: commit_tx })
+        .await
+        .unwrap();
+    commit_rx.await.unwrap().unwrap();
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let client = tokio::spawn(async move { TcpStream::connect(listener_addr).await.unwrap() });
+    let (server_stream, remote_addr) = listener.accept().await.unwrap();
+    let client_stream = client.await.unwrap();
+    tx.send(PeerManagerCommand::AcceptInbound {
+        stream: server_stream,
+        peer_addr: remote_addr,
+        tcp_ao_info: None,
+        tcp_ao_generation: None,
+    })
+    .await
+    .unwrap();
+
+    let (list_tx, list_rx) = oneshot::channel();
+    tx.send(PeerManagerCommand::ListPeers { reply: list_tx })
+        .await
+        .unwrap();
+    let peers = list_rx.await.unwrap();
+    assert_eq!(
+        peers.len(),
+        1,
+        "dynamic inbound should be accepted once the staged snapshot is committed"
+    );
+    assert_eq!(
+        peers[0].accepted_dynamic_range.as_ref().unwrap().peer_group,
+        "ix-members"
+    );
+
+    drop(client_stream);
     tx.send(PeerManagerCommand::Shutdown).await.unwrap();
     handle.await.unwrap();
 }
@@ -2373,16 +2457,26 @@ async fn unrelated_full_transaction_rollback_preserves_enabled_and_releases_idle
         })
         .unwrap();
 
-    // Barrier while staged: disabled member is still held and retained member
-    // has not yet been deleted from the RIB.
-    let mut saw_retained_delete_while_staged = false;
-    let peers_while_staged = list_peers().await;
+    // Wait until `BackToIdle` is processed and `retained_addr` moves out of
+    // live `peers` into `retained_dynamic` before sending the rollback.
+    let peers_while_staged = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let peers = list_peers().await;
+            if peers.iter().all(|peer| peer.address != retained_addr) {
+                return peers;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("retained member left live peer inventory while staged");
     assert!(
         peers_while_staged
             .iter()
             .any(|peer| peer.address == disabled_addr && !peer.enabled),
         "disabled member stays deferred while staged"
     );
+    let mut saw_retained_delete_while_staged = false;
     while let Ok(update) = rib_rx.try_recv() {
         if matches!(update, RibUpdate::PeerDeleted { peer, .. } if peer == retained_peer) {
             saw_retained_delete_while_staged = true;
