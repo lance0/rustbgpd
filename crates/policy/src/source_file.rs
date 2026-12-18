@@ -1,7 +1,7 @@
 //! Descriptor-bound source reads and retained config-backup protection.
 
 #[cfg(unix)]
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{File, Metadata};
 use std::io;
 #[cfg(unix)]
@@ -26,6 +26,9 @@ macro_rules! count {
 pub const MAX_BACKUP_DIRECTORY_ENTRIES: usize = 4096;
 #[cfg(unix)]
 const MAX_PATH_COMPONENTS: usize = 4096;
+/// Keep a bounded history of superseded published config inodes protected.
+#[cfg(unix)]
+const MAX_SUPERSEDED_PUBLISHED_IDENTITIES: usize = 8;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -50,6 +53,8 @@ pub struct SourceFileTarget {
     parent: Arc<File>,
     #[cfg(unix)]
     accepted_file: Arc<Mutex<Option<Arc<File>>>>,
+    #[cfg(unix)]
+    superseded: Arc<Mutex<VecDeque<FileIdentity>>>,
     #[cfg(unix)]
     identity: FileIdentity,
 }
@@ -117,6 +122,8 @@ impl SourceFileTarget {
             #[cfg(unix)]
             accepted_file: Arc::new(Mutex::new(None)),
             #[cfg(unix)]
+            superseded: Arc::new(Mutex::new(VecDeque::new())),
+            #[cfg(unix)]
             identity: FileIdentity::of(&metadata),
         })
     }
@@ -146,6 +153,8 @@ impl SourceFileTarget {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone(),
             )),
+            #[cfg(unix)]
+            superseded: Arc::clone(&self.superseded),
         }
     }
 
@@ -154,10 +163,23 @@ impl SourceFileTarget {
     pub fn record_published_file(&self, file: File) {
         #[cfg(unix)]
         {
-            *self
+            let new_identity = file
+                .metadata()
+                .ok()
+                .map(|metadata| FileIdentity::of(&metadata));
+            let mut accepted = self
                 .accepted_file
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(file));
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(previous) = accepted.as_ref()
+                && let Ok(metadata) = previous.metadata()
+            {
+                let identity = FileIdentity::of(&metadata);
+                if Some(identity) != new_identity {
+                    remember_superseded(&self.superseded, identity);
+                }
+            }
+            *accepted = Some(Arc::new(file));
         }
         #[cfg(not(unix))]
         let _ = file;
@@ -255,6 +277,8 @@ struct BackupSnapshot {
     accepted_file: Option<Arc<File>>,
     #[cfg(unix)]
     identities: HashSet<FileIdentity>,
+    #[cfg(unix)]
+    superseded_identities: Vec<FileIdentity>,
 }
 impl BackupSnapshot {
     fn check(&self) -> io::Result<()> {
@@ -407,6 +431,13 @@ impl SourceFileProtection {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
             identities,
+            superseded_identities: target
+                .superseded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .copied()
+                .collect(),
         };
         snapshot.check()?;
         Ok(snapshot)
@@ -460,7 +491,10 @@ impl SourceFileProtection {
         #[cfg(unix)]
         {
             if let Some(backups) = &self.backups {
-                if backups.identities.contains(&FileIdentity::of(metadata)) {
+                let identity = FileIdentity::of(metadata);
+                if backups.identities.contains(&identity)
+                    || backups.superseded_identities.contains(&identity)
+                {
                     return Err(denied());
                 }
                 if let Some(file) = &backups.accepted_file {
@@ -525,6 +559,20 @@ fn denied() -> io::Error {
 #[cfg(unix)]
 fn errno(error: nix::errno::Errno) -> io::Error {
     io::Error::from_raw_os_error(error as i32)
+}
+
+#[cfg(unix)]
+fn remember_superseded(superseded: &Mutex<VecDeque<FileIdentity>>, identity: FileIdentity) {
+    let mut identities = superseded
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if identities.contains(&identity) {
+        return;
+    }
+    if identities.len() == MAX_SUPERSEDED_PUBLISHED_IDENTITIES {
+        identities.pop_front();
+    }
+    identities.push_back(identity);
 }
 
 fn same_file(left: &Metadata, right: &Metadata) -> bool {
@@ -764,6 +812,23 @@ mod tests {
                 .check_opened(&alias, &std::fs::metadata(&alias).unwrap())
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn published_identity_history_is_bounded() {
+        let (dir, target, config) = fixture();
+        let initial = FileIdentity::of(&std::fs::metadata(&config).unwrap());
+        for index in 0..MAX_SUPERSEDED_PUBLISHED_IDENTITIES + 2 {
+            let path = dir.path().join(format!("published-{index}"));
+            std::fs::write(&path, "published").unwrap();
+            target.record_published_file(File::open(&path).unwrap());
+        }
+        let identities = target
+            .superseded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(identities.len(), MAX_SUPERSEDED_PUBLISHED_IDENTITIES);
+        assert!(!identities.contains(&initial));
     }
 
     #[test]

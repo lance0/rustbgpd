@@ -2024,6 +2024,10 @@ log_format = "json"
                 read_regular_file_bounded_protected(&published_alias, 1024 * 1024, &published)
                     .is_err()
             );
+            assert!(
+                read_regular_file_bounded_protected(&old_alias, 1024 * 1024, &published).is_err(),
+                "a hardlink to the superseded published inode must stay protected"
+            );
             let replacement = base.join("replacement");
             std::fs::write(&replacement, "benign replacement").unwrap();
             std::fs::rename(&replacement, &path).unwrap();
