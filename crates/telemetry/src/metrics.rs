@@ -773,6 +773,14 @@ pub const RPKI_TASKS: [&str; 3] = [
     RPKI_TASK_VRP_FORWARDER,
     RPKI_TASK_ASPA_FORWARDER,
 ];
+/// `limit` label of `bgp_rpki_rtr_record_limit_refusals_total` for
+/// `[rpki] max_records_per_cache`.
+pub const RPKI_RECORD_LIMIT_PER_CACHE: &str = "per_cache";
+/// `limit` label of `bgp_rpki_rtr_record_limit_refusals_total` for
+/// `[rpki] max_records_total`.
+pub const RPKI_RECORD_LIMIT_TOTAL: &str = "total";
+/// Every `limit` label of `bgp_rpki_rtr_record_limit_refusals_total`.
+pub const RPKI_RECORD_LIMITS: [&str; 2] = [RPKI_RECORD_LIMIT_PER_CACHE, RPKI_RECORD_LIMIT_TOTAL];
 
 /// Closed `work_unit` vocabulary of
 /// `bgp_rib_actor_work_duration_seconds`. The RIB passes the enum, never a
@@ -1355,6 +1363,7 @@ struct BgpMetricsInner {
     rpki_cache_end_of_data_ready: IntGaugeVec,
     rpki_cache_connected: IntGaugeVec,
     rpki_rtr_client_restarts: IntCounterVec,
+    rpki_rtr_record_limit_refusals: IntCounterVec,
     rpki_cache_resync_pending: IntGaugeVec,
     rpki_task_restarts: IntCounterVec,
     rpki_cache_end_of_data_accepted_at: Arc<Mutex<BTreeMap<String, Instant>>>,
@@ -3261,6 +3270,15 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
+        let rpki_rtr_record_limit_refusals = IntCounterVec::new(
+            Opts::new(
+                "bgp_rpki_rtr_record_limit_refusals_total",
+                "Times this cache's RTR session was refused for exceeding a configured RPKI record limit; limit is per_cache (max_records_per_cache) or total (max_records_total); the cache keeps its last accepted data and the next connection asks for a full table with a Reset Query",
+            ),
+            &["cache", "limit"],
+        )
+        .expect("valid metric definition");
+
         let rpki_cache_resync_pending = IntGaugeVec::new(
             Opts::new(
                 "bgp_rpki_cache_resync_pending",
@@ -4502,6 +4520,9 @@ impl BgpMetrics {
             .register(Box::new(rpki_rtr_client_restarts.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(rpki_rtr_record_limit_refusals.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(rpki_cache_resync_pending.clone()))
             .expect("metric not already registered");
         registry
@@ -4928,6 +4949,7 @@ impl BgpMetrics {
             rpki_cache_end_of_data_ready,
             rpki_cache_connected,
             rpki_rtr_client_restarts,
+            rpki_rtr_record_limit_refusals,
             rpki_cache_resync_pending,
             rpki_task_restarts,
             rpki_cache_end_of_data_accepted_at,
@@ -7641,6 +7663,24 @@ impl BgpMetrics {
             .inc();
     }
 
+    /// Seed one cache's record-limit refusal counter at zero for both limits.
+    pub fn seed_rpki_rtr_record_limit_refusals(&self, cache: &str) {
+        for limit in RPKI_RECORD_LIMITS {
+            let _ = self
+                .0
+                .rpki_rtr_record_limit_refusals
+                .with_label_values(&[cache, limit]);
+        }
+    }
+
+    /// Count one RTR session refusal for a configured record limit.
+    pub fn record_rpki_rtr_record_limit_refusal(&self, cache: &str, limit: &str) {
+        self.0
+            .rpki_rtr_record_limit_refusals
+            .with_label_values(&[cache, limit])
+            .inc();
+    }
+
     /// Set whether the VRP manager is waiting for a full table from one
     /// configured cache after losing one of its updates.
     pub fn set_rpki_cache_resync_pending(&self, cache: &str, pending: bool) {
@@ -9992,6 +10032,39 @@ mod tests {
         assert!(text.contains("bgp_rpki_task_restarts_total{task=\"vrp_forwarder\"} 0"));
         assert!(text.contains("bgp_rpki_cache_resync_pending{cache=\"192.0.2.10:3323\"} 1"));
         assert!(text.contains("bgp_rpki_cache_resync_pending{cache=\"192.0.2.11:3323\"} 0"));
+    }
+
+    #[test]
+    fn rpki_rtr_record_limit_refusals_are_seeded_and_counted_per_cache_and_limit() {
+        let m = BgpMetrics::new();
+        m.seed_rpki_rtr_record_limit_refusals("192.0.2.10:3323");
+        let seeded = gather_text(&m);
+        assert!(
+            seeded.contains(
+                "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.10:3323\",limit=\"per_cache\"} 0"
+            ),
+            "{seeded}"
+        );
+        assert!(
+            seeded.contains(
+                "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.10:3323\",limit=\"total\"} 0"
+            ),
+            "{seeded}"
+        );
+        m.record_rpki_rtr_record_limit_refusal("192.0.2.10:3323", RPKI_RECORD_LIMIT_PER_CACHE);
+        let text = gather_text(&m);
+        assert!(
+            text.contains(
+                "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.10:3323\",limit=\"per_cache\"} 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.10:3323\",limit=\"total\"} 0"
+            ),
+            "{text}"
+        );
     }
 
     #[test]

@@ -4542,6 +4542,7 @@ fn observe_rpki_cache_metrics(
         metrics.set_rpki_cache_end_of_data_ready(&label, false);
         metrics.set_rpki_cache_connected(&label, false);
         metrics.seed_rpki_rtr_client_restarts(&label);
+        metrics.seed_rpki_rtr_record_limit_refusals(&label);
         metrics.set_rpki_cache_resync_pending(&label, false);
     }
     let readiness = metrics.clone();
@@ -6071,8 +6072,10 @@ async fn run<T>(
             };
             let expire_metrics = metrics.clone();
             let restart_metrics = metrics.clone();
+            let record_limit_metrics = metrics.clone();
             let cache_label = addr.to_string();
             let restart_label = cache_label.clone();
+            let record_limit_label = cache_label.clone();
             let client = rustbgpd_rpki::RtrClient::new(client_config, cache_update_handle.clone())
                 .with_record_limits(max_cache_records, Arc::clone(&record_budget))
                 .with_expire_observer(move |secs| {
@@ -6080,6 +6083,18 @@ async fn run<T>(
                 })
                 .with_restart_observer(move || {
                     restart_metrics.record_rpki_rtr_client_restart(&restart_label);
+                })
+                .with_record_limit_observer(move |kind| {
+                    let limit = match kind {
+                        rustbgpd_rpki::RecordLimitKind::PerCache => {
+                            rustbgpd_telemetry::metrics::RPKI_RECORD_LIMIT_PER_CACHE
+                        }
+                        rustbgpd_rpki::RecordLimitKind::Total => {
+                            rustbgpd_telemetry::metrics::RPKI_RECORD_LIMIT_TOTAL
+                        }
+                    };
+                    record_limit_metrics
+                        .record_rpki_rtr_record_limit_refusal(&record_limit_label, limit);
                 });
             // Authenticated caches dial through the transport crate so TCP MD5
             // or TCP-AO is installed before the SYN leaves; the material was
