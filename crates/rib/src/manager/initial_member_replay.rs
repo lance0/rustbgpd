@@ -788,6 +788,7 @@ impl RibManager {
         // A forced resync the reconcile had not finished passes to the
         // owner that takes over this session's table.
         if replay.forced && self.outbound_session_ids.get(&peer) == Some(&replay.session) {
+            self.force_outbound_done.remove(&peer);
             self.force_outbound_peers.insert(peer);
         }
         // A released slot or proof budget may admit a waiting registration.
@@ -885,7 +886,7 @@ impl RibManager {
         {
             // The dirty mark's force bit holds as a forced resync's does.
             let marked_force =
-                dirty && self.dirty_peers.remove(&peer) && self.force_outbound_peers.remove(&peer);
+                dirty && self.dirty_peers.remove(&peer) && self.clear_force_outbound(peer);
             let episode = dirty.then(|| {
                 self.dirty_since
                     .get(&peer)
@@ -913,7 +914,7 @@ impl RibManager {
             if pending {
                 replay.forced |= cause == Cause::ForcedResync;
                 if cause == Cause::ForcedResync {
-                    self.force_outbound_peers.remove(&peer);
+                    self.clear_force_outbound(peer);
                     self.refresh_eor_retry(peer);
                 }
                 self.keep_rewinding_replay_queued(peer);
@@ -942,7 +943,7 @@ impl RibManager {
                 self.stop_replay_scan(peer, rode, universe);
                 self.keep_rewinding_replay_queued(peer);
                 if cause == Cause::ForcedResync {
-                    self.force_outbound_peers.remove(&peer);
+                    self.clear_force_outbound(peer);
                     self.refresh_eor_retry(peer);
                 }
                 self.note_paced_fallback(job, cause, peer);
@@ -1191,7 +1192,7 @@ impl RibManager {
     }
 
     fn enroll_grouped_reconcile(&mut self, peer: PeerId, gid: usize, rearms: u16) {
-        let forced = self.force_outbound_peers.remove(&peer);
+        let forced = self.clear_force_outbound(peer);
         self.dirty_peers.remove(&peer);
         self.initial_member_replays.one_turn.remove(&peer);
         let since = self

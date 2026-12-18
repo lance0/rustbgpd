@@ -1072,7 +1072,6 @@ fn a_discharged_labeled_rebuild_is_not_recorded_again_behind_the_unicast_hold() 
             !manager.owes_held_rebuild(peer, owed),
             "{case}: a discharged rebuild is recorded again"
         );
-
         refresh_request(&mut manager, peer, family);
         receivers[0].write();
         let answers = |receiver: &Receiver| {
@@ -1123,11 +1122,14 @@ fn a_discharged_labeled_rebuild_is_not_recorded_again_behind_the_unicast_hold() 
             [5, 6].map(|index| prefix(family, index)),
             "{case}: each withdrawal once"
         );
-        // The operator's replay runs again for every family when the
-        // unicast hold ends, so only the unforced case counts rows.
-        if !forced {
-            assert_eq!(wire.announced.len(), 7 + 2, "{case}: no duplicate row");
-        }
+        // The operator's refresh already replayed the labeled family while
+        // the unicast hold was open; the deferred forced resync at release
+        // must not replay that family again.
+        assert_eq!(
+            wire.announced.len(),
+            replayed + 7 + 2,
+            "{case}: no duplicate row at the unicast release"
+        );
         assert_eq!(wire.unicast_table, plain_table(4), "{case}");
         let waiter = &receivers[1].wire;
         assert_eq!(waiter.table, expected, "{case}: waiter table");

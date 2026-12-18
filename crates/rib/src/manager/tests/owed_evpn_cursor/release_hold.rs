@@ -392,9 +392,15 @@ fn a_force_waiting_for_unicast_leaves_the_evpn_release_rebuild_to_the_tick() {
     assert_eq!(receivers[0].wire.markers, 1);
     assert_eq!(receivers[0].wire.rows_after_marker, 0);
     assert!(manager.selection_deferred(V4));
+    let evpn_announces = receivers[0].wire.announced.len();
     end_of_rib(&mut manager, v4_waiter, 7, V4);
     drain_unicast_release(&mut manager);
     drain(&mut manager, &mut receivers);
+    assert_eq!(
+        receivers[0].wire.announced.len(),
+        evpn_announces,
+        "the unicast release must not replay the already-refreshed EVPN family"
+    );
     assert!(!manager.force_outbound_peers.contains(&peer));
     assert_idle(&manager, &receivers);
 }

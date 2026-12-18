@@ -2392,7 +2392,7 @@ impl RibManager {
         self.dirty_since.remove(&peer);
         // A forced resync is owed to the session whose channel it could not
         // reach; the next registration's initial table already sends it all.
-        self.force_outbound_peers.remove(&peer);
+        self.clear_force_outbound(peer);
         // Purge the peer's queued route batches. This upholds the
         // "peer rib must exist before chunk processing" expectation in
         // the distribution chunk handlers: `enqueue_routes_received`

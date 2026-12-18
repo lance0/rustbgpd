@@ -699,6 +699,22 @@ impl RibManager {
     /// for the rest. For a forced resync that is where the kept force bit
     /// stops being a pending resync, so the markers it held follow now; a
     /// dirty resync settled its markers at its own exit.
+    pub(super) fn record_forced_resync_coverage(&mut self, peer: PeerId) {
+        if self.force_outbound_peers.contains(&peer) && self.grouped_member_of(peer).is_none() {
+            let done: HashSet<(Afi, Safi)> = self
+                .peer_sendable_families
+                .get(&peer)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|family| !self.selection_deferred(*family))
+                .collect();
+            if !done.is_empty() {
+                self.force_outbound_done.insert(peer, done);
+            }
+        }
+    }
+
     pub(super) fn forced_resync_caught_up(
         &mut self,
         peer: PeerId,
@@ -706,6 +722,7 @@ impl RibManager {
         operation: Option<&mut OutboundOperation>,
     ) {
         self.set_selection_partial_caught_up(peer, true);
+        self.record_forced_resync_coverage(peer);
         if !dirty {
             self.resync_settles_eor(peer, operation);
         }

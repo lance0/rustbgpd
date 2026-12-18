@@ -1059,6 +1059,10 @@ pub struct RibManager {
     /// force is one-shot and doesn't leak into unrelated subsequent
     /// passes.
     force_outbound_peers: HashSet<PeerId>,
+    /// Families a forced resync already replayed in a partial pass under a
+    /// selection hold. When the hold releases, the remaining forced resync
+    /// skips these families instead of replaying them a second time.
+    force_outbound_done: HashMap<PeerId, HashSet<(Afi, Safi)>>,
     /// The End-of-RIB markers each session still owes, with the holds only
     /// they own (the ORF table, RT-Constrain membership, a refused send).
     eor: eor_hold::EorObligations,
@@ -3594,6 +3598,7 @@ impl RibManager {
             pending_inbound_refresh: BTreeMap::new(),
             pending_inbound_refresh_cursor: None,
             force_outbound_peers: HashSet::new(),
+            force_outbound_done: HashMap::new(),
             eor: eor_hold::EorObligations::default(),
             pending_refresh: HashMap::new(),
             pending_refresh_suppress_eor: HashSet::new(),
@@ -4442,6 +4447,13 @@ impl RibManager {
                 .record_bmp_loc_rib_source_drop("route_monitoring", reason);
             warn!(error = %e, "BMP event channel full or closed, dropping Loc-RIB route monitoring");
         }
+    }
+
+    /// Retire a forced replay and any coverage mask recorded by its partial
+    /// pass under a selection hold. Returns whether the force bit was set.
+    pub(super) fn clear_force_outbound(&mut self, peer: PeerId) -> bool {
+        self.force_outbound_done.remove(&peer);
+        self.force_outbound_peers.remove(&peer)
     }
 
     #[must_use]
@@ -5468,7 +5480,7 @@ impl RibManager {
             let withheld_force: Vec<PeerId> = withheld
                 .iter()
                 .copied()
-                .filter(|peer| self.force_outbound_peers.remove(peer))
+                .filter(|peer| self.clear_force_outbound(*peer))
                 .collect();
             self.dirty_peers = selected;
             // This unit is where a receiver the owed-row cap evicted is

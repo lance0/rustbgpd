@@ -11525,6 +11525,7 @@ impl RibManager {
             self.mark_outbound_dirty(peer);
         }
         self.set_selection_partial_caught_up(peer, false);
+        self.force_outbound_done.remove(&peer);
         self.force_outbound_peers.insert(peer);
         self.refresh_eor_retry(peer);
         self.distribute_scoped_resync([peer], HashMap::new(), false);
@@ -11823,6 +11824,7 @@ impl RibManager {
                 self.mark_outbound_dirty(peer);
             }
             self.set_selection_partial_caught_up(peer, false);
+            self.force_outbound_done.remove(&peer);
             self.force_outbound_peers.insert(peer);
             self.refresh_eor_retry(peer);
             if gated_flood {
@@ -14033,6 +14035,17 @@ impl RibManager {
                         && !parked_delta
                         && self.force_outbound_peers.contains(&peer)
                         && !self.selection_partial_caught_up(peer);
+                    // A partial forced pass already replayed the families it
+                    // could under a selection hold. The deferred resync at
+                    // release covers only the families that waited.
+                    let force_done = (is_force && member_of.is_none())
+                        .then(|| self.force_outbound_done.get(&peer).cloned())
+                        .flatten();
+                    let force_skip = |family: (Afi, Safi)| {
+                        force_done
+                            .as_ref()
+                            .is_some_and(|done| done.contains(&family))
+                    };
                     let evpn_coverage_required =
                         evpn_group_owned || self.has_private_evpn_handoff(peer);
                     // A grouped force-only resync intentionally re-announces the
@@ -14468,6 +14481,26 @@ impl RibManager {
                             }
                         }
                     };
+                    if let Some(done) = &force_done {
+                        match &mut effective_prefixes {
+                            Cow::Owned(prefixes) => {
+                                prefixes.retain(|prefix| !done.contains(&prefix_family(prefix)));
+                            }
+                            Cow::Borrowed(prefixes) => {
+                                if prefixes
+                                    .iter()
+                                    .any(|prefix| done.contains(&prefix_family(prefix)))
+                                {
+                                    let kept = prefixes
+                                        .iter()
+                                        .filter(|prefix| !done.contains(&prefix_family(prefix)))
+                                        .copied()
+                                        .collect();
+                                    effective_prefixes = Cow::Owned(kept);
+                                }
+                            }
+                        }
+                    }
                     let flowspec_whole = super::outbound_owing::OwedFamily::ALL
                         .into_iter()
                         .any(|family| family.is_flowspec() && whole(family));
@@ -14505,6 +14538,12 @@ impl RibManager {
                                 drain_whole == super::outbound_owing::OwedFamily::of(key.family())
                             });
                         }
+                        if let Some(done) = &force_done {
+                            all.retain(|key| {
+                                checkpoint();
+                                !done.contains(&key.family())
+                            });
+                        }
                         all
                     } else {
                         HashSet::new()
@@ -14517,6 +14556,7 @@ impl RibManager {
                     let owned_evpn_scope = resync
                         && evpn_group_owned
                         && !self.selection_deferred((Afi::L2Vpn, Safi::Evpn))
+                        && !force_skip((Afi::L2Vpn, Safi::Evpn))
                         && (self.loc_rib.evpn_len() != 0
                             || self
                                 .adj_ribs_out
@@ -14524,7 +14564,8 @@ impl RibManager {
                                 .is_some_and(|rib_out| rib_out.evpn_len() != 0));
                     // EVPN is never drained whole: owed whole it is a row
                     // cursor, whose steps bring their keys.
-                    let private_evpn_resync = resync && !evpn_group_owned;
+                    let private_evpn_resync =
+                        resync && !evpn_group_owned && !force_skip((Afi::L2Vpn, Safi::Evpn));
                     let evpn_held =
                         private_evpn_resync && self.selection_deferred((Afi::L2Vpn, Safi::Evpn));
                     if is_dirty {
@@ -14582,11 +14623,12 @@ impl RibManager {
                         HashSet::new()
                     };
 
-                    let private_evpn_feed_seal = if resync && !evpn_group_owned {
-                        self.private_evpn_feed_seal(peer)
-                    } else {
-                        None
-                    };
+                    let private_evpn_feed_seal =
+                        if resync && !evpn_group_owned && !force_skip((Afi::L2Vpn, Safi::Evpn)) {
+                            self.private_evpn_feed_seal(peer)
+                        } else {
+                            None
+                        };
                     let mut effective_bgpls_keys: HashSet<crate::route::BgpLsRouteKey> = if resync
                         || whole(super::outbound_owing::OwedFamily::BGP_LS)
                         || whole(super::outbound_owing::OwedFamily::BGP_LS_VPN)
@@ -14615,6 +14657,7 @@ impl RibManager {
                         all.retain(|key| {
                             checkpoint();
                             !self.selection_deferred(key.family.to_afi_safi())
+                                && !force_skip(key.family.to_afi_safi())
                                 && (resync
                                     || drain_whole
                                         == super::outbound_owing::OwedFamily::of(
@@ -14755,7 +14798,7 @@ impl RibManager {
                                 rustbgpd_wire::VpnAddressFamily::V4 => (Afi::Ipv4, Safi::MplsVpn),
                                 rustbgpd_wire::VpnAddressFamily::V6 => (Afi::Ipv6, Safi::MplsVpn),
                             };
-                            !self.selection_deferred(family)
+                            !self.selection_deferred(family) && !force_skip(family)
                         });
                         #[cfg(test)]
                         {
@@ -14828,7 +14871,8 @@ impl RibManager {
                                 Prefix::V4(_) => Afi::Ipv4,
                                 Prefix::V6(_) => Afi::Ipv6,
                             };
-                            !self.selection_deferred((afi, Safi::LabeledUnicast))
+                            let family = (afi, Safi::LabeledUnicast);
+                            !self.selection_deferred(family) && !force_skip(family)
                         });
                         all
                     } else if let Some(drain) = drain.as_deref_mut() {
@@ -14866,7 +14910,9 @@ impl RibManager {
                                     .map(crate::route::RtcRibRoute::key),
                             );
                         }
-                        if self.selection_deferred(crate::route::RtcRibRouteKey::afi_safi()) {
+                        if self.selection_deferred(crate::route::RtcRibRouteKey::afi_safi())
+                            || force_skip(crate::route::RtcRibRouteKey::afi_safi())
+                        {
                             super::retire_hash_set(&mut all, &mut || checkpoint());
                         }
                         all
@@ -15017,6 +15063,7 @@ impl RibManager {
                         effective_rtc_keys.capacity(),
                     );
                     if effective_prefixes.is_empty()
+                        && force_done.is_none()
                         && group_resync_rows.is_none_or(|rows| rows == 0 && self.loc_rib.is_empty())
                         && !(group_resync_assembles
                             && self
@@ -15086,7 +15133,7 @@ impl RibManager {
                             self.resync_settles_eor(peer, resync_operation.as_mut());
                         }
                         if is_force && !self.selection_resync_held(peer) {
-                            self.force_outbound_peers.remove(&peer);
+                            self.clear_force_outbound(peer);
                             if is_dirty {
                                 self.refresh_eor_retry(peer);
                             } else {
@@ -16525,13 +16572,14 @@ impl RibManager {
                                         );
                                     } else if evpn_covered {
                                         self.set_selection_partial_caught_up(peer, true);
+                                        self.record_forced_resync_coverage(peer);
                                         self.resync_settles_eor(peer, resync_operation.as_mut());
                                     }
                                 }
                                 // A force request is complete only when every covered
                                 // family's data reached its actual admission boundary.
                                 if is_force && evpn_covered && !self.selection_resync_held(peer) {
-                                    self.force_outbound_peers.remove(&peer);
+                                    self.clear_force_outbound(peer);
                                     // A forced resync alone held the markers
                                     // a release found behind it.
                                     if is_dirty {
@@ -16557,6 +16605,9 @@ impl RibManager {
                             }
                         } else if let Err(failure) = commit {
                             commit_refused = true;
+                            // A refused resync must not let a partial forced
+                            // pass's coverage mask hide this family later.
+                            self.force_outbound_done.remove(&peer);
                             if let Some(drain) = drain.as_deref_mut() {
                                 // The drain re-owes or escalates; it never
                                 // takes a pass's dirty path.
@@ -16684,7 +16735,7 @@ impl RibManager {
                                 self.resync_settles_eor(peer, resync_operation.as_mut());
                             }
                             if is_force && evpn_covered && !self.selection_resync_held(peer) {
-                                self.force_outbound_peers.remove(&peer);
+                                self.clear_force_outbound(peer);
                                 if is_dirty {
                                     self.refresh_eor_retry(peer);
                                 } else {
