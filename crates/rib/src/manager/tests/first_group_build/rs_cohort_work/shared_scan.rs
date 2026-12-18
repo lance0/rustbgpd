@@ -706,10 +706,40 @@ fn a_source_departure_mid_cohort_queues_into_the_shared_log() {
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
 }
 
-// One rider flaps and another regroups mid-cohort. The flapped session
-// drops its place on the scan and its new session joins as a late joiner;
-// the regrouped member leaves for its new group's table. The rider that
-// stays keeps its pages and its place, and the scan stops with its last rider.
+fn reload_deny_all(manager: &mut RibManager, peer: PeerId) {
+    use crate::update::PeerExportPolicyReplacement;
+
+    let replacements = || {
+        vec![PeerExportPolicyReplacement {
+            original_registration: None,
+            peer,
+            export_policy: Some(PolicyChain::new(vec![Policy {
+                entries: vec![],
+                default_action: PolicyAction::Deny,
+            }])),
+        }]
+    };
+    let (reply, mut result) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: replacements(),
+        reply,
+    });
+    let residual = result.try_recv().unwrap().unwrap();
+    if !residual.is_empty() {
+        assert_eq!(residual, [peer]);
+        let (reply, mut result) = oneshot::channel();
+        manager.handle_update(RibUpdate::ApplyPacedExportPolicies {
+            replacements: replacements(),
+            cost: None,
+            reply,
+        });
+        assert_eq!(result.try_recv().unwrap().unwrap().applied, 1);
+    }
+}
+
+// A flap and a reload leave unread repair pages for the remaining rider.
+// The replacement starts from scratch; the reloaded peer owes withdrawals
+// for its partial table and must never receive the queued announcements.
 #[test]
 fn a_flap_and_a_regroup_leave_the_other_riders_on_the_scan() {
     let Published {
@@ -730,6 +760,25 @@ fn a_flap_and_a_regroup_leave_the_other_riders_on_the_scan() {
         scans.iter().map(|scan| scan.0).collect::<Vec<_>>()
     };
     assert_eq!(scanning(&manager), [3]);
+
+    // Change four pages of winners. Even if the first turn delivers a
+    // page, the next rider is behind and must queue repairs without sending.
+    let burst = (0..u16::try_from(ROWS).unwrap())
+        .map(|i| route(prefixes(i)[0], OTHER, 200))
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(OTHER), burst));
+    drain_route_chunks(&mut manager);
+    turn(&mut manager);
+    for rider in &mut riders {
+        rider.read();
+    }
+    let pages = manager.cohort_scan_riders()[0].1;
+    let before = buckets();
+    turn(&mut manager);
+    assert_eq!(manager.cohort_scan_riders(), [(3, pages + 1)]);
+    assert_eq!(buckets(), before);
+    assert!(riders.iter().all(|rider| rider.rx.is_empty()));
+
     // Rider 2's session ends; its replacement starts from an empty table.
     manager.handle_update(RibUpdate::PeerDown {
         peer: receiver(2),
@@ -737,60 +786,56 @@ fn a_flap_and_a_regroup_leave_the_other_riders_on_the_scan() {
     });
     drain_source_departure(&mut manager);
     assert_eq!(scanning(&manager), [2]);
-    riders[1] = Rider {
-        rx: {
-            let peer = receiver(2);
-            manager.handle_update(RibUpdate::SetPeerRsControl {
-                peer,
-                session_id: 2,
-                rs_control_asn: Some(RS_ASN),
-            });
-            let (out, rx) = mpsc::channel(1 << 12);
-            let mut up = test_peer_up(peer, 2, out);
-            let RibUpdate::PeerUp {
-                peer_asn,
-                sendable_families,
-                ..
-            } = &mut up
-            else {
-                unreachable!()
-            };
-            *peer_asn = 64_602;
-            *sendable_families = V4.to_vec();
-            manager.handle_update(up);
-            rx
-        },
-        ..Rider::join(&mut manager, 99, 1)
-    };
-    riders[1].n = 2;
-    settle(&mut manager);
-    assert!(
-        manager.rides_cohort_scan(receiver(2)),
-        "the new session rejoined"
-    );
-    // Rider 3's export policy changes: another group's table. Its move is
-    // still a counted fallback to the resync tick.
-    let (reply, _result) = oneshot::channel();
-    manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
-        expected_registration: None,
-        peer: receiver(3),
-        export_policy: Some(crate::manager::tests::update_groups::community_chain(
-            REGROUP_TAG,
-        )),
-        reply,
+    assert!(riders[1].rx.is_closed() && riders[1].rx.is_empty());
+    assert!(manager.cohort_scan_riders()[0].1 > 0);
+
+    let admitted = riders[2].rows.len();
+    reload_deny_all(&mut manager, receiver(3));
+    assert_eq!(scanning(&manager), [1]);
+    assert!(manager.cohort_scan_riders()[0].1 > 0);
+    assert!(manager.rides_cohort_scan(receiver(1)));
+    manager.resync_dirty_peers_bounded();
+
+    let peer = receiver(2);
+    manager.handle_update(RibUpdate::SetPeerRsControl {
+        peer,
+        session_id: 2,
+        rs_control_asn: Some(RS_ASN),
     });
-    assert!(!manager.rides_cohort_scan(receiver(3)));
+    let (out, rx) = mpsc::channel(1 << 12);
+    let mut up = test_peer_up(peer, 2, out);
+    let RibUpdate::PeerUp {
+        peer_asn,
+        sendable_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *peer_asn = 64_602;
+    *sendable_families = V4.to_vec();
+    manager.handle_update(up);
+    riders[1] = Rider::new(2, rx);
+    settle(&mut manager);
+    assert!(manager.rides_cohort_scan(peer), "the new session rejoined");
+    run(&mut manager, &mut riders, &[], complete);
+    let expected = table_from(OTHER, ROWS);
+    for rider in &riders[..2] {
+        assert!(rider.table == expected, "rider {}", rider.n);
+    }
+    assert_eq!(riders[2].rows.len(), admitted, "old-policy announcement");
+    assert!(riders[2].table.is_empty());
+    assert_eq!(manager.cohort_scan_riders(), Vec::new());
+    assert!(manager.dirty_peers.is_empty());
+    // The partial member cannot use the authoritative batch. Its policy
+    // move costs one resync, not a repair-limit rewind for its siblings.
     crate::manager::tests::assert_paced_fallbacks(
         &manager.metrics,
-        &[("initial_replay", "group_changed", 1.0)],
+        &[
+            ("authoritative_cohort", "ineligible_shape", 1.0),
+            ("initial_replay", "group_changed", 1.0),
+        ],
     );
-    assert!(manager.rides_cohort_scan(receiver(1)));
-    run(&mut manager, &mut riders[..2], &[], complete);
-    for rider in &riders[..2] {
-        assert!(rider.table == table_from(SOURCE, ROWS), "rider {}", rider.n);
-    }
-    assert!(!manager.dirty_peers.contains(&receiver(1)));
-    assert!(!manager.dirty_peers.contains(&receiver(2)));
 }
 
 /// A joiner under export `policy`, RS-control for `rs`.
@@ -1361,6 +1406,10 @@ fn rejoining_riders_keep_one_scan_during_a_reannouncement_burst() {
         eprintln!("joiners={joiners} depth={depth:?} rewinds={rescans} buckets={scanned}");
         if depth.is_some() {
             assert_eq!(rescans, usize::from(joiners));
+            crate::manager::tests::assert_paced_fallbacks(
+                &manager.metrics,
+                &[("initial_replay", "scan_repair_limit", f64::from(joiners))],
+            );
         } else {
             assert_eq!(rescans, 0);
             visits.push(scanned);
