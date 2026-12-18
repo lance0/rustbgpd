@@ -4847,6 +4847,51 @@ async fn sighup_test_hold(variable: &str) {
 #[cfg(not(debug_assertions))]
 async fn sighup_test_hold(_variable: &str) {}
 
+#[cfg(test)]
+static SIGHUP_CONFIG_READ_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+static SIGHUP_CREDENTIAL_READ_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+
+async fn load_sighup_config_for_reload(
+    path: String,
+    prior_accepted: Arc<AcceptedConfigSnapshot>,
+    live_bindings: rustbgpd_policy::datasets::DatasetBindings,
+) -> Result<AcceptedConfigSnapshot, String> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = SIGHUP_CONFIG_READ_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            hook();
+        }
+        AcceptedConfigSnapshot::load_for_reload(Path::new(&path), &prior_accepted, &live_bindings)
+    })
+    .await
+    .map_err(|error| format!("config reload reader failed: {error}"))?
+}
+
+async fn reload_sighup_credentials(
+    credentials: rustbgpd_api::credentials::CredentialStore,
+) -> Result<u64, String> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(hook) = SIGHUP_CREDENTIAL_READ_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            hook();
+        }
+        credentials.reload()
+    })
+    .await
+    .map_err(|error| format!("credential reload reader failed: {error}"))?
+}
+
 fn settle_sighup_credential_reload(
     trace: &SighupReloadTraceHandle,
     completion: &mut reload::SighupCompletion,
@@ -8001,11 +8046,12 @@ async fn run<T>(
                     // though the operator's file still holds it. A candidate
                     // that will not parse is left for the reload itself to
                     // report.
-                    let desired = AcceptedConfigSnapshot::load_for_reload(
-                        Path::new(&path),
-                        &prior_accepted,
-                        &live_bindings,
-                    );
+                    let desired = load_sighup_config_for_reload(
+                        path,
+                        prior_accepted,
+                        live_bindings,
+                    )
+                    .await;
                     sighup_test_hold("RUSTBGPD_TEST_SIGHUP_READ_HOLD").await;
                     let desired = match desired {
                         Ok(snapshot) => Arc::new(snapshot),
@@ -8090,7 +8136,7 @@ async fn run<T>(
                                     .lock()
                                     .expect("SIGHUP trace poisoned")
                                     .plan("grpc_credentials.reload", "[global.telemetry]");
-                                match credentials.reload() {
+                                match reload_sighup_credentials(credentials.clone()).await {
                                     Ok(generation) => {
                                         settle_sighup_credential_reload(&trace, &mut authority.completion, true);
                                         // A config-unchanged SIGHUP reaches here without
@@ -10631,6 +10677,124 @@ mod tests {
             &failure_trace.lock().unwrap(),
         );
         assert_eq!(ordered_record.failure_bucket, "evpn_runtime.apply");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sighup_config_read_off_runtime_does_not_stall_keepalive_task() {
+        let dir = tempfile::tempdir().unwrap();
+        let config_path = dir.path().join("config.toml");
+        let raw = tier_authorized_uds_test_config(
+            "[global]\nasn = 65000\nrouter_id = \"10.0.0.1\"\nlisten_port = 1179\n\n[global.telemetry]\nlog_format = \"json\"\n",
+        );
+        std::fs::write(&config_path, &raw).unwrap();
+        let prior = Arc::new(AcceptedConfigSnapshot::load(&config_path, None).unwrap());
+        let live_bindings = prior.config_ref().policy.dataset_bindings.clone();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_in_hook = Arc::clone(&released);
+        *SIGHUP_CONFIG_READ_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            if release_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_ok()
+            {
+                released_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_task = Arc::clone(&ticks);
+        let keepalive = tokio::spawn(async move {
+            entered_rx.await.expect("slow read entered");
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(5));
+            for _ in 0..3 {
+                interval.tick().await;
+                ticks_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = release_tx.send(());
+        });
+
+        let reloaded = load_sighup_config_for_reload(
+            config_path.to_string_lossy().into_owned(),
+            Arc::clone(&prior),
+            live_bindings,
+        )
+        .await
+        .expect("config reload succeeds");
+        keepalive.await.unwrap();
+
+        assert!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            "keepalive task must run and release the slow SIGHUP config read on a current-thread runtime"
+        );
+        assert!(
+            ticks.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "keepalive task must complete ticks while SIGHUP config read is blocked"
+        );
+        assert_eq!(reloaded.config_ref().global.asn, 65000);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn sighup_credential_reload_off_runtime_does_not_stall_keepalive_task() {
+        use rustbgpd_api::credentials::{CredentialSource, CredentialStore};
+
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "initial token").unwrap();
+        let store = CredentialStore::stage(vec![CredentialSource {
+            token_file: Some(token.clone()),
+            tls: None,
+        }])
+        .unwrap();
+        std::fs::write(&token, "rotated token").unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let released = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let released_in_hook = Arc::clone(&released);
+        *SIGHUP_CREDENTIAL_READ_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            if release_rx
+                .recv_timeout(std::time::Duration::from_millis(200))
+                .is_ok()
+            {
+                released_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }));
+
+        let ticks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ticks_task = Arc::clone(&ticks);
+        let keepalive = tokio::spawn(async move {
+            entered_rx.await.expect("slow credential read entered");
+            let mut interval = tokio::time::interval(std::time::Duration::from_millis(5));
+            for _ in 0..3 {
+                interval.tick().await;
+                ticks_task.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            let _ = release_tx.send(());
+        });
+
+        let generation = reload_sighup_credentials(store.clone())
+            .await
+            .expect("credential reload succeeds");
+        keepalive.await.unwrap();
+
+        assert!(
+            released.load(std::sync::atomic::Ordering::SeqCst),
+            "keepalive task must run and release the slow SIGHUP credential reload on a current-thread runtime"
+        );
+        assert!(
+            ticks.load(std::sync::atomic::Ordering::SeqCst) >= 3,
+            "keepalive task must complete ticks while SIGHUP credential reload is blocked"
+        );
+        assert_eq!(generation, 2);
+        assert_eq!(store.load().sequence(), 2);
     }
 
     fn rpki_cache_gauge(metrics: &BgpMetrics, name: &str, cache: &str) -> Option<f64> {
