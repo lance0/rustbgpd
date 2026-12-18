@@ -51,6 +51,11 @@ def load_manifest(root: Path) -> dict[str, str]:
             raise ValueError(f"source escapes docs/: {source}")
         if not path.is_file():
             missing.append(source)
+            continue
+        text = path.read_text(encoding="utf-8")
+        first = next((line for line in text.splitlines() if line.strip()), "")
+        if not first.startswith("# "):
+            raise ValueError(f"source must begin with a level-1 heading: {source}")
     if missing:
         raise ValueError("missing source files:\n  " + "\n  ".join(missing))
     return entries
