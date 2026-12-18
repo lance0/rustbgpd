@@ -206,3 +206,100 @@ fn evaluated_threshold_preserves_valid_boundaries_and_number_formats() {
         assert_eq!(json["ok"], true);
     }
 }
+
+#[test]
+fn else_if_chain_reports_per_branch_coverage_and_flat_if_is_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let chain_path = directory.path().join("chain.rpol");
+    std::fs::write(
+        &chain_path,
+        "policy p {
+            term t {
+                if route.med >= 100 { set local-pref 10; accept }
+                else if route.med >= 50 { set local-pref 20; accept }
+                else { reject }
+            }
+        }
+        test branch1_only {
+            route { med 120 }
+            expect p == accept
+        }
+        ",
+    )
+    .unwrap();
+
+    let text = run(&chain_path, &["--coverage"]);
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("    term t  evaluated 1x, matched 1x\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("      branch t.1  evaluated 1x, matched 1x\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "      branch t.2  never evaluated               <- earlier branches always decide\n"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "      branch t    never evaluated               <- earlier branches always decide\n"
+        ),
+        "{stdout}"
+    );
+
+    let json_out = run(&chain_path, &["--coverage", "-j"]);
+    assert_eq!(json_out.status.code(), Some(0), "{json_out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json["format_version"], "2.0");
+    let term = &json["coverage"]["policies"][0]["terms"][0];
+    assert_eq!(term["name"], "t");
+    assert_eq!(term["evaluated"], 1);
+    assert_eq!(term["matched"], 1);
+    assert_eq!(
+        term["branches"],
+        serde_json::json!([
+            { "name": "t.1", "evaluated": 1, "matched": 1 },
+            { "name": "t.2", "evaluated": 0, "matched": 0 },
+            { "name": "t", "evaluated": 0, "matched": 0 }
+        ])
+    );
+
+    // A flat `if` (no chain) omits `branches` in JSON and emits no branch lines
+    // in text output — byte-for-byte unchanged.
+    let flat_path = directory.path().join("flat.rpol");
+    std::fs::write(
+        &flat_path,
+        "policy p {
+            term t { if route.med >= 100 { accept } }
+        }
+        test hits {
+            route { med 120 }
+            expect p == accept
+        }
+        ",
+    )
+    .unwrap();
+    let flat_text = run(&flat_path, &["--coverage"]);
+    assert_eq!(flat_text.status.code(), Some(0), "{flat_text:?}");
+    let flat_stdout = String::from_utf8_lossy(&flat_text.stdout);
+    assert!(!flat_stdout.contains("branch "), "{flat_stdout}");
+    assert!(
+        flat_stdout.ends_with(concat!(
+            "coverage: 1/1 terms exercised by tests\n",
+            "matched coverage: 1/1 terms matched by tests\n",
+            "  policy p\n",
+            "    term t  evaluated 1x, matched 1x\n",
+        )),
+        "{flat_stdout}"
+    );
+    let flat_json_out = run(&flat_path, &["--coverage", "-j"]);
+    assert_eq!(flat_json_out.status.code(), Some(0), "{flat_json_out:?}");
+    let flat_json: serde_json::Value = serde_json::from_slice(&flat_json_out.stdout).unwrap();
+    let flat_term = &flat_json["coverage"]["policies"][0]["terms"][0];
+    assert!(flat_term.get("branches").is_none(), "{flat_term}");
+}

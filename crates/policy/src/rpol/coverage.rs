@@ -44,6 +44,19 @@ use super::ast::{
 use super::typeck::{Field, fold_const, optional_field, resolve_field, value_field_of};
 use super::{Span, Spanned};
 
+/// Coverage of one branch inside a term containing an `else if` chain or
+/// nested `if`, named consistently with explain traces (`t.1`, `t.2`, …, `t`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchCoverage {
+    /// The branch's IR term name, matching explain traces.
+    pub name: String,
+    /// Walks whose evaluation reached this branch's guard.
+    pub evaluated: u64,
+    /// Walks in which this branch's guard matched (for an unconditional
+    /// branch such as a deciding chain's `else`: equal to `evaluated`).
+    pub matched: u64,
+}
+
 /// Coverage of one source term, aggregated over every test walk that
 /// ran its policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,6 +69,9 @@ pub struct TermCoverage {
     /// multiple conditional branches: any branch matched; for an
     /// unconditional term: equal to `evaluated`).
     pub matched: u64,
+    /// Per-branch coverage for terms containing an `else if` chain or nested
+    /// `if`, in IR / explain order; empty for flat `if` and non-chain terms.
+    pub branches: Vec<BranchCoverage>,
 }
 
 /// How the test suite relates to a policy.
@@ -241,12 +257,74 @@ impl CoverageReport {
 pub(super) struct CoverageAccum {
     /// Policy name → `policies` index.
     index: HashMap<String, usize>,
+    /// Per-policy, per-term flag: true when the source term lowers through an
+    /// `else if` chain or nested `if` (`!IfStmt::is_flat()`).
+    has_chain: Vec<Vec<bool>>,
     policies: Vec<PolicyCoverage>,
+}
+
+/// Per-invocation reached/conditional/hit facts for a term or branch.
+#[derive(Default)]
+struct WalkFacts {
+    reached: bool,
+    conditional: bool,
+    hit: bool,
+}
+
+impl WalkFacts {
+    fn record(&mut self, reached: bool, conditional: bool, hit: bool) {
+        self.reached |= reached;
+        if conditional {
+            self.conditional = true;
+            self.hit |= reached && hit;
+        }
+    }
+
+    fn matched(&self) -> bool {
+        self.reached && (self.hit || !self.conditional)
+    }
+}
+
+fn record_branch(branches: &mut Vec<BranchCoverage>, name: &str, reached: bool, matched: bool) {
+    let slot_branch = if let Some(existing) = branches.iter_mut().find(|b| b.name == name) {
+        existing
+    } else {
+        branches.push(BranchCoverage {
+            name: name.to_string(),
+            evaluated: 0,
+            matched: 0,
+        });
+        branches.last_mut().expect("just pushed")
+    };
+    if reached {
+        slot_branch.evaluated += 1;
+        if matched {
+            slot_branch.matched += 1;
+        }
+    }
+}
+
+/// Whether a term's top-level statement sequence contains a non-flat `if`
+/// (`else if` chain or nested `if`) that lowers to named per-branch IR terms.
+fn has_if_chain(stmts: &[Stmt]) -> bool {
+    stmts
+        .iter()
+        .any(|stmt| matches!(stmt, Stmt::If(if_stmt) if !if_stmt.is_flat()))
 }
 
 impl CoverageAccum {
     /// A zeroed skeleton mirroring the unit's policies and terms.
     pub(super) fn new(file: &SourceFile) -> Self {
+        let has_chain: Vec<Vec<bool>> = file
+            .policies
+            .iter()
+            .map(|def| {
+                def.terms
+                    .iter()
+                    .map(|term| has_if_chain(&term.stmts))
+                    .collect()
+            })
+            .collect();
         let policies: Vec<PolicyCoverage> = file
             .policies
             .iter()
@@ -261,6 +339,7 @@ impl CoverageAccum {
                         name: term.name.node.clone(),
                         evaluated: 0,
                         matched: 0,
+                        branches: Vec::new(),
                     })
                     .collect(),
             })
@@ -270,7 +349,11 @@ impl CoverageAccum {
             .enumerate()
             .map(|(i, p)| (p.name.clone(), i))
             .collect();
-        Self { index, policies }
+        Self {
+            index,
+            has_chain,
+            policies,
+        }
     }
 
     /// Fold one test walk's grids (both `0`/`1`-valued: the term list
@@ -293,6 +376,9 @@ impl CoverageAccum {
         let mut reached = vec![false; src_count];
         let mut hit = vec![false; src_count];
         let mut conditional = vec![false; src_count];
+        // Per-branch walk facts for chain terms, preserving first-seen IR order:
+        // (branch_name, reached, conditional, hit).
+        let mut branch_facts: Vec<Vec<(&str, bool, bool, bool)>> = vec![Vec::new(); src_count];
         // IR terms are emitted per source term, in order, named either
         // exactly like the source term or `<term>.<...>` / `<term>/<call>`
         // when one source term lowers to several — group greedily by that
@@ -322,17 +408,39 @@ impl CoverageAccum {
             // say whether its source term matched; a called term's guard is
             // the called policy's condition.
             let own = calls.step(ir_name, &term.guard, was_reached, was_hit);
-            if own && !own_guard_is_true(&term.guard) {
+            let is_conditional = !own_guard_is_true(&term.guard);
+            if own && is_conditional {
                 conditional[src] = true;
                 if was_hit {
                     hit[src] = true;
                 }
             }
+            if own && self.has_chain[slot][src] {
+                let branch_name = ir_name.split('/').next().unwrap_or(ir_name);
+                if let Some(existing) = branch_facts[src]
+                    .iter_mut()
+                    .find(|(name, ..)| *name == branch_name)
+                {
+                    existing.1 |= was_reached;
+                    if is_conditional {
+                        existing.2 = true;
+                        existing.3 |= was_reached && was_hit;
+                    }
+                } else {
+                    branch_facts[src].push((
+                        branch_name,
+                        was_reached,
+                        is_conditional,
+                        was_reached && was_hit,
+                    ));
+                }
+            }
         }
-        for (term, ((reached, hit), conditional)) in entry
+        for ((term, ((reached, hit), conditional)), branches) in entry
             .terms
             .iter_mut()
             .zip(reached.into_iter().zip(hit).zip(conditional))
+            .zip(branch_facts)
         {
             if reached {
                 term.evaluated += 1;
@@ -340,6 +448,14 @@ impl CoverageAccum {
                 if hit || !conditional {
                     term.matched += 1;
                 }
+            }
+            for (name, b_reached, b_conditional, b_hit) in branches {
+                record_branch(
+                    &mut term.branches,
+                    name,
+                    b_reached,
+                    b_reached && (b_hit || !b_conditional),
+                );
             }
         }
         self.credit_calls(&calls.credits);
@@ -352,7 +468,9 @@ impl CoverageAccum {
     /// none. Each call specializes the callee, so one invocation's guard can
     /// fold to `true` while another's stays conditional.
     fn credit_calls(&mut self, credits: &[Credit<'_>]) {
-        let mut per_call: HashMap<(usize, usize, usize), (bool, bool, bool)> = HashMap::new();
+        let mut per_call: HashMap<(usize, usize, usize), WalkFacts> = HashMap::new();
+        let mut branch_order: HashMap<(usize, usize), Vec<&str>> = HashMap::new();
+        let mut branch_per_call: HashMap<(usize, usize, &str, usize), WalkFacts> = HashMap::new();
         for credit in credits {
             let Some(&slot) = self.index.get(credit.policy) else {
                 continue;
@@ -364,18 +482,32 @@ impl CoverageAccum {
             else {
                 continue;
             };
-            let entry = per_call.entry((slot, src, credit.invocation)).or_default();
-            entry.0 |= credit.reached;
-            if credit.conditional {
-                entry.1 = true;
-                entry.2 |= credit.reached && credit.hit;
+            per_call
+                .entry((slot, src, credit.invocation))
+                .or_default()
+                .record(credit.reached, credit.conditional, credit.hit);
+            if self.has_chain[slot][src] {
+                let order = branch_order.entry((slot, src)).or_default();
+                if !order.contains(&credit.term) {
+                    order.push(credit.term);
+                }
+                branch_per_call
+                    .entry((slot, src, credit.term, credit.invocation))
+                    .or_default()
+                    .record(credit.reached, credit.conditional, credit.hit);
             }
         }
         let mut folded: HashMap<(usize, usize), (bool, bool)> = HashMap::new();
-        for ((slot, src, _), (reached, conditional, hit)) in per_call {
+        for ((slot, src, _), facts) in per_call {
             let entry = folded.entry((slot, src)).or_default();
-            entry.0 |= reached;
-            entry.1 |= reached && (hit || !conditional);
+            entry.0 |= facts.reached;
+            entry.1 |= facts.matched();
+        }
+        let mut branch_folded: HashMap<(usize, usize, &str), (bool, bool)> = HashMap::new();
+        for ((slot, src, name, _), facts) in branch_per_call {
+            let entry = branch_folded.entry((slot, src, name)).or_default();
+            entry.0 |= facts.reached;
+            entry.1 |= facts.matched();
         }
         for ((slot, src), (reached, matched)) in folded {
             let policy = &mut self.policies[slot];
@@ -384,6 +516,16 @@ impl CoverageAccum {
                 policy.terms[src].evaluated += 1;
                 if matched {
                     policy.terms[src].matched += 1;
+                }
+            }
+            if let Some(names) = branch_order.get(&(slot, src)) {
+                let term = &mut policy.terms[src];
+                for &name in names {
+                    let (b_reached, b_matched) = branch_folded
+                        .get(&(slot, src, name))
+                        .copied()
+                        .unwrap_or((false, false));
+                    record_branch(&mut term.branches, name, b_reached, b_matched);
                 }
             }
         }

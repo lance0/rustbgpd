@@ -7731,7 +7731,9 @@ policy scrub(target: u32) {
 // ─────────────────────────────────────────────────────────────────────
 
 mod coverage {
-    use super::super::{CoverageReport, LintKind, PolicyTestStatus, RpolFile, TermCoverage};
+    use super::super::{
+        BranchCoverage, CoverageReport, LintKind, PolicyTestStatus, RpolFile, TermCoverage,
+    };
 
     fn coverage_of(source: &str) -> CoverageReport {
         let file = RpolFile::parse(source).expect("clean rpol");
@@ -7981,7 +7983,8 @@ test falls-to-c {
             &TermCoverage {
                 name: "a".into(),
                 evaluated: 2,
-                matched: 0
+                matched: 0,
+                branches: vec![],
             }
         );
         assert_eq!(
@@ -7989,7 +7992,8 @@ test falls-to-c {
             &TermCoverage {
                 name: "b".into(),
                 evaluated: 2,
-                matched: 1
+                matched: 1,
+                branches: vec![],
             }
         );
         // Unconditional c matches whenever reached.
@@ -7998,7 +8002,8 @@ test falls-to-c {
             &TermCoverage {
                 name: "c".into(),
                 evaluated: 1,
-                matched: 1
+                matched: 1,
+                branches: vec![],
             }
         );
         assert_eq!(cov.terms_total(), 3);
@@ -8006,6 +8011,189 @@ test falls-to-c {
         assert!((cov.percent() - (100.0)).abs() < f64::EPSILON);
         assert_eq!(cov.terms_matched(), 2);
         assert!((cov.matched_percent() - (2.0 / 3.0 * 100.0)).abs() < f64::EPSILON);
+    }
+
+    /// Exercising only branch 1 of a three-branch deciding chain reports
+    /// branches 2 and 3 as unexercised (`evaluated: 0, matched: 0`), named
+    /// consistently with explain (`t.1`, `t.2`, `t`), while flat `if` and
+    /// `if`/`else` terms report no `branches`.
+    #[test]
+    fn else_if_chain_reports_per_branch_coverage_and_flat_if_omits_branches() {
+        let cov = coverage_of(
+            "
+policy chain {
+    term t {
+        if route.med >= 100 { set local-pref 10; accept }
+        else if route.med >= 50 { set local-pref 20; accept }
+        else { reject }
+    }
+}
+policy flat {
+    term one { if route.med >= 100 { accept } }
+    term two { if route.med >= 50 { accept } else { reject } }
+}
+test branch1_only {
+    route { med 120 }
+    expect chain == accept
+    expect flat == accept
+}
+",
+        );
+        assert_eq!(
+            term(&cov, "chain", "t"),
+            &TermCoverage {
+                name: "t".into(),
+                evaluated: 1,
+                matched: 1,
+                branches: vec![
+                    BranchCoverage {
+                        name: "t.1".into(),
+                        evaluated: 1,
+                        matched: 1,
+                    },
+                    BranchCoverage {
+                        name: "t.2".into(),
+                        evaluated: 0,
+                        matched: 0,
+                    },
+                    BranchCoverage {
+                        name: "t".into(),
+                        evaluated: 0,
+                        matched: 0,
+                    },
+                ],
+            }
+        );
+        assert_eq!(term(&cov, "flat", "one").branches, []);
+        assert_eq!(term(&cov, "flat", "two").branches, []);
+
+        // Adding tests that hit branches 2 and 3 updates each branch's counts
+        // independently in explain order.
+        let cov_all = coverage_of(
+            "
+policy chain {
+    term t {
+        if route.med >= 100 { set local-pref 10; accept }
+        else if route.med >= 50 { set local-pref 20; accept }
+        else { reject }
+    }
+}
+test b1 { route { med 120 } expect chain == accept }
+test b2 { route { med 60 } expect chain == accept }
+test b3 { route { med 10 } expect chain == reject }
+",
+        );
+        assert_eq!(
+            term(&cov_all, "chain", "t").branches,
+            vec![
+                BranchCoverage {
+                    name: "t.1".into(),
+                    evaluated: 3,
+                    matched: 1,
+                },
+                BranchCoverage {
+                    name: "t.2".into(),
+                    evaluated: 2,
+                    matched: 1,
+                },
+                BranchCoverage {
+                    name: "t".into(),
+                    evaluated: 1,
+                    matched: 1,
+                },
+            ]
+        );
+    }
+
+    /// Non-deciding chains evaluate later branches' guards on fallthrough
+    /// (recording `evaluated > 0, matched == 0`), and nested `if` / called
+    /// policies with chains attribute each branch independently.
+    #[test]
+    fn modifying_chain_nested_if_and_called_policy_report_branch_counts() {
+        let cov = coverage_of(
+            "
+policy helper {
+    term classify {
+        if route.med >= 100 { set local-pref 10; accept }
+        else if route.med >= 50 { set local-pref 20; accept }
+        else { reject }
+    }
+}
+policy p {
+    term tag {
+        if route.med >= 100 { add community 65000:1 }
+        else if route.med >= 50 { add community 65000:2 }
+        else { add community 65000:3 }
+    }
+    term nested {
+        if route.med >= 100 {
+            if route.local-pref >= 200 { accept }
+            else { set local-pref 150 }
+        }
+    }
+    term call_helper { apply helper }
+}
+test first_only {
+    route { med 120; local-pref 100 }
+    expect p == accept
+}
+",
+        );
+        assert_eq!(
+            term(&cov, "p", "tag").branches,
+            vec![
+                BranchCoverage {
+                    name: "tag.1".into(),
+                    evaluated: 1,
+                    matched: 1,
+                },
+                BranchCoverage {
+                    name: "tag.2".into(),
+                    evaluated: 1,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "tag".into(),
+                    evaluated: 1,
+                    matched: 0,
+                },
+            ]
+        );
+        assert_eq!(
+            term(&cov, "p", "nested").branches,
+            vec![
+                BranchCoverage {
+                    name: "nested".into(),
+                    evaluated: 1,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "nested.2".into(),
+                    evaluated: 1,
+                    matched: 1,
+                },
+            ]
+        );
+        assert_eq!(
+            term(&cov, "helper", "classify").branches,
+            vec![
+                BranchCoverage {
+                    name: "classify.1".into(),
+                    evaluated: 1,
+                    matched: 1,
+                },
+                BranchCoverage {
+                    name: "classify.2".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "classify".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+            ]
+        );
     }
 
     /// A term earlier walks always decide past is never evaluated, and
