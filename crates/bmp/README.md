@@ -23,9 +23,12 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
   7/18/19 are omitted rather than approximated. When available, reports also
   carry the RFC 8671 post-policy Adj-RIB-Out total (type 15) and per-(AFI,
   SAFI) counts (type 17); types 15/17 are omitted when unavailable rather than
-  reported as false zero. RFC 9972 post-policy Adj-RIB-In gauges (types
-  20/21/23) cover negotiated IPv4/IPv6 unicast and are omitted when effective
-  unicast Add-Path receive is active. Type 22 reports exact retained policy
+  reported as false zero. RFC 9972 post-policy Adj-RIB-In family gauges (types
+  21/23) cover negotiated IPv4/IPv6 unicast and are omitted when effective
+  unicast Add-Path receive is active. The global type 20 total is included
+  only when every negotiated family is IPv4/IPv6 unicast and effective unicast
+  Add-Path receive is inactive; otherwise it is omitted rather than
+  undercounting other families. Type 22 reports exact retained policy
   rejections for those negotiated families, including under Add-Path; it is
   omitted when rejected-route retention is disabled or a capacity eviction
   makes the retained set incomplete. Types 35/36/37 report exact post-policy

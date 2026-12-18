@@ -464,6 +464,7 @@ impl BmpManager {
                 peer_info,
                 adj_rib_in_routes,
                 rfc9972_adj_rib_in_pre,
+                rfc9972_adj_rib_in_post_total,
                 rfc9972_adj_rib_in_post,
                 rfc9972_policy_rejects,
                 rfc9972_rpki_adj_rib_in_post,
@@ -486,11 +487,13 @@ impl BmpManager {
                 if let Some(per_family) = rfc9972_adj_rib_in_pre {
                     append_family_counters(&[19], per_family, &mut afi_counters);
                 }
-                if let Some(per_family) = rfc9972_adj_rib_in_post {
+                if let Some(total) = *rfc9972_adj_rib_in_post_total {
                     counters.push(codec::StatCounter {
                         stat_type: 20,
-                        value: per_family.iter().map(|(_, _, count)| count).sum(),
+                        value: total,
                     });
+                }
+                if let Some(per_family) = rfc9972_adj_rib_in_post {
                     append_family_counters(&[21, 23], per_family, &mut afi_counters);
                 }
                 if let Some(per_family) = rfc9972_policy_rejects {
@@ -1869,6 +1872,7 @@ mod tests {
                 peer_info: sample_peer_info(),
                 adj_rib_in_routes: Some(42),
                 rfc9972_adj_rib_in_pre: None,
+                rfc9972_adj_rib_in_post_total: None,
                 rfc9972_adj_rib_in_post: None,
                 rfc9972_policy_rejects: None,
                 rfc9972_rpki_adj_rib_in_post: None,
@@ -2116,6 +2120,7 @@ mod tests {
                 peer_info: sample_peer_info(),
                 adj_rib_in_routes: Some(23),
                 rfc9972_adj_rib_in_pre: Some(vec![(2, 1, 10), (1, 1, 13)]),
+                rfc9972_adj_rib_in_post_total: Some(18),
                 rfc9972_adj_rib_in_post: Some(vec![(2, 1, 7), (1, 1, 11)]),
                 rfc9972_policy_rejects: Some(vec![(2, 1, 3), (1, 1, 2)]),
                 rfc9972_rpki_adj_rib_in_post: Some(vec![
@@ -2210,6 +2215,7 @@ mod tests {
                 peer_info: sample_peer_info(),
                 adj_rib_in_routes: Some(0),
                 rfc9972_adj_rib_in_pre: Some(vec![(1, 1, 0), (2, 1, 0)]),
+                rfc9972_adj_rib_in_post_total: Some(0),
                 rfc9972_adj_rib_in_post: Some(vec![(1, 1, 0), (2, 1, 0)]),
                 rfc9972_policy_rejects: Some(vec![(1, 1, 0), (2, 1, 0)]),
                 rfc9972_rpki_adj_rib_in_post: Some(vec![
@@ -2269,6 +2275,7 @@ mod tests {
                 peer_info: sample_peer_info(),
                 adj_rib_in_routes: None,
                 rfc9972_adj_rib_in_pre: Some(vec![(1, 1, 43)]),
+                rfc9972_adj_rib_in_post_total: None,
                 rfc9972_adj_rib_in_post: None,
                 rfc9972_policy_rejects: None,
                 rfc9972_rpki_adj_rib_in_post: None,
@@ -2286,12 +2293,14 @@ mod tests {
             43
         );
 
-        // An inexact count is omitted, never sent as a lower bound.
+        // A global post-policy total with other families negotiated is
+        // omitted, while the exact IPv4/IPv6-unicast family rows remain.
         event_tx
             .send(BmpEvent::StatsReport {
                 peer_info: sample_peer_info(),
                 adj_rib_in_routes: None,
                 rfc9972_adj_rib_in_pre: None,
+                rfc9972_adj_rib_in_post_total: None,
                 rfc9972_adj_rib_in_post: Some(vec![(1, 1, 44)]),
                 rfc9972_policy_rejects: None,
                 rfc9972_rpki_adj_rib_in_post: None,
@@ -2306,8 +2315,8 @@ mod tests {
                 .iter()
                 .map(|(stat_type, _)| *stat_type)
                 .collect::<Vec<_>>(),
-            vec![20, 21, 23],
-            "no pre-policy type 7/18/19 without an exact count"
+            vec![21, 23],
+            "omitted type 20 while family rows remain, and no pre-policy type 7/18/19"
         );
 
         let readme =
@@ -2357,8 +2366,11 @@ mod tests {
              {adj_rib_out_total_type}) and per-(AFI, SAFI) counts (type \
              {adj_rib_out_family_type}); types {adj_rib_out_total_type}/{adj_rib_out_family_type} \
              are omitted when unavailable rather than reported as false zero. RFC 9972 \
-             post-policy Adj-RIB-In gauges (types 20/21/23) cover negotiated IPv4/IPv6 unicast \
-             and are omitted when effective unicast Add-Path receive is active. Type 22 reports \
+             post-policy Adj-RIB-In family gauges (types 21/23) cover negotiated IPv4/IPv6 \
+             unicast and are omitted when effective unicast Add-Path receive is active. The \
+             global type 20 total is included only when every negotiated family is IPv4/IPv6 \
+             unicast and effective unicast Add-Path receive is inactive; otherwise it is \
+             omitted rather than undercounting other families. Type 22 reports \
              exact retained policy rejections for those negotiated families, including under \
              Add-Path; it is omitted when rejected-route retention is disabled or a capacity \
              eviction makes the retained set incomplete. Types 35/36/37 report exact \
@@ -3151,6 +3163,7 @@ mod tests {
                 peer_info: sample_peer_info(),
                 adj_rib_in_routes: Some(1),
                 rfc9972_adj_rib_in_pre: None,
+                rfc9972_adj_rib_in_post_total: None,
                 rfc9972_adj_rib_in_post: None,
                 rfc9972_policy_rejects: None,
                 rfc9972_rpki_adj_rib_in_post: None,
@@ -3824,7 +3837,6 @@ mod tests {
         let (event_tx, event_rx) = mpsc::channel(16);
         let (control_tx, control_rx) = mpsc::channel(16);
         let (dump_tx, mut dump_rx) = mpsc::channel(4);
-
         let metrics = BgpMetrics::new();
         let mgr = BmpManager::new(
             event_rx,
@@ -3879,6 +3891,7 @@ mod tests {
                 peer_info: sample_peer_info(),
                 adj_rib_in_routes: Some(7),
                 rfc9972_adj_rib_in_pre: None,
+                rfc9972_adj_rib_in_post_total: None,
                 rfc9972_adj_rib_in_post: None,
                 rfc9972_policy_rejects: None,
                 rfc9972_rpki_adj_rib_in_post: None,
@@ -3923,8 +3936,7 @@ mod tests {
             "reconnect heals suppression"
         );
 
-        drop(event_tx);
-        drop(control_tx);
+        drop((event_tx, control_tx));
         handle.await.unwrap();
     }
 
@@ -3955,6 +3967,7 @@ mod tests {
                 peer_info: sample_peer_info(),
                 adj_rib_in_routes: Some(9),
                 rfc9972_adj_rib_in_pre: None,
+                rfc9972_adj_rib_in_post_total: None,
                 rfc9972_adj_rib_in_post: None,
                 rfc9972_policy_rejects: None,
                 rfc9972_rpki_adj_rib_in_post: None,
@@ -4514,7 +4527,6 @@ mod tests {
             send_peer_up(&event_tx, peer_info.clone()).await;
         }
         wait_until_received(&event_tx, 16).await;
-
         let mut out = Vec::new();
         let mut record = |message: &Bytes| {
             out.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
@@ -4540,6 +4552,7 @@ mod tests {
                 peer_info: b.clone(),
                 adj_rib_in_routes: Some(42),
                 rfc9972_adj_rib_in_pre: None,
+                rfc9972_adj_rib_in_post_total: Some(40),
                 rfc9972_adj_rib_in_post: Some(vec![(1, 1, 40)]),
                 rfc9972_policy_rejects: None,
                 rfc9972_rpki_adj_rib_in_post: None,
@@ -4577,6 +4590,5 @@ mod tests {
         drop(live);
         control_tx.send(BmpControlEvent::Shutdown).await.unwrap();
         handle.await.unwrap();
-        drop(event_tx);
     }
 }

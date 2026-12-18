@@ -2272,11 +2272,15 @@ or finite.
 
 - The periodic peer Stats Report emits the selected
   [RFC 9972 statistics types](https://www.rfc-editor.org/rfc/rfc9972.html#section-8):
-  pre-policy Adj-RIB-In types 18/19, post-policy Adj-RIB-In types 20/21/23,
-  inbound policy-rejection type 22, and RPKI Invalid/Valid/NotFound types
+  pre-policy Adj-RIB-In types 18/19, post-policy Adj-RIB-In family gauges
+  21/23 and the global type 20 where exact, inbound policy-rejection type 22,
+  and RPKI Invalid/Valid/NotFound types
   35/36/37.
-- The family-qualified rows cover negotiated IPv4/IPv6 unicast. Types
-  20/21/23 are omitted under effective Add-Path receive; type 22 requires
+- The family-qualified rows (types 21/23) cover negotiated IPv4/IPv6
+  unicast and are omitted under effective Add-Path receive. Global type 20 is
+  emitted only when every negotiated family is IPv4/IPv6 unicast and
+  effective unicast Add-Path receive is inactive; otherwise it is omitted
+  rather than undercounting routes from other families. Type 22 requires
   authoritative reject retention; types 35/36/37 require an authoritative
   VRP table. Unavailable observations are omitted rather than reported as zero.
 - Pre-policy type 19 is accepted routes plus retained rejections other than
