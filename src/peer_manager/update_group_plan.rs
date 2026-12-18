@@ -272,10 +272,6 @@ impl PeerManager {
         })
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keeps snapshot classification, canonical IDs, and rollup in one auditable pure planning pass"
-    )]
     pub(super) fn plan_update_group_impact(
         &self,
         candidate: &Config,
@@ -284,6 +280,19 @@ impl PeerManager {
         let current = self
             .current_comparison_transports()
             .map_err(UpdateGroupImpactPlanError::Internal)?;
+        self.plan_update_group_impact_with_current(candidate, snapshot, &current)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps snapshot classification, canonical IDs, and rollup in one auditable pure planning pass"
+    )]
+    fn plan_update_group_impact_with_current(
+        &self,
+        candidate: &Config,
+        snapshot: UpdateGroupSnapshot,
+        current: &BTreeMap<PeerEndpoint, Cow<'_, TransportConfig>>,
+    ) -> Result<UpdateGroupImpactPlan, UpdateGroupImpactPlanError> {
         // ADR-0137: attached static neighbors take the per-peer path.
         let conditional_peers: BTreeSet<PeerEndpoint> = candidate
             .neighbors
@@ -494,6 +503,102 @@ mod tests {
         assert_eq!(
             resolved_during_plan, 8,
             "current negotiation comes from the peer table; only candidate neighbors resolve"
+        );
+    }
+
+    fn negotiation_fixture(changed_group_gr: bool) -> Config {
+        let graceful_restart = if changed_group_gr { "false" } else { "true" };
+        toml::from_str(&format!(
+            r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.changing]
+hold_time = 90
+graceful_restart = {graceful_restart}
+
+[peer_groups.stable]
+hold_time = 90
+graceful_restart = true
+
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+peer_group = "changing"
+
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65002
+peer_group = "stable"
+"#
+        ))
+        .unwrap()
+    }
+
+    /// A populated peer table must produce the same complete plan as resolving
+    /// the current config, including an inherited negotiation change and an
+    /// unchanged peer that exercises `preserves_negotiation` and candidate input.
+    #[tokio::test]
+    async fn populated_peer_table_plan_matches_current_resolution() {
+        let current = negotiation_fixture(false);
+        let candidate = negotiation_fixture(true);
+        let resolved = current.resolved_neighbors_for_comparison().unwrap();
+        let input = UpdateGroupClassifierInput {
+            policy_fingerprint: None,
+            policy_provenance: None,
+            policy_requires_peer_context: false,
+            target_is_ebgp: true,
+            target_is_rr_client: false,
+            target_local_role: None,
+            interpret_rfc1997: true,
+            sendable_families: vec![(1, 1)],
+            llgr_families: Vec::new(),
+            add_path_send: false,
+            per_client_best: false,
+            orr_vantage: None,
+            orf_installed: false,
+            conditional_advertisement: false,
+        };
+        let snapshot = UpdateGroupSnapshot {
+            peers: resolved
+                .iter()
+                .map(|resolved| UpdateGroupPeerSnapshot {
+                    peer: PeerId::from_addr(resolved.transport_config.remote_addr.ip()),
+                    input: input.clone(),
+                    classification: classify_update_group(input.clone()),
+                    runtime_membership: "group:0".to_string(),
+                })
+                .collect(),
+        };
+        let mut mgr = crate::peer_manager::tests::test_peer_manager();
+        mgr.current_config = current;
+        for (index, resolved) in resolved.into_iter().enumerate() {
+            mgr.install_established_policy_test_peer(resolved, index as u64 + 1);
+        }
+        let old_current = PeerManager::resolved_current_transports(&mgr.current_config).unwrap();
+        let old_plan = mgr
+            .plan_update_group_impact_with_current(&candidate, snapshot.clone(), &old_current)
+            .unwrap();
+        let table_plan = mgr.plan_update_group_impact(&candidate, snapshot).unwrap();
+        assert_eq!(table_plan, old_plan);
+        let transitions = table_plan
+            .entries
+            .iter()
+            .map(|row| (row.peer.to_string(), row.transition.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            transitions.get("192.0.2.1"),
+            Some(&"indeterminate"),
+            "an inherited peer-group negotiation change must not reuse current state"
+        );
+        assert_eq!(
+            transitions.get("192.0.2.2"),
+            Some(&"no_op"),
+            "an unchanged peer keeps its planned group through candidate input"
         );
     }
 
