@@ -5453,6 +5453,7 @@ fn shared_count_matches_individual_slots_for_sources_and_overlapping_controls() 
         {
             let p = prefix(u8::try_from(i).unwrap());
             let mut delta = announce_delta(p, source, None);
+            delta.policy_label = group.permit_policy_label.clone();
             let staged = &mut delta.new.as_mut().unwrap().0;
             AttrSet::edit(&mut staged.attributes, |attrs| {
                 attrs.push(PathAttribute::Communities(standard));
