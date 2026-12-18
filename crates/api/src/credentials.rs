@@ -265,6 +265,33 @@ impl CredentialStore {
         self.active.load_full()
     }
 
+    /// Stage all configured files into a detached generation without publishing
+    /// it. Callers offloading blocking file reads onto `spawn_blocking` can
+    /// stage off-runtime and then call [`Self::publish_reload`] on the runtime
+    /// so dropping the async wait never publishes a generation without
+    /// settlement.
+    ///
+    /// # Errors
+    /// Returns a redacted error when any listener fails staging. The active
+    /// generation is left unchanged.
+    pub fn stage_reload(&self) -> Result<StagedCredentialReload, String> {
+        let generation = stage_generation(&self.sources, 0)?;
+        Ok(StagedCredentialReload { generation })
+    }
+
+    /// Atomically publish a generation produced by [`Self::stage_reload`],
+    /// assigning the next strictly increasing sequence under the reload lock.
+    pub fn publish_reload(&self, mut staged: StagedCredentialReload) -> u64 {
+        let _guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let sequence = self.load().sequence.saturating_add(1);
+        staged.generation.sequence = sequence;
+        self.active.store(Arc::new(staged.generation));
+        sequence
+    }
+
     /// Stage all configured files, then atomically publish one generation.
     ///
     /// Reloads are serialized: concurrent callers each publish a distinct,
@@ -284,6 +311,12 @@ impl CredentialStore {
         self.active.store(candidate);
         Ok(sequence)
     }
+}
+
+/// A validated credential generation staged from disk and ready for atomic
+/// publication via [`CredentialStore::publish_reload`].
+pub struct StagedCredentialReload {
+    generation: CredentialGeneration,
 }
 
 fn stage_generation(

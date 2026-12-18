@@ -4853,6 +4853,11 @@ static SIGHUP_CONFIG_READ_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>
 #[cfg(test)]
 static SIGHUP_CREDENTIAL_READ_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
     std::sync::Mutex::new(None);
+#[cfg(test)]
+static SIGHUP_CREDENTIAL_DONE_HOOK: std::sync::Mutex<Option<Box<dyn FnOnce() + Send>>> =
+    std::sync::Mutex::new(None);
+#[cfg(test)]
+static SIGHUP_CREDENTIAL_HOOK_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 async fn load_sighup_config_for_reload(
     path: String,
@@ -4877,7 +4882,8 @@ async fn load_sighup_config_for_reload(
 async fn reload_sighup_credentials(
     credentials: rustbgpd_api::credentials::CredentialStore,
 ) -> Result<u64, String> {
-    tokio::task::spawn_blocking(move || {
+    let staged_store = credentials.clone();
+    let staged = tokio::task::spawn_blocking(move || {
         #[cfg(test)]
         if let Some(hook) = SIGHUP_CREDENTIAL_READ_HOOK
             .lock()
@@ -4886,10 +4892,23 @@ async fn reload_sighup_credentials(
         {
             hook();
         }
-        credentials.reload()
+        let result = staged_store.stage_reload();
+        #[cfg(test)]
+        if let Some(hook) = SIGHUP_CREDENTIAL_DONE_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        {
+            hook();
+        }
+        result
     })
     .await
-    .map_err(|error| format!("credential reload reader failed: {error}"))?
+    .map_err(|error| format!("credential reload reader failed: {error}"))??;
+    // Publish atomically on the runtime after the await so cancelling or
+    // dropping the SIGHUP future while `spawn_blocking` reads files never
+    // publishes a new credential generation without settlement.
+    Ok(credentials.publish_reload(staged))
 }
 
 fn settle_sighup_credential_reload(
@@ -10699,7 +10718,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move || {
             let _ = entered_tx.send(());
             if release_rx
-                .recv_timeout(std::time::Duration::from_millis(200))
+                .recv_timeout(std::time::Duration::from_secs(5))
                 .is_ok()
             {
                 released_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -10742,6 +10761,7 @@ mod tests {
     async fn sighup_credential_reload_off_runtime_does_not_stall_keepalive_task() {
         use rustbgpd_api::credentials::{CredentialSource, CredentialStore};
 
+        let _serial = SIGHUP_CREDENTIAL_HOOK_TEST_LOCK.lock().await;
         let dir = tempfile::tempdir().unwrap();
         let token = dir.path().join("token");
         std::fs::write(&token, "initial token").unwrap();
@@ -10761,7 +10781,7 @@ mod tests {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move || {
             let _ = entered_tx.send(());
             if release_rx
-                .recv_timeout(std::time::Duration::from_millis(200))
+                .recv_timeout(std::time::Duration::from_secs(5))
                 .is_ok()
             {
                 released_in_hook.store(true, std::sync::atomic::Ordering::SeqCst);
@@ -10795,6 +10815,54 @@ mod tests {
         );
         assert_eq!(generation, 2);
         assert_eq!(store.load().sequence(), 2);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_sighup_credential_reload_does_not_publish_generation() {
+        use rustbgpd_api::credentials::{CredentialSource, CredentialStore};
+
+        let _serial = SIGHUP_CREDENTIAL_HOOK_TEST_LOCK.lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "initial token").unwrap();
+        let store = CredentialStore::stage(vec![CredentialSource {
+            token_file: Some(token.clone()),
+            tls: None,
+        }])
+        .unwrap();
+        std::fs::write(&token, "rotated token").unwrap();
+
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = tokio::sync::oneshot::channel::<()>();
+        *SIGHUP_CREDENTIAL_READ_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv_timeout(std::time::Duration::from_secs(5));
+        }));
+        *SIGHUP_CREDENTIAL_DONE_HOOK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Box::new(move || {
+            let _ = finished_tx.send(());
+        }));
+
+        let reload_task = tokio::spawn(reload_sighup_credentials(store.clone()));
+        entered_rx.await.expect("blocking credential stage entered");
+
+        // Cancel the SIGHUP reload task while the blocking reader is still in flight.
+        reload_task.abort();
+        let _ = reload_task.await;
+        let _ = release_tx.send(());
+        finished_rx
+            .await
+            .expect("detached blocking stage completed");
+
+        assert_eq!(
+            store.load().sequence(),
+            1,
+            "cancelling the SIGHUP reload future must not publish the staged credential generation"
+        );
     }
 
     fn rpki_cache_gauge(metrics: &BgpMetrics, name: &str, cache: &str) -> Option<f64> {
