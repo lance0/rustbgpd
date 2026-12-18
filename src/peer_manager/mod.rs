@@ -3075,6 +3075,9 @@ impl PeerManager {
                         )
                         .await
                     }
+                    OwnedCatalogMutation::SetPolicies { definitions } => {
+                        self.apply_policy_changes_owned(definitions).await
+                    }
                     OwnedCatalogMutation::DeletePolicy { name } => {
                         self.apply_policy_change_owned(
                             ConfigEvent::DeletePolicy { name, ack: None },
