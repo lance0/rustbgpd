@@ -52,7 +52,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send | As kept private; not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | One selection turn, separate unicast pages per AFI |
-| Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN in teardown turn |
+| Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
 | Group member holding a private family | Private family built in the initial-table turn | Private family staged per receiver | EVPN or labeled cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
 
@@ -1238,9 +1238,11 @@ private advertised routes, pending regroup baseline, OTC records and exact
 export rejections. When the last member disconnects, the same job frees
 the group's unicast and VPN tables, including per-client best paths,
 fallback paths and OTC records. If the last member was behind, the RIB
-first clears the group's pending unicast and VPN withdrawals in one pass,
-outside the page budget. Reflectors keep EVPN output private. Output
-replaced during collision or failover still retires in one turn.
+first clears the group's shared lists of pending unicast and VPN withdrawals
+in one pass, outside the page budget. The separate record of withdrawals
+during a selection hold is freed in pages. Reflectors keep EVPN output
+private. Output replaced during collision or failover still retires in
+one turn.
 
 Detached rows become inaccessible immediately. Terminal teardown also frees
 export-policy denial history. A restart that retains a family keeps that
