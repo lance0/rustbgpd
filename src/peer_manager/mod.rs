@@ -1412,6 +1412,9 @@ impl PeerManager {
     /// the import roster. Every wholesale replacement goes through here.
     fn replace_current_config(&mut self, config: Config) -> Config {
         let (previous, bfd) = self.install_current_config(config);
+        if self.import_retention_scope.is_some() {
+            self.claim_retained_dynamic_imports(&previous, false);
+        }
         if let Err(error) = bfd {
             warn!(%error, "BFD membership not updated for the configuration change");
         }
@@ -3997,8 +4000,8 @@ impl PeerManager {
                                 }
                             }
                             .map(|staged| {
-                                    let previous = self.replace_current_config(staged,
-                                    );
+                                    let previous = self.replace_current_config(staged);
+                                    self.claim_retained_dynamic_imports(&previous, true);
                                     self.dynamic_ranges =
                                         Self::parse_dynamic_ranges(&self.current_config);
                                     self.retention.admission_dirty = true;

@@ -2394,7 +2394,7 @@ impl PeerManager {
         debug_assert!(self.import_retention_scope.is_some());
         self.import_retention_scope = None;
         if !committed {
-            self.pending_import_retention.clear();
+            self.discard_pending_import_retention();
             return Ok(());
         }
         if self.config_snapshot_staged {
@@ -2452,7 +2452,13 @@ impl PeerManager {
     pub(super) async fn commit_import_retention(&mut self) -> Result<(), PolicySnapshotFailure> {
         let mut claims = std::mem::take(&mut self.pending_import_retention);
         claims.extend(self.outstanding_import_retention.iter().cloned());
-        let mut unconfirmed = Vec::new();
+        let mut failures = Vec::new();
+        self.settle_dynamic_imports(&mut LazyRibBudget::default(), &mut failures)
+            .await;
+        let mut unconfirmed: Vec<_> = failures
+            .into_iter()
+            .map(|(peer, reason)| format!("{peer}: {reason}"))
+            .collect();
         for peer_key in claims {
             if let Err(error) = self.settle_import_retention_claim(&peer_key).await {
                 unconfirmed.push(format!("{peer_key}: {error}"));
@@ -2475,6 +2481,108 @@ impl PeerManager {
         ))
     }
 
+    /// The address may now have a new speaker, and even the same speaker
+    /// may have restarted again. Wait for its current teardown tail, but
+    /// end only suppliers up to the registration captured by the edit.
+    async fn settle_dynamic_imports(
+        &mut self,
+        budget: &mut LazyRibBudget,
+        failures: &mut Vec<(PeerKey, String)>,
+    ) -> usize {
+        use rustbgpd_rib::RetainedEnd;
+
+        self.retention.claim_on_retirement.clear();
+        let mut claims = std::mem::take(&mut self.retention.outstanding_imports);
+        claims.append(&mut self.retention.pending_imports);
+        if claims.is_empty() {
+            return 0;
+        }
+        let deadline = budget.deadline();
+        let tx = self.rib_tx.clone();
+        let mut additional = 0;
+        let mut ends = Vec::with_capacity(claims.len());
+        for (key, (peer, through)) in claims {
+            let Some(retained) = self
+                .retained_dynamic
+                .get_mut(&key)
+                .filter(|r| r.theirs && r.slot.get() == Some(peer))
+            else {
+                continue;
+            };
+            if retained.check_at.is_some() {
+                retained.check_at = Some(tokio::time::Instant::now());
+            }
+            additional += usize::from(
+                self.peers
+                    .get(&key)
+                    .is_none_or(|p| p.remote_asn == self.local_asn),
+            );
+            let registration = retained.retired.0.clone();
+            let rib_tx = &tx;
+            ends.push(async move {
+                let end = async {
+                    registration.delivered().await;
+                    let (reply, answer) = oneshot::channel();
+                    admit_rib_command_before(
+                        rib_tx,
+                        deadline,
+                        RibUpdate::EndRetainedThrough {
+                            peer,
+                            through,
+                            reply,
+                        },
+                    )
+                    .await?;
+                    match answer.await {
+                        Ok(RetainedEnd::Ended { .. } | RetainedEnd::Nothing) => Ok(()),
+                        Ok(RetainedEnd::Unproven) => {
+                            Err("retained route supplier unproven".to_owned())
+                        }
+                        Err(_) => Err("RIB dropped retained-route end reply".to_owned()),
+                    }
+                };
+                let result = tokio::time::timeout_at(deadline, end)
+                    .await
+                    .unwrap_or_else(|_| Err(walk_budget_spent()));
+                (key, peer, through, result)
+            });
+        }
+        if ends.is_empty() {
+            return 0;
+        }
+        // An earlier answer could postpone rechecking a now-empty slot.
+        // Other members of the cancelled batch remain due.
+        if let Some(pass) = self.retention.pass.take() {
+            pass.answer.abort();
+        }
+        let results = self
+            .await_with_readiness(
+                futures::future::join_all(ends),
+                OperatorReadAdmission::Served,
+            )
+            .await;
+        // Claims are unique. Only the preceding live fan-out can already
+        // have reported a failure for the same peer.
+        let live_failures = failures.len();
+        for (key, peer, through, result) in results {
+            if let Err(reason) = result {
+                self.retention
+                    .outstanding_imports
+                    .insert(key.clone(), (peer, through));
+                if let Some((_, detail)) = failures[..live_failures]
+                    .iter_mut()
+                    .find(|(failed, _)| failed == &key)
+                {
+                    detail.push_str("; ");
+                    detail.push_str(&reason);
+                } else {
+                    failures.push((key, reason));
+                }
+            }
+        }
+        additional
+    }
+
     /// Attempt one committed claim. It stays outstanding, for a later commit
     /// to retry, until its end is confirmed.
     async fn settle_import_retention_claim(
@@ -2495,6 +2603,8 @@ impl PeerManager {
     /// Outstanding claims from earlier committed transactions stay owed.
     pub(super) fn discard_pending_import_retention(&mut self) {
         self.pending_import_retention.clear();
+        self.retention.pending_imports.clear();
+        self.retention.claim_on_retirement.clear();
     }
 
     /// One peer's post-commit purge. A failed delivery is settled only by
@@ -4996,6 +5106,9 @@ impl PeerManager {
         static_targets: Vec<ResolvedPeerPolicy>,
         dynamic_ranges: Vec<DynamicRangeTarget>,
     ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotApplyError> {
+        // Stage-to-Apply retirements have transferred their claims. From
+        // here the walk owns the live sessions and their replay evidence.
+        self.retention.claim_on_retirement.clear();
         let targets = self.resolve_policy_impact_targets(static_targets, &dynamic_ranges)?;
         self.apply_resolved_policy_snapshot_with_prestage_reads(
             targets,
@@ -5016,6 +5129,7 @@ impl PeerManager {
         priors: Vec<ResolvedPeerPolicy>,
         dynamic_ranges: Vec<DynamicRangeTarget>,
     ) -> Result<RestoredPolicySnapshot, PolicySnapshotApplyError> {
+        self.retention.claim_on_retirement.clear();
         let targets = self.resolve_policy_impact_targets(priors, &dynamic_ranges)?;
         self.restore_resolved_policy_snapshot(targets, false, OperatorReadAdmission::Served)
             .await
@@ -7700,8 +7814,8 @@ impl PeerManager {
             .await
         {
             Ok(priors) => {
-                if let Some(name) = migrated_policy {
-                    self.current_config.policy.definitions.remove(&name);
+                if let Some(candidate) = candidate {
+                    self.replace_current_config(candidate);
                 }
                 self.metrics.record_policy_generation_loaded();
                 self.reap_retired_policy_routes(&prior);
@@ -8389,6 +8503,26 @@ impl PeerManager {
         }
     }
 
+    async fn commit_honor_dynamic_imports(
+        &mut self,
+        next: Config,
+        redrive: bool,
+        budget: &mut LazyRibBudget,
+        failures: &mut Vec<(PeerKey, String)>,
+    ) -> usize {
+        if !redrive {
+            let previous = self.replace_current_config(next);
+            if self.import_retention_scope.is_none() {
+                self.claim_retained_dynamic_imports(&previous, false);
+            }
+            self.reconcile_stale_dynamic_max_prefix_restarts();
+        }
+        if self.import_retention_scope.is_some() || self.config_snapshot_staged {
+            return 0;
+        }
+        self.settle_dynamic_imports(budget, failures).await
+    }
+
     /// This fan-out and [`Self::set_honor_blackhole`] open no
     /// import-retention scope and do not check the RIB's queue for room
     /// first. Each neighbor is its own best-effort edit, every RIB wait
@@ -8558,10 +8692,10 @@ impl PeerManager {
         // alternative (shortcircuit on first failure with no rollback)
         // leaves successfully-updated peers running ahead of the
         // snapshot, which is the worse drift.
-        if !redrive {
-            self.replace_current_config(next_config);
-            self.reconcile_stale_dynamic_max_prefix_restarts();
-        }
+        let targeted = targeted
+            + self
+                .commit_honor_dynamic_imports(next_config, redrive, &mut rib_budget, &mut failures)
+                .await;
 
         for peer_key in open_purges {
             self.settle_honor_import_retention("honor_graceful_shutdown", &peer_key, &mut failures)
@@ -8723,10 +8857,10 @@ impl PeerManager {
             rib_budget.exclude_since(settle_started);
         }
 
-        if !redrive {
-            self.replace_current_config(next_config);
-            self.reconcile_stale_dynamic_max_prefix_restarts();
-        }
+        let targeted = targeted
+            + self
+                .commit_honor_dynamic_imports(next_config, redrive, &mut rib_budget, &mut failures)
+                .await;
 
         for peer_key in open_purges {
             self.settle_honor_import_retention("honor_blackhole", &peer_key, &mut failures)

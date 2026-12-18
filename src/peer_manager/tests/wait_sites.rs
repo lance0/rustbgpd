@@ -112,6 +112,8 @@ enum Drive {
     ForwardRetryWalk,
     /// Forward owner rolling back a changed import after the source has exited.
     EndedImport,
+    /// A committed change for an idle dynamic member.
+    RetainedImport,
     /// One target moving the RFC 8212 import verdict (preflight qualifies it).
     Rfc8212Transition {
         established: bool,
@@ -655,6 +657,17 @@ const WAIT_SITES: &[WaitSite] = &[
         contract: Contract::Served,
         completion: Completion::Finished,
     },
+    WaitSite {
+        site: "policy.rs::settle_dynamic_imports",
+        awaits: "ordered EndRetainedThrough acknowledgement at policy commit",
+        drive: Drive::RetainedImport,
+        rib: RibHold::Reply(|update| matches!(update, RibUpdate::EndRetainedThrough { .. })),
+        session: answer_all,
+        additional_entry: None,
+        window: HELD_FOREVER,
+        contract: Contract::Served,
+        completion: Completion::Finished,
+    },
     // Deliberately served together with the rollback enqueue row above.
     WaitSite {
         site: "policy.rs::restore_resolved_policies",
@@ -1143,6 +1156,9 @@ fn answer_rib(
     capture: Option<&ConditionalAdvertisementCapture>,
 ) {
     match update {
+        RibUpdate::EndRetainedThrough { reply, .. } => {
+            let _ = reply.send(rustbgpd_rib::RetainedEnd::Nothing);
+        }
         RibUpdate::QueryInstalledExportChain { reply, .. } => {
             let _ = reply.send(None);
         }
@@ -1611,6 +1627,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         ),
         Drive::CatalogPolicyRefresh
         | Drive::EndedImport
+        | Drive::RetainedImport
         | Drive::HonorGracefulShutdown
         | Drive::HonorBlackhole
         | Drive::CompensatingReplay
@@ -1652,6 +1669,10 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             .map_err(|failure| failure.message),
         Drive::EndedImport => {
             super::dynamic_retention::ended_import::drive_wait_site(manager).await;
+            Ok(())
+        }
+        Drive::RetainedImport => {
+            super::dynamic_retention::drive_retained_import_wait(manager).await;
             Ok(())
         }
         Drive::ApiPolicyImpact => manager
@@ -2179,6 +2200,7 @@ async fn run(row: &WaitSite) {
         | Drive::ForwardWalk { .. }
         | Drive::ForwardRetryWalk
         | Drive::EndedImport
+        | Drive::RetainedImport
         | Drive::ApiPolicyImpact
         | Drive::CatalogPolicyRefresh
         | Drive::HonorGracefulShutdown

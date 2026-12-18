@@ -1674,6 +1674,12 @@ impl PeerManager {
         let (primary, primary_id, mut managed) = managed.into_parts();
         let end_retention = primary.session_end_retention();
         let registration = primary.rib_registration_state();
+        // After Apply the actor knows whether replay finished before the drop.
+        // Transfer only a bound claim, never a newer reconnect's clean end.
+        if self.pending_import_retention.contains(peer) && primary.capture_import_retention_purge()
+        {
+            self.retention.claim_on_retirement.insert(primary_id);
+        }
         let mut sessions = Vec::new();
         if let Some(pending) = managed.pending_inbound.take() {
             sessions.push(RetiringNotificationSession {

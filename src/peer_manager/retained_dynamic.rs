@@ -14,6 +14,7 @@
 //! a hand-off delivers after the session's task ended, and its answer is
 //! handled as its own run-loop event.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -84,6 +85,14 @@ pub(super) struct CandidateIdentity {
 
 /// The checks that end each retention.
 pub(super) struct RetentionChecks {
+    /// Sessions still on the old policy between Stage and Apply, or ending
+    /// with replay debt after Apply. Only their own retirement binds a claim.
+    pub(super) claim_on_retirement: HashSet<u64>,
+    /// A reconnect can replace the retention before commit. Keep the original
+    /// handle and supplier watermark, never just the address or latest owner.
+    pub(super) pending_imports: BTreeMap<PeerKey, (PeerId, u64)>,
+    /// A committed end without an acknowledgement survives a failed edit.
+    pub(super) outstanding_imports: BTreeMap<PeerKey, (PeerId, u64)>,
     /// The one batched RIB retention query in flight.
     pub(super) pass: Option<RetentionPass>,
     /// The retry delay after an unanswered query; doubles to a cap.
@@ -104,6 +113,9 @@ impl Default for RetentionChecks {
         Self {
             pass: None,
             backoff: RETENTION_RETRY,
+            claim_on_retirement: HashSet::new(),
+            pending_imports: BTreeMap::new(),
+            outstanding_imports: BTreeMap::new(),
             admission_dirty: false,
             orphaned: Vec::new(),
         }
@@ -263,6 +275,17 @@ impl PeerManager {
         };
         if !dormant && !end.theirs {
             log_retained(peer, &mut retained, None);
+        }
+        if self
+            .retention
+            .claim_on_retirement
+            .remove(&retained.retired.1)
+            && retained.theirs
+            && let (Some(handle), Some(through)) = (retained.slot.get(), retained.last_session)
+        {
+            self.retention
+                .pending_imports
+                .insert(peer.clone(), (handle, through));
         }
         self.retained_dynamic.insert(peer.clone(), retained);
         self.publish_retained_dynamic(peer);
@@ -489,6 +512,82 @@ impl PeerManager {
             }
             released.push(handle);
             self.release_side_handle(handle);
+        }
+    }
+
+    /// Compare the accepting range in each snapshot, not today's longest
+    /// match or the ASN learned at OPEN. A removed range has its own cleanup.
+    pub(super) fn claim_retained_dynamic_imports(
+        &mut self,
+        previous: &crate::config::Config,
+        staging: bool,
+    ) {
+        // Validation rejects duplicate effective prefixes in a snapshot.
+        fn ranges(
+            config: &crate::config::Config,
+        ) -> HashMap<(std::net::IpAddr, u8), &crate::config::DynamicNeighborConfig> {
+            config
+                .dynamic_neighbors
+                .iter()
+                .filter_map(|range| {
+                    let prefix = crate::config::effective_prefix_str(&range.prefix)?;
+                    Some((prefix, range))
+                })
+                .collect()
+        }
+        if self.retained_dynamic.is_empty() && (!staging || self.dynamic_peer_count == 0) {
+            return;
+        }
+        let current = &self.current_config;
+        let old_ranges = ranges(previous);
+        let new_ranges = ranges(current);
+        let mut changes = HashMap::new();
+        let mut changed = |range: &AcceptedDynamicRange| {
+            let key = (range.addr, range.prefix_len);
+            let (Some(old_range), Some(new_range)) = (old_ranges.get(&key), new_ranges.get(&key))
+            else {
+                return false;
+            };
+            if old_range.peer_group != range.peer_group || new_range.peer_group != range.peer_group
+            {
+                return false;
+            }
+            let name = new_range.peer_group.as_str();
+            let (old_asn, new_asn) = (old_range.remote_asn, new_range.remote_asn);
+            *changes.entry((name, old_asn, new_asn)).or_insert_with(|| {
+                let (Ok(old), Ok(mut new)) = (
+                    previous.retained_dynamic_import(range.addr, old_asn, name),
+                    current.retained_dynamic_import(range.addr, new_asn, name),
+                ) else {
+                    // A sequential rename can temporarily break the winning reference.
+                    return true;
+                };
+                super::generation::retain_installed_policy(old.as_ref(), &mut new);
+                old != new
+            })
+        };
+        for (peer, retained) in &self.retained_dynamic {
+            if retained.theirs
+                && let (Some(handle), Some(through)) = (retained.slot.get(), retained.last_session)
+                && changed(&retained.accepted)
+            {
+                self.retention
+                    .pending_imports
+                    .insert(peer.clone(), (handle, through));
+            }
+        }
+        if staging {
+            for managed in self.peers.values() {
+                if managed
+                    .accepted_dynamic_range
+                    .as_ref()
+                    .is_some_and(&mut changed)
+                {
+                    self.retention
+                        .claim_on_retirement
+                        .insert(managed.session_id());
+                }
+            }
         }
     }
 

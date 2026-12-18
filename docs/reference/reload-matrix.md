@@ -345,20 +345,18 @@ that rebuild sessions still require fresh scope resolution during planning.
 
 ### Import replay and graceful restart
 
-**Exception for dynamic neighbors that are already down.** Changing the
-import policy does not withdraw routes that Graceful Restart or Long-Lived
-Graceful Restart retained for an idle `[[dynamic_neighbors]]` member.
-Routes the new policy denies can stay in use until retention expires or
-the returning peer completes its replay.
+**Dynamic neighbors that are already down.** When a reload, peer-group
+edit or configuration transaction commits a change to a dynamic neighbor's
+effective import policy, rustbgpd withdraws the routes it kept from that
+neighbor under Graceful Restart or Long-Lived Graceful Restart. This
+includes routes the new policy would still permit. An unchanged import
+policy leaves the routes and their deadlines alone.
 
-If you cannot wait, identify the accepting range in `rbgp doctor` under
-`dynamic_neighbors.retained`. Check `rustbgpd --diff` first: if removing
-the range requires a restart (for example, a TCP-AO owner), a reload
-cannot clear it. Otherwise remove the range in a separate reload.
-This deletes every idle member retained under it and stops new connections
-through the range, but does not disconnect established members. Check that
-the affected routes have disappeared from the RIB before restoring the
-range with the intended policy.
+If the neighbor reconnects during the change, routes it announces under
+the new policy survive the withdrawal, even if it disconnects again before
+commit. If rustbgpd cannot distinguish the old routes from the new ones
+or confirm their withdrawal, it reports the change as unconfirmed. Check
+the affected routes and `dynamic_neighbors.retained` in `rbgp doctor`.
 
 After an import policy change, the peer must replay its routes under the new
 chain. This includes catalog and named-set edits that change the peer's
