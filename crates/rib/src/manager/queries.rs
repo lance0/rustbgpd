@@ -4017,6 +4017,7 @@ impl RibManager {
             rtc_filter.as_ref(),
             &mut vpn_announce,
             &mut vpn_withdraw,
+            None,
         );
         let mut received = self
             .ribs

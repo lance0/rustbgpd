@@ -1,9 +1,9 @@
+use super::export_memo::TypedExport;
 use super::{
     Afi, HashSet, OutboundCommitBatch, PolicyChain, RibManager, RouteContext, Safi, route_type,
     should_suppress_ibgp_inner, vpn_route_family, vpn_routes_equal_for_target, warn,
 };
 use crate::PeerId;
-use crate::attr_set::AttrSet;
 use crate::loc_rib::vpn_tiebreak_orr;
 use crate::route::{VpnRibRoute, VpnRibRouteKey};
 use rustbgpd_wire::{VpnAddressFamily, VpnRouteKey};
@@ -60,6 +60,7 @@ impl RibManager {
         rtc_filter: Option<&crate::manager::RtcMembership>,
         vpn_announce: &mut Vec<VpnRibRoute>,
         vpn_withdraw: &mut Vec<VpnRibRouteKey>,
+        partition: Option<&mut super::ExportIntern>,
     ) {
         Self::stage_vpn_routes_with_checkpoint(
             context,
@@ -68,12 +69,14 @@ impl RibManager {
             rtc_filter,
             vpn_announce,
             vpn_withdraw,
+            partition,
             &mut || {},
         );
     }
 
     #[expect(
         clippy::too_many_lines,
+        clippy::too_many_arguments,
         reason = "VPN staging mirrors unicast multipath/single-best distribution context for RR/export parity"
     )]
     pub(in crate::manager) fn stage_vpn_routes_with_checkpoint<S: std::hash::BuildHasher>(
@@ -83,8 +86,10 @@ impl RibManager {
         rtc_filter: Option<&crate::manager::RtcMembership>,
         vpn_announce: &mut Vec<VpnRibRoute>,
         vpn_withdraw: &mut Vec<VpnRibRouteKey>,
+        partition: Option<&mut super::ExportIntern>,
         checkpoint: &mut impl FnMut(),
     ) {
+        let mut export = TypedExport::new(partition, keys.len());
         let checkpoint = std::cell::RefCell::new(checkpoint);
         let &crate::manager::VpnLabeledStagingContext {
             loc_rib,
@@ -304,9 +309,10 @@ impl RibManager {
                     modified.is_llgr_stale |= candidate.attributes.summary().llgr_stale;
                     if !result.modifications.is_empty() {
                         checkpoint.borrow_mut()();
-                        let nh = AttrSet::apply_export_modifications(
+                        let nh = export.apply(
                             &mut modified.attributes,
                             &result.modifications,
+                            &mut || checkpoint.borrow_mut()(),
                         );
                         // Evaluation applies no next-hop action to a labeled or VPN
                         // route: its labels are bound at the received next hop
@@ -699,10 +705,9 @@ impl RibManager {
             modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
             if !result.modifications.is_empty() {
                 checkpoint.borrow_mut()();
-                let nh = AttrSet::apply_export_modifications(
-                    &mut modified.attributes,
-                    &result.modifications,
-                );
+                let nh = export.apply(&mut modified.attributes, &result.modifications, &mut || {
+                    checkpoint.borrow_mut()();
+                });
                 // Evaluation applies no next-hop action to a labeled or VPN
                 // route: its labels are bound at the received next hop
                 // (RFC 8277 §3.2.2), which is therefore kept.
@@ -777,6 +782,7 @@ impl RibManager {
                 }
             }
         }
+        export.retire(checkpoint.into_inner());
     }
 
     /// Recompute Loc-RIB best path and distribute changes for VPNv4/VPNv6
@@ -1436,6 +1442,8 @@ impl RibManager {
                 policy_stats: &mut *policy_stats,
                 peer_label: &target_peer_label,
             };
+            // Checkpoints need the live manager as a summary reader.
+            let mut partition = std::mem::take(&mut self.export_intern);
             let unstaged =
                 crate::manager::outbound_owing::stage_within_budget(staged_keys, budget, |keys| {
                     let before = vpn_announce.len() + vpn_withdraw.len();
@@ -1446,6 +1454,7 @@ impl RibManager {
                         rtc_filter.as_ref(),
                         &mut vpn_announce,
                         &mut vpn_withdraw,
+                        Some(&mut partition),
                         &mut || {
                             #[cfg(test)]
                             self.replacement_checkpoint_at(super::VPN_STAGE_KEY, false);
@@ -1455,6 +1464,7 @@ impl RibManager {
                     );
                     vpn_announce.len() + vpn_withdraw.len() - before
                 });
+            self.export_intern = partition;
             crate::manager::add_export_tally(&mut self.export_policy_counters, peer, export_tally);
             self.mark_owed(
                 peer,

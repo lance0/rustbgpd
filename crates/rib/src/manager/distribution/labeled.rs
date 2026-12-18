@@ -1,9 +1,9 @@
+use super::export_memo::TypedExport;
 use super::{
     Afi, HashSet, OutboundCommitBatch, PolicyChain, RibManager, RouteContext, Safi,
     labeled_route_family, labeled_routes_equal, route_type, should_suppress_ibgp_inner, warn,
 };
 use crate::PeerId;
-use crate::attr_set::AttrSet;
 use crate::loc_rib::labeled_tiebreak_orr;
 use crate::route::{LabeledRibRoute, LabeledRibRouteKey};
 use rustbgpd_wire::Prefix;
@@ -66,6 +66,7 @@ impl RibManager {
             target,
             labeled_announce,
             labeled_withdraw,
+            None,
             &mut || {},
         );
     }
@@ -80,8 +81,10 @@ impl RibManager {
         target: &mut super::ExportTarget<'_>,
         labeled_announce: &mut Vec<LabeledRibRoute>,
         labeled_withdraw: &mut Vec<LabeledRibRouteKey>,
+        partition: Option<&mut super::ExportIntern>,
         checkpoint: &mut impl FnMut(),
     ) {
+        let mut export = TypedExport::new(partition, keys.len());
         let checkpoint = std::cell::RefCell::new(checkpoint);
         let &crate::manager::VpnLabeledStagingContext {
             loc_rib,
@@ -288,9 +291,10 @@ impl RibManager {
                     modified.is_llgr_stale |= candidate.attributes.summary().llgr_stale;
                     if !result.modifications.is_empty() {
                         checkpoint.borrow_mut()();
-                        let nh = AttrSet::apply_export_modifications(
+                        let nh = export.apply(
                             &mut modified.attributes,
                             &result.modifications,
+                            &mut || checkpoint.borrow_mut()(),
                         );
                         // Evaluation applies no next-hop action to a labeled or VPN
                         // route: its labels are bound at the received next hop
@@ -630,10 +634,9 @@ impl RibManager {
             modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
             if !result.modifications.is_empty() {
                 checkpoint.borrow_mut()();
-                let nh = AttrSet::apply_export_modifications(
-                    &mut modified.attributes,
-                    &result.modifications,
-                );
+                let nh = export.apply(&mut modified.attributes, &result.modifications, &mut || {
+                    checkpoint.borrow_mut()();
+                });
                 // Evaluation applies no next-hop action to a labeled or VPN
                 // route: its labels are bound at the received next hop
                 // (RFC 8277 §3.2.2), which is therefore kept.
@@ -708,6 +711,7 @@ impl RibManager {
                 }
             }
         }
+        export.retire(checkpoint.into_inner());
     }
 
     /// Recompute Loc-RIB best path and distribute changes for
@@ -1042,6 +1046,7 @@ impl RibManager {
                         &mut target,
                         &mut labeled_announce,
                         &mut labeled_withdraw,
+                        Some(&mut self.export_intern),
                         &mut checkpoint,
                     );
                     labeled_announce.len() + labeled_withdraw.len() - before

@@ -4592,6 +4592,7 @@ impl RibManager {
                 &mut bgpls_announce,
                 &mut bgpls_withdraw,
                 false, // initial dump — equality check is correct
+                &mut self.export_intern,
                 &mut checkpoint,
             );
         }
@@ -4657,6 +4658,7 @@ impl RibManager {
                 rtc_filter.as_ref(),
                 &mut vpn_announce,
                 &mut vpn_withdraw,
+                Some(&mut self.export_intern),
                 &mut checkpoint,
             );
         }
@@ -4700,6 +4702,7 @@ impl RibManager {
                 &mut target,
                 &mut labeled_announce,
                 &mut labeled_withdraw,
+                Some(&mut self.export_intern),
                 &mut checkpoint,
             );
         }
@@ -4735,6 +4738,7 @@ impl RibManager {
                 &mut rtc_announce,
                 &mut rtc_withdraw,
                 false, // initial dump — equality check is correct
+                &mut self.export_intern,
                 &mut checkpoint,
             );
         }

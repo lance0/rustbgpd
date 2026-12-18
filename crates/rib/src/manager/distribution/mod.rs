@@ -15595,6 +15595,7 @@ impl RibManager {
                             &mut bgpls_announce,
                             &mut bgpls_withdraw,
                             is_force,
+                            export_memo.partition(),
                             &mut || checkpoint(),
                         );
                     }
@@ -15642,6 +15643,7 @@ impl RibManager {
                                     rtc_filter.as_ref(),
                                     &mut vpn_announce,
                                     &mut vpn_withdraw,
+                                    Some(export_memo.partition()),
                                     &mut || checkpoint(),
                                 );
                                 vpn_announce.len() + vpn_withdraw.len() - before
@@ -15674,6 +15676,7 @@ impl RibManager {
                                     &mut target,
                                     &mut labeled_announce,
                                     &mut labeled_withdraw,
+                                    Some(export_memo.partition()),
                                     &mut || checkpoint(),
                                 );
                                 labeled_announce.len() + labeled_withdraw.len() - before
@@ -15708,6 +15711,7 @@ impl RibManager {
                             &mut rtc_announce,
                             &mut rtc_withdraw,
                             is_force,
+                            export_memo.partition(),
                             &mut || checkpoint(),
                         );
                     }
