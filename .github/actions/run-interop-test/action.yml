@@ -42,7 +42,23 @@ runs:
         topology="${INTEROP_TOPOLOGY}"
         script="${INTEROP_SCRIPT}"
         max_attempts="${INTEROP_MAX_ATTEMPTS}"
-        label="${INTEROP_LABEL:-$(basename "$topology" .clab.yml)}"
+        topology_name="$(basename "$topology" .clab.yml)"
+        label="${INTEROP_LABEL:-$topology_name}"
+        clab_prefix="clab-${topology_name}-"
+
+        # A deploy that times out during container creation can leave containers
+        # behind after `containerlab destroy`; retry would then hit a name
+        # conflict. Remove only this topology's containers after every destroy.
+        remove_leftover_containers() {
+          local name
+          local -a leftovers=()
+          while IFS= read -r name; do
+            [ -n "$name" ] && leftovers+=("$name")
+          done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | awk -v prefix="$clab_prefix" 'index($0, prefix) == 1')
+          if [ "${#leftovers[@]}" -gt 0 ]; then
+            docker rm -f "${leftovers[@]}" >/dev/null 2>&1 || true
+          fi
+        }
 
         if [ ! -f "$topology" ]; then
           echo "::error::interop test topology not found: $topology"
@@ -64,6 +80,7 @@ runs:
         # deploy and test, so the warn-and-deploy path is reached first.
         pull_budget=240
         deadline=$((SECONDS + pull_budget))
+        # shellcheck disable=SC2013
         for image in $(awk '$1 == "image:" { gsub(/["\047]/, "", $2); print $2 }' "$topology" | sort -u); do
           docker image inspect "$image" >/dev/null 2>&1 && continue
           left=$((deadline - SECONDS))
@@ -80,6 +97,7 @@ runs:
           # Always destroy any leftover topology before deploy so a stale
           # prior-run state cannot leak into this attempt.
           sudo containerlab destroy -t "$topology" --cleanup 2>/dev/null || true
+          remove_leftover_containers
 
           if sudo containerlab deploy -t "$topology"; then
             if bash "$script"; then
@@ -100,11 +118,13 @@ runs:
           # Tear down failed-attempt state before retrying so the next
           # deploy starts from a clean kernel/docker baseline.
           sudo containerlab destroy -t "$topology" --cleanup 2>/dev/null || true
+          remove_leftover_containers
         done
 
         # Always destroy on exit regardless of outcome so the runner does
         # not accumulate stale clab containers across jobs.
         sudo containerlab destroy -t "$topology" --cleanup 2>/dev/null || true
+        remove_leftover_containers
 
         # Issue #187: durable per-job retry telemetry. Records topology label,
         # attempts used, final result, and whether a retry absorbed a transient

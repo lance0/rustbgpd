@@ -45,6 +45,20 @@ class RetryDockerImageTests(unittest.TestCase):
             import json, os, pathlib, sys, time
             base = pathlib.Path(os.environ['FAKE_LOG'])
             args = sys.argv[1:]
+            if args and args[0] in ('ps', 'rm'):
+                containers = base / 'containers'
+                names = containers.read_text().splitlines() if containers.exists() else []
+                if args[0] == 'ps':
+                    for name in names:
+                        print(name)
+                    sys.exit(0)
+                remove = [a for a in args[1:] if not a.startswith('-')]
+                removed = [n for n in remove if n in names]
+                remaining = [n for n in names if n not in set(remove)]
+                containers.write_text('\\n'.join(remaining) + ('\\n' if remaining else ''))
+                for name in removed:
+                    print(name)
+                sys.exit(0 if len(removed) == len(remove) else 1)
             op = args[0] if args[0] in ('pull', 'build') else ('leaf' if args[-1] != os.environ['OPENBGPD_IMAGE'] else 'index')
             count_file = base / op
             count = int(count_file.read_text()) + 1 if count_file.exists() else 1
@@ -283,8 +297,21 @@ class RetryDockerImageTests(unittest.TestCase):
     def lab_env(self):
         """Fake sudo/containerlab and a three-node topology for run-interop-test."""
         (self.path / "bin" / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
-        (self.path / "bin" / "containerlab").write_text(
-            "#!/bin/sh\nprintf '%s\\n' \"$1\" >>\"$FAKE_LOG/clab\"\n")
+        (self.path / "bin" / "containerlab").write_text(textwrap.dedent("""\
+            #!/bin/sh
+            printf '%s\\n' "$1" >>"$FAKE_LOG/clab"
+            if [ "$1" = "deploy" ]; then
+              if [ "${FAKE_LAB_FAIL_FIRST_DEPLOY:-}" = "1" ] && [ ! -f "$FAKE_LOG/deploy_failed_once" ]; then
+                : >"$FAKE_LOG/deploy_failed_once"
+                printf '%s\\n' clab-lab-a >>"$FAKE_LOG/containers"
+                exit 1
+              fi
+              if [ -f "$FAKE_LOG/containers" ] && awk 'index($0, "clab-lab-") == 1 { found = 1 } END { exit !found }' "$FAKE_LOG/containers"; then
+                echo "Conflict. The container name is already in use" >&2
+                exit 1
+              fi
+            fi
+            """))
         for tool in ("sudo", "containerlab"):
             (self.path / "bin" / tool).chmod(0o755)
         topology = self.path / "lab.clab.yml"
@@ -352,6 +379,18 @@ class RetryDockerImageTests(unittest.TestCase):
                 self.assertEqual(pulled, [expected[pulls[0]]] * 3 + [expected[p] for p in pulls[1:]]
                                  if pulls else [])
                 self.assertEqual("pre-pull of quay.io" in result.stdout, fail == "3")
+
+    def test_retry_removes_containers_left_after_deploy_timeout(self):
+        body = action_step("run-interop-test", "Run interop test with retry")["run"]
+        env = {**self.lab_env(), "INTEROP_MAX_ATTEMPTS": "2", "FAKE_LAB_FAIL_FIRST_DEPLOY": "1"}
+        (self.path / "containers").write_text("clab-lab-a\nclab-other-keep\n")
+        result = subprocess.run(
+            ["bash", "-c", body], cwd=ROOT, env=env, capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("containerlab deploy failed on attempt 1", result.stdout)
+        self.assertEqual((self.path / "containers").read_text().splitlines(), ["clab-other-keep"])
+        self.assertEqual((self.path / "clab").read_text().splitlines().count("deploy"), 2)
 
     def test_bad_metadata_fails_before_pull(self):
         for label in ("9.1", "9.3"):
