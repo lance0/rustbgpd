@@ -622,13 +622,18 @@ impl RibManager {
         if !group.has_policy_filtered_routes() && !self.policy_filtered_routes.contains_key(&peer) {
             return;
         }
-        let current = group
+        let mut current = group
             .policy_filtered_for_member_with_checkpoint(peer, prefixes, &mut || {
                 self.replacement_checkpoint(false);
             })
             .into_iter()
             .collect();
         self.update_policy_filtered_routes_for_prefixes(peer, prefixes, &current);
+        if self.is_member_reconcile(peer) && self.peer_unexportable.contains_key(&peer) {
+            // Reconcile has settled these prefixes, whether from a replay
+            // page, an intervening live change or the departed-key sweep.
+            self.retire_member_denials(peer, &mut current, true);
+        }
     }
 
     /// Reconstruct a joining member's export counters from the group's

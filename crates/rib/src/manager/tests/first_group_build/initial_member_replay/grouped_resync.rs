@@ -1122,6 +1122,42 @@ fn a_reconciled_resync_retires_the_denials_of_departed_routes() {
     }
 }
 
+#[test]
+fn a_paged_resync_retires_a_refusal_only_after_the_live_key_is_denied() {
+    use crate::manager::tests::exportability::MockExactExportEncoder;
+    use crate::update::ExactExportKey;
+
+    let mut lagged = Lagged::denying(V4_ROWS, 0, 0);
+    lagged.settle(|_, _| {});
+    lagged.assert_exact();
+    let peer = lagged.peer;
+    let prefix = prefixes(40)[0];
+    let key = ExactExportKey::Unicast(prefix, 0);
+    let encoder = MockExactExportEncoder::accepting(1);
+    encoder.set_profile(2, [key.clone()]);
+    lagged.manager.peer_export_encoders.insert(peer, encoder);
+    assert!(lagged.state.contains_key(&prefix));
+    lagged.set(40, SOURCE, Some(110));
+    lagged.read();
+    assert!(!lagged.state.contains_key(&prefix));
+    assert!(lagged.manager.peer_unexportable[&peer].contains(&key));
+
+    // A full writer misses a change. The still-live key becomes denied
+    // while dirty, so its absence must be resolved by the reconcile.
+    for i in 50..53 {
+        lagged.set(i, OTHER, Some(120));
+    }
+    assert!(lagged.manager.dirty_peers.contains(&peer));
+    lagged.set(40, SOURCE, Some(200));
+    lagged.read();
+    assert!(lagged.manager.peer_unexportable[&peer].contains(&key));
+    let before = lagged.reconciles();
+    lagged.settle(|_, _| {});
+    assert_eq!(lagged.reconciles(), before + 1);
+    lagged.assert_exact();
+    assert!(!lagged.manager.peer_unexportable.contains_key(&peer));
+}
+
 // The departed denials are reconciled one page of history per turn, from 8
 // to 32 pages, and the reconcile completes only once they are.
 #[test]
