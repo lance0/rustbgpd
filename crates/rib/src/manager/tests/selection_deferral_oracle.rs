@@ -5338,7 +5338,8 @@ fn add_path_refused_proof_keeps_deleted_rtbh_until_replacement_admits() {
         RefusalCause::PeerLimit,
         RefusalCause::DaemonLimit,
     ] {
-        let hold = [
+        // Historical 8-op minimized sequence (complete private table).
+        let historical = [
             Op::Inject {
                 prefix: 1,
                 path: 1,
@@ -5376,7 +5377,54 @@ fn add_path_refused_proof_keeps_deleted_rtbh_until_replacement_admits() {
             },
             Op::Delete { prefix: 2, path: 0 },
         ];
-        run(config, &[], &hold).unwrap();
+        run(config, &[], &historical).unwrap();
+
+        // Pending-replacement sequence under refused proof where a lower free
+        // or own key (`#1`) competes with the departing RTBH key (`#2`):
+        // path 2 already holds ordinary `#1` while path 0 holds the sole RTBH
+        // `#2`. Under backpressure, path 2 becomes the RTBH replacement while
+        // path 0 is deleted, so replacement admission is still pending when
+        // the delete lands. Without the departing-key handover in
+        // `changed_key` (`distribution/unicast.rs`), path 2 reclaims `#1` and
+        // withdraws `#2` before `#1` arrives, tripping the blackhole invariant.
+        let setup_competing = [
+            Op::Inject {
+                prefix: 2,
+                path: 2,
+                preference: 0,
+                blackhole: false,
+            },
+            Op::Inject {
+                prefix: 2,
+                path: 0,
+                preference: 0,
+                blackhole: true,
+            },
+        ];
+        let pending_replacement = [
+            Op::Backpressure(true),
+            Op::Inject {
+                prefix: 1,
+                path: 1,
+                preference: 1,
+                blackhole: true,
+            },
+            Op::RefuseProof {
+                required: true,
+                cause,
+            },
+            Op::Backpressure(true),
+            Op::Inject {
+                prefix: 2,
+                path: 2,
+                preference: 2,
+                blackhole: true,
+            },
+            Op::Delete { prefix: 2, path: 0 },
+            Op::Backpressure(false),
+            Op::Resync,
+        ];
+        run(config, &setup_competing, &pending_replacement).unwrap();
     }
 }
 
