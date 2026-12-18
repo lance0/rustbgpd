@@ -469,50 +469,44 @@ fn stable_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static s
 }
 
 impl RibManager {
-    /// Snapshot route identities for the strict clean transition inventory.
-    /// Dirty state or private-family participation rejects the optimization
-    /// before a member is moved or an envelope is emitted.
+    /// Validate a clean transition pair and capture the destination slab slot
+    /// upper bound for bounded physical-slot inventory paging. Dirty state or
+    /// private-family participation rejects the optimization before a member is
+    /// moved or an envelope is emitted.
     pub(in crate::manager) fn begin_clean_policy_transition_inventory(
         &self,
         source: usize,
         destination: usize,
-    ) -> Option<Vec<(Prefix, u32)>> {
+    ) -> Option<usize> {
         let old = self.group_ribs.get(&source)?;
         let new = self.group_ribs.get(&destination)?;
         if !clean_inventory_pair(old, new) {
             return None;
         }
         self.replacement_checkpoint(true);
-        let mut keys = Vec::with_capacity(new.table.len());
-        #[cfg(test)]
-        crate::manager::slice_timing::record_work("fenced_inventory_rows", new.table.len());
-        self.replacement_checkpoint(true);
-        for route in new.table.iter() {
-            self.replacement_checkpoint_at("shared_inventory", false);
-            keys.push((route.prefix, route.path_id));
-        }
-        self.replacement_checkpoint(true);
-        Some(keys)
+        Some(new.table.unicast_slot_count())
     }
 
-    /// Accumulate one bounded key chunk. A withdrawal, source flip, or table
-    /// drift rejects the complete optimized plan before emission, and so
-    /// does a key whose SOURCE control communities (RFC 7947 §2.3.2) decide
-    /// different verdicts for the cohort's RS ASNs (`rs_asns`) in the two
-    /// groups. A changed key tagged on EITHER side of policy (the source
-    /// residue drives per-target suppression and prepend even when policy
-    /// strips the tag, and a policy-added tag needs the per-target scrub)
-    /// rides the shared cohort under its interned rule: each member's
-    /// verdict is the same before and after the reload, so the shared emit
-    /// needs only the per-member rule exclusion, never a withdrawal.
+    /// Accumulate one bounded physical-slot slice of the destination slab,
+    /// returning the number of live routes visited in `slots`. A withdrawal,
+    /// source flip, or table drift rejects the complete optimized plan before
+    /// emission, and so does a key whose SOURCE control communities
+    /// (RFC 7947 §2.3.2) decide different verdicts for the cohort's RS ASNs
+    /// (`rs_asns`) in the two groups. A changed key tagged on EITHER side of
+    /// policy (the source residue drives per-target suppression and prepend
+    /// even when policy strips the tag, and a policy-added tag needs the
+    /// per-target scrub) rides the shared cohort under its interned rule: each
+    /// member's verdict is the same before and after the reload, so the shared
+    /// emit needs only the per-member rule exclusion, never a withdrawal.
     pub(in crate::manager) fn extend_clean_policy_transition_inventory(
         &self,
         source: usize,
         destination: usize,
-        keys: &[(Prefix, u32)],
+        slots: std::ops::Range<usize>,
+        slot_limit: usize,
         rs_asns: &[u32],
         inventory: &mut CleanPolicyTransitionInventoryBuilder,
-    ) -> Result<(), PacedFallbackCause> {
+    ) -> Result<usize, PacedFallbackCause> {
         let Some(old) = self.group_ribs.get(&source) else {
             inventory_degraded(source, destination, None, "source group missing");
             return Err(PacedFallbackCause::InventoryRejected);
@@ -521,6 +515,15 @@ impl RibManager {
             inventory_degraded(source, destination, None, "destination group missing");
             return Err(PacedFallbackCause::InventoryRejected);
         };
+        // The pre-seal actor fence (`sealed_pair() == None`) guarantees that
+        // neither group mutates during `BuildInventory`. Checking slot count
+        // and live length here is defense in depth only: a balanced
+        // withdraw+insert could reuse a visited LIFO slot with equal counts
+        // if the fence were ever relaxed.
+        if new.table.unicast_slot_count() != slot_limit || old.table.len() != new.table.len() {
+            inventory_degraded(source, destination, None, "destination table drift");
+            return Err(PacedFallbackCause::InventoryRejected);
+        }
         self.replacement_checkpoint(true);
         // Fold permit counts per chunk keyed by borrowed labels, then merge
         // into the owned builder maps once: the per-route path used to clone
@@ -534,13 +537,14 @@ impl RibManager {
         // from one source are the common shape), so accumulate runs and
         // touch the maps once per flip instead of twice per route.
         let mut run: Option<(PeerId, Option<&str>, u64)> = None;
-        for &(prefix, path_id) in keys {
+        let mut live_seen = 0usize;
+        for slot in slots {
             self.replacement_checkpoint_at("shared_inventory", false);
-            let key = (prefix, path_id);
-            let Some(route) = new.table.get(&prefix, path_id) else {
-                inventory_degraded(source, destination, Some(key), "destination table drift");
-                return Err(PacedFallbackCause::InventoryRejected);
+            let Some(route) = new.table.unicast_slot(slot) else {
+                continue;
             };
+            live_seen += 1;
+            let key = (route.prefix, route.path_id);
             match inventory_entry(old, new, route, rs_asns, &mut inventory.classes) {
                 Err(term) => {
                     inventory_degraded(source, destination, Some(key), term);
@@ -580,6 +584,10 @@ impl RibManager {
                 None => (route.peer, label, 1),
             });
         }
+        #[cfg(test)]
+        if live_seen > 0 {
+            crate::manager::slice_timing::record_work("fenced_inventory_rows", live_seen);
+        }
         if let Some((peer, run_label, count)) = run {
             *chunk_totals.entry(run_label).or_default() += count;
             *chunk_by_source
@@ -604,7 +612,7 @@ impl RibManager {
             }
         }
         self.replacement_checkpoint(true);
-        Ok(())
+        Ok(live_seen)
     }
 
     /// Start the unfenced inventory walk for a just-prestaged destination.

@@ -2624,9 +2624,10 @@ pub const ROUTE_QUERY_MAX_PAGE_SIZE: usize = 1000;
 pub const LOCAL_ROUTE_EXPORT_MAX_KEYS: usize = 1000;
 
 const QUERY_BUDGET_PER_CHUNK: usize = 8;
-/// Production stride of probed routes between wall-clock checks inside one
-/// strict shared-policy actor poll; the poll keeps striding until
-/// [`FLUSH_POLL_BUDGET`] elapses.
+/// Production route/slot page size for strict shared-policy actor polls:
+/// one physical-slot page per poll in `BuildInventory`, and the stride
+/// between [`FLUSH_POLL_BUDGET`] checks in `BuildRuleVariants` and
+/// `ProbeAndPrepare`.
 pub(in crate::manager) const POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE: usize = 1_024;
 /// Maximum route identities processed by one strict shared-policy actor poll.
 #[cfg(not(test))]
