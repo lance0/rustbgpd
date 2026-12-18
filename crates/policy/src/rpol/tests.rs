@@ -8271,6 +8271,136 @@ test let_hit {
         );
     }
 
+    #[test]
+    fn differently_shaped_set_instantiations_do_not_falsely_credit_unhit_branch() {
+        // `std_only` lowers `remove any-community in s` to 1 row, so branch 2
+        // sits at `t.3`; `std_and_large` lowers it to 2 rows, placing branch 1's
+        // `accept` at `t.3` and shifting branch 2 to `t.4`. Hitting only branch 1
+        // across both instantiations (direct and via `apply`) must never credit
+        // branch 2.
+        let cov = coverage_of(
+            "
+community-set std_only { 65000:1 }
+community-set std_and_large { 65000:1, 65000:1:1 }
+policy p(s: community-set) {
+    term t {
+        if route.med == 1 {
+            remove any-community in s
+            accept
+        } else if route.med == 2 {
+            reject
+        } else {
+            reject
+        }
+    }
+}
+policy caller {
+    term c {
+        apply p(std_only)
+        apply p(std_and_large)
+    }
+}
+test direct_std {
+    route { med 1 }
+    expect p(std_only) == accept
+}
+test direct_both {
+    route { med 1 }
+    expect p(std_and_large) == accept
+}
+test via_apply {
+    route { med 1 }
+    expect caller == accept
+}
+",
+        );
+        let branches = &term(&cov, "p", "t").branches;
+        assert_eq!(
+            branches.len(),
+            3,
+            "only the three source branches: {branches:?}"
+        );
+        assert_eq!(
+            (branches[0].evaluated, branches[0].matched),
+            (3, 3),
+            "branch 1 hit in all three walks: {branches:?}"
+        );
+        assert_eq!(
+            (branches[1].evaluated, branches[1].matched),
+            (0, 0),
+            "branch 2 never evaluated or matched despite shifted row layout: {branches:?}"
+        );
+        assert_eq!(
+            (branches[2].evaluated, branches[2].matched),
+            (0, 0),
+            "else branch never evaluated or matched: {branches:?}"
+        );
+
+        // Hitting branch 2 under the shifted instantiation merges into the
+        // same second source branch rather than duplicating it.
+        let cov_hit = coverage_of(
+            "
+community-set std_only { 65000:1 }
+community-set std_and_large { 65000:1, 65000:1:1 }
+policy p(s: community-set) {
+    term t {
+        if route.med == 1 {
+            remove any-community in s
+            accept
+        } else if route.med == 2 {
+            reject
+        } else {
+            reject
+        }
+    }
+}
+test hit_b1 {
+    route { med 1 }
+    expect p(std_only) == accept
+}
+test hit_b2_shifted {
+    route { med 2 }
+    expect p(std_and_large) == reject
+}
+",
+        );
+        let branches = &term(&cov_hit, "p", "t").branches;
+        assert_eq!(
+            branches.len(),
+            3,
+            "merged by source branch identity: {branches:?}"
+        );
+        assert_eq!((branches[0].evaluated, branches[0].matched), (2, 1));
+        assert_eq!((branches[1].evaluated, branches[1].matched), (1, 1));
+        assert_eq!((branches[2].evaluated, branches[2].matched), (0, 0));
+    }
+
+    #[test]
+    fn for_loop_body_branches_are_not_reported() {
+        let cov = coverage_of(
+            "
+policy p {
+    term t {
+        for a in route.as-path {
+            if a == 1 { accept }
+            else if a == 2 { reject }
+        }
+    }
+}
+test hit {
+    route { as-path \"1\" }
+    expect p == accept
+}
+",
+        );
+        let t = term(&cov, "p", "t");
+        assert_eq!((t.evaluated, t.matched), (1, 1));
+        assert!(
+            t.branches.is_empty(),
+            "loop-body branches are unnamed in IR/explain and omitted from per-branch coverage"
+        );
+    }
+
     /// A term earlier walks always decide past is never evaluated, and
     /// parameterized instantiations aggregate into one policy entry.
     #[test]

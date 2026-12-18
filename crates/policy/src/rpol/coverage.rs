@@ -70,7 +70,8 @@ pub struct TermCoverage {
     /// unconditional term: equal to `evaluated`).
     pub matched: u64,
     /// Per-branch coverage for terms containing an `else if` chain or nested
-    /// `if`, in IR / explain order; empty for flat `if` and non-chain terms.
+    /// `if`, in IR / explain order; empty for flat `if`, non-chain terms, and
+    /// branches inside `for`-loop bodies (which are unnamed in IR/explain).
     pub branches: Vec<BranchCoverage>,
 }
 
@@ -253,11 +254,28 @@ impl CoverageReport {
 
 /// The accumulator the test runner feeds: one
 /// [`record_walk`](Self::record_walk) per `expect` evaluation.
+type BranchKey = (u32, usize, usize);
+
+fn span_key(span: Span) -> BranchKey {
+    (span.file, span.start, span.end)
+}
+
+struct BranchWalkFact<'a> {
+    span: Span,
+    name: &'a str,
+    facts: WalkFacts,
+}
+
 #[derive(Debug)]
 pub(super) struct CoverageAccum {
     /// Policy name → `policies` index.
     index: HashMap<String, usize>,
     policies: Vec<PolicyCoverage>,
+    /// `(policy_slot, term_idx) ->` source branch [`Span`] parallel to
+    /// `policies[policy_slot].terms[term_idx].branches`, so differently shaped
+    /// instantiations of the same policy aggregate by source branch identity
+    /// instead of lowered IR row ordinal.
+    branch_spans: HashMap<(usize, usize), Vec<Span>>,
 }
 
 /// Per-invocation reached/conditional/hit facts for a term or branch.
@@ -282,10 +300,18 @@ impl WalkFacts {
     }
 }
 
-fn record_branch(branches: &mut Vec<BranchCoverage>, name: &str, reached: bool, matched: bool) {
-    let slot_branch = if let Some(existing) = branches.iter_mut().find(|b| b.name == name) {
-        existing
+fn record_branch(
+    branches: &mut Vec<BranchCoverage>,
+    spans: &mut Vec<Span>,
+    span: Span,
+    name: &str,
+    reached: bool,
+    matched: bool,
+) {
+    let slot_branch = if let Some(idx) = spans.iter().position(|existing| *existing == span) {
+        &mut branches[idx]
     } else {
+        spans.push(span);
         branches.push(BranchCoverage {
             name: name.to_string(),
             evaluated: 0,
@@ -328,19 +354,23 @@ impl CoverageAccum {
             .enumerate()
             .map(|(i, p)| (p.name.clone(), i))
             .collect();
-        Self { index, policies }
+        Self {
+            index,
+            policies,
+            branch_spans: HashMap::new(),
+        }
     }
 
     /// Fold one test walk's grids (both `0`/`1`-valued: the term list
     /// is straight-line, so a guard evaluates at most once per walk)
     /// into the per-source-term counters. `policy` is the instantiated
-    /// single policy the walk ran; the grids are its rows.
+    /// single policy the walk ran; the grids and `row_branches` are its rows.
     pub(super) fn record_walk(
         &mut self,
         policy: &CompiledPolicy,
         evaluated: &[u64],
         matched: &[u64],
-        branch_rows: &HashMap<String, HashSet<String>>,
+        row_branches: &[Option<Span>],
     ) {
         let Some(&slot) = policy.name.as_deref().and_then(|name| self.index.get(name)) else {
             return;
@@ -352,9 +382,10 @@ impl CoverageAccum {
         let mut reached = vec![false; src_count];
         let mut hit = vec![false; src_count];
         let mut conditional = vec![false; src_count];
-        // Per-branch walk facts for chain terms, preserving first-seen IR order:
-        // (branch_name, reached, conditional, hit).
-        let mut branch_facts: Vec<Vec<(&str, bool, bool, bool)>> = vec![Vec::new(); src_count];
+        // Per-branch walk facts for chain terms, keyed by source branch Span
+        // in first-seen IR order.
+        let mut branch_facts: Vec<Vec<BranchWalkFact<'_>>> =
+            (0..src_count).map(|_| Vec::new()).collect();
         // IR terms are emitted per source term, in order, named either
         // exactly like the source term or `<term>.<...>` / `<term>/<call>`
         // when one source term lowers to several — group greedily by that
@@ -380,10 +411,11 @@ impl CoverageAccum {
             if was_reached {
                 reached[src] = true;
             }
+            let row_branch = row_branches.get(i).copied().flatten();
             // Only the caller's own terms, and the entry of a call it makes,
             // say whether its source term matched; a called term's guard is
             // the called policy's condition.
-            let own = calls.step(ir_name, &term.guard, was_reached, was_hit);
+            let own = calls.step(ir_name, &term.guard, was_reached, was_hit, row_branch);
             let is_conditional = !own_guard_is_true(&term.guard);
             if own && is_conditional {
                 conditional[src] = true;
@@ -391,37 +423,30 @@ impl CoverageAccum {
                     hit[src] = true;
                 }
             }
-            if own {
+            if own && let Some(span) = row_branch {
                 let branch_name = ir_name.split('/').next().unwrap_or(ir_name);
-                if branch_rows
-                    .get(entry.name.as_str())
-                    .is_some_and(|set| set.contains(branch_name))
+                if let Some(existing) = branch_facts[src]
+                    .iter_mut()
+                    .find(|existing| existing.span == span)
                 {
-                    if let Some(existing) = branch_facts[src]
-                        .iter_mut()
-                        .find(|(name, ..)| *name == branch_name)
-                    {
-                        existing.1 |= was_reached;
-                        if is_conditional {
-                            existing.2 = true;
-                            existing.3 |= was_reached && was_hit;
-                        }
-                    } else {
-                        branch_facts[src].push((
-                            branch_name,
-                            was_reached,
-                            is_conditional,
-                            was_reached && was_hit,
-                        ));
-                    }
+                    existing.facts.record(was_reached, is_conditional, was_hit);
+                } else {
+                    let mut facts = WalkFacts::default();
+                    facts.record(was_reached, is_conditional, was_hit);
+                    branch_facts[src].push(BranchWalkFact {
+                        span,
+                        name: branch_name,
+                        facts,
+                    });
                 }
             }
         }
-        for ((term, ((reached, hit), conditional)), branches) in entry
+        for (src_idx, ((term, ((reached, hit), conditional)), branches)) in entry
             .terms
             .iter_mut()
             .zip(reached.into_iter().zip(hit).zip(conditional))
             .zip(branch_facts)
+            .enumerate()
         {
             if reached {
                 term.evaluated += 1;
@@ -430,16 +455,19 @@ impl CoverageAccum {
                     term.matched += 1;
                 }
             }
-            for (name, b_reached, b_conditional, b_hit) in branches {
+            let spans = self.branch_spans.entry((slot, src_idx)).or_default();
+            for branch in branches {
                 record_branch(
                     &mut term.branches,
-                    name,
-                    b_reached,
-                    b_reached && (b_hit || !b_conditional),
+                    spans,
+                    branch.span,
+                    branch.name,
+                    branch.facts.reached,
+                    branch.facts.matched(),
                 );
             }
         }
-        self.credit_calls(&calls.credits, branch_rows);
+        self.credit_calls(&calls.credits);
     }
 
     /// Credit the called policies' source terms with this walk's facts,
@@ -448,14 +476,11 @@ impl CoverageAccum {
     /// terms was, matched if one of its conditional terms matched or it has
     /// none. Each call specializes the callee, so one invocation's guard can
     /// fold to `true` while another's stays conditional.
-    fn credit_calls(
-        &mut self,
-        credits: &[Credit<'_>],
-        branch_rows: &HashMap<String, HashSet<String>>,
-    ) {
+    fn credit_calls(&mut self, credits: &[Credit<'_>]) {
         let mut per_call: HashMap<(usize, usize, usize), WalkFacts> = HashMap::new();
-        let mut branch_order: HashMap<(usize, usize), Vec<&str>> = HashMap::new();
-        let mut branch_per_call: HashMap<(usize, usize, &str, usize), WalkFacts> = HashMap::new();
+        let mut branch_order: HashMap<(usize, usize), Vec<(Span, &str)>> = HashMap::new();
+        let mut branch_per_call: HashMap<(usize, usize, BranchKey, usize), WalkFacts> =
+            HashMap::new();
         for credit in credits {
             let Some(&slot) = self.index.get(credit.policy) else {
                 continue;
@@ -471,16 +496,13 @@ impl CoverageAccum {
                 .entry((slot, src, credit.invocation))
                 .or_default()
                 .record(credit.reached, credit.conditional, credit.hit);
-            if branch_rows
-                .get(credit.policy)
-                .is_some_and(|set| set.contains(credit.term))
-            {
+            if let Some(span) = credit.branch {
                 let order = branch_order.entry((slot, src)).or_default();
-                if !order.contains(&credit.term) {
-                    order.push(credit.term);
+                if !order.iter().any(|(existing, _)| *existing == span) {
+                    order.push((span, credit.term));
                 }
                 branch_per_call
-                    .entry((slot, src, credit.term, credit.invocation))
+                    .entry((slot, src, span_key(span), credit.invocation))
                     .or_default()
                     .record(credit.reached, credit.conditional, credit.hit);
             }
@@ -491,9 +513,9 @@ impl CoverageAccum {
             entry.0 |= facts.reached;
             entry.1 |= facts.matched();
         }
-        let mut branch_folded: HashMap<(usize, usize, &str), (bool, bool)> = HashMap::new();
-        for ((slot, src, name, _), facts) in branch_per_call {
-            let entry = branch_folded.entry((slot, src, name)).or_default();
+        let mut branch_folded: HashMap<(usize, usize, BranchKey), (bool, bool)> = HashMap::new();
+        for ((slot, src, key, _), facts) in branch_per_call {
+            let entry = branch_folded.entry((slot, src, key)).or_default();
             entry.0 |= facts.reached;
             entry.1 |= facts.matched();
         }
@@ -506,14 +528,15 @@ impl CoverageAccum {
                     policy.terms[src].matched += 1;
                 }
             }
-            if let Some(names) = branch_order.get(&(slot, src)) {
+            if let Some(branches) = branch_order.get(&(slot, src)) {
                 let term = &mut policy.terms[src];
-                for &name in names {
+                let spans = self.branch_spans.entry((slot, src)).or_default();
+                for &(span, name) in branches {
                     let (b_reached, b_matched) = branch_folded
-                        .get(&(slot, src, name))
+                        .get(&(slot, src, span_key(span)))
                         .copied()
                         .unwrap_or((false, false));
-                    record_branch(&mut term.branches, name, b_reached, b_matched);
+                    record_branch(&mut term.branches, spans, span, name, b_reached, b_matched);
                 }
             }
         }
@@ -599,6 +622,7 @@ struct Credit<'a> {
     reached: bool,
     conditional: bool,
     hit: bool,
+    branch: Option<Span>,
 }
 
 /// The per-walk state of the calls in one caller's term list: which call
@@ -619,7 +643,14 @@ impl<'a> CallWalk<'a> {
     /// Fold one IR term. Returns whether the term belongs to the caller's
     /// own source term for matching: a term of its own, or the entry of a
     /// call it makes.
-    fn step(&mut self, ir: &'a str, guard: &MatchExpr, reached: bool, hit: bool) -> bool {
+    fn step(
+        &mut self,
+        ir: &'a str,
+        guard: &MatchExpr,
+        reached: bool,
+        hit: bool,
+        branch: Option<Span>,
+    ) -> bool {
         let segments = call_segments(ir);
         let Some(&(_, innermost_term)) = segments.last() else {
             return true;
@@ -631,7 +662,7 @@ impl<'a> CallWalk<'a> {
             self.instances.insert(key, (hit, false, self.entries));
             if depth > 1 {
                 // The entry of a nested call is a term of the call around it.
-                self.credit(&segments[..depth - 1], ir, guard, reached, hit);
+                self.credit(&segments[..depth - 1], ir, guard, reached, hit, branch);
             }
             return depth == 1;
         }
@@ -644,7 +675,7 @@ impl<'a> CallWalk<'a> {
             }
             return false;
         }
-        self.credit(&segments, ir, guard, reached, hit);
+        self.credit(&segments, ir, guard, reached, hit, branch);
         false
     }
 
@@ -657,6 +688,7 @@ impl<'a> CallWalk<'a> {
         guard: &MatchExpr,
         reached: bool,
         hit: bool,
+        branch: Option<Span>,
     ) {
         let key = instance_key(ir, segments);
         let (live, invocation) = self
@@ -673,6 +705,7 @@ impl<'a> CallWalk<'a> {
             reached: reached && live,
             conditional: !own_guard_is_true(guard),
             hit,
+            branch,
         });
     }
 }
