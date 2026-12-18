@@ -1121,3 +1121,339 @@ async fn tcp_ao_reset_ends_an_established_session_in_the_run_loop() {
 async fn tcp_ao_reset_ends_an_established_session_with_hold_time_zero() {
     tcp_ao_reset_in_the_run_loop(0).await;
 }
+
+/// Build a session in `OpenSent` or `OpenConfirm` whose read half is already
+/// closed while its writer drains a Cease/8 hard teardown: an export-policy
+/// report queued behind a full RIB channel parks hold-timer expiry until
+/// `MAX_PARKED_HOLD_RENEWALS` expires without setting `holds_for_rib()`.
+async fn draining_writer_session_in(target_state: SessionState) -> PeerSession {
+    let (client, _peer) = connected_stream_pair().await;
+    let (mut session, _commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 1);
+    session.test_install_stream(client);
+    session.drive_fsm(Event::ManualStart).await;
+    if target_state == SessionState::OpenConfirm {
+        session
+            .drive_fsm(Event::OpenReceived(open_with_hold(90)))
+            .await;
+    }
+    assert_eq!(session.fsm.state(), target_state);
+
+    session
+        .rib_tx
+        .try_send(RibUpdate::PeerDown {
+            peer: session.rib_peer(),
+            session_id: 99,
+        })
+        .unwrap();
+    let (reply, updated) = oneshot::channel();
+    assert_eq!(
+        session
+            .handle_command(PeerCommand::UpdateExportPolicy {
+                policy: None,
+                reply,
+            })
+            .await,
+        ControlFlow::Continue(())
+    );
+    updated.await.unwrap().unwrap();
+    assert!(!session.rib_backlog.is_empty());
+    assert!(!session.holds_for_rib());
+
+    for _ in 0..=super::MAX_PARKED_HOLD_RENEWALS {
+        session.handle_hold_timer_expiry().await;
+    }
+    assert_eq!(
+        session.fsm.state(),
+        target_state,
+        "hard teardown waits for writer exit while still in {target_state:?}"
+    );
+    assert!(session.read_half.is_none());
+    assert!(session.connect_task.is_none());
+    assert!(session.writer_join.is_some());
+    assert!(session.local_notification_teardown);
+    assert_eq!(
+        session.pending_outbound_teardown_cause,
+        Some(crate::handle::SessionFailureCause::RibAdmissionStalled)
+    );
+    session
+}
+
+#[tokio::test]
+async fn tcp_ao_reset_with_draining_writer_in_open_sent_ends_state() {
+    let mut session = draining_writer_session_in(SessionState::OpenSent).await;
+    reset_after_failed_mutation(&mut session).await;
+    assert_eq!(
+        session.fsm.state(),
+        SessionState::Active,
+        "TCP-AO reset must immediately leave OpenSent"
+    );
+    assert!(session.writer_join.is_none(), "draining writer stopped");
+    assert!(session.pending_outbound_teardown_cause.is_none());
+}
+
+#[tokio::test]
+async fn tcp_ao_reset_with_draining_writer_in_open_confirm_ends_state() {
+    let mut session = draining_writer_session_in(SessionState::OpenConfirm).await;
+    reset_after_failed_mutation(&mut session).await;
+    assert_eq!(
+        session.fsm.state(),
+        SessionState::Idle,
+        "TCP-AO reset must immediately leave OpenConfirm"
+    );
+    assert!(session.writer_join.is_none(), "draining writer stopped");
+    assert!(session.pending_outbound_teardown_cause.is_none());
+}
+
+#[tokio::test]
+async fn tcp_ao_reset_with_draining_writer_clears_notification_teardown_latch() {
+    for target_state in [SessionState::OpenSent, SessionState::OpenConfirm] {
+        let mut session = draining_writer_session_in(target_state).await;
+        reset_after_failed_mutation(&mut session).await;
+        assert!(
+            !session.local_notification_teardown,
+            "local_notification_teardown latch must be cleared after draining-writer reset in {target_state:?}"
+        );
+    }
+}
+
+/// Deliberately aborting a draining writer during TCP-AO reset must not log
+/// `"writer task ended unexpectedly"` at warn.
+#[test]
+fn tcp_ao_reset_deliberate_writer_abort_does_not_log_unexpected() {
+    let events = super::notification::capture_session_logs(|| {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (mut session, _deletion, mut rib_rx, _peer) = established_tcp_ao_session().await;
+            session.trigger_outbound_saturation_teardown();
+            assert!(session.read_half.is_none() && session.writer_join.is_some());
+            reset_after_failed_mutation(&mut session).await;
+            assert_eq!(session.fsm.state(), SessionState::Idle);
+            assert_eq!(rib_losses(&mut rib_rx), ["PeerDown"]);
+        });
+    });
+    assert!(
+        !events.iter().any(|event| {
+            event.get("message").map(String::as_str) == Some("writer task ended unexpectedly")
+        }),
+        "deliberate TCP-AO reset writer abort must not log as unexpected: {events:?}"
+    );
+}
+
+/// In Active with a closed connection's writer still draining, TCP-AO reset
+/// stops the writer and clears stale teardown latches without overwriting
+/// `last_error` or bumping `connect_retry_counter`.
+#[tokio::test]
+async fn tcp_ao_reset_with_draining_writer_in_active_clears_latches_without_bumping_retries() {
+    let (mut session, _deletion, mut rib_rx, _peer) = connected_tcp_ao_session().await;
+    session.drive_fsm(Event::ManualStart).await;
+    session.handle_tcp_disconnect();
+    session.drive_fsm(Event::TcpConnectionFails).await;
+    assert_eq!(session.fsm.state(), SessionState::Active);
+    assert!(session.read_half.is_none() && session.writer_join.is_some());
+
+    session.pending_outbound_teardown_cause =
+        Some(crate::handle::SessionFailureCause::OutboundSaturation);
+    session.local_notification_teardown = true;
+    session.last_error = "prior active error".to_owned();
+    let retries = session.fsm.connect_retry_counter();
+
+    reset_after_failed_mutation(&mut session).await;
+
+    assert_eq!(session.fsm.state(), SessionState::Active);
+    assert!(session.writer_join.is_none());
+    assert!(session.pending_outbound_teardown_cause.is_none());
+    assert!(!session.local_notification_teardown);
+    assert_eq!(session.fsm.connect_retry_counter(), retries);
+    assert_eq!(session.last_error, "prior active error");
+    assert_eq!(rib_losses(&mut rib_rx), [""; 0]);
+}
+
+/// A TCP-AO reset on an Established session emits exactly one BMP `PeerDown`
+/// event with the local non-NOTIFICATION reason and no duplicate afterwards.
+#[tokio::test]
+async fn tcp_ao_reset_emits_one_bmp_peer_down() {
+    let (mut session, _deletion, mut rib_rx, _peer) = connected_tcp_ao_session().await;
+    let (bmp_tx, mut bmp_rx) = mpsc::channel(16);
+    session.bmp_tx = Some(bmp_tx);
+    establish_with(&mut session, open_with_hold(90)).await;
+    while rib_rx.try_recv().is_ok() {}
+    let mut saw_peer_up = false;
+    while let Ok(event) = bmp_rx.try_recv() {
+        if matches!(event, rustbgpd_bmp::BmpEvent::PeerUp { .. }) {
+            saw_peer_up = true;
+        }
+    }
+    assert!(saw_peer_up, "established session must emit BMP PeerUp");
+
+    reset_after_failed_mutation(&mut session).await;
+
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    assert_eq!(rib_losses(&mut rib_rx), ["PeerDown"]);
+    let mut peer_downs = Vec::new();
+    while let Ok(event) = bmp_rx.try_recv() {
+        if let rustbgpd_bmp::BmpEvent::PeerDown { reason, .. } = event {
+            peer_downs.push(reason);
+        }
+    }
+    assert_eq!(
+        peer_downs.len(),
+        1,
+        "TCP-AO reset must emit exactly one BMP PeerDown"
+    );
+    assert!(
+        matches!(
+            peer_downs[0],
+            PeerDownReason::LocalNoNotification(super::AUTOMATIC_STOP_FSM_EVENT)
+        ),
+        "expected LocalNoNotification(AUTOMATIC_STOP_FSM_EVENT), got {:?}",
+        peer_downs[0]
+    );
+}
+
+/// An inbound collision candidate held in `OpenConfirm` (`Waiting` or
+/// `Claimed`) leaves `OpenConfirm` at once on TCP-AO reset, clears its verdict
+/// timer, marks the candidate lost, and emits no RIB `PeerDown`.
+#[tokio::test]
+async fn tcp_ao_reset_discards_collision_candidate_in_waiting_and_claimed() {
+    for claimed in [false, true] {
+        let (mut candidate, mut rib_rx) = make_test_session_with_metrics_and_identity(
+            BgpMetrics::new(),
+            SessionIdentity::inbound_candidate(2),
+        );
+        let (local, _remote) = connected_stream_pair().await;
+        candidate.test_install_stream(local);
+        candidate.drive_fsm(Event::ManualStart).await;
+        candidate
+            .drive_fsm(Event::OpenReceived(open_with_hold(90)))
+            .await;
+        assert_eq!(candidate.fsm.state(), SessionState::OpenConfirm);
+        assert!(candidate.collision_verdict_pending());
+        assert!(candidate.collision_verdict_timer.is_some());
+        if claimed {
+            assert!(candidate.claim_collision_promotion());
+            assert!(matches!(
+                candidate.collision_hold,
+                super::fsm::CollisionHold::Claimed(_)
+            ));
+        } else {
+            assert!(matches!(
+                candidate.collision_hold,
+                super::fsm::CollisionHold::Waiting(_)
+            ));
+        }
+
+        reset_after_failed_mutation(&mut candidate).await;
+
+        assert_eq!(candidate.fsm.state(), SessionState::Idle);
+        assert!(candidate.read_half.is_none());
+        assert!(candidate.writer_join.is_none());
+        assert!(!candidate.collision_verdict_pending());
+        assert!(candidate.collision_verdict_timer.is_none());
+        assert!(candidate.collision_candidate_lost);
+        if claimed {
+            assert!(matches!(
+                candidate.collision_hold,
+                super::fsm::CollisionHold::Reserved
+            ));
+        } else {
+            assert!(matches!(
+                candidate.collision_hold,
+                super::fsm::CollisionHold::Armed
+            ));
+        }
+        assert_eq!(rib_losses(&mut rib_rx), [""; 0]);
+    }
+}
+
+/// A mid-mutation `ApplyTcpAoSelection` failure dispatched through `session.run()`
+/// discards the Established connection immediately, emits one `PeerDown`,
+/// reports `TcpAoMutationFailed` to the caller, and does not report a second
+/// loss later.
+#[tokio::test(start_paused = true)]
+async fn tcp_ao_apply_selection_failure_in_the_run_loop_discards_established_session() {
+    let (mut session, _deletion, mut rib_rx, _peer) = established_tcp_ao_session().await;
+    let (cmd_tx, cmd_rx) = mpsc::channel(16);
+    session.commands = cmd_rx;
+    // Prevent post-Idle reconnect dialing the fixture's non-loopback peer IP.
+    session.stop_requested = true;
+    while rib_rx.try_recv().is_ok() {}
+
+    let selection = selection_of(&session);
+    session.tcp_ao_apply_selection_override = Some(Box::new(|| {
+        Err(PeerCommandError::TcpAoMutationFailed(
+            "injected mid-mutation selection failure".to_owned(),
+        ))
+    }));
+    let task = tokio::spawn(async move { session.run().await });
+
+    let (reply, applied) = oneshot::channel();
+    cmd_tx
+        .send(PeerCommand::ApplyTcpAoSelection {
+            desired: Box::new(selection),
+            reply,
+        })
+        .await
+        .unwrap();
+    let result = applied.await.expect("apply command answered");
+    assert!(
+        matches!(result, Err(PeerCommandError::TcpAoMutationFailed(_))),
+        "expected TcpAoMutationFailed, got {result:?}"
+    );
+    assert_eq!(rib_losses(&mut rib_rx), ["PeerDown"]);
+    assert_eq!(query_fsm_state(&cmd_tx).await, SessionState::Idle);
+
+    let second_loss = tokio::time::timeout(Duration::from_secs(200), async {
+        loop {
+            match rib_rx.recv().await {
+                Some(RibUpdate::PeerDown { .. } | RibUpdate::PeerGracefulRestart { .. }) => break,
+                Some(_) => {}
+                None => std::future::pending::<()>().await,
+            }
+        }
+    })
+    .await;
+    assert!(second_loss.is_err(), "loss is reported once");
+
+    cmd_tx.send(PeerCommand::Shutdown).await.unwrap();
+    task.await
+        .expect("session task must not panic")
+        .expect("run() must return Ok");
+}
+
+/// Aborting a session task (for example the rotation fallback) must abort any
+/// in-flight `connect_task` when `PeerSession` drops, rather than detaching
+/// the dial and leaving its TCP-AO-configured socket alive until timeout.
+#[tokio::test]
+async fn aborting_session_aborts_inflight_connect_task_on_drop() {
+    struct DropSignal(Option<oneshot::Sender<()>>);
+    impl Drop for DropSignal {
+        fn drop(&mut self) {
+            if let Some(tx) = self.0.take() {
+                let _ = tx.send(());
+            }
+        }
+    }
+
+    let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
+    let (dropped_tx, dropped_rx) = oneshot::channel();
+    let (started_tx, started_rx) = oneshot::channel();
+    session.connect_task = Some(tokio::spawn(async move {
+        let _guard = DropSignal(Some(dropped_tx));
+        let _ = started_tx.send(());
+        std::future::pending::<super::ConnectResult>().await
+    }));
+    started_rx.await.expect("connect task started");
+
+    let task = tokio::spawn(async move { session.run().await });
+    tokio::task::yield_now().await;
+    task.abort();
+    let _ = task.await;
+
+    tokio::time::timeout(Duration::from_secs(2), dropped_rx)
+        .await
+        .expect("connect task must be aborted promptly when its PeerSession drops")
+        .expect("drop signal must fire when connect task is aborted");
+}
