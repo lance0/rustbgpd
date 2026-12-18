@@ -668,7 +668,8 @@ async fn takeover_respects_disable_post_promotion_removal_and_rollback() {
     drop(old);
     rib_task.abort();
 
-    // Config rollback reap after promotion cleans up dormant retention.
+    // Idle release after range removal preserves the enabled promoted member,
+    // and once disabled cleans up both the peer and its dormant retention.
     let (mut mgr, rib_tx, rib_task) = manager_with_rib();
     let mut old = accept(&mut mgr).await;
     establish_restarting(&mut mgr, &mut old).await;
@@ -683,9 +684,13 @@ async fn takeover_respects_disable_post_promotion_removal_and_rollback() {
     assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
     mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
     assert_eq!(
-        mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await,
-        1
+        mgr.release_unadmitted_idle_dynamic().await,
+        0,
+        "enabled promoted member survives range removal"
     );
+    assert!(mgr.peers.contains_key(&key(MEMBER)));
+    mgr.peers.get_mut(&key(MEMBER)).unwrap().enabled = false;
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
     assert!(mgr.peers.is_empty());
     assert!(mgr.retained_dynamic.is_empty());
     assert_eq!(mgr.dynamic_peer_count, 0);

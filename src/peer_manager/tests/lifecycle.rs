@@ -1728,15 +1728,14 @@ async fn a_peer_leaving_for_good_is_stopped_before_its_shutdown() {
     );
 }
 
-/// A config rollback that leaves a live dynamic peer without an admitting
-/// range de-configures it, so it gets the deleted static peer's final `Stop`
-/// before its shutdown (a Hard Reset under the RFC 8538 N bit). A dynamic
-/// peer that only loses its TCP connection keeps its retention: that is the
-/// `BackToIdle` path, not this one.
-/// Mutation-red: without the final stop, the reaped peer gets only the
+/// Releasing a disabled dynamic peer whose accepting range is gone
+/// de-configures it, so it gets the deleted static peer's final `Stop`
+/// before its shutdown (a Hard Reset under the RFC 8538 N bit). An enabled
+/// dynamic peer keeps its session and is not released here.
+/// Mutation-red: without the final stop, the released peer gets only the
 /// shutdown.
 #[tokio::test]
-async fn a_dynamic_peer_reaped_by_a_rollback_is_stopped_before_its_shutdown() {
+async fn a_disabled_dynamic_peer_released_after_range_removal_is_stopped_before_its_shutdown() {
     let mut mgr = dynamic_test_manager();
     let addr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 9));
     let (log_tx, mut log) = mpsc::unbounded_channel();
@@ -1745,16 +1744,13 @@ async fn a_dynamic_peer_reaped_by_a_rollback_is_stopped_before_its_shutdown() {
         addr,
         1,
         teardown_logging_session(addr, log_tx),
-        true,
+        false,
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
         8,
         "ix-members",
     );
     mgr.dynamic_ranges.clear();
-    assert_eq!(
-        mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await,
-        1
-    );
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
     let mut got = Vec::new();
     while let Some((_, command, reason)) = log.recv().await {
         got.push((command, reason));
