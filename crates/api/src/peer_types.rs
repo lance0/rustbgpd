@@ -1762,6 +1762,11 @@ pub enum OwnedCatalogMutation {
         name: String,
         definition: Box<NamedPolicyDefinition>,
     },
+    /// Apply several named-policy additions/changes as one resolved snapshot.
+    SetPolicies {
+        /// Full replacement definitions in application order.
+        definitions: Vec<(String, NamedPolicyDefinition)>,
+    },
     DeletePolicy {
         name: String,
     },

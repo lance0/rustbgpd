@@ -803,11 +803,33 @@ pub(crate) fn precheck_catalog_delete(
 }
 
 /// Apply a config event to a config snapshot and validate the result.
+pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<(), ConfigError> {
+    apply_config_event_unvalidated(config, event)?;
+    // These events preserve listener credentials; full transaction documents
+    // above still pass through the production loader before reaching this check.
+    config.validate_structure()
+}
+
+/// Apply a batch of config events before validating the final snapshot once.
+///
+/// Cross-event invariants (notably the policy-chain ASN budget) must be judged
+/// on the snapshot the batch produces, not on intermediate states while its
+/// members are still being replaced.
+pub fn apply_config_events(config: &mut Config, events: &[ConfigEvent]) -> Result<(), ConfigError> {
+    for event in events {
+        apply_config_event_unvalidated(config, event)?;
+    }
+    config.validate_structure()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "config mutation application keeps all persisted policy/admin event mappings in one place"
 )]
-pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<(), ConfigError> {
+fn apply_config_event_unvalidated(
+    config: &mut Config,
+    event: &ConfigEvent,
+) -> Result<(), ConfigError> {
     match event {
         ConfigEvent::NeighborAdded { config: cfg, .. } => {
             if !config.neighbors.iter().any(|neighbor| {
@@ -1118,9 +1140,7 @@ pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<()
                     .map_err(|reason| ConfigError::InvalidGrpcConfig { reason })?;
         }
     }
-    // These events preserve listener credentials; full transaction documents
-    // above still pass through the production loader before reaching this check.
-    config.validate_structure()
+    Ok(())
 }
 
 /// Convert all named policy definitions from config schema to API payloads.
