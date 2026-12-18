@@ -1423,6 +1423,7 @@ fn json_effective_posture(
     posture.map(|posture| JsonEffectiveNeighborPosture {
         next_hop_ownership: next_hop_ownership_label(posture.next_hop_ownership).to_string(),
         interpret_rfc1997: posture.interpret_rfc1997,
+        accept_origin_validation_state: posture.accept_origin_validation_state,
         rs_control_communities: posture.rs_control_communities,
         orr_vantage: posture.orr_vantage.clone(),
     })
@@ -1449,6 +1450,11 @@ fn push_effective_posture(rows: &mut DetailRows, state: &crate::proto::NeighborS
         next_hop_ownership_label(posture.next_hop_ownership),
     );
     rows.field(1, "Interpret RFC 1997", posture.interpret_rfc1997);
+    rows.field(
+        1,
+        "Accept OV State from eBGP",
+        posture.accept_origin_validation_state,
+    );
     rows.field(1, "RS Control Communities", posture.rs_control_communities);
     rows.field(
         1,
@@ -2458,6 +2464,7 @@ mod tests {
             effective_posture: Some(crate::proto::EffectiveNeighborPosture {
                 next_hop_ownership: 2,
                 interpret_rfc1997: true,
+                accept_origin_validation_state: false,
                 rs_control_communities: false,
                 orr_vantage: Some("orr_vantage-value".to_string()),
             }),
@@ -3151,6 +3158,7 @@ Last Error:               last_error-value
         let posture = rustbgpd_api::proto::EffectiveNeighborPosture {
             next_hop_ownership: crate::proto::NextHopOwnershipMode::StrictPeer.into(),
             interpret_rfc1997: false,
+            accept_origin_validation_state: false,
             rs_control_communities: true,
             orr_vantage: Some("192.0.2.7".to_string()),
         };

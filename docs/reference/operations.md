@@ -4717,8 +4717,9 @@ reports the neighbor's lifetime flap, UPDATE, NOTIFICATION, OTC and policy
 counters. Its total message counts read 0 until a session answers again.
 
 Neighbor detail includes an Effective Posture block for the resolved running
-NEXT_HOP ownership, RFC 1997 interpretation, route-server control-community
-handling, and ORR vantage. This is the quickest inheritance audit for both
+NEXT_HOP ownership, RFC 1997 interpretation, RFC 8097 Origin Validation State
+acceptance, route-server control-community handling, and ORR vantage. This is
+the quickest inheritance audit for both
 static and accepted dynamic peers. During a rolling CLI upgrade,
 `unknown (not exposed by daemon)` means the server predates this nested state;
 it must not be interpreted as an explicitly disabled posture. JSON preserves

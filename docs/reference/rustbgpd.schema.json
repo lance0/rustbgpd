@@ -2073,6 +2073,13 @@
     "Neighbor": {
       "type": "object",
       "properties": {
+        "accept_origin_validation_state": {
+          "description": "Accept RFC 8097 origin-validation-state extended communities\n(`0x43/0x00`) from an external BGP peer. Default: `false`; on\nordinary eBGP sessions every `OV_VALID`, `OV_NOT_FOUND` and\n`OV_INVALID` extended community is removed before import policy.\nRoute-server clients always preserve them (RFC 7947 §2.2.4).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "add_path": {
           "description": "Add-Path (RFC 7911) configuration for this neighbor.",
           "anyOf": [
@@ -2742,6 +2749,13 @@
     "PeerGroupConfig": {
       "type": "object",
       "properties": {
+        "accept_origin_validation_state": {
+          "description": "RFC 8097 origin-validation-state acceptance inherited by neighbors\nin this group. See the neighbor-level\n`accept_origin_validation_state`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "add_path": {
           "description": "Add-Path (RFC 7911) configuration inherited by neighbors in this\ngroup.",
           "anyOf": [

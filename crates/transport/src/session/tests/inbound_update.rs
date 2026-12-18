@@ -1,4 +1,5 @@
 use super::*;
+use rustbgpd_wire::ExtendedCommunity;
 
 fn wire_history_actor() -> (
     mpsc::Sender<RibUpdate>,
@@ -1113,6 +1114,108 @@ async fn external_neighbor_rr_attributes_are_discarded_and_counted() {
         counter_samples(&session.metrics, "bgp_update_malformed_causes_total").is_empty(),
         "a well-formed attribute is not a malformed-UPDATE cause"
     );
+}
+
+fn is_origin_validation_state(community: ExtendedCommunity) -> bool {
+    community.as_u64() >> 48 == 0x4300
+}
+
+fn has_origin_validation_state(attr: &PathAttribute) -> bool {
+    attr.extended_communities().is_some_and(|values| {
+        values
+            .iter()
+            .any(|value| is_origin_validation_state(*value))
+    })
+}
+
+fn has_rt(attr: &PathAttribute) -> bool {
+    attr.extended_communities()
+        .is_some_and(|values| values.contains(&ExtendedCommunity::new(0x0002_FDE8_0000_0064)))
+}
+
+#[tokio::test]
+async fn external_ebgp_drops_origin_validation_state_before_policy_and_ibgp_export() {
+    for partial in [false, true] {
+        for (communities, expect_attribute) in [
+            (
+                vec![
+                    ExtendedCommunity::ORIGIN_VALIDATION_INVALID,
+                    ExtendedCommunity::new(0x0002_FDE8_0000_0064),
+                ],
+                true,
+            ),
+            (vec![ExtendedCommunity::ORIGIN_VALIDATION_VALID], false),
+        ] {
+            let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+            let attr = if partial {
+                PathAttribute::ExtendedCommunitiesPartial(communities)
+            } else {
+                PathAttribute::ExtendedCommunities(communities)
+            };
+            let route =
+                receive_with_rr_attributes(&mut session, &mut rib_rx, 65002, vec![attr]).await;
+            assert!(
+                !route.attributes.iter().any(has_origin_validation_state),
+                "partial={partial}: OV community reached the RIB"
+            );
+            assert_eq!(
+                route.attributes.iter().any(has_rt),
+                expect_attribute,
+                "partial={partial}: unrelated extended communities must survive"
+            );
+            assert_eq!(
+                route
+                    .attributes
+                    .iter()
+                    .any(|attr| attr.extended_communities().is_some()),
+                expect_attribute,
+                "partial={partial}: an emptied attribute must be omitted"
+            );
+
+            let ibgp = make_test_session(65001, 65001);
+            let exported =
+                ibgp.prepare_outbound_attributes(&route, false, Ipv4Addr::new(10, 0, 0, 1), None);
+            assert!(
+                !exported.iter().any(has_origin_validation_state),
+                "partial={partial}: OV community was exported to iBGP"
+            );
+            assert_eq!(exported.iter().any(has_rt), expect_attribute);
+        }
+    }
+}
+
+#[tokio::test]
+async fn origin_validation_state_controls_keep_the_community() {
+    for partial in [false, true] {
+        let attr = if partial {
+            PathAttribute::ExtendedCommunitiesPartial(vec![
+                ExtendedCommunity::ORIGIN_VALIDATION_INVALID,
+            ])
+        } else {
+            PathAttribute::ExtendedCommunities(vec![ExtendedCommunity::ORIGIN_VALIDATION_INVALID])
+        };
+        // iBGP: RFC 8097 only drops from an external peer.
+        let (mut ibgp, mut ibgp_rx) = make_test_session_with_rib(65001, 65001);
+        let route =
+            receive_with_rr_attributes(&mut ibgp, &mut ibgp_rx, 65001, vec![attr.clone()]).await;
+        assert!(route.attributes.iter().any(has_origin_validation_state));
+
+        for (name, route_server_client, accept) in [
+            ("route-server client", true, false),
+            ("opt-out", false, true),
+        ] {
+            let (mut session, mut rib_rx) = make_test_session_with_rib(65001, 65002);
+            session.config.route_server_client = route_server_client;
+            session.config.accept_origin_validation_state = accept;
+            let route =
+                receive_with_rr_attributes(&mut session, &mut rib_rx, 65002, vec![attr.clone()])
+                    .await;
+            assert!(
+                route.attributes.iter().any(has_origin_validation_state),
+                "{name} partial={partial}: OV community was dropped"
+            );
+        }
+    }
 }
 
 #[tokio::test]

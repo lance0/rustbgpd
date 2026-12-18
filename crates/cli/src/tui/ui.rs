@@ -618,6 +618,11 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
                 text,
             ),
             row(
+                "  Accept OV State from eBGP:",
+                posture.accept_origin_validation_state.to_string(),
+                text,
+            ),
+            row(
                 "  RS Control Communities:",
                 posture.rs_control_communities.to_string(),
                 text,
@@ -632,6 +637,7 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
         for label in [
             "  NEXT_HOP Ownership:",
             "  Interpret RFC 1997:",
+            "  Accept OV State from eBGP:",
             "  RS Control Communities:",
             "  ORR Vantage:",
         ] {
@@ -1597,6 +1603,7 @@ mod tests {
             effective_posture: Some(crate::proto::EffectiveNeighborPosture {
                 next_hop_ownership: crate::proto::NextHopOwnershipMode::StrictPeer as i32,
                 interpret_rfc1997: true,
+                accept_origin_validation_state: false,
                 rs_control_communities: false,
                 orr_vantage: Some("pop-a".into()),
             }),

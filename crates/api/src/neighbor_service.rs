@@ -1376,6 +1376,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
             }
             .into(),
             interpret_rfc1997: info.interpret_rfc1997,
+            accept_origin_validation_state: info.accept_origin_validation_state,
             rs_control_communities: info.rs_control_communities,
             orr_vantage: info.orr_vantage.map(|vantage| vantage.to_string()),
         }),

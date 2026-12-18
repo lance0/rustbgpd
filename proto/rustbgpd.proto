@@ -1001,6 +1001,8 @@ message EffectiveNeighborPosture {
   NextHopOwnershipMode next_hop_ownership = 1;
   // Effective RFC 1997 NO_EXPORT / NO_EXPORT_SUBCONFED egress interpretation.
   bool interpret_rfc1997 = 2;
+  // Effective RFC 8097 origin-validation-state acceptance on ordinary eBGP.
+  bool accept_origin_validation_state = 5;
   // Effective RFC 7947 / RFC 8195 route-server control-community handling.
   bool rs_control_communities = 3;
   // Effective RFC 9107 vantage inherited by an ORR client.

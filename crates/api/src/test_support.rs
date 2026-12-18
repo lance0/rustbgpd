@@ -63,6 +63,7 @@ pub(crate) fn peer_info(address: IpAddr) -> PeerInfo {
         per_client_best: false,
         next_hop_ownership_strict_peer: false,
         interpret_rfc1997: true,
+        accept_origin_validation_state: false,
         rs_control_communities: false,
         orr_vantage: None,
         local_role: None,

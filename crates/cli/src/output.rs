@@ -603,6 +603,7 @@ pub struct JsonInboundPrefixLimit {
 pub struct JsonEffectiveNeighborPosture {
     pub next_hop_ownership: String,
     pub interpret_rfc1997: bool,
+    pub accept_origin_validation_state: bool,
     pub rs_control_communities: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orr_vantage: Option<String>,
@@ -2342,6 +2343,7 @@ mod tests {
             effective_posture: Some(JsonEffectiveNeighborPosture {
                 next_hop_ownership: "strict_peer".to_string(),
                 interpret_rfc1997: false,
+                accept_origin_validation_state: false,
                 rs_control_communities: true,
                 orr_vantage: Some("192.0.2.7".to_string()),
             }),

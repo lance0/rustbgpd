@@ -684,6 +684,24 @@ fn external_neighbor_discard(is_ebgp: bool, type_code: u8) -> bool {
     use rustbgpd_wire::constants::attr_type::{CLUSTER_LIST, ORIGINATOR_ID};
     is_ebgp && matches!(type_code, ORIGINATOR_ID | CLUSTER_LIST)
 }
+
+fn is_origin_validation_state(community: rustbgpd_wire::ExtendedCommunity) -> bool {
+    community.as_u64() >> 48 == 0x4300
+}
+
+fn strip_origin_validation_state(attr: PathAttribute) -> Option<PathAttribute> {
+    match attr {
+        PathAttribute::ExtendedCommunities(mut values) => {
+            values.retain(|community| !is_origin_validation_state(*community));
+            (!values.is_empty()).then_some(PathAttribute::ExtendedCommunities(values))
+        }
+        PathAttribute::ExtendedCommunitiesPartial(mut values) => {
+            values.retain(|community| !is_origin_validation_state(*community));
+            (!values.is_empty()).then_some(PathAttribute::ExtendedCommunitiesPartial(values))
+        }
+        attr => Some(attr),
+    }
+}
 #[cfg(test)]
 thread_local! {
     static ROUTE_ATTR_BUNDLE_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -3532,6 +3550,9 @@ impl PeerSession {
             .validation_retention
             .as_ref()
             .is_some_and(ValidationRetention::retains_input);
+        let drop_origin_validation_state = is_ebgp
+            && !self.config.route_server_client
+            && !self.config.accept_origin_validation_state;
         let mut discarded_type_codes = std::collections::BTreeMap::<u8, u64>::new();
         let mut route_attrs = Vec::with_capacity(parsed.attributes.len());
         let mut mp_attrs = Vec::new();
@@ -3556,7 +3577,12 @@ impl PeerSession {
                     *discarded_type_codes.entry(attr.type_code()).or_default() += 1;
                 }
                 if !(normalized_out || discarded) {
-                    route_attrs.push(attr.clone());
+                    let normalized = if drop_origin_validation_state {
+                        strip_origin_validation_state(attr.clone())
+                    } else {
+                        Some(attr.clone())
+                    };
+                    route_attrs.extend(normalized);
                 }
             }
             parsed.attributes
@@ -3581,7 +3607,11 @@ impl PeerSession {
                 if discarded || (is_ebgp && matches!(attr, PathAttribute::LocalPref(_))) {
                     continue;
                 }
-                route_attrs.push(attr);
+                if drop_origin_validation_state {
+                    route_attrs.extend(strip_origin_validation_state(attr));
+                } else {
+                    route_attrs.push(attr);
+                }
             }
             Vec::new()
         };
