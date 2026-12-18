@@ -2553,7 +2553,7 @@ impl RibManager {
     /// Answer [`crate::update::RibUpdate::QueryLocalRouteExport`].
     pub(super) fn handle_query_local_route_export(
         &mut self,
-        keys: &[(Prefix, u32)],
+        keys: &[Option<(Prefix, u32)>],
         managed: Option<Vec<ExportDestination>>,
         resume: Option<(RouteExportCursor, RouteExportVersion)>,
         page_size: usize,
@@ -2584,7 +2584,7 @@ impl RibManager {
     /// function of that content.
     fn local_route_export_page(
         &mut self,
-        keys: &[(Prefix, u32)],
+        keys: &[Option<(Prefix, u32)>],
         managed: Option<Vec<ExportDestination>>,
         resume: Option<(RouteExportCursor, RouteExportVersion)>,
         page_size: usize,
@@ -2769,16 +2769,17 @@ impl RibManager {
     /// reads under them and the named `managed` peers.
     fn local_route_export_version(
         &self,
-        keys: &[(Prefix, u32)],
+        keys: &[Option<(Prefix, u32)>],
         managed: Option<&[ExportDestination]>,
     ) -> (Vec<Option<crate::route::Route>>, RouteExportVersion) {
         let local = self.ribs.get(&LOCAL_PEER);
         let routes: Vec<Option<crate::route::Route>> = keys
             .iter()
-            .map(|&(prefix, path_id)| {
+            .map(|key| {
+                let (prefix, path_id) = key.as_ref()?;
                 local.and_then(|rib| {
-                    rib.iter_prefix(&prefix)
-                        .find(|route| route.path_id == path_id)
+                    rib.iter_prefix(prefix)
+                        .find(|route| route.path_id == *path_id)
                         .cloned()
                 })
             })
