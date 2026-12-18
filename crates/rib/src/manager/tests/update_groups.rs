@@ -17762,9 +17762,7 @@ fn optional_eviction_releases_only_its_sole_intern_with_no_waiter_left() {
 /// produces: announce set, next-hop overrides and permit counters.
 #[test]
 fn prestaged_inventory_recheck_matches_fenced_rebuild_after_churn() {
-    use super::super::update_groups::{
-        CleanPolicyTransitionInventoryBuilder, PrestagedInventoryOutcome,
-    };
+    use super::super::update_groups::PrestagedInventoryOutcome;
     let source_peer = Ipv4Addr::new(192, 0, 2, 42);
     let (mut manager, peers, _receivers) = direct_clean_transition_manager(2, 8, None);
     let policy = community_chain(0xFDE8_2102);
@@ -17810,14 +17808,8 @@ fn prestaged_inventory_recheck_matches_fenced_rebuild_after_churn() {
         vec![Prefix::V4(fixture_prefix(2))],
     );
 
-    let keys = manager
-        .begin_clean_policy_transition_inventory(source, destination)
-        .expect("clean pair");
-    let mut fenced = CleanPolicyTransitionInventoryBuilder::default();
-    manager
-        .extend_clean_policy_transition_inventory(source, destination, &keys, &[], &mut fenced)
-        .expect("fenced walk passes every drift check");
-    let fenced = fenced.finish(&mut |_| {});
+    let fenced = fenced_inventory(&mut manager, source, destination, &[])
+        .expect("clean pair passes every drift check");
     let PrestagedInventoryOutcome::Ready(prestaged, _) =
         manager.take_prestaged_transition_inventory(source, destination, &[])
     else {
@@ -18975,11 +18967,19 @@ fn fenced_inventory(
     destination: usize,
     rs_asns: &[u32],
 ) -> Option<super::super::update_groups::CleanPolicyTransitionInventory> {
-    let keys = manager.begin_clean_policy_transition_inventory(source, destination)?;
+    let slot_limit = manager.begin_clean_policy_transition_inventory(source, destination)?;
     let mut fenced = super::super::update_groups::CleanPolicyTransitionInventoryBuilder::default();
-    manager
-        .extend_clean_policy_transition_inventory(source, destination, &keys, rs_asns, &mut fenced)
+    let seen = manager
+        .extend_clean_policy_transition_inventory(
+            source,
+            destination,
+            0..slot_limit,
+            slot_limit,
+            rs_asns,
+            &mut fenced,
+        )
         .ok()?;
+    assert_eq!(seen, manager.group_ribs[&destination].table.len());
     Some(fenced.finish(&mut |_| {}))
 }
 
@@ -22998,6 +22998,7 @@ mod dirty_inventory_work;
 mod distinct_reload_controls;
 mod distinct_reload_scope_receipt;
 mod distinct_reload_work;
+mod fenced_inventory_paging;
 mod optional_eviction_writer;
 mod prestaged_control_index;
 mod reload_joiner;

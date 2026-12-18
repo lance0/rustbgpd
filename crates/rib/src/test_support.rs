@@ -203,7 +203,7 @@ mod tests {
 thread_local! {
     /// Existing entries hashed when a sharded map grows or splits.
     pub(crate) static REHASHED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    /// Physical slots examined by a full slab iterator, including vacancies.
+    /// Physical slots examined by a slab scan (iterator or indexed slot probe), including vacancies.
     pub(crate) static VISITED_SLAB_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Initialized route-body slots exposed to relocation by slab growth.
     pub(crate) static GROWING_SLAB_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
