@@ -75,6 +75,10 @@ pub(super) async fn crash_primary(mgr: &mut PeerManager, crash: oneshot::Sender<
 }
 
 fn crash_count(mgr: &PeerManager) -> Option<f64> {
+    crash_count_for(mgr, "127.0.0.1", "")
+}
+
+fn crash_count_for(mgr: &PeerManager, peer: &str, interface: &str) -> Option<f64> {
     mgr.metrics
         .registry()
         .gather()
@@ -87,7 +91,7 @@ fn crash_count(mgr: &PeerManager) -> Option<f64> {
                     .iter()
                     .map(|label| (label.name(), label.value()))
                     .collect();
-                (labels == [("interface", ""), ("peer", "127.0.0.1")])
+                (labels == [("interface", interface), ("peer", peer)])
                     .then(|| metric.get_counter().get_value())
             })
         })
@@ -116,6 +120,7 @@ enum RibEvent {
     Up(u64),
     Down(u64),
     LateDown(u64),
+    EorGraceRetired(String),
 }
 
 /// A manager whose one-slot RIB mailbox feeds a tap in front of the running
@@ -150,6 +155,9 @@ fn manager_with_rib_tap(
                 }
                 RibUpdate::PeerDown { session_id, .. } => {
                     let _ = events_tx.send(RibEvent::Down(*session_id));
+                }
+                RibUpdate::RetireEorGraceInterface { interface } => {
+                    let _ = events_tx.send(RibEvent::EorGraceRetired(interface.to_string()));
                 }
                 RibUpdate::LateSessionEnd(end) => {
                     if let RibUpdate::PeerDown { session_id, .. } = end.as_ref() {
@@ -332,19 +340,24 @@ async fn panicked_primary_with_mailbox_room_sends_a_plain_peer_down_first() {
 /// In that window the static peer's metric label reads `interface:eth0`, the
 /// label under which an earlier interface-only neighbor's cleanup can still
 /// be deferred behind a full RIB mailbox. A crash served then replaces the
-/// primary without waiting for that cleanup.
+/// primary without waiting for that cleanup, which still reaches the RIB
+/// once it has room, and counts the crash under the label the session
+/// emits, which the reload's removal reaps, not under the label the new
+/// interface-only neighbor will use.
 /// Red proof: admitting deferred cleanup on the crash path keeps the handler
-/// waiting for mailbox room while the RIB holds it.
+/// waiting for mailbox room while the RIB holds it; counting the crash under
+/// the config-derived label puts it on `interface:eth0`.
 #[tokio::test]
 async fn a_crash_does_not_wait_for_cleanup_deferred_under_its_label() {
-    let (mut mgr, _rib_events, _release) = manager_with_rib_tap(true);
-    let peer = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".into()));
+    let (mut mgr, mut rib_events, release) = manager_with_rib_tap(true);
+    let address: IpAddr = "fe80::1".parse().unwrap();
+    let peer = PeerKey::new(address, Some("eth0".into()));
     insert_test_managed_peer_for_key(&mut mgr, &peer, 65002, closed_peer_handle(), false);
     mgr.peers
         .get_mut(&peer)
         .unwrap()
         .transport_config
-        .remote_addr = SocketAddr::new(PEER, 9);
+        .remote_addr = SocketAddr::new(address, 9);
     mgr.next_session_id = 2;
     // What `remove_port` defers for a deleted interface-only neighbor.
     let label = rustbgpd_telemetry::interface_peer_label("eth0");
@@ -375,6 +388,22 @@ async fn a_crash_does_not_wait_for_cleanup_deferred_under_its_label() {
     .expect("the crash handler does not wait for the deferred cleanup");
     assert_ne!(mgr.peers[&peer].session_id(), crashed_id);
     assert!(mgr.deferred_rib.reaps(&label), "the cleanup stays deferred");
+    assert_eq!(crash_count_for(&mgr, "fe80::1%eth0", "eth0"), Some(1.0));
+    assert_eq!(crash_count_for(&mgr, &label, "eth0"), None);
+
+    drop(release);
+    mgr.flush_deferred_rib_updates(OperatorReadAdmission::Served)
+        .await
+        .unwrap();
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(5), rib_events.recv())
+            .await
+            .expect("the deferred cleanup reaches the RIB")
+            .unwrap();
+        if event == RibEvent::EorGraceRetired("eth0".into()) {
+            break;
+        }
+    }
 }
 
 /// The third crash within the window latches the peer disabled instead of

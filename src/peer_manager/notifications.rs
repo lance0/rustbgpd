@@ -533,6 +533,10 @@ impl PeerManager {
         }
         let dynamic = managed.is_dynamic;
         let enabled = managed.enabled;
+        // The label the session emits, frozen at its spawn. A reload's
+        // config can relabel the peer before removing it, and its removal
+        // reaps only this one.
+        let crash_label = managed.transport_config.peer_label();
         let blocked = managed
             .transport_config
             .dampening_admission
@@ -555,10 +559,8 @@ impl PeerManager {
         {
             return;
         }
-        self.metrics.record_session_task_crash(
-            &self.peer_metric_label(&peer_key),
-            peer_key.interface.as_deref().unwrap_or(""),
-        );
+        self.metrics
+            .record_session_task_crash(&crash_label, peer_key.interface.as_deref().unwrap_or(""));
         if pending || (dynamic && enabled && !blocked) {
             // Recorded first: a latched dynamic peer's retirement keeps it.
             let (count, latch, error) = self.record_session_crash(&peer_key, &cause);
