@@ -2367,6 +2367,15 @@ enum RouteQueryPlan {
     Family(Afi),
 }
 
+/// Test-facing identity of a paged route filter's registered plan.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteQueryPlanKind {
+    Ordered,
+    Prefix,
+    Family,
+}
+
 static ROUTE_QUERY_PLANS: OnceLock<Mutex<HashMap<usize, RouteQueryPlan>>> = OnceLock::new();
 
 struct RouteQueryRegistration {
@@ -2486,6 +2495,17 @@ fn route_query_plan(filter: &RouteQueryFilter) -> Option<RouteQueryPlan> {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .get(&route_query_filter_identity(filter))
         .copied()
+}
+
+/// The registered plan kind for `filter`, for API-level wiring tests.
+#[doc(hidden)]
+#[must_use]
+pub fn route_query_plan_kind(filter: &RouteQueryFilter) -> Option<RouteQueryPlanKind> {
+    match route_query_plan(filter)? {
+        RouteQueryPlan::Ordered(_) => Some(RouteQueryPlanKind::Ordered),
+        RouteQueryPlan::Prefix(_) => Some(RouteQueryPlanKind::Prefix),
+        RouteQueryPlan::Family(_) => Some(RouteQueryPlanKind::Family),
+    }
 }
 
 pub(crate) fn ordered_route_query(filter: &RouteQueryFilter) -> Option<OrderedRouteQuery> {

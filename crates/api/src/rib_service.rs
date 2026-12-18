@@ -11647,7 +11647,15 @@ mod tests {
                 .collect(),
             Vec::new(),
         );
-        let (peer_manager, _) = mpsc::channel(1);
+        let (peer_manager, mut peer_commands) = mpsc::channel(4);
+        let known_peer_commands = tokio::spawn(async move {
+            while let Some(crate::peer_types::PeerManagerCommand::HasPeerAddress {
+                reply, ..
+            }) = peer_commands.recv().await
+            {
+                let _ = reply.send(true);
+            }
+        });
         let known = KnownPeerQueries {
             peer_manager,
             operator_lane: None,
@@ -11658,20 +11666,30 @@ mod tests {
         let typed = RibService::new(tx.clone()).with_known_peer_queries(known.clone());
         let scanned = RibService::new(scan_tx).with_known_peer_queries(known);
         let mut receivers = Vec::new();
-        for peer in peers {
-            let (outbound_tx, receiver) = mpsc::channel(1);
+        for (index, peer) in peers.into_iter().enumerate() {
+            let (outbound_tx, receiver) = mpsc::channel(64);
             receivers.push(receiver);
+            tx.send(RibUpdate::SetPeerExportEncoder {
+                peer,
+                session_id: 0,
+                encoder: Arc::new(AcceptAllExportEncoder),
+            })
+            .await
+            .unwrap();
             tx.send(RibUpdate::PeerUp {
                 supersedes: None,
                 peer,
                 session_id: 0,
                 peer_asn: 65001,
-                peer_router_id: Ipv4Addr::new(192, 0, 2, 1),
+                peer_router_id: Ipv4Addr::new(192, 0, 2, 1 + u8::try_from(index).unwrap()),
                 outbound_tx,
                 export_policy: None,
-                sendable_families: vec![],
-                is_ebgp: true,
-                route_reflector_client: false,
+                sendable_families: vec![
+                    (Afi::Ipv4, rustbgpd_wire::Safi::Unicast),
+                    (Afi::Ipv6, rustbgpd_wire::Safi::Unicast),
+                ],
+                is_ebgp: false,
+                route_reflector_client: true,
                 orr_vantage: None,
                 per_client_best: false,
                 interpret_rfc1997: true,
@@ -11774,6 +11792,56 @@ mod tests {
                 }
             }
         }
+        let mut advertised_rows = 0;
+        for (prefix, length, afi_safi, longer) in [
+            ("0.0.0.0", 0, 0, false),
+            ("::", 0, 0, false),
+            ("192.0.2.255", 32, 0, false),
+            (
+                "0.0.0.0",
+                0,
+                proto::AddressFamily::Ipv6Unicast as i32,
+                false,
+            ),
+            ("", 0, proto::AddressFamily::Ipv4Unicast as i32, false),
+            ("", 0, proto::AddressFamily::Ipv6Unicast as i32, false),
+            ("0.0.0.0", 0, 0, true),
+        ] {
+            let mut request = proto::ListRoutesRequest {
+                neighbor_address: "fe80::1%typed-api-b".to_string(),
+                prefix_filter: prefix.to_string(),
+                prefix_filter_length: length,
+                afi_safi,
+                longer_prefixes: longer,
+                page_size: 1,
+                ..list_routes_request()
+            };
+            loop {
+                let actual = typed
+                    .list_advertised_routes(Request::new(request.clone()))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                let expected = scanned
+                    .list_advertised_routes(Request::new(request.clone()))
+                    .await
+                    .unwrap()
+                    .into_inner();
+                assert_eq!(
+                    actual, expected,
+                    "advertised prefix {prefix}, family {afi_safi}, longer {longer}"
+                );
+                advertised_rows = advertised_rows.max(actual.total_count);
+                if actual.next_page_token.is_empty() {
+                    break;
+                }
+                request.page_token = actual.next_page_token;
+            }
+        }
+        assert!(
+            advertised_rows > 0,
+            "advertised differential scope was empty"
+        );
         // Scope-bound continuations retain Add-Path identities and reject mutation.
         let mut request = proto::ListRoutesRequest {
             neighbor_address: "fe80::1%typed-api-a".to_string(),
@@ -11822,11 +11890,83 @@ mod tests {
         drop(typed);
         drop(scanned);
         proxy.await.unwrap();
+        known_peer_commands.await.unwrap();
         drop(tx);
         drop(query_tx);
         actor.await.unwrap();
         for peer in peers {
             assert!(peer.release());
+        }
+    }
+
+    #[tokio::test]
+    async fn route_views_keep_typed_prefix_plan_for_the_rib_actor() {
+        use rustbgpd_rib::{RouteQueryPlanKind, route_query_plan_kind};
+        for view in ["received", "best", "advertised"] {
+            let (tx, mut rx) = mpsc::channel(1);
+            let service = RibService::new(tx);
+            let actor = tokio::spawn(async move {
+                let Some(RibUpdate::QueryRoutesPage {
+                    filter,
+                    reply,
+                    scope,
+                    ..
+                }) = rx.recv().await
+                else {
+                    panic!("expected paged route query");
+                };
+                let filter = filter.expect("typed prefix query must carry its filter");
+                assert_eq!(
+                    route_query_plan_kind(&filter),
+                    Some(RouteQueryPlanKind::Prefix),
+                    "{view}: exact-prefix request lost its typed plan"
+                );
+                reply
+                    .send(Ok(RoutePage {
+                        releasing: [false; 2],
+                        peer_scope: rustbgpd_rib::PeerScope::default(),
+                        routes: vec![],
+                        total: 0,
+                        has_more: false,
+                        version: RoutePageVersion {
+                            epoch: 1,
+                            generation: 1,
+                        },
+                        injection: Vec::new(),
+                    }))
+                    .unwrap();
+                scope
+            });
+            let mut request = proto::ListRoutesRequest {
+                prefix_filter: "10.0.0.0".to_string(),
+                prefix_filter_length: 24,
+                page_size: 1,
+                ..list_routes_request()
+            };
+            let response = match view {
+                "received" => service
+                    .list_received_routes(Request::new(request))
+                    .await
+                    .unwrap(),
+                "best" => service
+                    .list_best_routes(Request::new(request))
+                    .await
+                    .unwrap(),
+                "advertised" => {
+                    request.neighbor_address = "192.0.2.9".to_string();
+                    service
+                        .list_advertised_routes(Request::new(request))
+                        .await
+                        .unwrap()
+                }
+                _ => unreachable!(),
+            };
+            assert_eq!(response.into_inner().routes.len(), 0);
+            let scope = actor.await.unwrap();
+            assert_eq!(
+                matches!(scope, RouteQueryScope::Advertised { .. }),
+                view == "advertised"
+            );
         }
     }
 
