@@ -71,6 +71,7 @@ struct GenerationSessionCounters {
     stops: AtomicU32,
     starts: AtomicU32,
     bfd_downs: AtomicU32,
+    link_checks: AtomicU32,
 }
 
 #[expect(
@@ -227,6 +228,9 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                 }
                 PeerCommand::BfdDown => {
                     in_task.bfd_downs.fetch_add(1, Ordering::SeqCst);
+                }
+                PeerCommand::CheckLinks => {
+                    in_task.link_checks.fetch_add(1, Ordering::SeqCst);
                 }
                 _ => {}
             }
@@ -5068,6 +5072,67 @@ async fn dataset_generation_awaits_export_completion_past_rib_reply_timeout() {
             .values()
             .all(|managed| !managed.pending_export_apply && !managed.pending_refresh),
         "completed export and import refreshes clear their debt"
+    );
+    harness.shutdown().await;
+    proxy.await.unwrap();
+}
+
+/// A link change is served while a dataset reload waits for the RIB's
+/// export re-evaluation, outside any policy walk: fast external failover
+/// does not wait for the RIB to answer.
+///
+/// LOAD-BEARING: with link changes served only inside a policy walk, the
+/// check is dispatched only after the reload has returned.
+#[tokio::test(start_paused = true)]
+async fn dataset_generation_serves_link_changes_while_the_rib_reevaluates() {
+    let fixture = dataset_generation_fixture();
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let (links, link_rx) =
+        tokio::sync::watch::channel(Arc::new(rustbgpd_transport::LinkSnapshot::default()));
+    harness.mgr = harness.mgr.with_link_failover(link_rx);
+    for managed in harness.mgr.peers.values_mut() {
+        managed.transport_config.fast_external_failover = true;
+    }
+    let checks: Vec<_> = harness.counters.values().cloned().collect();
+    let (mut held_rx, proxy) = hold_first_dataset_export(&mut harness);
+    let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+    let driver = async {
+        let reply = held_rx
+            .recv()
+            .await
+            .expect("export re-evaluation dispatched");
+        links
+            .send(Arc::new(rustbgpd_transport::LinkSnapshot::default()))
+            .unwrap();
+        let mut served = false;
+        for _ in 0..200 {
+            served = checks
+                .iter()
+                .all(|counters| counters.link_checks.load(Ordering::SeqCst) == 1);
+            if served {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        reply.send(Ok(())).unwrap();
+        served
+    };
+    let (outcome, served) = tokio::join!(
+        Box::pin(
+            harness
+                .mgr
+                .apply_reload_generation(candidate, Vec::new(), prepared)
+        ),
+        driver
+    );
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        served,
+        "every session was asked to check its link before the RIB answered"
     );
     harness.shutdown().await;
     proxy.await.unwrap();
