@@ -8302,7 +8302,7 @@ struct GtsmActorFixture {
     rib_rx: mpsc::Receiver<RibUpdate>,
     readiness_tx: mpsc::Sender<PeerManagerReadinessQuery>,
     send_event: Box<dyn FnMut(DiscoveryEvent) + Send>,
-    _links_tx: watch::Sender<Arc<LinkSnapshot>>,
+    links_tx: watch::Sender<Arc<LinkSnapshot>>,
     _commands: mpsc::UnboundedReceiver<Command>,
 }
 
@@ -8341,7 +8341,7 @@ fn gtsm_actor_fixture() -> GtsmActorFixture {
         rib_rx,
         readiness_tx,
         send_event: Box::new(move |event| events_tx.send(event)),
-        _links_tx: links_tx,
+        links_tx,
         _commands: commands,
     }
 }
@@ -8446,36 +8446,31 @@ fn observed_listener_gtsm_update(
 ) -> (
     LearnedGtsmUpdate,
     mpsc::UnboundedReceiver<ListenerGtsmRequest>,
-    mpsc::UnboundedReceiver<(ListenerGtsmRequest, LearnedGtsmOutcome)>,
 ) {
     let (dispatched_tx, dispatched_rx) = mpsc::unbounded_channel();
-    let (completed_tx, completed_rx) = mpsc::unbounded_channel();
     let update: LearnedGtsmUpdate = Arc::new(move |request| {
         let control = control.clone();
         let dispatched_tx = dispatched_tx.clone();
-        let completed_tx = completed_tx.clone();
         Box::pin(async move {
             use rustbgpd_transport::listener::ReloadDispatch;
             let _ = dispatched_tx.send(request.clone());
-            let dispatch = match request.clone() {
+            let dispatch = match request {
                 ListenerGtsmRequest::Selector {
                     interface,
                     selector,
                 } => control.set_learned_ttl_security(interface, selector).await,
                 ListenerGtsmRequest::RaiseOutboundV6 => control.raise_gtsm_outbound_v6().await,
             };
-            let outcome = match dispatch {
+            match dispatch {
                 ReloadDispatch::Replied(Ok(())) => LearnedGtsmOutcome::Applied,
                 ReloadDispatch::Replied(Err(error)) | ReloadDispatch::NotAccepted(error) => {
                     LearnedGtsmOutcome::Failed(error.to_string())
                 }
                 ReloadDispatch::AcknowledgementLost => LearnedGtsmOutcome::Unconfirmed,
-            };
-            let _ = completed_tx.send((request, outcome.clone()));
-            outcome
+            }
         })
     });
-    (update, dispatched_rx, completed_rx)
+    (update, dispatched_rx)
 }
 
 /// Deterministic bare-wait proof: while a listener GTSM update has not replied
@@ -8495,7 +8490,7 @@ async fn gtsm_listener_update_does_not_starve_readiness() {
     .expect("bind loopback IPv6 listener");
     let control = listener.tcp_ao_rotation_handle();
     let _hold_listener = listener;
-    let (update, mut dispatched_rx, _completed_rx) = observed_listener_gtsm_update(control);
+    let (update, mut dispatched_rx) = observed_listener_gtsm_update(control);
 
     let mut f = gtsm_actor_fixture();
     f.mgr = f.mgr.with_gtsm_update(update);
@@ -8644,10 +8639,14 @@ async fn startup_ra_for_gtsm_neighbor_does_not_deadlock_add_configured_peers_bef
     .await
     .expect("bind loopback IPv6 listener");
     let control = listener.tcp_ao_rotation_handle();
-    let (update, mut dispatched_rx, mut completed_rx) = observed_listener_gtsm_update(control);
+    let (update, mut dispatched_rx) = observed_listener_gtsm_update(control);
+    let (settled_tx, mut settled_rx) = mpsc::unbounded_channel();
 
     let mut f = gtsm_actor_fixture();
-    f.mgr = f.mgr.with_gtsm_update(update);
+    f.mgr = f
+        .mgr
+        .with_gtsm_update(update)
+        .with_gtsm_settled_notifier(settled_tx);
     let mut rib_rx = f.rib_rx;
     let rib_task = tokio::spawn(async move {
         while let Some(update) = rib_rx.recv().await {
@@ -8721,10 +8720,10 @@ async fn startup_ra_for_gtsm_neighbor_does_not_deadlock_add_configured_peers_bef
 
     // Once `main.rs` spawns `listener.run()`, the deferred GTSM binding settles.
     let listener_task = tokio::spawn(listener.run());
-    let (_, outcome) = tokio::time::timeout(Duration::from_secs(2), completed_rx.recv())
+    let (_, outcome) = tokio::time::timeout(Duration::from_secs(2), settled_rx.recv())
         .await
-        .expect("deferred selector update completed once listener started")
-        .expect("completion channel open");
+        .expect("deferred selector update settled on actor once listener started")
+        .expect("settled channel open");
     assert_eq!(outcome, LearnedGtsmOutcome::Applied);
     wait_for_swp1_bound(&f.tx, ll(2)).await;
 
@@ -8799,10 +8798,14 @@ async fn inbound_only_gtsm_neighbor_binds_on_second_connection_after_async_selec
     let control = listener.tcp_ao_rotation_handle();
     let listener_task = tokio::spawn(listener.run());
 
-    let (update, _dispatched_rx, mut applied_rx) = observed_listener_gtsm_update(control);
+    let (update, _dispatched_rx) = observed_listener_gtsm_update(control);
+    let (settled_tx, mut settled_rx) = mpsc::unbounded_channel();
 
     let mut f = gtsm_actor_fixture();
-    f.mgr = f.mgr.with_gtsm_update(update);
+    f.mgr = f
+        .mgr
+        .with_gtsm_update(update)
+        .with_gtsm_settled_notifier(settled_tx);
     let mgr_task = tokio::spawn(f.mgr.run());
 
     let send_inbound = |tx: mpsc::Sender<PeerManagerCommand>| async move {
@@ -8825,11 +8828,14 @@ async fn inbound_only_gtsm_neighbor_binds_on_second_connection_after_async_selec
     };
 
     // First inbound connection triggers off-actor selector install (no RA).
+    // Wait until `finish_gtsm_completion` settles the result on the actor;
+    // the run loop runs `reconcile_unnumbered()` (with `bound == None,
+    // desired == None`) before serving the next command.
     let _c1 = send_inbound(f.tx.clone()).await;
-    let (req, outcome) = tokio::time::timeout(Duration::from_secs(2), applied_rx.recv())
+    let (req, outcome) = tokio::time::timeout(Duration::from_secs(2), settled_rx.recv())
         .await
-        .expect("selector install completed")
-        .expect("applied event");
+        .expect("selector install settled on actor")
+        .expect("settled event");
     assert!(
         matches!(
             req,
@@ -8842,13 +8848,20 @@ async fn inbound_only_gtsm_neighbor_binds_on_second_connection_after_async_selec
     );
     assert_eq!(outcome, LearnedGtsmOutcome::Applied);
 
-    // Barrier: let `PeerManager::run()` process the completion and run
-    // `reconcile_unnumbered()` (which has `bound == None, desired == None`).
+    // Confirm the post-settlement reconcile left `swp1` unbound without
+    // clearing its confirmed selector.
     let (list_tx, list_rx) = oneshot::channel();
     f.tx.send(PeerManagerCommand::ListPeers { reply: list_tx })
         .await
-        .expect("barrier ListPeers");
-    let _ = list_rx.await.expect("barrier reply");
+        .expect("post-settlement ListPeers");
+    assert!(
+        list_rx
+            .await
+            .expect("list peers")
+            .iter()
+            .all(|peer| peer.address != IpAddr::V6(ll(2))),
+        "no peer bound yet before second inbound connection"
+    );
 
     // Second inbound connection must find the confirmed selector and bind.
     let _c2 = send_inbound(f.tx.clone()).await;
@@ -8915,4 +8928,82 @@ async fn panicking_gtsm_update_clears_slot_and_retries() {
 
     let _ = f.tx.send(PeerManagerCommand::Shutdown).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
+}
+
+/// Regression: if an unbound GTSM port with a confirmed inbound selector is
+/// recreated as Up -> Up with a new ifindex, reconciliation must clear the
+/// old-ifindex selector so a recycled index cannot apply GTSM to an unrelated
+/// peer.
+#[tokio::test]
+async fn unbound_recreated_interface_clears_stale_gtsm_selector() {
+    let (accept_tx, _accept_rx) = mpsc::channel(4);
+    let listener = rustbgpd_transport::BgpListener::bind(
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
+        accept_tx,
+    )
+    .await
+    .expect("bind loopback IPv6 listener");
+    let control = listener.tcp_ao_rotation_handle();
+    let listener_task = tokio::spawn(listener.run());
+
+    let (update, _dispatched_rx) = observed_listener_gtsm_update(control);
+    let (settled_tx, mut settled_rx) = mpsc::unbounded_channel();
+
+    let mut f = gtsm_actor_fixture();
+    f.mgr = f
+        .mgr
+        .with_gtsm_update(update)
+        .with_gtsm_settled_notifier(settled_tx);
+    let mgr_task = tokio::spawn(f.mgr.run());
+
+    let srv = tokio::net::TcpListener::bind((Ipv6Addr::LOCALHOST, 0))
+        .await
+        .unwrap();
+    let addr = srv.local_addr().unwrap();
+    let (client, accepted) = tokio::join!(TcpStream::connect(addr), srv.accept());
+    let (_client_stream, server) = (client.unwrap(), accepted.unwrap().0);
+    f.tx.send(PeerManagerCommand::AcceptInbound {
+        stream: server,
+        peer_addr: SocketAddr::V6(std::net::SocketAddrV6::new(ll(2), 50179, 0, 7)),
+        tcp_ao_info: None,
+        tcp_ao_generation: None,
+    })
+    .await
+    .expect("send AcceptInbound");
+
+    let (req, outcome) = tokio::time::timeout(Duration::from_secs(2), settled_rx.recv())
+        .await
+        .expect("selector install settled on actor")
+        .expect("settled event");
+    assert!(matches!(
+        req,
+        ListenerGtsmRequest::Selector {
+            selector: Some(sel),
+            ..
+        } if sel.ifindex == 7
+    ));
+    assert_eq!(outcome, LearnedGtsmOutcome::Applied);
+
+    // Recreate `swp1` directly as Up on a new ifindex (9) with no Down edge.
+    f.links_tx
+        .send(snapshot(true, &[("swp1", 9, true)]))
+        .expect("publish recreated link snapshot");
+
+    let (cleared_req, cleared_outcome) =
+        tokio::time::timeout(Duration::from_secs(2), settled_rx.recv())
+            .await
+            .expect("stale selector cleared after Up -> Up recreation")
+            .expect("settled event");
+    assert_eq!(
+        cleared_req,
+        ListenerGtsmRequest::Selector {
+            interface: "swp1".into(),
+            selector: None,
+        }
+    );
+    assert_eq!(cleared_outcome, LearnedGtsmOutcome::Applied);
+
+    let _ = f.tx.send(PeerManagerCommand::Shutdown).await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
+    listener_task.abort();
 }

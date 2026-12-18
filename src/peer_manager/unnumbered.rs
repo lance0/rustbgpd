@@ -360,6 +360,11 @@ pub(crate) struct UnnumberedRuntime {
     /// peer-manager run loop.
     gtsm_completions_tx: tokio::sync::mpsc::UnboundedSender<GtsmCompletion>,
     gtsm_completions_rx: tokio::sync::mpsc::UnboundedReceiver<GtsmCompletion>,
+    /// Test-only hook signaled inside `finish_gtsm_completion` once the actor
+    /// has settled a completed off-actor GTSM update.
+    #[cfg(test)]
+    gtsm_settled_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<(ListenerGtsmRequest, LearnedGtsmOutcome)>>,
     /// Where the running interface-only set is published after each port
     /// reconcile (the host IPv6 prerequisite monitor reads it).
     running: Option<tokio::sync::watch::Sender<std::sync::Arc<Vec<crate::config::Neighbor>>>>,
@@ -409,6 +414,8 @@ impl Default for UnnumberedRuntime {
             gtsm_in_flight: BTreeMap::new(),
             gtsm_completions_tx,
             gtsm_completions_rx,
+            #[cfg(test)]
+            gtsm_settled_tx: None,
             running: None,
             probe: || crate::ra_discovery::probe_raw_socket().map_err(|error| error.to_string()),
             generation_hold: None,
@@ -571,6 +578,16 @@ impl PeerManager {
     #[must_use]
     pub(crate) fn with_gtsm_update(mut self, update: LearnedGtsmUpdate) -> Self {
         self.unnumbered_runtime.gtsm = Some(update);
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn with_gtsm_settled_notifier(
+        mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<(ListenerGtsmRequest, LearnedGtsmOutcome)>,
+    ) -> Self {
+        self.unnumbered_runtime.gtsm_settled_tx = Some(tx);
         self
     }
 
@@ -1990,7 +2007,12 @@ impl PeerManager {
             return Ok(());
         }
         let Some(endpoint) = desired else {
-            if !self.port_wants_gtsm(name) {
+            let selector_matches_current_link = self
+                .unnumbered_runtime
+                .gtsm_confirmed
+                .get(name)
+                .is_some_and(|sel| current_ifindex.is_none_or(|ifindex| sel.ifindex == ifindex));
+            if !self.port_wants_gtsm(name) || !selector_matches_current_link {
                 self.clear_unbound_gtsm_selector(name);
             }
             // A refusal with no binding behind it, such as an inbound
@@ -2699,6 +2721,8 @@ impl PeerManager {
     /// Apply one completed off-actor listener GTSM update and wake
     /// reconciliation or retry as needed.
     pub(super) fn finish_gtsm_completion(&mut self, completion: GtsmCompletion) {
+        #[cfg(test)]
+        let settled_event = (completion.request.clone(), completion.outcome.clone());
         let slot = gtsm_slot(&completion.request);
         self.unnumbered_runtime.gtsm_in_flight.remove(&slot);
         match completion.request {
@@ -2774,6 +2798,10 @@ impl PeerManager {
                 }
             }
         }
+        #[cfg(test)]
+        if let Some(tx) = &self.unnumbered_runtime.gtsm_settled_tx {
+            let _ = tx.send(settled_event);
+        }
     }
 
     /// Raise the IPv6 listener's outbound Hop Limit to 255 once without
@@ -2826,6 +2854,10 @@ impl PeerManager {
         if in_flight {
             return Ok(false);
         }
+        // On an unbound port without an RA, two routers taking turns connecting
+        // each replace the other's selector and defer; an interface-only link
+        // is defined to have one router, and a second router is already refused
+        // once a session is opening or bound.
         self.unnumbered_runtime.gtsm_confirmed.remove(name);
         let dispatch = self.dispatch_gtsm_request(ListenerGtsmRequest::Selector {
             interface: name.to_owned(),
