@@ -3,24 +3,30 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-**[Unreleased]**
+## 0.12.0 - Unreleased
+
+- **Breaking:** validation methods now use wire 0.30 types, including
+  `Prefix` and `RpkiValidation`. Upgrade direct `rustbgpd-wire` dependencies
+  to 0.30 and `rustbgpd-fsm` to 0.17 if you share wire types with it.
+- On an empty serial update for an existing cache, `VrpManager` advances
+  the accepted epoch and expiry without rebuilding the VRP and ASPA tables.
+  As before, the first accepted table publishes even if it is empty.
 
 - `VrpTable::validate` and `VrpTable::validate_origin` now refuse to match an
   AS0 VRP against origin AS `0` (RFC 6811 §2), returning `Invalid` whenever a
-  covering VRP exists so validation agrees with `VrpTable::covering_vrps`. No
-  public API changes.
+  covering VRP exists so validation agrees with `VrpTable::covering_vrps`.
 - `RtrClient` now treats IPv4/IPv6 Prefix and ASPA payload PDUs arriving before
   `CacheResponse` on a fresh transaction as a protocol violation
   (`RtrError::ProtocolViolation`), tearing down the session without publishing
   a partial table while retaining previously held data. Stale payload PDUs
   arriving after an in-transaction `CacheReset` or serial-regression restart
   continue to be dropped on PDU boundaries until the replacement
-  `CacheResponse`. No public API changes.
+  `CacheResponse`.
 - `RtrClient` Error Report encoding now embeds at least `min(8, buffered)`
   octets of an offending frame so corrupt length fields below 4 still meet the
   8210bis §5.8 four-octet minimum, and omits Error Code 10 (`Transport Error`)
   on `RtrError::TransactionTimeout` when the session runs below RTR version 2
-  (8210bis §12). No public API changes.
+  (8210bis §12).
 
 ## 0.11.0 - 2026-12-11
 
