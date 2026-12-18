@@ -1362,7 +1362,11 @@ session end behind a claimed export-policy change:
   waiting writer holds the queue once table growth has forced it to rescan
   64 pages of the current build. If a policy change needs a different
   destination, the initial build gives up its slot instead. Each count
-  adds up over one attempt.
+  adds up over one attempt. A live command waits for the partial table
+  to retire. For a plain policy-free build, divide the number of staged
+  slots (including holes) by 1,024 and round up to get the number of
+  cleanup turns. These are build turns, not elapsed time or turns spent
+  processing other input.
   In the tested shape, an UPDATE of 16,378 routes (16 route
   chunks of 1,024) keeps the log past half for 13 turns, so four back to
   back fit the budget and five spend it. That is not the largest UPDATE:
@@ -1376,6 +1380,11 @@ session end behind a claimed export-policy change:
   in
   [`tests/first_group_build.rs`](../../crates/rib/src/manager/tests/first_group_build.rs)).
 - While the end waits the peer's routes stay selected and advertised.
+  If the caller abandons a queued authoritative replacement for another
+  destination before acceptance, the next build turn releases its
+  reservation even during cleanup. Already admitted route chunks finish,
+  then the queue replays in order, skipping the abandoned command.
+  Cleanup keeps the build slot. An accepted reload still runs to completion.
 - Tests: `unrelated_update_passes_a_session_end_that_waits_for_the_cold_build`,
   `only_plain_route_input_from_another_peer_passes_a_retained_session_end`
   and `full_window_holds_the_ninth_session_end_at_the_head` in
