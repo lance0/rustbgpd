@@ -9760,7 +9760,6 @@ impl RibManager {
                 let bound =
                     self.expiry_bound(ExpiryTimer::Conditional, conditional_sleep.deadline());
                 if self.drain_before_expiry(ExpiryTimer::Conditional).await {
-                    primary_run.clear();
                     continue;
                 }
                 self.fire_protocol_expiry(ExpiryTimer::Conditional, bound);
@@ -9769,7 +9768,6 @@ impl RibManager {
             if gr_due {
                 let bound = self.expiry_bound(ExpiryTimer::GrStale, gr_sleep.deadline());
                 if self.drain_before_expiry(ExpiryTimer::GrStale).await {
-                    primary_run.clear();
                     continue;
                 }
                 self.fire_protocol_expiry(ExpiryTimer::GrStale, bound);
@@ -9778,7 +9776,6 @@ impl RibManager {
             if llgr_due {
                 let bound = self.expiry_bound(ExpiryTimer::LlgrStale, llgr_sleep.deadline());
                 if self.drain_before_expiry(ExpiryTimer::LlgrStale).await {
-                    primary_run.clear();
                     continue;
                 }
                 self.fire_protocol_expiry(ExpiryTimer::LlgrStale, bound);
@@ -9787,7 +9784,6 @@ impl RibManager {
             if refresh_due {
                 let bound = self.expiry_bound(ExpiryTimer::RefreshWindow, refresh_sleep.deadline());
                 if self.drain_before_expiry(ExpiryTimer::RefreshWindow).await {
-                    primary_run.clear();
                     continue;
                 }
                 self.fire_protocol_expiry(ExpiryTimer::RefreshWindow, bound);
@@ -9801,7 +9797,6 @@ impl RibManager {
                     .drain_before_expiry(ExpiryTimer::SelectionDeferral)
                     .await
                 {
-                    primary_run.clear();
                     continue;
                 }
                 self.fire_protocol_expiry(ExpiryTimer::SelectionDeferral, now);

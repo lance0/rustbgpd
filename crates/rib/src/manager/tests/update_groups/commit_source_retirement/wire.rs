@@ -871,14 +871,34 @@ async fn select_primary_yields_before_pending_initial_registration() {
     use std::task::{Context, Waker};
 
     let mut cx = Context::from_waker(Waker::noop());
-    let (mut manager, _, _receivers) = rs_fixture(2, 4);
     let (tx, rx) = mpsc::channel(8);
-    manager.rx = rx;
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    crate::manager::tests::distribution_window::untimed_window(&mut manager);
+    register_test_peer(&mut manager, peer_v4(SOURCE), 0);
+    let extra = crate::loc_rib::REGISTRATION_PAGE_SIZE + 16;
+    for start in (0..extra).step_by(256) {
+        churn_fixture_source(
+            &mut manager,
+            (start..(start + 256).min(extra))
+                .map(|i| {
+                    let prefix = Ipv4Prefix::new(
+                        Ipv4Addr::from(0xc612_a000 + u32::try_from(i).unwrap()),
+                        32,
+                    );
+                    crate::test_support::make_route_with_lp(prefix, SOURCE, 100)
+                })
+                .collect(),
+            vec![],
+        );
+    }
+    assert!(manager.pending_initial_registrations.is_empty());
     manager.flush_poll_budget = std::time::Duration::MAX;
     manager.initial_dump_defer_min_routes = 1;
+    manager.first_group_build_min_routes = 1;
+    manager.initial_member_replays.min_routes = Some(usize::MAX);
     let (peer_up, mut joiner_rx) = test_joiner_peer_up(
         peer_v4(Ipv4Addr::new(10, 42, 0, 100)),
-        one_prefix_chain(0xFDE8_2199),
+        community_chain(0xFDE8_2199),
         ipv4_sendable(),
         false,
     );
@@ -888,20 +908,52 @@ async fn select_primary_yields_before_pending_initial_registration() {
             .copied()
             .unwrap_or(0)
     };
+    let staged_keys = || group_work().get("group_staged_key").copied().unwrap_or(0);
+    let sync_builds = || {
+        group_work()
+            .get("synchronous_group_builds")
+            .copied()
+            .unwrap_or(0)
+    };
     let cp_before = build_checkpoints();
+    let staged_before = staged_keys();
+    let sync_before = sync_builds();
     tx.try_send(peer_up).unwrap();
     let mut actor = Box::pin(manager.run_actor());
+    // Poll 1: select! admits PeerUp and defers the cold group; must yield before any build page.
     assert!(actor.as_mut().poll(&mut cx).is_pending());
     assert_eq!(tx.capacity(), tx.max_capacity());
     assert_eq!(
-        build_checkpoints() - cp_before,
-        0,
-        "pending registration must not stack into the select! poll that ran PeerUp"
+        (
+            build_checkpoints() - cp_before,
+            staged_keys() - staged_before
+        ),
+        (0, 0),
+        "paced first-group build must not stack into the select! poll that ran PeerUp"
     );
     assert!(joiner_rx.try_recv().is_err());
-    // Subsequent polls drive the cold-group build and emit the joiner's initial dump/EoR.
+
+    // Poll 2: runs the first paced page without finishing the >1-page table synchronously.
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    let cp_after_page1 = build_checkpoints();
+    let staged_after_page1 = staged_keys();
+    assert!(
+        cp_after_page1 > cp_before && staged_after_page1 > staged_before,
+        "poll 2 must advance the first paced build page"
+    );
+    assert_eq!(
+        sync_builds() - sync_before,
+        0,
+        "cold group must build via paced pages, not synchronously"
+    );
+    assert!(
+        joiner_rx.try_recv().is_err(),
+        "a multi-page first-group build must not finish in a single page"
+    );
+
+    // Subsequent polls advance remaining build pages and emit the joiner's initial dump/EoR.
     let mut delivered_initial = false;
-    for _ in 0..8 {
+    for _ in 0..16 {
         assert!(actor.as_mut().poll(&mut cx).is_pending());
         if joiner_rx.try_recv().is_ok() {
             delivered_initial = true;
@@ -910,7 +962,100 @@ async fn select_primary_yields_before_pending_initial_registration() {
     }
     assert!(
         delivered_initial,
-        "following polls advance pending initial registration"
+        "following polls finish the paced first-group build and replay"
+    );
+    assert_eq!(sync_builds() - sync_before, 0);
+}
+
+/// When `drain_before_expiry` seals the writer frontier synchronously without
+/// suspending (e.g., a queued `BeginClose` held behind optional eviction
+/// retirement after primary work armed a due GR deadline in the same poll),
+/// the actor must still yield once before running the sealed retirement page.
+#[tokio::test(start_paused = true)]
+async fn synchronous_expiry_frontier_seal_yields_before_optional_retirement() {
+    use crate::manager::slice_timing::{TimedActor, group_work};
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let retirement_pages = || {
+        group_work()
+            .get("optional_retirement_pages")
+            .copied()
+            .unwrap_or(0)
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+    let (mut manager, peers, _receivers) = rs_fixture(2, 4);
+    let policy = one_prefix_chain(0xFDE8_2102);
+    complete_prestage(&mut manager, peers[0], &policy);
+    // Discarding the prepared destination starts an optional eviction retirement
+    // (`optional_retirement_orders_intake() == true`), which holds `BeginClose`.
+    manager.discard_prepared_export_destination();
+    assert!(manager.optional_destination_retirement_active());
+    assert!(manager.optional_retirement_orders_intake());
+
+    // Put SOURCE into Graceful Restart with restart_time=10s (not yet due) and
+    // stale_routes_time=0s so a re-establishing PeerUp immediately arms a due GR
+    // deadline (`now + 0s`) inside the same poll.
+    let source = peer_v4(SOURCE);
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer: source,
+        session_id: 0,
+        restart_time: 10,
+        stale_routes_time: 0,
+        gr_families: ipv4_sendable(),
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    manager.flush_poll_budget = std::time::Duration::MAX;
+    let (source_out_tx, _source_out_rx) = mpsc::channel(8);
+    tx.try_send(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: source,
+        session_id: 1,
+        peer_asn: 65_001,
+        peer_router_id: SOURCE,
+        outbound_tx: source_out_tx,
+        export_policy: None,
+        sendable_families: vec![],
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    })
+    .unwrap();
+    tx.try_send(RibUpdate::BeginClose).unwrap();
+
+    let metrics = manager.metrics.rib_actor_slice_recorder();
+    let suspended = Arc::clone(&manager.actor_suspended);
+    let pages_before = retirement_pages();
+    let mut actor = Box::pin(TimedActor::new(manager.run_actor(), metrics, suspended));
+
+    // Poll 1: drains PeerUp (arming the due GR deadline), enters drain_before_expiry(GrStale),
+    // peeks BeginClose and seals the frontier synchronously without suspending. Must yield
+    // before entering first_group_turn's advance_optional_destination_retirement.
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        retirement_pages() - pages_before,
+        0,
+        "synchronous expiry frontier seal must not let optional retirement stack in the primary poll"
+    );
+
+    // Poll 2: after actual suspension, first_group_turn advances optional retirement.
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        retirement_pages() - pages_before,
+        1,
+        "poll 2 runs the sealed optional retirement page"
     );
 }
 

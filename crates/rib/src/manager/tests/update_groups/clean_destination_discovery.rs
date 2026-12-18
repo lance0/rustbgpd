@@ -424,7 +424,7 @@ async fn memo_pages_alternate_with_ingress_and_finish_the_open_batch_before_eor(
     // runs a cleanup page, poll 2 applies the EoR, poll 3 runs a cleanup page,
     // and each even/odd pair thereafter completes one queued primary query and
     // one cleanup page.
-    for poll in 0_usize..10 {
+    for poll in 0_usize..12 {
         assert!(
             actor
                 .as_mut()
