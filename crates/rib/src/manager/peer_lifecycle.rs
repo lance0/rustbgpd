@@ -3400,6 +3400,12 @@ impl RibManager {
             self.peer_export_encoders.remove(&peer);
         }
         if let Some(vantage) = orr_vantage {
+            if self.orr_rebuild_owed_updates > 0 {
+                // Pay any pending BGP-LS burst rebuild before binding this peer
+                // so the owed resync reaches only already-bound peers and does
+                // not restage or credit-block this peer's initial dump below.
+                self.rebuild_orr_and_resync();
+            }
             self.peer_orr_vantage.insert(peer, vantage);
             // The vantage may register after the BGP-LS routes arrived
             // (no mutation seam would fire), so seed its SPF here. The

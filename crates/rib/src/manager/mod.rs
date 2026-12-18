@@ -8789,6 +8789,31 @@ impl RibManager {
         }
     }
 
+    /// Capture admission cutoffs for every protocol expiry timer already due
+    /// at `now` so a loop-top shortcut cannot admit post-deadline work into an
+    /// uncaptured timer's backlog.
+    fn observe_due_expiry_cutoffs(&mut self, now: tokio::time::Instant) {
+        let deadlines = [
+            (ExpiryTimer::RtcEor, self.next_eor_hold_deadline()),
+            (
+                ExpiryTimer::Conditional,
+                self.next_conditional_advertisement_deadline(),
+            ),
+            (ExpiryTimer::GrStale, self.next_gr_deadline()),
+            (ExpiryTimer::LlgrStale, self.next_llgr_deadline()),
+            (ExpiryTimer::RefreshWindow, self.next_refresh_deadline()),
+            (
+                ExpiryTimer::SelectionDeferral,
+                self.next_selection_deferral_deadline(),
+            ),
+        ];
+        let backlog = self.primary_backlog();
+        for (timer, deadline) in deadlines {
+            self.expiry_cutoffs
+                .observe(timer, deadline.filter(|&d| d <= now), now, backlog);
+        }
+    }
+
     /// Pay an owed ORR rebuild unless the next queued primary update is
     /// another BGP-LS UPDATE: a burst of them rebuilds the topology once, at
     /// its end, instead of once per UPDATE. Selection and BGP-LS
@@ -9249,10 +9274,14 @@ impl RibManager {
                 return self;
             }
             // An owed ORR rebuild waits only on the BGP-LS UPDATEs queued
-            // behind it. Dispatch them before anything below (timers, the
-            // resync tick, a prestage slice, a deferred registration, a
-            // validation chunk) can stage from the older cache.
+            // behind it. Capture any expiry timer that first became due before
+            // the loop-top `continue` so post-deadline arrivals cannot enlarge
+            // its ADR-0137 cutoff, then dispatch the queued BGP-LS UPDATEs
+            // before anything below (timers, the resync tick, a prestage slice,
+            // a deferred registration, a validation chunk) can stage from the
+            // older cache.
             if self.orr_rebuild_owed_updates > 0 {
+                self.observe_due_expiry_cutoffs(tokio::time::Instant::now());
                 if self.drain_ready_updates().await {
                     primary_run.clear();
                     continue;
