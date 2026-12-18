@@ -107,18 +107,18 @@ impl InjectionService {
             .collect())
     }
 
-    /// One page of an export-disposition walk over `keys`, with the token
-    /// that continues it (empty when the walk is complete). `kind` tells the
-    /// two RPCs' tokens apart.
-    async fn export_walk_page(
+    /// [`Self::export_walk_page_for`] over local unicast route keys, under the
+    /// token `binding`; a `None` key holds the place of one that did not
+    /// parse.
+    async fn path_export_walk_page(
         &self,
         kind: &str,
-        keys: Vec<(Prefix, u32)>,
+        binding: u64,
+        keys: Vec<Option<(Prefix, u32)>>,
         include_configured: bool,
         page_size: u32,
         page_token: &str,
     ) -> Result<(RouteExportPage, String), Status> {
-        let binding = export_walk_binding(&keys, include_configured);
         let key_count = keys.len();
         self.export_walk_page_for(
             kind,
@@ -137,7 +137,7 @@ impl InjectionService {
         .await
     }
 
-    /// [`Self::export_walk_page`] over local `FlowSpec` rule keys, under the
+    /// [`Self::export_walk_page_for`] over local `FlowSpec` rule keys, under the
     /// token `binding`; a `None` key holds the place of one that did not
     /// parse.
     async fn flowspec_export_walk_page(
@@ -167,9 +167,9 @@ impl InjectionService {
         .await
     }
 
-    /// [`Self::export_walk_page`] for any walk the RIB answers with a
-    /// [`RouteExportPage`]: `walk` is the token binding and key count, and
-    /// `query` builds the RIB request.
+    /// Common page worker for any walk the RIB answers with a
+    /// [`RouteExportPage`]: `kind` tags the token, the tuple is the token
+    /// binding and key count, and `query` builds the RIB request.
     async fn export_walk_page_for(
         &self,
         kind: &str,
@@ -1667,9 +1667,13 @@ impl proto::injection_service_server::InjectionService for InjectionService {
         let req = request.into_inner();
         let prefix = parse_route_key_prefix(&req.prefix, req.prefix_length)?;
         let (page, next_page_token) = self
-            .export_walk_page(
+            .path_export_walk_page(
                 SINGLE_EXPORT_WALK,
-                vec![(prefix, req.path_id)],
+                export_walk_binding(
+                    std::slice::from_ref(&(prefix, req.path_id)),
+                    req.include_configured,
+                ),
+                vec![Some((prefix, req.path_id))],
                 req.include_configured,
                 req.page_size,
                 &req.page_token,
@@ -1700,26 +1704,40 @@ impl proto::injection_service_server::InjectionService for InjectionService {
     ) -> Result<Response<proto::BatchListPathExportDispositionsResponse>, Status> {
         let req = request.into_inner();
         check_export_batch_len(req.keys.len())?;
+        // A key that does not parse keeps its place with an error instead of
+        // failing the batch; only parsed keys can be duplicates.
         let mut seen = std::collections::HashSet::with_capacity(req.keys.len());
         let mut keys = Vec::with_capacity(req.keys.len());
+        let mut errors = Vec::with_capacity(req.keys.len());
         for (index, key) in req.keys.iter().enumerate() {
-            let parsed = (
-                parse_route_key_prefix(&key.prefix, key.prefix_length).map_err(|error| {
-                    Status::invalid_argument(format!("keys[{index}]: {}", error.message()))
-                })?,
-                key.path_id,
-            );
-            if !seen.insert(parsed) {
-                return Err(Status::invalid_argument(format!(
-                    "keys[{index}] names route key {}/{} path_id {} again",
-                    parsed.0, key.prefix_length, key.path_id
-                )));
+            match parse_route_key_prefix(&key.prefix, key.prefix_length) {
+                Ok(prefix) => {
+                    let parsed = (prefix, key.path_id);
+                    if !seen.insert(parsed) {
+                        return Err(Status::invalid_argument(format!(
+                            "keys[{index}] names route key {}/{} path_id {} again",
+                            parsed.0, key.prefix_length, key.path_id
+                        )));
+                    }
+                    keys.push(Some(parsed));
+                    errors.push(None);
+                }
+                Err(error) => {
+                    keys.push(None);
+                    errors.push(Some(proto::PathKeyError {
+                        code: "invalid_key".to_owned(),
+                        message: format!("keys[{index}]: {}", error.message()),
+                    }));
+                }
             }
-            keys.push(parsed);
         }
+        // Bound to the keys as sent, so a token cannot resume a walk whose
+        // malformed keys differ.
+        let encoded: Vec<_> = req.keys.iter().map(prost::Message::encode_to_vec).collect();
         let (page, next_page_token) = self
-            .export_walk_page(
+            .path_export_walk_page(
                 BATCH_EXPORT_WALK,
+                export_walk_binding(&encoded, req.include_configured),
                 keys,
                 req.include_configured,
                 req.page_size,
@@ -1737,6 +1755,7 @@ impl proto::injection_service_server::InjectionService for InjectionService {
                     .into_iter()
                     .map(export_disposition_to_proto)
                     .collect(),
+                error: errors.get(route.key).cloned().flatten(),
             })
             .collect();
         Ok(Response::new(
@@ -3191,7 +3210,7 @@ mod tests {
         use rustbgpd_rib::update::{LocalRouteExports, PeerRouteExport, RouteExportDisposition};
 
         type Seen = (
-            Vec<(Prefix, u32)>,
+            Vec<Option<(Prefix, u32)>>,
             bool,
             Option<(RouteExportCursor, RouteExportVersion)>,
             usize,
@@ -3232,7 +3251,7 @@ mod tests {
                     panic!("expected QueryLocalRouteExport");
                 };
                 seen.push((keys.clone(), managed.is_some(), resume.clone(), page_size));
-                let page = if keys[0].1 != 7 {
+                let page = if keys[0].as_ref().expect("valid key").1 != 7 {
                     Ok(RouteExportPage {
                         routes: vec![LocalRouteExports {
                             key: 0,
@@ -3369,7 +3388,7 @@ mod tests {
         assert_eq!(unavailable.code(), tonic::Code::Unavailable);
 
         drop(svc);
-        let key = vec![(prefix, 7)];
+        let key = vec![Some((prefix, 7))];
         assert_eq!(
             responder.await.unwrap(),
             vec![
@@ -3380,15 +3399,17 @@ mod tests {
                     Some((cursor.clone(), version)),
                     ROUTE_QUERY_MAX_PAGE_SIZE
                 ),
-                (vec![(prefix, 8)], false, None, 1),
+                (vec![Some((prefix, 8))], false, None, 1),
                 (key, false, Some((cursor, stale_version)), 1),
             ]
         );
     }
 
-    /// Batch requests that never reach the RIB: an empty or oversized key
-    /// list, a key named twice (also after host bits are masked) and a
-    /// malformed key are `INVALID_ARGUMENT` naming the problem.
+    /// Batch requests that fail before the RIB: an empty or oversized key
+    /// list and a parsed key named twice (also after host bits are masked)
+    /// are `INVALID_ARGUMENT`. Malformed keys keep their positions and reach
+    /// the RIB as `None` entries; they are never duplicates, even of each
+    /// other.
     #[tokio::test]
     async fn batch_export_dispositions_validate_keys_before_the_rib() {
         // A closed RIB channel: a request that reached it would fail as
@@ -3416,10 +3437,6 @@ mod tests {
             (
                 vec![key("10.0.0.0", 24, 0), key("10.0.0.5", 24, 0)],
                 "keys[1] names",
-            ),
-            (
-                vec![key("203.0.113.7", 32, 0), key("not-an-ip", 32, 0)],
-                "keys[1]: invalid prefix",
             ),
         ] {
             let error = svc
@@ -3457,6 +3474,42 @@ mod tests {
             panic!("expected QueryLocalRouteExport");
         };
         assert_eq!(keys.len(), LOCAL_ROUTE_EXPORT_MAX_KEYS);
+        drop(rx);
+        assert!(call.await.unwrap().is_err());
+
+        // Malformed keys hold their positions, and identical malformed keys
+        // are not duplicates.
+        let (tx, mut rx) = mpsc::channel(1);
+        let svc = InjectionService::new(
+            tx,
+            AuthTier::SensitiveRead,
+            Arc::new(InjectionLeases::new()),
+        );
+        let malformed_keys = vec![
+            key("203.0.113.7", 32, 0),
+            key("not-an-ip", 32, 0),
+            key("203.0.113.7", 33, 0),
+            key("not-an-ip", 32, 0),
+        ];
+        let call = tokio::spawn(async move {
+            svc.batch_list_path_export_dispositions(Request::new(
+                proto::BatchListPathExportDispositionsRequest {
+                    keys: malformed_keys,
+                    ..Default::default()
+                },
+            ))
+            .await
+        });
+        let Some(RibUpdate::QueryLocalRouteExport { keys, .. }) = rx.recv().await else {
+            panic!("expected QueryLocalRouteExport");
+        };
+        assert_eq!(keys.len(), 4);
+        assert_eq!(
+            keys.iter().filter(|key| key.is_none()).count(),
+            3,
+            "malformed keys hold empty places and are never duplicates"
+        );
+        assert!(keys[0].is_some());
         drop(rx);
         assert!(call.await.unwrap().is_err());
     }
@@ -4443,6 +4496,145 @@ mod tests {
                 .collect::<Vec<_>>(),
             [true, false, false]
         );
+
+        // Malformed keys keep their positions and errors at page
+        // boundaries, and the token binds their exact bytes.
+        let malformed = proto::LeasedPathKey {
+            prefix: "not-an-ip".into(),
+            prefix_length: 24,
+            path_id: 0,
+        };
+        let bad_length = proto::LeasedPathKey {
+            prefix: "203.0.113.7".into(),
+            prefix_length: 33,
+            path_id: 1,
+        };
+        let malformed_keys = vec![
+            key(7),
+            malformed.clone(),
+            key(8),
+            bad_length,
+            malformed.clone(),
+        ];
+        let detailed = |response: &proto::BatchListPathExportDispositionsResponse| {
+            response
+                .routes
+                .iter()
+                .map(|route| {
+                    (
+                        route.key.as_ref().unwrap().prefix.clone(),
+                        route.found,
+                        route
+                            .error
+                            .as_ref()
+                            .map(|error| (error.code.clone(), error.message.clone())),
+                        route.peers.len(),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let first_mixed = list(malformed_keys.clone(), 3, false, "")
+            .await
+            .unwrap()
+            .into_inner();
+        let first_mixed_rows = detailed(&first_mixed);
+        assert_eq!(first_mixed_rows.len(), 1);
+        assert_eq!(
+            (
+                first_mixed_rows[0].0.as_str(),
+                first_mixed_rows[0].1,
+                first_mixed_rows[0].3
+            ),
+            ("203.0.113.7", true, 3)
+        );
+        let second_mixed = list(
+            malformed_keys.clone(),
+            3,
+            false,
+            &first_mixed.next_page_token,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let second_mixed_rows = detailed(&second_mixed);
+        assert_eq!(second_mixed_rows.len(), 3);
+        assert_eq!(
+            second_mixed_rows
+                .iter()
+                .map(|(prefix, found, error, peers)| (
+                    prefix.as_str(),
+                    *found,
+                    error.as_ref().map(|(code, _)| code.as_str()),
+                    *peers
+                ))
+                .collect::<Vec<_>>(),
+            [
+                ("not-an-ip", false, Some("invalid_key"), 0),
+                ("203.0.113.8", false, None, 0),
+                ("203.0.113.7", false, Some("invalid_key"), 0),
+            ]
+        );
+        assert!(
+            second_mixed_rows[0]
+                .2
+                .as_ref()
+                .unwrap()
+                .1
+                .starts_with("keys[1]: invalid prefix address:")
+        );
+        assert!(
+            second_mixed_rows[2]
+                .2
+                .as_ref()
+                .unwrap()
+                .1
+                .starts_with("keys[3]: prefix_length must be 0..=32")
+        );
+        let third_mixed = list(
+            malformed_keys.clone(),
+            3,
+            false,
+            &second_mixed.next_page_token,
+        )
+        .await
+        .unwrap()
+        .into_inner();
+        let third_mixed_rows = detailed(&third_mixed);
+        assert_eq!(third_mixed_rows.len(), 1);
+        assert_eq!(
+            (
+                third_mixed_rows[0].0.as_str(),
+                third_mixed_rows[0].1,
+                third_mixed_rows[0].3
+            ),
+            ("not-an-ip", false, 0)
+        );
+        assert!(
+            third_mixed_rows[0]
+                .2
+                .as_ref()
+                .unwrap()
+                .1
+                .starts_with("keys[4]: invalid prefix address:")
+        );
+        let mut changed_malformed = malformed_keys.clone();
+        changed_malformed[1].prefix = "also-not-an-ip".into();
+        let binding_error = list(changed_malformed, 3, false, &first_mixed.next_page_token)
+            .await
+            .unwrap_err();
+        assert_eq!(binding_error.code(), tonic::Code::InvalidArgument);
+        svc.delete_path(Request::new(proto::DeletePathRequest {
+            prefix: "203.0.113.7".into(),
+            prefix_length: 32,
+            path_id: 1,
+            ..Default::default()
+        }))
+        .await
+        .unwrap();
+        let fenced = list(malformed_keys, 3, false, &first_mixed.next_page_token)
+            .await
+            .unwrap_err();
+        assert_eq!(fenced.code(), tonic::Code::Aborted);
 
         drop((svc, rib_tx, outbound, roster));
         manager_task.await.unwrap();
