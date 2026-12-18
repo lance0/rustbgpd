@@ -265,6 +265,45 @@ impl CredentialStore {
         self.active.load_full()
     }
 
+    /// Stage all configured files into a detached generation without publishing
+    /// it. Callers offloading blocking file reads onto `spawn_blocking` can
+    /// stage off-runtime and then call [`Self::publish_reload`] on the runtime
+    /// so dropping the async wait never publishes a generation without
+    /// settlement.
+    ///
+    /// # Errors
+    /// Returns a redacted error when any listener fails staging. The active
+    /// generation is left unchanged.
+    pub fn stage_reload(&self) -> Result<StagedCredentialReload, String> {
+        let base_sequence = self.load().sequence;
+        let generation = stage_generation(&self.sources, 0)?;
+        Ok(StagedCredentialReload {
+            base_sequence,
+            generation,
+        })
+    }
+
+    /// Atomically publish a generation produced by [`Self::stage_reload`],
+    /// assigning the next strictly increasing sequence under the reload lock.
+    ///
+    /// # Errors
+    /// Returns an error without modifying the active generation if another
+    /// reload published a newer generation after [`Self::stage_reload`] began.
+    pub fn publish_reload(&self, mut staged: StagedCredentialReload) -> Result<u64, String> {
+        let _guard = self
+            .reload_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let current_sequence = self.load().sequence;
+        if current_sequence != staged.base_sequence {
+            return Err("credential reload superseded by a newer generation".to_string());
+        }
+        let sequence = current_sequence.saturating_add(1);
+        staged.generation.sequence = sequence;
+        self.active.store(Arc::new(staged.generation));
+        Ok(sequence)
+    }
+
     /// Stage all configured files, then atomically publish one generation.
     ///
     /// Reloads are serialized: concurrent callers each publish a distinct,
@@ -284,6 +323,13 @@ impl CredentialStore {
         self.active.store(candidate);
         Ok(sequence)
     }
+}
+
+/// A validated credential generation staged from disk and ready for atomic
+/// publication via [`CredentialStore::publish_reload`].
+pub struct StagedCredentialReload {
+    base_sequence: u64,
+    generation: CredentialGeneration,
 }
 
 fn stage_generation(
@@ -2097,5 +2143,60 @@ mod tests {
                 assert!(outcome.client.is_ok(), "{algorithm:?}");
             }
         }
+    }
+
+    #[test]
+    fn publish_reload_refuses_a_stage_superseded_by_a_later_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let token = dir.path().join("token");
+        std::fs::write(&token, "gen-1").unwrap();
+        let store = CredentialStore::stage(vec![CredentialSource {
+            token_file: Some(token.clone()),
+            tls: None,
+        }])
+        .unwrap();
+        assert_eq!(store.load().sequence(), 1);
+
+        // Stage A while generation 1 is active.
+        std::fs::write(&token, "gen-a").unwrap();
+        let staged_a = store.stage_reload().unwrap();
+
+        // Reload B completes and publishes generation 2 before A publishes.
+        std::fs::write(&token, "gen-b").unwrap();
+        assert_eq!(store.reload().unwrap(), 2);
+        assert_eq!(store.load().sequence(), 2);
+        store
+            .load()
+            .listener(0)
+            .bearer
+            .as_ref()
+            .unwrap()
+            .authenticate_metadata(&metadata("gen-b"))
+            .unwrap();
+
+        // Publishing stale stage A must fail and leave B active.
+        let error = store
+            .publish_reload(staged_a)
+            .expect_err("stale staged reload must be rejected");
+        assert!(error.contains("superseded"), "{error}");
+        assert_eq!(store.load().sequence(), 2);
+        store
+            .load()
+            .listener(0)
+            .bearer
+            .as_ref()
+            .unwrap()
+            .authenticate_metadata(&metadata("gen-b"))
+            .unwrap();
+        assert!(
+            store
+                .load()
+                .listener(0)
+                .bearer
+                .as_ref()
+                .unwrap()
+                .authenticate_metadata(&metadata("gen-a"))
+                .is_err()
+        );
     }
 }
