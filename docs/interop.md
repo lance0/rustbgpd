@@ -319,6 +319,10 @@ need substantial wall-clock (M11 GR and M33 scale soak),
 additional fixtures (StayRTR / mock RTR v2 server), or
 broader platform-diversity validation beyond the protected hosted matrix.
 
+FastNetMon cut-over: FastNetMon Community ≥ 1.2.10 contains a native rustbgpd
+action; older FastNetMon releases use `rustbgpd-gobgp-bridge`. The M126 entry
+below is the 1.2.9 bridge receipt.
+
 | Peer | Version | Topology | Status | Notes | Known Quirks | NOTIFICATIONs Observed |
 |------|---------|----------|--------|-------|--------------|------------------------|
 | FRR (bgpd) | 10.7.1 | `tests/interop/m0-frr.clab.yml` | Tested (M0) | All 5 tests pass | Needs `no bgp ebgp-requires-policy` | Cease on `clear bgp *` |
