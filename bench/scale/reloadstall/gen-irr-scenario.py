@@ -41,8 +41,10 @@ prefixes of each changed member's list with fresh ones (content-real,
 output-neutral: announced and churn prefixes are never touched) and swaps the
 export marker community 65400:1000 -> 65400:2000, which forces the full
 re-advertisement the harness timestamps for completion. Marker admin 65400 is
-deliberately not the route-server ASN (65500): RS-administered standard
-communities are RFC 7947 control forms scrubbed from the wire toward members.
+independent of the route-server ASN: standard communities have a 16-bit
+administrator field and cannot carry a four-octet ASN, while RFC 7947/8195
+control forms use administrator 0 or the RS ASN in a large community, so
+65400 is not a control community.
 
 Bogon hygiene deliberately omits 172.16.0.0/12: the harness's churn blocks
 live at 172.16-23.x and must propagate for the inter-UPDATE gap baseline.
@@ -108,7 +110,12 @@ COMPETITOR_GENERATIONS = {
     },
 }
 CHURN_BLOCK = 16
-RS_ASN = 65500  # matches gen-bird/gen-obgpd; not in the stub ASN range
+# RFC 6996 private four-octet ASN, matching gen-scenario.py and the BIRD and
+# OpenBGPD matrix generators; disjoint from every 64512+i stub ASN at 1,000+ peers.
+RS_ASN = 4200000000
+# Harness marker, independent of RS_ASN: standard communities have a 16-bit
+# administrator field, so 4200000000 cannot be a marker admin; 65400 is
+# neither 0 nor RS_ASN, hence not an RFC 7947/8195 control community.
 MARKER_ADMIN = 65400
 MARKER = {"a": 1000, "b": 2000}  # must match src/main.rs COMMUNITY_GEN_A/B
 # Padding prefixes are /24s drawn from 30.0.0.0-99.255.255.0: disjoint from

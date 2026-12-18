@@ -73,6 +73,9 @@ def stub_asn(i: int) -> int:
 # semantics as gen-scenario.py historical mode: the reject prefix is out of
 # the announced 20.0.0.0-26.x base table, so the import change is
 # content-real but output-neutral.
+# Marker admin 65400 is independent of GLOBAL_ASN: standard communities have
+# a 16-bit administrator field, so a four-octet RS ASN cannot be one, and
+# 65400 is neither 0 nor the RS ASN (no RFC 7947 control form).
 GENERATIONS = [
     ("gen-a.conf", "192.0.2.0/24", "(65400, 1000)"),
     ("gen-b.conf", "198.51.100.0/24", "(65400, 2000)"),

@@ -787,7 +787,8 @@ run_cell() {
         recheck_cell_provenance "$cell" || return 1
         container="ixp-obgpd"
         docker rm -f "$container" >/dev/null 2>&1
-        docker run -d --name "$container" --network=host -v "$run":/etc/bgpd \
+        docker run -d --name "$container" --network=host \
+            --ulimit nofile=65536:65536 -v "$run":/etc/bgpd \
             "$image_id" >/dev/null || return 1
         reload_cmd="docker exec $container bgpctl reload"
         live="$run/gen.conf" a="$run/gen-a.conf" b="$run/gen-b.conf"
