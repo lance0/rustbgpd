@@ -1146,7 +1146,8 @@ enum LoopActionKind {
     Deny,
     SetLocalPref,
     SetMed,
-    SetNextHop,
+    SetNextHopSelf,
+    SetNextHopSpecific(std::net::IpAddr),
     Prepend,
     CommunityLit(bool, CommunityAttribute),
     Bind,
@@ -1173,8 +1174,14 @@ fn record_loop_mods(mods: &RouteModifications, out: &mut ExecutedLoopActions) {
     if mods.set_med.is_some() || mods.set_med_computed.is_some() {
         out.actions.insert(LoopActionKind::SetMed);
     }
-    if mods.set_next_hop.is_some() {
-        out.actions.insert(LoopActionKind::SetNextHop);
+    match mods.set_next_hop {
+        Some(crate::NextHopAction::Self_) => {
+            out.actions.insert(LoopActionKind::SetNextHopSelf);
+        }
+        Some(crate::NextHopAction::Specific(addr)) => {
+            out.actions.insert(LoopActionKind::SetNextHopSpecific(addr));
+        }
+        None => {}
     }
     if !mods.as_path_prepend.is_empty() {
         out.actions.insert(LoopActionKind::Prepend);
@@ -1278,6 +1285,11 @@ fn collect_executed_loop_actions<'a>(
     }
 }
 
+// Known harness limit: predicate-position `if apply imported-p { ... }` lowers
+// `imported-p` into a boolean `MatchExpr` without retaining the callee policy
+// name in IR, and loop-body `apply` lowers to unnamed `ForEachNode::body`
+// terms. Crediting `ast.decl.import` for those two forms would require
+// carrying callee provenance in production IR/lowering.
 fn credit_applied_callee_imports(ir_name: &str, decls: &FileDecls<'_>, seen: &mut Seen) {
     for segment in ir_name.split('/').skip(1) {
         let call = segment.split(':').next().unwrap_or(segment);
@@ -1300,7 +1312,14 @@ fn loop_action_executed(action: &ActionStmt, exec: &ExecutedLoopActions) -> bool
         ActionStmt::Reject(_) => has(LoopActionKind::Deny),
         ActionStmt::SetLocalPref(..) => has(LoopActionKind::SetLocalPref),
         ActionStmt::SetMed(..) => has(LoopActionKind::SetMed),
-        ActionStmt::SetNextHop(..) => has(LoopActionKind::SetNextHop),
+        ActionStmt::SetNextHop(NextHopArg::Self_(_), _) => has(LoopActionKind::SetNextHopSelf),
+        ActionStmt::SetNextHop(NextHopArg::Addr(addr, _), _) => {
+            has(LoopActionKind::SetNextHopSpecific(*addr))
+        }
+        ActionStmt::SetNextHop(NextHopArg::Param(_), _) => exec
+            .actions
+            .iter()
+            .any(|kind| matches!(kind, LoopActionKind::SetNextHopSpecific(_))),
         ActionStmt::Prepend { .. } => has(LoopActionKind::Prepend),
         ActionStmt::Community { add, kind, arg, .. } => match arg {
             CommunityArg::Lit(_) => match kind {
@@ -1953,6 +1972,11 @@ fn credit_prefix_set(
     }
 }
 
+// Known harness limit: `compile.rs::remap_asns` interns structurally identical
+// `AsnSet`s (such as `PRIVATE_AS` and equivalent explicit ranges) under one
+// `SetId` retaining only the first declaration name in `asn_set_names`.
+// Disambiguating identically-valued differently-named declarations would
+// require changing production set interning/IR tables.
 fn credit_asn_set(
     id: crate::ir::SetId,
     candidates: &[u32],
@@ -3217,5 +3241,42 @@ fn remove_in_set_credits_pattern_matched_against_staged_community_addition() {
         corpus.counts.get("ast.set.pattern.standard"),
         Some(&1),
         "remove-in-set probing staged addition 65000:1 must credit ast.set.pattern.standard"
+    );
+}
+
+#[test]
+fn loop_set_next_hop_self_does_not_credit_untaken_address_branch() {
+    let file = RpolFile::parse(
+        "policy p {
+            term t {
+                for c in route.communities {
+                    if c == 65000:1 { set next-hop self }
+                    if c == 65000:2 { set next-hop 192.0.2.1 }
+                }
+            }
+        }
+        test self_only {
+            route { prefix 192.0.2.0/24; communities [65000:1] }
+            expect p == accept
+        }",
+    )
+    .expect("parses");
+    let mut store = SetStore::new();
+    let mut lowerer = lower::Lowerer::from_tables(&file.file, file.tables());
+    let chain = lowerer.instantiate_member("p", &[], &mut store, &DatasetBindings::new());
+    let fixture = Fixture::build(&file.file.tests[0]);
+    let mut corpus = Corpus::default();
+    corpus.count(
+        &chain,
+        &[&file.file.policies[0]],
+        &file,
+        &fixture.context(),
+        None,
+    );
+    assert_eq!(corpus.counts.get("ast.action.set-next-hop-self"), Some(&1));
+    assert_eq!(
+        corpus.counts.get("ast.action.set-next-hop-address"),
+        None,
+        "executing `set next-hop self` in a loop must not credit an untaken `set next-hop <addr>` branch"
     );
 }
