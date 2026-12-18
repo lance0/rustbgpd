@@ -1,0 +1,52 @@
+name: EVPN harness build
+
+# Compile-only check for the Cargo targets the EVPN daemon harnesses build.
+# Path-filtered so docs-only and unrelated changes do not schedule a job.
+on:
+  pull_request:
+    paths:
+      - "bench/evpn-load/**"
+      - "bench/scale/evpn-qualification/**"
+      - "bench/scale/evpn-terminal-debt/**"
+      - "scripts/check_evpn_harness_builds.py"
+      - "crates/**"
+      - "src/**"
+      - "proto/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/evpn-harness-build.yml"
+  push:
+    branches: [main]
+    paths:
+      - "bench/evpn-load/**"
+      - "bench/scale/evpn-qualification/**"
+      - "bench/scale/evpn-terminal-debt/**"
+      - "scripts/check_evpn_harness_builds.py"
+      - "crates/**"
+      - "src/**"
+      - "proto/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/evpn-harness-build.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: EVPN harness targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # v1 (stable)
+        with:
+          toolchain: stable
+          components: rustfmt
+      - uses: ./.github/actions/install-protobuf
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Compile the derived EVPN harness sources
+        run: python3 -B scripts/check_evpn_harness_builds.py
