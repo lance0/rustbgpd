@@ -814,6 +814,9 @@ pub(in crate::manager) struct GroupRibOut {
     /// winner on every staging of the prefix. Always empty for plain
     /// groups.
     runner_up: PolicyRows<Prefix, RunnerUp>,
+    /// Number of lane entries with received communities. A cold controlled
+    /// move cannot rule out a tagged supplement without examining these.
+    lanes_with_communities: usize,
     /// Ranked alternatives for member-specific control-community selection and
     /// diagnostics. A marked diagnostic row can never occupy an advertised slot.
     rs_fallback: PolicyRows<Prefix, RsFallback>,
@@ -1075,6 +1078,7 @@ impl GroupRibOut {
             otc_blocked: OtcBlocked::Ordinary(FastMap::default()),
             vpn_member_counts: AddrMap::default(),
             runner_up: PolicyRows::default(),
+            lanes_with_communities: 0,
             rs_fallback: PolicyRows::default(),
             rs_members: AddrMap::default(),
             rs_tagged: PolicyRows::default(),
@@ -1360,13 +1364,16 @@ impl GroupRibOut {
         let outgoing = match entry {
             Some(entry) => {
                 self.lane_counts.entry(entry.winner_source).or_default()[slot] += 1;
+                self.lanes_with_communities += usize::from(entry.source_attrs.is_some());
                 self.runner_up.insert(prefix, entry)
             }
             None => self.runner_up.remove(&prefix),
         };
-        if let Some(old) = outgoing
-            && let Some(counts) = self.lane_counts.get_mut(&old.winner_source)
-        {
+        if let Some(old) = outgoing {
+            self.lanes_with_communities -= usize::from(old.source_attrs.is_some());
+            let Some(counts) = self.lane_counts.get_mut(&old.winner_source) else {
+                return;
+            };
             counts[slot] = counts[slot].saturating_sub(1);
             if counts.iter().all(|&n| n == 0) {
                 self.lane_counts.remove(&old.winner_source);
@@ -1799,6 +1806,26 @@ impl GroupRibOut {
             && self.rs_index_proof != Some(RsIndexProof::Founder)
         {
             self.clear_rs_index(checkpoint);
+        }
+    }
+
+    /// The control index is a superset of suppression targets for both
+    /// winners and source-specific runners-up. No index is not evidence
+    /// of an empty set (e.g. an occupied transparent-only destination).
+    pub(in crate::manager) fn may_need_rs_fallback(&self, (rs, member): (u32, u32)) -> bool {
+        (self.rs_members.is_empty() && self.rs_index_proof.is_none())
+            || !self.rs_all.is_empty()
+            || self.rs_named.contains_key(&rs)
+            || self.rs_named.contains_key(&member)
+    }
+
+    /// Build the first controlled join's index before testing any mover.
+    /// The authoritative fence excludes writes through the last reservation.
+    pub(in crate::manager) fn index_batched_destination(&mut self, checkpoint: &mut impl FnMut()) {
+        if self.members.is_empty() && self.rs_index_proof.is_none() {
+            self.begin_prestaged_rs_index(checkpoint);
+            self.index_prestaged_rs_slots(0..self.table.unicast_slot_count(), checkpoint);
+            self.seal_prestaged_rs_index(&[], checkpoint);
         }
     }
 
