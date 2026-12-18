@@ -131,6 +131,9 @@ owo-colors = { version = "4", features = ["supports-colors"] }
 criterion = { version = "0.8", features = ["html_reports"] }
 proptest = "1"
 smallvec = "1"
+# `.rpol` skips (whitespace/comments) loop in logos rather than recursing per
+# match, so a long comment run cannot exhaust a debug thread stack.
+logos = { version = "0.16", features = ["state_machine_codegen"] }
 rustc-hash = "2"
 # Single-hash shard tables for the RIB's `ShardedMap`; already in the
 # lockfile through `lru`, so this adds no crate.

@@ -22,9 +22,7 @@ test-support = []
 arc-swap.workspace = true
 # `.rpol` frontend: lexer + diagnostics (logos: MIT OR Apache-2.0; ariadne: MIT).
 ariadne = "0.6"
-# `.rpol` skips (whitespace/comments) loop in logos rather than recursing per
-# match, so a long comment run cannot exhaust a debug thread stack.
-logos = { version = "0.16", features = ["state_machine_codegen"] }
+logos.workspace = true
 regex = "1"
 rustc-hash.workspace = true
 rustbgpd-wire.workspace = true

@@ -5,4 +5,4 @@
   thread could abort on a policy file or API-submitted policy source with a
   few thousand consecutive comment lines; the lexer now iterates over skipped
   whitespace and comments instead of recursing once per match. Release builds
-  were unaffected.
+  were unaffected at tested sizes.
