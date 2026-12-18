@@ -2940,6 +2940,45 @@ fn policy_otc_warnings_are_bounded_per_connection() {
 }
 
 #[test]
+fn next_hop_ownership_counter_counts_each_rejected_prefix_in_one_update() {
+    let mut fixture = PeerWarningFixture::new();
+    let attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+    ];
+    let mut reach =
+        empty_nonunicast_reach(Afi::Ipv6, Safi::Unicast, "2001:db8::9".parse().unwrap());
+    for index in 1..=3 {
+        reach.announced.push(NlriEntry {
+            path_id: 0,
+            prefix: Prefix::V6(Ipv6Prefix::new(
+                format!("2001:db8:{index}::").parse().unwrap(),
+                64,
+            )),
+        });
+    }
+    let update = nonunicast_update(attrs, reach, None, false);
+    let events = fixture.receive(&update);
+    assert_eq!(
+        peer_warning_count(&events, PeerWarningCase::NextHopOwnership),
+        1
+    );
+    let samples = counter_samples(
+        &fixture.session.metrics,
+        "bgp_next_hop_ownership_blocked_total",
+    );
+    assert!(
+        samples.iter().any(|(labels, count)| {
+            labels.get("reason").map(String::as_str) == Some("foreign_next_hop")
+                && (*count - 3.0).abs() < f64::EPSILON
+        }),
+        "one UPDATE with three rejected prefixes must count three routes: {samples:?}"
+    );
+}
+
+#[test]
 fn next_hop_ownership_reasons_keep_independent_schedules() {
     let mut fixture = PeerWarningFixture::new();
     let foreign = peer_warning_update(Some(PeerWarningCase::NextHopOwnership));
