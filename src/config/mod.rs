@@ -2617,28 +2617,11 @@ pub enum ConfigFieldImpact {
 ///   `RestartRequired`. Only the SIGHUP coordinator can prove that a complete
 ///   candidate is a supported ordered generation shape and apply it
 ///   across the listener plus every affected managed session.
-const SESSION_REESTABLISH_FIELDS: &[&str] = &[
-    "route_reflector_client",
-    "orr_vantage",
-    "route_server_client",
-    "send_non_transitive_extended_communities",
-    "per_client_best",
-    "next_hop_ownership",
-    "interpret_rfc1997",
-    "accept_origin_validation_state",
-    "rs_control_communities",
-    "slow_peer_threshold_pct",
-    "slow_peer_duration",
-    "slow_peer_isolation",
-];
-
+#[expect(
+    clippy::too_many_lines,
+    reason = "flat reload-matrix field-to-impact mapping"
+)]
 fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)> {
-    if SESSION_REESTABLISH_FIELDS.contains(&field) {
-        return Some((
-            ConfigFieldImpact::SessionReset,
-            "session reset: session re-establish",
-        ));
-    }
     Some(match field {
         "description"
         | "max_prefixes"
@@ -2717,6 +2700,21 @@ fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)>
         "md5_password" | "ttl_security" | "ttl_security_hops" | "send_hold_time" => (
             ConfigFieldImpact::SessionReset,
             "session reset: TCP re-establish",
+        ),
+        "route_reflector_client"
+        | "orr_vantage"
+        | "route_server_client"
+        | "send_non_transitive_extended_communities"
+        | "per_client_best"
+        | "next_hop_ownership"
+        | "interpret_rfc1997"
+        | "accept_origin_validation_state"
+        | "rs_control_communities"
+        | "slow_peer_threshold_pct"
+        | "slow_peer_duration"
+        | "slow_peer_isolation" => (
+            ConfigFieldImpact::SessionReset,
+            "session reset: session re-establish",
         ),
         "bfd" => (
             ConfigFieldImpact::HotApplied,

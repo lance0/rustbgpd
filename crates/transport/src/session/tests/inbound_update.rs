@@ -1,4 +1,5 @@
 use super::*;
+use crate::session::inbound::is_origin_validation_state;
 use rustbgpd_wire::ExtendedCommunity;
 
 fn wire_history_actor() -> (
@@ -1114,10 +1115,6 @@ async fn external_neighbor_rr_attributes_are_discarded_and_counted() {
         counter_samples(&session.metrics, "bgp_update_malformed_causes_total").is_empty(),
         "a well-formed attribute is not a malformed-UPDATE cause"
     );
-}
-
-fn is_origin_validation_state(community: ExtendedCommunity) -> bool {
-    community.as_u64() >> 48 == 0x4300
 }
 
 fn has_origin_validation_state(attr: &PathAttribute) -> bool {

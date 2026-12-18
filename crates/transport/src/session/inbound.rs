@@ -685,7 +685,7 @@ fn external_neighbor_discard(is_ebgp: bool, type_code: u8) -> bool {
     is_ebgp && matches!(type_code, ORIGINATOR_ID | CLUSTER_LIST)
 }
 
-fn is_origin_validation_state(community: rustbgpd_wire::ExtendedCommunity) -> bool {
+pub(super) fn is_origin_validation_state(community: rustbgpd_wire::ExtendedCommunity) -> bool {
     community.as_u64() >> 48 == 0x4300
 }
 

@@ -2089,15 +2089,15 @@ or finite.
   EBGP sessions across administrative boundaries." rpol can still add
   `OV_*`.
 - **Ingress:** an external (eBGP) session removes every RFC 8097 Origin
-  Validation State Extended Community from received routes before import
-  policy and before the route enters the RIB or an iBGP export, matching the
-  §3 receiver procedure. Unrelated extended communities in the same attribute
-  remain; the Partial-flavored attribute gets the same treatment, and an
-  attribute emptied by the filter is omitted.
+  Validation State Extended Community (type `0x43`, subtype `0x00`) from
+  received routes before import policy and before the route enters the RIB or
+  an iBGP export, as required by RFC 8097 §2. Other extended communities in
+  the same attribute remain; the Partial-flavored attribute gets the same
+  treatment, and an attribute emptied by the filter is omitted.
   `accept_origin_validation_state = true` on the neighbor or peer-group keeps
-  the community from a validated eBGP peer. iBGP peers keep it regardless of
-  the knob, and route-server clients preserve it transparently for their
-  members (RFC 7947 §2.2.4).
+  the community when the external peer is an adjacent AS under common
+  administration. iBGP peers keep it regardless of the knob, and route-server
+  clients preserve it transparently for their members (RFC 7947 §2.2.4).
 - See ADR-0034.
 
 ---

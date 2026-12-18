@@ -1116,7 +1116,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `per_client_best`      | bool     | no       | false   | RFC 7947 §2.3.2 per-client best-path for route-server clients: advertise the best candidate allowed by export policy and the OTC egress rule of the local `role`. Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its complete wire next-hop identity is the advertising session's own address; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). Inherits from the peer-group; set explicitly to override either default (see below) |
-| `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; transit extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
+| `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; other extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
 | `rs_control_communities` | bool   | no       | (derived) | Interpret RFC 7947 §2.3.2 / RFC 8195 route-server control communities set by this member: per-target announce suppression, announce-only overrides, and prepend toward a target, keyed on the *target* peer's ASN. Acted-on control communities are scrubbed from this session's outbound announcements. Default: `true` when `route_server_client = true`, `false` otherwise. Inherits from the peer-group; set explicitly to override either default (see below) |
 | `role`                 | string   | no       | --      | Local BGP Role for RFC 9234 route-leak protection: `"provider"`, `"route_server"`, `"route_server_client"`, `"customer"`, or `"peer"` (eBGP only; `"rs"` and `"rs-client"` are accepted aliases) |
 | `strict_role`          | bool     | no       | false   | Require the peer to advertise a compatible BGP Role capability; only valid when `role` is set |
@@ -3243,21 +3243,18 @@ negotiated capability outranks the fallback (this is not an error).
 #### RFC 8097 Origin Validation State communities (`accept_origin_validation_state`)
 
 RFC 8097 defines the non-transitive Origin Validation State Extended
-Communities, values `0x4300`, `0x4301`, and `0x4302` (valid, not found,
-invalid). The standard ingress procedure (§3) is for an eBGP speaker to
-accept the state from the validated prefix origin and for a receiving eBGP
-speaker to remove the state from routes it did not validate itself; the
-community is never forwarded to another AS. rustbgpd therefore drops
-Origin Validation State Extended Communities from every route received from
-an external (eBGP) peer before import policy runs and before the route enters
-the RIB or an iBGP export: policy and Adj-RIB-In never observe a foreign
-state, and unrelated extended communities in the same attribute are kept.
+Community as type `0x43`, subtype `0x00`, with the state in the last octet:
+`0` valid, `1` not found, or `2` invalid. RFC 8097 §2 requires an eBGP speaker
+to remove the community from routes it did not validate itself. rustbgpd
+therefore drops Origin Validation State Extended Communities from every route
+received from an external (eBGP) peer before import policy runs and before the
+route enters the RIB or an iBGP export: policy and Adj-RIB-In never observe a
+foreign state, and other extended communities in the same attribute are kept.
 
-Set `accept_origin_validation_state = true` to retain the community from a
-validated eBGP peer (for example, a route server or a validating speaker
-acting as a transit relay where the operator wants policy to inspect the
-state). It is accepted on any neighbor or peer-group and inherits like other
-posture knobs. iBGP peers always keep the community (RFC 8097 §3 does not ask
+Set `accept_origin_validation_state = true` when the external peer is an
+adjacent AS under common administration whose validation state policy should
+inspect. It is accepted on any neighbor or peer-group and inherits like other
+posture knobs. iBGP peers always keep the community (RFC 8097 §2 does not ask
 an iBGP speaker to strip it), and route-server clients keep it transparently
 regardless of the setting so members can evaluate it themselves. The same
 treatment applies to the Partial-flavored Extended Communities attribute; when
