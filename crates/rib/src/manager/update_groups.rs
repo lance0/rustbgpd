@@ -692,6 +692,99 @@ impl RsTargets {
     }
 }
 
+/// Only for a sealed single-best commit. Both group tables stay frozen
+/// until the last mover (or a departure cut). Keep at most one entry per
+/// moving peer and target, never one per route or per possible ASN.
+#[derive(Default)]
+pub(in crate::manager) struct CleanRsCounts(FastMap<u32, ServerCounts>);
+
+#[derive(Default)]
+struct ServerCounts {
+    generic: Option<[i64; 2]>,
+    named: FastMap<u32, [i64; 2]>,
+    sources: AddrMap<PeerId, (u32, [i64; 2])>,
+}
+
+impl CleanRsCounts {
+    pub(in crate::manager) fn include(
+        &mut self,
+        group: &GroupRibOut,
+        peer: PeerId,
+        (rs, target): (u32, u32),
+    ) {
+        // A cold destination may still need its first member to build the
+        // index. Only a complete index can rule out a shared posting.
+        if (!group.rs_members.is_empty() || group.rs_index_proof.is_some())
+            && group.rs_all.is_empty()
+            && !group.rs_named.contains_key(&rs)
+        {
+            return;
+        }
+        let server = self.0.entry(rs).or_default();
+        server.named.entry(target).or_default();
+        server.sources.insert(peer, (target, [0; 2]));
+    }
+}
+
+impl ServerCounts {
+    /// Resolve the union of RS:0:0 and 0:RS postings once for this RS ASN.
+    /// The index is a superset, so use the actual source verdict even for
+    /// a posting that names a different server. The raw count already
+    /// excludes the source peer, not every peer sharing its ASN.
+    fn fold(&mut self, group: &GroupRibOut, rs: u32, checkpoint: &mut impl FnMut()) -> [i64; 2] {
+        use super::distribution::rs_control::RsControlVerdicts;
+
+        debug_assert!(!group.per_client_best);
+        let mut generic = [0; 2];
+        let by_rs = group.rs_named.get(&rs);
+        let extra = by_rs.into_iter().flat_map(PolicyRows::keys);
+        for (key, duplicate_possible) in group
+            .rs_all
+            .keys()
+            .map(|k| (k, false))
+            .chain(extra.map(|k| (k, true)))
+        {
+            checkpoint();
+            #[cfg(test)]
+            super::slice_timing::record_work("rs_member_install", 1);
+            if duplicate_possible && group.rs_all.contains_key(key) {
+                continue;
+            }
+            checkpoint();
+            #[cfg(test)]
+            super::slice_timing::record_work("rs_member_install", 1);
+            let route = group.table.get(&key.0, key.1).expect("indexed winner");
+            if super::distribution::otc_egress_blocked(route, group.local_role) {
+                continue;
+            }
+            let slot = GroupRibOut::count_slot(&key.0);
+            let (standard, large) = if group.source_control_passthrough {
+                (route.communities(), route.large_communities())
+            } else {
+                source_control_input(group.source_attrs.get(key))
+            };
+            let verdicts = RsControlVerdicts::new(standard, large, rs);
+            let suppressed = verdicts.generic().0;
+            generic[slot] -= i64::from(suppressed);
+            let source = self.sources.get_mut(&route.peer);
+            let mut own = suppressed;
+            for (asn, (deny, _)) in verdicts.named() {
+                if let Some(delta) = self.named.get_mut(&asn) {
+                    delta[slot] += i64::from(suppressed) - i64::from(deny);
+                }
+                if source.as_ref().is_some_and(|(target, _)| *target == asn) {
+                    own = deny;
+                }
+            }
+            if let Some((_, correction)) = source {
+                correction[slot] += i64::from(own);
+            }
+        }
+        self.generic = Some(generic);
+        generic
+    }
+}
+
 /// Proof available before the first controlled member takes the index.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum RsIndexProof {
@@ -1676,10 +1769,11 @@ impl GroupRibOut {
     /// first one indexes the table (O(table), riding the join's replay);
     /// every one then resolves only the keys whose control communities can
     /// name it ([`Self::rs_named`], [`Self::rs_all`]).
-    pub(in crate::manager) fn add_rs_member(
+    fn add_rs_member(
         &mut self,
         member: PeerId,
         rs_control: (u32, u32),
+        counts: Option<&mut CleanRsCounts>,
         checkpoint: &mut impl FnMut(),
     ) {
         // A paced founder already indexed and counted each published prefix.
@@ -1711,6 +1805,21 @@ impl GroupRibOut {
             }
         }
         self.rs_members.insert(member, rs_control);
+        let adjust = self.rs_install_adjustment(member, rs_control, counts, checkpoint);
+        if adjust == [0; 2] {
+            self.rs_count_adjust.remove(&member);
+        } else {
+            self.rs_count_adjust.insert(member, adjust);
+        }
+    }
+
+    fn rs_install_adjustment(
+        &self,
+        member: PeerId,
+        rs_control: (u32, u32),
+        counts: Option<&mut CleanRsCounts>,
+        checkpoint: &mut impl FnMut(),
+    ) -> [i64; 2] {
         // The keys that can name this member, each once: announce-to-none
         // keys, then keys naming its ASN, then keys naming the route
         // server's ASN (`0:RS`).
@@ -1722,6 +1831,32 @@ impl GroupRibOut {
         } else {
             self.rs_named.get(&rs_asn).unwrap_or(&empty)
         };
+        if let Some(server) = counts.and_then(|counts| counts.0.get_mut(&rs_asn))
+            && server.sources.len() > 1
+            && (!self.rs_all.is_empty() || self.rs_named.contains_key(&rs_asn))
+        {
+            let generic = server
+                .generic
+                .unwrap_or_else(|| server.fold(self, rs_asn, checkpoint));
+            let mut adjust = std::array::from_fn(|i| {
+                generic[i] + server.named[&member_asn][i] + server.sources[&member].1[i]
+            });
+            if member_asn != rs_asn {
+                for key in by_member.keys() {
+                    checkpoint();
+                    #[cfg(test)]
+                    super::slice_timing::record_work("rs_member_install", 1);
+                    if !self.rs_all.contains_key(key) && !by_rs.contains_key(key) {
+                        checkpoint();
+                        #[cfg(test)]
+                        super::slice_timing::record_work("rs_member_install", 1);
+                        adjust[Self::count_slot(&key.0)] +=
+                            self.rs_slot_adjust(member, rs_control, *key);
+                    }
+                }
+            }
+            return adjust;
+        }
         // One checkpoint per visited key, the duplicates included.
         let mut keys: Vec<(Prefix, u32)> =
             Vec::with_capacity(self.rs_all.len() + by_member.len() + by_rs.len());
@@ -1751,11 +1886,7 @@ impl GroupRibOut {
             checkpoint();
             adjust[Self::count_slot(&key.0)] += self.rs_slot_adjust(member, rs_control, key);
         }
-        if adjust == [0; 2] {
-            self.rs_count_adjust.remove(&member);
-        } else {
-            self.rs_count_adjust.insert(member, adjust);
-        }
+        adjust
     }
 
     /// The keys [`Self::add_rs_member`] would visit for `member`, duplicates

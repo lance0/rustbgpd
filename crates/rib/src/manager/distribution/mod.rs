@@ -1590,6 +1590,7 @@ enum CleanPolicyTransitionPhase {
         prepared: Vec<PreparedCleanPolicyTransitionPeer>,
         full_probe_count: usize,
         cursor: usize,
+        counts: super::update_groups::CleanRsCounts,
         /// One encode-once cell for the whole fanout: every member envelope
         /// across every batch carries this same cell so the first consuming
         /// session task encodes the shared inventory and the rest reuse the
@@ -4121,6 +4122,7 @@ impl RibManager {
                 prepared,
                 full_probe_count,
             } => {
+                let mut counts = super::update_groups::CleanRsCounts::default();
                 let refusal = prepared.iter().inspect(|_| checkpoint()).find_map(|member| {
                     if manager.outbound_session_ids.get(&member.peer).copied() != Some(member.session_id)
                         || manager.live_sessions.get(&member.peer).and_then(|sessions| sessions.last())
@@ -4150,6 +4152,9 @@ impl RibManager {
                     }) {
                         return Some(PacedFallbackCause::SourceChanged);
                     }
+                    if let Some(control) = manager.rs_control_context(member.peer) {
+                        counts.include(&manager.group_ribs[&destination], member.peer, control);
+                    }
                     let envelopes_complete = member.rules.as_deref().is_none_or(|rules| {
                         let variant = &inventory.variants.variants[rules.member.variant];
                         variant.announce.is_empty() == rules.variant_permit.is_none()
@@ -4173,6 +4178,7 @@ impl RibManager {
                     prepared,
                     full_probe_count,
                     cursor: 0,
+                    counts,
                     shared_encode: Arc::new(crate::update::SharedGroupEncode::default()),
                 });
                 CleanPolicyTransitionAdvance::Continue(pending)
@@ -4184,6 +4190,7 @@ impl RibManager {
                 mut prepared,
                 full_probe_count,
                 cursor,
+                mut counts,
                 shared_encode,
             } => {
                 // Validation happened once, in `Validate`; between these
@@ -4209,8 +4216,8 @@ impl RibManager {
                 let page_source = prepared.len() == manager.group_ribs[&source].members.len();
                 while !prepared.is_empty() {
                     checkpoint();
-                    // Whole members, each charged the keys its rs-control
-                    // install visits, until one route slice of that work or
+                    // Keep charging each member its standalone posting count
+                    // even when global verdicts are shared. Stop at a slice or
                     // COMMIT_MEMBERS_PER_POLL members, so one stride stays
                     // bounded when every member installs a large control
                     // index. A member with no install work costs nothing.
@@ -4234,6 +4241,7 @@ impl RibManager {
                             destination,
                             page_source,
                             pending.source_batch,
+                            Some(&mut counts),
                         );
                         manager.record_session_export_policy(
                             member.peer,
@@ -4306,6 +4314,7 @@ impl RibManager {
                         prepared,
                         full_probe_count,
                         cursor: cursor + flushed,
+                        counts,
                         shared_encode,
                     });
                     return CleanPolicyTransitionAdvance::Continue(pending);
@@ -10026,6 +10035,7 @@ impl RibManager {
                 destination,
                 page_source,
                 source_batch,
+                None,
             );
             receipt.membership_moves += 1;
             if lagging.contains(&peer) {

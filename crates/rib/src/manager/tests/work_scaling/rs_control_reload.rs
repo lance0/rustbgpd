@@ -23,6 +23,8 @@ pub(super) enum Tags {
     One,
     /// `percent` of the rows, cycling through the control forms.
     Share(usize),
+    /// Fixed global and named postings, independent of the cohort size.
+    Global,
     /// Every row its own control set, naming an ASN no member has.
     Distinct,
     /// Every row prepended once to everyone and three times to member 0,
@@ -48,6 +50,12 @@ pub(super) fn control(tags: Tags, row: usize) -> (Vec<u32>, Vec<LargeCommunity>)
     let target = 65_100 + u32::try_from(row % NAMED).unwrap();
     match tags {
         Tags::One if row == 0 => (vec![], vec![large(0, 65_100)]),
+        Tags::Global => match row % 200 {
+            0..=3 => (vec![], vec![large(0, 0), large(1, target)]),
+            4..=6 => (vec![RS_AS, (RS_AS << 16) | target], vec![]),
+            7..=139 => (vec![target], vec![]),
+            _ => (vec![], vec![]),
+        },
         Tags::Share(percent) if row % 100 < percent => match row % 6 {
             0 => (vec![target], vec![]),
             1 => (vec![], vec![large(0, target)]),
@@ -368,6 +376,11 @@ fn reload_cohort(
     let destination = &manager.group_ribs[&manager.grouped_member_of(member(0)).unwrap()];
     for (index, routes) in wire.iter().enumerate() {
         assert_eq!(
+            manager.grouped_advertised_unicast_lens(member(index)),
+            Some([expected[index], 0]),
+            "advertised count, size {size} {tags:?} member {index}"
+        );
+        assert_eq!(
             routes.len(),
             expected[index],
             "size {size} {tags:?} member {index}"
@@ -389,6 +402,18 @@ fn reload_cohort(
         }
     }
     reload
+}
+
+#[test]
+fn clean_reload_shares_global_count_work_across_members() {
+    let work = [8, 16, 32].map(|size| {
+        let reload = paged_reload(size, 4_000, Tags::Global);
+        assert_eq!(reload.clean, Some(ExportPolicyCohortOutcome::Committed));
+        reload.install
+    });
+    eprintln!("global and named posting visits + resolutions, K=8/16/32: {work:?}");
+    assert!(work[0] > 0);
+    assert_eq!(work, [work[0]; 3], "only unnamed clients were added");
 }
 
 fn summary(reload: &Reload) -> String {

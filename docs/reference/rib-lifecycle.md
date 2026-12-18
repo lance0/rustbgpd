@@ -1007,6 +1007,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   - Session changes, refreshes, End-of-RIB, policy and prefix-limit
     commands, timers and resync work still wait for the commit or the
     fallback, with everything queued behind them.
+  - During a clean move, route-server clients with the same server ASN
+    share the advertised-count calculation for routes marked `0:RS` or
+    `RS:0:0`. The RIB still accounts for target-specific exceptions and
+    excludes each client's own routes. It discards the calculation at the
+    end of the move, including when a departure interrupts the commit.
   - The lane stays closed while a conditional advertisement is defined,
     FlowSpec validation is enabled, a selection deferral may hold a family,
     or a member of either group is dirty, has a refused exact export or has

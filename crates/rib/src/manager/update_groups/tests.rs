@@ -5425,6 +5425,77 @@ fn join_view_and_count_synthesis_track_deltas() {
 }
 
 #[test]
+fn shared_count_matches_individual_slots_for_sources_and_overlapping_controls() {
+    const RS: u32 = 65_000;
+    const TARGET: u32 = 65_101;
+    let peers = [
+        (MEMBER, (RS, TARGET)),
+        (OTHER1, (RS, TARGET)),
+        (OTHER2, (RS, RS)),
+        (OTHER3, (70_000, TARGET)),
+        (peer_v4(Ipv4Addr::new(10, 9, 0, 5)), (70_000, 70_001)),
+    ];
+    for strip in [false, true] {
+        let mut group = plain_group_with_chain(strip.then(|| strip_communities_chain(vec![RS])));
+        let mut counts = CleanRsCounts::default();
+        for (peer, control) in peers {
+            counts.include(&group, peer, control);
+        }
+        for (i, (source, standard, large)) in [
+            (MEMBER, vec![RS], vec![]),
+            (OTHER1, vec![RS, (RS << 16) | TARGET], vec![(RS, 0, 0)]),
+            (OTHER2, vec![TARGET], vec![(RS, 0, 0), (RS, 1, TARGET)]),
+            (OTHER3, vec![], vec![(70_000, 0, 0), (70_000, 1, TARGET)]),
+            (MEMBER, vec![TARGET], vec![]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = prefix(u8::try_from(i).unwrap());
+            let mut delta = announce_delta(p, source, None);
+            let staged = &mut delta.new.as_mut().unwrap().0;
+            AttrSet::edit(&mut staged.attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(standard));
+                attrs.push(PathAttribute::LargeCommunities(
+                    large
+                        .into_iter()
+                        .map(|(global_admin, local_data1, local_data2)| LargeCommunity {
+                            global_admin,
+                            local_data1,
+                            local_data2,
+                        })
+                        .collect(),
+                ));
+            });
+            delta.source_attrs = capture_source_attrs(staged);
+            if strip {
+                AttrSet::edit(&mut staged.attributes, |attrs| {
+                    attrs.retain(|a| !matches!(a, PathAttribute::Communities(_)));
+                });
+            }
+            group.apply_delta(&delta);
+        }
+        for (peer, control) in peers {
+            group.add_rs_member(peer, control, Some(&mut counts), &mut || {});
+            let expected: i64 = group
+                .table
+                .iter()
+                .map(|row| group.rs_slot_adjust(peer, control, (row.prefix, row.path_id)))
+                .sum();
+            assert_eq!(
+                group
+                    .rs_count_adjust
+                    .get(&peer)
+                    .copied()
+                    .unwrap_or_default(),
+                [expected, 0],
+                "source {peer:?}, control {control:?}, strip {strip}"
+            );
+        }
+    }
+}
+
+#[test]
 fn source_control_passthrough_keeps_dense_residue_empty() {
     const CONTROL: u32 = 65_001 << 16 | 7;
     let p = prefix(1);
