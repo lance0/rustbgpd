@@ -81,10 +81,11 @@ impl RibManager {
         target: &mut super::ExportTarget<'_>,
         labeled_announce: &mut Vec<LabeledRibRoute>,
         labeled_withdraw: &mut Vec<LabeledRibRouteKey>,
-        partition: Option<&mut super::ExportIntern>,
+        mut partition: Option<&mut super::ExportIntern>,
         checkpoint: &mut impl FnMut(),
     ) {
-        let mut export = TypedExport::new(partition, keys.len());
+        let mut export = None;
+        let mut start_export = || TypedExport::new(partition.take(), keys.len());
         let checkpoint = std::cell::RefCell::new(checkpoint);
         let &crate::manager::VpnLabeledStagingContext {
             loc_rib,
@@ -291,7 +292,7 @@ impl RibManager {
                     modified.is_llgr_stale |= candidate.attributes.summary().llgr_stale;
                     if !result.modifications.is_empty() {
                         checkpoint.borrow_mut()();
-                        let nh = export.apply(
+                        let nh = export.get_or_insert_with(&mut start_export).apply(
                             &mut modified.attributes,
                             &result.modifications,
                             &mut || checkpoint.borrow_mut()(),
@@ -634,9 +635,11 @@ impl RibManager {
             modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
             if !result.modifications.is_empty() {
                 checkpoint.borrow_mut()();
-                let nh = export.apply(&mut modified.attributes, &result.modifications, &mut || {
-                    checkpoint.borrow_mut()();
-                });
+                let nh = export.get_or_insert_with(&mut start_export).apply(
+                    &mut modified.attributes,
+                    &result.modifications,
+                    &mut || checkpoint.borrow_mut()(),
+                );
                 // Evaluation applies no next-hop action to a labeled or VPN
                 // route: its labels are bound at the received next hop
                 // (RFC 8277 §3.2.2), which is therefore kept.
@@ -711,7 +714,9 @@ impl RibManager {
                 }
             }
         }
-        export.retire(checkpoint.into_inner());
+        if let Some(export) = export {
+            export.retire(checkpoint.into_inner());
+        }
     }
 
     /// Recompute Loc-RIB best path and distribute changes for

@@ -1528,6 +1528,7 @@ const EXPORT_COMMUNITY_B: u32 = (65400 << 16) + 2000;
 fn typed_export_receivers(
     family: &[(Afi, Safi)],
     receivers: u8,
+    modify: bool,
 ) -> (RibManager, Vec<mpsc::Receiver<OutboundRouteUpdate>>) {
     let mut manager = RibManager::new(
         mpsc::channel(8).1,
@@ -1563,7 +1564,13 @@ fn typed_export_receivers(
             remote_asns: vec![*peer_asn],
             peer_groups: Vec::new(),
         });
-        *export_policy = Some(add_community_chain(vec![term]));
+        if modify {
+            *export_policy = Some(add_community_chain(vec![term]));
+        } else if i % 2 == 0 {
+            // Cover a matching permit with no edits as well as no policy.
+            term.modifications = rustbgpd_policy::RouteModifications::default();
+            *export_policy = Some(add_community_chain(vec![term]));
+        }
         family.clone_into(sendable_families);
         manager.handle_update(up);
         while rx.try_recv().is_ok() {}
@@ -1578,9 +1585,27 @@ macro_rules! typed_export_test {
         fn $test() {
             let mut counts = Vec::new();
             for k in [8, 32] {
-                let (mut manager, mut receivers) = typed_export_receivers(&$families(), k);
                 let source = Ipv4Addr::new(10, 0, 0, 1);
                 let peer = peer_v4(source);
+                let work = || {
+                    let counts = crate::manager::slice_timing::group_work();
+                    ["typed_export_starts", "export_intern_lookups"]
+                        .map(|name| counts.get(name).copied().unwrap_or_default())
+                };
+                {
+                    let (mut manager, mut receivers) =
+                        typed_export_receivers(&$families(), k, false);
+                    let before = work();
+                    manager.$receive(peer, vec![$make(source, 1), $make(source, 2)], vec![]);
+                    for rx in &mut receivers {
+                        let update = rx.try_recv().unwrap();
+                        assert_eq!(update.$ann.len(), 2);
+                        assert!(update.$ann.iter().all(|row| row.communities().is_empty()));
+                    }
+                    assert_eq!(work(), before, "plain sends must bypass sharing");
+                }
+                let (mut manager, mut receivers) = typed_export_receivers(&$families(), k, true);
+                let before = work();
                 let mut live = HashMap::new();
                 for i in [1, 2] {
                     let route = $make(source, i);
@@ -1606,6 +1631,8 @@ macro_rules! typed_export_test {
                         );
                     }
                 }
+                let after = work();
+                assert!(after[0] > before[0] && after[1] > before[1]);
                 counts.push(live.len());
                 assert!(live.values().all(|set| set.upgrade().is_some()));
                 for i in [1, 2] {

@@ -65,7 +65,8 @@ impl RibManager {
         partition: &mut super::ExportIntern,
         checkpoint: &mut impl FnMut(),
     ) {
-        let mut export = TypedExport::new(Some(partition), keys.len());
+        let mut export = None;
+        let mut partition = Some(partition);
         let needs_as_path_string = export_pol.is_some_and(PolicyChain::requires_as_path_string);
         let family = crate::route::RtcRibRouteKey::afi_safi();
         let family_sendable = sendable.is_some_and(|f| f.contains(&family));
@@ -188,7 +189,9 @@ impl RibManager {
             modified.is_llgr_stale |= best.attributes.summary().llgr_stale;
             if !result.modifications.is_empty() {
                 checkpoint();
-                let nh = export.apply(&mut modified.attributes, &result.modifications, checkpoint);
+                let nh = export
+                    .get_or_insert_with(|| TypedExport::new(partition.take(), keys.len()))
+                    .apply(&mut modified.attributes, &result.modifications, checkpoint);
                 checkpoint();
                 debug_assert!(
                     !matches!(nh, Some(rustbgpd_policy::NextHopAction::Self_)),
@@ -220,7 +223,9 @@ impl RibManager {
             rtc_announce.push(modified);
             checkpoint();
         }
-        export.retire(checkpoint);
+        if let Some(export) = export {
+            export.retire(checkpoint);
+        }
     }
 
     /// Recompute Loc-RIB best path and distribute changes for RT-Constrain

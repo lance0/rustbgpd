@@ -111,6 +111,8 @@ pub(super) struct TypedExport<'a> {
 
 impl<'a> TypedExport<'a> {
     pub(super) fn new(partition: Option<&'a mut ExportIntern>, keys: usize) -> Self {
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work("typed_export_starts", 1);
         Self {
             partition,
             memo: ExportMemo::default(),
