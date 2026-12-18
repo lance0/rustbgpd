@@ -1423,6 +1423,7 @@ fn json_effective_posture(
     posture.map(|posture| JsonEffectiveNeighborPosture {
         next_hop_ownership: next_hop_ownership_label(posture.next_hop_ownership).to_string(),
         interpret_rfc1997: posture.interpret_rfc1997,
+        accept_origin_validation_state: posture.accept_origin_validation_state,
         rs_control_communities: posture.rs_control_communities,
         orr_vantage: posture.orr_vantage.clone(),
     })
@@ -1449,6 +1450,11 @@ fn push_effective_posture(rows: &mut DetailRows, state: &crate::proto::NeighborS
         next_hop_ownership_label(posture.next_hop_ownership),
     );
     rows.field(1, "Interpret RFC 1997", posture.interpret_rfc1997);
+    rows.field(
+        1,
+        "Accept OV State from eBGP",
+        optional_bool_label(posture.accept_origin_validation_state),
+    );
     rows.field(1, "RS Control Communities", posture.rs_control_communities);
     rows.field(
         1,
@@ -2458,6 +2464,7 @@ mod tests {
             effective_posture: Some(crate::proto::EffectiveNeighborPosture {
                 next_hop_ownership: 2,
                 interpret_rfc1997: true,
+                accept_origin_validation_state: Some(false),
                 rs_control_communities: false,
                 orr_vantage: Some("orr_vantage-value".to_string()),
             }),
@@ -3047,87 +3054,88 @@ mod tests {
         let rendered = render_neighbor_detail_human(&neighbor_projection_fixture());
         assert_eq!(
             rendered,
-            r"Neighbor:                 fe80::2
-Interface:                eth0
-Remote ASN:               65002
-Description:              description-value
-Peer Source:              dynamic (prefix-value, group peer_group-value)
-Hold Time:                104
-Minimum Hold Time:        121
-Send Hold Time:           116
-Max-Prefix Action:        max_prefix_action-value
-Max-Prefix Restart:       119s configured
-Max-Prefix Hold-Down:     139ms remaining
-Families:                 families-value
-Required Families:        required_families-value
-Negotiation:              negotiated
-  Local Address:          fe80::1
-  Negotiated Hold Time:   0s
-  Keepalive Interval:     0s
-  Remote Router ID:       remote_router_id-value
-  Four-Octet AS:          false
-  Peer Route Refresh:     true
-  Peer Enhanced RR:       false
-  Peer Extended Msgs:     true
-  Outbound Max Message:   109 bytes
-  Notification GR:        true
-  Negotiated Families:    families-value
-  Graceful Restart:       peer capable; helper active
-    Peer Families:        peer_families-value
-    Peer Restart Time:    0s
-    Effective Retention:  103s
-Peer Group:               peer_group-value
-RR Client:                true
-Route Server Client:      false
-Discard Attributes:       [122]
-Per-Client Best:          true
+            r"Neighbor:                    fe80::2
+Interface:                   eth0
+Remote ASN:                  65002
+Description:                 description-value
+Peer Source:                 dynamic (prefix-value, group peer_group-value)
+Hold Time:                   104
+Minimum Hold Time:           121
+Send Hold Time:              116
+Max-Prefix Action:           max_prefix_action-value
+Max-Prefix Restart:          119s configured
+Max-Prefix Hold-Down:        139ms remaining
+Families:                    families-value
+Required Families:           required_families-value
+Negotiation:                 negotiated
+  Local Address:             fe80::1
+  Negotiated Hold Time:      0s
+  Keepalive Interval:        0s
+  Remote Router ID:          remote_router_id-value
+  Four-Octet AS:             false
+  Peer Route Refresh:        true
+  Peer Enhanced RR:          false
+  Peer Extended Msgs:        true
+  Outbound Max Message:      109 bytes
+  Notification GR:           true
+  Negotiated Families:       families-value
+  Graceful Restart:          peer capable; helper active
+    Peer Families:           peer_families-value
+    Peer Restart Time:       0s
+    Effective Retention:     103s
+Peer Group:                  peer_group-value
+RR Client:                   true
+Route Server Client:         false
+Discard Attributes:          [122]
+Per-Client Best:             true
 Effective Posture:
-  NEXT_HOP Ownership:     strict_peer
-  Interpret RFC 1997:     true
-  RS Control Communities: false
-  ORR Vantage:            orr_vantage-value
-Distribution Mode:        add_path
-BGP Role:                 route_server
-Strict Role:              false
-Remote Role:              remote_role-value
-Role Negotiated:          true
-Add-Path Receive:         true
-Add-Path Send:            false
-Add-Path Send Max:        112
+  NEXT_HOP Ownership:        strict_peer
+  Interpret RFC 1997:        true
+  Accept OV State from eBGP: false
+  RS Control Communities:    false
+  ORR Vantage:               orr_vantage-value
+Distribution Mode:           add_path
+BGP Role:                    route_server
+Strict Role:                 false
+Remote Role:                 remote_role-value
+Role Negotiated:             true
+Add-Path Receive:            true
+Add-Path Send:               false
+Add-Path Send Max:           112
 Paths-Limit:
   family-value: configured=102 advertised=103 received=104 effective-send=unlimited
-State:                    Established
-Slow Peer:                true (outbound queue persistently backlogged)
-GShut Advertise Intent:   false
-Uptime:                   213503982334601d 7h
-Reconnect In:             00:02:37
-Prefixes Received:        104
-  IPv4 Unicast:           141
-  IPv6 Unicast:           142
-Prefixes Sent:            105 (pending outbound resync)
-Outbound Resync:          pending for 00:02:43
-Recovery Fallback:        update_group_recovery_fallback-value (resync withdraws conservatively)
-Updates Received:         106
-Updates Sent:             107
-Notifications Received:   108
-Notifications Sent:       109
-Messages Received:        123
-Messages Sent:            124
-Authentication:           tcp_ao
-  TCP-AO Health:          degraded
-  TCP-AO Rotation:        desired=132 applied=133 phase=tcp_ao_rotation_phase-value
-  TCP-AO Rotation Error:  tcp_ao_rotation_error-value
-  TCP-AO Keys:            current=101 rnext=102
-  TCP-AO Packets:         good=105 bad=106 key-not-found=107 unsigned-required=108
+State:                       Established
+Slow Peer:                   true (outbound queue persistently backlogged)
+GShut Advertise Intent:      false
+Uptime:                      213503982334601d 7h
+Reconnect In:                00:02:37
+Prefixes Received:           104
+  IPv4 Unicast:              141
+  IPv6 Unicast:              142
+Prefixes Sent:               105 (pending outbound resync)
+Outbound Resync:             pending for 00:02:43
+Recovery Fallback:           update_group_recovery_fallback-value (resync withdraws conservatively)
+Updates Received:            106
+Updates Sent:                107
+Notifications Received:      108
+Notifications Sent:          109
+Messages Received:           123
+Messages Sent:               124
+Authentication:              tcp_ao
+  TCP-AO Health:             degraded
+  TCP-AO Rotation:           desired=132 applied=133 phase=tcp_ao_rotation_phase-value
+  TCP-AO Rotation Error:     tcp_ao_rotation_error-value
+  TCP-AO Keys:               current=101 rnext=102
+  TCP-AO Packets:            good=105 bad=106 key-not-found=107 unsigned-required=108
     MKT peer_address-value/102: send=103 recv=104 algorithm=algorithm-value current=true rnext=false preferred=true deprecated=false vrf-ifindex=112 good=110 bad=111
-OTC Routes Blocked:       117
+OTC Routes Blocked:          117
 RFC 8212 Policy:
-  Import:                 present
-  Export:                 missing
+  Import:                    present
+  Export:                    missing
 Policy Stats:
-  Import:                 permitted=118 denied=119
-  Export:                 permitted=120 denied=121
-Update Group:             update_group-value
+  Import:                    permitted=118 denied=119
+  Export:                    permitted=120 denied=121
+Update Group:                update_group-value
 Selection Deferral:
   family-value — released=release_reason-value; waiter=waiter_state-value; session=105
 Outbound Prefix Limits:
@@ -3136,8 +3144,8 @@ Inbound Prefix Limits:
   family-value           stage=stage-value; usage=102; limit=103; headroom=104; blocking=reason-value
 Stale Route Retention:
   family-value   phase=phase-value; remaining=00:02:39; stale_routes=160
-Flap Count:               110
-Last Error:               last_error-value
+Flap Count:                  110
+Last Error:                  last_error-value
 "
         );
     }
@@ -3151,10 +3159,11 @@ Last Error:               last_error-value
         let posture = rustbgpd_api::proto::EffectiveNeighborPosture {
             next_hop_ownership: crate::proto::NextHopOwnershipMode::StrictPeer.into(),
             interpret_rfc1997: false,
+            accept_origin_validation_state: Some(false),
             rs_control_communities: true,
             orr_vantage: Some("192.0.2.7".to_string()),
         };
-        *server.state.neighbor_effective_posture.lock().await = Some(posture);
+        *server.state.neighbor_effective_posture.lock().await = Some(posture.clone());
         server
             .state
             .neighbor_is_dynamic
@@ -3176,11 +3185,12 @@ Last Error:               last_error-value
         .unwrap();
         let json: serde_json::Value =
             serde_json::from_slice(&take_neighbor_show_capture()).unwrap();
-        let posture = &json["effective_posture"];
-        assert_eq!(posture["next_hop_ownership"], "strict_peer");
-        assert_eq!(posture["interpret_rfc1997"], false);
-        assert_eq!(posture["rs_control_communities"], true);
-        assert_eq!(posture["orr_vantage"], "192.0.2.7");
+        let posture_json = &json["effective_posture"];
+        assert_eq!(posture_json["next_hop_ownership"], "strict_peer");
+        assert_eq!(posture_json["interpret_rfc1997"], false);
+        assert_eq!(posture_json["accept_origin_validation_state"], false);
+        assert_eq!(posture_json["rs_control_communities"], true);
+        assert_eq!(posture_json["orr_vantage"], "192.0.2.7");
         assert_eq!(json["is_dynamic"], true);
         assert_eq!(json["accepted_dynamic_range"]["prefix"], "10.0.0.0/24");
         assert_eq!(json["accepted_dynamic_range"]["peer_group"], "ix-members");
@@ -3200,9 +3210,40 @@ Last Error:               last_error-value
         assert!(human.contains("\nPeer Source: dynamic (10.0.0.0/24, group ix-members)\n"));
         assert!(human.contains(
             "\nEffective Posture:\n  NEXT_HOP Ownership: strict_peer\n  \
-             Interpret RFC 1997: false\n  RS Control Communities: true\n  \
-             ORR Vantage: 192.0.2.7\n"
+             Interpret RFC 1997: false\n  Accept OV State from eBGP: false\n  \
+             RS Control Communities: true\n  ORR Vantage: 192.0.2.7\n"
         ));
+
+        let mut older = posture;
+        older.accept_origin_validation_state = None;
+        *server.state.neighbor_effective_posture.lock().await = Some(older);
+        begin_neighbor_show_capture();
+        show(
+            connect(&server.addr, None).await.unwrap(),
+            "10.0.0.2",
+            None,
+            true,
+        )
+        .await
+        .unwrap();
+        let json: serde_json::Value =
+            serde_json::from_slice(&take_neighbor_show_capture()).unwrap();
+        assert!(
+            json["effective_posture"]
+                .get("accept_origin_validation_state")
+                .is_none()
+        );
+        begin_neighbor_show_capture();
+        show(
+            connect(&server.addr, None).await.unwrap(),
+            "10.0.0.2",
+            None,
+            false,
+        )
+        .await
+        .unwrap();
+        let human = collapse_value_padding(&take_neighbor_show_capture());
+        assert!(human.contains("\n  Accept OV State from eBGP: unknown\n"));
 
         *server.state.neighbor_effective_posture.lock().await = None;
         begin_neighbor_show_capture();

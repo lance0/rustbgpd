@@ -57,6 +57,7 @@ which cannot carry the config-file-only group fields: `admin_down`,
 `prefix_orf_receive`, `disable_ipv4_unicast`, `link_local_next_hop`, `bfd`, the slow-peer knobs,
 the per-family and received prefix limits, `max_prefix_action`,
 `max_prefix_warning_percent`, `next_hop_ownership`, `interpret_rfc1997`,
+`accept_origin_validation_state`,
 `rs_control_communities`, `send_non_transitive_extended_communities`,
 `fast_external_failover`, `log_level`, `route_flap_dampening`,
 `gr_eor_grace_time`, and `conditional_advertisements`. A sequential candidate that adds or changes one of them is
@@ -324,6 +325,7 @@ that rebuild sessions still require fresh scope resolution during planning.
 | `per_client_best` | live (effective next session) | RFC 7947 §2.3.2 per-client best-path selection mode. Registered with the RIB manager at session establishment (like `orr_vantage`); on SIGHUP the reconciler rebuilds the session so the new mode applies right away. |
 | `next_hop_ownership` | live (effective next session) | ADR-0107 pre-policy `NEXT_HOP` ownership enforcement for route-server clients (RFC 7948 §4.8). Bound at session establishment; on SIGHUP the reconciler rebuilds the session so the new mode applies right away. Annotated "session reset: session re-establish" by `rustbgpd --diff`. |
 | `interpret_rfc1997` | live (effective next session) | RFC 1997 `NO_EXPORT` egress enforcement (derived default: `true` unless `route_server_client` is set). Same session-re-establish bucket as `next_hop_ownership`. |
+| `accept_origin_validation_state` | live (effective next session) | RFC 8097 Origin Validation State ingress filter on external peers. Default `false` strips the community before import policy and RIB insertion; route-server clients and iBGP peers are exempt. Same session-re-establish bucket as `next_hop_ownership`. |
 | `rs_control_communities` | live (effective next session) | RFC 7947 §2.3.2 / RFC 8195 route-server control-community enforcement (derived default: `true` when `route_server_client` is set). Same session-re-establish bucket as `next_hop_ownership`. |
 | `role` | live (effective next session) | RFC 9234 BGP Role capability — advertised in OPEN. Compatibility check + NOTIFICATION 2/11 enforcement happen at OPEN time, so role changes require a session bounce to renegotiate. The §5 OTC procedures (driven by the local role) re-evaluate against the next received/emitted UPDATE. |
 | `strict_role` | live (effective next session) | Strict-mode toggle. On SIGHUP the reconciler rebuilds the session immediately and applies the new requirement to OPEN negotiation. |
@@ -534,6 +536,7 @@ static neighbors.
 | `per_client_best` | live (effective next session) | Inherited per-client best-path mode; same semantics as the neighbor field. |
 | `next_hop_ownership` | live (effective next session) | Inherited ADR-0107 ownership enforcement; same semantics as the neighbor field. |
 | `interpret_rfc1997` | live (effective next session) | Same as neighbor. |
+| `accept_origin_validation_state` | live (effective next session) | Inherited RFC 8097 ingress posture; same semantics as the neighbor field. |
 | `rs_control_communities` | live (effective next session) | Same as neighbor. |
 | `role` | live (effective next session) | |
 | `strict_role` | live (effective next session) | |

@@ -136,6 +136,7 @@
   "effective_posture": {
     "next_hop_ownership": "strict_peer",
     "interpret_rfc1997": true,
+    "accept_origin_validation_state": false,
     "rs_control_communities": false,
     "orr_vantage": "orr_vantage-value"
   },

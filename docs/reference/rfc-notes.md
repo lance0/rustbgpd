@@ -630,9 +630,13 @@ in v1.
   without it — including one that export policy modified, since the mutating
   accessors keep the typed variant. Locally originated values are canonical
   and carry Partial clear.
-- **Everything else — Partial is never set.** Well-known attributes
-  (Optional=0) are never marked Partial. Optional non-transitive attributes
-  MUST carry Partial clear (RFC 4271 §4.3); rustbgpd enforces that on receipt
+- **Everything else — Partial is never set.** A received well-known attribute
+  (Optional=0) with Partial set is accepted and re-encoded with Partial clear;
+  RFC 7606 §3(c) names only the O/T flag class for the revised error rule, while
+  RFC 4271 §4.3 binds senders. The pinning test is
+  `well_known_attributes_accept_partial_and_clear_on_reencode`. Optional
+  non-transitive attributes MUST carry Partial clear (RFC 4271 §4.3); rustbgpd
+  enforces that on receipt
   for MP_REACH_NLRI, MP_UNREACH_NLRI, the BGP-LS Attribute, and the four
   assigned optional non-transitive types (Traffic Engineering 24, AIGP 26,
   BGPsec_PATH 33, Edge Metadata 42). Unrecognized optional non-transitive
@@ -2084,6 +2088,16 @@ or finite.
   RPKI-derived validation states using BGP Path Attributes carried over
   EBGP sessions across administrative boundaries." rpol can still add
   `OV_*`.
+- **Ingress:** an external (eBGP) session removes every RFC 8097 Origin
+  Validation State Extended Community (type `0x43`, subtype `0x00`) from
+  received routes before import policy and before the route enters the RIB or
+  an iBGP export, as required by RFC 8097 §2. Other extended communities in
+  the same attribute remain; the Partial-flavored attribute gets the same
+  treatment, and an attribute emptied by the filter is omitted.
+  `accept_origin_validation_state = true` on the neighbor or peer-group keeps
+  the community when the external peer is an adjacent AS under common
+  administration. iBGP peers keep it regardless of the knob, and route-server
+  clients preserve it transparently for their members (RFC 7947 §2.2.4).
 - See ADR-0034.
 
 ---
