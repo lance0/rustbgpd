@@ -1242,9 +1242,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Groups that still deny the same prefixes can now switch together with up
   to 14,336 denials in a normal hash table, up from 56. This can fill more
   socket buffers at once. With 700 clients, 400,400 untagged routes and
-  10,000 denials, the median peak for the daemon's cgroup rose from 1,859
-  to 2,235 MiB in three paired runs on an earlier v0.88.0 candidate. Measure your own peak during delivery,
-  not just memory after the reload.
+  10,000 denials, the median peak for the daemon's cgroup rose from 1,828
+  to 2,190 MiB against v0.87.0 in three paired runs, mostly socket buffers
+  while all groups send at once; ten seconds later the median was lower,
+  1,594 to 1,486 MiB. Measure your own peak during delivery, not just
+  memory after the reload.
 - **Import rollback:** Allow time for a fresh route replay after restoring
   the old policy. If a peer could have sent routes under the temporary
   policy, a disconnect before replay completes now withdraws those routes
