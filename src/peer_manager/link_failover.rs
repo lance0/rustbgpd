@@ -50,6 +50,10 @@ pub(super) struct LinkCheckDelivery {
     pub(super) bfd_unsettled: BTreeSet<IpAddr>,
     /// When to re-attempt an unacknowledged move.
     pub(super) bfd_retry_at: Option<tokio::time::Instant>,
+    /// Link changes handled so far. A wait inside the run loop's own work
+    /// before it parks can handle one; the loop then takes another turn for
+    /// the BFD scope refresh and reconcile it made due.
+    pub(super) handled: u64,
 }
 
 impl PeerManager {
@@ -129,6 +133,7 @@ impl PeerManager {
     /// its single pending flag. Link-local BFD scopes are reconciled
     /// afterwards, as their own run-loop step.
     pub(super) fn handle_links_changed(&mut self) {
+        self.link_check.handled = self.link_check.handled.wrapping_add(1);
         self.feed_unnumbered_links();
         self.link_check.bfd_refresh_due = true;
         let targets = self.link_check_targets();

@@ -2003,8 +2003,9 @@ Look for:
 
 The session's routes are withdrawn, not held under Graceful Restart, and the
 session reconnects on its normal retry timer once the link is back. A
-configuration change in progress does not delay the check: the peer manager
-serves link-state changes while it waits on the RIB or a session. A
+configuration change in progress does not hold the check until it ends: the
+peer manager continues serving link-state changes while it waits on the RIB
+or a session. A
 confirmed interface-down that follows an earlier transport loss also purges
 the routes that loss left under Graceful Restart, through the neighbor's
 session. An idle `[[dynamic_neighbors]]` member has no session left to do

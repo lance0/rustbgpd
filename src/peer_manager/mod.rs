@@ -3764,6 +3764,7 @@ impl PeerManager {
                     && self.deferred_session_notifications.is_empty()
                     && self.deferred_session_notification_counts.is_empty()
             );
+            let links_handled = self.link_check.handled;
             // Link-local BFD scope moves run after the link checks they
             // follow were dispatched, never ahead of them.
             self.run_due_bfd_scope_refresh().await;
@@ -3788,6 +3789,12 @@ impl PeerManager {
                 // a sender; none is, but nothing queued is ever stranded.
                 self.deferred_rib.sender =
                     Some(tokio_util::sync::PollSender::new(self.rib_tx.clone()));
+            }
+            // A wait in the work above handled a link change: nothing wakes
+            // the select for the BFD scope refresh or reconcile it made due.
+            // Each repeat needs a new link change, so this cannot spin.
+            if self.link_check.handled != links_handled {
+                continue;
             }
             tokio::select! {
                 query = Self::receive_readiness_query(&mut self.readiness_rx) => {
