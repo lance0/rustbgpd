@@ -870,6 +870,16 @@ pub struct AdjRibIn {
     prefix_index: FamilyPrefixMap<PathIndex<u32>>,
     /// Route keys where `LLGR_STALE` was injected locally by this daemon.
     llgr_stale_local_tags: ShardedMap<(Prefix, u32), ()>,
+    /// Unicast routes already stale when a later session's routes were
+    /// marked, each with the generation of the first such mark. A
+    /// replacement, withdrawal or removal drops the key as it happens, so
+    /// every entry is a route no later session has supplied. Absent until
+    /// a mark finds one and freed when the last entry goes.
+    #[expect(
+        clippy::box_collection,
+        reason = "one pointer per peer; the table header would add 40 bytes to every peer while the set is almost always absent"
+    )]
+    inherited: Option<Box<std::collections::HashMap<(Prefix, u32), u32>>>,
     /// Exact `(prefix, path_id)` counts by RPKI state for IPv4 unicast.
     rpki_counts_v4: RpkiValidationCounts,
     /// Exact `(prefix, path_id)` counts by RPKI state for IPv6 unicast.
@@ -1046,6 +1056,7 @@ impl AdjRibIn {
             unicast_stale: StaleCounters::default(),
             prefix_index: FamilyPrefixMap::default(),
             llgr_stale_local_tags: ShardedMap::default(),
+            inherited: None,
             rpki_counts_v4: RpkiValidationCounts::default(),
             rpki_counts_v6: RpkiValidationCounts::default(),
             flowspec_routes: StaleTracked::with_capacity(flowspec_capacity),
@@ -1170,6 +1181,9 @@ impl AdjRibIn {
             self.llgr_stale_local_tags
                 .remove(&(route.prefix, route.path_id));
         }
+        if self.inherited.is_some() {
+            self.forget_inherited(&(route.prefix, route.path_id));
+        }
 
         let prefix = route.prefix;
         let path_id = route.path_id;
@@ -1263,6 +1277,9 @@ impl AdjRibIn {
         if route.peer != self.peer {
             self.foreign_source_routes -= 1;
         }
+        if self.inherited.is_some() {
+            self.forget_inherited(&(route.prefix, route.path_id));
+        }
         self.unicast_stale.shift(route.retention(), None);
         match route.prefix {
             Prefix::V4(_) => self.rpki_counts_v4.decrement(route.validation_state),
@@ -1280,6 +1297,7 @@ impl AdjRibIn {
     pub fn clear(&mut self) {
         self.routes.clear();
         self.foreign_source_routes = 0;
+        self.inherited = None;
         self.unicast_stale = StaleCounters::default();
         self.prefix_index.clear();
         self.rpki_counts_v4 = RpkiValidationCounts::default();
@@ -1738,15 +1756,20 @@ impl AdjRibIn {
     /// Returns the prefixes of previously GR-stale routes removed at this
     /// reset. LLGR-stale routes keep their original per-family deadline.
     pub fn mark_stale(&mut self, family: (Afi, Safi)) -> Vec<Prefix> {
-        self.mark_stale_with_checkpoint(family, false, &mut || {})
+        self.mark_stale_with_checkpoint(family, false, None, &mut || {})
     }
 
     /// [`Self::mark_stale`] checkpointing every slot visited (vacancies
     /// included), removal and scratch retirement.
+    ///
+    /// With `inherit`, a route still stale after the consecutive-restart
+    /// deletion and not yet recorded is recorded as inherited under that
+    /// generation, in the same walk.
     pub(crate) fn mark_stale_with_checkpoint(
         &mut self,
         family: (Afi, Safi),
         retain_gr_stale: bool,
+        inherit: Option<u32>,
         checkpoint: &mut impl FnMut(),
     ) -> Vec<Prefix> {
         // Only unicast routes live in the slab (`route_matches_family`).
@@ -1763,13 +1786,71 @@ impl AdjRibIn {
             let Some(route) = route else {
                 continue;
             };
-            if route_matches_family(route, family) && !route.is_llgr_stale {
+            if !route_matches_family(route, family) {
+                continue;
+            }
+            if let Some(generation) = inherit
+                && (route.is_stale || route.is_llgr_stale)
+            {
+                self.inherited
+                    .get_or_insert_default()
+                    .entry((route.prefix, route.path_id))
+                    .or_insert(generation);
+            }
+            if !route.is_llgr_stale {
                 let before = route.retention();
                 route.is_stale = true;
                 self.unicast_stale.shift(before, route.retention());
             }
         }
         deleted
+    }
+
+    /// Drop one inherited key, freeing the record with its last entry.
+    fn forget_inherited(&mut self, key: &(Prefix, u32)) {
+        if let Some(inherited) = self.inherited.as_mut()
+            && inherited.remove(key).is_some()
+            && inherited.is_empty()
+        {
+            self.inherited = None;
+        }
+    }
+
+    /// Forget every inherited key.
+    pub(crate) fn clear_inherited(&mut self) {
+        self.inherited = None;
+    }
+
+    /// Inherited unicast keys whose generation `ends` accepts and whose
+    /// route is still stale, checkpointing each entry visited.
+    pub(crate) fn inherited_keys_with_checkpoint(
+        &self,
+        ends: impl Fn(u32) -> bool,
+        checkpoint: &mut impl FnMut(),
+    ) -> Vec<(Prefix, u32)> {
+        let Some(inherited) = self.inherited.as_deref() else {
+            return Vec::new();
+        };
+        let mut keys = Vec::new();
+        for (&(prefix, path_id), &generation) in inherited {
+            checkpoint();
+            if ends(generation)
+                && self
+                    .get(&prefix, path_id)
+                    .is_some_and(|route| route.is_stale || route.is_llgr_stale)
+            {
+                keys.push((prefix, path_id));
+            }
+        }
+        keys
+    }
+
+    /// Inherited keys held, for tests.
+    #[cfg(test)]
+    pub(crate) fn inherited_len(&self) -> usize {
+        self.inherited
+            .as_deref()
+            .map_or(0, std::collections::HashMap::len)
     }
 
     /// Clear the stale flag on routes matching the given address family.
@@ -5731,7 +5812,7 @@ mod tests {
         // N retains both. Without N, GR-stale routes are deleted while
         // LLGR-stale routes keep their flags and community.
         assert_eq!(
-            rib.mark_stale_with_checkpoint((Afi::Ipv4, Safi::Unicast), true, &mut || {}),
+            rib.mark_stale_with_checkpoint((Afi::Ipv4, Safi::Unicast), true, None, &mut || {}),
             []
         );
         let deleted = rib.mark_stale((Afi::Ipv4, Safi::Unicast));

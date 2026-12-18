@@ -1203,6 +1203,23 @@ pub struct PacedApplyOutcome {
     pub cost: Option<PacedMemberCost>,
 }
 
+/// Answer to [`RibUpdate::EndRetainedThrough`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetainedEnd {
+    /// This many retained routes ended; nothing else changed.
+    Ended {
+        /// Routes removed.
+        routes: usize,
+    },
+    /// No retained route was supplied by the named session or an earlier
+    /// one. Nothing changed.
+    Nothing,
+    /// Some retained route's supplier is not tracked (a family other than
+    /// unicast, or an emitter without session identity), so the end would
+    /// have to guess. Nothing changed.
+    Unproven,
+}
+
 /// Ordered acknowledgement for one member of an exact rollback-only export
 /// policy batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -3412,6 +3429,22 @@ pub enum RibUpdate {
     /// otherwise it is handled as the end it wraps. Only the hand-off sends
     /// it: every other session end keeps its authoritative handling.
     LateSessionEnd(Box<RibUpdate>),
+    /// End the routes `peer` retains (GR- or LLGR-stale) that session
+    /// `through` or an earlier session supplied, and keep those a later
+    /// session supplied. Session ids increase over the peer manager's
+    /// lifetime. Routes of a registered session are never stale, so a live
+    /// successor keeps its own. Whatever cannot be attributed is left alone
+    /// and answered [`RetainedEnd::Unproven`]. The reply follows the
+    /// removal in the same turn; ending a retired session's whole retention
+    /// is the teardown its own `PeerDown` applies, paced the same way.
+    EndRetainedThrough {
+        /// The peer whose retention is narrowed.
+        peer: PeerId,
+        /// The newest session whose retained routes end.
+        through: u64,
+        /// What was ended.
+        reply: oneshot::Sender<RetainedEnd>,
+    },
     /// Peer was *deleted* from the configuration (not a session flap):
     /// after clearing any remaining per-peer state, remove the peer's
     /// metric label sets so the exposition stops advertising a peer
@@ -5319,6 +5352,7 @@ impl RibUpdate {
             | Self::RetireEorGraceInterface { .. }
             | Self::ReleasePeer { .. }
             | Self::RebindPeer { .. }
+            | Self::EndRetainedThrough { .. }
             | Self::PeerGracefulRestart { .. } => RibActorTurnKind::PeerLifecycle,
             Self::PeerFamilySendable { .. }
             | Self::PeerOrfUpdate { .. }

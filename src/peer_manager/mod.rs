@@ -1055,8 +1055,9 @@ pub struct PeerManager {
     /// `Some` while a resolved policy snapshot's walk owns the actor (set and
     /// cleared by `apply_resolved_policy_snapshot_with_prestage_reads`).
     /// While it is, the walk serves BFD, link and session events at its
-    /// seams ([`Self::serve_owned_walk_events`]) and its waits serve link
-    /// changes; a notification that would retire a dynamic peer is held.
+    /// seams ([`Self::serve_owned_walk_events`]); a notification that would
+    /// retire a dynamic peer is held. Link changes are served by every
+    /// readiness wait, walk or not.
     owned_walk: Option<OwnedWalkEvents>,
     /// Notifications a nested drain left for the outermost handler because
     /// they belong to a different peer, with the peer their session resolved
@@ -1719,10 +1720,11 @@ impl PeerManager {
         F: Future,
     {
         tokio::pin!(future);
-        // A policy walk's waits can be long (one RIB unit, or the cohort's
-        // whole clean transition): fast external failover does not wait
-        // behind them. Both arms are non-blocking, as in the budget variant.
-        let serve_links = self.owned_walk.is_some();
+        // An owned step's waits can be long (a policy walk's RIB unit or
+        // clean transition, a dataset reload's export re-evaluation, a full
+        // RIB queue): fast external failover does not wait behind them. Both
+        // link arms are non-blocking and change no peer, as in the budget
+        // variant.
         loop {
             tokio::select! {
                 biased;
@@ -1751,7 +1753,7 @@ impl PeerManager {
                         None => self.operator_rx = None,
                     }
                 }
-                changed = Self::receive_link_change(&mut self.link_check.changes), if serve_links => {
+                changed = Self::receive_link_change(&mut self.link_check.changes) => {
                     if changed {
                         self.handle_links_changed();
                     }
@@ -1761,7 +1763,7 @@ impl PeerManager {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending::<()>().await,
                     }
-                }, if serve_links => self.retry_link_checks(),
+                } => self.retry_link_checks(),
             }
         }
     }
@@ -2148,7 +2150,8 @@ impl PeerManager {
     /// and with it the new session's series. This waits for mailbox room.
     /// Its callers are static adds (operator and reconcile adds run as owned
     /// mutations under the settlement watchdog) and the replacement of a
-    /// session whose peer is still in the table. An interface-only bind never
+    /// session whose peer is still in the table, except a crashed one's,
+    /// which a notification handler serves. An interface-only bind never
     /// reaches this wait: it retries or refuses first (`bind_would_wait`).
     /// Inbound accepts refuse instead
     /// (`refuse_inbound_behind_deferred_cleanup`).
@@ -2619,6 +2622,7 @@ impl PeerManager {
         // RFC 1997: resolved in config (default !route_server_client);
         // pinned by the build_transport_config field-threading test.
         transport.interpret_rfc1997 = config.interpret_rfc1997;
+        transport.accept_origin_validation_state = config.accept_origin_validation_state;
         // RFC 7947 §2.3.2: resolved in config (default
         // route_server_client); same field-threading hazard as the
         // knobs above — without this line control communities are
@@ -3762,6 +3766,7 @@ impl PeerManager {
                     && self.deferred_session_notifications.is_empty()
                     && self.deferred_session_notification_counts.is_empty()
             );
+            let links_handled = self.link_check.handled;
             // Link-local BFD scope moves run after the link checks they
             // follow were dispatched, never ahead of them.
             self.run_due_bfd_scope_refresh().await;
@@ -3786,6 +3791,12 @@ impl PeerManager {
                 // a sender; none is, but nothing queued is ever stranded.
                 self.deferred_rib.sender =
                     Some(tokio_util::sync::PollSender::new(self.rib_tx.clone()));
+            }
+            // A wait in the work above handled a link change: nothing wakes
+            // the select for the BFD scope refresh or reconcile it made due.
+            // Each repeat needs a new link change, so this cannot spin.
+            if self.link_check.handled != links_handled {
+                continue;
             }
             tokio::select! {
                 query = Self::receive_readiness_query(&mut self.readiness_rx) => {

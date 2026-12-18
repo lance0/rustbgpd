@@ -495,6 +495,7 @@ fn empty_neighbor(address: IpAddr) -> Neighbor {
         per_client_best: None,
         next_hop_ownership: None,
         interpret_rfc1997: None,
+        accept_origin_validation_state: None,
         rs_control_communities: None,
         role: None,
         strict_role: None,

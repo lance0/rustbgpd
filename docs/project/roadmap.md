@@ -314,6 +314,15 @@ fixes graceful-restart reconnect, BFD, and Linux EVPN dataplane edge cases.
 It publishes `rustbgpd-wire` 0.29.0, `rustbgpd-fsm` 0.16.0, and
 `rustbgpd-rpki` 0.11.0. It ships on its per-change regression tests and main
 CI; no flagship receipt covers it.
+v0.88.0 (2026-12-19) is a minor release that adds named AS path sets,
+address matching and `done` to `.rpol`, reports restart state on EVPN and
+FlowSpec routes, and adds transaction principals to config history. Neighbor
+listings stay available while the RIB is slow, and versioned neighbor JSON
+moves to `rbgp-json/2.0`. More export policy reload and update-group work runs
+in pages, route withdrawals during restart and policy changes are fixed, and
+the Linux FIB installer reads only v5 ownership files. See the [upgrade notes](../../CHANGELOG.md) before
+restarting. It publishes `rustbgpd-wire` 0.30.0, `rustbgpd-fsm` 0.17.0 and
+`rustbgpd-rpki` 0.12.0.
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this

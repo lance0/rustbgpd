@@ -1931,6 +1931,20 @@ define_neighbor_and_peer_group_configs! {
                 /// this group. See the neighbor-level `interpret_rfc1997`.
             }
         }
+        accept_origin_validation_state: Option<bool> {
+            neighbor {
+                /// Accept RFC 8097 origin-validation-state extended communities
+                /// (`0x43/0x00`) from an external BGP peer. Default: `false`; on
+                /// ordinary eBGP sessions every `OV_VALID`, `OV_NOT_FOUND` and
+                /// `OV_INVALID` extended community is removed before import policy.
+                /// Route-server clients always preserve them (RFC 7947 §2.2.4).
+            }
+            peer_group {
+                /// RFC 8097 origin-validation-state acceptance inherited by neighbors
+                /// in this group. See the neighbor-level
+                /// `accept_origin_validation_state`.
+            }
+        }
         rs_control_communities: Option<bool> {
             neighbor {
                 /// Interpret RFC 7947 §2.3.2 route-server control communities set by
@@ -2228,6 +2242,10 @@ impl fmt::Debug for Neighbor {
             .field("per_client_best", &self.per_client_best)
             .field("next_hop_ownership", &self.next_hop_ownership)
             .field("interpret_rfc1997", &self.interpret_rfc1997)
+            .field(
+                "accept_origin_validation_state",
+                &self.accept_origin_validation_state,
+            )
             .field("rs_control_communities", &self.rs_control_communities)
             .field("role", &self.role)
             .field("strict_role", &self.strict_role)
@@ -2470,6 +2488,10 @@ impl fmt::Debug for PeerGroupConfig {
             .field("per_client_best", &self.per_client_best)
             .field("next_hop_ownership", &self.next_hop_ownership)
             .field("interpret_rfc1997", &self.interpret_rfc1997)
+            .field(
+                "accept_origin_validation_state",
+                &self.accept_origin_validation_state,
+            )
             .field("rs_control_communities", &self.rs_control_communities)
             .field("role", &self.role)
             .field("strict_role", &self.strict_role)

@@ -278,10 +278,10 @@ fn a_member_that_cannot_reserve_retires_its_private_rows_in_slices() {
 fn an_absent_source_group_is_unpublished_table_not_slot_busy() {
     let mut fleet = batched_pcb_fleet(Some(&community_chain(0xFDE8_0001)));
     let gid = fleet.manager.grouped_member_of(fleet.members[0]).unwrap();
-    // Present, but the locked shape is the refusal.
+    // A non-blocking per-client-best destination can now retire in pages.
     assert_eq!(
         fleet.manager.uncertain_policy_destination_refusal(gid),
-        Some(PacedFallbackCause::IneligibleShape)
+        None
     );
     // A held slot is contention.
     fleet.manager.paced_policy_destination = Some(usize::MAX);

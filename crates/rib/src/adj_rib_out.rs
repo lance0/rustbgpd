@@ -1688,6 +1688,8 @@ impl AdjRibOut {
 
     /// The unicast route in one slab slot, `None` for a vacant slot.
     pub(crate) fn unicast_slot(&self, slot: usize) -> Option<&Route> {
+        #[cfg(test)]
+        crate::test_support::VISITED_SLAB_SLOTS.with(|n| n.set(n.get() + 1));
         self.routes.get(u32::try_from(slot).ok()?)
     }
 

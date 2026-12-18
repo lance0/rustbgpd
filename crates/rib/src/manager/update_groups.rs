@@ -814,6 +814,9 @@ pub(in crate::manager) struct GroupRibOut {
     /// winner on every staging of the prefix. Always empty for plain
     /// groups.
     runner_up: PolicyRows<Prefix, RunnerUp>,
+    /// Number of lane entries with received communities. A cold controlled
+    /// move cannot rule out a tagged supplement without examining these.
+    lanes_with_communities: usize,
     /// Ranked alternatives for member-specific control-community selection and
     /// diagnostics. A marked diagnostic row can never occupy an advertised slot.
     rs_fallback: PolicyRows<Prefix, RsFallback>,
@@ -1075,6 +1078,7 @@ impl GroupRibOut {
             otc_blocked: OtcBlocked::Ordinary(FastMap::default()),
             vpn_member_counts: AddrMap::default(),
             runner_up: PolicyRows::default(),
+            lanes_with_communities: 0,
             rs_fallback: PolicyRows::default(),
             rs_members: AddrMap::default(),
             rs_tagged: PolicyRows::default(),
@@ -1360,13 +1364,16 @@ impl GroupRibOut {
         let outgoing = match entry {
             Some(entry) => {
                 self.lane_counts.entry(entry.winner_source).or_default()[slot] += 1;
+                self.lanes_with_communities += usize::from(entry.source_attrs.is_some());
                 self.runner_up.insert(prefix, entry)
             }
             None => self.runner_up.remove(&prefix),
         };
-        if let Some(old) = outgoing
-            && let Some(counts) = self.lane_counts.get_mut(&old.winner_source)
-        {
+        if let Some(old) = outgoing {
+            self.lanes_with_communities -= usize::from(old.source_attrs.is_some());
+            let Some(counts) = self.lane_counts.get_mut(&old.winner_source) else {
+                return;
+            };
             counts[slot] = counts[slot].saturating_sub(1);
             if counts.iter().all(|&n| n == 0) {
                 self.lane_counts.remove(&old.winner_source);
@@ -1711,41 +1718,11 @@ impl GroupRibOut {
             }
         }
         self.rs_members.insert(member, rs_control);
-        // The keys that can name this member, each once: announce-to-none
-        // keys, then keys naming its ASN, then keys naming the route
-        // server's ASN (`0:RS`).
-        let (rs_asn, member_asn) = rs_control;
-        let empty = PolicyRows::default();
-        let by_member = self.rs_named.get(&member_asn).unwrap_or(&empty);
-        let by_rs = if rs_asn == member_asn {
-            &empty
-        } else {
-            self.rs_named.get(&rs_asn).unwrap_or(&empty)
-        };
-        // One checkpoint per visited key, the duplicates included.
-        let mut keys: Vec<(Prefix, u32)> =
-            Vec::with_capacity(self.rs_all.len() + by_member.len() + by_rs.len());
-        for key in self.rs_all.keys() {
-            checkpoint();
-            keys.push(*key);
-        }
-        for key in by_member.keys() {
-            checkpoint();
-            if !self.rs_all.contains_key(key) {
-                keys.push(*key);
-            }
-        }
-        for key in by_rs.keys() {
-            checkpoint();
-            if !self.rs_all.contains_key(key) && !by_member.contains_key(key) {
-                keys.push(*key);
-            }
-        }
+        let visits = self.rs_posting_count(rs_control);
+        let mut keys = Vec::with_capacity(visits);
+        self.visit_rs_member_keys(rs_control, &mut *checkpoint, |key| keys.push(key));
         #[cfg(test)]
-        crate::manager::slice_timing::record_work(
-            "rs_member_install",
-            self.rs_all.len() + by_member.len() + by_rs.len() + keys.len(),
-        );
+        crate::manager::slice_timing::record_work("rs_member_install", visits + keys.len());
         let mut adjust = [0_i64; 2];
         for key in keys {
             checkpoint();
@@ -1756,6 +1733,46 @@ impl GroupRibOut {
         } else {
             self.rs_count_adjust.insert(member, adjust);
         }
+    }
+
+    /// Visit each possible control exception once. Checkpoint duplicates
+    /// too: the same key can appear in all three posting lists.
+    fn visit_rs_member_keys(
+        &self,
+        (rs, member): (u32, u32),
+        mut checkpoint: impl FnMut(),
+        mut visit: impl FnMut((Prefix, u32)),
+    ) {
+        let by_member = self.rs_named.get(&member);
+        for &key in self.rs_all.keys() {
+            checkpoint();
+            visit(key);
+        }
+        if let Some(keys) = by_member {
+            for &key in keys.keys() {
+                checkpoint();
+                if !self.rs_all.contains_key(&key) {
+                    visit(key);
+                }
+            }
+        }
+        if rs != member
+            && let Some(keys) = self.rs_named.get(&rs)
+        {
+            for &key in keys.keys() {
+                checkpoint();
+                if !self.rs_all.contains_key(&key)
+                    && !by_member.is_some_and(|keys| keys.contains_key(&key))
+                {
+                    visit(key);
+                }
+            }
+        }
+    }
+
+    fn rs_posting_count(&self, (rs, member): (u32, u32)) -> usize {
+        let named = |asn| self.rs_named.get(&asn).map_or(0, PolicyRows::len);
+        self.rs_all.len() + named(member) + if rs == member { 0 } else { named(rs) }
     }
 
     /// The keys [`Self::add_rs_member`] would visit for `member`, duplicates
@@ -1769,19 +1786,12 @@ impl GroupRibOut {
         if self.rs_members.get(&member) == Some(&rs_control) {
             return 0;
         }
-        let (rs_asn, member_asn) = rs_control;
-        let named = |asn| self.rs_named.get(&asn).map_or(0, PolicyRows::len);
-        let by_rs = if rs_asn == member_asn {
-            0
-        } else {
-            named(rs_asn)
-        };
         let index = if self.rs_members.is_empty() && self.rs_index_proof.is_none() {
             self.table.len()
         } else {
             0
         };
-        self.rs_all.len() + named(member_asn) + by_rs + index
+        self.rs_posting_count(rs_control) + index
     }
 
     /// Drop a leaving member's rs-control state. When all members are moving,
@@ -1799,6 +1809,26 @@ impl GroupRibOut {
             && self.rs_index_proof != Some(RsIndexProof::Founder)
         {
             self.clear_rs_index(checkpoint);
+        }
+    }
+
+    /// The control index is a superset of suppression targets for both
+    /// winners and source-specific runners-up. No index is not evidence
+    /// of an empty set (e.g. an occupied transparent-only destination).
+    pub(in crate::manager) fn may_need_rs_fallback(&self, (rs, member): (u32, u32)) -> bool {
+        (self.rs_members.is_empty() && self.rs_index_proof.is_none())
+            || !self.rs_all.is_empty()
+            || self.rs_named.contains_key(&rs)
+            || self.rs_named.contains_key(&member)
+    }
+
+    /// Build the first controlled join's index before testing any mover.
+    /// The authoritative fence excludes writes through the last reservation.
+    pub(in crate::manager) fn index_batched_destination(&mut self, checkpoint: &mut impl FnMut()) {
+        if self.members.is_empty() && self.rs_index_proof.is_none() {
+            self.begin_prestaged_rs_index(checkpoint);
+            self.index_prestaged_rs_slots(0..self.table.unicast_slot_count(), checkpoint);
+            self.seal_prestaged_rs_index(&[], checkpoint);
         }
     }
 
@@ -4116,6 +4146,9 @@ impl RibManager {
             })
             .collect();
         let mut visits = self.frozen_group_local_visit_budget(newly_held);
+        // No table or membership changes can interleave with this hook.
+        // Build a summary only on a refused capture, never on a send.
+        let mut host_counts = FastMap::default();
         for peer in peers {
             self.replacement_checkpoint(false);
             // A writer already dirty here may have missed a replacement before
@@ -4153,11 +4186,8 @@ impl RibManager {
                     } else {
                         let uc = self.grouped_advertised_unicast_lens(peer)?;
                         let vpn = self.grouped_vpn_advertised_lens(peer).unwrap_or([0; 2]);
-                        // A grouped member's advertised host keys depend on its
-                        // own-source split, its exact-export rejections and lane
-                        // substitutions, so they are not derivable without a
-                        // full advertised-view walk. Leave them unknown rather
-                        // than infer zero.
+                        // A successful capture seeds hosts from the proof.
+                        // Leave both unknown until we know we need a recount.
                         Some([
                             uc[0],
                             uc[1],
@@ -4198,27 +4228,11 @@ impl RibManager {
             if self.initial_group_admitted(peer).is_some() {
                 self.seed_initial_group_admitted_counts(peer);
             } else if let Some(mut previous) = previous {
-                // The bounded capture refused, so this clean member has no
-                // receipt. No mutating work was admitted since the hook and a
-                // failed capture publishes no Complete proof, so the group
-                // table still projects the pre-capture member view. Count its
-                // host keys in one checkpointed pass over the same unicast
-                // table as capture: at most one projected row per staged
-                // (prefix, path_id), including lane substitutions. A refusal
-                // can end capture early; this pass still visits the whole
-                // table, but never runs on capture success or on dirty retry.
-                if self.grouped_member_of(peer).is_some()
-                    && (previous[6] == usize::MAX || previous[7] == usize::MAX)
-                    && let Some(routes) = self.grouped_advertised_routes_iter(peer)
+                // No Complete proof: use the unchanged pre-capture projection.
+                if (previous[6] == usize::MAX || previous[7] == usize::MAX)
+                    && let Some(hosts) = self.refused_group_hosts(peer, &mut host_counts)
                 {
-                    let mut hosts = [0_usize; 2];
-                    for route in routes {
-                        if is_unicast_host(&route.prefix) {
-                            hosts[usize::from(matches!(route.prefix, Prefix::V6(_)))] += 1;
-                        }
-                    }
-                    previous[6] = hosts[0];
-                    previous[7] = hosts[1];
+                    previous[6..].copy_from_slice(&hosts);
                 }
                 self.set_initial_group_admitted_counts(peer, previous);
             }
