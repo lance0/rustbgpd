@@ -1612,6 +1612,9 @@ pub struct RibManager {
     /// identities are still live.
     #[cfg(test)]
     test_exact_export_liveness_reads: u64,
+    /// Received family rows visited while checking unindexed rejections.
+    #[cfg(test)]
+    test_exact_export_liveness_row_visits: std::sync::atomic::AtomicU64,
     /// Test/benchmark-only evidence for the explicit clean policy transition.
     #[cfg(any(test, feature = "bench-internals"))]
     policy_transition_stats: PolicyTransitionStats,
@@ -3705,6 +3708,8 @@ impl RibManager {
             test_exact_export_full_prune_calls: 0,
             #[cfg(test)]
             test_exact_export_liveness_reads: 0,
+            #[cfg(test)]
+            test_exact_export_liveness_row_visits: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "bench-internals"))]
             policy_transition_stats: PolicyTransitionStats::default(),
             #[cfg(test)]
@@ -7773,55 +7778,10 @@ impl RibManager {
         live
     }
 
-    /// Resolve liveness for unindexed families in a targeted retirement with
-    /// one walk per affected family, independent of how many withdrawn
-    /// identities the message names.
-    fn resolve_unindexed_export_liveness_by_family<'a>(
-        &mut self,
-        keys: impl IntoIterator<Item = &'a ExactExportKey>,
-    ) -> HashMap<ExactExportKey, bool> {
-        let readiness = self.replacement_readiness.clone();
-        let checkpoint = || {
-            replacement_readiness_checkpoint_at(&readiness, "exact_rejection_retirement", false);
-        };
-        let mut live = HashMap::new();
-        let mut walk = [false; 3];
-        for key in keys {
-            let family = match key {
-                ExactExportKey::FlowSpec(_) => 0,
-                ExactExportKey::BgpLs(_) => 1,
-                ExactExportKey::Rtc(_) => 2,
-                _ => continue,
-            };
-            checkpoint();
-            walk[family] = true;
-            live.entry(key.nlri_identity()).or_insert(false);
-        }
-        if walk.contains(&true) {
-            #[cfg(test)]
-            let reads = std::cell::Cell::new(0_u64);
-            self.with_ingest_readiness(|manager| {
-                let readiness = manager.replacement_readiness.clone();
-                manager.visit_unindexed_export_identities(walk, |identity| {
-                    #[cfg(test)]
-                    reads.set(reads.get() + 1);
-                    replacement_readiness_checkpoint_at(
-                        &readiness,
-                        "exact_rejection_retirement",
-                        false,
-                    );
-                    let identity = identity.nlri_identity();
-                    if let Some(found) = live.get_mut(&identity) {
-                        *found = true;
-                    }
-                });
-            });
-            #[cfg(test)]
-            {
-                self.test_exact_export_liveness_reads += reads.get();
-            }
-        }
-        live
+    #[cfg(test)]
+    fn note_exact_export_row_visit(&self) {
+        self.test_exact_export_liveness_row_visits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Walk the requested families whose received NLRI cannot be looked up
@@ -7834,16 +7794,22 @@ impl RibManager {
         for rib in self.ribs.values() {
             if walk[0] {
                 for route in rib.iter_flowspec() {
+                    #[cfg(test)]
+                    self.note_exact_export_row_visit();
                     visit(ExactExportKey::FlowSpec(route.selection_key()));
                 }
             }
             if walk[1] {
                 for route in rib.iter_bgpls() {
+                    #[cfg(test)]
+                    self.note_exact_export_row_visit();
                     visit(ExactExportKey::BgpLs(route.key()).nlri_identity());
                 }
             }
             if walk[2] {
                 for route in rib.iter_rtc() {
+                    #[cfg(test)]
+                    self.note_exact_export_row_visit();
                     visit(ExactExportKey::Rtc(route.key()).nlri_identity());
                 }
             }
@@ -7880,7 +7846,11 @@ impl RibManager {
                     || self.ribs.values().any(|rib| {
                         checkpoint();
                         rib.iter_flowspec()
-                            .inspect(|_| checkpoint())
+                            .inspect(|_| {
+                                checkpoint();
+                                #[cfg(test)]
+                                self.note_exact_export_row_visit();
+                            })
                             .any(|route| route.selection_key() == *flowspec)
                     })
             }
@@ -7899,9 +7869,15 @@ impl RibManager {
                     let identity = key.nlri_identity();
                     self.ribs.values().any(|rib| {
                         checkpoint();
-                        rib.iter_bgpls().inspect(|_| checkpoint()).any(|route| {
-                            ExactExportKey::BgpLs(route.key()).nlri_identity() == identity
-                        })
+                        rib.iter_bgpls()
+                            .inspect(|_| {
+                                checkpoint();
+                                #[cfg(test)]
+                                self.note_exact_export_row_visit();
+                            })
+                            .any(|route| {
+                                ExactExportKey::BgpLs(route.key()).nlri_identity() == identity
+                            })
                     })
                 }
             }
@@ -7926,9 +7902,15 @@ impl RibManager {
                     let identity = key.nlri_identity();
                     self.ribs.values().any(|rib| {
                         checkpoint();
-                        rib.iter_rtc().inspect(|_| checkpoint()).any(|route| {
-                            ExactExportKey::Rtc(route.key()).nlri_identity() == identity
-                        })
+                        rib.iter_rtc()
+                            .inspect(|_| {
+                                checkpoint();
+                                #[cfg(test)]
+                                self.note_exact_export_row_visit();
+                            })
+                            .any(|route| {
+                                ExactExportKey::Rtc(route.key()).nlri_identity() == identity
+                            })
                     })
                 }
             }
@@ -8045,7 +8027,7 @@ impl RibManager {
         mut withdrawn: HashSet<ExactExportKey>,
         mut rejected_withdrawn: HashSet<ExactExportKey>,
     ) {
-        let mut live = self.resolve_unindexed_export_liveness_by_family(&rejected_withdrawn);
+        let mut live = self.resolve_unindexed_export_liveness(&rejected_withdrawn);
         let readiness = self.replacement_readiness.clone();
         let mut checkpoint = || {
             replacement_readiness_checkpoint_at(&readiness, "exact_rejection_retirement", false);

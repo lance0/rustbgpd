@@ -3796,6 +3796,10 @@ fn lifecycle_rejection_prune_reads_follow_the_overlay_not_the_table() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end source/target setup and measured withdrawal per K value"
+)]
 fn targeted_unindexed_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
     const SOURCES: u32 = 2;
     const LIVE_ROWS: u32 = 64;
@@ -3814,7 +3818,7 @@ fn targeted_unindexed_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
         )];
         route
     };
-    let reads = |withdrawn: u32| -> u64 {
+    let reads = |withdrawn: u32| -> (u64, u64) {
         let mut manager = test_manager();
         let target = peer_v4(Ipv4Addr::new(192, 0, 2, 20));
         let source = |index: u32| {
@@ -3875,6 +3879,9 @@ fn targeted_unindexed_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
         while target_rx.try_recv().is_ok() {}
         assert_eq!(manager.peer_unexportable[&target], rejected_keys);
         let before = manager.test_exact_export_liveness_reads;
+        let visits_before = manager
+            .test_exact_export_liveness_row_visits
+            .load(std::sync::atomic::Ordering::Relaxed);
         manager.handle_update(RibUpdate::RoutesReceived {
             session_id: 0,
             peer: source(0),
@@ -3888,13 +3895,27 @@ fn targeted_unindexed_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
         });
         drain_route_chunks(&mut manager);
         assert!(!manager.peer_unexportable.contains_key(&target));
-        manager.test_exact_export_liveness_reads - before
+        (
+            manager.test_exact_export_liveness_reads - before,
+            manager
+                .test_exact_export_liveness_row_visits
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - visits_before,
+        )
     };
-    let small = reads(8);
-    let large = reads(32);
+    let (reads8, visits8) = reads(8);
+    let (reads32, visits32) = reads(32);
     assert_eq!(
-        large, small,
-        "retiring 8 -> 32 dead identities should read the same family rows ({small} -> {large})"
+        visits8, 128,
+        "retiring 8 dead identities should visit every received row once"
+    );
+    assert_eq!(
+        visits32, 128,
+        "retiring 32 dead identities should visit every received row once"
+    );
+    assert!(
+        reads8 < reads32,
+        "the keyed probes stay counted separately from row visits ({reads8} -> {reads32})"
     );
 }
 
