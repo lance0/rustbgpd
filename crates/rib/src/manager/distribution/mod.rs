@@ -1541,6 +1541,7 @@ enum CleanPolicyTransitionPhase {
     BuildInventory {
         source: usize,
         destination: usize,
+        rs_asns: Option<Vec<u32>>,
         keys: Option<Vec<(Prefix, u32)>>,
         cursor: usize,
         inventory: Box<super::update_groups::CleanPolicyTransitionInventoryBuilder>,
@@ -3570,6 +3571,7 @@ impl RibManager {
                             pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
                                 source,
                                 destination,
+                                rs_asns: None,
                                 keys: None,
                                 cursor: 0,
                                 inventory: Box::default(),
@@ -3619,6 +3621,7 @@ impl RibManager {
                 pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
                     source,
                     destination,
+                    rs_asns: None,
                     keys: None,
                     cursor: 0,
                     inventory:
@@ -3629,52 +3632,56 @@ impl RibManager {
             CleanPolicyTransitionPhase::BuildInventory {
                 source,
                 destination,
+                mut rs_asns,
                 mut keys,
                 mut cursor,
                 mut inventory,
             } => {
-                // The cohort's RS ASNs (typically zero or one distinct
-                // value): the inventory walk interns control rules for
-                // them so rs-control members can ride the shared cohort.
-                let mut rs_asns = pending
-                    .replacements
-                    .iter().inspect(|_| checkpoint())
-                    .filter_map(|replacement| manager.peer_rs_control.get(&replacement.peer).copied())
-                    .collect::<Vec<u32>>();
-                rs_asns.sort_unstable();
-                rs_asns.dedup();
+                // Membership is frozen. Do not scan the cohort again on
+                // each page of the repair or the cold inventory walk.
+                let servers = rs_asns.get_or_insert_with(|| {
+                    let mut servers = pending.replacements.iter().inspect(|_| checkpoint())
+                        .filter_map(|replacement| manager.peer_rs_control.get(&replacement.peer).copied())
+                        .collect::<Vec<_>>();
+                    servers.sort_unstable();
+                    servers.dedup();
+                    servers
+                });
                 if keys.is_none() {
                     // A prestaged inventory re-checked against the churned
                     // keys equals this fenced walk. Seal the reconciled
                     // vectors once, then validate their aligned proof.
-                    match manager.take_prestaged_transition_inventory(source, destination, &rs_asns) {
+                    let Some(outcome) = manager.poll_prestaged_transition_inventory(source, destination, servers) else {
+                        pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, rs_asns, keys, cursor, inventory });
+                        return CleanPolicyTransitionAdvance::Continue(pending);
+                    };
+                    match outcome {
                         super::update_groups::PrestagedInventoryOutcome::Ready(prestaged, probe) => {
                             let inventory = Box::new(prestaged.finish(&mut |force| manager.replacement_checkpoint(force)));
                             let probe_cache = manager.prestaged_transition_probe_cache(destination, &inventory, probe);
                             debug!(announce_len = inventory.announce.len(), "clean policy transition entering ProbeAndPrepare with prestaged inventory");
                             pending.phase = Some(clean_inventory_ready(
-                                source, destination, inventory, probe_cache, &rs_asns,
+                                source, destination, inventory, probe_cache, servers,
                                 pending.replacements.len(), &mut || checkpoint(),
                             ));
-                            super::retire_vec(&mut rs_asns, &mut || checkpoint());
                             return CleanPolicyTransitionAdvance::Continue(pending);
                         }
                         super::update_groups::PrestagedInventoryOutcome::Degraded(cause) => {
                             manager.debug_refused_clean_inventory(source, destination, None);
-                            pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
+                            pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, rs_asns, keys, cursor, inventory });
                             return CleanPolicyTransitionAdvance::Fallback(pending, cause);
                         }
                         super::update_groups::PrestagedInventoryOutcome::Unusable(cause) => {
                             if matches!(pending.preparation, Some(CohortPreparation::Resume(_))) {
                                 // Never rebuild an invalidated retry inventory in one fenced turn.
-                                pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
+                                pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, rs_asns, keys, cursor, inventory });
                                 return CleanPolicyTransitionAdvance::Fallback(pending, cause);
                             }
                             let Some(snapshot) =
                                 manager.begin_clean_policy_transition_inventory(source, destination)
                             else {
                                 manager.debug_refused_clean_inventory(source, destination, None);
-                                pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
+                                pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, rs_asns, keys, cursor, inventory });
                                 return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::InventoryRejected);
                             };
                             manager.note_paced_fallback(PacedJob::PolicyInventory, cause, None);
@@ -3682,6 +3689,7 @@ impl RibManager {
                             pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
                                 source,
                                 destination,
+                                rs_asns,
                                 keys,
                                 cursor,
                                 inventory,
@@ -3705,11 +3713,11 @@ impl RibManager {
                         source,
                         destination,
                         &snapshot[cursor..end],
-                        &rs_asns,
+                        servers,
                         &mut inventory,
                     ) {
                         manager.debug_refused_clean_inventory(source, destination, None);
-                        pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, keys, cursor, inventory });
+                        pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory { source, destination, rs_asns, keys, cursor, inventory });
                         return CleanPolicyTransitionAdvance::Fallback(pending, cause);
                     }
                     cursor = end;
@@ -3721,6 +3729,7 @@ impl RibManager {
                     pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
                         source,
                         destination,
+                        rs_asns,
                         keys,
                         cursor,
                         inventory,
@@ -3730,7 +3739,7 @@ impl RibManager {
                         super::retire_vec(keys, &mut || manager.replacement_checkpoint_at("retirement", false));
                     }
                     manager.replacement_checkpoint(true);
-                    if !rs_asns.is_empty() {
+                    if !servers.is_empty() {
                         manager.group_ribs.get_mut(&destination)
                             .expect("inventory checked the group")
                             .seal_empty_rs_index();
@@ -3747,11 +3756,10 @@ impl RibManager {
                         destination,
                         inventory,
                         SharedUnicastProbeCache::default(),
-                        &rs_asns,
+                        servers,
                         pending.replacements.len(),
                         &mut || checkpoint(),
                     ));
-                    super::retire_vec(&mut rs_asns, &mut || checkpoint());
                 }
                 CleanPolicyTransitionAdvance::Continue(pending)
             }

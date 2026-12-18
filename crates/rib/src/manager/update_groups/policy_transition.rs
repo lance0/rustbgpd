@@ -9,7 +9,10 @@ use super::{
 use crate::PeerId;
 use tracing::info;
 
-use crate::fast_hash::{AddrMap, FastSet, FastState, ShardedMap};
+use crate::adj_rib_out::BucketCursor;
+use crate::fast_hash::{AddrMap, FastSet, ShardedMap};
+use crate::manager::POLICY_TRANSITION_ROUTE_SLICE;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// One `None` arm of the clean-transition inventory walk. Every arm
 /// degrades the WHOLE cohort back to the authoritative per-peer path,
@@ -142,6 +145,9 @@ pub(in crate::manager) struct PrestagedTransitionInventory {
     /// Later appends are dirty by construction and are reconciled at the fence.
     initial_slots: usize,
     complete: bool,
+    /// Only while `BuildInventory` owns the fence. No group writes or seam
+    /// admission can interleave with a partially repaired payload.
+    repair: Option<Box<InventoryRepair>>,
     blocks: Vec<InventoryBlock>,
     /// Owned rows probed in bounded slices and reconciled before final sealing.
     pub(in crate::manager) announce: Vec<Route>,
@@ -185,74 +191,203 @@ impl PrestagedTransitionInventory {
         let route = &self.announce[index];
         ((route.prefix, route.path_id) == key).then_some(index)
     }
+}
 
-    /// Each location is from the immutable walk. Apply shrinkage before
-    /// growth so the existing unfenced headroom covers a bounded net gain.
-    fn apply_row_changes(
-        &mut self,
-        mut removals: Vec<usize>,
-        mut replacements: FastMap<usize, (&Route, Option<NextHopAction>, u32)>,
-        additions: Vec<(&Route, Option<NextHopAction>, u32)>,
-        checkpoint: impl Fn(),
-    ) -> Vec<usize> {
-        let mut changed_positions = Vec::with_capacity(replacements.len() + additions.len());
-        // Remove from high to low so every remaining hole still has its
-        // original index. A replacement at the old tail follows its row.
-        removals.sort_unstable();
-        for index in removals.into_iter().rev() {
+/// Drain source-only keys first, then every destination write. This preserves
+/// the first-write slot without building or sorting a union of the two logs.
+struct InventoryRepair {
+    logs: [InventoryLog; 2],
+    cursors: [BucketCursor; 2],
+    removals: BTreeSet<usize>,
+    additions: BTreeMap<(Prefix, u32), (Option<NextHopAction>, u32)>,
+    // Only needed for the bounded re-probe. Tail moves follow the row.
+    changed: BTreeSet<usize>,
+    growth: Option<PayloadGrowth>,
+    prior_count: usize,
+    dirty_keys: usize,
+    touched_rows: usize,
+    changed_rows: usize,
+    started: std::time::Instant,
+}
+
+/// Net growth beyond the reserved suffix must not let `Vec::push` copy the
+/// entire old payload in one poll. Move the aligned rows under the same cap.
+struct PayloadGrowth {
+    routes: std::vec::IntoIter<Route>,
+    hops: std::vec::IntoIter<Option<NextHopAction>>,
+    rules: std::vec::IntoIter<u32>,
+}
+
+impl InventoryRepair {
+    fn new(logs: [InventoryLog; 2], prior_count: usize) -> Self {
+        Self {
+            logs,
+            cursors: Default::default(),
+            removals: BTreeSet::new(),
+            additions: BTreeMap::new(),
+            changed: BTreeSet::new(),
+            growth: None,
+            prior_count,
+            dirty_keys: 0,
+            touched_rows: 0,
+            changed_rows: 0,
+            started: std::time::Instant::now(),
+        }
+    }
+
+    /// Precommit lag can end the job on any page. The logs contain only
+    /// Copy entries, but the pending changes and displaced rows need drops.
+    fn retire_with(&mut self, mut checkpoint: impl FnMut()) {
+        while self.removals.pop_last().is_some() {
             checkpoint();
-            let last = self.announce.len() - 1;
-            if let Some(change) = replacements.remove(&last) {
-                replacements.insert(index, change);
+        }
+        while self.additions.pop_last().is_some() {
+            checkpoint();
+        }
+        if let Some(growth) = self.growth.take() {
+            for _ in growth.routes {
+                checkpoint();
             }
+            for _ in growth.hops {
+                checkpoint();
+            }
+        }
+    }
+
+    fn next_key(
+        &mut self,
+        new: &GroupRibOut,
+        budget: &mut usize,
+    ) -> Option<((Prefix, u32), Option<u32>)> {
+        while let Some((key, _)) = self.cursors[0].next(&mut self.logs[0], budget) {
+            if !self.logs[1].contains_key(&key) {
+                return Some((key, new.table.handle(&key.0, key.1)));
+            }
+        }
+        self.cursors[1].next(&mut self.logs[1], budget)
+    }
+
+    fn reconcile(
+        &mut self,
+        state: &mut PrestagedTransitionInventory,
+        key: (Prefix, u32),
+        slot: Option<u32>,
+        old: &GroupRibOut,
+        new: &GroupRibOut,
+    ) {
+        let position = slot.and_then(|slot| state.original_position(slot, key));
+        self.dirty_keys += 1;
+        self.touched_rows += usize::from(position.is_some());
+        state.clear_failure(key);
+        if let Some(route) = new.table.get(&key.0, key.1) {
+            match inventory_entry(old, new, route, &state.rs_asns, &mut state.classes) {
+                Err(term) => state.fail(key, term),
+                Ok(InventoryEntry::Unchanged) => {}
+                Ok(InventoryEntry::Changed { next_hop, rule }) => {
+                    self.changed_rows += 1;
+                    if let Some(index) = position {
+                        // Replacing the same key cannot invalidate a later
+                        // original_position check, even on a recycled slot.
+                        #[cfg(test)]
+                        crate::manager::slice_timing::record_work("fenced_compaction_visits", 1);
+                        state.announce[index] = route.clone();
+                        state.next_hop_override[index] = next_hop;
+                        state.rules[index] = rule;
+                        if state.probe.is_some()
+                            && self.changed_rows <= POLICY_TRANSITION_ROUTE_SLICE
+                        {
+                            self.changed.insert(index);
+                        }
+                    } else {
+                        self.additions.insert(key, (next_hop, rule));
+                    }
+                    return;
+                }
+            }
+        }
+        if let Some(index) = position {
+            self.removals.insert(index);
+        }
+    }
+
+    fn compact(
+        &mut self,
+        state: &mut PrestagedTransitionInventory,
+        new: &GroupRibOut,
+        budget: &mut usize,
+        mut checkpoint: impl FnMut(),
+    ) -> bool {
+        // Highest hole first: pending removals keep their original indices.
+        while !self.removals.is_empty() {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            checkpoint();
+            let index = self.removals.pop_last().unwrap();
+            let last = state.announce.len() - 1;
             #[cfg(test)]
             crate::manager::slice_timing::record_work(
                 "fenced_compaction_visits",
                 1 + usize::from(index != last),
             );
-            self.announce.swap_remove(index);
-            self.next_hop_override.swap_remove(index);
-            self.rules.swap_remove(index);
-            if let Some(probe) = &mut self.probe {
+            state.announce.swap_remove(index);
+            state.next_hop_override.swap_remove(index);
+            state.rules.swap_remove(index);
+            if let Some(probe) = &mut state.probe {
                 probe.forget_length_at(index);
                 probe.encoded_lengths.swap_remove(index);
+                if self.changed.remove(&last) {
+                    self.changed.insert(index);
+                }
             }
         }
-        for (index, (route, next_hop, rule)) in replacements {
-            checkpoint();
-            #[cfg(test)]
-            crate::manager::slice_timing::record_work("fenced_compaction_visits", 1);
-            self.announce[index] = route.clone();
-            self.next_hop_override[index] = next_hop;
-            self.rules[index] = rule;
-            changed_positions.push(index);
+        let needed = state.announce.len() + self.additions.len();
+        if self.growth.is_none()
+            && (needed > state.announce.capacity()
+                || needed > state.next_hop_override.capacity()
+                || needed > state.rules.capacity())
+        {
+            self.growth = Some(PayloadGrowth {
+                routes: std::mem::replace(&mut state.announce, Vec::with_capacity(needed))
+                    .into_iter(),
+                hops: std::mem::replace(&mut state.next_hop_override, Vec::with_capacity(needed))
+                    .into_iter(),
+                rules: std::mem::replace(&mut state.rules, Vec::with_capacity(needed)).into_iter(),
+            });
         }
-        for (route, next_hop, rule) in additions {
-            checkpoint();
-            #[cfg(test)]
-            if self.announce.capacity() == self.announce.len()
-                || self.next_hop_override.capacity() == self.next_hop_override.len()
-                || self.probe.as_ref().is_some_and(|proof| {
-                    proof.encoded_lengths.capacity() == proof.encoded_lengths.len()
-                })
-            {
-                crate::manager::slice_timing::record_work(
-                    "fenced_compaction_visits",
-                    self.announce.len(),
-                );
+        if let Some(growth) = &mut self.growth {
+            while growth.routes.len() > 0 {
+                if *budget == 0 {
+                    return false;
+                }
+                *budget -= 1;
+                checkpoint();
+                #[cfg(test)]
+                crate::manager::slice_timing::record_work("fenced_compaction_visits", 1);
+                state.announce.push(growth.routes.next().unwrap());
+                state.next_hop_override.push(growth.hops.next().unwrap());
+                state.rules.push(growth.rules.next().unwrap());
             }
-            changed_positions.push(self.announce.len());
-            self.announce.push(route.clone());
-            self.next_hop_override.push(next_hop);
-            self.rules.push(rule);
-            if let Some(probe) = &mut self.probe {
+            self.growth = None;
+        }
+        while !self.additions.is_empty() {
+            if *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            checkpoint();
+            let ((prefix, path), (next_hop, rule)) = self.additions.pop_first().unwrap();
+            let route = new.table.get(&prefix, path).expect("fenced destination");
+            if let Some(probe) = &mut state.probe {
+                self.changed.insert(state.announce.len());
                 probe.encoded_lengths.push(0);
             }
+            state.announce.push(route.clone());
+            state.next_hop_override.push(next_hop);
+            state.rules.push(rule);
         }
-        if let Some(probe) = &mut self.probe {
-            probe.cursor = self.announce.len();
-        }
-        changed_positions
+        true
     }
 }
 
@@ -285,6 +420,7 @@ impl OptionalInventoryRetirement {
             cursor: _,
             initial_slots: _,
             complete: _,
+            repair: _,
             blocks,
             announce,
             next_hop_override,
@@ -656,6 +792,7 @@ impl RibManager {
             cursor: 0,
             initial_slots,
             complete: false,
+            repair: None,
             blocks: Vec::with_capacity(initial_slots.div_ceil(64)),
             announce: Vec::new(),
             next_hop_override: Vec::new(),
@@ -779,171 +916,161 @@ impl RibManager {
         Some(end == prestaged.initial_slots)
     }
 
-    /// Under the fence: turn the prestaged inventory for `source` →
-    /// `destination` into the exact inventory a fenced full walk of the
-    /// current tables would build, re-checking only the keys churn touched
-    /// since the walk began. Always consumes the prestaged inventory and
-    /// stops both groups' key logs.
+    /// Drive the same fenced pages to completion for direct inventory oracles.
+    #[cfg(test)]
     pub(in crate::manager) fn take_prestaged_transition_inventory(
         &mut self,
         source: usize,
         destination: usize,
         rs_asns: &[u32],
     ) -> PrestagedInventoryOutcome {
+        loop {
+            if let Some(outcome) =
+                self.poll_prestaged_transition_inventory(source, destination, rs_asns)
+            {
+                return outcome;
+            }
+        }
+    }
+
+    /// `None` parks `BuildInventory` with both logs detached. The actor still
+    /// owns the unsealed fence, so neither table can change between pages.
+    pub(in crate::manager) fn poll_prestaged_transition_inventory(
+        &mut self,
+        source: usize,
+        destination: usize,
+        rs_asns: &[u32],
+    ) -> Option<PrestagedInventoryOutcome> {
+        use PrestagedInventoryOutcome::{Degraded, Ready, Unusable};
         let OptionalInventoryRetirement {
             inventory, logs, ..
         } = self.take_optional_inventory_retirement();
-        let Some(mut prestaged) = inventory else {
-            return PrestagedInventoryOutcome::Unusable(PacedFallbackCause::InventoryMissing);
+        let Some(mut state) = inventory else {
+            return Some(Unusable(PacedFallbackCause::InventoryMissing));
         };
-        let usable = (prestaged.source, prestaged.destination) == (source, destination)
-            && logs.iter().all(Option::is_some)
-            && rs_asns
+        let outcome = if let Some(repair) = state.repair.take() {
+            self.repair_inventory_page(&mut state, repair)
+        } else if (state.source, state.destination) != (source, destination)
+            || logs.iter().any(Option::is_none)
+            || !rs_asns
                 .iter()
-                .all(|asn| prestaged.rs_asns.binary_search(asn).is_ok());
-        let mut dirty = FastSet::default();
-        // Only a complete walk is reconciled. One that stopped early answers
-        // from its stopped row, so churn elsewhere must not cost this turn.
-        if usable && prestaged.complete {
-            dirty = self.reserve_dirty_union(&logs);
-            for log in logs.iter().flatten() {
-                for &key in log.keys() {
-                    self.replacement_checkpoint(false);
-                    debug_assert!(dirty.len() < dirty.capacity() || dirty.contains(&key));
-                    dirty.insert(key);
-                }
-            }
-        }
-        let outcome = if usable {
-            self.recheck_prestaged_transition_inventory(
-                &mut prestaged,
-                &dirty,
-                logs[1].as_ref().expect("checked both logs"),
-            )
+                .all(|asn| state.rs_asns.binary_search(asn).is_ok())
+        {
+            Some(Unusable(PacedFallbackCause::InventoryIncomplete))
+        } else if !clean_inventory_pair(&self.group_ribs[&source], &self.group_ribs[&destination]) {
+            Some(Degraded(PacedFallbackCause::InventoryRejected))
+        } else if !state.complete {
+            // A stopped walk answers from its failed row alone.
+            Some(self.recheck_prestaged_transition_inventory(&mut state))
         } else {
-            PrestagedInventoryOutcome::Unusable(PacedFallbackCause::InventoryIncomplete)
+            let started = std::time::Instant::now();
+            let logs = logs.map(Option::unwrap);
+            let prior_count = state.announce.len();
+            if let Some(mut probe) = state
+                .probe
+                .take_if(|p| p.cursor != prior_count || p.encoded_lengths.len() != prior_count)
+            {
+                self.note_paced_fallback(
+                    PacedJob::PolicyInventory,
+                    PacedFallbackCause::ProofState,
+                    None,
+                );
+                probe.retire_with(&mut || self.replacement_checkpoint(false));
+            }
+            if logs.iter().all(ShardedMap::is_empty) {
+                tracing::debug!(
+                    target: "rustbgpd_rib::clean_export_probe",
+                    path = "unchanged", dirty_keys = 0, touched_rows = 0, changed_rows = 0,
+                    proof_retained = state.probe.is_some(), elapsed_us = started.elapsed().as_micros(),
+                    "clean policy transition prestaged payload reconciled"
+                );
+                Some(self.recheck_prestaged_transition_inventory(&mut state))
+            } else {
+                self.repair_inventory_page(
+                    &mut state,
+                    Box::new(InventoryRepair::new(logs, prior_count)),
+                )
+            }
         };
-        // Keys and first-write handles are Copy. Dropping the tables frees
-        // their fixed set of shards without a second bucket walk.
-        drop(logs);
-        self.replacement_checkpoint(false);
-        // The walk indexed the original slots. This includes every later write
-        // to an original or appended slot when sealing the RS-control index.
-        let mut rs_logged = (matches!(outcome, PrestagedInventoryOutcome::Ready(..))
-            && prestaged.memberless
-            && !prestaged.rs_asns.is_empty())
-        .then(|| {
-            dirty
-                .iter()
-                .inspect(|_| self.replacement_checkpoint(false))
-                .copied()
-                .collect::<Vec<_>>()
-        });
-        crate::manager::retire_hash_set(&mut dirty, &mut || self.replacement_checkpoint(false));
-        self.prestaged_inventory = Some(prestaged);
-        self.retire_prestaged_transition_inventory();
-        if let Some(logged) = &mut rs_logged {
-            let readiness = &self.replacement_readiness;
-            if let Some(group) = self.group_ribs.get_mut(&destination)
+        let seal =
+            matches!(outcome, Some(Ready(..))) && state.memberless && !state.rs_asns.is_empty();
+        self.prestaged_inventory = Some(state);
+        if outcome.is_some() {
+            self.retire_prestaged_transition_inventory();
+            if seal
+                && let Some(group) = self.group_ribs.get_mut(&destination)
                 && group.members.is_empty()
                 && group.rs_members.is_empty()
             {
-                group.seal_prestaged_rs_index(logged, &mut || {
-                    crate::manager::checkpoint_with_summary_reader(readiness, None, false, None);
-                });
+                group.seal_prestaged_rs_index(&[], &mut || {});
             }
-            crate::manager::retire_vec(logged, &mut || self.replacement_checkpoint(false));
         }
         outcome
     }
 
-    /// An empty set sized for the union of both key logs: keys churned in
-    /// both groups count once, at one lookup per key of the smaller log.
-    fn reserve_dirty_union(&self, logs: &[Option<InventoryLog>; 2]) -> FastSet<(Prefix, u32)> {
-        self.replacement_checkpoint(true);
-        let capacity = match logs {
-            [Some(a), Some(b)] => {
-                let (large, small) = if a.len() >= b.len() { (a, b) } else { (b, a) };
-                large.len()
-                    + small
-                        .keys()
-                        .filter(|key| {
-                            self.replacement_checkpoint(false);
-                            !large.contains_key(*key)
-                        })
-                        .count()
-            }
-            _ => logs.iter().flatten().map(ShardedMap::len).sum(),
-        };
-        let dirty = FastSet::with_capacity_and_hasher(capacity, FastState::default());
-        self.replacement_checkpoint(true);
-        dirty
-    }
-
-    /// Reconcile only touched rows. The three vectors retain their common
-    /// physical row order and backing storage through final payload sealing.
-    fn reconcile_prestaged_transition_rows(
-        &self,
-        prestaged: &mut PrestagedTransitionInventory,
-        dirty: &FastSet<(Prefix, u32)>,
-        destination_writes: &InventoryLog,
-        old: &GroupRibOut,
-        new: &GroupRibOut,
-    ) {
-        let checkpoint = || self.replacement_checkpoint(false);
-        let started = std::time::Instant::now();
-        let prior_count = prestaged.announce.len();
-        if let Some(mut probe) = prestaged.probe.take_if(|probe| {
-            probe.cursor != prior_count || probe.encoded_lengths.len() != prior_count
-        }) {
-            self.note_paced_fallback(
-                PacedJob::PolicyInventory,
-                PacedFallbackCause::ProofState,
-                None,
+    fn repair_inventory_page(
+        &mut self,
+        state: &mut PrestagedTransitionInventory,
+        mut repair: Box<InventoryRepair>,
+    ) -> Option<PrestagedInventoryOutcome> {
+        let mut budget = POLICY_TRANSITION_ROUTE_SLICE;
+        let (source, destination) = (state.source, state.destination);
+        let index = state.memberless && !state.rs_asns.is_empty();
+        while let Some((key, slot)) = repair.next_key(&self.group_ribs[&destination], &mut budget) {
+            self.replacement_checkpoint(false);
+            repair.reconcile(
+                state,
+                key,
+                slot,
+                &self.group_ribs[&source],
+                &self.group_ribs[&destination],
             );
-            probe.retire_with(&mut || checkpoint());
-        }
-        let mut removals = Vec::new();
-        let mut replacements = FastMap::default();
-        let mut additions = Vec::new();
-        for &key in dirty {
-            checkpoint();
-            // Source-only writes leave the destination handle unchanged.
-            let slot = destination_writes
-                .get(&key)
-                .copied()
-                .unwrap_or_else(|| new.table.handle(&key.0, key.1));
-            let position = slot.and_then(|slot| prestaged.original_position(slot, key));
-            prestaged.clear_failure(key);
-            if let Some(route) = new.table.get(&key.0, key.1) {
-                match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
-                    Err(term) => prestaged.fail(key, term),
-                    Ok(InventoryEntry::Unchanged) => {}
-                    Ok(InventoryEntry::Changed { next_hop, rule }) => {
-                        if let Some(index) = position {
-                            replacements.insert(index, (route, next_hop, rule));
-                        } else {
-                            additions.push((route, next_hop, rule));
-                        }
-                        continue;
-                    }
+            if index {
+                let group = self
+                    .group_ribs
+                    .get_mut(&destination)
+                    .expect("fenced destination");
+                if group.members.is_empty()
+                    && group.rs_members.is_empty()
+                    && group.rs_index_proof != Some(super::RsIndexProof::Founder)
+                {
+                    group.reindex_rs_keys(&[key], &mut || {});
                 }
             }
-            if let Some(index) = position {
-                removals.push(index);
-            }
         }
-
-        let touched_rows = removals.len() + replacements.len();
-        let mut changed_positions =
-            prestaged.apply_row_changes(removals, replacements, additions, checkpoint);
-        let changed_rows = changed_positions.len();
-        if let Some(mut probe) = prestaged.probe.take_if(|probe| {
+        if repair.logs.iter().any(|log| !log.is_empty()) {
+            state.repair = Some(repair);
+            return None;
+        }
+        let checkpoint = || self.replacement_checkpoint(false);
+        if let Some(mut probe) = state
+            .probe
+            .take_if(|_| repair.changed_rows > POLICY_TRANSITION_ROUTE_SLICE)
+        {
+            self.note_paced_fallback(
+                PacedJob::PolicyInventory,
+                PacedFallbackCause::DirtyProofRetired,
+                None,
+            );
+            probe.retire_with(&mut &checkpoint);
+        }
+        if !repair.compact(
+            state,
+            &self.group_ribs[&destination],
+            &mut budget,
+            checkpoint,
+        ) {
+            state.repair = Some(repair);
+            return None;
+        }
+        if let Some(mut probe) = state.probe.take_if(|probe| {
+            probe.cursor = state.announce.len();
+            let positions = repair.changed.iter().copied().collect::<Vec<_>>();
             !crate::manager::distribution::reprobe_prestaged_transition_rows(
-                &prestaged.announce,
-                &prestaged.next_hop_override,
+                &state.announce,
+                &state.next_hop_override,
                 probe,
-                &changed_positions,
+                &positions,
                 &mut &checkpoint,
             )
         }) {
@@ -952,33 +1079,26 @@ impl RibManager {
                 PacedFallbackCause::DirtyProofRetired,
                 None,
             );
-            probe.retire_with(&mut || checkpoint());
+            probe.retire_with(&mut &checkpoint);
         }
-        let path = if dirty.is_empty() {
-            "unchanged"
-        } else if prior_count == prestaged.announce.len() {
+        let path = if repair.prior_count == state.announce.len() {
             "patch"
         } else {
             "resize"
         };
-        crate::manager::retire_vec(&mut changed_positions, &mut || checkpoint());
         tracing::debug!(
             target: "rustbgpd_rib::clean_export_probe",
-            path,
-            dirty_keys = dirty.len(),
-            touched_rows,
-            changed_rows,
-            proof_retained = prestaged.probe.is_some(),
-            elapsed_us = started.elapsed().as_micros(),
+            path, dirty_keys = repair.dirty_keys, touched_rows = repair.touched_rows,
+            changed_rows = repair.changed_rows, proof_retained = state.probe.is_some(),
+            elapsed_us = repair.started.elapsed().as_micros(),
             "clean policy transition prestaged payload reconciled"
         );
+        Some(self.recheck_prestaged_transition_inventory(state))
     }
 
     fn recheck_prestaged_transition_inventory(
         &self,
         prestaged: &mut PrestagedTransitionInventory,
-        dirty: &FastSet<(Prefix, u32)>,
-        destination_writes: &InventoryLog,
     ) -> PrestagedInventoryOutcome {
         let (source, destination) = (prestaged.source, prestaged.destination);
         let (Some(old), Some(new)) = (
@@ -987,9 +1107,6 @@ impl RibManager {
         ) else {
             return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
         };
-        if !clean_inventory_pair(old, new) {
-            return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
-        }
         if !prestaged.complete {
             // The walk stopped at its first failure. While that key still
             // fails, it refutes the pair without the rows behind it.
@@ -1011,7 +1128,6 @@ impl RibManager {
         let checkpoint = || {
             self.replacement_checkpoint_at("shared_inventory", false);
         };
-        self.reconcile_prestaged_transition_rows(prestaged, dirty, destination_writes, old, new);
         // Rules are relative to the walk's ASN superset, which covers the
         // cohort's own ASNs: every verdict the cohort needs reads them.
         let mut inventory = CleanPolicyTransitionInventoryBuilder {
@@ -1116,6 +1232,9 @@ impl RibManager {
         let Some(mut prestaged) = inventory else {
             return;
         };
+        if let Some(mut repair) = prestaged.repair.take() {
+            repair.retire_with(|| self.replacement_checkpoint(false));
+        }
         // As in retire_plain_shards, these maps have no entry destructors.
         // Draining a sparse proof would visit its buckets inside the fence.
         drop((
@@ -2135,24 +2254,28 @@ mod growth_tests {
     }
 
     #[test]
-    fn dirty_union_reserves_overlap_once_before_filling() {
-        let prefix =
-            |index: u32| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + index), 32));
-        let mut logs = [ShardedMap::default(), ShardedMap::default()];
-        for index in 0..32_768 {
-            logs[0].insert((prefix(index), 0), Some(index));
-            logs[1].insert((prefix(index + 16_384), 0), None);
+    fn overlapping_logs_visit_each_key_once_under_the_bucket_budget() {
+        let prefix = |i| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000_u32 + i), 32));
+        let mut logs = [InventoryLog::default(), InventoryLog::default()];
+        for i in 0..32_768 {
+            logs[0].insert((prefix(i), 0), None);
+            logs[1].insert((prefix(i + 16_384), 0), Some(i));
         }
-        let dirty = inventory_manager().reserve_dirty_union(&logs.map(Some));
-        assert!(dirty.is_empty());
-        assert!(
-            dirty.capacity() >= 49_152,
-            "the union is reserved before filling"
-        );
-        assert!(
-            dirty.capacity() < 65_536,
-            "keys churned in both groups count once"
-        );
+        let manager = inventory_manager();
+        let mut repair = InventoryRepair::new(logs, 0);
+        let mut seen = FastSet::default();
+        while repair.logs.iter().any(|log| !log.is_empty()) {
+            let mut budget = crate::manager::POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE;
+            while let Some(((key, _), slot)) = repair.next_key(&manager.group_ribs[&2], &mut budget)
+            {
+                if let Some(i) = slot {
+                    assert_eq!(key, prefix(i + 16_384));
+                }
+                assert!(seen.insert(key));
+            }
+            assert!(budget == 0 || repair.logs.iter().all(ShardedMap::is_empty));
+        }
+        assert_eq!(seen.len(), 49_152);
     }
 
     fn inventory_manager() -> RibManager {
