@@ -515,6 +515,11 @@ impl RibManager {
             inventory_degraded(source, destination, None, "destination group missing");
             return Err(PacedFallbackCause::InventoryRejected);
         };
+        // The pre-seal actor fence (`sealed_pair() == None`) guarantees that
+        // neither group mutates during `BuildInventory`. Checking slot count
+        // and live length here is defense in depth only: a balanced
+        // withdraw+insert could reuse a visited LIFO slot with equal counts
+        // if the fence were ever relaxed.
         if new.table.unicast_slot_count() != slot_limit || old.table.len() != new.table.len() {
             inventory_degraded(source, destination, None, "destination table drift");
             return Err(PacedFallbackCause::InventoryRejected);

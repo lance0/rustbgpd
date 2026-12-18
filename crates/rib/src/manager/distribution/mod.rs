@@ -2121,6 +2121,14 @@ impl PendingCleanPolicyTransition {
     }
 
     #[cfg(test)]
+    pub(super) fn in_build_inventory(&self) -> bool {
+        matches!(
+            self.phase.as_ref(),
+            Some(CleanPolicyTransitionPhase::BuildInventory { .. })
+        )
+    }
+
+    #[cfg(test)]
     pub(super) fn probe_inventory(
         &self,
     ) -> Option<&super::update_groups::CleanPolicyTransitionInventory> {
@@ -3802,6 +3810,8 @@ impl RibManager {
                         inventory,
                     });
                 } else {
+                    // Defense-in-depth cardinality check; the pre-seal fence is
+                    // the freshness guarantee across `BuildInventory` pages.
                     if manager
                         .group_ribs
                         .get(&destination)
@@ -3859,7 +3869,7 @@ impl RibManager {
                 probe_cache,
                 mut builder,
             } => {
-                // Budgeted stride loop, as in the inventory walk: each stride
+                // Budgeted stride loop (see the probe phase): each stride
                 // takes one route slice of rules' verdicts, then rewrites one
                 // route slice of raw rows into every variant.
                 let poll_start = std::time::Instant::now();

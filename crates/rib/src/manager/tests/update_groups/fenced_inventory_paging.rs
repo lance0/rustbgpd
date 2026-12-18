@@ -919,6 +919,14 @@ struct PreCommitSeamState {
 
 impl PreCommitSeamState {
     fn probe(&mut self, fixture: &mut MaintainedPairFixture, tag_a: u32, elapsed: Duration) {
+        assert!(
+            fixture
+                .manager
+                .pending_clean_policy_transition
+                .as_ref()
+                .is_some_and(PendingCleanPolicyTransition::in_build_inventory),
+            "pre-commit read probe must execute inside BuildInventory"
+        );
         let (r_tx, mut r_rx) = oneshot::channel();
         self.readiness_tx
             .try_send(RibReadinessQuery::LocRibCount {
@@ -1030,14 +1038,20 @@ fn fenced_inventory_atomic_pre_commit_reads_and_readiness() {
             .take()
             .expect("parked clean transition");
         let kind = pending.poll_kind().as_str();
+        let in_build_inventory = pending.in_build_inventory();
         let step = fixture.manager.advance_clean_policy_transition(pending);
         polls += 1;
 
         match step {
             CleanPolicyTransitionAdvance::Continue(next) => {
                 let elapsed = next.elapsed();
+                let still_in_build_inventory = next.in_build_inventory();
                 fixture.manager.pending_clean_policy_transition = Some(next);
-                if kind == "bounded" && polls.is_multiple_of(17) {
+                if in_build_inventory
+                    && still_in_build_inventory
+                    && kind == "bounded"
+                    && polls.is_multiple_of(17)
+                {
                     seam.probe(&mut fixture, tag_a, elapsed);
                 }
             }
@@ -1176,7 +1190,7 @@ fn fenced_inventory_guards_hold_without_scanning() {
 }
 
 #[test]
-fn fenced_inventory_freshness_fails_closed_on_slot_or_len_drift() {
+fn fenced_inventory_slot_or_len_mismatch_fails_closed() {
     use crate::manager::update_groups::CleanPolicyTransitionInventoryBuilder;
     use rustbgpd_telemetry::reason_labels::PacedFallbackCause;
 
