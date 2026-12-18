@@ -1128,6 +1128,195 @@ async fn grace_markers_follow_the_withdrawal_across_a_cut() {
     }
 }
 
+// A clean transition commits no mover that still owes its End-of-RIB or is
+// dirty. A marker owed under End-of-RIB grace refuses the cohort at its
+// fenced classification; a dirty source member already rejects the
+// prepared inventory. Either way the cohort goes to the authoritative path
+// before any envelope is sent. With paging on, that path is a reload build,
+// which commits while the member still owes its marker: a ready member
+// moves on the shared delta, a dirty one is handed back to its paced apply
+// and resync. Every member ends with the new table and its marker exactly
+// once, after its routes.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one actor run follows the refusal, the reload build and every member's wire"
+)]
+async fn markers_owed_through_a_clean_refusal_and_reload_build_follow_the_routes_once() {
+    use crate::{EorGraceConfig, EorGracePeerConfig};
+    const KEYS: usize = 4;
+    for dirty in [false, true] {
+        let (tx, m) = manager();
+        let late = member(SMALL - 1);
+        let mut m = m.with_eor_grace(EorGraceConfig {
+            peers: vec![EorGracePeerConfig {
+                peer: late.into(),
+                deadline: tokio::time::Instant::now() + Duration::from_secs(30),
+                families: ipv4_sendable(),
+            }],
+            replay_owners: Vec::new(),
+        });
+        m.flush_poll_budget = Duration::ZERO;
+        m.first_group_build_min_routes = 1;
+        let mut feeds = members(&mut m, SMALL - 1, true, Some(&community_chain(OLD)));
+        m.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer: late,
+            session_id: 1,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_restart_time: 120,
+            peer_gr_families: ipv4_sendable(),
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        feeds.push(join(&mut m, SMALL - 1, true, Some(community_chain(OLD))).0);
+        assert!(m.eor.owes_peer(late));
+        let mut wires: Vec<Wire> = feeds.iter().map(|_| Wire::default()).collect();
+        let read = |feeds: &mut [mpsc::Receiver<OutboundRouteUpdate>], wires: &mut [Wire]| {
+            for (rx, wire) in feeds.iter_mut().zip(wires.iter_mut()) {
+                while let Ok(update) = rx.try_recv() {
+                    wire.record(false, &update);
+                }
+            }
+        };
+        read(&mut feeds, &mut wires);
+        if dirty {
+            let writer = m.outbound_peers[&late].clone();
+            while writer.try_send(OutboundRouteUpdate::default()).is_ok() {}
+        }
+        m.handle_update(input(external(), 0, 0..KEYS));
+        drain_route_chunks(&mut m);
+        assert_eq!(m.dirty_peers.contains(&late), dirty);
+        let pages = crate::manager::first_group_build::authoritative_reload_build_pages();
+        let actor = tokio::spawn(m.run_actor());
+
+        // A dirty source member rejects the prepared inventory; otherwise the
+        // fenced classification refuses the member that owes its marker.
+        let id = NonZeroU64::MIN;
+        let (reply, prepared) = oneshot::channel();
+        tx.send(RibUpdate::PrepareExportPolicyDestination {
+            preparation: Some(id),
+            peer: member(0),
+            export_policy: Some(community_chain(NEW)),
+            reply,
+        })
+        .await
+        .unwrap();
+        if dirty {
+            assert_eq!(
+                prepared.await.unwrap(),
+                Ok(DestinationPreparation::InventoryRejected)
+            );
+        } else {
+            assert_eq!(prepared.await.unwrap(), Ok(DestinationPreparation::Staged));
+            assert_eq!(
+                apply(&tx, 0..SMALL, CohortPreparation::Initial(id)).await,
+                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+            );
+        }
+        // The peer manager's fallback: discard the staged destination, then
+        // the authoritative command and paced applies for its residuals.
+        tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+            peer: member(0),
+            export_policy: Some(community_chain(NEW)),
+            prepared_batch: Some(id),
+        })
+        .await
+        .unwrap();
+        let (reply, rx) = oneshot::channel();
+        tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: replacements(0..SMALL, NEW),
+            reply,
+        })
+        .await
+        .unwrap();
+        let mut pending = rx.await.unwrap().unwrap();
+        assert_eq!(
+            pending,
+            dirty.then_some(late).into_iter().collect::<Vec<_>>()
+        );
+        assert!(
+            crate::manager::first_group_build::authoritative_reload_build_pages() > pages,
+            "the reload build paged"
+        );
+        while !pending.is_empty() {
+            let (reply, rx) = oneshot::channel();
+            tx.send(RibUpdate::ApplyPacedExportPolicies {
+                replacements: replacements(0..0, NEW)
+                    .into_iter()
+                    .chain(pending.iter().map(|&peer| PeerExportPolicyReplacement {
+                        peer,
+                        export_policy: Some(community_chain(NEW)),
+                        original_registration: None,
+                    }))
+                    .collect(),
+                cost: None,
+                reply,
+            })
+            .await
+            .unwrap();
+            pending = rx.await.unwrap().unwrap().pending;
+        }
+        // Drain the full writer as transport would, until the held marker
+        // goes out at the grace deadline.
+        let marked = |wire: &Wire| wire.sequence.iter().any(|line| line.contains("eor("));
+        tokio::time::timeout(Duration::from_secs(120), async {
+            loop {
+                read(&mut feeds, &mut wires);
+                if marked(&wires[SMALL - 1]) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the late member's End-of-RIB");
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(tx);
+        let m = actor.await.unwrap();
+        read(&mut feeds, &mut wires);
+        for (index, wire) in wires.iter().enumerate() {
+            // Key 3's route-server control communities announce it to member 0 only.
+            let keys = if index == 0 { KEYS } else { KEYS - 1 };
+            let expected: BTreeSet<String> = (0..keys).map(|k| prefix(42, k).to_string()).collect();
+            let label = format!("dirty {dirty} member {index}: {:?}", wire.sequence);
+            let markers = wire
+                .sequence
+                .iter()
+                .filter(|line| line.contains("eor("))
+                .count();
+            assert_eq!(markers, 1, "{label}");
+            assert!(
+                wire.held.keys().cloned().eq(expected.iter().cloned()),
+                "{label}"
+            );
+            assert!(
+                wire.held.values().all(|attrs| attrs.contains("new")),
+                "{label}"
+            );
+        }
+        let late_wire = &wires[SMALL - 1].sequence;
+        assert!(
+            late_wire.last().unwrap().ends_with("eor(Ipv4/Unicast)"),
+            "dirty {dirty}: {late_wire:?}"
+        );
+        assert!(!m.eor.owes_peer(late));
+        assert!(m.dirty_peers.is_empty());
+        assert!(m.first_group_build.is_none());
+        let destination = m.grouped_member_of(member(0));
+        assert!((0..SMALL).all(|i| m.grouped_member_of(member(i)) == destination));
+        crate::manager::tests::assert_paced_fallbacks(
+            &m.metrics,
+            &[if dirty {
+                ("authoritative_cohort", "already_dirty", 1.0)
+            } else {
+                ("clean_transition", "ineligible_shape", 1.0)
+            }],
+        );
+    }
+}
+
 async fn restore(tx: &mpsc::Sender<RibUpdate>, size: usize) {
     use crate::update::{ExportPolicyRestoreOutcome, PeerExportPolicyRestoreReceipt};
     let (reply, result) = oneshot::channel();
