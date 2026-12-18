@@ -2898,6 +2898,19 @@ fn assert_peer_warning_stream(case: PeerWarningCase) {
                 && (*count - 16.0).abs() < f64::EPSILON
         }));
     }
+    if matches!(case, PeerWarningCase::NextHopOwnership) {
+        let samples = counter_samples(
+            &fixture.session.metrics,
+            "bgp_next_hop_ownership_blocked_total",
+        );
+        assert!(
+            samples.iter().any(|(labels, count)| {
+                labels.get("reason").map(String::as_str) == Some("foreign_next_hop")
+                    && (*count - 16.0).abs() < f64::EPSILON
+            }),
+            "the counter must count every rejected route while WARNs are gated: {samples:?}"
+        );
+    }
     for tcp_failure in [false, true] {
         fixture.reconnect(tcp_failure);
         assert_eq!(peer_warning_count(&fixture.receive(&update), case), 1);

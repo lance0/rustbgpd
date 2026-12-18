@@ -3373,6 +3373,12 @@ impl PeerSession {
             Vec::new()
         };
         if let Some((reason, next_hop, link_local)) = next_hop_ownership_rejection {
+            if !ownership_rejected_unicast.is_empty() {
+                self.record_next_hop_ownership_blocked(
+                    reason,
+                    ownership_rejected_unicast.len() as u64,
+                );
+            }
             let (warn, warning_updates) =
                 self.inbound_warning_due(InboundWarningClass::next_hop_ownership(reason));
             if warn {

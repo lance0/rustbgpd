@@ -3668,6 +3668,15 @@ impl PeerSession {
         }
     }
 
+    pub(super) fn record_next_hop_ownership_blocked(
+        &self,
+        reason: rustbgpd_telemetry::reason_labels::NextHopOwnershipBlockReason,
+        count: u64,
+    ) {
+        self.metrics
+            .record_next_hop_ownership_blocked(&self.peer_label, reason, count);
+    }
+
     pub(super) fn record_otc_routes_blocked(
         &mut self,
         reason: rustbgpd_telemetry::reason_labels::OtcBlockReason,
