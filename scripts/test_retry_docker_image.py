@@ -47,14 +47,26 @@ class RetryDockerImageTests(unittest.TestCase):
             args = sys.argv[1:]
             if args and args[0] in ('ps', 'rm'):
                 containers = base / 'containers'
-                names = containers.read_text().splitlines() if containers.exists() else []
+                lines = containers.read_text().splitlines() if containers.exists() else []
+                entries = [
+                    line.split('\\t', 1) if line else ['', '']
+                    for line in lines
+                ]
+                names = [entry[0] for entry in entries]
                 if args[0] == 'ps':
-                    for name in names:
-                        print(name)
+                    filters = [
+                        args[i + 1] if i + 1 < len(args) else ''
+                        for i, arg in enumerate(args) if arg == '--filter'
+                    ] + [arg.split('=', 1)[1] for arg in args if arg.startswith('--filter=')]
+                    for entry in entries:
+                        label = entry[1] if len(entry) > 1 else ''
+                        if all(filter_value.startswith('label=') and label == filter_value[6:]
+                               for filter_value in filters):
+                            print(entry[0])
                     sys.exit(0)
-                remove = [a for a in args[1:] if not a.startswith('-')]
-                removed = [n for n in remove if n in names]
-                remaining = [n for n in names if n not in set(remove)]
+                remove = {a for a in args[1:] if not a.startswith('-')}
+                removed = [n for n in names if n in remove]
+                remaining = [line for line in lines if line.split('\\t', 1)[0] not in remove]
                 containers.write_text('\\n'.join(remaining) + ('\\n' if remaining else ''))
                 for name in removed:
                     print(name)
@@ -299,15 +311,15 @@ class RetryDockerImageTests(unittest.TestCase):
         (self.path / "bin" / "sudo").write_text('#!/bin/sh\nexec "$@"\n')
         (self.path / "bin" / "containerlab").write_text(textwrap.dedent("""\
             #!/bin/sh
-            prefix="${FAKE_LAB_PREFIX:-clab-lab-}"
+            lab="${FAKE_LAB_NAME:-lab}"
             printf '%s\\n' "$1" >>"$FAKE_LOG/clab"
             if [ "$1" = "deploy" ]; then
               if [ "${FAKE_LAB_FAIL_FIRST_DEPLOY:-}" = "1" ] && [ ! -f "$FAKE_LOG/deploy_failed_once" ]; then
                 : >"$FAKE_LOG/deploy_failed_once"
-                printf '%s\\n' "${prefix}a" >>"$FAKE_LOG/containers"
+                printf '%s\\tcontainerlab=%s\\n' "clab-${lab}-a" "$lab" >>"$FAKE_LOG/containers"
                 exit 1
               fi
-              if [ -f "$FAKE_LOG/containers" ] && awk -v prefix="$prefix" 'index($0, prefix) == 1 { found = 1 } END { exit !found }' "$FAKE_LOG/containers"; then
+              if [ -f "$FAKE_LOG/containers" ] && awk -F '\\t' -v label="containerlab=$lab" '$2 == label { found = 1 } END { exit !found }' "$FAKE_LOG/containers"; then
                 echo "Conflict. The container name is already in use" >&2
                 exit 1
               fi
@@ -384,13 +396,18 @@ class RetryDockerImageTests(unittest.TestCase):
     def test_retry_removes_containers_left_after_deploy_timeout(self):
         body = action_step("run-interop-test", "Run interop test with retry")["run"]
         env = {**self.lab_env(), "INTEROP_MAX_ATTEMPTS": "2", "FAKE_LAB_FAIL_FIRST_DEPLOY": "1"}
-        (self.path / "containers").write_text("clab-lab-a\nclab-other-keep\n")
+        (self.path / "containers").write_text(
+            "clab-lab-a\tcontainerlab=lab\nclab-other-keep\tcontainerlab=other\n"
+        )
         result = subprocess.run(
             ["bash", "-c", body], cwd=ROOT, env=env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("containerlab deploy failed on attempt 1", result.stdout)
-        self.assertEqual((self.path / "containers").read_text().splitlines(), ["clab-other-keep"])
+        self.assertEqual(
+            (self.path / "containers").read_text().splitlines(),
+            ["clab-other-keep\tcontainerlab=other"],
+        )
         self.assertEqual((self.path / "clab").read_text().splitlines().count("deploy"), 2)
 
     def test_retry_uses_topology_name_field_for_cleanup(self):
@@ -402,17 +419,23 @@ class RetryDockerImageTests(unittest.TestCase):
         env = {
             **env,
             "INTEROP_TOPOLOGY": str(topology),
-            "FAKE_LAB_PREFIX": "clab-configured-topology-",
+            "FAKE_LAB_NAME": "configured-topology",
         }
         (self.path / "containers").write_text(
-            "clab-configured-topology-a\nclab-file-basename-a\n"
+            "clab-configured-topology-a\tcontainerlab=configured-topology\n"
+            "clab-configured-topology-extra-foo\tcontainerlab=configured-topology-extra\n"
+            "clab-file-basename-a\tcontainerlab=file-basename\n"
         )
         result = subprocess.run(
             ["bash", "-c", body], cwd=ROOT, env=env, capture_output=True, text=True, check=False,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertEqual(
-            (self.path / "containers").read_text().splitlines(), ["clab-file-basename-a"]
+            (self.path / "containers").read_text().splitlines(),
+            [
+                "clab-configured-topology-extra-foo\tcontainerlab=configured-topology-extra",
+                "clab-file-basename-a\tcontainerlab=file-basename",
+            ],
         )
 
     def test_bad_metadata_fails_before_pull(self):

@@ -68,17 +68,18 @@ runs:
           ' "$topology"
         )"
         topology_name="${topology_name:-$(basename "$topology" .clab.yml)}"
-        clab_prefix="clab-${topology_name}-"
+        clab_label="containerlab=${topology_name}"
 
         # A deploy that times out during container creation can leave containers
         # behind after `containerlab destroy`; retry would then hit a name
-        # conflict. Remove only this topology's containers after every destroy.
+        # conflict. Select only this topology's containers by their exact
+        # containerlab ownership label, which is set when they are created.
         remove_leftover_containers() {
           local name
           local -a leftovers=()
           while IFS= read -r name; do
             [ -n "$name" ] && leftovers+=("$name")
-          done < <(docker ps -a --format '{{.Names}}' 2>/dev/null | awk -v prefix="$clab_prefix" 'index($0, prefix) == 1')
+          done < <(docker ps -a --filter "label=${clab_label}" --format '{{.Names}}' 2>/dev/null)
           if [ "${#leftovers[@]}" -gt 0 ]; then
             docker rm -f "${leftovers[@]}" >/dev/null 2>&1 || true
           fi
