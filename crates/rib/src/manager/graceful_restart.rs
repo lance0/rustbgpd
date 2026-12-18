@@ -400,6 +400,7 @@ impl RibManager {
             return true;
         }
         info!(%peer, restart_time, stale_routes_time, llgr_stale_time, "peer entered graceful restart");
+        self.record_retiring_supplier(peer, session_id);
         self.retention_owner.insert(peer, session_id);
         let retained: Vec<(Afi, Safi)> = gr_families.iter().chain(&llgr_only).copied().collect();
 
@@ -444,6 +445,7 @@ impl RibManager {
             self.llgr_peer_config.insert(peer, llgr_config);
         }
 
+        self.prune_stale_suppliers(peer);
         self.note_gr_departure_if_rows_removed(peer, original_rows);
         self.metrics.set_gr_active(&peer.label(), true);
         self.publish_gr_stale_routes(peer);
@@ -1447,6 +1449,7 @@ impl RibManager {
                     self.gr_stale_deadlines.first().filter(|(d, _)| *d <= bound)
                 {
                     self.sweep_gr_stale(peer);
+                    self.prune_stale_suppliers(peer);
                 }
                 self.next_gr_deadline().is_some_and(|d| d <= bound)
             }
@@ -1486,6 +1489,7 @@ impl RibManager {
                 .map(|&((_, afi, safi), _)| (afi, safi))
                 .collect();
             self.sweep_llgr_stale(peer, &families);
+            self.prune_stale_suppliers(peer);
         }
     }
 
