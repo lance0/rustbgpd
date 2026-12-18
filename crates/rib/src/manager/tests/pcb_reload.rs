@@ -165,3 +165,214 @@ fn tagged_runner_up_skips_the_speculative_build() {
         assert_eq!(reload(k, 1024, ALT, Some(64601)), (rows, rows));
     }
 }
+
+/// Repro for the shared per-client-best lane equality suppression:
+/// a reload admits an Add-Path candidate from the same runner-up source
+/// whose pre-policy `RS:101:<winner-source>` prepend tag the new policy
+/// strips, leaving the post-policy lane route equal to the old lane.
+/// Prepend-only tags build no `rs_fallback`, so the shared inventory must
+/// still update the winner source's wire (announce the prepended lane or
+/// hand the member back to the paced path that does).
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "keep the two Add-Path candidates, policy change and receiver history together"
+)]
+fn reload_admitting_prepend_tagged_add_path_lane_updates_winner_source() {
+    use rustbgpd_policy::{
+        CommunityMatch, Policy, PolicyAction, PolicyChain, PolicyStatement, RouteModifications,
+    };
+    use rustbgpd_wire::LargeCommunity;
+
+    const MEMBER_A_ASN: u32 = 65_101;
+    const MEMBER_C_ASN: u32 = 65_102;
+    const TAG: u32 = 0xFDE8_0042;
+    const DENIED_MARK: u32 = 0xFDE8_0063;
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let a_addr = Ipv4Addr::new(10, 50, 0, 1);
+    let c_addr = Ipv4Addr::new(10, 50, 0, 2);
+    let b_addr = Ipv4Addr::new(192, 0, 2, 20);
+    let control = LargeCommunity::new(RS, 101, MEMBER_A_ASN);
+
+    let statement = |action, match_community, modifications| PolicyStatement {
+        prefix: None,
+        ge: None,
+        le: None,
+        action,
+        match_community,
+        match_as_path: None,
+        match_neighbor_set: None,
+        match_route_type: None,
+        match_evpn_route_type: None,
+        match_rpki_validation: None,
+        match_aspa_validation: None,
+        match_as_path_length_ge: None,
+        match_as_path_length_le: None,
+        match_local_pref_ge: None,
+        match_local_pref_le: None,
+        match_med_ge: None,
+        match_med_le: None,
+        match_next_hop: None,
+        modifications,
+    };
+    let modifications = RouteModifications {
+        set_local_pref: Some(100),
+        communities_add: vec![TAG],
+        communities_remove: vec![DENIED_MARK],
+        large_communities_remove: vec![control],
+        ..RouteModifications::default()
+    };
+    let permit = statement(PolicyAction::Permit, vec![], modifications);
+    let deny_marked = statement(
+        PolicyAction::Deny,
+        vec![CommunityMatch::Standard { value: DENIED_MARK }],
+        RouteModifications::default(),
+    );
+    let old_policy = PolicyChain::new(vec![Policy {
+        entries: vec![deny_marked, permit.clone()],
+        default_action: PolicyAction::Deny,
+    }]);
+    let new_policy = PolicyChain::new(vec![Policy {
+        entries: vec![permit],
+        default_action: PolicyAction::Deny,
+    }]);
+
+    for warm_destination in [false, true] {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let mut member = |addr: Ipv4Addr, asn: u32, policy: &PolicyChain| {
+            let peer = peer_v4(addr);
+            manager.handle_update(RibUpdate::SetPeerRsControl {
+                peer,
+                session_id: 0,
+                rs_control_asn: Some(RS),
+            });
+            let (out, rx) = mpsc::channel(64);
+            let mut up = test_peer_up(peer, 0, out);
+            let RibUpdate::PeerUp {
+                export_policy,
+                peer_asn,
+                per_client_best,
+                ..
+            } = &mut up
+            else {
+                unreachable!()
+            };
+            *peer_asn = asn;
+            *export_policy = Some(policy.clone());
+            *per_client_best = true;
+            manager.handle_update(up);
+            (peer, rx)
+        };
+        let (member_a, mut rx_a) = member(a_addr, MEMBER_A_ASN, &old_policy);
+        let (member_c, mut rx_c) = member(
+            c_addr,
+            MEMBER_C_ASN,
+            if warm_destination {
+                &new_policy
+            } else {
+                &old_policy
+            },
+        );
+
+        // Winner from member A itself; the runner-up source B holds an
+        // Add-Path second path that old policy denies and new policy
+        // admits with the prepend tag stripped post-policy.
+        manager.handle_update(test_routes_received(
+            member_a,
+            vec![make_route_with_lp(prefix, a_addr, 300)],
+        ));
+        drain_route_chunks(&mut manager);
+        register_test_peer(&mut manager, peer_v4(b_addr), 0);
+        let old_lane = make_route_with_lp(prefix, b_addr, 100);
+        let mut new_lane = make_route_with_lp(prefix, b_addr, 200);
+        new_lane.path_id = 1;
+        AttrSet::edit(&mut new_lane.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(vec![DENIED_MARK]));
+            attrs.push(PathAttribute::LargeCommunities(vec![control]));
+        });
+        manager.handle_update(test_routes_received(
+            peer_v4(b_addr),
+            vec![old_lane, new_lane],
+        ));
+        drain_route_chunks(&mut manager);
+        assert!(manager.dirty_peers.is_empty());
+
+        let path_copies = |route: &Route| {
+            route
+                .as_path()
+                .into_iter()
+                .flat_map(|path| path.segments.iter())
+                .flat_map(|segment| match segment {
+                    AsPathSegment::AsSequence(asns) | AsPathSegment::AsSet(asns) => asns.as_slice(),
+                })
+                .filter(|&&asn| asn == 65_001)
+                .count()
+        };
+        let mut wire_a = HashMap::new();
+        let drain = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+            std::iter::from_fn(|| rx.try_recv().map(delivered).ok())
+                .collect::<Vec<OutboundRouteUpdate>>()
+        };
+        let apply = |updates: &[OutboundRouteUpdate], wire: &mut HashMap<(Prefix, u32), Route>| {
+            for update in updates {
+                for key in update.unicast_withdrawals() {
+                    wire.remove(key);
+                }
+                for (index, route) in update.announce.iter().enumerate() {
+                    if update.announces(index)
+                        && update.announce_source_exclusion != Some(route.peer)
+                    {
+                        wire.insert((route.prefix, route.path_id), route.clone());
+                    }
+                }
+            }
+        };
+        let initial_a_updates = drain(&mut rx_a);
+        apply(&initial_a_updates, &mut wire_a);
+        drop(drain(&mut rx_c));
+        let initial_a = wire_a
+            .get(&(Prefix::V4(prefix), 0))
+            .expect("winner source starts with the runner-up substitution");
+        assert_eq!(initial_a.peer, peer_v4(b_addr));
+        assert_eq!(path_copies(initial_a), 1, "old lane is unprepended");
+
+        let movers: Vec<PeerId> = if warm_destination {
+            vec![member_a]
+        } else {
+            vec![member_a, member_c]
+        };
+        let pending = manager
+            .apply_export_policy_replacements_deferring_residual(batch_replacements(
+                &movers,
+                &new_policy,
+            ))
+            .expect("authoritative reload commits or hands back");
+        while manager.optional_destination_retirement_active() {
+            manager.advance_optional_destination_retirement();
+        }
+        finish_paced_replacements(&mut manager, pending, &new_policy);
+        assert!(manager.dirty_peers.is_empty());
+
+        let post_a_updates = drain(&mut rx_a);
+        assert!(
+            post_a_updates
+                .iter()
+                .all(|update| update.unicast_withdrawals().next().is_none()),
+            "warm_destination={warm_destination}: replace the lane without withdrawing it"
+        );
+        apply(&post_a_updates, &mut wire_a);
+        let final_a = wire_a
+            .get(&(Prefix::V4(prefix), 0))
+            .expect("winner source still advertises the lane");
+        assert_eq!(
+            path_copies(final_a),
+            2,
+            "warm_destination={warm_destination}: new lane source carries RS:101 toward its source\n\
+             final route: {final_a:?}"
+        );
+        assert_eq!(final_a.peer, peer_v4(b_addr));
+        assert!(final_a.communities().contains(&TAG));
+        assert_eq!(final_a.large_communities(), []);
+    }
+}

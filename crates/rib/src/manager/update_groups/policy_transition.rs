@@ -1904,9 +1904,20 @@ impl RibManager {
             let prior_source = prior.map(|prior_route| prior_route.peer);
             let lane_old = source.runner_up.get(&route.prefix);
             if let Some(entry) = lane_new {
+                // Equal post-policy lanes can still prepend differently.
+                // A prepend-only control has no ranked fallback list.
                 let suppressed = prior_source == Some(route.peer)
                     && lane_old.is_some_and(|prev| {
-                        routes_equal(&prev.route, &entry.route) && prev.nh == entry.nh
+                        routes_equal(&prev.route, &entry.route)
+                            && prev.nh == entry.nh
+                            && (rs_asns.is_empty()
+                                || projection(source.source_control_for_route(
+                                    &prev.route,
+                                    prev.source_attrs.as_ref(),
+                                )) == projection(destination.source_control_for_route(
+                                    &entry.route,
+                                    entry.source_attrs.as_ref(),
+                                )))
                     });
                 if !suppressed {
                     if blocked(&entry.route)
