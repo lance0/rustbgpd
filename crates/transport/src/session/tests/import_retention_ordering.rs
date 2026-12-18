@@ -117,6 +117,37 @@ async fn an_import_purge_joins_the_sessions_rib_queue_behind_its_graceful_restar
 }
 
 #[tokio::test(start_paused = true)]
+async fn selective_end_waits_behind_gr_for_the_ribs_reply() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _commands, _peer) = established(&rib, 1).await;
+    negotiate_retention(&mut session);
+    receive(&mut session, first());
+    session.process_read_buffer().await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 1);
+    rib.hold_full();
+    tcp_fails(&mut session).await;
+    let (reply, mut answer) = oneshot::channel();
+    assert!(
+        session
+            .handle_command(PeerCommand::EndRetainedThrough {
+                peer: session.rib_peer(),
+                through: 1,
+                reply,
+            })
+            .await
+            .is_continue()
+    );
+    assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    tokio::join!(session.flush_rib_backlog(), rib.release());
+    assert_eq!(
+        answer.await.unwrap(),
+        rustbgpd_rib::RetainedEnd::Ended { routes: 1 }
+    );
+    assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_newer_retention_supersedes_an_earlier_import_purge_claim() {
     let mut rib = GatedRib::spawn();
     let (mut session, _commands, _peer) = established(&rib, 1).await;

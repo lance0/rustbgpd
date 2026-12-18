@@ -352,11 +352,28 @@ neighbor under Graceful Restart or Long-Lived Graceful Restart. This
 includes routes the new policy would still permit. An unchanged import
 policy leaves the routes and their deadlines alone.
 
+Changing the contents of a dataset used by the effective import policy
+counts as an import change. A down static neighbor with stale routes
+blocks that dataset reload before publication. A retained dynamic neighbor
+does not: rustbgpd withdraws its old routes only if the generation commits.
+A rollback, unchanged contents or an export-only reference leaves them alone.
+
+For an accept-any range (`remote_asn = 0`), the import policy at acceptance
+includes the external `honor_blackhole` and `honor_graceful_shutdown` rules
+when enabled. Learning the local ASN in OPEN does not replace that policy.
+A later honor change skips live iBGP sessions, but can withdraw routes
+retained from this range because a new connection gets the changed rules.
+
 If the neighbor reconnects during the change, routes it announces under
 the new policy survive the withdrawal, even if it disconnects again before
 commit. If rustbgpd cannot distinguish the old routes from the new ones
 or confirm their withdrawal, it reports the change as unconfirmed. Check
 the affected routes and `dynamic_neighbors.retained` in `rbgp doctor`.
+A policy edit that leaves the daemon running retries an unconfirmed
+withdrawal at the next import commit. An unconfirmed withdrawal during
+a generation reload, sequential SIGHUP snapshot or honor change, or
+after a configuration transaction has persisted, stops the daemon for
+recovery. Restart it before making another change.
 
 After an import policy change, the peer must replay its routes under the new
 chain. This includes catalog and named-set edits that change the peer's

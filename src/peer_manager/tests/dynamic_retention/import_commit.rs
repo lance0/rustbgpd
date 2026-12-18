@@ -86,6 +86,9 @@ async fn reload_only_withdraws_the_changed_ranges_routes() {
     rib.abort();
 }
 
+mod datasets;
+mod queued;
+
 #[tokio::test]
 async fn peer_group_hot_edit_with_no_static_members_ends_retention() {
     let (mut mgr, peer, rib) = fixture().await;
@@ -261,7 +264,7 @@ async fn retirement_between_stage_and_apply_waits_for_publication() {
         until_retention(&mgr.rib_tx, peer, |n, _| n == 1).await;
 
         let previous = mgr.replace_current_config(load_test_config(&tightened()));
-        mgr.claim_retained_dynamic_imports(&previous, true);
+        mgr.claim_retained_dynamic_imports(&previous, true, &[]);
         mgr.config_snapshot_staged = true;
         drop(client);
         wait_until_member_leaves(&mut mgr).await;
@@ -373,11 +376,25 @@ async fn changing_a_local_as_range_to_accept_any_requires_external_import() {
     let mut desired = load_test_config(&CONFIG.replace("import_policy_chain = [\"filter\"]", ""));
     desired.global.ebgp_requires_policy = Some(true);
     desired.validate_structure().unwrap();
-    mgr.begin_import_retention_scope();
-    mgr.replace_current_config(desired);
-    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
-    mgr.end_import_retention_scope(true).await.unwrap();
-    assert_eq!(retention(&mgr.rib_tx, peer).await.stale_routes, 0);
+    let real = mgr.rib_tx.clone();
+    let (_tx, rx) = mpsc::channel(1);
+    let (internal, internal_rx) = mpsc::channel(1);
+    mgr.rx = rx;
+    mgr.internal_rx = Some(internal_rx);
+    let actor = tokio::spawn(mgr.run());
+    let (ack, done) = oneshot::channel();
+    internal
+        .send(InternalCommand::ReplaceConfigSnapshot {
+            config: Box::new(desired),
+            deletions: vec![],
+            ack: Some(ack),
+        })
+        .await
+        .unwrap();
+    done.await.unwrap().unwrap();
+    assert_eq!(retention(&real, peer).await.stale_routes, 0);
+    assert_eq!(loc_rib_count(&real).await, 0);
+    actor.abort();
     rib.abort();
 }
 
@@ -418,53 +435,116 @@ async fn returning_member_gets_the_new_chain() {
 }
 
 #[tokio::test]
+async fn wildcard_accept_installs_the_external_honor_tail_before_learning_the_local_asn() {
+    let (mut mgr, real, rib) = manager_with_rib();
+    let mut initial = load_test_config(CONFIG);
+    initial.global.honor_blackhole = true;
+    let local = initial.global.asn;
+    let at_accept = initial
+        .retained_dynamic_import(MEMBER, 0, "ix-members")
+        .unwrap();
+    assert_ne!(
+        initial
+            .retained_dynamic_import(MEMBER, local, "ix-members")
+            .unwrap(),
+        at_accept
+    );
+    mgr.replace_current_config(initial);
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let mut client = accept(&mut mgr).await;
+    establish_with_open(&mut mgr, &mut client, MEMBER, restarting_open(local)).await;
+    let managed = &mgr.peers[&key(MEMBER)];
+    assert_eq!(managed.remote_asn, local);
+    assert_eq!(managed.import_policy, at_accept);
+    let peer = mgr.rib_peer_of(&key(MEMBER));
+    announce_burst(&mut client, 1, 1).await;
+    until_retention(&real, peer, |n, _| n == 1).await;
+    drop(client);
+    wait_until_member_leaves(&mut mgr).await;
+    until_retention(&real, peer, |_, r| r.stale_routes == 1).await;
+    mgr.set_honor_blackhole(false, None).await.unwrap();
+    assert_eq!(loc_rib_count(&real).await, 0);
+    rib.abort();
+}
+
+#[tokio::test]
 async fn sequential_honor_reload_ends_the_down_members_retention() {
+    for graceful in [true, false] {
+        Box::pin(honor_reload(graceful, false)).await;
+    }
+}
+
+#[tokio::test]
+async fn sequential_honor_reload_fences_a_lost_withdrawal_reply() {
+    for graceful in [true, false] {
+        Box::pin(honor_reload(graceful, true)).await;
+    }
+}
+
+async fn honor_reload(graceful: bool, lose_reply: bool) {
     use crate::config::AcceptedConfigSnapshot;
     use crate::reload::{self, SighupCompletion, SighupReloadOutcome, SighupReloadPlan};
 
-    for graceful in [true, false] {
-        let (mut mgr, peer, rib) = fixture().await;
-        let initial = mgr.current_config.clone();
-        let mut desired = initial.clone();
-        if graceful {
-            desired.global.honor_graceful_shutdown = !initial.global.honor_graceful_shutdown;
-        } else {
-            desired.global.honor_blackhole = !initial.global.honor_blackhole;
+    let (mut mgr, peer, rib) = fixture().await;
+    let real = mgr.rib_tx.clone();
+    let mut held = hold_rib(&mut mgr);
+    let initial = mgr.current_config.clone();
+    let mut desired = initial.clone();
+    if graceful {
+        desired.global.honor_graceful_shutdown = !initial.global.honor_graceful_shutdown;
+    } else {
+        desired.global.honor_blackhole = !initial.global.honor_blackhole;
+    }
+    let (tx, mut rx) = mpsc::channel(1);
+    let apply = async move {
+        reload::reload_config_with_tcp_ao(
+            SighupReloadPlan {
+                baseline_runtime: initial.clone(),
+                desired: AcceptedConfigSnapshot::from_config_for_test(desired),
+                honor_redrive: reload::HonorRedrive::default(),
+                running_cluster_id: None,
+            },
+            initial.global.telemetry.grpc_tcp.as_ref(),
+            initial.global.telemetry.grpc_uds.as_ref(),
+            &tx,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await
+    };
+    let serve = async {
+        let cmd = rx.recv().await.unwrap();
+        assert!(matches!(cmd, PeerManagerCommand::SequentialHonor { .. }));
+        assert!(mgr.dispatch_command(cmd).await.is_continue());
+    };
+    let withdrawal = async {
+        let update = held.recv().await.unwrap();
+        assert!(matches!(update, RibUpdate::EndRetainedThrough { .. }));
+        if !lose_reply {
+            real.send(update).await.unwrap();
         }
-        let (tx, mut rx) = mpsc::channel(1);
-        let apply = async move {
-            reload::reload_config_with_tcp_ao(
-                SighupReloadPlan {
-                    baseline_runtime: initial.clone(),
-                    desired: AcceptedConfigSnapshot::from_config_for_test(desired),
-                    honor_redrive: reload::HonorRedrive::default(),
-                    running_cluster_id: None,
-                },
-                initial.global.telemetry.grpc_tcp.as_ref(),
-                initial.global.telemetry.grpc_uds.as_ref(),
-                &tx,
-                None,
-                None,
-                None,
-                None,
-                None,
-                None,
-            )
-            .await
-        };
-        let serve = async {
-            let cmd = rx.recv().await.unwrap();
-            assert!(matches!(cmd, PeerManagerCommand::SequentialHonor { .. }));
-            assert!(mgr.dispatch_command(cmd).await.is_continue());
-        };
-        let (outcome, ()) = tokio::join!(apply, serve);
+    };
+    let (outcome, (), ()) = tokio::join!(apply, serve, withdrawal);
+    if lose_reply {
+        assert!(matches!(
+            outcome,
+            SighupReloadOutcome::RecoveryFenced { .. }
+        ));
+        assert_eq!(retention(&real, peer).await.stale_routes, 1);
+        mgr.rib_tx.clone_from(&real);
+        mgr.commit_import_retention().await.unwrap();
+    } else {
         let SighupReloadOutcome::Acknowledged(result) = outcome else {
             panic!("honor change not acknowledged")
         };
         assert!(matches!(result.completion, SighupCompletion::Complete));
-        assert_eq!(retention(&mgr.rib_tx, peer).await.stale_routes, 0);
-        rib.abort();
     }
+    assert_eq!(retention(&real, peer).await.stale_routes, 0);
+    rib.abort();
 }
 
 #[tokio::test]

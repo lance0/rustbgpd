@@ -508,7 +508,8 @@ impl PeerManager {
 
         // 2. The candidate becomes the snapshot every later session
         //    construction reads (explain settings, registry, groups).
-        applied.prior_config = Some(self.replace_current_config(candidate));
+        applied.prior_config =
+            Some(self.replace_current_config_with_datasets(candidate, &changed_datasets));
         self.dynamic_neighbor_limit = self.current_config.effective_dynamic_neighbor_limit();
         self.metrics
             .set_dynamic_neighbor_capacity(self.dynamic_peer_count, self.dynamic_neighbor_limit);

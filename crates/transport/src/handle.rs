@@ -844,6 +844,17 @@ pub enum PeerCommand {
         /// Reply channel for success/failure.
         reply: oneshot::Sender<Result<(), PeerCommandError>>,
     },
+    /// A dynamic member ended before the manager processed its idle notice.
+    /// Order the committed withdrawal behind that end. Only the RIB can
+    /// acknowledge it; dropping the reply leaves settlement unconfirmed.
+    EndRetainedThrough {
+        /// The exact registration and supplier captured at commit.
+        peer: rustbgpd_rib::PeerId,
+        /// This actor's session id.
+        through: u64,
+        /// Forwarded intact to the RIB.
+        reply: oneshot::Sender<rustbgpd_rib::RetainedEnd>,
+    },
     /// Replace the export policy chain used on future `PeerUp` registration
     /// and by the accepting live session during collision recovery. The
     /// session answers at once; its report to the RIB may still wait for

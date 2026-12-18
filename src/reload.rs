@@ -2173,12 +2173,22 @@ pub(crate) async fn finalize_sighup_authority(
             RuntimeConfigFenceReason::KnownDivergence,
         );
     }
-    if ack_rx.await.is_err() {
-        return fenced(
-            "peer_mgr_snapshot",
-            ReloadStepError::AcknowledgementLost,
-            RuntimeConfigFenceReason::AcknowledgementLost,
-        );
+    match ack_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return fenced(
+                "peer_mgr_snapshot",
+                ReloadStepError::Rejected(error),
+                RuntimeConfigFenceReason::KnownDivergence,
+            );
+        }
+        Err(_) => {
+            return fenced(
+                "peer_mgr_snapshot",
+                ReloadStepError::AcknowledgementLost,
+                RuntimeConfigFenceReason::AcknowledgementLost,
+            );
+        }
     }
     operation.mark_sighup_accepted_effect();
     if let Some(trace) = trace {
@@ -5286,6 +5296,14 @@ async fn settle_honor_step(
             progress.record_applied(bucket, "[global]");
             Ok(working_config)
         }
+        ReloadDispatch::Replied(Err(partial)) if partial.unconfirmed_retention => {
+            Err(Box::new(fenced_reload_failure(
+                progress,
+                bucket,
+                ReloadStepError::Rejected(partial.to_string()),
+                RuntimeConfigFenceReason::KnownDivergence,
+            )))
+        }
         ReloadDispatch::Replied(Err(partial)) => {
             warn!(
                 bucket,
@@ -6084,15 +6102,15 @@ local_vtep_ip = "10.0.0.1"
         else {
             panic!("first internal command must retain its identity");
         };
-        ack.unwrap().send(()).unwrap();
+        ack.unwrap().send(Ok(())).unwrap();
         second.await.unwrap();
         let InternalCommand::ReplaceConfigSnapshot { ack, .. } = internal_rx.recv().await.unwrap()
         else {
             panic!("second internal command must retain its identity");
         };
-        ack.unwrap().send(()).unwrap();
-        first_ack_rx.await.unwrap();
-        second_ack_rx.await.unwrap();
+        ack.unwrap().send(Ok(())).unwrap();
+        first_ack_rx.await.unwrap().unwrap();
+        second_ack_rx.await.unwrap().unwrap();
 
         let snapshot = AcceptedConfigSnapshot::from_config_for_test(config);
         let (replace_tx, mut replace_rx) = mpsc::channel(1);
@@ -8573,6 +8591,7 @@ hold_time = 90
             ];
             let partial = HonorKnobPartial {
                 targeted: 3,
+                unconfirmed_retention: false,
                 failed: failed
                     .iter()
                     .map(|peer| (peer.clone(), "hot-apply: session timed out".to_string()))
@@ -8685,6 +8704,7 @@ hold_time = 90
             reply
                 .send(Err(HonorKnobPartial {
                     targeted: 1,
+                    unconfirmed_retention: false,
                     failed: vec![(
                         rustbgpd_api::peer_types::PeerKey::new("10.0.0.2".parse().unwrap(), None),
                         "route refresh owed".to_string(),
@@ -8812,6 +8832,7 @@ hold_time = 90
                     let result = if left_behind {
                         Err(HonorKnobPartial {
                             targeted: 1,
+                            unconfirmed_retention: false,
                             failed: vec![(
                                 rustbgpd_api::peer_types::PeerKey::new(
                                     "10.0.0.2".parse().unwrap(),

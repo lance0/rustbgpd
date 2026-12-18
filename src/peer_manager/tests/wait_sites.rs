@@ -3001,6 +3001,13 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
          operator reads stay fenced during the session step",
     ),
     (
+        "policy.rs::settle_dynamic_imports",
+        1,
+        "the live session send and retired registration's delivered wait are alternatives \
+         in the same join_all under await_with_readiness; admission, teardown and RIB \
+         replies share one batch deadline",
+    ),
+    (
         "policy.rs::try_apply_export_only_policy_cohort",
         4,
         "four owned installs and restores: hot_apply_session_policy uses await_with_readiness_budget \

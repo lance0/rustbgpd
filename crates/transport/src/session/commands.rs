@@ -2160,6 +2160,23 @@ impl PeerSession {
                 let _ = reply.send(Ok(()));
                 ControlFlow::Continue(())
             }
+            PeerCommand::EndRetainedThrough {
+                peer,
+                through,
+                reply,
+            } => {
+                if self.session_identity.id == through
+                    && self.rib_peer() == peer
+                    && self.fsm.state() != SessionState::Established
+                {
+                    let _ = self.send_to_rib(RibUpdate::EndRetainedThrough {
+                        peer,
+                        through,
+                        reply,
+                    });
+                }
+                ControlFlow::Continue(())
+            }
             PeerCommand::PurgeImportRetention { reply } => {
                 let result = if self.gr_retained_connection.import_purge() {
                     self.purge_retained_routes_owner_checked()

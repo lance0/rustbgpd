@@ -733,11 +733,11 @@ pub(crate) enum InternalCommand {
     ReplaceConfigSnapshot {
         config: Box<Config>,
         deletions: Vec<crate::policy_admin::CatalogDeletion>,
-        /// Optional acknowledgement, sent after `current_config` is assigned.
+        /// Sent after snapshot adoption and settlement of retained imports.
         /// The SIGHUP reload path awaits this before releasing the FIB
         /// coordinator lock so a following gRPC FIB-table CRUD can't have its
         /// snapshot overtaken by this (stale) one on the separate channel.
-        ack: Option<oneshot::Sender<()>>,
+        ack: Option<oneshot::Sender<Result<(), String>>>,
     },
     /// Plan a retained accepted snapshot for an apply and return the exact
     /// typed object that was planned.
@@ -1411,9 +1411,17 @@ impl PeerManager {
     /// Replace the live configuration, republishing its dataset bindings in
     /// the import roster. Every wholesale replacement goes through here.
     fn replace_current_config(&mut self, config: Config) -> Config {
+        self.replace_current_config_with_datasets(config, &[])
+    }
+
+    fn replace_current_config_with_datasets(
+        &mut self,
+        config: Config,
+        changed_datasets: &[String],
+    ) -> Config {
         let (previous, bfd) = self.install_current_config(config);
         if self.import_retention_scope.is_some() {
-            self.claim_retained_dynamic_imports(&previous, false);
+            self.claim_retained_dynamic_imports(&previous, false, changed_datasets);
         }
         if let Err(error) = bfd {
             warn!(%error, "BFD membership not updated for the configuration change");
@@ -3865,13 +3873,15 @@ impl PeerManager {
                             let _ = reply.send(outcome);
                         }
                         Some(InternalCommand::ReplaceConfigSnapshot { config, deletions, ack }) => {
-                            self.adopt_sighup_catalog(*config, deletions);
-                            self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
+                            // Discard the superseded stage, not the claims of
+                            // this publication. A range-only SIGHUP has no
+                            // earlier policy command to collect them.
+                            self.discard_pending_import_retention();
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
-                            // A staged transaction's claims belong to a
-                            // snapshot this replacement supersedes.
-                            self.discard_pending_import_retention();
+                            self.begin_import_retention_scope();
+                            self.adopt_sighup_catalog(*config, deletions);
+                            self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
                         // #338: rebuild the live dynamic-neighbor accept-matcher so
                         // [[dynamic_neighbors]] edits applied via SIGHUP take effect
                         // (previously only `current_config` was swapped). The shared
@@ -3893,8 +3903,9 @@ impl PeerManager {
                         // (the daemon re-accepted the artifacts). A rejected
                         // reload aborts before this command is ever sent.
                         self.metrics.record_policy_generation_loaded();
+                            let result = boxed(|| self.end_import_retention_scope(true)).await;
                             if let Some(ack) = ack {
-                                let _ = ack.send(());
+                                let _ = ack.send(result.map_err(|failure| failure.message));
                             }
                         }
                         Some(InternalCommand::PlanAcceptedTransactionConfig {
@@ -4001,7 +4012,7 @@ impl PeerManager {
                             }
                             .map(|staged| {
                                     let previous = self.replace_current_config(staged);
-                                    self.claim_retained_dynamic_imports(&previous, true);
+                                    self.claim_retained_dynamic_imports(&previous, true, &[]);
                                     self.dynamic_ranges =
                                         Self::parse_dynamic_ranges(&self.current_config);
                                     self.retention.admission_dirty = true;

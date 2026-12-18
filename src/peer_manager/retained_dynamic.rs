@@ -521,6 +521,7 @@ impl PeerManager {
         &mut self,
         previous: &crate::config::Config,
         staging: bool,
+        changed_datasets: &[String],
     ) {
         // Validation rejects duplicate effective prefixes in a snapshot.
         fn ranges(
@@ -562,8 +563,15 @@ impl PeerManager {
                     // A sequential rename can temporarily break the winning reference.
                     return true;
                 };
+                // Dataset slots compare by name and kind, not the contents
+                // published into the shared handle by this generation.
                 super::generation::retain_installed_policy(old.as_ref(), &mut new);
                 old != new
+                    || old.as_ref().is_some_and(|chain| {
+                        changed_datasets
+                            .iter()
+                            .any(|name| chain.references_dataset(name))
+                    })
             })
         };
         for (peer, retained) in &self.retained_dynamic {
@@ -587,6 +595,22 @@ impl PeerManager {
                         .claim_on_retirement
                         .insert(managed.session_id());
                 }
+            }
+        }
+    }
+
+    /// A range-only stage has no policy Apply. Resolve the stage markers
+    /// before giving up ownership, including ends whose idle notice is still
+    /// queued. Never transfer a marker to a different primary at that address.
+    pub(super) fn claim_ended_staged_imports(&mut self) {
+        for id in std::mem::take(&mut self.retention.claim_on_retirement) {
+            if let Some(key) = self.peer_key_for_session(id)
+                && let Some(managed) = self.peers.get(&key)
+                && managed.session_id() == id
+                && managed.handle().session_end_retention().theirs
+                && let Some(peer) = managed.transport_config.rib_peer.get()
+            {
+                self.retention.pending_imports.insert(key, (peer, id));
             }
         }
     }

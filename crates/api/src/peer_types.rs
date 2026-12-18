@@ -428,7 +428,10 @@ pub enum OwnedDampeningControlOutcome {
 pub struct HonorKnobPartial {
     /// EBGP peers the fan-out targeted.
     pub targeted: usize,
-    /// Each peer whose effective chains were not updated, with the reason.
+    /// A committed withdrawal could not be confirmed by the RIB. The
+    /// reload owner must fence rather than publish a known partial result.
+    pub unconfirmed_retention: bool,
+    /// Each failed install or withdrawal, with the reason.
     pub failed: Vec<(PeerKey, String)>,
 }
 
