@@ -1874,10 +1874,8 @@ fn the_tick_fallback_waits_for_the_orf_gate() {
     assert!(manager.eor.owes(TARGET, V4));
 }
 
-/// The production fallback: a marker left owed with no hold and no refused
-/// send (a release that did not send it) still leaves on the next resync
-/// tick, and the tick reports it. Actor turns never reach this silently in
-/// a test build; the end-of-turn check above fires first.
+/// `owe_eor` refreshes the retry index. The next pass can therefore find
+/// and report this unsent marker even though no writer refused it.
 #[test]
 fn the_tick_sends_an_unsettled_marker_and_reports_it() {
     let (_tx, rx) = mpsc::channel(8);
@@ -1892,6 +1890,23 @@ fn the_tick_sends_an_unsettled_marker_and_reports_it() {
     assert_eq!(manager.eor.unsettled_tick_finds, 1);
     assert!(!manager.eor.owes(TARGET, V4));
     assert!(!manager.resync_tick_pending());
+}
+
+#[test]
+#[should_panic(expected = "is owed with no hold and was not sent")]
+fn the_tick_check_rejects_a_missed_release_outside_the_retry_index() {
+    let (mut manager, _output) = held_by(&[EorHold::Resync]);
+    manager.refresh_eor_retry(TARGET);
+    assert_holds(&manager, &[EorHold::Resync], "held");
+    assert!(!manager.marker_retry_pending());
+
+    // Inject a missed release *and* a missed index refresh. No retry is
+    // scheduled. Even driving a tick by hand must trip the end-of-turn check.
+    assert!(manager.dirty_peers.remove(&TARGET));
+    assert_holds(&manager, &[], "after the skipped release");
+    assert!(manager.eor_retry_pending(TARGET));
+    assert!(!manager.resync_tick_pending());
+    manager.resync_dirty_peers_bounded();
 }
 
 /// Without the opt-in, a test build fails as soon as the fallback finds a
