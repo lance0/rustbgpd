@@ -2823,6 +2823,79 @@ fn live_route_walks_finish_under_churn_in_every_scope() {
     }
 }
 
+/// A crowded Add-Path prefix resumes by path ID on continuation pages, so its
+/// per-page path-index work stays flat instead of sorting every sibling.
+#[test]
+fn crowded_add_path_prefix_pages_bound_path_index_visits() {
+    const PAGE_SIZE: usize = 100;
+    fn walk(path_count: u32) -> Vec<usize> {
+        let (_tx, rx) = mpsc::channel(1);
+        let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+        let source = Ipv4Addr::new(192, 0, 2, 1);
+        let peer = peer_v4(source);
+        let prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+        let mut inbound = AdjRibIn::new(peer);
+        for path_id in 0..path_count {
+            let mut route = make_route(prefix, source);
+            route.path_id = path_id;
+            inbound.insert(route);
+        }
+        inbound.last_unicast_write = manager.route_page_table_version;
+        manager.ribs.insert(peer, inbound);
+        let scope = RouteQueryScope::Received { peer: Some(peer) };
+        let filter = ordered_route_query_filter(None, Some(u64::from(path_count)));
+        let mut after = None;
+        let mut version = None;
+        let mut seen = Vec::new();
+        let mut visits = Vec::new();
+        let mut pages = 0usize;
+        loop {
+            let _ = AdjRibIn::take_path_visits();
+            let (reply, mut response) = oneshot::channel();
+            manager.handle_query_routes_page_versioned(
+                scope,
+                Some(&filter),
+                after,
+                version,
+                PAGE_SIZE,
+                reply,
+            );
+            let page = response.try_recv().unwrap().unwrap();
+            visits.push(AdjRibIn::take_path_visits());
+            assert_eq!(page.total, u64::from(path_count));
+            let expected_rows = PAGE_SIZE.min(usize::try_from(path_count).unwrap() - seen.len());
+            assert_eq!(page.routes.len(), expected_rows, "page {pages}");
+            seen.extend(page.routes.iter().map(|route| route.path_id));
+            pages += 1;
+            after = page.routes.last().map(route_query_key);
+            version = Some(page.version);
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(
+            pages,
+            usize::try_from(path_count).unwrap().div_ceil(PAGE_SIZE)
+        );
+        assert_eq!(seen, (0..path_count).collect::<Vec<_>>());
+        visits
+    }
+
+    let small = walk(512);
+    let large = walk(4096);
+    for (label, visits) in [("512", &small), ("4096", &large)] {
+        assert!(
+            visits.iter().all(|&visited| visited <= PAGE_SIZE + 1),
+            "{label} paths: per-page path index visits {visits:?}"
+        );
+    }
+    assert_eq!(
+        large.iter().max(),
+        small.iter().max(),
+        "per-page path index visits must not grow with sibling count"
+    );
+}
+
 /// A row withdrawn mid-walk ahead of a live cursor stops appearing, and every
 /// row present for the whole walk still appears once, in every scope.
 #[test]
