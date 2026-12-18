@@ -193,34 +193,49 @@ mod inbound_auth {
             .expect("accept channel closed")
     }
 
+    fn assert_same_client(client: &std::net::TcpStream, accepted: &AcceptedConnection) {
+        assert_eq!(
+            accepted.peer_addr,
+            client.local_addr().expect("client local address"),
+            "accepted stream must belong to the connected client"
+        );
+    }
+
     /// Write from the blocking client and expect the bytes to arrive on the
-    /// accepted stream.
-    async fn expect_data_flows(mut client: std::net::TcpStream, mut accepted: AcceptedConnection) {
-        tokio::task::spawn_blocking(move || {
+    /// accepted stream. The client stays open until the server releases the
+    /// handshake, so scheduling delay cannot close the socket before the read.
+    async fn expect_data_flows(client: std::net::TcpStream, mut accepted: AcceptedConnection) {
+        assert_same_client(&client, &accepted);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            let mut client = client;
             client.write_all(b"ping").expect("client write");
-            // Keep the client socket open until the server has read.
-            std::thread::sleep(Duration::from_millis(500));
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
         });
         let mut buf = [0u8; 4];
-        tokio::time::timeout(READ_TIMEOUT, accepted.stream.read_exact(&mut buf))
-            .await
-            .expect("inbound data did not arrive on the accepted connection")
+        let read = tokio::time::timeout(READ_TIMEOUT, accepted.stream.read_exact(&mut buf)).await;
+        let _ = release_tx.send(());
+        writer.await.expect("client writer task");
+        read.expect("inbound data did not arrive on the accepted connection")
             .expect("read accepted stream");
         assert_eq!(&buf, b"ping");
     }
 
     /// Write from the blocking client and expect the accepted stream to see
-    /// nothing: the kernel must drop the client's segments.
-    async fn expect_data_blocked(
-        mut client: std::net::TcpStream,
-        mut accepted: AcceptedConnection,
-    ) {
-        tokio::task::spawn_blocking(move || {
+    /// nothing: the kernel must drop the client's segments. The client stays
+    /// open until the read timeout expires.
+    async fn expect_data_blocked(client: std::net::TcpStream, mut accepted: AcceptedConnection) {
+        assert_same_client(&client, &accepted);
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            let mut client = client;
             let _ = client.write_all(b"ping");
-            std::thread::sleep(Duration::from_millis(1500));
+            let _ = release_rx.recv_timeout(Duration::from_secs(5));
         });
         let mut buf = [0u8; 4];
         let read = tokio::time::timeout(READ_TIMEOUT, accepted.stream.read_exact(&mut buf)).await;
+        let _ = release_tx.send(());
+        writer.await.expect("client writer task");
         assert!(
             read.is_err(),
             "inbound data from a GTSM-violating peer reached the accepted connection"
