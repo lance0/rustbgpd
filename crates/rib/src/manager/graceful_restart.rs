@@ -400,12 +400,12 @@ impl RibManager {
             return true;
         }
         info!(%peer, restart_time, stale_routes_time, llgr_stale_time, "peer entered graceful restart");
-        self.record_retiring_supplier(peer, session_id);
+        let inherit = self.record_retiring_supplier(peer, session_id);
         self.retention_owner.insert(peer, session_id);
         let retained: Vec<(Afi, Safi)> = gr_families.iter().chain(&llgr_only).copied().collect();
 
         let original_rows = self.with_selection_readiness(|manager| {
-            manager.mark_gr_retention_with_readiness(peer, &retained, peer_notification_gr)
+            manager.mark_gr_retention_with_readiness(peer, &retained, peer_notification_gr, inherit)
         });
         // No RTC membership rebuild here even when routes were deleted:
         // `clear_outbound_peer_state` below drops this peer's
@@ -468,6 +468,7 @@ impl RibManager {
         peer: PeerId,
         retained: &[(Afi, Safi)],
         retain_gr_stale: bool,
+        inherit: Option<u32>,
     ) -> usize {
         const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
         // A second reset must not renew the End-of-RIB wait for previously
@@ -527,7 +528,7 @@ impl RibManager {
             for &family in retained {
                 extend_llgr_affected(
                     &mut affected,
-                    rib.mark_stale_with_checkpoint(family, retain_gr_stale, &mut mark),
+                    rib.mark_stale_with_checkpoint(family, retain_gr_stale, inherit, &mut mark),
                     &mut inventory,
                 );
                 extend_llgr_affected(

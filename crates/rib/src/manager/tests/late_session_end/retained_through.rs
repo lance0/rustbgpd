@@ -6,6 +6,7 @@
 //! owner is 2, so neither tells which routes session 1 supplied.
 use super::*;
 use crate::RetainedEnd;
+use std::sync::Mutex;
 use tokio::sync::oneshot;
 
 const A: u8 = 1;
@@ -249,9 +250,162 @@ async fn session_id_zero_is_unproven() {
     }
 }
 
-/// The record keeps one key per inherited unicast path; at a full feed of
-/// one million such paths that is 24 MB of keys before hash-table overhead.
+/// One filed key: the route identity and its generation. A hash-table
+/// bucket adds a control byte, and the table keeps at least one empty
+/// bucket in eight.
 #[test]
-fn an_inherited_key_is_24_bytes() {
-    assert_eq!(size_of::<(Prefix, u32)>(), 24);
+fn a_filed_key_is_28_bytes() {
+    assert_eq!(size_of::<((Prefix, u32), u32)>(), 28);
+}
+
+/// A reconnect in the same task reuses its session id. Session 2 refreshes
+/// A on its second connection, so A is its own when it ends again; only B
+/// is still session 1's.
+/// Mutation-red: keeping the filed key on a replacement ends A too.
+#[tokio::test(start_paused = true)]
+async fn a_reused_session_id_keeps_what_it_refreshed() {
+    for llgr in [false, true] {
+        let mut manager = test_manager();
+        peer_up(&mut manager, 1);
+        announce(&mut manager, 1, A);
+        announce(&mut manager, 1, B);
+        retire(&mut manager, 1, llgr);
+        reconnect(&mut manager, 2, llgr);
+        retire(&mut manager, 2, llgr);
+        let (gr, families) = if llgr {
+            (vec![], llgr_both())
+        } else {
+            (vec![DUAL_STACK[0]], vec![])
+        };
+        manager.handle_update(reconnect_context(2, gr, families));
+        peer_up(&mut manager, 2);
+        announce(&mut manager, 2, A);
+        retire(&mut manager, 2, llgr);
+        assert!(
+            retained(&manager, A) && retained(&manager, B),
+            "llgr={llgr}"
+        );
+
+        assert_eq!(
+            end(&mut manager, 1),
+            RetainedEnd::Ended { routes: 1 },
+            "llgr={llgr}"
+        );
+        assert!(gone(&manager, B), "llgr={llgr}");
+        assert!(retained(&manager, A), "llgr={llgr}");
+    }
+}
+
+/// A VPN route inherited beside unicast ones has no filed supplier, so
+/// neither an older end nor a live successor's end can be precise.
+#[tokio::test(start_paused = true)]
+async fn an_inherited_route_of_another_family_is_unproven() {
+    const VPN: (Afi, Safi) = (Afi::Ipv4, Safi::MplsVpn);
+    let families = vec![DUAL_STACK[0], VPN];
+    let vpn = |manager: &mut RibManager, session_id| {
+        manager.handle_update(RibUpdate::VpnRoutesReceived {
+            peer: peer(),
+            session_id,
+            announced: vec![make_vpn_rib_route(Ipv4Addr::new(192, 0, 2, 1), 9, 100, 100)],
+            withdrawn: vec![],
+        });
+        drain_route_chunks(manager);
+    };
+    let mut manager = test_manager();
+    manager.handle_update(reconnect_context(1, families.clone(), vec![]));
+    peer_up(&mut manager, 1);
+    announce(&mut manager, 1, A);
+    vpn(&mut manager, 1);
+    manager.handle_update(restart_end_for(1, families.clone(), true));
+    manager.handle_update(reconnect_context(2, families.clone(), vec![]));
+    peer_up_superseding(&mut manager, 2, Some(1));
+    announce(&mut manager, 2, B);
+    let stale = |manager: &RibManager| manager.retained_stale_count(peer());
+    assert_eq!(stale(&manager), 2);
+    assert_eq!(end(&mut manager, 1), RetainedEnd::Unproven);
+    assert_eq!(stale(&manager), 2);
+
+    manager.handle_update(restart_end_for(2, families, true));
+    assert_eq!(stale(&manager), 3);
+    assert_eq!(end(&mut manager, 1), RetainedEnd::Unproven);
+    assert_eq!(stale(&manager), 3);
+    assert!(retained(&manager, A) && retained(&manager, B));
+}
+
+/// Stale expiry removes every retained route, and the record with them,
+/// whether the peer is down or a successor is registered.
+/// Mutation-red: without the prune after the expiry sweep, the record
+/// outlives the routes beside the registered successor.
+#[tokio::test(start_paused = true)]
+async fn stale_expiry_forgets_the_record() {
+    for successor in [false, true] {
+        let mut manager = reconnected(false, false);
+        retire(&mut manager, 2, false);
+        assert_eq!(manager.ribs[&peer()].inherited_len(), 1);
+        if successor {
+            reconnect(&mut manager, 3, false);
+        }
+        let deadline = manager.gr_stale_deadlines[&peer()];
+        tokio::time::advance(deadline - tokio::time::Instant::now()).await;
+        manager.advance_stale_expiry(super::super::super::graceful_restart::StaleExpiry::Gr(
+            tokio::time::Instant::now(),
+        ));
+        assert_eq!(retention(&manager).1, 0, "successor={successor}");
+        assert!(
+            !manager.stale_suppliers.contains_key(&peer()),
+            "successor={successor}"
+        );
+        assert!(
+            manager
+                .ribs
+                .get(&peer())
+                .is_none_or(|rib| rib.inherited_len() == 0)
+        );
+    }
+}
+
+/// Eight inherited routes filed under one generation or spread over eight:
+/// the mark that files them and the end that reads them visit the same
+/// routes either way.
+#[tokio::test(start_paused = true)]
+async fn work_is_flat_in_generations() {
+    let measure = |generations: u8| {
+        let mut manager = test_manager();
+        peer_up(&mut manager, 1);
+        let per_session = 8 / generations;
+        let mut octet = 0;
+        let mut supply = |manager: &mut RibManager, session_id| {
+            for _ in 0..per_session {
+                octet += 1;
+                announce(manager, session_id, octet);
+            }
+        };
+        supply(&mut manager, 1);
+        retire(&mut manager, 1, false);
+        for session_id in 2..=u64::from(generations) {
+            reconnect(&mut manager, session_id, false);
+            supply(&mut manager, session_id);
+            retire(&mut manager, session_id, false);
+        }
+        let last = u64::from(generations) + 1;
+        reconnect(&mut manager, last, false);
+        let visits = Arc::new(Mutex::new(BTreeMap::<&'static str, usize>::new()));
+        manager.replacement_readiness_test_hook = Some(Arc::new({
+            let visits = Arc::clone(&visits);
+            move |stage| *visits.lock().unwrap().entry(stage).or_default() += 1
+        }));
+        retire(&mut manager, last, false);
+        assert_eq!(manager.ribs[&peer()].inherited_len(), 8);
+        let mark = visits.lock().unwrap().get("gr_mark").copied();
+        visits.lock().unwrap().clear();
+        assert_eq!(
+            end(&mut manager, last - 1),
+            RetainedEnd::Ended { routes: 8 }
+        );
+        let end = visits.lock().unwrap().clone();
+        (mark, end)
+    };
+    let one = measure(1);
+    assert!(one.0.is_some_and(|visits| visits >= 8), "{one:?}");
+    assert_eq!(measure(8), one);
 }
