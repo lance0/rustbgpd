@@ -327,6 +327,56 @@ async fn panicked_primary_with_mailbox_room_sends_a_plain_peer_down_first() {
     assert!(mgr.peers[&key(PEER)].handle().is_established());
 }
 
+/// A reload that turns `eth0` into an interface-only neighbor's interface
+/// installs its config before it removes the static scoped neighbor there.
+/// In that window the static peer's metric label reads `interface:eth0`, the
+/// label under which an earlier interface-only neighbor's cleanup can still
+/// be deferred behind a full RIB mailbox. A crash served then replaces the
+/// primary without waiting for that cleanup.
+/// Red proof: admitting deferred cleanup on the crash path keeps the handler
+/// waiting for mailbox room while the RIB holds it.
+#[tokio::test]
+async fn a_crash_does_not_wait_for_cleanup_deferred_under_its_label() {
+    let (mut mgr, _rib_events, _release) = manager_with_rib_tap(true);
+    let peer = PeerKey::new("fe80::1".parse().unwrap(), Some("eth0".into()));
+    insert_test_managed_peer_for_key(&mut mgr, &peer, 65002, closed_peer_handle(), false);
+    mgr.peers
+        .get_mut(&peer)
+        .unwrap()
+        .transport_config
+        .remote_addr = SocketAddr::new(PEER, 9);
+    mgr.next_session_id = 2;
+    // What `remove_port` defers for a deleted interface-only neighbor.
+    let label = rustbgpd_telemetry::interface_peer_label("eth0");
+    mgr.defer_rib_update(
+        Some(label.clone()),
+        RibUpdate::RetireEorGraceInterface {
+            interface: "eth0".into(),
+        },
+    )
+    .unwrap();
+    mgr.current_config = toml::from_str(
+        "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+         [global.telemetry]\nlog_format = \"json\"\n\
+         [[neighbors]]\ninterface = \"eth0\"\nremote_asn = \"external\"\n\
+         families = [\"ipv6_unicast\"]\n",
+    )
+    .unwrap();
+    assert!(mgr.deferred_rib.reaps(&mgr.peer_metric_label(&peer)));
+    let crash = install_crashing_primary(&mut mgr, &peer);
+    let crashed_id = mgr.peers[&peer].session_id();
+    let notification = next_task_exit(&mut mgr, crash).await;
+
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        mgr.handle_session_notification(notification),
+    )
+    .await
+    .expect("the crash handler does not wait for the deferred cleanup");
+    assert_ne!(mgr.peers[&peer].session_id(), crashed_id);
+    assert!(mgr.deferred_rib.reaps(&label), "the cleanup stays deferred");
+}
+
 /// The third crash within the window latches the peer disabled instead of
 /// restarting it, with a `last_error` naming the latch and its recovery.
 /// Explicit enable clears the crash record.

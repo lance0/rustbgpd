@@ -4400,6 +4400,8 @@ async fn readiness_ping_runs_while_commands_stay_queued() {
 /// label. The two notification reinsertion sites instead retain the same
 /// locally owned peer state, identity slot and retirement fence throughout;
 /// no mutating input or deletion can run during their owned session waits.
+/// A crashed primary's replacement keeps its peer's state the same way, so
+/// it fences only on the owned path that waits for the RIB.
 #[test]
 fn every_session_spawn_is_fenced_behind_deferred_rib_cleanup() {
     const FENCES: [&str; 2] = [

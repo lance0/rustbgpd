@@ -2148,7 +2148,8 @@ impl PeerManager {
     /// and with it the new session's series. This waits for mailbox room.
     /// Its callers are static adds (operator and reconcile adds run as owned
     /// mutations under the settlement watchdog) and the replacement of a
-    /// session whose peer is still in the table. An interface-only bind never
+    /// session whose peer is still in the table, except a crashed one's,
+    /// which a notification handler serves. An interface-only bind never
     /// reaches this wait: it retries or refuses first (`bind_would_wait`).
     /// Inbound accepts refuse instead
     /// (`refuse_inbound_behind_deferred_cleanup`).

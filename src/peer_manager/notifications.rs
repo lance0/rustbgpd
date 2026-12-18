@@ -214,7 +214,8 @@ impl PeerManager {
     /// room, so it is admitted ahead of a barrier the caller sends next.
     /// Without it, as from a notification handler that a policy walk serves
     /// where its stall detector is not polled, a full mailbox defers that
-    /// `PeerDown` as a late end instead.
+    /// `PeerDown` as a late end instead, and the replacement does not wait
+    /// for deferred cleanup under the peer's label.
     pub(super) async fn replace_unstoppable_primary(
         &mut self,
         peer_key: &rustbgpd_api::peer_types::PeerKey,
@@ -242,7 +243,15 @@ impl PeerManager {
             )
         })?;
 
-        self.admit_deferred_rib_updates_for(peer_key).await;
+        // A crash handler does not wait for deferred cleanup either. A live
+        // peer's own label has none queued: every session start admits or
+        // refuses behind it. Only a reload's config install can relabel a
+        // static scoped neighbor it is about to remove as an interface-only
+        // neighbor's, and that neighbor's deferred cleanup never named this
+        // session's series.
+        if wait_for_rib {
+            self.admit_deferred_rib_updates_for(peer_key).await;
+        }
         transport.supersedes_session = superseded;
         let new_session_id = self.allocate_session_id();
         let replacement = PeerHandle::spawn_at_tcp_ao_generation(
