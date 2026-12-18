@@ -7773,6 +7773,57 @@ impl RibManager {
         live
     }
 
+    /// Resolve liveness for unindexed families in a targeted retirement with
+    /// one walk per affected family, independent of how many withdrawn
+    /// identities the message names.
+    fn resolve_unindexed_export_liveness_by_family<'a>(
+        &mut self,
+        keys: impl IntoIterator<Item = &'a ExactExportKey>,
+    ) -> HashMap<ExactExportKey, bool> {
+        let readiness = self.replacement_readiness.clone();
+        let checkpoint = || {
+            replacement_readiness_checkpoint_at(&readiness, "exact_rejection_retirement", false);
+        };
+        let mut live = HashMap::new();
+        let mut walk = [false; 3];
+        for key in keys {
+            let family = match key {
+                ExactExportKey::FlowSpec(_) => 0,
+                ExactExportKey::BgpLs(_) => 1,
+                ExactExportKey::Rtc(_) => 2,
+                _ => continue,
+            };
+            checkpoint();
+            walk[family] = true;
+            live.entry(key.nlri_identity()).or_insert(false);
+        }
+        if walk.contains(&true) {
+            #[cfg(test)]
+            let reads = std::cell::Cell::new(0_u64);
+            self.with_ingest_readiness(|manager| {
+                let readiness = manager.replacement_readiness.clone();
+                manager.visit_unindexed_export_identities(walk, |identity| {
+                    #[cfg(test)]
+                    reads.set(reads.get() + 1);
+                    replacement_readiness_checkpoint_at(
+                        &readiness,
+                        "exact_rejection_retirement",
+                        false,
+                    );
+                    let identity = identity.nlri_identity();
+                    if let Some(found) = live.get_mut(&identity) {
+                        *found = true;
+                    }
+                });
+            });
+            #[cfg(test)]
+            {
+                self.test_exact_export_liveness_reads += reads.get();
+            }
+        }
+        live
+    }
+
     /// Walk the requested families whose received NLRI cannot be looked up
     /// by identity independently of its input path ID.
     fn visit_unindexed_export_identities(
@@ -7994,7 +8045,7 @@ impl RibManager {
         mut withdrawn: HashSet<ExactExportKey>,
         mut rejected_withdrawn: HashSet<ExactExportKey>,
     ) {
-        let mut live = self.resolve_unindexed_export_liveness(&rejected_withdrawn);
+        let mut live = self.resolve_unindexed_export_liveness_by_family(&rejected_withdrawn);
         let readiness = self.replacement_readiness.clone();
         let mut checkpoint = || {
             replacement_readiness_checkpoint_at(&readiness, "exact_rejection_retirement", false);
