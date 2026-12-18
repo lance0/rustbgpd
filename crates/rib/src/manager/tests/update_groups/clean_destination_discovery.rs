@@ -419,7 +419,12 @@ async fn memo_pages_alternate_with_ingress_and_finish_the_open_batch_before_eor(
     }
     let mut actor = Box::pin(manager.run_actor());
     let mut changed = BTreeSet::new();
-    for poll in 0_usize..6 {
+    // Primary units and memo cleanup pages alternate on separate polls (never
+    // stacked in the same poll): poll 0 finishes the 2049-route batch, poll 1
+    // runs a cleanup page, poll 2 applies the EoR, poll 3 runs a cleanup page,
+    // and each even/odd pair thereafter completes one queued primary query and
+    // one cleanup page.
+    for poll in 0_usize..12 {
         assert!(
             actor
                 .as_mut()
@@ -428,8 +433,8 @@ async fn memo_pages_alternate_with_ingress_and_finish_the_open_batch_before_eor(
         );
         assert_eq!(
             replies.iter().filter(|reply| !reply.is_empty()).count(),
-            poll.saturating_sub(1),
-            "one primary completion per cleanup page after the UPDATE and EoR"
+            (poll / 2).saturating_sub(1),
+            "poll {poll}: primary completions and cleanup pages alternate on separate polls after UPDATE and EoR"
         );
         while let Ok(update) = feeds[0].try_recv().map(delivered) {
             for row in update.announce.iter() {

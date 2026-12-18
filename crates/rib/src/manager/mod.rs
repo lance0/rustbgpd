@@ -1700,6 +1700,21 @@ impl PrimaryRunBudget {
         *self.started.get_or_insert(now)
     }
 
+    /// Whether primary units have already run in this poll without a
+    /// suspension since. Consumes the open run so the caller can yield once
+    /// before entering a paced page.
+    fn take_active(&mut self, suspended: &AtomicBool) -> bool {
+        if suspended.swap(false, Ordering::Relaxed) {
+            self.started = None;
+        }
+        self.started.take().is_some()
+    }
+
+    /// Clear the open primary run after a branch that already suspended.
+    fn clear(&mut self) {
+        self.started = None;
+    }
+
     /// Account one applied update; `true` means yield before the next one.
     fn should_yield(
         &mut self,
@@ -9239,6 +9254,7 @@ impl RibManager {
             // validation chunk) can stage from the older cache.
             if self.orr_rebuild_owed_updates > 0 {
                 if self.drain_ready_updates().await {
+                    primary_run.clear();
                     continue;
                 }
                 self.rebuild_orr_and_resync();
@@ -9610,12 +9626,19 @@ impl RibManager {
                 if let Some(intent) = deferred_intent {
                     self.handle_update(intent);
                 } else if !self.traced_route_chunk() {
+                    if primary_run.take_active(&self.actor_suspended) {
+                        self.drain_readiness_queries(None);
+                        self.drain_general_queries_if_unfenced();
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                     if self.optional_destination_retirement_active() {
                         self.advance_optional_destination_retirement();
                     } else {
                         self.advance_first_group_build();
                     }
                 }
+                primary_run.clear();
                 self.drain_readiness_queries(None);
                 self.drain_general_queries_if_unfenced();
                 tokio::task::yield_now().await;
@@ -9799,9 +9822,11 @@ impl RibManager {
                 if (release_primary_due || self.marker_waits_for_distribution())
                     && self.drain_ready_updates().await
                 {
+                    primary_run.clear();
                     release_primary_due = false;
                     continue;
                 }
+                primary_run.clear();
                 release_primary_due = true;
                 self.advance_unicast_release();
                 self.drain_readiness_queries(None);
@@ -9818,7 +9843,14 @@ impl RibManager {
             if waiting_for_source {
                 prestage_primary_since = None;
                 if retirement_primary_due && self.drain_ready_updates().await {
+                    primary_run.clear();
                     retirement_primary_due = false;
+                    continue;
+                }
+                if primary_run.take_active(&self.actor_suspended) {
+                    self.drain_readiness_queries(None);
+                    self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
+                    tokio::task::yield_now().await;
                     continue;
                 }
                 retirement_primary_due = true;
@@ -9860,9 +9892,9 @@ impl RibManager {
                     && (cleanup_due || primary_since.elapsed() >= self.flush_poll_budget);
                 let retiring = self.transition_source_retiring().is_some();
                 if !continuing && !slice_owed {
-                    let started =
-                        primary_run.start(std::time::Instant::now(), &self.actor_suspended);
+                    let before = std::time::Instant::now();
                     if self.drain_primary_unit(retiring) {
+                        let started = primary_run.start(before, &self.actor_suspended);
                         // Yield on the receive path's flush budget, not per
                         // unit: while other tasks saturate the workers, each
                         // yield costs far more than a unit, and the queue
@@ -9878,6 +9910,12 @@ impl RibManager {
                         }
                         continue;
                     }
+                }
+                if primary_run.take_active(&self.actor_suspended) {
+                    self.drain_readiness_queries(None);
+                    self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
+                    tokio::task::yield_now().await;
+                    continue;
                 }
                 prestage_primary_since = None;
                 self.drain_readiness_queries(None);
@@ -9911,7 +9949,14 @@ impl RibManager {
             let handoff = self.slow_handoff_runnable();
             if registering || handoff {
                 if registration_primary_due && self.drain_ready_updates().await {
+                    primary_run.clear();
                     registration_primary_due = false;
+                    continue;
+                }
+                if primary_run.take_active(&self.actor_suspended) {
+                    self.drain_readiness_queries(None);
+                    self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
+                    tokio::task::yield_now().await;
                     continue;
                 }
                 self.drain_readiness_queries(None);
@@ -9952,6 +9997,7 @@ impl RibManager {
                         if start.elapsed() >= self.flush_poll_budget)
                     && self.drain_ready_updates().await
                 {
+                    primary_run.clear();
                     continue;
                 }
                 self.owed_resume = OwedResume::Wait;
@@ -9961,6 +10007,7 @@ impl RibManager {
                         self.metrics.record_rib_dirty_resync("cleared");
                         resync_armed = false;
                     } else if cut && self.owing_tick_due() {
+                        primary_run.clear();
                         self.after_owed_cut().await;
                     }
                     continue;
@@ -9973,6 +10020,7 @@ impl RibManager {
                 continue;
             }
             if self.traced_route_chunk() {
+                primary_run.clear();
                 self.drain_readiness_queries(None);
                 self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 tokio::task::yield_now().await;
@@ -9989,6 +10037,7 @@ impl RibManager {
                     });
                     self.drain_general_queries_if_unfenced();
                 }
+                primary_run.clear();
                 tokio::task::yield_now().await;
             } else if maintenance_progress {
                 // Do not sleep while validation remains queued, but admit a
