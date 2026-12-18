@@ -763,8 +763,10 @@ table ([known issues](known-issues.md)).
 **Eviction.** Each list has a cap of twice its peak plus 4,096 keys. The
 peak is the most keys one pass has accounted for while a cursor was held:
 the family's Loc-RIB after the pass plus the keys the pass carried, so the
-rows a pass withdrew still count; it returns to zero when the list is
-freed (`OwedRows::peak` in
+rows a pass withdrew still count. For a FlowSpec source departure,
+the pass includes every changed rule in that family, even when delivery
+takes several pages. The peak returns to zero when the list is freed
+(`OwedRows::peak` in
 [`outbound_owing.rs`](../../crates/rib/src/manager/outbound_owing.rs)).
 A pass that carries every key of an N-key table (an EVPN selection
 release logs its whole inventory, for example) sets a peak of 2N, so the

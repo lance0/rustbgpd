@@ -300,6 +300,80 @@ fn empty_flowspec_release_settles_the_marker_without_a_row() {
     }
 }
 
+// Selection removes all the winners before the first delivery page. A
+// fresh cursor must still fit the entire departure, including the first
+// page for a receiver whose credit refusal is in the last member slice.
+#[test]
+fn flowspec_departure_publishes_to_every_spent_receiver_before_the_marker() {
+    use crate::manager::source_departure::MEMBERS_PER_PAGE;
+    use crate::manager::tests::lifecycle::test_routes_received;
+
+    const ROWS: u32 = 8192;
+    let family = FAMILIES[0];
+    let mut manager = cursor_manager(CHUNK_ROWS);
+    let mut receivers: Vec<_> = (1..=u8::try_from(MEMBERS_PER_PAGE + 1).unwrap())
+        .map(|host| connect(&mut manager, host, family))
+        .collect();
+    for start in (0..ROWS).step_by(CHUNK_ROWS) {
+        let end = start + u32::try_from(CHUNK_ROWS).unwrap();
+        let routes = (start..end).map(|i| rule(family, i, 0)).collect();
+        send(&mut manager, routes, vec![]);
+        for receiver in &mut receivers {
+            receiver.write();
+        }
+    }
+    let spent: Vec<_> = receivers
+        .iter()
+        .map(|receiver| {
+            assert_eq!(receiver.wire.table.len(), ROWS as usize);
+            assert!(manager.owing(receiver.peer).is_none());
+            OutboundCharge::new(&manager.outbound_credit_handle(receiver.peer), CHUNK_ROWS)
+        })
+        .collect();
+
+    let (tx, rx) = mpsc::channel(1);
+    manager.rx = rx;
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SRC),
+        session_id: 0,
+    });
+    assert_eq!(manager.loc_rib.flowspec_len(), 0);
+    // An update arriving after selection keeps the first roster slice narrow.
+    tx.try_send(test_routes_received(receivers[0].peer, vec![]))
+        .unwrap();
+    manager.advance_source_departure();
+    assert!(manager.departure_page_open());
+    assert!(manager.owes(receivers[0].peer, family));
+    assert!(!manager.owes(receivers[MEMBERS_PER_PAGE].peer, family));
+    assert_eq!(manager.owed_flowspec_rows[0].len(), 0);
+    manager.advance_source_departure();
+    assert!(!manager.departure_page_open());
+    assert!(manager.owes(receivers[MEMBERS_PER_PAGE].peer, family));
+    assert!(manager.owed_flowspec_rows[0].len() > 0);
+    for receiver in &receivers {
+        manager.owe_eor(receiver.peer, family);
+    }
+    drain_source_departure(&mut manager);
+    assert!(manager.owed_row_evicted.is_empty(), "fresh cursor evicted");
+    assert_eq!(manager.owed_flowspec_rows[0].len(), ROWS as usize);
+    assert!(receivers.iter().all(|receiver| receiver.rx.is_empty()));
+
+    drop(spent);
+    for _ in 0..receivers.len() * (ROWS as usize / CHUNK_ROWS + 2) {
+        manager.resync_dirty_peers_bounded();
+        for receiver in &mut receivers {
+            receiver.write();
+        }
+        if receivers.iter().all(|receiver| receiver.wire.markers != 0) {
+            break;
+        }
+    }
+    for receiver in &receivers {
+        assert_eq!(receiver.wire.withdrawn.len(), ROWS as usize);
+        assert_settled(&manager, receiver, &Table::new(), "departure");
+    }
+}
+
 fn key_index(all_rules: &[FlowSpecRoute]) -> HashMap<FlowSpecKey, u32> {
     all_rules
         .iter()

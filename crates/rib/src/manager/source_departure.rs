@@ -9,7 +9,7 @@ use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
 use super::initial_member_replay::PacedFallbackCause;
 use super::intake::{RouteInput, operation};
 use super::private_departure::PrivateTables;
-use super::{Afi, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
+use super::{Afi, HashMap, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
 use crate::adj_rib_in::AdjRibIn;
 use crate::route::{FlowSpecKey, Route};
 use std::collections::hash_set;
@@ -135,7 +135,9 @@ pub(super) struct SourceDeparture {
     unicast: [Vec<Prefix>; 2],
     exporters: [Exporters; 2],
     flowspec: hash_set::IntoIter<FlowSpecKey>,
-    families: HashSet<(Afi, Safi)>,
+    // Families held through the last page, with their full key counts.
+    // FlowSpec selection has already removed every withdrawn winner.
+    family_keys: HashMap<(Afi, Safi), usize>,
     page: Option<Page>,
     primary: PrimaryTurn,
     /// Receiver-keys of the open key page: its keys toward the whole roster.
@@ -164,7 +166,7 @@ impl SourceDeparture {
             unicast: Default::default(),
             exporters: [Exporters::Private; 2],
             flowspec: HashSet::new().into_iter(),
-            families: HashSet::new(),
+            family_keys: HashMap::new(),
             page: None,
             primary: PrimaryTurn::CheckFrom(0),
             page_rows: 0,
@@ -173,7 +175,11 @@ impl SourceDeparture {
     }
 
     pub(super) fn holds_family(&self, family: (Afi, Safi)) -> bool {
-        self.families.contains(&family)
+        self.family_keys.contains_key(&family)
+    }
+
+    pub(super) fn family_keys(&self, family: (Afi, Safi)) -> usize {
+        self.family_keys.get(&family).copied().unwrap_or(0)
     }
 
     pub(super) fn peer_batch(&self, after: Option<PeerId>, limit: usize) -> Vec<PeerId> {
@@ -436,24 +442,24 @@ impl RibManager {
         } else {
             self.select_flowspec_departure_keys(fs_affected)
         };
-        let mut families: HashSet<_> = flowspec
-            .iter()
-            .inspect(|_| checkpoint())
-            .map(FlowSpecKey::family)
-            .collect();
+        let mut family_keys = HashMap::new();
+        for key in &flowspec {
+            checkpoint();
+            *family_keys.entry(key.family()).or_default() += 1;
+        }
         for keys in &unicast {
             if let Some(key) = keys.first() {
-                families.insert(prefix_family(key));
+                family_keys.insert(prefix_family(key), keys.len());
             }
         }
         if let Some(rib) = &detached {
             for (afi, count) in [Afi::Ipv4, Afi::Ipv6].into_iter().zip(rib.unicast_lens()) {
                 if count != 0 {
-                    families.insert((afi, Safi::Unicast));
+                    family_keys.insert((afi, Safi::Unicast), count);
                 }
             }
         }
-        if detached.is_none() && families.is_empty() {
+        if detached.is_none() && family_keys.is_empty() {
             return;
         }
         let mut peers: Vec<_> = self
@@ -498,7 +504,7 @@ impl RibManager {
             unicast,
             exporters,
             flowspec: flowspec.into_iter(),
-            families,
+            family_keys,
             page: None,
             primary,
             page_rows: 0,

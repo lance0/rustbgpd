@@ -2775,8 +2775,14 @@ impl RibManager {
                 } else {
                     lens.flowspec_vpn[i - 2]
                 };
+                // A departure selects once, then publishes many pages. Use
+                // the same inventory as an unsliced pass, even on page one.
+                let keys = self.source_departure.as_ref().map_or(carried[i], |work| {
+                    let family = OwedFamily::CURSORS[list as usize].afi_safis()[0];
+                    work.family_keys(family).max(carried[i])
+                });
                 let rows = &mut self.owed_flowspec_rows[i];
-                rows.peak = rows.peak.max(table + carried[i]);
+                rows.peak = rows.peak.max(table + keys);
                 self.cap_owed_rows_of(list);
             }
         }
