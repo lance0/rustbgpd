@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use super::super::eor_hold::EorHold;
 use super::super::outbound_owing::OwedFamily;
 use super::ingest_readiness::{CountedTurn, counted_turn};
+use super::llgr_promotion::PRE_QUEUED;
 use super::*;
 use crate::outbound_credit::CHUNK_ROWS;
 use crate::route::FlowSpecKey;
@@ -946,24 +947,49 @@ fn begin_close_owing_flush_count(receivers: usize, table: u32) -> (CountedTurn, 
     (turn, changed_rows * receivers, serviced)
 }
 
-/// The shutdown-only owing-key flush runs in one `BeginClose` turn. Count
-/// its unnamed checkpoints, answered queries, and readiness owners for
-/// K = 8 and 32 receivers at a 1,024-route table, each holding the largest
-/// allowed keyed set (512 keys).
+/// The shutdown-only owing-key flush runs in one `BeginClose` turn. The
+/// MED-only fixture owes announcements only: these counts cover the
+/// announcement-key flush, not withdrawals (`begin_close_flushes_owed_withdrawals`
+/// covers withdrawal correctness). Count unnamed checkpoints, per-stage
+/// answered readiness queries, and readiness owners for K = 8 and 32
+/// receivers at a 1,024-route table, each holding the largest allowed keyed
+/// set (512 keys).
 #[test]
 fn begin_close_owing_flush_count_at_table_size() {
     for receivers in [8usize, 32] {
         let (turn, keys, serviced) = begin_close_owing_flush_count(receivers, 1_024);
         eprintln!(
-            "BeginClose owing flush: receivers={receivers} keys={keys} visited={} answered={} serviced={serviced} owners={} kinds={:?}",
+            "BeginClose owing flush: receivers={receivers} keys={keys} visited={} answered={} stages={:?} serviced={serviced} owners={} kinds={:?}",
             turn.visited,
             turn.answered,
+            turn.stages,
             turn.owners.len(),
             turn.owners
         );
-        assert_eq!(turn.answered, 0, "no named-stage readiness answer");
+        assert_eq!(
+            turn.stages.get(PRE_QUEUED).copied().unwrap_or(0),
+            1,
+            "the pre-queued readiness query is answered inside the turn"
+        );
+        assert_eq!(
+            turn.stages.get("retirement").copied().unwrap_or(0),
+            8 * receivers,
+            "retirement readiness queries answered inside the flush"
+        );
+        assert_eq!(
+            turn.stages.get("terminal_cleanup").copied().unwrap_or(0),
+            2 * receivers - 1,
+            "terminal_cleanup readiness queries answered inside the flush"
+        );
         assert!(turn.visited > 0, "the flush checkpoints");
         assert_eq!(turn.owners.len(), 2 * receivers, "per-drain owners");
+        assert!(
+            turn.owners
+                .iter()
+                .all(|kind| *kind == ReadinessOwnerKind::Replacement),
+            "the flush's readiness owners are all replacement owners: {:?}",
+            turn.owners
+        );
         assert!(serviced > 0, "the pre-queued readiness query was answered");
     }
 }

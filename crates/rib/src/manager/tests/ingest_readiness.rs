@@ -677,6 +677,7 @@ fn indexed_rejection_retirement_takes_no_readiness_owner() {
 pub(super) struct CountedTurn {
     pub(super) visited: usize,
     pub(super) answered: usize,
+    pub(super) stages: BTreeMap<&'static str, usize>,
     pub(super) owners: Vec<ReadinessOwnerKind>,
 }
 
@@ -695,6 +696,7 @@ pub(super) fn counted_turn(
     CountedTurn {
         visited: work.get(stage).copied().unwrap_or(0),
         answered: answered(&counts, stage),
+        stages: counts,
         owners: manager
             .replacement_readiness_receipts
             .iter()
