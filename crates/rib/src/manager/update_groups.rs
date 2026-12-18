@@ -727,6 +727,24 @@ impl CleanRsCounts {
 }
 
 impl ServerCounts {
+    fn adjustment(
+        &mut self,
+        group: &GroupRibOut,
+        member: PeerId,
+        (rs, target): (u32, u32),
+        checkpoint: &mut impl FnMut(),
+    ) -> Option<[i64; 2]> {
+        let generic = self
+            .generic
+            .unwrap_or_else(|| self.fold(group, rs, checkpoint));
+        let (validated_target, source) = self.sources.get(&member)?;
+        if *validated_target != target {
+            return None;
+        }
+        let named = self.named.get(&target)?;
+        Some(std::array::from_fn(|i| generic[i] + named[i] + source[i]))
+    }
+
     /// Resolve the union of RS:0:0 and 0:RS postings once for this RS ASN.
     /// The index is a superset, so use the actual source verdict even for
     /// a posting that names a different server. The raw count already
@@ -753,7 +771,9 @@ impl ServerCounts {
             checkpoint();
             #[cfg(test)]
             super::slice_timing::record_work("rs_member_install", 1);
-            let route = group.table.get(&key.0, key.1).expect("indexed winner");
+            let Some(route) = group.table.get(&key.0, key.1) else {
+                continue;
+            };
             if super::distribution::otc_egress_blocked(route, group.local_role) {
                 continue;
             }
@@ -1834,13 +1854,8 @@ impl GroupRibOut {
         if let Some(server) = counts.and_then(|counts| counts.0.get_mut(&rs_asn))
             && server.sources.len() > 1
             && (!self.rs_all.is_empty() || self.rs_named.contains_key(&rs_asn))
+            && let Some(mut adjust) = server.adjustment(self, member, rs_control, checkpoint)
         {
-            let generic = server
-                .generic
-                .unwrap_or_else(|| server.fold(self, rs_asn, checkpoint));
-            let mut adjust = std::array::from_fn(|i| {
-                generic[i] + server.named[&member_asn][i] + server.sources[&member].1[i]
-            });
             if member_asn != rs_asn {
                 for key in by_member.keys() {
                     checkpoint();

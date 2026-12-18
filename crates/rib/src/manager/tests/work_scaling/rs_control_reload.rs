@@ -412,8 +412,8 @@ fn clean_reload_shares_global_count_work_across_members() {
         reload.install
     });
     eprintln!("global and named posting visits + resolutions, K=8/16/32: {work:?}");
-    assert!(work[0] > 0);
-    assert_eq!(work, [work[0]; 3], "only unnamed clients were added");
+    // One posting visit and one resolution for each of 2,800 tagged rows.
+    assert_eq!(work, [5_600; 3], "only unnamed clients were added");
 }
 
 fn summary(reload: &Reload) -> String {
