@@ -2495,7 +2495,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
 | `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort |
-| `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. The smaller denial table must fit in 16,384 hash buckets (up to 14,336 unchanged unicast denials) or 16,384 ordered entries. Two oversized hash tables can force authoritative apply even after most denials are removed. Empty tables always pass the size check. |
+| `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. The smaller denial table must fit in 16,384 hash buckets (up to 14,336 unchanged unicast denials) or 16,384 ordered entries. Each scanned prefix must have exactly one denied path. Two oversized hash tables can force authoritative apply even after most denials are removed. Empty tables always pass the size check. |
 | `rs_control_changed` | A changed route's RFC 7947 control communities differ between the current and destination groups' copies of its source route, so a member's suppression or prepend could change. Both groups normally hold the same source route, so this cause marks a defensive check. Routes whose control communities are unchanged go through the clean transition under shared rules |
 | `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, or holding an exact-export refusal, could not take the shared move's RFC 7947 rule rows and took a whole-table resync alone. It counts once per member, not once per batch |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
@@ -3496,7 +3496,9 @@ What to do when it fires:
    changes until the switch, so the group gauge can trail the slow flag.
    Tables with local routes use the ordinary resync to preserve withdrawals
    across a restart. A missed send, a changed group or too many changes to
-   reconcile can also require a full resync in one turn.
+   reconcile can also require a full resync in one turn. Updates to other
+   peers wait for that turn, so on a large table each such move delays them.
+   Leave isolation off to keep detection without these moves.
 4. A peer that stops draining *entirely* is handled by the existing
    guards, not this feature: the RFC 9687 send-hold timer tears down a
    wedged socket with local error `8/0`, without a NOTIFICATION. Large
@@ -4666,8 +4668,12 @@ per `log_format`, so no log file is collected by default — the manifest
 records that instead. If stdout is redirected to a file, pass it explicitly:
 
 ```bash
-rbgp doctor --log-file /var/log/rustbgpd.jsonl   # tails the last 1000 lines
+rbgp doctor --log-file /var/log/rustbgpd.jsonl
 ```
+
+`rbgp doctor` collects up to 1,000 lines from the last 4 MiB of the file.
+If the byte limit cuts the tail short, the manifest's `logs` section
+reports how many lines fit.
 
 Crash reports: a daemon panic writes a small TOML report (panic message,
 source location, thread, version — never environment variables or argv)

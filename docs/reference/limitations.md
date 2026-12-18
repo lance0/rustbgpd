@@ -151,7 +151,8 @@ receipts above cover other route types. See the
 
 Known EVPN gaps:
 
-- L3VNI/device/table IP-VRF identity changes remain restart-required by design.
+- Restart to change an IP-VRF's L3VNI, device or table, or to add, remove
+  or remap a VLAN-to-VNI binding on a startup-managed SVD.
   Supported decomposable EVPN runtime edits commit live in ordered primitive steps;
   unsupported dependency cycles fail closed before commit, and residual
   mid-sequence convergence failures fail-stop on the last committed generation.
