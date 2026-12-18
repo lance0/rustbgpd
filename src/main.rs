@@ -4908,7 +4908,7 @@ async fn reload_sighup_credentials(
     // Publish atomically on the runtime after the await so cancelling or
     // dropping the SIGHUP future while `spawn_blocking` reads files never
     // publishes a new credential generation without settlement.
-    Ok(credentials.publish_reload(staged))
+    credentials.publish_reload(staged)
 }
 
 fn settle_sighup_credential_reload(
