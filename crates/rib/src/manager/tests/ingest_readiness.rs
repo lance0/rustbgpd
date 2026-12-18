@@ -674,14 +674,14 @@ fn indexed_rejection_retirement_takes_no_readiness_owner() {
 /// What one actor turn did at a counted stage: the items it visited, the
 /// readiness queries answered at them, and the owners the turn took.
 #[derive(Debug)]
-struct CountedTurn {
-    visited: usize,
-    answered: usize,
-    owners: Vec<ReadinessOwnerKind>,
+pub(super) struct CountedTurn {
+    pub(super) visited: usize,
+    pub(super) answered: usize,
+    pub(super) owners: Vec<ReadinessOwnerKind>,
 }
 
 /// Run `turn` with readiness queries wired and count `stage`.
-fn counted_turn(
+pub(super) fn counted_turn(
     manager: &mut RibManager,
     readiness_tx: mpsc::Sender<crate::RibReadinessQuery>,
     stage: &'static str,
