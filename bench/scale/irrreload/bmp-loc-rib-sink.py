@@ -27,13 +27,15 @@ PER_PEER_HEADER = 42
 MAX_FRAME_BYTES = 1 << 20
 MAX_CAPTURE_BYTES = 1 << 30
 DEFAULT_TIMEOUT_SECONDS = 600
+RS_ASN = 4200000000
+AS_TRANS = 23456
 EXPECTED_EORS = [(1, 1), (2, 1), (1, 128), (2, 128)]
 EXPECTED_CAPABILITIES = [
     (1, b"\x00\x01\x00\x01"),
     (1, b"\x00\x02\x00\x01"),
     (1, b"\x00\x01\x00\x80"),
     (1, b"\x00\x02\x00\x80"),
-    (65, struct.pack("!I", 65500)),
+    (65, struct.pack("!I", RS_ASN)),
 ]
 
 
@@ -83,7 +85,7 @@ def verify_loc_rib_peer(peer: dict[str, object]) -> None:
         "flags": 0,
         "distinguisher": 0,
         "address": "::",
-        "asn": 65500,
+        "asn": RS_ASN,
         "bgp_id": "10.0.0.1",
     }
     if peer != expected:
@@ -97,7 +99,11 @@ def parse_open(pdu: bytes) -> list[tuple[int, bytes]]:
     if length != len(pdu) or pdu[18] != 1:
         raise ReceiptError("fabricated OPEN length/type mismatch")
     body = pdu[19:]
-    if body[:9] != b"\x04\xff\xdc\x00\x00\x0a\x00\x00\x01":
+    if body[:9] != (
+        b"\x04"
+        + struct.pack("!HH", AS_TRANS, 0)
+        + ipaddress.IPv4Address("10.0.0.1").packed
+    ):
         raise ReceiptError("fabricated OPEN fixed fields mismatch")
     optional_len = body[9]
     optional = body[10:]
@@ -542,7 +548,13 @@ def optional_capabilities() -> bytes:
 
 def sample_open() -> bytes:
     optional = optional_capabilities()
-    body = b"\x04\xff\xdc\x00\x00\x0a\x00\x00\x01" + bytes([len(optional)]) + optional
+    body = (
+        b"\x04"
+        + struct.pack("!HH", AS_TRANS, 0)
+        + ipaddress.IPv4Address("10.0.0.1").packed
+        + bytes([len(optional)])
+        + optional
+    )
     return bgp_header(1, body)
 
 
@@ -551,7 +563,7 @@ def sample_peer_header(*, peer_type: int = 3) -> bytes:
         bytes([peer_type, 0])
         + b"\x00" * 8
         + b"\x00" * 16
-        + struct.pack("!I", 65500)
+        + struct.pack("!I", RS_ASN)
         + ipaddress.IPv4Address("10.0.0.1").packed
         + b"\x00" * 8
     )
