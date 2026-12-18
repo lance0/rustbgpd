@@ -2384,7 +2384,7 @@ impl TypedPageFilter {
     }
 }
 
-fn differential_page(
+pub(super) fn differential_page(
     manager: &mut RibManager,
     scope: RouteQueryScope,
     filter: &RouteQueryFilter,
