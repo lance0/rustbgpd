@@ -53,6 +53,7 @@ use crate::fast_hash::ShardedMap;
 use peer_lifecycle::{PeerUpRegistration, SessionTeardownDisposition};
 use pending_session::PendingSessionMap;
 mod private_departure;
+mod retained_suppliers;
 mod retention_deadlines;
 mod route_refresh;
 mod selection_deferral;
@@ -899,6 +900,10 @@ pub struct RibManager {
     /// end, and removed by every full teardown of the peer (a `PeerDown`,
     /// retention expiry, deletion) and when its handle is released.
     retention_owner: HashMap<PeerId, u64>,
+    /// Which session supplied each route a peer retains, recorded at every
+    /// mark that makes a session's routes stale. Removed with the peer's
+    /// retention and once nothing it retains is stale.
+    stale_suppliers: HashMap<PeerId, retained_suppliers::StaleSuppliers>,
     /// The session the peer's latest replacement named in
     /// [`RibUpdate::PeerUp::supersedes`]. Its record is gone, and a session
     /// end it still delivers is handled as a late one. One id per peer,
@@ -3530,6 +3535,7 @@ impl RibManager {
             outbound_session_ids: HashMap::new(),
             live_sessions: HashMap::new(),
             retention_owner: HashMap::new(),
+            stale_suppliers: HashMap::new(),
             superseded_session: HashMap::new(),
             evpn_feed_receipt_count: 0,
             pending_peer_export_context: PendingSessionMap::default(),
@@ -6438,6 +6444,13 @@ impl RibManager {
                     "interface-only neighbor removed from configuration",
                 );
                 self.retire_eor_grace_interface(interface);
+            }
+            RibUpdate::EndRetainedThrough {
+                peer,
+                through,
+                reply,
+            } => {
+                let _ = reply.send(self.end_retained_through(peer, through));
             }
             RibUpdate::ReleasePeer { peer } => self.handle_release_peer(peer),
             RibUpdate::RebindPeer { peer, endpoint } => self.handle_rebind_peer(peer, endpoint),
