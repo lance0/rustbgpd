@@ -621,7 +621,7 @@ impl<'a> Lowerer<'a> {
             .0
     }
 
-    /// Like [`Self::instantiate_member`], also returning each lowered IR row's
+    /// Like the test-only `instantiate_member`, also returning each lowered IR row's
     /// source-branch identity (`Span`), parallel to `chain.policies[0].terms`,
     /// so coverage attribution never merges row indices across differently
     /// shaped instantiations of the same policy.

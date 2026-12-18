@@ -252,8 +252,6 @@ impl CoverageReport {
     }
 }
 
-/// The accumulator the test runner feeds: one
-/// [`record_walk`](Self::record_walk) per `expect` evaluation.
 type BranchKey = (u32, usize, usize);
 
 fn span_key(span: Span) -> BranchKey {
@@ -266,6 +264,8 @@ struct BranchWalkFact<'a> {
     facts: WalkFacts,
 }
 
+/// The accumulator the test runner feeds: one
+/// [`record_walk`](Self::record_walk) per `expect` evaluation.
 #[derive(Debug)]
 pub(super) struct CoverageAccum {
     /// Policy name → `policies` index.
