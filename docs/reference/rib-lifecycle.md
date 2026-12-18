@@ -973,7 +973,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   groups, with no dirty member, Add-Path, per-client best, ORF,
   RT-Constrain, VPN or other private family, and no route blocked by a
   role's OTC check in either group. Both groups must filter the same routes
-  for the same reasons (`stable_denials`). The check scans the smaller of
+  for the same reasons (`stable_denials`). An outstanding encoding refusal
+  also prevents a clean move. Once a policy move or resync settles a denied
+  prefix for a client with no remaining route to advertise, the earlier
+  refusal no longer blocks that client's next reload.
+  The check scans the smaller of
   the two filtered-route tables, up to 16,384 allocated hash buckets
   (14,336 routes) or 16,384 ordered entries. If both tables retain larger
   allocations, even a few remaining denials can cause a handoff. Two empty

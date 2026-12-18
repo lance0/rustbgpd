@@ -259,6 +259,174 @@ fn partial_member_reservation_retains_its_record_until_ordinary_resync() {
     drop(permits);
 }
 
+#[test]
+fn denied_live_refusal_after_regroup() {
+    for mode in ["restore", "paced", "batch", "single"] {
+        let (mut manager, peers, mut feeds) = refusal_duo(false, 8);
+        let src = Ipv4Addr::new(192, 0, 2, 42);
+        let p = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 9), 32);
+        let k = Prefix::V4(p);
+        refusal_announce(&mut manager, src, p, 100, true);
+        assert_eq!(refusal_events(&mut feeds[0]), []);
+        assert_eq!(refusal_events(&mut feeds[1]), [('a', k)]);
+        assert!(manager.peer_unexportable.contains_key(&peers[0]));
+        let policy = deny_prefixes_chain(&[k]);
+        let changes = batch_replacements(&peers, &policy);
+        match mode {
+            "restore" => {
+                manager
+                    .restore_export_policy_replacements_synchronously(changes)
+                    .unwrap();
+            }
+            "paced" => finish_paced_replacements(&mut manager, peers.to_vec(), &policy),
+            "batch" => {
+                manager
+                    .apply_export_policy_replacements_synchronously(changes)
+                    .unwrap();
+            }
+            _ => {
+                for peer in peers {
+                    manager
+                        .apply_export_policy_replacements_synchronously(batch_replacements(
+                            &[peer],
+                            &policy,
+                        ))
+                        .unwrap();
+                }
+            }
+        }
+        assert_eq!(refusal_events(&mut feeds[0]), []);
+        assert_eq!(refusal_events(&mut feeds[1]), [('w', k)]);
+        for &peer in &peers {
+            assert_eq!(advertised_count(&mut manager, peer), 0);
+            assert!(
+                !manager.peer_unexportable.contains_key(&peer),
+                "{mode}: {peer}"
+            );
+            assert!(manager.clean_policy_transition_peer_ready(peer));
+        }
+        refusal_announce(&mut manager, src, p, 120, false);
+        for (i, &peer) in peers.iter().enumerate() {
+            assert_eq!(refusal_events(&mut feeds[i]), []);
+            assert!(!manager.peer_unexportable.contains_key(&peer));
+            assert_eq!(advertised_count(&mut manager, peer), 0);
+        }
+        let permit = deny_prefixes_chain(&[]);
+        manager
+            .apply_export_policy_replacements_synchronously(batch_replacements(&peers, &permit))
+            .unwrap();
+        for (i, &peer) in peers.iter().enumerate() {
+            assert_eq!(refusal_events(&mut feeds[i]), [('a', k)]);
+            assert_eq!(advertised_count(&mut manager, peer), 1);
+        }
+        churn_fixture_source(&mut manager, vec![], vec![k]);
+        for (i, &peer) in peers.iter().enumerate() {
+            assert_eq!(refusal_events(&mut feeds[i]), [('w', k)]);
+            assert_eq!(advertised_count(&mut manager, peer), 0);
+        }
+    }
+}
+
+#[test]
+fn denied_refusal_waits_for_the_full_members_withdrawal() {
+    let (mut manager, peers, mut feeds) = refusal_duo(false, 4);
+    let source = Ipv4Addr::new(192, 0, 2, 42);
+    let refused = fixture_prefix(1);
+    let sent = fixture_prefix(2);
+    refusal_announce(&mut manager, source, refused, 100, true);
+    refusal_announce(&mut manager, source, sent, 100, false);
+    assert_eq!(refusal_events(&mut feeds[0]), [('a', Prefix::V4(sent))]);
+    assert_eq!(refusal_events(&mut feeds[1]).len(), 2);
+    let sender = manager.outbound_peers[&peers[0]].clone();
+    let permits: Vec<_> = (0..sender.capacity())
+        .map(|_| sender.clone().try_reserve_owned().unwrap())
+        .collect();
+    let policy = deny_prefixes_chain(&[Prefix::V4(refused), Prefix::V4(sent)]);
+    manager
+        .apply_export_policy_replacements_synchronously(batch_replacements(&peers, &policy))
+        .unwrap();
+    assert!(manager.dirty_peers.contains(&peers[0]));
+    assert!(
+        manager.peer_unexportable[&peers[0]]
+            .contains(&ExactExportKey::Unicast(Prefix::V4(refused), 0))
+    );
+    assert_eq!(refusal_events(&mut feeds[0]), []);
+    let mut withdrawals = drain_unicast_withdrawals(&mut feeds[1]);
+    withdrawals.sort_unstable();
+    assert_eq!(
+        withdrawals,
+        [(Prefix::V4(refused), 0), (Prefix::V4(sent), 0)]
+    );
+    drop(permits);
+    drain_resync_ticks(&mut manager);
+    manager.resync_dirty_peers_bounded();
+    assert_eq!(refusal_events(&mut feeds[0]), [('w', Prefix::V4(sent))]);
+    assert!(!manager.peer_unexportable.contains_key(&peers[0]));
+    assert_eq!(advertised_count(&mut manager, peers[0]), 0);
+}
+
+#[test]
+fn denied_ipv6_refusal_work_follows_denials_not_table_size() {
+    for k in [8, 32] {
+        for n in [1, 128] {
+            let (_tx, rx) = mpsc::channel(1);
+            let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+            let v6 = Ipv6Prefix::new(Ipv6Addr::LOCALHOST, 128);
+            let refused = ExactExportKey::Unicast(Prefix::V6(v6), 0);
+            let peers: Vec<_> = (1..=k)
+                .map(|i| peer_v4(Ipv4Addr::new(10, 0, 1, i)))
+                .collect();
+            let mut feeds: Vec<_> = peers
+                .iter()
+                .map(|&peer| {
+                    let encoder = super::super::exportability::MockExactExportEncoder::accepting(1);
+                    encoder.set_profile(2, [refused.clone()]);
+                    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+                        peer,
+                        session_id: 0,
+                        encoder,
+                    });
+                    register_direct_peer_with_families(&mut manager, peer, dual_stack_sendable())
+                })
+                .collect();
+            let source = Ipv4Addr::new(192, 0, 2, 42);
+            distribute_dual_stack_routes(&mut manager, source, fixture_prefix(0), v6);
+            distribute_direct_routes(&mut manager, source, (1..n).map(fixture_prefix));
+            for (&peer, feed) in peers.iter().zip(&mut feeds) {
+                assert_eq!(
+                    drain_unicast_announcements(feed),
+                    (0..n).map(|i| Prefix::V4(fixture_prefix(i))).collect()
+                );
+                assert!(manager.peer_unexportable[&peer].contains(&refused));
+            }
+            let count = || {
+                crate::manager::slice_timing::group_work()
+                    .get("denied_refusal_probe")
+                    .copied()
+                    .unwrap_or(0)
+            };
+            let before = count();
+            let checkpoints = crate::manager::slice_timing::checkpoint_count();
+            let policy = deny_prefixes_chain(&[Prefix::V6(v6)]);
+            manager
+                .apply_export_policy_replacements_synchronously(batch_replacements(&peers, &policy))
+                .unwrap();
+            let visits = count() - before;
+            let total = crate::manager::slice_timing::checkpoint_count() - checkpoints;
+            eprintln!(
+                "members={k} retained={n} denial probes={visits} command checkpoints={total}"
+            );
+            assert_eq!(visits, peers.len());
+            for (&peer, feed) in peers.iter().zip(&mut feeds) {
+                assert_eq!(refusal_events(feed), []);
+                assert!(!manager.peer_unexportable.contains_key(&peer));
+                assert_eq!(advertised_count(&mut manager, peer), usize::from(n));
+                assert!(manager.clean_policy_transition_peer_ready(peer));
+            }
+        }
+    }
+}
+
 fn add_shared_routes(fleet: &mut BatchedPcbFleet, forwarder: Ipv4Addr, count: u32) {
     if count == 0 {
         return;
