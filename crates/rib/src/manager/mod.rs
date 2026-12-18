@@ -9249,10 +9249,15 @@ impl RibManager {
                 return self;
             }
             // An owed ORR rebuild waits only on the BGP-LS UPDATEs queued
-            // behind it. Dispatch them before anything below (timers, the
-            // resync tick, a prestage slice, a deferred registration, a
-            // validation chunk) can stage from the older cache.
+            // behind it. Capture any expiry timer that first became due before
+            // the loop-top `continue` so post-deadline arrivals cannot enlarge
+            // its ADR-0137 cutoff, then dispatch the queued BGP-LS UPDATEs
+            // before anything below (timers, the resync tick, a prestage slice,
+            // a deferred registration, a validation chunk) can stage from the
+            // older cache.
             if self.orr_rebuild_owed_updates > 0 {
+                let deadlines = self.protocol_deadlines();
+                self.observe_page_cutoffs(deadlines, tokio::time::Instant::now());
                 if self.drain_ready_updates().await {
                     primary_run.clear();
                     continue;
