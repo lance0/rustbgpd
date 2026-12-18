@@ -3795,6 +3795,130 @@ fn lifecycle_rejection_prune_reads_follow_the_overlay_not_the_table() {
     );
 }
 
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one end-to-end source/target setup and measured withdrawal per K value"
+)]
+fn targeted_unindexed_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
+    const SOURCES: u32 = 2;
+    const LIVE_ROWS: u32 = 64;
+    let rule = |source: Ipv4Addr, id: u32| {
+        let mut route = make_flowspec_route(source);
+        route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
+            rustbgpd_wire::FlowSpecPrefix::V4(Ipv4Prefix::new(
+                Ipv4Addr::new(
+                    10,
+                    45,
+                    u8::try_from(id >> 8).unwrap(),
+                    u8::try_from(id & 0xff).unwrap(),
+                ),
+                32,
+            )),
+        )];
+        route
+    };
+    let reads = |withdrawn: u32| -> (u64, u64) {
+        let mut manager = test_manager();
+        let target = peer_v4(Ipv4Addr::new(192, 0, 2, 20));
+        let source = |index: u32| {
+            peer_v4(Ipv4Addr::new(
+                198,
+                51,
+                100,
+                u8::try_from(index + 1).unwrap(),
+            ))
+        };
+        let rejected: Vec<_> = (0..withdrawn)
+            .map(|id| rule(Ipv4Addr::new(198, 51, 100, 1), id))
+            .collect();
+        let rejected_keys: HashSet<_> = rejected
+            .iter()
+            .map(|route| ExactExportKey::FlowSpec(route.selection_key()))
+            .collect();
+        let encoder = MockExactExportEncoder::accepting(41);
+        encoder.set_profile(41, rejected_keys.clone());
+        let mut target_rx = sync_peer_up(
+            &mut manager,
+            target,
+            (Afi::Ipv4, Safi::FlowSpec),
+            Some(encoder),
+            false,
+        );
+        for index in 0..SOURCES {
+            let peer = source(index);
+            register_test_peer(&mut manager, peer, 0);
+            let base = withdrawn + index * LIVE_ROWS;
+            let mut announced: Vec<_> = (0..LIVE_ROWS)
+                .map(|offset| {
+                    rule(
+                        match peer.addr() {
+                            IpAddr::V4(addr) => addr,
+                            IpAddr::V6(_) => unreachable!(),
+                        },
+                        base + offset,
+                    )
+                })
+                .collect();
+            if index == 0 {
+                announced.extend(rejected.iter().cloned());
+            }
+            manager.handle_update(RibUpdate::RoutesReceived {
+                session_id: 0,
+                peer,
+                announced: vec![],
+                withdrawn: vec![],
+                flowspec_announced: announced,
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            });
+            drain_route_chunks(&mut manager);
+        }
+        while target_rx.try_recv().is_ok() {}
+        assert_eq!(manager.peer_unexportable[&target], rejected_keys);
+        let before = manager.test_exact_export_liveness_reads;
+        let visits_before = manager
+            .test_exact_export_liveness_row_visits
+            .load(std::sync::atomic::Ordering::Relaxed);
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer: source(0),
+            announced: vec![],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: rejected.iter().map(FlowSpecRoute::selection_key).collect(),
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+        assert!(!manager.peer_unexportable.contains_key(&target));
+        (
+            manager.test_exact_export_liveness_reads - before,
+            manager
+                .test_exact_export_liveness_row_visits
+                .load(std::sync::atomic::Ordering::Relaxed)
+                - visits_before,
+        )
+    };
+    let (reads8, visits8) = reads(8);
+    let (reads32, visits32) = reads(32);
+    assert_eq!(
+        visits8, 128,
+        "retiring 8 dead identities should visit every received row once"
+    );
+    assert_eq!(
+        visits32, 128,
+        "retiring 32 dead identities should visit every received row once"
+    );
+    assert!(
+        reads8 < reads32,
+        "the keyed probes stay counted separately from row visits ({reads8} -> {reads32})"
+    );
+}
+
 /// Every whole-overlay lifecycle prune sweep removes a rejection whose route is
 /// gone and keeps one whose route is live. (Enhanced Route Refresh window
 /// expiry uses targeted retirement of its own swept keys instead of a whole-
