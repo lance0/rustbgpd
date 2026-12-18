@@ -630,7 +630,8 @@ impl RibManager {
             .collect();
         self.update_policy_filtered_routes_for_prefixes(peer, prefixes, &current);
         if self.is_member_reconcile(peer) && self.peer_unexportable.contains_key(&peer) {
-            // R1 committed this page against the admitted-key proof.
+            // Reconcile has settled these prefixes, whether from a replay
+            // page, an intervening live change or the departed-key sweep.
             self.retire_member_denials(peer, &mut current, true);
         }
     }
