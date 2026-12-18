@@ -662,17 +662,14 @@ async fn unretained_member_goes_at_idle_and_a_removed_range_takes_a_retained_one
     rib_task.abort();
 }
 
-/// A configuration rollback that drops the member's range deletes a
-/// retained member at once, with the live ones it reaps.
+/// Releasing unadmitted idle members when the member's range is gone
+/// deletes a retained member at once.
 #[tokio::test]
-async fn rollback_without_the_range_deletes_a_retained_member_at_once() {
+async fn idle_release_without_the_range_deletes_a_retained_member_at_once() {
     let (mut mgr, rib_tx, rib_task) = manager_with_rib();
     let peer = retained_member(&mut mgr, &rib_tx, THEIRS).await;
     mgr.dynamic_ranges.clear();
-    assert_eq!(
-        mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await,
-        1
-    );
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
     assert_eq!(mgr.dynamic_peer_count, 0);
     assert_eq!(mgr.next_retained_dynamic_check(), None);
     assert_eq!(retention(&rib_tx, peer).await.stale_routes, 0);
@@ -1785,12 +1782,12 @@ async fn another_as_candidate_winning_after_the_primary_resolved_has_its_own_ide
 }
 
 /// A reconnect from another AS resolves a new handle when its OPEN
-/// validates, before the manager handles that OPEN. A rollback without the
-/// range reaps the reconnect first: both the retained handle and the
-/// reconnect's own are deleted and released. Red proof: reaping only the
-/// handle the manager records leaves the reconnect's live with no owner.
+/// validates, before the manager handles that OPEN. Releasing that disabled
+/// reconnect after its range is gone deletes and releases both the retained
+/// handle and the reconnect's own. Red proof: releasing only the handle the
+/// manager records leaves the reconnect's live with no owner.
 #[tokio::test]
-async fn rollback_before_the_reconnects_open_is_handled_releases_both_handles() {
+async fn idle_release_before_the_reconnects_open_is_handled_releases_both_handles() {
     let (mut mgr, rib_tx, rib_task) = manager_with_rib();
     let peer = retained_member(&mut mgr, &rib_tx, THEIRS).await;
     let _client = accept(&mut mgr).await;
@@ -1800,11 +1797,9 @@ async fn rollback_before_the_reconnects_open_is_handled_releases_both_handles() 
         .resolve(|| PeerEndpoint::new(MEMBER, None), 65099);
     assert_ne!(own, peer);
 
+    mgr.peers.get_mut(&key(MEMBER)).unwrap().enabled = false;
     mgr.dynamic_ranges.clear();
-    assert_eq!(
-        mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await,
-        1
-    );
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
     mgr.release_orphaned_retained_handles();
     assert_eq!(mgr.dynamic_peer_count, 0);
     assert!(mgr.retained_dynamic.is_empty());
@@ -1816,15 +1811,15 @@ async fn rollback_before_the_reconnects_open_is_handled_releases_both_handles() 
 }
 
 /// A reconnect's OPEN from another AS validates, but its session resolves
-/// its slot only on first use, which can come while the rollback reap is
-/// stopping it: after the reap has taken the retention, before the session
-/// has joined. That late handle is still released. Here the late use is a
-/// task that resolves the reconnect's slot; on this single-threaded runtime
-/// it runs at the reap's first yield, past its read of the slots. Red
-/// proof: reading the slots when the reap starts finds nothing, and the
-/// handle allocated afterwards stays live with no owner.
+/// its slot only on first use, which can come while idle release is
+/// stopping the disabled reconnect: after taking the retention, before the
+/// session has joined. That late handle is still released. Here the late
+/// use is a task that resolves the reconnect's slot; on this single-threaded
+/// runtime it runs at the release's first yield, past its read of the slots.
+/// Red proof: reading the slots when the release starts finds nothing, and
+/// the handle allocated afterwards stays live with no owner.
 #[tokio::test]
-async fn rollback_releases_a_handle_resolved_while_the_reap_stops_the_reconnect() {
+async fn idle_release_releases_a_handle_resolved_while_stopping_the_reconnect() {
     use super::collision::{read_bgp_message, send_bgp_message};
     let (mut mgr, rib_tx, rib_task) = manager_with_rib();
     let peer = retained_member(&mut mgr, &rib_tx, THEIRS).await;
@@ -1854,13 +1849,11 @@ async fn rollback_releases_a_handle_resolved_while_the_reap_stops_the_reconnect(
     let late = slot.clone();
     let resolver =
         tokio::spawn(async move { late.resolve(|| PeerEndpoint::new(MEMBER, None), 65099) });
-    assert_eq!(slot.get(), None, "not resolved when the reap starts");
+    assert_eq!(slot.get(), None, "not resolved when the release starts");
 
+    mgr.peers.get_mut(&key(MEMBER)).unwrap().enabled = false;
     mgr.dynamic_ranges.clear();
-    assert_eq!(
-        mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await,
-        1
-    );
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
     let own = resolver.await.unwrap();
     assert_ne!(own, peer);
     mgr.release_orphaned_retained_handles();

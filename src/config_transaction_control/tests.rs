@@ -1988,7 +1988,7 @@ async fn fake_typed_transaction_manager_actor(
                 let previous = std::mem::replace(&mut *current, staged);
                 *snapshot_toml.lock().await = crate::config::persisted_config_document(&current)
                     .expect("typed fake staged config must serialize");
-                let rollback = TransactionConfigRollbackToken::capture(Box::new(previous), scope);
+                let rollback = TransactionConfigRollbackToken::capture(Box::new(previous));
                 control.faults.effect(TransactionTestActor::Typed);
                 transaction_test_reply(reply, Ok(rollback), fault).await;
             }
@@ -4426,10 +4426,9 @@ families = ["ipv4_unicast"]
                         }
                     };
                     let previous = std::mem::replace(&mut *current, staged);
-                    let _ = reply.send(Ok(TransactionConfigRollbackToken::capture(
-                        Box::new(previous),
-                        scope,
-                    )));
+                    let _ = reply.send(Ok(TransactionConfigRollbackToken::capture(Box::new(
+                        previous,
+                    ))));
                 }
                 InternalCommand::RestoreTransactionConfig { rollback, reply } => {
                     *current.lock().await = rollback.previous().clone();

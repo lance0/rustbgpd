@@ -218,9 +218,10 @@ async fn peer_group_bounce_signals_wedged_dynamic_members_in_one_window() {
     );
 }
 
-/// A rollback reaps every dynamic peer its restored ranges no longer admit.
+/// Idle dynamic release joins every wedged disabled dynamic peer whose
+/// range is gone in one readiness-serving window.
 #[tokio::test(start_paused = true)]
-async fn rollback_reap_joins_wedged_dynamic_peers_in_one_window() {
+async fn idle_dynamic_release_joins_wedged_dynamic_peers_in_one_window() {
     let (mut mgr, readiness_tx) = readiness_manager(dynamic_test_manager());
     let range = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0));
     for (session_id, addr) in (1..).zip(WEDGED) {
@@ -229,7 +230,7 @@ async fn rollback_reap_joins_wedged_dynamic_peers_in_one_window() {
             addr,
             session_id,
             wedged_session(),
-            true,
+            false,
             range,
             8,
             "ix-members",
@@ -237,7 +238,7 @@ async fn rollback_reap_joins_wedged_dynamic_peers_in_one_window() {
     }
     mgr.dynamic_ranges.clear();
     let (removed, mgr) = one_readiness_serving_window(&readiness_tx, WINDOW, async move {
-        let removed = mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await;
+        let removed = mgr.release_unadmitted_idle_dynamic().await;
         (removed, mgr)
     })
     .await;
@@ -748,11 +749,14 @@ async fn bounce_beyond_the_concurrency_cap_still_takes_one_window() {
 /// while the others pass it, so two wedged members 64 places apart still
 /// share one window.
 #[tokio::test(start_paused = true)]
-async fn reap_beyond_the_concurrency_cap_still_takes_one_window() {
+async fn idle_dynamic_release_beyond_the_concurrency_cap_still_takes_one_window() {
     let (mut mgr, readiness_tx) = dynamic_members_wedged_64_apart();
+    for managed in mgr.peers.values_mut() {
+        managed.enabled = false;
+    }
     mgr.dynamic_ranges.clear();
     let (removed, mgr) = one_readiness_serving_window(&readiness_tx, WINDOW, async move {
-        let removed = mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await;
+        let removed = mgr.release_unadmitted_idle_dynamic().await;
         (removed, mgr)
     })
     .await;

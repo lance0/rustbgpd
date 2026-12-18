@@ -624,12 +624,11 @@ pub(crate) enum TransactionConfigScope {
 #[derive(Debug)]
 pub(crate) struct TransactionConfigRollbackToken {
     previous: Box<Config>,
-    scope: TransactionConfigScope,
 }
 
 impl TransactionConfigRollbackToken {
-    pub(crate) fn capture(previous: Box<Config>, scope: TransactionConfigScope) -> Self {
-        Self { previous, scope }
+    pub(crate) fn capture(previous: Box<Config>) -> Self {
+        Self { previous }
     }
 
     pub(crate) fn previous(&self) -> &Config {
@@ -4019,7 +4018,6 @@ impl PeerManager {
                                     self.metrics.record_policy_generation_loaded();
                                     TransactionConfigRollbackToken::capture(
                                         Box::new(previous),
-                                        scope,
                                     )
                                 });
                             let _ = reply.send(result);
@@ -4043,10 +4041,6 @@ impl PeerManager {
                             // A restored session may still owe a replay.
                             self.discard_pending_import_retention();
                             self.metrics.record_policy_generation_loaded();
-                            if rollback.scope == TransactionConfigScope::Full {
-                                self.reap_dynamic_peers_not_allowed_by_current_ranges()
-                                    .await;
-                            }
                             let _ = reply.send(());
                         }
                         None => {}
