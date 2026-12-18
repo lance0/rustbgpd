@@ -676,7 +676,9 @@ fn runtime_config_coordinator_inventory_is_complete_and_closed() {
         1,
         "gNMI Set must carry one unary attachment context"
     );
-    let credential_reload = main.find("match credentials.reload()").unwrap();
+    let credential_reload = main
+        .find("match reload_sighup_credentials(credentials.clone()).await")
+        .unwrap();
     let credential_success = main[credential_reload..].find("Ok(generation) =>").unwrap();
     let credential_mutating = main[credential_reload..]
         .find("operation.advance_phase(RuntimeConfigSettlementPhase::Mutating)")
