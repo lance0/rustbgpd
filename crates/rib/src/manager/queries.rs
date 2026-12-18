@@ -29,7 +29,7 @@ use crate::update::{
     RouteExportPageError, RouteExportVersion, RoutePage, RoutePageError, RoutePageVersion,
     RouteQueryFilter, RouteQueryKey, RouteQueryScope, UpdateGroupPeerComparison,
     VersionedPeerGroups, WarmMrtSnapshotBudget, WarmMrtSnapshotView, ordered_route_query,
-    prefix_route_query, route_query_key,
+    prefix_route_query, prefix_route_query_plan, route_query_key,
 };
 
 #[cfg(test)]
@@ -600,7 +600,9 @@ fn page_ordered_family<'a>(
 /// Merge multiple individually ordered Adj-RIB-In iterators into one route
 /// page. The heap retains one key per peer and the output retains at most one
 /// page, so a Received(all) request is bounded by O(peers + page) rather than
-/// the route-table size.
+/// the route-table size. With one source, the initial peek plus the lookahead
+/// that proves `has_more` visits `page_size + 2` path-index entries per page
+/// (102 visits for 100 rows).
 fn page_merged_ordered_routes<'a, I>(
     mut iterators: Vec<I>,
     total: u64,
@@ -1655,7 +1657,8 @@ impl RibManager {
         // through persistent ordered indices and clone only one page plus a
         // lookahead row. A grouped advertised view may inspect extra index rows
         // while applying member-local split horizon and exact-rejection filters.
-        let prefix = filter.and_then(prefix_route_query);
+        let prefix_query = filter.and_then(prefix_route_query_plan);
+        let prefix = prefix_query.map(|query| query.prefix);
         let ordered_family = filter
             .and_then(ordered_route_query)
             .and_then(|(family, total)| {
@@ -1665,23 +1668,86 @@ impl RibManager {
             });
         let page = if filter.is_some() && ordered_family.is_none() {
             match scope {
-                RouteQueryScope::Received { peer: Some(peer) } => page_routes(
-                    self.ribs
-                        .get(&peer)
-                        .into_iter()
-                        .flat_map(|rib| rib.iter_query_prefix(prefix)),
-                    filter,
-                    after,
-                    page_size,
-                ),
-                RouteQueryScope::Received { peer: None } => page_routes(
-                    self.ribs
-                        .values()
-                        .flat_map(|rib| rib.iter_query_prefix(prefix)),
-                    filter,
-                    after,
-                    page_size,
-                ),
+                RouteQueryScope::Received { peer: Some(peer) } => {
+                    match (self.ribs.get(&peer), prefix_query) {
+                        (Some(rib), Some(query)) => {
+                            let total = query.known_total.or_else(|| {
+                                query.filter_is_prefix_only.then(|| {
+                                    u64::try_from(rib.prefix_path_count(&query.prefix))
+                                        .unwrap_or(u64::MAX)
+                                })
+                            });
+                            if let Some(total) = total {
+                                page_ordered_routes(
+                                    rib.iter_ordered_prefix_from(query.prefix, after).filter(
+                                        move |route| filter.is_none_or(|filter| filter(route)),
+                                    ),
+                                    total,
+                                    page_size,
+                                )
+                            } else {
+                                page_routes(
+                                    rib.iter_ordered_prefix_from(query.prefix, None),
+                                    filter,
+                                    after,
+                                    page_size,
+                                )
+                            }
+                        }
+                        (rib, _) => page_routes(
+                            rib.into_iter()
+                                .flat_map(|rib| rib.iter_query_prefix(prefix)),
+                            filter,
+                            after,
+                            page_size,
+                        ),
+                    }
+                }
+                RouteQueryScope::Received { peer: None } => {
+                    if let Some(query) = prefix_query {
+                        let total = query.known_total.or_else(|| {
+                            query.filter_is_prefix_only.then(|| {
+                                u64::try_from(
+                                    self.ribs
+                                        .values()
+                                        .map(|rib| rib.prefix_path_count(&query.prefix))
+                                        .sum::<usize>(),
+                                )
+                                .unwrap_or(u64::MAX)
+                            })
+                        });
+                        if let Some(total) = total {
+                            let iterators = self
+                                .ribs
+                                .values()
+                                .map(|rib| {
+                                    rib.iter_ordered_prefix_from(query.prefix, after).filter(
+                                        move |route| filter.is_none_or(|filter| filter(route)),
+                                    )
+                                })
+                                .collect();
+                            page_merged_ordered_routes(iterators, total, page_size)
+                        } else {
+                            page_routes(
+                                self.ribs.values().flat_map(|rib| {
+                                    rib.iter_ordered_prefix_from(query.prefix, None)
+                                }),
+                                filter,
+                                after,
+                                page_size,
+                            )
+                        }
+                    } else {
+                        page_routes(
+                            self.ribs
+                                .values()
+                                .flat_map(|rib| rib.iter_query_prefix(prefix)),
+                            filter,
+                            after,
+                            page_size,
+                        )
+                    }
+                }
                 RouteQueryScope::Best => page_routes(
                     self.loc_rib
                         .iter()

@@ -2896,6 +2896,73 @@ fn crowded_add_path_prefix_pages_bound_path_index_visits() {
     );
 }
 
+/// Explicit exact-prefix filtering of a received Add-Path listing keeps the
+/// same path-ID seek and known total on continuation pages.
+#[test]
+fn crowded_add_path_prefix_filter_pages_bound_path_index_visits() {
+    const PAGE_SIZE: usize = 100;
+    const PATH_COUNT: u32 = 4096;
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let peer = peer_v4(source);
+    let v4_prefix = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24);
+    let prefix = Prefix::V4(v4_prefix);
+    let mut inbound = AdjRibIn::new(peer);
+    for path_id in 0..PATH_COUNT {
+        let mut route = make_route(v4_prefix, source);
+        route.path_id = path_id;
+        inbound.insert(route);
+    }
+    inbound.last_unicast_write = manager.route_page_table_version;
+    manager.ribs.insert(peer, inbound);
+    let scope = RouteQueryScope::Received { peer: Some(peer) };
+    let mut after = None;
+    let mut version = None;
+    let mut seen = Vec::new();
+    let mut pages = 0usize;
+    loop {
+        let _ = AdjRibIn::take_path_visits();
+        let known_total = (pages > 0).then_some(u64::from(PATH_COUNT));
+        let filter = crate::update::prefix_route_query_filter_with_total(
+            prefix,
+            move |route| route.prefix == prefix,
+            known_total,
+            true,
+        );
+        let (reply, mut response) = oneshot::channel();
+        manager.handle_query_routes_page_versioned(
+            scope,
+            Some(&filter),
+            after,
+            version,
+            PAGE_SIZE,
+            reply,
+        );
+        let page = response.try_recv().unwrap().unwrap();
+        let visits = AdjRibIn::take_path_visits();
+        assert!(
+            visits <= PAGE_SIZE + 1,
+            "page {pages}: prefix-filtered path index visits {visits}"
+        );
+        assert_eq!(page.total, u64::from(PATH_COUNT));
+        let expected_rows = PAGE_SIZE.min(usize::try_from(PATH_COUNT).unwrap() - seen.len());
+        assert_eq!(page.routes.len(), expected_rows, "page {pages}");
+        seen.extend(page.routes.iter().map(|route| route.path_id));
+        pages += 1;
+        after = page.routes.last().map(route_query_key);
+        version = Some(page.version);
+        if !page.has_more {
+            break;
+        }
+    }
+    assert_eq!(
+        pages,
+        usize::try_from(PATH_COUNT).unwrap().div_ceil(PAGE_SIZE)
+    );
+    assert_eq!(seen, (0..PATH_COUNT).collect::<Vec<_>>());
+}
+
 /// A row withdrawn mid-walk ahead of a live cursor stops appearing, and every
 /// row present for the whole walk still appears once, in every scope.
 #[test]

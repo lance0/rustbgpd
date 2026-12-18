@@ -1452,6 +1452,61 @@ impl AdjRibIn {
         }
     }
 
+    /// Ordered exact-prefix walk with the same path-ID seek as
+    /// [`Self::iter_ordered_family_from`].
+    pub(crate) fn iter_ordered_prefix_from(
+        &self,
+        prefix: Prefix,
+        after: Option<RouteQueryKey>,
+    ) -> impl Iterator<Item = &Route> {
+        let routes = &self.routes;
+        let paths = self
+            .prefix_index
+            .get(&prefix)
+            .filter(|_| after.is_none_or(|cursor| cursor.0 <= prefix));
+        if self.foreign_source_routes == 0 {
+            let source = PageSource::of(self.peer);
+            let after_id = after.and_then(|cursor| {
+                if cursor.0 != prefix {
+                    return None;
+                }
+                match source.cmp(&cursor.1) {
+                    Ordering::Less => Some(u32::MAX),
+                    Ordering::Equal => Some(cursor.2),
+                    Ordering::Greater => None,
+                }
+            });
+            OrderedPathsIter::Uniform(
+                paths
+                    .into_iter()
+                    .flat_map(move |ids| {
+                        ids.iter_after(after_id)
+                            .filter_map(move |(_, handle)| routes.get(handle))
+                    })
+                    .filter(move |route| {
+                        after.is_none_or(|cursor| route_query_key(route) > cursor)
+                    }),
+            )
+        } else {
+            OrderedPathsIter::Mixed(
+                paths
+                    .into_iter()
+                    .flat_map(move |ids| {
+                        let mut ordered: SmallVec<[(u32, u32); 1]> = ids.iter().collect();
+                        ordered.sort_unstable_by_key(|(_, handle)| {
+                            routes.get(*handle).map(route_query_key)
+                        });
+                        ordered
+                            .into_iter()
+                            .filter_map(move |(_, handle)| routes.get(handle))
+                    })
+                    .filter(move |route| {
+                        after.is_none_or(|cursor| route_query_key(route) > cursor)
+                    }),
+            )
+        }
+    }
+
     /// Resume a received-candidate scan inside one covering prefix, including
     /// losing Add-Path paths. The trie seeks directly to the relevant subtree.
     /// The cursor is the last prefix and path ID visited, not API order.
@@ -1649,6 +1704,11 @@ impl AdjRibIn {
                     .into_iter()
                     .flat_map(|prefix| self.iter_prefix(&prefix)),
             )
+    }
+
+    /// Number of stored paths for one exact prefix.
+    pub(crate) fn prefix_path_count(&self, prefix: &Prefix) -> usize {
+        self.prefix_index.get(prefix).map_or(0, PathIndex::len)
     }
 
     /// Iterate all paths of one exact prefix through its existing index.
