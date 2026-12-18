@@ -9339,14 +9339,11 @@ fn inlined_bind_counts_reject_without_expanding_each_term() {
 }
 
 /// Long runs of own-line comments between a branch's `}` and its `else`
-/// keep every comment and the chain's indent, and format idempotently
-/// (3,000 comments in runs of 1,000; a debug-build lexer recurses once
-/// per skipped comment, so one much longer run overflows a test thread's
-/// stack before formatting starts).
+/// keep every comment and the chain's indent, and format idempotently.
 #[test]
 fn long_comment_runs_between_else_if_branches_format_stably() {
     use std::fmt::Write as _;
-    const RUN: usize = 1_000;
+    const RUN: usize = 10_000;
     let run = |indent: &str| {
         (0..RUN).fold(String::new(), |mut out, n| {
             writeln!(out, "{indent}# note {n}").unwrap();
