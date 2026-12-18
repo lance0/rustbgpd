@@ -1064,6 +1064,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   and skip per-member resync
   (`batched_authoritative_pcb_cohort_commits_in_one_shared_transition` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
+  With route-server controls, a changed fallback list sends clients that
+  could be suppressed under either policy to the remaining-members path.
+  Other clients can still share the winning routes. An announce-to-none
+  rule can send the whole group back. This does not page the build or
+  enable the clean transition for per-client best.
 - **Remaining members, paced by command.** Every other changed member
   (ungrouped, still in its initial replay or a paced reconcile, per-client
   best outside a shared cohort, with an outbound prefix limit, held by a

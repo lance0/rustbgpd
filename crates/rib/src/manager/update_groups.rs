@@ -1802,6 +1802,26 @@ impl GroupRibOut {
         }
     }
 
+    /// The control index is a superset of suppression targets for both
+    /// winners and source-specific runners-up. No index is not evidence
+    /// of an empty set (e.g. an occupied transparent-only destination).
+    pub(in crate::manager) fn may_need_rs_fallback(&self, (rs, member): (u32, u32)) -> bool {
+        (self.rs_members.is_empty() && self.rs_index_proof.is_none())
+            || !self.rs_all.is_empty()
+            || self.rs_named.contains_key(&rs)
+            || self.rs_named.contains_key(&member)
+    }
+
+    /// Build the first controlled join's index before testing any mover.
+    /// The authoritative fence excludes writes through the last reservation.
+    pub(in crate::manager) fn index_batched_destination(&mut self, checkpoint: &mut impl FnMut()) {
+        if self.members.is_empty() && self.rs_index_proof.is_none() {
+            self.begin_prestaged_rs_index(checkpoint);
+            self.index_prestaged_rs_slots(0..self.table.unicast_slot_count(), checkpoint);
+            self.seal_prestaged_rs_index(&[], checkpoint);
+        }
+    }
+
     /// After a fenced inventory, skip the first member's table walk only
     /// when every source control input is known empty. Passthrough groups
     /// read the staged routes instead, so an empty side map proves nothing.

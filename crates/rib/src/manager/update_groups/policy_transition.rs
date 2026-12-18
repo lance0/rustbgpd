@@ -1733,7 +1733,7 @@ impl RibManager {
     /// the same in both groups (refused as `rs_control_changed` otherwise),
     /// so every member keeps its verdict and needs only a per-member filter.
     /// A tagged exception-lane entry still refuses. The refusal names its
-    /// cause; a speculative single-best refusal hands any partial inventory
+    /// cause; a speculative refusal hands any partial inventory
     /// to the newly created table's retirement owner.
     ///
     /// The shared announce carries each destination entry whose wire
@@ -1770,9 +1770,7 @@ impl RibManager {
         use crate::manager::distribution::rs_control::{
             rs_control_projection, rs_control_route_tagged,
         };
-        debug_assert!(
-            !speculative || (destination.members.is_empty() && !destination.per_client_best)
-        );
+        debug_assert!(!speculative || destination.members.is_empty());
         // Every prefix with a reportable OTC rejection has a diagnostic map entry,
         // even when per-client best also stages an alternate. Membership changes
         // must reconcile each member's diagnostic through the regular path.
@@ -1812,6 +1810,7 @@ impl RibManager {
         let mut classes = RuleClasses::default();
         let mut matched = 0;
         let mut rejected = None;
+        let mut fallback_changed = false;
         'destination: for route in destination.table.iter() {
             checkpoint(false);
             let key = (route.prefix, route.path_id);
@@ -1854,14 +1853,13 @@ impl RibManager {
             // An rs-control member whose winner is suppressed toward it holds
             // a fallback candidate; a policy that changes that list changes
             // the member's slot without touching the shared entries.
-            if !rs_asns.is_empty()
-                && !super::payload::rs_fallback_equal(
-                    source.rs_fallback.get(&route.prefix),
-                    destination.rs_fallback.get(&route.prefix),
-                )
-            {
-                rejected = Some(PacedFallbackCause::InventoryRejected);
-                break 'destination;
+            // Only a member named by a suppression index can need this
+            // correction. Check both indexes before reserving its delivery.
+            if !fallback_changed && !rs_asns.is_empty() && source.per_client_best {
+                let old = source.rs_fallback.get(&route.prefix);
+                let new = destination.rs_fallback.get(&route.prefix);
+                fallback_changed = !super::payload::rs_fallback_equal(old, new)
+                    || (new.is_some() && prior.is_none_or(|old| old.peer != route.peer));
             }
             let changed = match prior {
                 None => true,
@@ -2044,6 +2042,7 @@ impl RibManager {
             rules,
             classes,
             variants: super::RuleVariants::default(),
+            fallback_changed,
             withdraw,
             supplements,
             counters,

@@ -1145,6 +1145,8 @@ pub(in crate::manager) struct BatchedTransitionInventory {
     /// Each cohort RS ASN's rewritten rows, built once the inventory
     /// carries a rule.
     pub(in crate::manager) variants: super::RuleVariants,
+    /// A changed ranked alternative is not in the shared winner delta.
+    pub(in crate::manager) fallback_changed: bool,
     /// Keys the destination no longer stages (over-withdraw safe).
     pub(in crate::manager) withdraw: Vec<(Prefix, u32)>,
     /// Member-scoped corrections the shared exclusion cannot express:

@@ -65,7 +65,11 @@ fn rules_policy(tag: u32) -> PolicyChain {
     }])
 }
 
-async fn register(primary: &mpsc::Sender<RibUpdate>, index: usize) -> Member {
+async fn register(
+    primary: &mpsc::Sender<RibUpdate>,
+    index: usize,
+    per_client_best: bool,
+) -> Member {
     let (mut session, socket) = shared_group_member(RS).await;
     session.rib_tx = primary.clone();
     session.peer_ip = ADDRESSES[index].into();
@@ -103,7 +107,7 @@ async fn register(primary: &mpsc::Sender<RibUpdate>, index: usize) -> Member {
             is_ebgp: true,
             route_reflector_client: false,
             orr_vantage: None,
-            per_client_best: false,
+            per_client_best,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
             add_path_send_max: 0,
@@ -274,7 +278,7 @@ enum Reload {
     Batch,
 }
 
-async fn rules_wire(reload: Reload) -> Vec<Vec<Delta>> {
+async fn rules_wire(reload: Reload, per_client_best: bool) -> Vec<Vec<Delta>> {
     let (primary, rx) = mpsc::channel(64);
     let (query, queries) = mpsc::channel(8);
     let actor = tokio::spawn(
@@ -283,7 +287,7 @@ async fn rules_wire(reload: Reload) -> Vec<Vec<Delta>> {
     let peers = ADDRESSES.map(PeerId::from_ipv4);
     let mut members = Vec::new();
     for index in 0..ADDRESSES.len() {
-        members.push(register(&primary, index).await);
+        members.push(register(&primary, index, per_client_best).await);
     }
     let source = group(&primary, peers[0]).await.unwrap();
     for peer in peers {
@@ -361,14 +365,16 @@ async fn rules_wire(reload: Reload) -> Vec<Vec<Delta>> {
 
 #[tokio::test]
 async fn rs_control_rules_reload_matches_authoritative_receiver_wire() {
-    let authoritative = Box::pin(rules_wire(Reload::PerMember)).await;
-    let clean = Box::pin(rules_wire(Reload::Clean)).await;
+    let authoritative = Box::pin(rules_wire(Reload::PerMember, false)).await;
+    let clean = Box::pin(rules_wire(Reload::Clean, false)).await;
     assert_eq!(clean, authoritative, "every member's UPDATEs");
 }
 
 #[tokio::test]
 async fn rs_control_rules_batch_matches_authoritative_receiver_wire() {
-    let authoritative = Box::pin(rules_wire(Reload::PerMember)).await;
-    let batch = Box::pin(rules_wire(Reload::Batch)).await;
-    assert_eq!(batch, authoritative, "every member's UPDATEs");
+    for pcb in [false, true] {
+        let authoritative = Box::pin(rules_wire(Reload::PerMember, pcb)).await;
+        let batch = Box::pin(rules_wire(Reload::Batch, pcb)).await;
+        assert_eq!(batch, authoritative, "every member's UPDATEs, pcb={pcb}");
+    }
 }

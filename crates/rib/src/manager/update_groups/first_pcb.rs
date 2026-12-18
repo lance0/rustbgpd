@@ -188,9 +188,15 @@ impl GroupRibOut {
         &mut self,
         pending: &mut FirstPcbCommit,
         budget: &mut usize,
+        mut rejected: Option<&mut super::RejectedBatchedInventory>,
     ) -> bool {
         debug_assert!(self.members.is_empty() && self.per_client_best);
         loop {
+            if let Some(scratch) = &mut rejected
+                && !scratch.retire_source(&self.permit_policy_label, budget)
+            {
+                return false;
+            }
             if !pending.retire(budget) {
                 return false;
             }
@@ -207,6 +213,9 @@ impl GroupRibOut {
             *budget -= 1;
             if let Some((source, prefix)) = self.table.retire_first_group_slot() {
                 self.dec_source(source, &prefix);
+                if let Some(scratch) = &mut rejected {
+                    scratch.pending_source = Some(source);
+                }
                 // Unlike a policy-free founder, an unclaimed reload
                 // destination can retain the original control attributes.
                 if !self.source_control_passthrough {
@@ -278,7 +287,7 @@ mod tests {
         for (expected, finished) in [(128, false), (127, false), (128, false), (4, true)] {
             let before = retired();
             assert_eq!(
-                group.retire_first_pcb_page(&mut pending, &mut 128),
+                group.retire_first_pcb_page(&mut pending, &mut 128, None),
                 finished
             );
             assert_eq!(retired() - before, expected);

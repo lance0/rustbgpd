@@ -9173,11 +9173,22 @@ impl RibManager {
                 }
                 continue;
             }
+            // Even a small controlled PCB cohort can need individual ranked
+            // fallbacks. Keep those members on OLD for the paced command.
+            let handback = defer_retries
+                || (matches!(mode, ResidualMode::DeferChanged)
+                    && self
+                        .group_ribs
+                        .get(&source)
+                        .is_some_and(|group| group.per_client_best)
+                    && members
+                        .iter()
+                        .any(|peer| self.peer_rs_control.contains_key(peer)));
             if self.apply_batched_group_transition(
                 source,
                 destination,
                 &mut members,
-                defer_retries.then_some((&mut residual, &mut unused)),
+                handback.then_some((&mut residual, &mut unused)),
                 receipt,
             ) {
                 n_shared_members += members.len();
@@ -9610,7 +9621,7 @@ impl RibManager {
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
             return false;
         }
-        // A single-best unicast cohort can use an idle slot to resolve a
+        // A unicast cohort can use an idle slot to resolve a
         // route-dependent decision. A refusal must retain physical ownership
         // independently of whether the caller ever submits its paced walk.
         let destination_existed = self.group_ribs.contains_key(&destination);
@@ -9618,7 +9629,7 @@ impl RibManager {
             && !self.cold_batched_inventory_can_commit(source, destination, members);
         if speculative && let Some(cause) = self.uncertain_policy_destination_refusal(source) {
             // One cause per guarded input: slot contention is not the same
-            // refusal as an absent, per-client-best or OTC-bearing source.
+            // refusal as an absent or OTC-bearing source.
             self.note_authoritative_cohort_refusal(cause);
             receipt.cohort_precheck_us = receipt
                 .cohort_precheck_us
@@ -9731,6 +9742,20 @@ impl RibManager {
                 }
             }
         };
+        if inventory.fallback_changed {
+            let readiness = &self.replacement_readiness;
+            self.group_ribs
+                .get_mut(&destination)
+                .expect("ensured destination")
+                .index_batched_destination(&mut || {
+                    super::checkpoint_with_summary_reader(
+                        readiness,
+                        Some("shared_inventory"),
+                        false,
+                        None,
+                    );
+                });
+        }
         // Tagged rows: each RS ASN's verdicts once per rule and its
         // rewritten rows once, as on the clean transition.
         if !inventory.classes.is_empty() {
@@ -9823,9 +9848,15 @@ impl RibManager {
             // The held projection and the reserved-refusal clear read the raw
             // rows only, so an rs-control member of a ruled inventory with
             // either takes its own resync instead.
-            let ruled_refusal = !inventory.classes.is_empty()
-                && self.peer_rs_control.contains_key(&peer)
-                && (held || self.peer_unexportable.contains_key(&peer));
+            let ranked_fallback = inventory.fallback_changed
+                && self.rs_control_context(peer).is_some_and(|rs| {
+                    self.group_ribs[&source].may_need_rs_fallback(rs)
+                        || self.group_ribs[&destination].may_need_rs_fallback(rs)
+                });
+            let ruled_refusal = ranked_fallback
+                || (!inventory.classes.is_empty()
+                    && self.peer_rs_control.contains_key(&peer)
+                    && (held || self.peer_unexportable.contains_key(&peer)));
             let held = held && !ruled_refusal;
             let (view, encode) = if held {
                 let view = held_inventory[mask - 1].get_or_insert_with(|| {
@@ -9846,7 +9877,7 @@ impl RibManager {
             let mut result = if ruled_refusal {
                 Err((
                     PacedFallbackCause::RsControlMember,
-                    "rs-control member held or carrying refused keys under rule classes",
+                    "rs-control member needs individual delivery for fallback, hold or refusal",
                 ))
             } else {
                 self.prepare_batched_member_envelopes(
