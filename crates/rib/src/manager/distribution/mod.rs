@@ -14149,11 +14149,7 @@ impl RibManager {
                             }
                         }
                     };
-                    let flowspec_whole = super::outbound_owing::OwedFamily::ALL
-                        .into_iter()
-                        .any(|family| family.is_flowspec() && whole(family));
                     let mut effective_flowspec_rules: HashSet<crate::route::FlowSpecKey> = if resync
-                        || flowspec_whole
                     {
                         self.replacement_checkpoint(true);
                         let checkpoint = || self.replacement_checkpoint(false);
@@ -14179,14 +14175,14 @@ impl RibManager {
                                     .map(crate::route::FlowSpecRoute::selection_key),
                             );
                         }
-                        // No deferral filter: a deferred FlowSpec Loc-RIB
-                        // holds only injected rules, which resync like any other.
-                        if !resync {
-                            all.retain(|key| {
-                                drain_whole == super::outbound_owing::OwedFamily::of(key.family())
-                            });
-                        }
                         all
+                    } else if let Some(drain) = drain.as_deref_mut() {
+                        #[cfg(test)]
+                        {
+                            self.adj_rib_out_commit_stats.owed_drain_rows_read +=
+                                drain.flowspec.len();
+                        }
+                        std::mem::take(&mut drain.flowspec)
                     } else {
                         HashSet::new()
                     };
@@ -15435,7 +15431,7 @@ impl RibManager {
                         .as_deref()
                         .filter(|drain| !drain.whole)
                         .map_or(usize::MAX, |drain| drain.budget);
-                    if (resync || flowspec_whole) && !effective_flowspec_rules.is_empty() {
+                    if !effective_flowspec_rules.is_empty() {
                         Self::stage_flowspec_rules_with_checkpoint(
                             loc_rib,
                             rib_out,

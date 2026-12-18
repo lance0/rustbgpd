@@ -12,7 +12,7 @@
 //!   mark its keys; the drain stages them.
 //! - A family whose set outgrows its byte cap θ, and every `FlowSpec`,
 //!   BGP-LS or RT-Constrain family, owes the whole family instead.
-//! - A unicast, labeled-unicast, VPN or EVPN family owed whole is a row
+//! - A unicast, labeled-unicast, VPN, EVPN or `FlowSpec` family owed whole is a row
 //!   cursor ([`OwedRows`]):
 //!   one list per family, shared by every receiver, of the keys passes
 //!   carried since the oldest debt began, in the order they last changed.
@@ -119,6 +119,7 @@
 
 use std::collections::{BTreeMap, HashSet};
 use std::hash::Hash;
+use std::sync::Arc;
 
 use rustbgpd_wire::{Afi, EvpnRouteKey, Prefix, Safi, VpnRouteKey};
 use tracing::debug;
@@ -129,6 +130,14 @@ use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::PeerId;
 use crate::fast_hash::{FastMap, FastSet};
 use crate::outbound_credit::{CHUNK_ROWS, OutboundOperation, OutboundSlot};
+use crate::route::FlowSpecKey;
+
+/// AFI and SAFI are fixed by the list. Share the variable-length rule
+/// between the sequence and identity indexes, never per receiver.
+pub(super) type FlowRow = (
+    Option<rustbgpd_wire::RouteDistinguisher>,
+    Arc<rustbgpd_wire::FlowSpecRule>,
+);
 
 /// An owed-key set drained oldest first: insert-if-absent, remove and pop
 /// in amortized O(1). A key keeps its place while it stays owed, so keys
@@ -383,8 +392,7 @@ impl WalkSample {
     }
 }
 
-/// The keys of one cursor family (a unicast or labeled AFI, or EVPN) that passes
-/// carried while some receiver owed
+/// The keys of one cursor family that passes carried while some receiver owed
 /// the family whole, in the order they last changed: a key that changes
 /// again moves to the back. A receiver's debt is every entry after its
 /// cursor, so a key changed behind a cursor is visited again and one changed
@@ -442,12 +450,12 @@ impl<K> Default for OwedRows<K> {
     }
 }
 
-impl<K: Copy + Ord> OwedRows<K> {
+impl<K: Clone + Ord> OwedRows<K> {
     /// Give a fresh walk a deterministic sample without moving the log head.
     #[cfg(test)]
     pub(super) fn sort_starting_log(&mut self) {
-        for ((&position, entry), (&key, index)) in self.order.iter_mut().zip(&mut self.live) {
-            *entry = key;
+        for ((&position, entry), (key, index)) in self.order.iter_mut().zip(&mut self.live) {
+            entry.clone_from(key);
             *index = position;
         }
     }
@@ -474,9 +482,13 @@ impl<K: Copy + Ord> OwedRows<K> {
     /// grow until they are gone.
     fn touch(&mut self, key: K) {
         self.head += 1;
-        if let Some(logged) = self.live.insert(key, self.head) {
-            self.order.remove(&logged);
-        }
+        let key = if let Some(logged) = self.live.insert(key.clone(), self.head) {
+            // BTreeMap retains the original key. Reuse its twin so both
+            // indexes still share a single rule after a change.
+            self.order.remove(&logged).expect("live row has a sequence")
+        } else {
+            key
+        };
         self.order.insert(self.head, key);
         self.drop_some(2);
     }
@@ -538,7 +550,7 @@ impl<K: Copy + Ord> OwedRows<K> {
         let mut keys = Vec::new();
         let mut last = cursor;
         for (sequence, key) in entries.by_ref().take(count) {
-            keys.push(*key);
+            keys.push(key.clone());
             last = *sequence;
         }
         if entries.next().is_none() {
@@ -579,6 +591,23 @@ enum RowCursor {
     Evpn,
     Vpnv4,
     Vpnv6,
+    Ipv4Flow,
+    Ipv6Flow,
+    Vpnv4Flow,
+    Vpnv6Flow,
+}
+
+impl RowCursor {
+    const FLOW: [Self; 4] = [
+        Self::Ipv4Flow,
+        Self::Ipv6Flow,
+        Self::Vpnv4Flow,
+        Self::Vpnv6Flow,
+    ];
+
+    fn flow_index(self) -> Option<usize> {
+        (self as usize).checked_sub(Self::Ipv4Flow as usize)
+    }
 }
 
 /// Which projection can own the receiver's advertised rows when it is grouped.
@@ -693,9 +722,8 @@ impl OwedFamily {
         usize::from(self == Self::IPV6_UNICAST)
     }
 
-    /// The seven keyed families, indexed by their existing owed-family ID.
-    /// A missing list drains a whole-family operation when its key set fills.
-    const KEYED: [(KeyedOwner, Option<RowCursor>); 7] = [
+    /// Ownership and optional cursor, indexed by owed-family ID.
+    const KEYED: [(KeyedOwner, Option<RowCursor>); Self::ALL.len()] = [
         (KeyedOwner::UnicastGroup, Some(RowCursor::Ipv4Unicast)),
         (KeyedOwner::UnicastGroup, Some(RowCursor::Ipv6Unicast)),
         (KeyedOwner::Peer, Some(RowCursor::Ipv4Labeled)),
@@ -703,11 +731,18 @@ impl OwedFamily {
         (KeyedOwner::VpnGroup, Some(RowCursor::Vpnv4)),
         (KeyedOwner::VpnGroup, Some(RowCursor::Vpnv6)),
         (KeyedOwner::EvpnGroup, Some(RowCursor::Evpn)),
+        (KeyedOwner::Peer, Some(RowCursor::Ipv4Flow)),
+        (KeyedOwner::Peer, Some(RowCursor::Ipv6Flow)),
+        (KeyedOwner::Peer, None), // BGP-LS
+        (KeyedOwner::Peer, None), // RT-Constrain
+        (KeyedOwner::Peer, Some(RowCursor::Vpnv4Flow)),
+        (KeyedOwner::Peer, None), // BGP-LS VPN
+        (KeyedOwner::Peer, Some(RowCursor::Vpnv6Flow)),
     ];
 
     const fn private_while_grouped(self) -> bool {
         let index = self.0 as usize;
-        index < Self::KEYED.len()
+        Self::KEYED[index].1.is_some()
             && matches!(
                 Self::KEYED[index].0,
                 KeyedOwner::Peer | KeyedOwner::EvpnGroup
@@ -715,10 +750,10 @@ impl OwedFamily {
     }
 
     /// Active families in physical slot order. Unicast slots retain their AFI index.
-    const CURSORS: [Self; 7] = Self::cursor_families(false);
+    const CURSORS: [Self; 11] = Self::cursor_families(false);
 
     /// Active cursor families that may owe private rows as group members.
-    pub(super) const GROUPED_CURSORS: [Self; 3] = Self::cursor_families(true);
+    pub(super) const GROUPED_CURSORS: [Self; 7] = Self::cursor_families(true);
 
     const fn cursor_families<const N: usize>(grouped_only: bool) -> [Self; N] {
         let mut families = [Self::IPV4_UNICAST; N];
@@ -888,10 +923,6 @@ pub(super) struct PeerOwing {
     /// Cleared by every other start, so a byte-cap cursor started later at
     /// the same position is never sealed by an older queued entry.
     walk_starting: [bool; OwedFamily::CURSORS.len()],
-    /// A bit per whole family (not a cursor) already drained inside the
-    /// current selection hold (its exempt rows); it stays owed for the
-    /// release.
-    hold_drained: u16,
     /// The drain's rotation cursor over [`OwedFamily::ALL`].
     next_family: u8,
 }
@@ -931,7 +962,6 @@ impl PeerOwing {
             walk_head: Default::default(),
             walk_slots: Default::default(),
             walk_starting: Default::default(),
-            hold_drained: 0,
             next_family: 0,
         }
     }
@@ -948,10 +978,6 @@ impl PeerOwing {
 
     pub(super) fn is_whole(&self, family: OwedFamily) -> bool {
         self.whole & family.bit() != 0
-    }
-
-    fn whole_drained_in_hold(&self, family: OwedFamily) -> bool {
-        self.hold_drained & family.bit() != 0
     }
 
     /// Owed keys of `family` exempt from its selection hold.
@@ -1067,7 +1093,6 @@ impl PeerOwing {
     /// Forget everything owed for `family`, freeing its set.
     fn clear_family(&mut self, family: OwedFamily) {
         self.whole &= !family.bit();
-        self.hold_drained &= !family.bit();
         if let Some(index) = family.cursor_index() {
             (self.cursor[index], self.hold_cursor[index]) = (0, 0);
         }
@@ -1286,6 +1311,7 @@ pub(super) struct OwingDrain {
     pub(super) labeled: FastSet<Prefix>,
     pub(super) vpn: FastSet<VpnRouteKey>,
     pub(super) evpn: HashSet<EvpnRouteKey>,
+    pub(super) flowspec: HashSet<FlowSpecKey>,
     /// Keys the body left unstaged; they stay owed.
     pub(super) unstaged: Vec<OwedKey>,
     /// How the body ended: `Some(Ok)` committed or found nothing to send,
@@ -1306,6 +1332,7 @@ impl OwingDrain {
             labeled: FastSet::default(),
             vpn: FastSet::default(),
             evpn: HashSet::new(),
+            flowspec: HashSet::new(),
             unstaged: Vec::new(),
             outcome: None,
         }
@@ -1320,23 +1347,19 @@ impl OwingDrain {
 
     fn keyed(peer: PeerId, family: OwedFamily, budget: usize, keys: Vec<OwedKey>) -> Self {
         let mut drain = Self::new(peer, family, budget);
+        drain.add_keys(keys);
+        drain
+    }
+
+    fn add_keys(&mut self, keys: Vec<OwedKey>) {
         for key in keys {
             match key {
-                OwedKey::Unicast(prefix) => {
-                    drain.unicast.insert(prefix);
-                }
-                OwedKey::Labeled(prefix) => {
-                    drain.labeled.insert(prefix);
-                }
-                OwedKey::Vpn(key) => {
-                    drain.vpn.insert(key);
-                }
-                OwedKey::Evpn(key) => {
-                    drain.evpn.insert(key);
-                }
-            }
+                OwedKey::Unicast(prefix) => self.unicast.insert(prefix),
+                OwedKey::Labeled(prefix) => self.labeled.insert(prefix),
+                OwedKey::Vpn(key) => self.vpn.insert(key),
+                OwedKey::Evpn(key) => self.evpn.insert(key),
+            };
         }
-        drain
     }
 }
 
@@ -1453,6 +1476,7 @@ impl RibManager {
     fn owed_rows_head(&self, list: RowCursor) -> u64 {
         match list {
             RowCursor::Evpn => self.owed_evpn_rows.head(),
+            _ if let Some(i) = list.flow_index() => self.owed_flowspec_rows[i].head(),
             RowCursor::Vpnv4 | RowCursor::Vpnv6 => self.owed_vpn_rows[vpn_list(list)].head(),
             _ => self.owed_rows[list as usize].head(),
         }
@@ -1461,6 +1485,7 @@ impl RibManager {
     fn owed_rows_starting(&mut self, list: RowCursor) -> &mut Vec<(PeerId, u64)> {
         match list {
             RowCursor::Evpn => &mut self.owed_evpn_rows.starting,
+            _ if let Some(i) = list.flow_index() => &mut self.owed_flowspec_rows[i].starting,
             RowCursor::Vpnv4 | RowCursor::Vpnv6 => &mut self.owed_vpn_rows[vpn_list(list)].starting,
             _ => &mut self.owed_rows[list as usize].starting,
         }
@@ -1499,22 +1524,65 @@ impl RibManager {
         }
     }
 
-    /// Up to `count` keys after `cursor`, oldest first, and the position past them.
-    fn owed_rows_after(&self, list: RowCursor, cursor: u64, count: usize) -> (Vec<OwedKey>, u64) {
-        let wrap = match list {
+    /// Append a charged page, or the whole remainder for a barrier. Fit
+    /// variable-size rules in log order, before unordered diff staging.
+    fn append_cursor(
+        &self,
+        drain: &mut OwingDrain,
+        list: RowCursor,
+        cursor: u64,
+        scope: DrainScope,
+    ) -> (usize, u64) {
+        let barrier = drain.budget == usize::MAX;
+        if let Some(i) = list.flow_index() {
+            let rows = &self.owed_flowspec_rows[i];
+            let mut units = 0;
+            for (&sequence, (rd, rule)) in rows.order.range(cursor.saturating_add(1)..) {
+                let key = FlowSpecKey {
+                    afi: drain.family.afi_safis()[0].0,
+                    rd: *rd,
+                    rule: rule.as_ref().clone(),
+                };
+                if !barrier {
+                    units += 1 + crate::outbound_credit::flowspec_extra(&key.rule);
+                }
+                drain.flowspec.insert(key);
+                if !barrier && (units >= drain.budget || drain.flowspec.len() == CHUNK_ROWS) {
+                    return (drain.flowspec.len(), sequence);
+                }
+            }
+            return (drain.flowspec.len(), rows.head());
+        }
+        let count = if barrier {
+            usize::MAX
+        } else {
+            self.owing_step_keys(drain.peer, drain.family, drain.budget)
+        };
+        let (mut keys, position): (Vec<_>, _) = match list {
             RowCursor::Evpn => {
                 let (keys, position) = self.owed_evpn_rows.after(cursor, count);
-                return (keys.into_iter().map(OwedKey::Evpn).collect(), position);
+                (keys.into_iter().map(OwedKey::Evpn).collect(), position)
             }
             RowCursor::Vpnv4 | RowCursor::Vpnv6 => {
                 let (keys, position) = self.owed_vpn_rows[vpn_list(list)].after(cursor, count);
-                return (keys.into_iter().map(OwedKey::Vpn).collect(), position);
+                (keys.into_iter().map(OwedKey::Vpn).collect(), position)
             }
-            RowCursor::Ipv4Unicast | RowCursor::Ipv6Unicast => OwedKey::Unicast,
-            RowCursor::Ipv4Labeled | RowCursor::Ipv6Labeled => OwedKey::Labeled,
+            _ => {
+                let wrap = if drain.family.is_unicast() {
+                    OwedKey::Unicast
+                } else {
+                    OwedKey::Labeled
+                };
+                let (keys, position) = self.owed_rows[list as usize].after(cursor, count);
+                (keys.into_iter().map(wrap).collect(), position)
+            }
         };
-        let (keys, position) = self.owed_rows[list as usize].after(cursor, count);
-        (keys.into_iter().map(wrap).collect(), position)
+        if scope == DrainScope::Exempt {
+            keys.retain(|key| self.owed_key_exempt(drain.peer, key));
+        }
+        let read = keys.len();
+        drain.add_keys(keys);
+        (read, position)
     }
 
     /// `peer`'s position in cursor family `index`'s shared list, or `None`
@@ -1585,19 +1653,7 @@ impl RibManager {
         self.fence_owing(peer);
         if let Some(owing) = self.owing(peer) {
             if owing.is_whole(family) {
-                // A new local change must re-arm the exempt pass even
-                // while the rest of this whole family stays held. A cursor
-                // needs no mark: the pass logged its keys.
-                let held_exempt = family.is_flowspec()
-                    && family
-                        .afi_safis()
-                        .iter()
-                        .any(|&family| self.selection_deferred(family));
-                return if held_exempt {
-                    OwingGate::Owe
-                } else {
-                    OwingGate::Whole
-                };
+                return OwingGate::Whole;
             }
             if owing.keyed_len(family) != 0 {
                 return OwingGate::Owe;
@@ -1691,7 +1747,6 @@ impl RibManager {
             }
             if owing.is_whole(family) {
                 let Some(index) = family.cursor_index().filter(|_| unlogged) else {
-                    owing.hold_drained &= !family.bit();
                     continue;
                 };
                 // What this receiver accepts changed with no key logged, so
@@ -1789,9 +1844,9 @@ impl RibManager {
                 let head = self.owed_rows_head(list);
                 owing.start_cursor(list as usize, head);
                 // The caller's pass logs the keys next: a release's
-                // inventory, from one hash set. Unicast tables are not
-                // presized.
-                if !family.is_unicast() {
+                // inventory, from one hash set. Unicast and FlowSpec
+                // tables are not presized.
+                if !family.is_unicast() && !family.is_flowspec() {
                     owing.walk_starting[list as usize] = true;
                     self.owed_rows_starting(list).push((peer, head));
                 }
@@ -1800,8 +1855,6 @@ impl RibManager {
             }
             self.note_owing_whole(peer, family);
         }
-        // New debt inside a selection hold gets its own exempt pass.
-        owing.hold_drained &= !family.bit();
         self.put_owing(peer, owing);
         if started && family == OwedFamily::EVPN {
             self.owe_parked_evpn_fanout(peer);
@@ -1995,8 +2048,8 @@ impl RibManager {
     /// What of `family`'s owed state toward `peer` may drain now, if
     /// anything. An RFC 5291 initial-advertisement gate holds all of it. A
     /// GR selection hold holds all but what its staging exempts: local host
-    /// and BLACKHOLE unicast keys, and one pass of a whole `FlowSpec`
-    /// family (its staging keeps local rules and withdrawals only). The
+    /// and BLACKHOLE unicast keys, and `FlowSpec` cursor pages
+    /// (staging keeps local rules and withdrawals only). The
     /// other families have no exemption and wait for the release.
     fn owed_drain_scope(
         &self,
@@ -2027,8 +2080,11 @@ impl RibManager {
                     && owing.cursor_from(index, true) < self.owed_rows[index].head()))
             .then_some(DrainScope::Exempt);
         }
-        (family.is_flowspec() && owing.is_whole(family) && !owing.whole_drained_in_hold(family))
-            .then_some(DrainScope::Exempt)
+        let list = family.row_cursor()?;
+        (family.is_flowspec()
+            && owing.is_whole(family)
+            && owing.cursor_from(list as usize, true) < self.owed_rows_head(list))
+        .then_some(DrainScope::Exempt)
     }
 
     /// Whether `family` of `owing` is drainable now (`latch_free`: a whole
@@ -2108,6 +2164,7 @@ impl RibManager {
     pub(super) fn owed_rows_trimming(&self) -> bool {
         self.owed_rows.iter().any(OwedRows::trimming)
             || self.owed_vpn_rows.iter().any(OwedRows::trimming)
+            || self.owed_flowspec_rows.iter().any(OwedRows::trimming)
             || self.owed_evpn_rows.trimming()
     }
 
@@ -2235,7 +2292,7 @@ impl RibManager {
         let Some((family, scope)) = self.next_owed_family(peer) else {
             return false;
         };
-        // Cursor families spend one unit per row. FlowSpec drains whole.
+        // FlowSpec fits whole rules against the remaining weighted units.
         self.owing_drain_step(peer, family, scope, limit - units)
     }
 
@@ -2266,7 +2323,7 @@ impl RibManager {
         let read_before = self.adj_rib_out_commit_stats.owed_drain_rows_read;
         let started = std::time::Instant::now();
         let progressed = match step {
-            "whole" => self.owing_whole_step(peer, family, scope),
+            "whole" => self.owing_whole_step(peer, family),
             "cursor" => self.owing_cursor_step(peer, family, scope, budget),
             _ => self.owing_keyed_step(peer, family, scope, budget),
         };
@@ -2284,25 +2341,13 @@ impl RibManager {
 
     /// One step of a family owed whole that has no cursor:
     /// a family-scoped resync as one whole-table operation.
-    fn owing_whole_step(&mut self, peer: PeerId, family: OwedFamily, scope: DrainScope) -> bool {
+    fn owing_whole_step(&mut self, peer: PeerId, family: OwedFamily) -> bool {
         if self.outbound_operation_live(peer) {
             return false;
         }
         let mut drain = OwingDrain::whole(peer, family);
         self.distribute_owing_drain(&mut drain);
         match drain.outcome {
-            // Inside a selection hold the pass sent only what the hold
-            // exempts: the family stays owed for the release.
-            Some(Ok(())) if scope == DrainScope::Exempt => {
-                if let Some(owing) = self
-                    .outbound_credit
-                    .get_mut(&peer)
-                    .and_then(|entry| entry.owing.as_deref_mut())
-                {
-                    owing.hold_drained |= family.bit();
-                }
-                true
-            }
             Some(Ok(())) => {
                 self.owing_family_settled(peer, family);
                 true
@@ -2363,12 +2408,8 @@ impl RibManager {
         let Some(from) = self.owing(peer).map(|owing| owing.cursor_from(index, held)) else {
             return false;
         };
-        let count = self.owing_step_keys(peer, family, budget);
-        let (mut keys, position) = self.owed_rows_after(list, from, count);
-        if held {
-            keys.retain(|key| self.owed_key_exempt(peer, key));
-        }
-        let read = keys.len();
+        let mut drain = OwingDrain::new(peer, family, budget);
+        let (read, position) = self.append_cursor(&mut drain, list, from, scope);
         let mut unstaged = Vec::new();
         let afi_rows = |manager: &Self| {
             manager
@@ -2376,9 +2417,8 @@ impl RibManager {
                 .map(|(rows, _)| rows[Self::walk_afi(family)])
         };
         let before = afi_rows(self);
-        if !keys.is_empty() {
-            let budget = Self::owing_step_budget(family, keys.len(), budget);
-            let mut drain = OwingDrain::keyed(peer, family, budget, keys);
+        if read != 0 {
+            drain.budget = Self::owing_step_budget(family, read, budget);
             self.distribute_owing_drain(&mut drain);
             match drain.outcome {
                 Some(Ok(())) => unstaged = drain.unstaged,
@@ -2677,6 +2717,9 @@ impl RibManager {
             let index = list as usize;
             match list {
                 RowCursor::Evpn => self.owed_evpn_rows.trim(floors[index]),
+                _ if let Some(i) = list.flow_index() => {
+                    self.owed_flowspec_rows[i].trim(floors[index]);
+                }
                 RowCursor::Vpnv4 | RowCursor::Vpnv6 => {
                     self.owed_vpn_rows[vpn_list(list)].trim(floors[index]);
                 }
@@ -2691,7 +2734,48 @@ impl RibManager {
         self.owing_peers.is_empty()
             && self.owed_rows.iter().all(|rows| rows.len() == 0)
             && self.owed_vpn_rows.iter().all(|rows| rows.len() == 0)
+            && self.owed_flowspec_rows.iter().all(|rows| rows.len() == 0)
             && self.owed_evpn_rows.len() == 0
+    }
+
+    /// Log after the pass has enrolled every newly refused receiver.
+    /// No drain can run between enrollment and publication.
+    pub(super) fn log_owed_flowspec_rows(&mut self, keys: &HashSet<FlowSpecKey>) {
+        if self.owed_rows_idle() {
+            return;
+        }
+        let floors = self.trim_owed_rows();
+        if RowCursor::FLOW
+            .iter()
+            .all(|&list| floors[list as usize].is_none())
+        {
+            return;
+        }
+        let mut carried = [0; 4];
+        for key in keys {
+            self.replacement_checkpoint(false);
+            let Some(list) = OwedFamily::of(key.family()).and_then(OwedFamily::row_cursor) else {
+                continue;
+            };
+            if floors[list as usize].is_some() {
+                let i = list.flow_index().expect("FlowSpec family has a rule list");
+                self.owed_flowspec_rows[i].touch((key.rd, Arc::new(key.rule.clone())));
+                carried[i] += 1;
+            }
+        }
+        let lens = self.loc_rib.family_lens();
+        for (i, list) in RowCursor::FLOW.into_iter().enumerate() {
+            if carried[i] != 0 {
+                let table = if i < 2 {
+                    lens.flowspec[i]
+                } else {
+                    lens.flowspec_vpn[i - 2]
+                };
+                let rows = &mut self.owed_flowspec_rows[i];
+                rows.peak = rows.peak.max(table + carried[i]);
+                self.cap_owed_rows_of(list);
+            }
+        }
     }
 
     /// An EVPN pass selected `keys` (the keys whose winner changed, or a
@@ -2945,6 +3029,7 @@ impl RibManager {
         let family = OwedFamily::CURSORS[index];
         let cutoff = match list {
             RowCursor::Evpn => self.owed_evpn_rows.cutoff(),
+            _ if let Some(i) = list.flow_index() => self.owed_flowspec_rows[i].cutoff(),
             RowCursor::Vpnv4 | RowCursor::Vpnv6 => self.owed_vpn_rows[vpn_list(list)].cutoff(),
             _ => self.owed_rows[index].cutoff(),
         };
@@ -2972,6 +3057,7 @@ impl RibManager {
         self.trim_owed_rows();
         match list {
             RowCursor::Evpn => self.owed_evpn_rows.drop_over(cap),
+            _ if let Some(i) = list.flow_index() => self.owed_flowspec_rows[i].drop_over(cap),
             RowCursor::Vpnv4 | RowCursor::Vpnv6 => {
                 self.owed_vpn_rows[vpn_list(list)].drop_over(cap);
             }
@@ -3226,11 +3312,12 @@ impl RibManager {
         } else {
             // Copied, not popped: a refusal leaves the set and the cursor
             // as they were. A cursor's remainder joins the keys.
-            let mut keys = owing.copy_keys(family, DrainScope::All, usize::MAX);
+            let keys = owing.copy_keys(family, DrainScope::All, usize::MAX);
+            let mut drain = OwingDrain::keyed(peer, family, usize::MAX, keys);
             if let Some((list, cursor)) = cursor {
-                keys.extend(self.owed_rows_after(list, cursor, usize::MAX).0);
+                self.append_cursor(&mut drain, list, cursor, DrainScope::All);
             }
-            OwingDrain::keyed(peer, family, usize::MAX, keys)
+            drain
         };
         drain.slot = Some(
             operation
@@ -3327,12 +3414,9 @@ impl RibManager {
                 }
                 // A cursor's remainder is flushed with the set and stays
                 // behind the cursor, which does not move.
-                let cursor_keys = family
+                let cursor = family
                     .row_cursor()
-                    .and_then(|list| Some((list, self.live_cursor(peer, owing, list as usize)?)))
-                    .map_or_else(Vec::new, |(list, cursor)| {
-                        self.owed_rows_after(list, cursor, usize::MAX).0
-                    });
+                    .and_then(|list| Some((list, self.live_cursor(peer, owing, list as usize)?)));
                 let mut popped = Vec::new();
                 let mut drain = if owing.is_whole(family) && !family.has_cursor() {
                     if self.outbound_operation_live(peer) {
@@ -3349,9 +3433,11 @@ impl RibManager {
                         Some(owing) => owing.pop_keys(family, usize::MAX, DrainScope::All),
                         None => continue,
                     };
-                    let mut keys = popped.clone();
-                    keys.extend(cursor_keys);
-                    OwingDrain::keyed(peer, family, usize::MAX, keys)
+                    let mut drain = OwingDrain::keyed(peer, family, usize::MAX, popped.clone());
+                    if let Some((list, cursor)) = cursor {
+                        self.append_cursor(&mut drain, list, cursor, DrainScope::All);
+                    }
+                    drain
                 };
                 drain.close = true;
                 self.distribute_owing_drain(&mut drain);
@@ -3672,7 +3758,7 @@ impl RibManager {
         }
     }
 
-    /// The P5-P7 gate for a pass of the whole-only `families` toward
+    /// The P5-P7 gate for a pass without per-receiver key sets toward
     /// `peer`: spent credit or existing whole debt defers the whole pass.
     pub(super) fn owing_whole_pass(&mut self, peer: PeerId, families: &[OwedFamily]) -> WholePass {
         let gates: Vec<(OwedFamily, OwingGate)> = families
@@ -3997,24 +4083,16 @@ mod fifo_tests {
 
     #[test]
     fn clearing_a_family_preserves_sibling_whole_and_held_state() {
-        let v4 = OwedFamily::IPV4_FLOWSPEC;
-        let v6 = OwedFamily::IPV6_FLOWSPEC;
-        for (drained, after_v4, after_v6) in [
-            (0, 0, 0),
-            (v4.bit(), 0, v4.bit()),
-            (v6.bit(), v6.bit(), 0),
-            (v4.bit() | v6.bit(), v6.bit(), v4.bit()),
-        ] {
-            for (family, whole, held) in [(v4, v6.bit(), after_v4), (v6, v4.bit(), after_v6)] {
-                let mut owing = PeerOwing::new(1);
-                owing.flip_whole(v4);
-                owing.flip_whole(v6);
-                owing.hold_drained = drained;
-                owing.clear_family(family);
-                assert_eq!(owing.whole, whole, "{family:?}, drained={drained}");
-                assert_eq!(owing.hold_drained, held, "{family:?}, drained={drained}");
-            }
-        }
+        let mut owing = PeerOwing::new(1);
+        let v4 = RowCursor::Ipv4Flow as usize;
+        let v6 = RowCursor::Ipv6Flow as usize;
+        owing.start_cursor(v4, 4);
+        owing.start_cursor(v6, 6);
+        owing.hold_cursor[v6] = 10;
+        owing.clear_family(OwedFamily::IPV4_FLOWSPEC);
+        assert_eq!(owing.whole, OwedFamily::IPV6_FLOWSPEC.bit());
+        assert_eq!(owing.cursor_from(v6, false), 6);
+        assert_eq!(owing.cursor_from(v6, true), 10);
     }
 
     /// A unicast cursor keeps the keys already owed, and ending or clearing
@@ -4031,7 +4109,7 @@ mod fifo_tests {
             owing.insert(key, true);
             owing.start_cursor(0, 5);
             owing.start_cursor(1, 6);
-            owing.hold_cursor = [7, 8, 0, 0, 0, 0, 0];
+            owing.hold_cursor[..2].copy_from_slice(&[7, 8]);
             assert_eq!(owing.keyed_len(v4), 1, "the set survives the flip");
             assert_eq!(owing.exempt_len(v4), 1);
             assert_eq!(owing.cursor_from(0, false), 5);
@@ -4669,12 +4747,24 @@ mod family_tests {
                 F::IPV6_LABELED,
                 F::EVPN,
                 F::VPNV4,
-                F::VPNV6
+                F::VPNV6,
+                F::IPV4_FLOWSPEC,
+                F::IPV6_FLOWSPEC,
+                F::VPNV4_FLOWSPEC,
+                F::VPNV6_FLOWSPEC,
             ]
         );
         assert_eq!(
             F::GROUPED_CURSORS,
-            [F::IPV4_LABELED, F::IPV6_LABELED, F::EVPN]
+            [
+                F::IPV4_LABELED,
+                F::IPV6_LABELED,
+                F::EVPN,
+                F::IPV4_FLOWSPEC,
+                F::IPV6_FLOWSPEC,
+                F::VPNV4_FLOWSPEC,
+                F::VPNV6_FLOWSPEC
+            ]
         );
         for family in F::ALL {
             assert_eq!(
@@ -4684,7 +4774,8 @@ mod family_tests {
             );
             assert_eq!(
                 family.private_while_grouped(),
-                matches!(family, F::IPV4_LABELED | F::IPV6_LABELED | F::EVPN),
+                matches!(family, F::IPV4_LABELED | F::IPV6_LABELED | F::EVPN)
+                    || family.is_flowspec(),
                 "{family:?}",
             );
         }

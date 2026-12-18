@@ -686,7 +686,7 @@ fn sparse_flowspec_departure_moves_only_advertised_identities_and_charges_their_
         .collect();
     assert_eq!(manager.loc_rib.flowspec_len(), 0);
     take_flowspec_withdrawal_work();
-    manager.distribute_flowspec_departure_page(&page, &[peer]);
+    manager.distribute_flowspec_departure_page(&page, &[peer], true);
     assert_eq!(manager.outbound_credit_rows(peer), expected.len());
     let update = delivered(writer.try_recv().unwrap());
     assert!(update.flowspec_announce.is_empty());
@@ -713,7 +713,7 @@ fn sparse_flowspec_departure_moves_only_advertised_identities_and_charges_their_
     assert_eq!(advertised.family_lens().flowspec_vpn, [0, 1]);
 
     // The table is nonempty, but the same page now has an empty intersection.
-    manager.distribute_flowspec_departure_page(&page, &[peer]);
+    manager.distribute_flowspec_departure_page(&page, &[peer], true);
     assert_eq!(take_flowspec_withdrawal_work(), (0, page.len(), 0));
     assert_eq!(manager.outbound_credit_rows(peer), 0);
     assert!(writer.try_recv().is_err());

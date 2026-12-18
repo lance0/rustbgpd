@@ -282,7 +282,7 @@ pub(crate) fn send_marker(
 /// Extra units above the one already counted for this row (ADR-0145).
 /// Announcements and withdrawals both own the rule. Visit each component
 /// once; even long operator lists need only their allocation capacity.
-fn flowspec_extra(rule: &rustbgpd_wire::FlowSpecRule) -> usize {
+pub(crate) fn flowspec_extra(rule: &rustbgpd_wire::FlowSpecRule) -> usize {
     use rustbgpd_wire::{BitmaskMatch, FlowSpecComponent as Component, NumericMatch};
 
     let mut heap = rule.components.capacity() * size_of::<Component>();

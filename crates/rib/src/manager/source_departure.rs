@@ -727,7 +727,7 @@ impl RibManager {
                 let peers = work.peers[*next..end].to_vec();
                 let done = end == work.peers.len();
                 *next = end;
-                self.distribute_flowspec_departure_page(keys, &peers);
+                self.distribute_flowspec_departure_page(keys, &peers, done);
                 done
             }
         };
