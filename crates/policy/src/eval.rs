@@ -37,13 +37,43 @@ use crate::ir::{
 use crate::sets::{CommunitySet, prefix_entry_matches};
 
 #[cfg(test)]
+#[derive(Default)]
+pub(crate) struct CorpusTrace {
+    /// Address of every [`MatchExpr`] node [`CompiledChain::eval_expr`] visited.
+    pub(crate) guards: HashSet<usize>,
+    /// Address of every [`ValueExpr`] node whose operation [`eval_value`] ran
+    /// (leaves when evaluated; compound ops once their operands succeed).
+    pub(crate) values: HashSet<usize>,
+    /// Address of every loop-body [`Term`] whose guard matched and action ran.
+    pub(crate) loop_terms: HashSet<usize>,
+    /// Policy indices in `CompiledChain::policies` whose `default_action` ran.
+    pub(crate) default_actions: HashSet<usize>,
+    /// `(SetId, asn)` pairs probed through `LocalInAsnSet`.
+    pub(crate) local_asn_probes: Vec<(crate::ir::SetId, u32)>,
+    /// `(SetId, standard_community)` pairs probed through `LocalInCommunitySet`.
+    pub(crate) local_community_probes: Vec<(crate::ir::SetId, u32)>,
+    /// `(DatasetId, asn)` pairs probed through `InDataset` (`LocalAsn`/`ConstAsn`).
+    pub(crate) dataset_asn_probes: Vec<(crate::ir::DatasetId, u32)>,
+    /// `(DatasetId, standard_community)` pairs probed through `InDataset`
+    /// (`LocalCommunity`/`ConstCommunity`).
+    pub(crate) dataset_community_probes: Vec<(crate::ir::DatasetId, u32)>,
+}
+
+#[cfg(test)]
 thread_local! {
-    /// Test-only: while `Some`, the address of every guard node
-    /// [`CompiledChain::eval_expr`] visits on this thread, so the decision
-    /// corpus credits only the guard nodes an evaluation reached (`And` and
-    /// `Or` short-circuit).
-    pub(crate) static VISITED_GUARDS: std::cell::RefCell<Option<HashSet<usize>>> =
+    /// Test-only: while `Some`, records exact execution facts for the decision
+    /// corpus so constructs credit only when an evaluation executes them.
+    pub(crate) static CORPUS_TRACE: std::cell::RefCell<Option<CorpusTrace>> =
         const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn record_visited_value(expr: &ValueExpr) {
+    CORPUS_TRACE.with(|trace| {
+        if let Some(trace) = trace.borrow_mut().as_mut() {
+            trace.values.insert(std::ptr::from_ref(expr).addr());
+        }
+    });
 }
 
 /// The per-walk dataset pin frame (LAN-305, ADR-0103 Decision 8.5):
@@ -527,42 +557,62 @@ pub(crate) fn eval_value(
     locals: &[LocalSlot],
 ) -> Result<u32, EvalErrorKind> {
     match expr {
-        ValueExpr::Const(value) | ValueExpr::Community(value) => Ok(*value),
+        ValueExpr::Const(value) | ValueExpr::Community(value) => {
+            #[cfg(test)]
+            record_visited_value(expr);
+            Ok(*value)
+        }
         // One indexed load; the slot was written by this walk's Bind
         // term (definite assignment) and may hold the kind its
         // initializer failed with (LAN-2790). `get` degrades a compiler
         // bug to a fail-closed eval error instead of a panic.
-        ValueExpr::Local { slot, .. } => locals
-            .get(*slot as usize)
-            .copied()
-            .unwrap_or(Err(EvalErrorKind::UnboundLocal)),
-        ValueExpr::Field(field) => match field {
-            ValueField::LocalPref => Ok(ctx.local_pref.unwrap_or(IMPLICIT_LOCAL_PREF)),
-            ValueField::Med => Ok(ctx.med.unwrap_or(IMPLICIT_MED)),
-            // Wire-bounded far below u32::MAX; saturate rather than
-            // invent an error kind for an impossible input.
-            ValueField::AsPathLen => Ok(u32::try_from(ctx.as_path_len).unwrap_or(u32::MAX)),
-            ValueField::AsPath(path) => path.read(ctx).ok_or(EvalErrorKind::AbsentField(*field)),
-            ValueField::CommunitiesLen => Ok(saturating_len(ctx.communities.len())),
-            ValueField::LargeCommunitiesLen => Ok(saturating_len(ctx.large_communities.len())),
-            ValueField::ExtCommunitiesLen => Ok(saturating_len(ctx.extended_communities.len())),
-            ValueField::OriginAs => ctx
-                .origin_asn
-                .ok_or(EvalErrorKind::AbsentField(ValueField::OriginAs)),
-            ValueField::PeerAsn => ctx
-                .peer_asn
-                .ok_or(EvalErrorKind::AbsentField(ValueField::PeerAsn)),
-        },
+        ValueExpr::Local { slot, .. } => {
+            #[cfg(test)]
+            record_visited_value(expr);
+            locals
+                .get(*slot as usize)
+                .copied()
+                .unwrap_or(Err(EvalErrorKind::UnboundLocal))
+        }
+        ValueExpr::Field(field) => {
+            #[cfg(test)]
+            record_visited_value(expr);
+            match field {
+                ValueField::LocalPref => Ok(ctx.local_pref.unwrap_or(IMPLICIT_LOCAL_PREF)),
+                ValueField::Med => Ok(ctx.med.unwrap_or(IMPLICIT_MED)),
+                // Wire-bounded far below u32::MAX; saturate rather than
+                // invent an error kind for an impossible input.
+                ValueField::AsPathLen => Ok(u32::try_from(ctx.as_path_len).unwrap_or(u32::MAX)),
+                ValueField::AsPath(path) => {
+                    path.read(ctx).ok_or(EvalErrorKind::AbsentField(*field))
+                }
+                ValueField::CommunitiesLen => Ok(saturating_len(ctx.communities.len())),
+                ValueField::LargeCommunitiesLen => Ok(saturating_len(ctx.large_communities.len())),
+                ValueField::ExtCommunitiesLen => Ok(saturating_len(ctx.extended_communities.len())),
+                ValueField::OriginAs => ctx
+                    .origin_asn
+                    .ok_or(EvalErrorKind::AbsentField(ValueField::OriginAs)),
+                ValueField::PeerAsn => ctx
+                    .peer_asn
+                    .ok_or(EvalErrorKind::AbsentField(ValueField::PeerAsn)),
+            }
+        }
         ValueExpr::Binary { op, lhs, rhs } => {
             let (lhs, rhs) = both(eval_value(lhs, ctx, locals), eval_value(rhs, ctx, locals))?;
+            #[cfg(test)]
+            record_visited_value(expr);
             arith(*op, lhs, rhs)
         }
         ValueExpr::Min(a, b) => {
             let (a, b) = both(eval_value(a, ctx, locals), eval_value(b, ctx, locals))?;
+            #[cfg(test)]
+            record_visited_value(expr);
             Ok(a.min(b))
         }
         ValueExpr::Max(a, b) => {
             let (a, b) = both(eval_value(a, ctx, locals), eval_value(b, ctx, locals))?;
+            #[cfg(test)]
+            record_visited_value(expr);
             Ok(a.max(b))
         }
         ValueExpr::Clamp(x, lo, hi) => {
@@ -570,6 +620,8 @@ pub(crate) fn eval_value(
                 eval_value(x, ctx, locals),
                 both(eval_value(lo, ctx, locals), eval_value(hi, ctx, locals)),
             )?;
+            #[cfg(test)]
+            record_visited_value(expr);
             Ok(clamp(x, lo, hi))
         }
     }
@@ -1904,6 +1956,12 @@ impl CompiledChain {
                 }
             }
             if permit_mods.is_none() && !denied {
+                #[cfg(test)]
+                CORPUS_TRACE.with(|trace| {
+                    if let Some(trace) = trace.borrow_mut().as_mut() {
+                        trace.default_actions.insert(policy_index);
+                    }
+                });
                 match policy.default_action {
                     PolicyAction::Permit => permit_mods = Some(None),
                     PolicyAction::Deny => denied = true,
@@ -2258,6 +2316,12 @@ impl CompiledChain {
                 if !matched {
                     continue;
                 }
+                #[cfg(test)]
+                CORPUS_TRACE.with(|trace| {
+                    if let Some(trace) = trace.borrow_mut().as_mut() {
+                        trace.loop_terms.insert(std::ptr::from_ref(term).addr());
+                    }
+                });
                 match &term.action {
                     TermAction::Permit(mods) | TermAction::Done(mods) => {
                         let resolved = self
@@ -2525,9 +2589,9 @@ impl CompiledChain {
         err: &mut Option<EvalErrorKind>,
     ) -> bool {
         #[cfg(test)]
-        VISITED_GUARDS.with(|visited| {
-            if let Some(visited) = visited.borrow_mut().as_mut() {
-                visited.insert(std::ptr::from_ref(expr).addr());
+        CORPUS_TRACE.with(|trace| {
+            if let Some(trace) = trace.borrow_mut().as_mut() {
+                trace.guards.insert(std::ptr::from_ref(expr).addr());
             }
         });
         match expr {
@@ -2569,13 +2633,43 @@ impl CompiledChain {
                         set.matches_kind(ctx, *kind)
                     }
                     (DatasetProbe::LocalAsn { slot, .. }, DatasetData::Asn(set)) => {
-                        local_probe(locals, *slot, err, |value| set.contains(value))
+                        local_probe(locals, *slot, err, |value| {
+                            #[cfg(test)]
+                            CORPUS_TRACE.with(|trace| {
+                                if let Some(trace) = trace.borrow_mut().as_mut() {
+                                    trace.dataset_asn_probes.push((*id, value));
+                                }
+                            });
+                            set.contains(value)
+                        })
                     }
                     (DatasetProbe::LocalCommunity { slot, .. }, DatasetData::Community(set)) => {
-                        local_probe(locals, *slot, err, |value| set.contains_standard(value))
+                        local_probe(locals, *slot, err, |value| {
+                            #[cfg(test)]
+                            CORPUS_TRACE.with(|trace| {
+                                if let Some(trace) = trace.borrow_mut().as_mut() {
+                                    trace.dataset_community_probes.push((*id, value));
+                                }
+                            });
+                            set.contains_standard(value)
+                        })
                     }
-                    (DatasetProbe::ConstAsn(value), DatasetData::Asn(set)) => set.contains(*value),
+                    (DatasetProbe::ConstAsn(value), DatasetData::Asn(set)) => {
+                        #[cfg(test)]
+                        CORPUS_TRACE.with(|trace| {
+                            if let Some(trace) = trace.borrow_mut().as_mut() {
+                                trace.dataset_asn_probes.push((*id, *value));
+                            }
+                        });
+                        set.contains(*value)
+                    }
                     (DatasetProbe::ConstCommunity(value), DatasetData::Community(set)) => {
+                        #[cfg(test)]
+                        CORPUS_TRACE.with(|trace| {
+                            if let Some(trace) = trace.borrow_mut().as_mut() {
+                                trace.dataset_community_probes.push((*id, *value));
+                            }
+                        });
                         set.contains_standard(*value)
                     }
                     // Kind mismatch: unreachable through the compiler
@@ -2617,6 +2711,12 @@ impl CompiledChain {
             // `Local` read.
             MatchExpr::LocalInAsnSet { slot, set, .. } => {
                 local_probe(locals, *slot, err, |value| {
+                    #[cfg(test)]
+                    CORPUS_TRACE.with(|trace| {
+                        if let Some(trace) = trace.borrow_mut().as_mut() {
+                            trace.local_asn_probes.push((*set, value));
+                        }
+                    });
                     self.asn_sets[set.0 as usize].contains(value)
                 })
             }
@@ -2625,6 +2725,12 @@ impl CompiledChain {
             // and never match a binding).
             MatchExpr::LocalInCommunitySet { slot, set, .. } => {
                 local_probe(locals, *slot, err, |value| {
+                    #[cfg(test)]
+                    CORPUS_TRACE.with(|trace| {
+                        if let Some(trace) = trace.borrow_mut().as_mut() {
+                            trace.local_community_probes.push((*set, value));
+                        }
+                    });
                     self.community_sets[set.0 as usize].contains_standard(value)
                 })
             }

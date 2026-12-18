@@ -56,9 +56,13 @@ use crate::engine::{
     CommunityMatch, NextHopAction, PolicyAction, PrependAs, RouteFamily, RouteModifications,
 };
 use crate::ir::{
-    ArithOp, CommunityAttribute, CompiledChain, LoopSource, MatchExpr, Term, TermAction, ValueExpr,
+    ArithOp, CommunityAttribute, CommunitySetRef, CompiledChain, DatasetProbe, LoopSource,
+    MatchExpr, Term, TermAction, ValueExpr,
 };
-use crate::sets::{AsnMember, CommunityField, CommunityMember, CommunityPattern, SetStore};
+use crate::sets::{
+    AsnMember, CommunityField, CommunityMember, CommunityPattern, SetStore, prefix_entry_matches,
+};
+use rustbgpd_wire::{Ipv4Prefix, Ipv6Prefix, Prefix};
 
 /// The curated programs that give every construct a case.
 const CURATED: &str = "crates/policy/tests/decision_corpus/";
@@ -208,44 +212,72 @@ impl Corpus {
     }
 
     /// Credit one case to every construct its evaluation of `ctx` reached:
-    /// the guards of the IR terms it evaluated, the actions of the terms
-    /// whose guard matched, and the AST statements of the source terms
-    /// with a matched IR term. Loop bodies are credited whole when their
-    /// loop term runs; the evaluator does not report body-term reachability.
-    /// `declared` holds the program's declaration and test constructs
-    /// ([`declared_constructs`]), credited to every case it runs.
+    /// the guards and value nodes the evaluator visited, the actions of the
+    /// terms (and loop-body terms) that executed, policy default fallbacks
+    /// only when the fallback ran, declarations/set members only when probed
+    /// or matched, and test-block grammar only for the executed `test` +
+    /// `expect` case.
     fn count(
         &mut self,
         chain: &CompiledChain,
         policies: &[&PolicyDef],
+        file: &RpolFile,
         ctx: &crate::RouteContext<'_>,
-        declared: &Seen,
+        test_case: Option<(&TestDef, &ExpectDef)>,
     ) {
         let mut evaluated = chain.zero_term_hits();
         let mut matched = chain.zero_term_hits();
-        crate::eval::VISITED_GUARDS
-            .with(|visited| *visited.borrow_mut() = Some(std::collections::HashSet::default()));
+        crate::eval::CORPUS_TRACE
+            .with(|trace| *trace.borrow_mut() = Some(crate::eval::CorpusTrace::default()));
         let _ = chain.evaluate_recording_coverage(ctx, &mut evaluated, &mut matched);
-        let visited = crate::eval::VISITED_GUARDS
-            .with(|visited| visited.borrow_mut().take())
+        let trace = crate::eval::CORPUS_TRACE
+            .with(|trace| trace.borrow_mut().take())
             .unwrap_or_default();
-        let mut seen = std::collections::BTreeSet::new();
+        let mut seen = Seen::new();
+        let test_datasets: &[TestDatasetDef] = test_case.map_or(&[], |(test, _)| &test.datasets);
+        let decls = FileDecls::new(&file.file);
+        let eval_ctx = EvalCreditCtx {
+            chain,
+            decls: &decls,
+            ctx,
+            trace: &trace,
+            test_datasets,
+        };
         let mut matched_source_terms: Vec<std::collections::BTreeSet<&str>> = Vec::new();
+        let mut loop_body_exec: Vec<std::collections::BTreeMap<&str, ExecutedLoopActions>> =
+            Vec::new();
         for (index, policy) in chain.policies.iter().enumerate() {
             let mut source_terms = std::collections::BTreeSet::new();
+            let mut term_loops: std::collections::BTreeMap<&str, ExecutedLoopActions> =
+                std::collections::BTreeMap::new();
             for (term_index, term) in policy.terms.iter().enumerate() {
-                visited_guards(&term.guard, &visited, &mut seen);
+                visited_guards(&term.guard, &eval_ctx, &mut seen);
                 if matched[index][term_index] > 0 {
-                    ir_action(term, &mut seen, &visited);
+                    ir_action(term, &eval_ctx, &mut seen);
                     if let Some(name) = &term.name {
-                        source_terms.insert(name.split(['.', '/']).next().unwrap_or(name));
+                        let source_term = name.split(['.', '/']).next().unwrap_or(name);
+                        source_terms.insert(source_term);
+                        if let TermAction::ForEach(node) = &term.action {
+                            collect_executed_loop_actions(
+                                node,
+                                &trace,
+                                term_loops.entry(source_term).or_default(),
+                            );
+                        }
+                        credit_applied_callee_imports(name, &decls, &mut seen);
                     }
                 }
             }
             matched_source_terms.push(source_terms);
+            loop_body_exec.push(term_loops);
         }
         for (index, def) in policies.iter().enumerate() {
-            let source_terms = &matched_source_terms[index.min(matched_source_terms.len() - 1)];
+            if def.name.span.file != 0 {
+                seen.insert("ast.decl.import");
+            }
+            let slot = index.min(matched_source_terms.len() - 1);
+            let source_terms = &matched_source_terms[slot];
+            let term_loops = &loop_body_exec[slot];
             // Destructured without `..`: a new policy-level form does not
             // compile until it is named.
             let PolicyDef {
@@ -258,10 +290,11 @@ impl Corpus {
             for term in terms {
                 let TermDef { name, stmts } = term;
                 if source_terms.contains(name.node.as_str()) {
-                    ast_stmts(stmts, &mut seen);
+                    let loop_exec = term_loops.get(name.node.as_str());
+                    ast_stmts(stmts, &decls, loop_exec, false, &mut seen);
                 }
             }
-            if default_action.is_some() {
+            if default_action.is_some() && trace.default_actions.contains(&index) {
                 seen.insert("ast.policy.default-action");
             }
             if !params.is_empty() {
@@ -271,7 +304,9 @@ impl Corpus {
                 seen.insert(param_type_name(*ty));
             }
         }
-        seen.extend(declared);
+        if let Some((test, expect)) = test_case {
+            test_expect_constructs(test, expect, &mut seen);
+        }
         for name in seen {
             assert!(
                 CONSTRUCTS.contains(&name),
@@ -525,7 +560,6 @@ fn run_source(
     let mut store = SetStore::new();
     let mut lowerer = lower::Lowerer::from_tables(&file.file, file.tables());
     let policy_def = |name: &str| file.file.policies.iter().find(|p| p.name.node == name);
-    let declared = declared_constructs(file);
 
     // The program's own in-language expectations.
     for test in &file.file.tests {
@@ -552,7 +586,13 @@ fn run_source(
                             .iter()
                             .filter_map(|call| policy_def(&call.policy.node))
                             .collect();
-                        corpus.count(&chain, &defs, &fixture.context(), &declared);
+                        corpus.count(
+                            &chain,
+                            &defs,
+                            file,
+                            &fixture.context(),
+                            Some((test, expect)),
+                        );
                         corpus.record_names(&format!("{id} | {call}"), &chain);
                         evaluate(&chain, &fixture)
                     }
@@ -584,7 +624,7 @@ fn run_source(
         corpus.record_names(&format!("{id} | {name}"), &chain);
         for (route, fixture) in matrix {
             chain.local_asn = fixture.local_asn;
-            corpus.count(&chain, &[def], &fixture.context(), &declared);
+            corpus.count(&chain, &[def], file, &fixture.context(), None);
             let line = evaluate(&chain, fixture);
             corpus
                 .cases
@@ -1037,7 +1077,169 @@ const CONSTRUCTS: &[&str] = &[
 
 type Seen = std::collections::BTreeSet<&'static str>;
 
-fn ast_stmts(stmts: &[Stmt], seen: &mut Seen) {
+/// Destructured declarations of one parsed [`SourceFile`], held so credit
+/// checks remain compile-time exhaustive over `SourceFile`'s fields.
+struct FileDecls<'a> {
+    prefix_sets: &'a [PrefixSetDef],
+    community_sets: &'a [CommunitySetDef],
+    asn_sets: &'a [AsnSetDef],
+    as_path_sets: &'a [super::ast::AsPathSetDef],
+    datasets: &'a [DatasetDecl],
+    fns: &'a [FnDef],
+    policies: &'a [PolicyDef],
+}
+
+impl<'a> FileDecls<'a> {
+    fn new(file: &'a SourceFile) -> Self {
+        // Destructured without `..`: a new declaration kind does not compile
+        // until it is wired here.
+        let SourceFile {
+            // Dissolved by the resolver; `ast.decl.import` reads span files.
+            imports: _,
+            prefix_sets,
+            community_sets,
+            asn_sets,
+            as_path_sets,
+            datasets,
+            fns,
+            policies,
+            // Credited per executed `test` + `expect` case.
+            tests: _,
+            // Lookup cache over the declarations above.
+            names: _,
+        } = file;
+        Self {
+            prefix_sets,
+            community_sets,
+            asn_sets,
+            as_path_sets,
+            datasets,
+            fns,
+            policies,
+        }
+    }
+}
+
+/// Evaluation context for execution-accurate IR and set/declaration crediting.
+struct EvalCreditCtx<'a> {
+    chain: &'a CompiledChain,
+    decls: &'a FileDecls<'a>,
+    ctx: &'a crate::RouteContext<'a>,
+    trace: &'a crate::eval::CorpusTrace,
+    test_datasets: &'a [TestDatasetDef],
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LoopActionKind {
+    Permit,
+    Done,
+    Deny,
+    Continue,
+    Bind,
+    Break,
+    ContinueLoop,
+    CommunityVar,
+    RemoveLargeAdmin,
+    RemoveAll,
+    RemoveInSet,
+    ForEach,
+}
+
+/// Which loop-body IR actions actually executed inside one source term's loop(s).
+#[derive(Default)]
+struct ExecutedLoopActions {
+    ran_any_guard: bool,
+    actions: std::collections::HashSet<LoopActionKind>,
+}
+
+fn collect_executed_loop_actions(
+    node: &crate::ir::ForEachNode,
+    trace: &crate::eval::CorpusTrace,
+    out: &mut ExecutedLoopActions,
+) {
+    for body in &node.body {
+        if trace
+            .guards
+            .contains(&std::ptr::from_ref(&body.guard).addr())
+        {
+            out.ran_any_guard = true;
+        }
+        if !trace.loop_terms.contains(&std::ptr::from_ref(body).addr()) {
+            continue;
+        }
+        let kind = match &body.action {
+            TermAction::Permit(_) => LoopActionKind::Permit,
+            TermAction::Done(_) => LoopActionKind::Done,
+            TermAction::Deny => LoopActionKind::Deny,
+            TermAction::Continue(_) => LoopActionKind::Continue,
+            TermAction::Bind { .. } => LoopActionKind::Bind,
+            TermAction::Break => LoopActionKind::Break,
+            TermAction::ContinueLoop => LoopActionKind::ContinueLoop,
+            TermAction::CommunityVar { .. } => LoopActionKind::CommunityVar,
+            TermAction::RemoveLargeCommunityAdmin { .. } => LoopActionKind::RemoveLargeAdmin,
+            TermAction::RemoveAllCommunities { .. } => LoopActionKind::RemoveAll,
+            TermAction::RemoveCommunitiesInSet { .. } => LoopActionKind::RemoveInSet,
+            TermAction::ForEach(inner) => {
+                collect_executed_loop_actions(inner, trace, out);
+                LoopActionKind::ForEach
+            }
+        };
+        out.actions.insert(kind);
+    }
+}
+
+fn credit_applied_callee_imports(ir_name: &str, decls: &FileDecls<'_>, seen: &mut Seen) {
+    for segment in ir_name.split('/').skip(1) {
+        let call = segment.split(':').next().unwrap_or(segment);
+        let policy = call.split('(').next().unwrap_or(call);
+        if decls
+            .policies
+            .iter()
+            .any(|def| def.name.node == policy && def.name.span.file != 0)
+        {
+            seen.insert("ast.decl.import");
+        }
+    }
+}
+
+fn loop_action_executed(action: &ActionStmt, exec: &ExecutedLoopActions) -> bool {
+    let has = |kind: LoopActionKind| exec.actions.contains(&kind);
+    match action {
+        ActionStmt::Accept(_) => has(LoopActionKind::Permit),
+        ActionStmt::Done(_) => has(LoopActionKind::Done),
+        ActionStmt::Reject(_) => has(LoopActionKind::Deny),
+        ActionStmt::SetLocalPref(..)
+        | ActionStmt::SetMed(..)
+        | ActionStmt::SetNextHop(..)
+        | ActionStmt::Prepend { .. } => {
+            has(LoopActionKind::Continue)
+                || has(LoopActionKind::Permit)
+                || has(LoopActionKind::Done)
+        }
+        ActionStmt::Community { arg, .. } => match arg {
+            CommunityArg::Lit(_) => {
+                has(LoopActionKind::Continue)
+                    || has(LoopActionKind::Permit)
+                    || has(LoopActionKind::Done)
+            }
+            CommunityArg::LargeAdminWildcard(_) => has(LoopActionKind::RemoveLargeAdmin),
+            CommunityArg::All(_) => has(LoopActionKind::RemoveAll),
+            CommunityArg::Var(_) => has(LoopActionKind::CommunityVar),
+            CommunityArg::InSet { .. } => has(LoopActionKind::RemoveInSet),
+        },
+        ActionStmt::Let { .. } => has(LoopActionKind::Bind),
+        ActionStmt::Break(_) => has(LoopActionKind::Break),
+        ActionStmt::Continue(_) => has(LoopActionKind::ContinueLoop),
+    }
+}
+
+fn ast_stmts(
+    stmts: &[Stmt],
+    decls: &FileDecls<'_>,
+    loop_exec: Option<&ExecutedLoopActions>,
+    in_loop: bool,
+    seen: &mut Seen,
+) {
     for stmt in stmts {
         match stmt {
             Stmt::If(IfStmt {
@@ -1057,20 +1259,24 @@ fn ast_stmts(stmts: &[Stmt], seen: &mut Seen) {
                     span: _,
                 } in branches
                 {
-                    ast_expr(cond, seen);
+                    ast_expr(cond, decls, seen);
                     if body.iter().any(|s| matches!(s, Stmt::If(_))) {
                         seen.insert("ast.stmt.nested-if");
                     }
-                    ast_stmts(body, seen);
+                    ast_stmts(body, decls, loop_exec, in_loop, seen);
                 }
                 if let Some(ElseBody { body, span: _ }) = else_body {
                     if body.iter().any(|s| matches!(s, Stmt::If(_))) {
                         seen.insert("ast.stmt.nested-if");
                     }
-                    ast_stmts(body, seen);
+                    ast_stmts(body, decls, loop_exec, in_loop, seen);
                 }
             }
-            Stmt::Action(action) => ast_action(action, seen),
+            Stmt::Action(action) => {
+                if !in_loop || loop_exec.is_some_and(|exec| loop_action_executed(action, exec)) {
+                    ast_action(action, decls, seen);
+                }
+            }
             Stmt::Call(CallStmt {
                 policy: _,
                 args,
@@ -1085,6 +1291,12 @@ fn ast_stmts(stmts: &[Stmt], seen: &mut Seen) {
                 body,
                 span: _,
             }) => {
+                if in_loop
+                    && !loop_exec
+                        .is_some_and(|exec| exec.actions.contains(&LoopActionKind::ForEach))
+                {
+                    continue;
+                }
                 seen.insert("ast.stmt.for");
                 let source = match source {
                     ForSource::Field(path) => {
@@ -1094,23 +1306,25 @@ fn ast_stmts(stmts: &[Stmt], seen: &mut Seen) {
                     ForSource::Set(_) => "ast.for.set",
                 };
                 seen.insert(source);
-                ast_stmts(body, seen);
+                if loop_exec.is_some_and(|exec| exec.ran_any_guard) {
+                    ast_stmts(body, decls, loop_exec, true, seen);
+                }
             }
         }
     }
 }
 
-fn ast_action(action: &ActionStmt, seen: &mut Seen) {
+fn ast_action(action: &ActionStmt, decls: &FileDecls<'_>, seen: &mut Seen) {
     let name = match action {
         ActionStmt::Accept(_) => "ast.action.accept",
         ActionStmt::Done(_) => "ast.action.done",
         ActionStmt::Reject(_) => "ast.action.reject",
         ActionStmt::SetLocalPref(value, _) => {
-            ast_value(value, seen);
+            ast_value(value, decls, seen);
             "ast.action.set-local-pref"
         }
         ActionStmt::SetMed(value, _) => {
-            ast_value(value, seen);
+            ast_value(value, decls, seen);
             "ast.action.set-med"
         }
         ActionStmt::SetNextHop(NextHopArg::Self_(_), _) => "ast.action.set-next-hop-self",
@@ -1171,7 +1385,7 @@ fn ast_action(action: &ActionStmt, seen: &mut Seen) {
             "ast.action.prepend"
         }
         ActionStmt::Let { init, .. } => {
-            ast_value(init, seen);
+            ast_value(init, decls, seen);
             "ast.action.let"
         }
         ActionStmt::Break(_) => "ast.action.break",
@@ -1180,11 +1394,11 @@ fn ast_action(action: &ActionStmt, seen: &mut Seen) {
     seen.insert(name);
 }
 
-fn ast_expr(expr: &Expr, seen: &mut Seen) {
+fn ast_expr(expr: &Expr, decls: &FileDecls<'_>, seen: &mut Seen) {
     let name = match expr {
         Expr::Or(lhs, rhs) | Expr::And(lhs, rhs) => {
-            ast_expr(lhs, seen);
-            ast_expr(rhs, seen);
+            ast_expr(lhs, decls, seen);
+            ast_expr(rhs, decls, seen);
             if matches!(expr, Expr::Or(..)) {
                 "ast.expr.or"
             } else {
@@ -1192,7 +1406,7 @@ fn ast_expr(expr: &Expr, seen: &mut Seen) {
             }
         }
         Expr::Not(inner, _) => {
-            ast_expr(inner, seen);
+            ast_expr(inner, decls, seen);
             "ast.expr.not"
         }
         Expr::Cmp { field, op, rhs, .. } => {
@@ -1246,8 +1460,8 @@ fn ast_expr(expr: &Expr, seen: &mut Seen) {
             "ast.expr.contains"
         }
         Expr::ValueCmp { lhs, op, rhs, .. } => {
-            ast_value(lhs, seen);
-            ast_value(rhs, seen);
+            ast_value(lhs, decls, seen);
+            ast_value(rhs, decls, seen);
             ast_cmp(*op, seen);
             "ast.expr.value-cmp"
         }
@@ -1263,7 +1477,17 @@ fn ast_expr(expr: &Expr, seen: &mut Seen) {
     seen.insert(name);
 }
 
-fn ast_value(value: &ValueExprAst, seen: &mut Seen) {
+fn ast_value(value: &ValueExprAst, decls: &FileDecls<'_>, seen: &mut Seen) {
+    let mut visiting_fns = std::collections::HashSet::new();
+    ast_value_inner(value, decls, &mut visiting_fns, seen);
+}
+
+fn ast_value_inner<'a>(
+    value: &'a ValueExprAst,
+    decls: &'a FileDecls<'a>,
+    visiting_fns: &mut std::collections::HashSet<&'a str>,
+    seen: &mut Seen,
+) {
     let name = match value {
         ValueExprAst::Lit(..) => "ast.value.literal",
         ValueExprAst::Community(..) => "ast.value.community",
@@ -1273,8 +1497,8 @@ fn ast_value(value: &ValueExprAst, seen: &mut Seen) {
             "ast.value.field"
         }
         ValueExprAst::Binary { op, lhs, rhs, .. } => {
-            ast_value(lhs, seen);
-            ast_value(rhs, seen);
+            ast_value_inner(lhs, decls, visiting_fns, seen);
+            ast_value_inner(rhs, decls, visiting_fns, seen);
             seen.insert(match op {
                 ArithOp::Add => "ast.arith.add",
                 ArithOp::Sub => "ast.arith.sub",
@@ -1284,9 +1508,29 @@ fn ast_value(value: &ValueExprAst, seen: &mut Seen) {
             });
             "ast.value.arithmetic"
         }
-        ValueExprAst::Call { args, .. } => {
+        ValueExprAst::Call { name, args, .. } => {
             for arg in args {
-                ast_value(arg, seen);
+                ast_value_inner(arg, decls, visiting_fns, seen);
+            }
+            if let Some(def) = decls.fns.iter().find(|f| f.name.node == name.node)
+                && visiting_fns.insert(def.name.node.as_str())
+            {
+                let FnDef {
+                    name: fn_name,
+                    params: _,
+                    lets,
+                    result,
+                } = def;
+                seen.insert("ast.decl.fn");
+                if fn_name.span.file != 0 {
+                    seen.insert("ast.decl.import");
+                }
+                for FnLet { name: _, init } in lets {
+                    seen.insert("ast.decl.fn.let");
+                    ast_value_inner(init, decls, visiting_fns, seen);
+                }
+                ast_value_inner(result, decls, visiting_fns, seen);
+                visiting_fns.remove(def.name.node.as_str());
             }
             "ast.value.call"
         }
@@ -1403,106 +1647,19 @@ fn family_name(family: RouteFamily) -> &'static str {
     }
 }
 
-/// A program's declaration and `test`-block constructs: the imports,
-/// sets, set members, datasets and functions it declares and the test
-/// grammar its tests use. Each is credited to every case the program runs.
-fn declared_constructs(file: &RpolFile) -> Seen {
-    let mut seen = Seen::new();
-    // Destructured without `..`: a new declaration kind, or a new test or
-    // expectation form, does not compile until it is named here.
-    let SourceFile {
-        // Dissolved by the resolver; `ast.decl.import` reads the modules.
-        imports: _,
-        prefix_sets,
-        community_sets,
-        asn_sets,
-        as_path_sets,
-        datasets,
-        fns,
-        // Walked per evaluated case by `Corpus::count`.
-        policies: _,
-        tests,
-        // A lookup cache over the fields above.
-        names: _,
-    } = &file.file;
-    if file.modules.len() > 1 {
-        seen.insert("ast.decl.import");
-    }
-    for PrefixSetDef { name: _, entries } in prefix_sets {
-        seen.insert("ast.decl.prefix-set");
-        for PrefixEntryAst { prefix: _, ge, le } in entries {
-            if ge.is_some() || le.is_some() {
-                seen.insert("ast.decl.prefix-set.ge-le");
-            }
-        }
-    }
-    for CommunitySetDef { name: _, entries } in community_sets {
-        seen.insert("ast.decl.community-set");
-        for member in entries {
-            community_member(&member.node, &mut seen);
-        }
-    }
-    if !as_path_sets.is_empty() {
-        seen.insert("ast.decl.as-path-set");
-    }
-    for AsnSetDef { name: _, entries } in asn_sets {
-        seen.insert("ast.decl.asn-set");
-        for member in entries {
-            asn_member(member.node, &mut seen);
-        }
-    }
-    for DatasetDecl {
-        name: _,
-        kind,
-        kind_span: _,
-    } in datasets
-    {
-        seen.insert(match kind {
-            DatasetKind::Prefix => "ast.decl.dataset.prefix-set",
-            DatasetKind::Asn => "ast.decl.dataset.asn-set",
-            DatasetKind::Community => "ast.decl.dataset.community-set",
-        });
-    }
-    for FnDef {
-        name: _,
-        params: _,
-        lets,
-        result: _,
-    } in fns
-    {
-        seen.insert("ast.decl.fn");
-        for FnLet { name: _, init: _ } in lets {
-            seen.insert("ast.decl.fn.let");
-        }
-    }
-    for test in tests {
-        test_constructs(test, &mut seen);
-    }
-    seen
-}
-
-/// A `test` block's forms: dataset overrides, fixture fields and
-/// expectations.
-fn test_constructs(test: &TestDef, seen: &mut Seen) {
+/// One executed `test` + `expect` case's test-grammar constructs: its own
+/// fixture fields and its own expectation forms (never other tests or matrix
+/// cases). Dataset overrides are credited when the evaluated chain probes that
+/// dataset (`credit_dataset`).
+fn test_expect_constructs(test: &TestDef, expect: &ExpectDef, seen: &mut Seen) {
     let TestDef {
         name: _,
-        datasets,
+        datasets: _,
         route,
         peer,
-        expects,
+        expects: _,
     } = test;
     seen.insert("ast.decl.test");
-    for TestDatasetDef { name: _, entries } in datasets {
-        seen.insert("ast.test.dataset-override");
-        for entry in entries {
-            match &entry.node {
-                DatasetEntryAst::Community(member) => community_member(member, seen),
-                DatasetEntryAst::Asn(member) => asn_member(*member, seen),
-                // Prefix members are the set forms already named.
-                DatasetEntryAst::Prefix(_) => {}
-            }
-        }
-    }
     for field in route {
         seen.insert(match field {
             RouteField::Prefix(..) => "ast.test.route.prefix",
@@ -1528,50 +1685,353 @@ fn test_constructs(test: &TestDef, seen: &mut Seen) {
             PeerField::Group(_) => "ast.test.peer.group",
         });
     }
-    for expect in expects {
-        let ExpectDef {
-            chain,
-            calls,
-            verdict,
-            with,
-            with_only,
-        } = expect;
-        for ExpectCall { policy: _, args } in calls {
-            ast_call_args(args, seen);
-        }
-        if *chain {
-            seen.insert("ast.test.expect.chain");
-        }
-        if *with_only {
-            seen.insert("ast.test.expect.with-only");
-        }
-        seen.insert(match verdict {
-            ExpectVerdict::Accept => "ast.test.expect.accept",
-            ExpectVerdict::Reject => "ast.test.expect.reject",
-            ExpectVerdict::Error(_) => "ast.test.expect.error",
+    let ExpectDef {
+        chain,
+        calls,
+        verdict,
+        with,
+        with_only,
+    } = expect;
+    for ExpectCall { policy: _, args } in calls {
+        ast_call_args(args, seen);
+    }
+    if *chain {
+        seen.insert("ast.test.expect.chain");
+    }
+    if *with_only {
+        seen.insert("ast.test.expect.with-only");
+    }
+    seen.insert(match verdict {
+        ExpectVerdict::Accept => "ast.test.expect.accept",
+        ExpectVerdict::Reject => "ast.test.expect.reject",
+        ExpectVerdict::Error(_) => "ast.test.expect.error",
+    });
+    for assertion in with {
+        seen.insert(match assertion {
+            WithAssertion::LocalPref(_) => "ast.test.with.local-pref",
+            WithAssertion::Med(_) => "ast.test.with.med",
+            WithAssertion::NextHop(_) => "ast.test.with.next-hop",
+            WithAssertion::Community(_) => "ast.test.with.community",
+            WithAssertion::Prepend(..) => "ast.test.with.prepend",
+            WithAssertion::PrependPath(_) => "ast.test.with.prepend-path",
+            WithAssertion::Removes(_) => "ast.test.with.removes",
+            WithAssertion::RemovesLargeAdmin(_) => "ast.test.with.removes-large-admin",
+            WithAssertion::RemovesAll(_) => "ast.test.with.removes-all",
+            WithAssertion::NotRemoved(_) => "ast.test.with.not-removed",
+            WithAssertion::WithoutCommunity(_) => "ast.test.with.without-community",
+            WithAssertion::Without(attr) => match attr {
+                ScalarAttr::LocalPref => "ast.test.with.without.local-pref",
+                ScalarAttr::Med => "ast.test.with.without.med",
+                ScalarAttr::NextHop => "ast.test.with.without.next-hop",
+                ScalarAttr::Prepend => "ast.test.with.without.prepend",
+            },
         });
-        for assertion in with {
-            seen.insert(match assertion {
-                WithAssertion::LocalPref(_) => "ast.test.with.local-pref",
-                WithAssertion::Med(_) => "ast.test.with.med",
-                WithAssertion::NextHop(_) => "ast.test.with.next-hop",
-                WithAssertion::Community(_) => "ast.test.with.community",
-                WithAssertion::Prepend(..) => "ast.test.with.prepend",
-                WithAssertion::PrependPath(_) => "ast.test.with.prepend-path",
-                WithAssertion::Removes(_) => "ast.test.with.removes",
-                WithAssertion::RemovesLargeAdmin(_) => "ast.test.with.removes-large-admin",
-                WithAssertion::RemovesAll(_) => "ast.test.with.removes-all",
-                WithAssertion::NotRemoved(_) => "ast.test.with.not-removed",
-                WithAssertion::WithoutCommunity(_) => "ast.test.with.without-community",
-                WithAssertion::Without(attr) => match attr {
-                    ScalarAttr::LocalPref => "ast.test.with.without.local-pref",
-                    ScalarAttr::Med => "ast.test.with.without.med",
-                    ScalarAttr::NextHop => "ast.test.with.without.next-hop",
-                    ScalarAttr::Prepend => "ast.test.with.without.prepend",
+    }
+}
+
+fn host_prefix(ip: std::net::IpAddr) -> Prefix {
+    match ip {
+        std::net::IpAddr::V4(v4) => Prefix::V4(Ipv4Prefix::new(v4, 32)),
+        std::net::IpAddr::V6(v6) => Prefix::V6(Ipv6Prefix::new(v6, 128)),
+    }
+}
+
+fn asn_member_matches(member: AsnMember, asn: u32) -> bool {
+    match member {
+        AsnMember::Exact(exact) => asn == exact,
+        AsnMember::Range { lo, hi } => (lo..=hi).contains(&asn),
+        AsnMember::PrivateAs => rustbgpd_wire::is_private_asn(asn),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CommunityProbe<'a> {
+    Route {
+        ctx: &'a crate::RouteContext<'a>,
+        kind: Option<CommunityAttribute>,
+    },
+    Standard(u32),
+}
+
+fn community_member_matches(member: &CommunityMember, probe: CommunityProbe<'_>) -> bool {
+    match probe {
+        CommunityProbe::Standard(std_comm) => match member {
+            CommunityMember::Exact(CommunityMatch::Standard { value }) => std_comm == *value,
+            CommunityMember::Exact(_) => false,
+            CommunityMember::Pattern(pat) => pat.matches_standard(std_comm),
+        },
+        CommunityProbe::Route { ctx, kind } => {
+            if let Some(kind) = kind
+                && member.attribute() != kind
+            {
+                return false;
+            }
+            match member {
+                CommunityMember::Exact(exact) => exact.matches_route_communities(ctx),
+                CommunityMember::Pattern(pat) => match **pat {
+                    CommunityPattern::Standard { .. } => {
+                        ctx.communities.iter().any(|&c| pat.matches_standard(c))
+                    }
+                    CommunityPattern::Large { .. } => {
+                        ctx.large_communities.iter().any(|lc| pat.matches_large(lc))
+                    }
+                    CommunityPattern::RouteTarget { .. } | CommunityPattern::RouteOrigin { .. } => {
+                        ctx.extended_communities.iter().any(|ec| pat.matches_ec(ec))
+                    }
                 },
-            });
+            }
         }
     }
+}
+
+fn credit_prefix_set(
+    id: crate::ir::SetId,
+    candidate: Option<Prefix>,
+    eval: &EvalCreditCtx<'_>,
+    seen: &mut Seen,
+) {
+    let Some(name) = eval
+        .chain
+        .prefix_set_names
+        .get(id.0 as usize)
+        .and_then(Option::as_deref)
+    else {
+        return;
+    };
+    let Some(PrefixSetDef {
+        name: def_name,
+        entries,
+    }) = eval.decls.prefix_sets.iter().find(|s| s.name.node == name)
+    else {
+        return;
+    };
+    seen.insert("ast.decl.prefix-set");
+    if def_name.span.file != 0 {
+        seen.insert("ast.decl.import");
+    }
+    if let Some(candidate) = candidate {
+        for PrefixEntryAst { prefix, ge, le } in entries {
+            if (ge.is_some() || le.is_some()) && prefix_entry_matches(*prefix, *ge, *le, candidate)
+            {
+                seen.insert("ast.decl.prefix-set.ge-le");
+            }
+        }
+    }
+}
+
+fn credit_asn_set(
+    id: crate::ir::SetId,
+    candidates: &[u32],
+    eval: &EvalCreditCtx<'_>,
+    seen: &mut Seen,
+) {
+    let Some(name) = eval
+        .chain
+        .asn_set_names
+        .get(id.0 as usize)
+        .and_then(Option::as_deref)
+    else {
+        return;
+    };
+    let Some(AsnSetDef {
+        name: def_name,
+        entries,
+    }) = eval.decls.asn_sets.iter().find(|s| s.name.node == name)
+    else {
+        return;
+    };
+    seen.insert("ast.decl.asn-set");
+    if def_name.span.file != 0 {
+        seen.insert("ast.decl.import");
+    }
+    for member in entries {
+        if candidates
+            .iter()
+            .any(|&asn| asn_member_matches(member.node, asn))
+        {
+            asn_member(member.node, seen);
+        }
+    }
+}
+
+fn credit_community_set(
+    id: crate::ir::SetId,
+    probes: &[CommunityProbe<'_>],
+    eval: &EvalCreditCtx<'_>,
+    seen: &mut Seen,
+) {
+    let Some(name) = eval
+        .chain
+        .community_set_names
+        .get(id.0 as usize)
+        .and_then(Option::as_deref)
+    else {
+        return;
+    };
+    let Some(CommunitySetDef {
+        name: def_name,
+        entries,
+    }) = eval
+        .decls
+        .community_sets
+        .iter()
+        .find(|s| s.name.node == name)
+    else {
+        return;
+    };
+    seen.insert("ast.decl.community-set");
+    if def_name.span.file != 0 {
+        seen.insert("ast.decl.import");
+    }
+    for member in entries {
+        if probes
+            .iter()
+            .any(|&probe| community_member_matches(&member.node, probe))
+        {
+            community_member(&member.node, seen);
+        }
+    }
+}
+
+fn credit_as_path_set(id: crate::ir::SetId, eval: &EvalCreditCtx<'_>, seen: &mut Seen) {
+    let Some(name) = eval
+        .chain
+        .as_path_set_names
+        .get(id.0 as usize)
+        .and_then(Option::as_deref)
+    else {
+        return;
+    };
+    let Some(def) = eval.decls.as_path_sets.iter().find(|s| s.name.node == name) else {
+        return;
+    };
+    seen.insert("ast.decl.as-path-set");
+    if def.name.span.file != 0 {
+        seen.insert("ast.decl.import");
+    }
+}
+
+enum DatasetCreditProbe<'a> {
+    Prefix(Option<Prefix>),
+    Asn(Vec<u32>),
+    Community(Vec<CommunityProbe<'a>>),
+}
+
+fn credit_dataset(
+    id: crate::ir::DatasetId,
+    probe: &DatasetCreditProbe<'_>,
+    eval: &EvalCreditCtx<'_>,
+    seen: &mut Seen,
+) {
+    let Some(slot) = eval.chain.datasets.get(id.0 as usize) else {
+        return;
+    };
+    let Some(DatasetDecl {
+        name: decl_name,
+        kind,
+        kind_span: _,
+    }) = eval
+        .decls
+        .datasets
+        .iter()
+        .find(|d| d.name.node == *slot.name)
+    else {
+        return;
+    };
+    seen.insert(match kind {
+        DatasetKind::Prefix => "ast.decl.dataset.prefix-set",
+        DatasetKind::Asn => "ast.decl.dataset.asn-set",
+        DatasetKind::Community => "ast.decl.dataset.community-set",
+    });
+    if decl_name.span.file != 0 {
+        seen.insert("ast.decl.import");
+    }
+    let Some(TestDatasetDef { name: _, entries }) = eval
+        .test_datasets
+        .iter()
+        .find(|d| d.name.node == *slot.name)
+    else {
+        return;
+    };
+    seen.insert("ast.test.dataset-override");
+    for entry in entries {
+        match (&entry.node, probe) {
+            (
+                DatasetEntryAst::Prefix(PrefixEntryAst { prefix, ge, le }),
+                DatasetCreditProbe::Prefix(Some(candidate)),
+            ) => {
+                if (ge.is_some() || le.is_some())
+                    && prefix_entry_matches(*prefix, *ge, *le, *candidate)
+                {
+                    seen.insert("ast.decl.prefix-set.ge-le");
+                }
+            }
+            (DatasetEntryAst::Asn(member), DatasetCreditProbe::Asn(asns)) => {
+                if asns.iter().any(|&asn| asn_member_matches(*member, asn)) {
+                    asn_member(*member, seen);
+                }
+            }
+            (DatasetEntryAst::Community(member), DatasetCreditProbe::Community(probes)) => {
+                if probes.iter().any(|&p| community_member_matches(member, p)) {
+                    community_member(member, seen);
+                }
+            }
+            (
+                DatasetEntryAst::Prefix(_)
+                | DatasetEntryAst::Asn(_)
+                | DatasetEntryAst::Community(_),
+                _,
+            ) => {}
+        }
+    }
+}
+
+fn credit_dataset_guard(
+    probe: &DatasetProbe,
+    id: crate::ir::DatasetId,
+    eval: &EvalCreditCtx<'_>,
+    seen: &mut Seen,
+) {
+    let credit_probe = match probe {
+        DatasetProbe::Prefix => DatasetCreditProbe::Prefix(eval.ctx.prefix),
+        DatasetProbe::Address(field) => {
+            DatasetCreditProbe::Prefix(field.read(eval.ctx).map(host_prefix))
+        }
+        DatasetProbe::OriginAs => {
+            DatasetCreditProbe::Asn(eval.ctx.origin_asn.into_iter().collect())
+        }
+        DatasetProbe::AsPath(field) => {
+            DatasetCreditProbe::Asn(field.read(eval.ctx).into_iter().collect())
+        }
+        DatasetProbe::PeerAs => DatasetCreditProbe::Asn(eval.ctx.peer_asn.into_iter().collect()),
+        DatasetProbe::LocalAsn { .. } | DatasetProbe::ConstAsn(_) => DatasetCreditProbe::Asn(
+            eval.trace
+                .dataset_asn_probes
+                .iter()
+                .filter_map(|&(ds, asn)| (ds == id).then_some(asn))
+                .collect(),
+        ),
+        DatasetProbe::Community => DatasetCreditProbe::Community(vec![CommunityProbe::Route {
+            ctx: eval.ctx,
+            kind: None,
+        }]),
+        DatasetProbe::CommunityKind(kind) => {
+            DatasetCreditProbe::Community(vec![CommunityProbe::Route {
+                ctx: eval.ctx,
+                kind: Some(*kind),
+            }])
+        }
+        DatasetProbe::LocalCommunity { .. } | DatasetProbe::ConstCommunity(_) => {
+            DatasetCreditProbe::Community(
+                eval.trace
+                    .dataset_community_probes
+                    .iter()
+                    .filter_map(|&(ds, comm)| (ds == id).then_some(CommunityProbe::Standard(comm)))
+                    .collect(),
+            )
+        }
+    };
+    credit_dataset(id, &credit_probe, eval, seen);
 }
 
 /// An asn-set or ASN dataset member's form; an exact ASN is the set itself.
@@ -1637,12 +2097,8 @@ fn community_member(member: &CommunityMember, seen: &mut Seen) {
 
 /// Credit the guard nodes of `expr` the evaluation visited: an `And` or
 /// `Or` child after the short-circuit point stays uncredited.
-fn visited_guards(
-    expr: &MatchExpr,
-    visited: &std::collections::HashSet<usize>,
-    seen: &mut std::collections::BTreeSet<&'static str>,
-) {
-    if !visited.contains(&std::ptr::from_ref(expr).addr()) {
+fn visited_guards(expr: &MatchExpr, eval: &EvalCreditCtx<'_>, seen: &mut Seen) {
+    if !eval.trace.guards.contains(&std::ptr::from_ref(expr).addr()) {
         return;
     }
     match expr {
@@ -1653,19 +2109,42 @@ fn visited_guards(
                 "ir.guard.or"
             });
             for child in children {
-                visited_guards(child, visited, seen);
+                visited_guards(child, eval, seen);
             }
         }
         MatchExpr::Not(inner) => {
             seen.insert("ir.guard.not");
-            visited_guards(inner, visited, seen);
+            visited_guards(inner, eval, seen);
         }
-        leaf => ir_guard(leaf, seen),
+        leaf => ir_guard(leaf, eval, seen),
     }
 }
 
-/// The constructs an executed term's action uses; loop bodies are walked
-/// with their visited guards.
+/// Whether any node in `expr` was executed by `eval_value`.
+fn value_tree_visited(expr: &ValueExpr, visited: &std::collections::HashSet<usize>) -> bool {
+    if visited.contains(&std::ptr::from_ref(expr).addr()) {
+        return true;
+    }
+    match expr {
+        ValueExpr::Const(_)
+        | ValueExpr::Community(_)
+        | ValueExpr::Field(_)
+        | ValueExpr::Local { .. } => false,
+        ValueExpr::Binary { lhs, rhs, .. }
+        | ValueExpr::Min(lhs, rhs)
+        | ValueExpr::Max(lhs, rhs) => {
+            value_tree_visited(lhs, visited) || value_tree_visited(rhs, visited)
+        }
+        ValueExpr::Clamp(v, lo, hi) => {
+            value_tree_visited(v, visited)
+                || value_tree_visited(lo, visited)
+                || value_tree_visited(hi, visited)
+        }
+    }
+}
+
+/// The constructs an executed term's action uses; loop bodies credit only the
+/// guards visited and actions whose body term actually executed.
 /// Whether `mods` stages a computed (or, with `false`, a literal) prepend.
 fn prepend_kind(prepends: &[crate::engine::AsPathPrepend], computed: bool) -> bool {
     prepends
@@ -1673,11 +2152,7 @@ fn prepend_kind(prepends: &[crate::engine::AsPathPrepend], computed: bool) -> bo
         .any(|p| matches!(p.asn, crate::engine::PrependAsn::Computed(_)) == computed)
 }
 
-fn ir_action(
-    term: &Term,
-    seen: &mut std::collections::BTreeSet<&'static str>,
-    visited: &std::collections::HashSet<usize>,
-) {
+fn ir_action(term: &Term, eval: &EvalCreditCtx<'_>, seen: &mut Seen) {
     let mods = match &term.action {
         TermAction::Permit(mods) => {
             seen.insert("ir.action.permit");
@@ -1697,14 +2172,24 @@ fn ir_action(
         }
         TermAction::Bind { expr, .. } => {
             seen.insert("ir.action.bind");
-            ir_value(expr, seen);
+            visited_values(expr, &eval.trace.values, seen);
             None
         }
         TermAction::ForEach(node) => {
             seen.insert("ir.action.for-each");
+            if let LoopSource::AsnSet(id) = node.source {
+                let asns = eval.chain.asn_sets[id.0 as usize].asns();
+                credit_asn_set(id, asns, eval, seen);
+            }
             for body in &node.body {
-                visited_guards(&body.guard, visited, seen);
-                ir_action(body, seen, visited);
+                visited_guards(&body.guard, eval, seen);
+                if eval
+                    .trace
+                    .loop_terms
+                    .contains(&std::ptr::from_ref(body).addr())
+                {
+                    ir_action(body, eval, seen);
+                }
             }
             None
         }
@@ -1728,18 +2213,28 @@ fn ir_action(
             seen.insert("ir.action.remove-all-communities");
             None
         }
-        TermAction::RemoveCommunitiesInSet { .. } => {
+        TermAction::RemoveCommunitiesInSet { attribute, set, .. } => {
             seen.insert("ir.action.remove-communities-in-set");
+            let probe = CommunityProbe::Route {
+                ctx: eval.ctx,
+                kind: Some(*attribute),
+            };
+            match set {
+                CommunitySetRef::Set(id) => credit_community_set(*id, &[probe], eval, seen),
+                CommunitySetRef::Dataset(id) => {
+                    credit_dataset(*id, &DatasetCreditProbe::Community(vec![probe]), eval, seen);
+                }
+            }
             None
         }
     };
     if let Some(mods) = mods {
-        ir_mods(mods, seen);
+        ir_mods(mods, &eval.trace.values, seen);
     }
 }
 
-/// The modification kinds a row stages, and the values it computes.
-fn ir_mods(mods: &RouteModifications, seen: &mut Seen) {
+/// The modification kinds a row stages, and the value nodes it executed.
+fn ir_mods(mods: &RouteModifications, visited: &std::collections::HashSet<usize>, seen: &mut Seen) {
     // Destructured without `..`: a new modification does not compile until
     // it is named here.
     let RouteModifications {
@@ -1757,14 +2252,17 @@ fn ir_mods(mods: &RouteModifications, seen: &mut Seen) {
         set_med_computed,
     } = mods;
     let prepends = |computed: bool| prepend_kind(as_path_prepend, computed);
+    let lp_computed_ran = set_local_pref_computed
+        .as_ref()
+        .is_some_and(|expr| value_tree_visited(expr, visited));
+    let med_computed_ran = set_med_computed
+        .as_ref()
+        .is_some_and(|expr| value_tree_visited(expr, visited));
     for (present, name) in [
         (set_local_pref.is_some(), "ir.mod.set-local-pref"),
-        (
-            set_local_pref_computed.is_some(),
-            "ir.mod.set-local-pref-computed",
-        ),
+        (lp_computed_ran, "ir.mod.set-local-pref-computed"),
         (set_med.is_some(), "ir.mod.set-med"),
-        (set_med_computed.is_some(), "ir.mod.set-med-computed"),
+        (med_computed_ran, "ir.mod.set-med-computed"),
         (set_next_hop.is_some(), "ir.mod.set-next-hop"),
         (prepends(false), "ir.mod.prepend"),
         (prepends(true), "ir.mod.prepend-computed"),
@@ -1796,28 +2294,85 @@ fn ir_mods(mods: &RouteModifications, seen: &mut Seen) {
         .iter()
         .chain(set_med_computed.iter())
     {
-        ir_value(expr, seen);
+        visited_values(expr, visited, seen);
     }
 }
 
-fn ir_guard(expr: &MatchExpr, seen: &mut std::collections::BTreeSet<&'static str>) {
+fn credit_local_asn_set(set: crate::ir::SetId, eval: &EvalCreditCtx<'_>, seen: &mut Seen) {
+    let candidates: Vec<u32> = eval
+        .trace
+        .local_asn_probes
+        .iter()
+        .filter_map(|&(id, asn)| (id == set).then_some(asn))
+        .collect();
+    credit_asn_set(set, &candidates, eval, seen);
+}
+
+fn credit_local_community_set(set: crate::ir::SetId, eval: &EvalCreditCtx<'_>, seen: &mut Seen) {
+    let probes: Vec<CommunityProbe<'_>> = eval
+        .trace
+        .local_community_probes
+        .iter()
+        .filter_map(|&(id, comm)| (id == set).then_some(CommunityProbe::Standard(comm)))
+        .collect();
+    credit_community_set(set, &probes, eval, seen);
+}
+
+fn credit_route_community_set(
+    id: crate::ir::SetId,
+    kind: Option<CommunityAttribute>,
+    eval: &EvalCreditCtx<'_>,
+    seen: &mut Seen,
+) {
+    let probe = CommunityProbe::Route {
+        ctx: eval.ctx,
+        kind,
+    };
+    credit_community_set(id, &[probe], eval, seen);
+}
+
+fn ir_guard(expr: &MatchExpr, eval: &EvalCreditCtx<'_>, seen: &mut Seen) {
     let name = match expr {
         MatchExpr::True => "ir.guard.true",
-        MatchExpr::PrefixInSet(_) => "ir.guard.prefix-in-set",
-        MatchExpr::AddressInSet(..) => "ir.guard.address-in-set",
+        MatchExpr::PrefixInSet(id) => {
+            credit_prefix_set(*id, eval.ctx.prefix, eval, seen);
+            "ir.guard.prefix-in-set"
+        }
+        MatchExpr::AddressInSet(field, id) => {
+            credit_prefix_set(*id, field.read(eval.ctx).map(host_prefix), eval, seen);
+            "ir.guard.address-in-set"
+        }
         MatchExpr::PrefixEq { .. } => "ir.guard.prefix-eq",
         MatchExpr::PrefixNe { .. } => "ir.guard.prefix-ne",
         MatchExpr::CommunityContains(_) => "ir.guard.community-contains",
-        MatchExpr::CommunityInSet(_) => "ir.guard.community-in-set",
-        MatchExpr::CommunityKindInSet(..) => "ir.guard.community-kind-in-set",
+        MatchExpr::CommunityInSet(id) => {
+            credit_route_community_set(*id, None, eval, seen);
+            "ir.guard.community-in-set"
+        }
+        MatchExpr::CommunityKindInSet(id, kind) => {
+            credit_route_community_set(*id, Some(*kind), eval, seen);
+            "ir.guard.community-kind-in-set"
+        }
         MatchExpr::AsPathMatches(_) => "ir.guard.as-path-matches",
-        MatchExpr::AsPathMatchesSet(_) => "ir.guard.as-path-matches-set",
+        MatchExpr::AsPathMatchesSet(id) => {
+            credit_as_path_set(*id, eval, seen);
+            "ir.guard.as-path-matches-set"
+        }
         MatchExpr::AsPathLen(_) => "ir.guard.as-path-len",
         MatchExpr::OriginAsEq(_) => "ir.guard.origin-as-eq",
         MatchExpr::OriginAsNe(_) => "ir.guard.origin-as-ne",
-        MatchExpr::OriginAsInSet(_) => "ir.guard.origin-as-in-set",
-        MatchExpr::AsPathInSet(..) => "ir.guard.as-path-in-set",
-        MatchExpr::PeerAsInSet(_) => "ir.guard.peer-as-in-set",
+        MatchExpr::OriginAsInSet(id) => {
+            credit_asn_set(*id, eval.ctx.origin_asn.as_slice(), eval, seen);
+            "ir.guard.origin-as-in-set"
+        }
+        MatchExpr::AsPathInSet(field, id) => {
+            credit_asn_set(*id, field.read(eval.ctx).as_slice(), eval, seen);
+            "ir.guard.as-path-in-set"
+        }
+        MatchExpr::PeerAsInSet(id) => {
+            credit_asn_set(*id, eval.ctx.peer_asn.as_slice(), eval, seen);
+            "ir.guard.peer-as-in-set"
+        }
         MatchExpr::LocalPref(_) => "ir.guard.local-pref",
         MatchExpr::Med(_) => "ir.guard.med",
         MatchExpr::NextHopEq(_) => "ir.guard.next-hop-eq",
@@ -1841,17 +2396,26 @@ fn ir_guard(expr: &MatchExpr, seen: &mut std::collections::BTreeSet<&'static str
         MatchExpr::RpkiIs(_) => "ir.guard.rpki-is",
         MatchExpr::AspaIs(_) => "ir.guard.aspa-is",
         MatchExpr::ValueCmp(node) => {
-            ir_value(&node.lhs, seen);
-            ir_value(&node.rhs, seen);
+            visited_values(&node.lhs, &eval.trace.values, seen);
+            visited_values(&node.rhs, &eval.trace.values, seen);
             "ir.guard.value-cmp"
         }
         MatchExpr::Exists(_) => "ir.guard.exists",
-        MatchExpr::LocalInAsnSet { .. } => "ir.guard.local-in-asn-set",
-        MatchExpr::LocalInCommunitySet { .. } => "ir.guard.local-in-community-set",
-        MatchExpr::InDataset { .. } => "ir.guard.in-dataset",
+        MatchExpr::LocalInAsnSet { set, .. } => {
+            credit_local_asn_set(*set, eval, seen);
+            "ir.guard.local-in-asn-set"
+        }
+        MatchExpr::LocalInCommunitySet { set, .. } => {
+            credit_local_community_set(*set, eval, seen);
+            "ir.guard.local-in-community-set"
+        }
+        MatchExpr::InDataset { probe, id } => {
+            credit_dataset_guard(probe, *id, eval, seen);
+            "ir.guard.in-dataset"
+        }
         MatchExpr::And(children) | MatchExpr::Or(children) => {
             for child in children {
-                ir_guard(child, seen);
+                ir_guard(child, eval, seen);
             }
             if matches!(expr, MatchExpr::And(_)) {
                 "ir.guard.and"
@@ -1860,27 +2424,29 @@ fn ir_guard(expr: &MatchExpr, seen: &mut std::collections::BTreeSet<&'static str
             }
         }
         MatchExpr::Not(inner) => {
-            ir_guard(inner, seen);
+            ir_guard(inner, eval, seen);
             "ir.guard.not"
         }
     };
     seen.insert(name);
 }
 
-fn ir_value(expr: &ValueExpr, seen: &mut std::collections::BTreeSet<&'static str>) {
+/// Credit only the `ValueExpr` nodes `eval_value` actually executed.
+fn visited_values(expr: &ValueExpr, visited: &std::collections::HashSet<usize>, seen: &mut Seen) {
+    let executed = visited.contains(&std::ptr::from_ref(expr).addr());
     let name = match expr {
         ValueExpr::Const(_) => "ir.value.const",
         ValueExpr::Community(_) => "ir.value.community",
         ValueExpr::Field(_) => "ir.value.field",
         ValueExpr::Local { .. } => "ir.value.local",
         ValueExpr::Binary { lhs, rhs, .. } => {
-            ir_value(lhs, seen);
-            ir_value(rhs, seen);
+            visited_values(lhs, visited, seen);
+            visited_values(rhs, visited, seen);
             "ir.value.binary"
         }
         ValueExpr::Min(lhs, rhs) | ValueExpr::Max(lhs, rhs) => {
-            ir_value(lhs, seen);
-            ir_value(rhs, seen);
+            visited_values(lhs, visited, seen);
+            visited_values(rhs, visited, seen);
             if matches!(expr, ValueExpr::Min(..)) {
                 "ir.value.min"
             } else {
@@ -1888,13 +2454,15 @@ fn ir_value(expr: &ValueExpr, seen: &mut std::collections::BTreeSet<&'static str
             }
         }
         ValueExpr::Clamp(value, lo, hi) => {
-            ir_value(value, seen);
-            ir_value(lo, seen);
-            ir_value(hi, seen);
+            visited_values(value, visited, seen);
+            visited_values(lo, visited, seen);
+            visited_values(hi, visited, seen);
             "ir.value.clamp"
         }
     };
-    seen.insert(name);
+    if executed {
+        seen.insert(name);
+    }
 }
 
 #[test]
@@ -1983,8 +2551,9 @@ fn short_circuited_guard_children_are_not_credited() {
         corpus.count(
             &chain,
             &[&file.file.policies[0]],
+            &file,
             &fixture.context(),
-            &Seen::new(),
+            None,
         );
         corpus.counts
     };
@@ -1992,4 +2561,285 @@ fn short_circuited_guard_children_are_not_credited() {
     assert_eq!(short_circuited.get("ir.guard.rpki-is"), Some(&1));
     assert_eq!(short_circuited.get("ir.guard.med"), None);
     assert_eq!(count(1).get("ir.guard.med"), Some(&1));
+}
+
+/// `ast.policy.default-action` credits only when the policy falls through to
+/// its declared default, not when an explicit term verdict decides first.
+#[test]
+fn default_action_is_credited_only_when_fallback_executes() {
+    let file = RpolFile::parse(
+        "policy p {
+            default-action accept
+            term stop { if route.med >= 100 { reject } }
+        }
+        test explicit { route { prefix 192.0.2.0/24; med 150 } expect p == reject }
+        test fallback { route { prefix 192.0.2.0/24; med 5 } expect p == accept }",
+    )
+    .expect("parses");
+    let mut store = SetStore::new();
+    let mut lowerer = lower::Lowerer::from_tables(&file.file, file.tables());
+    let chain = lowerer.instantiate_member("p", &[], &mut store, &DatasetBindings::new());
+    let count = |test: usize| {
+        let mut corpus = Corpus::default();
+        let fixture = Fixture::build(&file.file.tests[test]);
+        corpus.count(
+            &chain,
+            &[&file.file.policies[0]],
+            &file,
+            &fixture.context(),
+            None,
+        );
+        corpus.counts
+    };
+    assert_eq!(count(0).get("ast.policy.default-action"), None);
+    assert_eq!(count(1).get("ast.policy.default-action"), Some(&1));
+}
+
+/// Value nodes and computed modifications skipped after an evaluation error
+/// stay uncredited, and credit once a route lets them execute.
+#[test]
+fn value_nodes_skipped_after_error_are_not_credited() {
+    let file = RpolFile::parse(
+        "policy split_mods {
+            term t {
+                set local-pref route.as-path.unique-len
+                set med clamp(route.med, 0, 100)
+                accept
+            }
+        }
+        policy compound_err {
+            term t {
+                set med route.as-path.unique-len + clamp(route.as-path.unique-len, 0, 100)
+                accept
+            }
+        }
+        test no_path { route { prefix 192.0.2.0/24; med 50 } expect split_mods == reject }
+        test with_path {
+            route { prefix 192.0.2.0/24; med 50; as-path \"64500 64501\" }
+            expect split_mods == accept
+        }",
+    )
+    .expect("parses");
+    let mut store = SetStore::new();
+    let mut lowerer = lower::Lowerer::from_tables(&file.file, file.tables());
+    let split_chain =
+        lowerer.instantiate_member("split_mods", &[], &mut store, &DatasetBindings::new());
+    let compound_chain =
+        lowerer.instantiate_member("compound_err", &[], &mut store, &DatasetBindings::new());
+    let count = |chain: &CompiledChain, pol: usize, test: usize| {
+        let mut corpus = Corpus::default();
+        let fixture = Fixture::build(&file.file.tests[test]);
+        corpus.count(
+            chain,
+            &[&file.file.policies[pol]],
+            &file,
+            &fixture.context(),
+            None,
+        );
+        corpus.counts
+    };
+    let split_err = count(&split_chain, 0, 0);
+    assert_eq!(split_err.get("ir.mod.set-local-pref-computed"), Some(&1));
+    assert_eq!(split_err.get("ir.mod.set-med-computed"), None);
+    assert_eq!(split_err.get("ir.value.clamp"), None);
+    assert_eq!(split_err.get("ir.value.const"), None);
+
+    let split_ok = count(&split_chain, 0, 1);
+    assert_eq!(split_ok.get("ir.mod.set-med-computed"), Some(&1));
+    assert_eq!(split_ok.get("ir.value.clamp"), Some(&1));
+
+    let compound_err = count(&compound_chain, 1, 0);
+    assert_eq!(compound_err.get("ir.value.binary"), None);
+    assert_eq!(compound_err.get("ir.value.clamp"), None);
+
+    let compound_ok = count(&compound_chain, 1, 1);
+    assert_eq!(compound_ok.get("ir.value.binary"), Some(&1));
+    assert_eq!(compound_ok.get("ir.value.clamp"), Some(&1));
+}
+
+/// Loop-body actions (both IR and AST) credit only when their guard matches
+/// and the body term executes, and `continue` produces a distinct outcome from
+/// both a no-op and `break`.
+#[test]
+fn loop_body_actions_are_credited_only_when_executed() {
+    let file = RpolFile::parse(
+        "policy scrub {
+            term t {
+                for c in route.communities {
+                    if c == 65000:1 { continue }
+                    if c == 65000:9 { break }
+                    remove community c
+                }
+                accept
+            }
+        }
+        test empty { route { prefix 192.0.2.0/24 } expect scrub == accept }
+        test remove_only {
+            route { prefix 192.0.2.0/24; communities [65000:2] }
+            expect scrub == accept
+        }
+        test continue_and_break {
+            route { prefix 192.0.2.0/24; communities [65000:2, 65000:1, 65000:3, 65000:9, 65000:4] }
+            expect scrub == accept with only removes community 65000:2,
+                removes community 65000:3, not removed community 65000:1,
+                not removed community 65000:4
+        }",
+    )
+    .expect("parses");
+    assert!(file.run_tests().all_passed());
+    let mut store = SetStore::new();
+    let mut lowerer = lower::Lowerer::from_tables(&file.file, file.tables());
+    let chain = lowerer.instantiate_member("scrub", &[], &mut store, &DatasetBindings::new());
+    let count = |test: usize| {
+        let mut corpus = Corpus::default();
+        let fixture = Fixture::build(&file.file.tests[test]);
+        corpus.count(
+            &chain,
+            &[&file.file.policies[0]],
+            &file,
+            &fixture.context(),
+            None,
+        );
+        corpus.counts
+    };
+    let empty = count(0);
+    assert_eq!(empty.get("ir.action.for-each"), Some(&1));
+    assert_eq!(empty.get("ast.stmt.for"), Some(&1));
+    assert_eq!(empty.get("ir.action.continue-loop"), None);
+    assert_eq!(empty.get("ast.action.continue"), None);
+    assert_eq!(empty.get("ir.action.break"), None);
+    assert_eq!(empty.get("ast.action.break"), None);
+    assert_eq!(empty.get("ir.action.community-var"), None);
+    assert_eq!(empty.get("ast.action.community-binding"), None);
+
+    let remove_only = count(1);
+    assert_eq!(remove_only.get("ir.action.community-var"), Some(&1));
+    assert_eq!(remove_only.get("ast.action.community-binding"), Some(&1));
+    assert_eq!(remove_only.get("ir.action.continue-loop"), None);
+    assert_eq!(remove_only.get("ast.action.continue"), None);
+    assert_eq!(remove_only.get("ir.action.break"), None);
+    assert_eq!(remove_only.get("ast.action.break"), None);
+
+    let both = count(2);
+    assert_eq!(both.get("ir.action.continue-loop"), Some(&1));
+    assert_eq!(both.get("ast.action.continue"), Some(&1));
+    assert_eq!(both.get("ir.action.break"), Some(&1));
+    assert_eq!(both.get("ast.action.break"), Some(&1));
+    assert_eq!(both.get("ir.action.community-var"), Some(&1));
+    assert_eq!(both.get("ast.action.community-binding"), Some(&1));
+}
+
+/// Declarations, set members and `test`-block grammar credit only on cases
+/// that actually exercise or match them, never across unrelated policies or
+/// non-matching entries in the same file.
+#[test]
+fn declarations_set_members_and_test_forms_credit_only_when_exercised() {
+    let file = RpolFile::parse(
+        "prefix-set ps { 10.0.0.0/8 ge 16 le 24, 192.0.2.0/24 }
+        asn-set asns { 64500..64510, PRIVATE_AS }
+        community-set cs { 65000:1, RT:65000:1 }
+        fn helper(x: u32) -> u32 {
+            let y = x + 1
+            y
+        }
+        policy plain { term t { accept } }
+        policy uses_decls {
+            term p { if route.prefix in ps { accept } }
+            term a { if route.origin-as in asns { accept } }
+            term c { if route.any-community in cs { accept } }
+            term f { set med helper(route.med); accept }
+        }
+        test t_evpn {
+            route { prefix 192.0.2.0/24; family evpn; evpn-route-type 2 }
+            expect plain == accept
+        }
+        test t_plain {
+            route { prefix 203.0.113.0/24 }
+            expect plain == accept
+        }
+        test t_exact_prefix {
+            route { prefix 192.0.2.0/24 }
+            expect uses_decls == accept
+        }
+        test t_gele_prefix {
+            route { prefix 10.1.0.0/16 }
+            expect uses_decls == accept
+        }
+        test t_asn_range {
+            route { prefix 203.0.113.0/24; as-path \"64505\" }
+            expect uses_decls == accept
+        }
+        test t_fn {
+            route { prefix 203.0.113.0/24; med 7 }
+            expect uses_decls == accept
+        }",
+    )
+    .expect("parses");
+    let mut store = SetStore::new();
+    let mut lowerer = lower::Lowerer::from_tables(&file.file, file.tables());
+    let plain_chain = lowerer.instantiate_member("plain", &[], &mut store, &DatasetBindings::new());
+    let decls_chain =
+        lowerer.instantiate_member("uses_decls", &[], &mut store, &DatasetBindings::new());
+    let count = |chain: &CompiledChain, pol: usize, test: usize, as_test: bool| {
+        let mut corpus = Corpus::default();
+        let test_def = &file.file.tests[test];
+        let fixture = Fixture::build(test_def);
+        let test_case = as_test.then_some((test_def, &test_def.expects[0]));
+        corpus.count(
+            chain,
+            &[&file.file.policies[pol]],
+            &file,
+            &fixture.context(),
+            test_case,
+        );
+        corpus.counts
+    };
+
+    // Matrix case on `plain` gets zero declarations, set members, or test forms.
+    let matrix_plain = count(&plain_chain, 0, 1, false);
+    for absent in [
+        "ast.decl.test",
+        "ast.test.route.evpn-route-type",
+        "ast.decl.prefix-set",
+        "ast.decl.prefix-set.ge-le",
+        "ast.decl.asn-set",
+        "ast.set.asn.range",
+        "ast.decl.community-set",
+        "ast.decl.fn",
+        "ast.decl.fn.let",
+    ] {
+        assert_eq!(matrix_plain.get(absent), None, "{absent}");
+    }
+
+    // `t_plain` does not inherit `t_evpn`'s `evpn-route-type`.
+    let t_plain = count(&plain_chain, 0, 1, true);
+    assert_eq!(t_plain.get("ast.decl.test"), Some(&1));
+    assert_eq!(t_plain.get("ast.test.route.evpn-route-type"), None);
+    let t_evpn = count(&plain_chain, 0, 0, true);
+    assert_eq!(t_evpn.get("ast.test.route.evpn-route-type"), Some(&1));
+
+    // Exact prefix match in `ps` credits `ast.decl.prefix-set` but NOT `ge-le`.
+    let exact_pfx = count(&decls_chain, 1, 2, false);
+    assert_eq!(exact_pfx.get("ast.decl.prefix-set"), Some(&1));
+    assert_eq!(exact_pfx.get("ast.decl.prefix-set.ge-le"), None);
+    assert_eq!(exact_pfx.get("ast.decl.fn"), None);
+
+    // Matching the `ge 16 le 24` entry credits `ast.decl.prefix-set.ge-le`.
+    let gele_pfx = count(&decls_chain, 1, 3, false);
+    assert_eq!(gele_pfx.get("ast.decl.prefix-set.ge-le"), Some(&1));
+
+    // Matching `64500..64510` credits `ast.set.asn.range` but not `private-as` or `fn`.
+    let asn_range = count(&decls_chain, 1, 4, false);
+    assert_eq!(asn_range.get("ast.decl.asn-set"), Some(&1));
+    assert_eq!(asn_range.get("ast.set.asn.range"), Some(&1));
+    assert_eq!(asn_range.get("ast.set.asn.private-as"), None);
+    assert_eq!(asn_range.get("ast.decl.fn"), None);
+
+    // Falling through to `term f` credits `ast.decl.fn` and `ast.decl.fn.let`,
+    // without crediting unmatched set members.
+    let fn_case = count(&decls_chain, 1, 5, false);
+    assert_eq!(fn_case.get("ast.decl.fn"), Some(&1));
+    assert_eq!(fn_case.get("ast.decl.fn.let"), Some(&1));
+    assert_eq!(fn_case.get("ast.set.asn.range"), None);
+    assert_eq!(fn_case.get("ast.set.community.standard"), None);
 }
