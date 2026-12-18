@@ -312,6 +312,129 @@ fn one_release_poll_admits_only_a_bounded_page_of_group_members() {
     );
 }
 
+/// A plain group member whose writer is full when the release delivers its
+/// batch is marked dirty and counted once as a release fallback; its resync
+/// sends the released row, then one marker. A member whose session closed
+/// its receiver is neither marked dirty nor counted, and its `PeerDown`
+/// clears its marker debt. Every other member gets the row, then one marker.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one release checks the full, closed and healthy members through recovery"
+)]
+fn a_full_or_closed_writer_in_a_release_batch_leaves_the_other_members_whole() {
+    let (_tx, rx) = mpsc::channel(8);
+    let waiter = peer_v4(Ipv4Addr::new(203, 0, 113, 254));
+    let mut manager = held_families(rx, &[(waiter, FAMILY)]);
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer: waiter,
+        session_id: 254,
+        peer_restart_state: false,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: vec![FAMILY],
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+    register_test_peer(&mut manager, waiter, 254);
+    assert!(manager.selection_deferred(FAMILY));
+    register_test_peer(&mut manager, peer_v4(SOURCE), 1);
+    let mut members: Vec<_> = (3..12)
+        .map(|last| {
+            let peer = peer_v4(Ipv4Addr::new(203, 0, 113, last));
+            let (tx, rx) = mpsc::channel(8);
+            let mut registration = registration_with_sender(peer, u64::from(last), tx);
+            if let RibUpdate::PeerUp {
+                sendable_families, ..
+            } = &mut registration
+            {
+                *sendable_families = vec![FAMILY];
+            }
+            manager.handle_update(registration);
+            (peer, rx)
+        })
+        .collect();
+    let gid = manager.grouped_member_of(members[0].0).expect("grouped");
+    assert!(
+        members
+            .iter()
+            .all(|(peer, _)| manager.grouped_member_of(*peer) == Some(gid))
+    );
+    assert!(!manager.group_ribs[&gid].per_client_best);
+    let route = make_indexed_route(1000, SOURCE);
+    let prefix = route.prefix;
+    manager.handle_update(update(vec![route], vec![]));
+    drain_route_chunks(&mut manager);
+    assert_eq!(manager.loc_rib.len(), 0, "held");
+
+    // Rows and markers in arrival order; a row after the marker fails.
+    let tally = |rx: &mut mpsc::Receiver<OutboundRouteUpdate>| {
+        let (mut rows, mut markers) = (0, 0);
+        while let Ok(message) = rx.try_recv() {
+            for row in message.announce.iter() {
+                assert_eq!(row.prefix, prefix);
+                assert_eq!(markers, 0, "row after the marker");
+                rows += 1;
+            }
+            markers += usize::from(message.end_of_rib.contains(&FAMILY));
+        }
+        (rows, markers)
+    };
+    for (_, rx) in &mut members {
+        assert_eq!(tally(rx), (0, 0), "sent under the hold");
+    }
+    let full = members[0].0;
+    while manager.outbound_peers[&full]
+        .try_send(OutboundRouteUpdate::default())
+        .is_ok()
+    {}
+    let (closed, closed_rx) = members.remove(1);
+    drop(closed_rx);
+
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: waiter,
+        session_id: 254,
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    drain_unicast_release(&mut manager);
+    assert_eq!(manager.loc_rib.len(), 1);
+    assert!(manager.dirty_peers.contains(&full));
+    assert!(!manager.dirty_peers.contains(&closed));
+    assert_paced_fallbacks(
+        &manager.metrics,
+        &[("release_fanout", "writer_unavailable", 1.0)],
+    );
+    for (peer, rx) in &mut members[1..] {
+        assert_eq!(tally(rx), (1, 1), "member {peer}");
+        assert!(!manager.eor_pending(*peer).contains(&FAMILY));
+    }
+
+    // The full writer drains and its resync completes the member.
+    assert_eq!(tally(&mut members[0].1), (0, 0));
+    drain_resync_ticks(&mut manager);
+    assert!(!manager.dirty_peers.contains(&full));
+    assert_eq!(tally(&mut members[0].1), (1, 1), "refused member");
+    assert!(!manager.eor_pending(full).contains(&FAMILY));
+    assert!(!manager.owes(full, FAMILY));
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: closed,
+        session_id: 4,
+    });
+    assert!(!manager.outbound_peers.contains_key(&closed));
+    assert!(manager.grouped_member_of(closed).is_none());
+    assert!(manager.eor_pending(closed).is_empty());
+    for (_, rx) in &mut members {
+        assert_eq!(tally(rx), (0, 0), "a later pass resent the row or marker");
+    }
+    assert_paced_fallbacks(
+        &manager.metrics,
+        &[("release_fanout", "writer_unavailable", 1.0)],
+    );
+}
+
 fn page(
     manager: &mut RibManager,
     accept_releasing: bool,
