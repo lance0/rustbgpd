@@ -3,7 +3,7 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-## 0.12.0 - Unreleased
+## 0.12.0 - 2026-12-19
 
 - **Breaking:** validation methods now use wire 0.30 types, including
   `Prefix` and `RpkiValidation`. Upgrade direct `rustbgpd-wire` dependencies

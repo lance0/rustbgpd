@@ -3,7 +3,7 @@
 This changelog covers the independently published `rustbgpd-wire` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-## 0.30.0 - Unreleased
+## 0.30.0 - 2026-12-19
 
 - Upgrade `rustbgpd-fsm` to 0.17 and `rustbgpd-rpki` to 0.12 if your
   application exchanges wire types with those crates.

@@ -11,6 +11,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.88.0] — 2026-12-19
+
 ### Added
 
 - `rs-config-render` accepts `arouteserver template-context` output from
