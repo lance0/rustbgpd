@@ -30,7 +30,8 @@ use crate::config::{
     normalized_discard_path_attributes,
 };
 use crate::policy_admin::{
-    apply_config_event, apply_peer_group_definition, catalog_config_error, precheck_catalog_delete,
+    apply_config_event, apply_config_events, apply_peer_group_definition, catalog_config_error,
+    precheck_catalog_delete,
 };
 
 use super::ManagedPeerState;
@@ -40,27 +41,111 @@ use super::{
     PEER_QUERY_TIMEOUT, PeerManager, RIB_REPLY_TIMEOUT, lifecycle::PeerReshapeSnapshotOutcome,
 };
 
-fn effective_chain_references(
+#[cfg(test)]
+pub(in crate::peer_manager) mod definition_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WORK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in crate::peer_manager) fn begin() {
+        WORK.set(0);
+    }
+
+    pub(in crate::peer_manager) fn take() -> usize {
+        WORK.with(Cell::take)
+    }
+
+    pub(super) fn record(units: usize) {
+        WORK.with(|work| work.set(work.get() + units));
+    }
+}
+
+#[cfg(test)]
+fn record_definition_work(units: usize) {
+    definition_work::record(units);
+}
+
+#[cfg(not(test))]
+fn record_definition_work(_: usize) {}
+
+fn effective_chain_matches(
     changed: &BTreeSet<String>,
+    matches: &mut BTreeSet<String>,
     neighbor_chain: &[String],
     neighbor_inline_empty: bool,
     group_chain: &[String],
     group_inline_empty: bool,
     global: &[String],
-) -> bool {
-    if !neighbor_chain.is_empty() {
-        return neighbor_chain.iter().any(|name| changed.contains(name));
+) {
+    let chain = if !neighbor_chain.is_empty() {
+        neighbor_chain
+    } else if !neighbor_inline_empty {
+        return;
+    } else if !group_chain.is_empty() {
+        group_chain
+    } else if !group_inline_empty {
+        return;
+    } else {
+        global
+    };
+    for name in chain {
+        record_definition_work(1);
+        if changed.contains(name) {
+            matches.insert(name.clone());
+        }
     }
-    if !neighbor_inline_empty {
-        return false;
+}
+
+struct PolicyNeighborIndex<'a> {
+    addressed: BTreeMap<(&'a str, Option<&'a str>), &'a crate::config::Neighbor>,
+    interface_only: BTreeMap<&'a str, &'a crate::config::Neighbor>,
+}
+
+impl<'a> PolicyNeighborIndex<'a> {
+    fn new(config: &'a Config) -> Self {
+        let mut addressed = BTreeMap::new();
+        for neighbor in &config.neighbors {
+            record_definition_work(1);
+            addressed.insert(
+                (neighbor.address.as_str(), neighbor.interface.as_deref()),
+                neighbor,
+            );
+        }
+        let mut interface_only = BTreeMap::new();
+        for neighbor in config.neighbors.interface_only() {
+            record_definition_work(1);
+            if let Some(interface) = neighbor.interface.as_deref() {
+                interface_only.insert(interface, neighbor);
+            }
+        }
+        Self {
+            addressed,
+            interface_only,
+        }
     }
-    if !group_chain.is_empty() {
-        return group_chain.iter().any(|name| changed.contains(name));
+
+    fn record(&self, peer_key: &PeerKey) -> Option<std::borrow::Cow<'_, crate::config::Neighbor>> {
+        record_definition_work(1);
+        let address = peer_key.address.to_string();
+        if let Some(neighbor) = self
+            .addressed
+            .get(&(address.as_str(), peer_key.interface.as_deref()))
+        {
+            return Some(std::borrow::Cow::Borrowed(*neighbor));
+        }
+        let IpAddr::V6(learned) = peer_key.address else {
+            return None;
+        };
+        if !learned.is_unicast_link_local() {
+            return None;
+        }
+        let neighbor = self.interface_only.get(peer_key.interface.as_deref()?)?;
+        let mut bound = (*neighbor).clone();
+        bound.address = address;
+        Some(std::borrow::Cow::Owned(bound))
     }
-    if !group_inline_empty {
-        return false;
-    }
-    global.iter().any(|name| changed.contains(name))
 }
 
 #[cfg(test)]
@@ -7626,26 +7711,22 @@ impl PeerManager {
         }
     }
 
-    fn affected_policy_definition_peers(
+    fn policy_definition_dependents(
         &self,
         config: &Config,
         changed: &BTreeSet<String>,
-    ) -> Vec<PeerKey> {
-        self.peers
-            .iter()
-            .filter_map(|(peer_key, managed)| {
-                let neighbor = config.neighbor_record(peer_key);
-                let group_name = match neighbor.as_deref() {
-                    Some(neighbor) => neighbor.peer_group.as_deref(),
-                    None => managed.peer_group.as_deref(),
-                };
-                let group = group_name.and_then(|name| config.peer_groups.get(name));
-                let (
-                    neighbor_import,
-                    neighbor_import_empty,
-                    neighbor_export,
-                    neighbor_export_empty,
-                ) = match neighbor.as_deref() {
+    ) -> BTreeMap<PeerKey, BTreeSet<String>> {
+        let neighbors = PolicyNeighborIndex::new(config);
+        let mut dependents = BTreeMap::new();
+        for (peer_key, managed) in &self.peers {
+            let neighbor = neighbors.record(peer_key);
+            let group_name = match neighbor.as_deref() {
+                Some(neighbor) => neighbor.peer_group.as_deref(),
+                None => managed.peer_group.as_deref(),
+            };
+            let group = group_name.and_then(|name| config.peer_groups.get(name));
+            let (neighbor_import, neighbor_import_empty, neighbor_export, neighbor_export_empty) =
+                match neighbor.as_deref() {
                     Some(neighbor) => (
                         neighbor.import_policy_chain.as_slice(),
                         neighbor.import_policy.is_empty(),
@@ -7654,34 +7735,48 @@ impl PeerManager {
                     ),
                     None => (&[][..], true, &[][..], true),
                 };
-                let (group_import, group_import_empty, group_export, group_export_empty) =
-                    match group {
-                        Some(group) => (
-                            group.import_policy_chain.as_slice(),
-                            group.import_policy.is_empty(),
-                            group.export_policy_chain.as_slice(),
-                            group.export_policy.is_empty(),
-                        ),
-                        None => (&[][..], true, &[][..], true),
-                    };
-                let import = effective_chain_references(
-                    changed,
-                    neighbor_import,
-                    neighbor_import_empty,
-                    group_import,
-                    group_import_empty,
-                    &config.policy.import_chain,
-                );
-                let export = effective_chain_references(
-                    changed,
-                    neighbor_export,
-                    neighbor_export_empty,
-                    group_export,
-                    group_export_empty,
-                    &config.policy.export_chain,
-                );
-                (import || export).then(|| peer_key.clone())
-            })
+            let (group_import, group_import_empty, group_export, group_export_empty) = match group {
+                Some(group) => (
+                    group.import_policy_chain.as_slice(),
+                    group.import_policy.is_empty(),
+                    group.export_policy_chain.as_slice(),
+                    group.export_policy.is_empty(),
+                ),
+                None => (&[][..], true, &[][..], true),
+            };
+            let mut matches = BTreeSet::new();
+            effective_chain_matches(
+                changed,
+                &mut matches,
+                neighbor_import,
+                neighbor_import_empty,
+                group_import,
+                group_import_empty,
+                &config.policy.import_chain,
+            );
+            effective_chain_matches(
+                changed,
+                &mut matches,
+                neighbor_export,
+                neighbor_export_empty,
+                group_export,
+                group_export_empty,
+                &config.policy.export_chain,
+            );
+            if !matches.is_empty() {
+                dependents.insert(peer_key.clone(), matches);
+            }
+        }
+        dependents
+    }
+
+    fn affected_policy_definition_peers(
+        &self,
+        config: &Config,
+        changed: &BTreeSet<String>,
+    ) -> Vec<PeerKey> {
+        self.policy_definition_dependents(config, changed)
+            .into_keys()
             .collect()
     }
 
@@ -7751,7 +7846,7 @@ impl PeerManager {
             .await
         {
             Ok(applied) => {
-                self.publish_policy_config_event(&event, applied);
+                self.publish_policy_config_event(&event, applied.len());
                 OwnedCatalogMutationOutcome::Success
             }
             Err(failure) => failure.into_owned_outcome(),
@@ -7797,10 +7892,8 @@ impl PeerManager {
             events.push(event);
         }
         let mut next_config = self.current_config.clone();
-        for event in &events {
-            if let Err(error) = apply_config_event(&mut next_config, event) {
-                return OwnedCatalogMutationOutcome::RejectedNoEffect(catalog_config_error(error));
-            }
+        if let Err(error) = apply_config_events(&mut next_config, &events) {
+            return OwnedCatalogMutationOutcome::RejectedNoEffect(catalog_config_error(error));
         }
         if next_config == self.current_config {
             return OwnedCatalogMutationOutcome::Success;
@@ -7812,24 +7905,35 @@ impl PeerManager {
                 _ => None,
             })
             .collect();
-        let affected_counts: Vec<usize> = events
-            .iter()
-            .map(|event| match event {
-                ConfigEvent::SetPolicy { name, .. } => {
-                    let changed = BTreeSet::from([name.clone()]);
-                    self.affected_policy_definition_peers(&next_config, &changed)
-                        .len()
-                }
-                _ => 0,
-            })
-            .collect();
-        let affected = self.affected_policy_definition_peers(&next_config, &changed_names);
+        let dependents = self.policy_definition_dependents(&next_config, &changed_names);
+        let affected: Vec<PeerKey> = dependents.keys().cloned().collect();
         match self
             .refresh_policies_for_config(next_config, Some(affected))
             .await
         {
-            Ok(_) => {
-                for (event, count) in events.iter().zip(affected_counts) {
+            Ok(applied) => {
+                // Count only peers the snapshot actually installed, not every
+                // candidate whose effective chain named the definition: an
+                // unresolvable retained dynamic peer keeps its prior chains.
+                let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+                for applied_peer in &applied {
+                    let peer_key =
+                        PeerKey::new(applied_peer.address, applied_peer.interface.clone());
+                    if let Some(names) = dependents.get(&peer_key) {
+                        for name in names {
+                            if changed_names.contains(name) {
+                                *counts.entry(name.as_str()).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+                for event in &events {
+                    let count = match event {
+                        ConfigEvent::SetPolicy { name, .. } => {
+                            counts.get(name.as_str()).copied().unwrap_or(0)
+                        }
+                        _ => 0,
+                    };
                     self.publish_policy_config_event(event, count);
                 }
                 OwnedCatalogMutationOutcome::Success
@@ -7885,8 +7989,7 @@ impl PeerManager {
     /// Shared catalog-change fan-out: resolve every affected peer's
     /// chains against `next_config`, commit them through the rollback-capable
     /// resolved-policy snapshot path, then adopt `next_config` as the
-    /// manager's snapshot. Returns the number of peers whose chains
-    /// were applied.
+    /// manager's snapshot. Returns the peers whose chains were applied.
     /// ADR-0137: install the candidate's conditional advertisements before
     /// its chains, so a changed `advertise_policy` gates before any
     /// re-evaluated export can reach the wire. A failed snapshot restores the
@@ -7945,7 +8048,7 @@ impl PeerManager {
         &mut self,
         next_config: Config,
         affected_peers: Option<Vec<PeerKey>>,
-    ) -> Result<usize, PolicySnapshotFailure> {
+    ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure> {
         let peers: Vec<PeerKey> = affected_peers.map_or_else(
             || self.peers.keys().cloned().collect(),
             |peers| {
@@ -7998,7 +8101,7 @@ impl PeerManager {
         self.metrics.record_policy_generation_loaded();
         self.replace_current_config(next_config);
         self.reconcile_stale_dynamic_max_prefix_restarts();
-        Ok(applied.len())
+        Ok(applied)
     }
 
     fn resolve_catalog_targets(

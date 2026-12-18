@@ -9684,7 +9684,10 @@ default_action = "permit"
     )
 }
 
-async fn drive_sequential_definition_reload(referenced: bool) -> (u32, u32) {
+async fn drive_sequential_reload_with(
+    prior_toml: &str,
+    candidate_toml: &str,
+) -> BTreeMap<IpAddr, (u32, u32)> {
     use crate::config::AcceptedConfigSnapshot;
     use crate::reload::{
         HonorRedrive, SighupCompletion, SighupReloadOutcome, SighupReloadPlan,
@@ -9693,20 +9696,10 @@ async fn drive_sequential_definition_reload(referenced: bool) -> (u32, u32) {
 
     let dir = tempfile::tempdir().unwrap();
     let config_path = dir.path().join("config.toml");
-    let prior_toml = sequential_definition_config(referenced);
-    std::fs::write(&config_path, &prior_toml).unwrap();
+    std::fs::write(&config_path, prior_toml).unwrap();
     let prior_snapshot = AcceptedConfigSnapshot::load(&config_path, None).unwrap();
     let prior = prior_snapshot.config().clone();
-    std::fs::write(
-        &config_path,
-        prior_toml
-            .replace(
-                "md5_password = \"old-secret\"",
-                "md5_password = \"new-secret\"",
-            )
-            .replace("default_action = \"permit\"", "default_action = \"deny\""),
-    )
-    .unwrap();
+    std::fs::write(&config_path, candidate_toml).unwrap();
     let candidate = Arc::new(
         AcceptedConfigSnapshot::load_for_reload(
             &config_path,
@@ -9763,32 +9756,140 @@ async fn drive_sequential_definition_reload(referenced: bool) -> (u32, u32) {
         "sequential definition reload must complete: {:?}",
         authority.completion
     );
-    let state_queries = counters
-        .values()
-        .map(|counters| counters.state_queries.load(Ordering::SeqCst))
-        .sum();
-    let route_refreshes = counters
-        .values()
-        .map(|counters| counters.route_refreshes.load(Ordering::SeqCst))
-        .sum();
-    (state_queries, route_refreshes)
+    counters
+        .iter()
+        .map(|(addr, counters)| {
+            (
+                *addr,
+                (
+                    counters.state_queries.load(Ordering::SeqCst),
+                    counters.route_refreshes.load(Ordering::SeqCst),
+                ),
+            )
+        })
+        .collect()
+}
+
+async fn drive_sequential_definition_reload(referenced: bool) -> BTreeMap<IpAddr, (u32, u32)> {
+    let prior_toml = sequential_definition_config(referenced);
+    let candidate_toml = prior_toml
+        .replace(
+            "md5_password = \"old-secret\"",
+            "md5_password = \"new-secret\"",
+        )
+        .replace("default_action = \"permit\"", "default_action = \"deny\"");
+    drive_sequential_reload_with(&prior_toml, &candidate_toml).await
+}
+
+fn sequential_prepend_config(secret: &str, a_count: u8, b_count: u8) -> String {
+    use std::fmt::Write as _;
+
+    let mut chain = String::new();
+    for _ in 0..20 {
+        write!(chain, "\"a\", \"b\", ").unwrap();
+    }
+    chain.truncate(chain.trim_end_matches(", ").len());
+    format!(
+        r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.auth]
+md5_password = "{secret}"
+
+[[dynamic_neighbors]]
+prefix = "198.51.100.0/24"
+peer_group = "auth"
+remote_asn = 65100
+
+[policy.definitions.a]
+default_action = "permit"
+
+[[policy.definitions.a.statements]]
+action = "permit"
+prefix = "0.0.0.0/0"
+
+[policy.definitions.a.statements.set_as_path_prepend]
+asn = 65001
+count = {a_count}
+
+[policy.definitions.b]
+default_action = "permit"
+
+[[policy.definitions.b.statements]]
+action = "permit"
+prefix = "0.0.0.0/0"
+
+[policy.definitions.b.statements.set_as_path_prepend]
+asn = 65001
+count = {b_count}
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+hold_time = 90
+import_policy_chain = [{chain}]"#
+    )
+}
+
+#[tokio::test]
+async fn sequential_batched_definition_reload_validates_the_final_chain_budget() {
+    let prior_toml = sequential_prepend_config("old-secret", 1, 10);
+    let candidate_toml = sequential_prepend_config("new-secret", 10, 1);
+    let per_peer = drive_sequential_reload_with(&prior_toml, &candidate_toml).await;
+    let target: IpAddr = "10.0.0.2".parse().unwrap();
+    let &(state_queries, route_refreshes) = per_peer.get(&target).expect("target peer session");
+    assert_eq!(route_refreshes, 1);
+    assert_eq!(
+        state_queries, 2,
+        "the target peer is qualified and applied once"
+    );
 }
 
 #[tokio::test]
 async fn sequential_definition_changes_query_no_unreferenced_peers() {
-    let (state_queries, route_refreshes) = drive_sequential_definition_reload(false).await;
-    assert_eq!(
-        state_queries, 0,
-        "four unreferenced definitions must not probe eight peers"
-    );
-    assert_eq!(route_refreshes, 0);
+    let per_peer = drive_sequential_definition_reload(false).await;
+    assert_eq!(per_peer.len(), 8, "the fixture establishes eight peers");
+    for (peer, (state_queries, route_refreshes)) in per_peer {
+        assert_eq!(
+            state_queries, 0,
+            "unreferenced definitions must not probe peer {peer}"
+        );
+        assert_eq!(
+            route_refreshes, 0,
+            "unreferenced definitions must not refresh peer {peer}"
+        );
+    }
 }
 
 #[tokio::test]
 async fn sequential_definition_changes_refresh_a_referencing_peer_once() {
-    let (_state_queries, route_refreshes) = drive_sequential_definition_reload(true).await;
-    assert_eq!(
-        route_refreshes, 1,
-        "one peer referencing two changed definitions gets one refresh"
-    );
+    let per_peer = drive_sequential_definition_reload(true).await;
+    assert_eq!(per_peer.len(), 8, "the fixture establishes eight peers");
+    let target: IpAddr = "10.0.0.2".parse().unwrap();
+    for (peer, (state_queries, route_refreshes)) in per_peer {
+        if peer == target {
+            assert_eq!(
+                route_refreshes, 1,
+                "the peer referencing two changed definitions gets one refresh"
+            );
+            assert_eq!(
+                state_queries, 2,
+                "the refreshed peer is qualified and applied once"
+            );
+        } else {
+            assert_eq!(
+                route_refreshes, 0,
+                "a non-referencing peer {peer} must not be refreshed"
+            );
+            assert_eq!(
+                state_queries, 0,
+                "a non-referencing peer {peer} must not be probed"
+            );
+        }
+    }
 }

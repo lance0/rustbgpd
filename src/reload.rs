@@ -49,7 +49,8 @@ use crate::evpn_runtime_converger::{
 use crate::fib_runtime::{FibRuntimeCommand, OwnedFibReplaceOutcome};
 use crate::peer_manager::{InternalCommand, ReloadGenerationOutcome};
 use crate::policy_admin::{
-    self, CatalogKind, apply_config_event, catalog_config_error, precheck_catalog_delete,
+    self, CatalogKind, apply_config_event, apply_config_events, catalog_config_error,
+    precheck_catalog_delete,
 };
 
 #[cfg(debug_assertions)]
@@ -4157,29 +4158,36 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             )
             .await;
         }
-        for (name, event) in definition_names.iter().zip(&events) {
+        for name in &definition_names {
             let bucket = if policy_diff.definitions_added.contains(name) {
                 "policy.add"
             } else {
                 "policy.change"
             };
             progress.record_applied(bucket, name.clone());
-            if let Err(error) = apply_config_event(&mut working_config, event) {
-                return acknowledge_partial(
-                    &progress,
-                    working_config,
-                    &desired_snapshot,
-                    ReloadStepFailure {
-                        bucket,
-                        target: name.clone(),
-                        error: format!(
-                            "applied at peer manager but local snapshot rejected the event: {error}"
-                        )
-                        .into(),
-                    },
-                )
-                .await;
-            }
+        }
+        if let Err(error) = apply_config_events(&mut working_config, &events) {
+            return acknowledge_partial(
+                &progress,
+                working_config,
+                &desired_snapshot,
+                ReloadStepFailure {
+                    bucket: failure_bucket,
+                    target: definition_names.join(","),
+                    error: format!(
+                        "applied at peer manager but local snapshot rejected the batch: {error}"
+                    )
+                    .into(),
+                },
+            )
+            .await;
+        }
+        for name in &definition_names {
+            let bucket = if policy_diff.definitions_added.contains(name) {
+                "policy.add"
+            } else {
+                "policy.change"
+            };
             info!(name = %name, %bucket, "reload: policy applied");
         }
     }
