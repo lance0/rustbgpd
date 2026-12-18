@@ -1967,6 +1967,7 @@ mod owed_row_cursor;
 mod owed_vpn_cursor;
 pub(in crate::manager) mod paced_selection_release;
 mod paged_query;
+mod pcb_reload;
 mod peer_identity;
 mod peer_metric_series;
 mod per_client_best;

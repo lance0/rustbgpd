@@ -38,10 +38,19 @@ impl RibManager {
         let Some(group) = self.group_ribs.get(&source) else {
             return Some(PacedFallbackCause::UnpublishedTable);
         };
-        if group.per_client_best {
+        // The PCB retirement owner drains ranked alternatives and policy
+        // denials, but cannot take a speculative OTC diagnostic map.
+        if group.per_client_best && crate::manager::distribution::otc_role_blocks(group.local_role)
+        {
             return Some(PacedFallbackCause::IneligibleShape);
         }
-        (!group.otc_blocked.is_empty()).then_some(PacedFallbackCause::InventoryRejected)
+        // A changed control-tagged runner-up rejects the entire inventory.
+        // Don't build a cold table just to retire it and build it again on
+        // handback. Conservatively include non-control communities rather
+        // than scanning the lane for each route-server ASN.
+        (!group.otc_blocked.is_empty()
+            || (group.lanes_with_communities != 0 && group.has_rs_members()))
+        .then_some(PacedFallbackCause::InventoryRejected)
     }
 
     /// A clean transition and the shared authoritative cohort kernel can leave

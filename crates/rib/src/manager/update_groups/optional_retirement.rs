@@ -82,26 +82,24 @@ impl GroupRibOut {
 
     /// Called only when an optional preparation creates a fresh table.
     pub(in crate::manager) fn prepare_optional_retirement(&mut self) {
-        debug_assert!(
-            self.members.is_empty() && !self.per_client_best && self.otc_blocked.is_empty()
-        );
+        debug_assert!(self.members.is_empty() && self.otc_blocked.is_empty());
         if crate::manager::distribution::otc_role_blocks(self.local_role) {
+            debug_assert!(!self.per_client_best);
             self.otc_blocked = OtcBlocked::Optional(ShardedMap::default());
         }
     }
 }
 
-/// A rejected single-best inventory stops during the destination walk.
-/// Lane and denial counters are folded after that walk. Every partial permit
-/// uses the one group permit label, and every supplement is a source-flip
-/// withdrawal keyed by the source of an actual destination slot.
+/// A rejected inventory stops during the destination walk. Lane and denial
+/// counters are folded later. Each supplement (including a PCB runner-up)
+/// is keyed by the source of a destination slot.
 pub(in crate::manager) struct RejectedBatchedInventory {
     announce: Vec<Route>,
     next_hop: Vec<Option<NextHopAction>>,
     supplements: Option<AddrMap<PeerId, BatchedMemberSupplement>>,
     permit_totals: Option<FastMap<Option<PolicyLabel>, u64>>,
     permit_by_source: Option<AddrMap<PeerId, FastMap<Option<PolicyLabel>, u64>>>,
-    pending_source: Option<PeerId>,
+    pub(super) pending_source: Option<PeerId>,
 }
 
 #[expect(
@@ -139,7 +137,11 @@ impl RejectedBatchedInventory {
 
     // The retiring table supplies the keys. Avoid a hash iterator that could
     // walk arbitrary holes between live sources or cost a second route walk.
-    fn retire_source(&mut self, label: &Option<PolicyLabel>, budget: &mut usize) -> bool {
+    pub(super) fn retire_source(
+        &mut self,
+        label: &Option<PolicyLabel>,
+        budget: &mut usize,
+    ) -> bool {
         let Some(source) = self.pending_source else {
             return true;
         };
@@ -154,17 +156,14 @@ impl RejectedBatchedInventory {
             permits.remove(&source);
         }
         if let Some(supplements) = &mut self.supplements
-            && supplements.contains_key(&source)
+            && let Some(supplement) = supplements.get_mut(&source)
         {
-            if *budget == 0 {
+            if !retire_inventory_vec(&mut supplement.announce, budget) || *budget == 0 {
                 return false;
             }
+            // Withdrawal keys are Copy; only their allocation remains.
             *budget -= 1;
-            let supplement = supplements.remove(&source).expect("retiring source");
-            debug_assert_eq!(supplement.announce.capacity(), 0);
-            // The withdrawal keys are Copy, including when a large source
-            // reserve was only partly filled before the cohort refused.
-            drop(supplement);
+            supplements.remove(&source);
         }
         self.pending_source = None;
         true
@@ -241,9 +240,7 @@ impl OptionalGroupRetirement {
     ) -> Self {
         debug_assert!(group.members.is_empty());
         debug_assert!(!group.owns_evpn_routes());
-        debug_assert!(
-            !group.per_client_best || (rejected.is_none() && group.otc_blocked.is_empty())
-        );
+        debug_assert!(!group.per_client_best || group.otc_blocked.is_empty());
         Self {
             pcb: group.per_client_best.then(Box::default),
             group,
@@ -314,6 +311,11 @@ impl OptionalGroupRetirement {
         if self.group.stages_vpn() && !self.retire_vpn(budget, checkpoint) {
             return false;
         }
+        if let Some(scratch) = &mut self.rejected
+            && !scratch.retire_vectors(budget)
+        {
+            return false;
+        }
         if self.pcb.is_some() && !self.retire_control_index(budget, checkpoint) {
             return false;
         }
@@ -332,9 +334,17 @@ impl OptionalGroupRetirement {
                     return false;
                 }
             }
-            if !self.group.retire_first_pcb_page(&mut pcb.commit, budget) {
+            if !self.group.retire_first_pcb_page(
+                &mut pcb.commit,
+                budget,
+                self.rejected.as_deref_mut(),
+            ) {
                 return false;
             }
+            if !self.finish_rejected(budget) {
+                return false;
+            }
+            let pcb = self.pcb.as_mut().expect("retiring per-client best");
             debug_assert!(
                 self.group.source_counts.is_empty() && self.group.source_attrs.is_empty()
             );
@@ -353,11 +363,10 @@ impl OptionalGroupRetirement {
                 pcb.paths = Some(paths.into_iter());
             }
         }
-        if let Some(scratch) = &mut self.rejected
-            && !scratch.retire_vectors(budget)
-        {
-            return false;
-        }
+        self.retire_single_best(budget, checkpoint)
+    }
+
+    fn retire_single_best(&mut self, budget: &mut usize, checkpoint: &mut impl FnMut()) -> bool {
         loop {
             if let Some(scratch) = &mut self.rejected
                 && !scratch.retire_source(&self.group.permit_policy_label, budget)
@@ -377,12 +386,8 @@ impl OptionalGroupRetirement {
                 scratch.pending_source = source;
             }
         }
-        if let Some(scratch) = &mut self.rejected {
-            if !scratch.finish(&self.group.permit_policy_label, budget) || *budget == 0 {
-                return false;
-            }
-            *budget -= 1;
-            self.rejected = None;
+        if !self.finish_rejected(budget) {
+            return false;
         }
         debug_assert!(self.group.source_counts.is_empty() && self.group.source_attrs.is_empty());
         // The single-best stager replaces each prefix's entire denial map
@@ -413,6 +418,17 @@ impl OptionalGroupRetirement {
             return false;
         }
         self.retire_control_index(budget, checkpoint)
+    }
+
+    fn finish_rejected(&mut self, budget: &mut usize) -> bool {
+        if let Some(scratch) = &mut self.rejected {
+            if !scratch.finish(&self.group.permit_policy_label, budget) || *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            self.rejected = None;
+        }
+        true
     }
 
     fn retire_control_index(&mut self, budget: &mut usize, checkpoint: &mut impl FnMut()) -> bool {
@@ -551,6 +567,66 @@ mod tests {
             new.table.insert_with_next_hop(route, action, &mut || {});
         }
         (old, new)
+    }
+
+    #[test]
+    fn a_late_pcb_refusal_retires_each_supplement_under_the_slot_budget() {
+        let source = peer_v4(Ipv4Addr::new(192, 0, 2, 10));
+        let rows = REGISTRATION_PAGE_SIZE * 2;
+        let (mut old, mut new) = groups_with_late_action_change([source; 2], rows);
+        old.per_client_best = true;
+        new.per_client_best = true;
+        for i in 0..rows {
+            let prefix = Prefix::V4(Ipv4Prefix::new(
+                Ipv4Addr::from(u32::try_from(i).unwrap()),
+                32,
+            ));
+            new.apply_lane(
+                prefix,
+                Some(super::super::RunnerUp {
+                    route: make_route_with_path_id(prefix, 0),
+                    nh: None,
+                    local_source: None,
+                    source_attrs: None,
+                    policy_label: None,
+                    winner_source: source,
+                }),
+            );
+        }
+        let scratch = RibManager::batched_transition_inventory(
+            &old,
+            &new,
+            &[64512],
+            true,
+            |_| {},
+            &mut |_| {},
+        )
+        .err()
+        .and_then(|(_, scratch)| scratch)
+        .expect("last action-only change refuses");
+        let mut owner = OptionalGroupRetirement::with_refusal(new, Some(scratch));
+        let remaining = |owner: &OptionalGroupRetirement| {
+            owner
+                .rejected
+                .as_ref()
+                .and_then(|s| s.supplements.as_ref())
+                .and_then(|s| s.get(&source))
+                .map_or(0, |s| s.announce.len())
+        };
+        let mut before = remaining(&owner);
+        assert_eq!(before, rows);
+        for _ in 0..32 {
+            let mut budget = REGISTRATION_PAGE_SIZE;
+            let done = owner.retire_page(&mut budget);
+            let after = remaining(&owner);
+            assert!(before - after <= REGISTRATION_PAGE_SIZE - budget);
+            before = after;
+            if done {
+                assert!(owner.rejected.is_none() && owner.group.lane_counts.is_empty());
+                return;
+            }
+        }
+        panic!("rejected PCB destination did not retire");
     }
 
     #[test]
