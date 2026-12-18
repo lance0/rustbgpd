@@ -309,8 +309,14 @@ fn prefix_v6(index: usize, filler: bool) -> Prefix {
     ))
 }
 
-fn make_route(prefix: Prefix, index: usize, peers: usize, attributes: &Arc<AttrSet>) -> Route {
-    let peer = RibManager::bench_peer_address(index % peers);
+fn make_route(
+    prefix: Prefix,
+    index: usize,
+    peers: usize,
+    source_offset: usize,
+    attributes: &Arc<AttrSet>,
+) -> Route {
+    let peer = RibManager::bench_peer_address(source_offset + index % peers);
     let next_hop = match prefix {
         Prefix::V4(_) => IpAddr::V4(Ipv4Addr::new(192, 0, 2, 1)),
         Prefix::V6(_) => IpAddr::V6(Ipv6Addr::new(0x2001, 0xdb8, 0xffff, 0, 0, 0, 0, 1)),
@@ -335,7 +341,7 @@ fn make_route(prefix: Prefix, index: usize, peers: usize, attributes: &Arc<AttrS
     }
 }
 
-fn routes(v4: usize, v6: usize, peers: usize, filler: bool) -> Vec<Route> {
+fn routes(v4: usize, v6: usize, peers: usize, filler: bool, source_offset: usize) -> Vec<Route> {
     let attributes = AttrSet::new(Vec::new());
     let mut routes = Vec::with_capacity(v4.saturating_add(v6));
     for index in 0..v4 {
@@ -343,6 +349,7 @@ fn routes(v4: usize, v6: usize, peers: usize, filler: bool) -> Vec<Route> {
             prefix_v4(index, filler),
             index,
             peers,
+            source_offset,
             &attributes,
         ));
     }
@@ -351,6 +358,7 @@ fn routes(v4: usize, v6: usize, peers: usize, filler: bool) -> Vec<Route> {
             prefix_v6(index, filler),
             v4.saturating_add(index),
             peers,
+            source_offset,
             &attributes,
         ));
     }
@@ -368,17 +376,27 @@ fn expected_checksum(count: usize, ipv6: bool) -> u64 {
     })
 }
 
-fn withdraw_inventory(manager: &mut RibManager, v4: usize, v6: usize, peers: usize, filler: bool) {
+fn withdraw_inventory(
+    manager: &mut RibManager,
+    v4: usize,
+    v6: usize,
+    peers: usize,
+    filler: bool,
+    source_offset: usize,
+) {
     let mut by_peer: BTreeMap<IpAddr, Vec<(Prefix, u32)>> = BTreeMap::new();
     for index in 0..v4 {
         by_peer
-            .entry(RibManager::bench_peer_address(index % peers).addr())
+            .entry(RibManager::bench_peer_address(source_offset + index % peers).addr())
             .or_default()
             .push((prefix_v4(index, filler), 0));
     }
     for index in 0..v6 {
         by_peer
-            .entry((RibManager::bench_peer_address(v4.saturating_add(index) % peers)).addr())
+            .entry(
+                RibManager::bench_peer_address(source_offset + (v4.saturating_add(index) % peers))
+                    .addr(),
+            )
             .or_default()
             .push((prefix_v6(index, filler), 0));
     }
@@ -430,19 +448,39 @@ impl ReceiverReceipt {
 }
 
 fn run(mode: Mode, peers: usize, total_routes: usize) -> Receipt {
+    run_with_ledger_limit(mode, peers, total_routes, LEDGER_IDENTITY_LIMIT)
+}
+
+fn run_with_ledger_limit(
+    mode: Mode,
+    peers: usize,
+    total_routes: usize,
+    ledger_limit: usize,
+) -> Receipt {
     let (gated_families, sendable_families) = mode_families(mode);
     let (expected_v4, expected_v6) = expected_counts(mode, total_routes);
     let expected_v4_checksum = expected_checksum(expected_v4, false);
     let expected_v6_checksum = expected_checksum(expected_v6, true);
     let (mut manager, _update_tx, query_tx) = manager();
 
+    let source_offset = if mode.is_overflow() { peers } else { 0 };
     if mode.is_overflow() {
-        manager.bench_seed_loc_rib(routes(expected_v4, expected_v6, peers, false));
+        manager.bench_seed_loc_rib(routes(
+            expected_v4,
+            expected_v6,
+            peers,
+            false,
+            source_offset,
+        ));
         manager = manager.with_selection_deferral(selection_config(peers, &gated_families));
     } else {
         // The control is intentionally the exact gated setup with only the
         // expiry call omitted; its sentinel observes the still-frozen table.
         manager = manager.with_selection_deferral(selection_config(peers, &gated_families));
+    }
+
+    if mode.is_overflow() {
+        manager.bench_set_selection_deferral_identity_limit(ledger_limit);
     }
 
     let mut receivers = manager.bench_register_selection_deferral_route_server_peers(
@@ -454,16 +492,36 @@ fn run(mode: Mode, peers: usize, total_routes: usize) -> Receipt {
     );
 
     if mode.is_overflow() {
-        withdraw_inventory(&mut manager, expected_v4, expected_v6, peers, false);
-        let accepted_filler = LEDGER_IDENTITY_LIMIT
+        withdraw_inventory(
+            &mut manager,
+            expected_v4,
+            expected_v6,
+            peers,
+            false,
+            source_offset,
+        );
+        let accepted_filler = ledger_limit
             .checked_sub(total_routes)
-            .expect("overflow fixture total stays below the production identity limit");
+            .expect("overflow fixture total stays below the bench identity limit");
         let filler_v4 = accepted_filler / 2 + peers;
         let filler_v6 = accepted_filler - accepted_filler / 2 + peers;
-        manager.bench_seed_loc_rib(routes(filler_v4, filler_v6, peers, true));
-        withdraw_inventory(&mut manager, filler_v4, filler_v6, peers, true);
+        manager.bench_seed_loc_rib(routes(filler_v4, filler_v6, peers, true, source_offset));
+        withdraw_inventory(
+            &mut manager,
+            filler_v4,
+            filler_v6,
+            peers,
+            true,
+            source_offset,
+        );
     } else {
-        manager.bench_seed_loc_rib(routes(expected_v4, expected_v6, peers, false));
+        manager.bench_seed_loc_rib(routes(
+            expected_v4,
+            expected_v6,
+            peers,
+            false,
+            source_offset,
+        ));
         // Setup fanout belongs outside both the release timer and its control.
         for receiver in &mut receivers {
             while receiver.try_recv().is_ok() {}
@@ -737,6 +795,18 @@ fn self_test() {
 
     let control = run(Mode::Control, SELF_TEST_PEERS, SELF_TEST_ROUTES);
     validate(&control).expect("same-setup no-release control validates");
+
+    let overflow = run_with_ledger_limit(
+        Mode::Overflow,
+        SELF_TEST_PEERS,
+        SELF_TEST_ROUTES,
+        SELF_TEST_ROUTES,
+    );
+    validate(&overflow).expect("small overflow-mode self-test receipt validates");
+    assert_eq!(
+        overflow.release[OVERFLOWS_BEFORE], 2,
+        "small overflow self-test must reach the overflow path for both families"
+    );
     println!(
         "{{\"self_test\":\"pass\",\"peers\":{SELF_TEST_PEERS},\"routes\":{SELF_TEST_ROUTES},\"corruptions_rejected\":7}}"
     );
