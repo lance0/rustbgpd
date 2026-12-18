@@ -3747,7 +3747,10 @@ mod tests {
         );
         ordered(
             persister.split_once("fn replace_ack(").unwrap().1,
-            &["self.discard_staged()", "let result = self.persist();"],
+            &[
+                "self.discard_staged()",
+                "let result = self.persist(new_config);",
+            ],
         );
         ordered(
             persister
