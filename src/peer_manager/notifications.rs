@@ -1774,7 +1774,7 @@ impl PeerManager {
             // retention it waited on stands, unchanged.
         } else if self.retain_dynamic_identity(
             peer_key,
-            &managed,
+            &mut managed,
             superseded,
             end_retention,
             (registration, primary_id),

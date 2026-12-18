@@ -119,26 +119,29 @@ impl AppliedEffects {
     }
 }
 
-/// Ignore unused RPOL source tables only at generation resolution (and in the
-/// honor-knob re-drive, which must agree with it on settled peers). Keep the
-/// installed evaluation handle and counters; the candidate config still owns
-/// its complete source/catalog. Compiling mixed/TOML chains can discard source
+/// Keep the installed evaluation handle and counters; the candidate config
+/// still owns its complete source/catalog.
+pub(super) fn retain_installed_policy(
+    installed: Option<&PolicyChain>,
+    candidate: &mut Option<PolicyChain>,
+) {
+    if let (Some(installed), Some(next)) = (installed, candidate.as_ref())
+        && installed != next
+        && equivalent_rpol(installed, next)
+    {
+        *candidate = Some(installed.share());
+    }
+}
+
+/// Ignore unused RPOL source tables consistently for generation resolution,
+/// honor re-drive and retained suppliers. Compiling mixed/TOML chains can discard source
 /// distinctions. Local/loop guards and collapsed set aliases also keep their
 /// existing structural comparison.
 #[expect(
     clippy::too_many_lines,
     reason = "one exhaustive comparison over every action and guard kind; splitting it would hide a missed variant"
 )]
-pub(super) fn retain_installed_policy(
-    installed: Option<&PolicyChain>,
-    candidate: &mut Option<PolicyChain>,
-) {
-    let (Some(installed), Some(next)) = (installed, candidate.as_ref()) else {
-        return;
-    };
-    if installed == next {
-        return;
-    }
+pub(super) fn equivalent_rpol(installed: &PolicyChain, next: &PolicyChain) -> bool {
     let comparable = |chain: &PolicyChain| {
         let compiled = chain.compiled();
         chain.policies.iter().all(|named| {
@@ -235,7 +238,7 @@ pub(super) fn retain_installed_policy(
             })
         })
     };
-    if installed
+    installed
         .policies
         .iter()
         .map(|policy| &policy.name)
@@ -243,9 +246,6 @@ pub(super) fn retain_installed_policy(
         && comparable(installed)
         && comparable(next)
         && installed.compiled() == next.compiled()
-    {
-        *candidate = Some(installed.share());
-    }
 }
 
 /// Splicing deduplicates donor Arcs and keeps the first source name. Require

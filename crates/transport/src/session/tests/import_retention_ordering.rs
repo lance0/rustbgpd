@@ -344,7 +344,7 @@ fn replay_completion_and_commit_order_control_retention() {
     // the replay owed, so cancelling here would lose the drop rule.
     cell.arm_import_replay_debt(vec![unicast]);
     assert!(
-        !cell.commit_import_claim(),
+        cell.commit_import_claim().is_none(),
         "a replay claim has no retention to purge"
     );
     assert!(
@@ -374,10 +374,7 @@ fn replay_completion_and_commit_order_control_retention() {
         cell.import_purge(),
         "the end binds the retention to the enclosing commit"
     );
-    assert!(
-        cell.commit_import_claim(),
-        "the commit owes the ordered purge"
-    );
+    assert_eq!(cell.commit_import_claim(), Some(7));
     assert!(
         cell.import_retention_claim(),
         "the bound claim waits for the ordered purge"
@@ -473,7 +470,7 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
         "the newest provisional roster is live"
     );
     cell.arm_import_replay_debt([unicast, v6]);
-    assert!(!cell.commit_import_claim());
+    assert!(cell.commit_import_claim().is_none());
     assert!(cell.import_retention_claim_committed());
     assert_eq!(cell.import_refresh_owed(), Some(vec![unicast, v6]));
 
@@ -494,6 +491,11 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
     );
     assert!(!successor.restore_requires_purge());
     assert_eq!(successor.get().unwrap().session_id, 7);
+    assert_eq!(
+        successor.commit_import_claim(),
+        None,
+        "restore cancelled the change"
+    );
 
     predecessor.set(None);
     predecessor.arm_import_replay_debt([unicast]);
@@ -501,6 +503,7 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
     predecessor.bind_import_purge();
     successor.inherit(&predecessor);
     assert!(successor.restore_requires_purge());
+    assert_eq!(successor.commit_import_claim(), Some(7));
 }
 
 /// A failed purge must not acknowledge the restore or forget its owner.
@@ -914,7 +917,10 @@ async fn a_drop_after_refresh_admission_binds_the_purge_to_the_commit() {
 
     // The commit point ends what its install created.
     assert!(
-        session.gr_retained_connection.commit_import_claim(),
+        session
+            .gr_retained_connection
+            .commit_import_claim()
+            .is_some(),
         "the commit purges the provisional retention"
     );
     let (reply, reply_rx) = oneshot::channel();
@@ -950,7 +956,10 @@ async fn a_committed_edit_with_an_admitted_refresh_withdraws_on_a_drop() {
         .send_route_refresh(Afi::Ipv4, Safi::Unicast)
         .unwrap();
     assert!(
-        !session.gr_retained_connection.commit_import_claim(),
+        session
+            .gr_retained_connection
+            .commit_import_claim()
+            .is_none(),
         "no retention exists yet to end"
     );
     assert!(replay_owed(&session), "the commit point proves no replay");
@@ -980,7 +989,7 @@ async fn a_completed_post_install_window_still_retains_on_a_drop() {
     session
         .send_route_refresh(Afi::Ipv4, Safi::Unicast)
         .unwrap();
-    session.gr_retained_connection.commit_import_claim();
+    let _ = session.gr_retained_connection.commit_import_claim();
     receive_marker(&mut session, RouteRefreshSubtype::BoRR).await;
     receive(&mut session, first());
     session.process_read_buffer().await;
@@ -1045,7 +1054,10 @@ async fn a_restore_keeps_an_older_committed_installs_debt() {
     let (mut session, _server, _rib_rx) = established_for_replay_debt(true).await;
     install_change(&mut session, Some(deny_chain())).await;
     assert!(
-        !session.gr_retained_connection.commit_import_claim(),
+        session
+            .gr_retained_connection
+            .commit_import_claim()
+            .is_none(),
         "the first edit's transaction commits with its replay still owed"
     );
     install_change(&mut session, Some(accept_chain())).await;
@@ -1093,7 +1105,10 @@ async fn a_withheld_replay_drop_releases_the_captured_rollback_read() {
     // Edit 1 is acknowledged and committed; its replay is still owed.
     install_change(&mut session, Some(deny_chain())).await;
     assert!(
-        !session.gr_retained_connection.commit_import_claim(),
+        session
+            .gr_retained_connection
+            .commit_import_claim()
+            .is_none(),
         "no retention exists yet to end"
     );
     assert!(

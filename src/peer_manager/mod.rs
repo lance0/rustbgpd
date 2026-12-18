@@ -1434,7 +1434,10 @@ impl PeerManager {
         config: Config,
         deletions: Vec<crate::policy_admin::CatalogDeletion>,
     ) {
-        self.replace_current_config(config);
+        let previous = self.replace_current_config(config);
+        // A range-only edit has no Apply step. Include primaries whose
+        // end is published but whose idle notice is still queued.
+        self.claim_retained_dynamic_imports(&previous, true, &[]);
         for deletion in deletions {
             self.publish_policy_config_event(
                 &deletion.kind.delete_event(deletion.name),
@@ -3879,7 +3882,6 @@ impl PeerManager {
                             self.discard_pending_import_retention();
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
-                            self.begin_import_retention_scope();
                             self.adopt_sighup_catalog(*config, deletions);
                             self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
                         // #338: rebuild the live dynamic-neighbor accept-matcher so
@@ -3903,9 +3905,9 @@ impl PeerManager {
                         // (the daemon re-accepted the artifacts). A rejected
                         // reload aborts before this command is ever sent.
                         self.metrics.record_policy_generation_loaded();
-                            let result = boxed(|| self.end_import_retention_scope(true)).await;
+                            let result = boxed(|| self.settle_snapshot_imports()).await;
                             if let Some(ack) = ack {
-                                let _ = ack.send(result.map_err(|failure| failure.message));
+                                let _ = ack.send(result);
                             }
                         }
                         Some(InternalCommand::PlanAcceptedTransactionConfig {

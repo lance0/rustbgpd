@@ -2428,6 +2428,11 @@ impl PeerManager {
             return;
         }
         self.pending_import_retention.remove(peer_key);
+        if self.collect_dynamic_import_claim(peer_key) {
+            // The dynamic batch needs the RIB's reply, not just admission
+            // to the session FIFO. It shares the fan-out's RIB deadline.
+            return;
+        }
         let Err(error) = self.settle_import_retention_claim(peer_key).await else {
             return;
         };
@@ -2459,27 +2464,9 @@ impl PeerManager {
     pub(super) async fn commit_import_retention(&mut self) -> Result<(), PolicySnapshotFailure> {
         let mut claims = std::mem::take(&mut self.pending_import_retention);
         claims.extend(self.outstanding_import_retention.iter().cloned());
-        // Decide under the session's replay lock. If commit wins, the
-        // connection itself withholds GR on a later drop. If the drop won,
-        // BackToIdle need not have reached us: order the selective end
-        // through the actor that still owns the registration.
-        claims.retain(|key| {
-            let Some(managed) = self.peers.get(key).filter(|m| m.is_dynamic) else {
-                return true;
-            };
-            if managed.handle().commit_import_retention_claim() {
-                let Some(peer) = managed.transport_config.rib_peer.get() else {
-                    return true;
-                };
-                self.retention
-                    .pending_imports
-                    .insert(key.clone(), (peer, managed.session_id()));
-            }
-            self.outstanding_import_retention.remove(key);
-            false
-        });
+        claims.retain(|key| !self.collect_dynamic_import_claim(key));
         let mut failures = Vec::new();
-        self.settle_dynamic_imports(&mut LazyRibBudget::default(), &mut failures)
+        self.retry_dynamic_imports(&mut LazyRibBudget::default(), &mut failures)
             .await;
         let mut unconfirmed: Vec<_> = failures
             .into_iter()
@@ -2505,6 +2492,55 @@ impl PeerManager {
             RuntimeConfigPolicyFailureCode::SessionApplyRejected,
             format!("policy committed but retained-route purges were not admitted: {message}"),
         ))
+    }
+
+    /// Decide under the session's replay lock. If commit wins, the session
+    /// withholds GR on a later drop. Otherwise the bound supplier may be
+    /// this actor (idle notice still queued) or its retired predecessor.
+    fn collect_dynamic_import_claim(&mut self, key: &PeerKey) -> bool {
+        let Some(managed) = self.peers.get(key).filter(|m| m.is_dynamic) else {
+            return false;
+        };
+        if let Some(through) = managed.handle().commit_import_retention_claim() {
+            let peer = managed
+                .transport_config
+                .rib_peer
+                .get()
+                .expect("a retained dynamic connection has a resolved RIB identity");
+            self.retention
+                .pending_imports
+                .insert(key.clone(), (peer, through));
+        }
+        self.outstanding_import_retention.remove(key);
+        true
+    }
+
+    /// Snapshot adoption owns only the range edits it just published.
+    /// An earlier partial honor step has its own receipt and re-drive;
+    /// retrying it here would turn a known partial into a restart.
+    pub(super) async fn settle_snapshot_imports(&mut self) -> Result<(), String> {
+        let mut failures = Vec::new();
+        self.settle_dynamic_imports(&mut LazyRibBudget::default(), &mut failures)
+            .await;
+        if failures.is_empty() {
+            return Ok(());
+        }
+        Err(failures
+            .into_iter()
+            .map(|(peer, reason)| format!("{peer}: {reason}"))
+            .collect::<Vec<_>>()
+            .join("; "))
+    }
+
+    async fn retry_dynamic_imports(
+        &mut self,
+        budget: &mut LazyRibBudget,
+        failures: &mut Vec<(PeerKey, String)>,
+    ) -> usize {
+        let mut claims = std::mem::take(&mut self.retention.outstanding_imports);
+        claims.append(&mut self.retention.pending_imports);
+        self.retention.pending_imports = claims;
+        self.settle_dynamic_imports(budget, failures).await
     }
 
     /// Also report whether the live external honor fan-out already
@@ -2553,8 +2589,7 @@ impl PeerManager {
         use rustbgpd_rib::RetainedEnd;
 
         self.claim_ended_staged_imports();
-        let mut claims = std::mem::take(&mut self.retention.outstanding_imports);
-        claims.append(&mut self.retention.pending_imports);
+        let claims = std::mem::take(&mut self.retention.pending_imports);
         if claims.is_empty() {
             return 0;
         }
@@ -2572,14 +2607,24 @@ impl PeerManager {
                 let end = async {
                     let (reply, answer) = oneshot::channel();
                     match owner {
-                        DynamicImportOwner::Session(commands) => commands
-                            .send(rustbgpd_transport::PeerCommand::EndRetainedThrough {
+                        DynamicImportOwner::Session(commands) => {
+                            // timeout_at polls ready work before its timer.
+                            // A slot can also free while this batch is suspended.
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(walk_budget_spent());
+                            }
+                            let slot = commands.reserve().await.map_err(|_| {
+                                "retention owner exited before withdrawal".to_owned()
+                            })?;
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(walk_budget_spent());
+                            }
+                            slot.send(rustbgpd_transport::PeerCommand::EndRetainedThrough {
                                 peer,
                                 through,
                                 reply,
-                            })
-                            .await
-                            .map_err(|_| "retention owner exited before withdrawal".to_owned())?,
+                            });
+                        }
                         DynamicImportOwner::Retired(registration) => {
                             registration.delivered().await;
                             admit_rib_command_before(
@@ -2679,7 +2724,7 @@ impl PeerManager {
         let Some(managed) = self.peers.get(peer_key) else {
             return Ok(());
         };
-        if !managed.handle().commit_import_retention_claim() {
+        if managed.handle().commit_import_retention_claim().is_none() {
             return Ok(());
         }
         let commands = managed.handle().commands_sender();
@@ -8574,22 +8619,24 @@ impl PeerManager {
         if !redrive {
             let previous = self.replace_current_config(next);
             if self.import_retention_scope.is_none() {
-                self.claim_retained_dynamic_imports(&previous, false, &[]);
+                // Wildcard accepts that learned our ASN skip the live
+                // eBGP walk but may have ended with an external honor tail.
+                self.claim_retained_dynamic_imports(&previous, true, &[]);
             }
             self.reconcile_stale_dynamic_max_prefix_restarts();
         }
         if self.import_retention_scope.is_some() || self.config_snapshot_staged {
             return 0;
         }
-        self.settle_dynamic_imports(budget, failures).await
+        self.retry_dynamic_imports(budget, failures).await
     }
 
     /// This fan-out and [`Self::set_honor_blackhole`] open no
     /// import-retention scope and do not check the RIB's queue for room
     /// first. Each neighbor is its own best-effort edit, every RIB wait
     /// shares the fan-out's one budget, and a neighbor that runs out of it is
-    /// reported in the partial result. An unconfirmed selective withdrawal
-    /// after commit fences the reload, unlike a refused live install.
+    /// reported in the partial result. The next unchanged SIGHUP retries
+    /// unconfirmed withdrawals. Losing the manager's own reply still fences.
     #[expect(clippy::too_many_lines, reason = "preserve fan-out order")]
     pub(super) async fn set_honor_graceful_shutdown(
         &mut self,
@@ -8772,7 +8819,6 @@ impl PeerManager {
         } else {
             Err(HonorKnobPartial {
                 targeted,
-                unconfirmed_retention: !self.retention.outstanding_imports.is_empty(),
                 failed: failures,
             })
         }
@@ -8938,7 +8984,6 @@ impl PeerManager {
         } else {
             Err(HonorKnobPartial {
                 targeted,
-                unconfirmed_retention: !self.retention.outstanding_imports.is_empty(),
                 failed: failures,
             })
         }

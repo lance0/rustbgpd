@@ -5296,20 +5296,12 @@ async fn settle_honor_step(
             progress.record_applied(bucket, "[global]");
             Ok(working_config)
         }
-        ReloadDispatch::Replied(Err(partial)) if partial.unconfirmed_retention => {
-            Err(Box::new(fenced_reload_failure(
-                progress,
-                bucket,
-                ReloadStepError::Rejected(partial.to_string()),
-                RuntimeConfigFenceReason::KnownDivergence,
-            )))
-        }
         ReloadDispatch::Replied(Err(partial)) => {
             warn!(
                 bucket,
                 error = %partial,
-                "reload: [global] honor knob installed, but some EBGP peers kept their prior \
-                 chains; the next SIGHUP retargets them"
+                "reload: [global] honor knob installed, but some peer updates or retained-route \
+                 withdrawals are unconfirmed; the next SIGHUP retargets them"
             );
             progress.record_applied(bucket, "[global]");
             for (peer, reason) in partial.failed {
@@ -8591,7 +8583,6 @@ hold_time = 90
             ];
             let partial = HonorKnobPartial {
                 targeted: 3,
-                unconfirmed_retention: false,
                 failed: failed
                     .iter()
                     .map(|peer| (peer.clone(), "hot-apply: session timed out".to_string()))
@@ -8704,7 +8695,6 @@ hold_time = 90
             reply
                 .send(Err(HonorKnobPartial {
                     targeted: 1,
-                    unconfirmed_retention: false,
                     failed: vec![(
                         rustbgpd_api::peer_types::PeerKey::new("10.0.0.2".parse().unwrap(), None),
                         "route refresh owed".to_string(),
@@ -8832,7 +8822,6 @@ hold_time = 90
                     let result = if left_behind {
                         Err(HonorKnobPartial {
                             targeted: 1,
-                            unconfirmed_retention: false,
                             failed: vec![(
                                 rustbgpd_api::peer_types::PeerKey::new(
                                     "10.0.0.2".parse().unwrap(),

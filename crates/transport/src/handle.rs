@@ -2015,33 +2015,32 @@ impl RetainedConnectionState {
         }
     }
 
-    /// The outer commit's decision for one peer: report whether a retention
-    /// is already bound and owes the ordered purge, and keep any live replay
+    /// Return the bound supplier under the same lock that commits a live replay
     /// claim. A provisional roster becomes the committed obligation; the
     /// manager may have armed `pending_refresh` when it could not deliver
     /// the refresh, so the peer can still owe the replay. Cancelling here
     /// was the race that let a later drop retain rows the installed chain
     /// denies.
-    pub(crate) fn commit_import_claim(&self) -> bool {
+    pub(crate) fn commit_import_claim(&self) -> Option<u64> {
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        let (purge, clear) = match &mut current.claim {
+        match &mut current.claim {
             ImportClaim::Bound { predates_change } => {
                 // A failed purge after commit remains due, even on a later restore.
                 *predates_change = false;
-                (true, false)
+                // A promoted actor can still hold its predecessor's retention.
+                current.retained.map(|retained| retained.session_id)
             }
             ImportClaim::Replay(claim) => {
                 if let Some(provisional) = claim.provisional.take() {
                     claim.committed = provisional;
                 }
-                (false, claim.committed.is_empty())
+                if claim.committed.is_empty() {
+                    current.claim = ImportClaim::None;
+                }
+                None
             }
-            ImportClaim::None => (false, false),
-        };
-        if clear {
-            current.claim = ImportClaim::None;
+            ImportClaim::None => None,
         }
-        purge
     }
 
     #[cfg(test)]
@@ -3141,12 +3140,11 @@ impl PeerHandle {
     /// The outer commit point's decision for one peer. A live awaiting claim
     /// is kept and marked committed, never cancelled: the manager may have
     /// armed `pending_refresh` when it could not deliver the refresh, and
-    /// the connection can still drop with the replay owed. The return value
-    /// is true only when a retention is already bound and the ordered purge
-    /// is due.
+    /// the connection can still drop with the replay owed. Only a bound
+    /// retention returns its supplier's session ID for an ordered purge.
     #[doc(hidden)]
     #[must_use]
-    pub fn commit_import_retention_claim(&self) -> bool {
+    pub fn commit_import_retention_claim(&self) -> Option<u64> {
         self.gr_retained_connection.commit_import_claim()
     }
 

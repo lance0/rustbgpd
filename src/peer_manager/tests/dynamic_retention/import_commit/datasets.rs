@@ -10,6 +10,7 @@ enum Case {
     Reconnect,
     Rollback,
     LostReply,
+    QueuedIdle,
 }
 
 #[tokio::test]
@@ -36,6 +37,43 @@ async fn rolled_back_dataset_generation_preserves_routes_and_deadlines() {
 #[tokio::test]
 async fn committed_dataset_without_withdrawal_confirmation_is_ambiguous() {
     generation(Case::LostReply).await;
+}
+
+#[tokio::test]
+async fn queued_idle_dataset_refusal_changes_nothing_and_retries_after_retirement() {
+    let dir = tempfile::tempdir().unwrap();
+    let (mut mgr, real, rib) = manager_with_rib();
+    let (peer, candidate, datasets) = prepare(Case::QueuedIdle, dir.path(), &mut mgr).await;
+    let before = retention(&real, peer).await;
+    let live = Arc::clone(
+        mgr.current_config
+            .policy
+            .dataset_bindings
+            .get("members")
+            .unwrap(),
+    );
+    let old = live.pin();
+    let outcome = Box::pin(mgr.apply_reload_generation(candidate, vec![], datasets)).await;
+    assert!(
+        matches!(&outcome, ReloadGenerationOutcome::RejectedNoEffect(reason)
+        if reason.contains("retains 1 stale routes")),
+        "{outcome:?}"
+    );
+    assert_eq!(live.pin().generation, old.generation);
+    let after = retention(&real, peer).await;
+    assert_eq!(after.stale_routes, 1);
+    assert_eq!(after.next_deadline, before.next_deadline);
+    wait_until_member_leaves(&mut mgr).await;
+    let path = dir.path().join("rustbgpd.toml");
+    let (candidate, datasets) = staged(&mgr.current_config, path.to_str().unwrap());
+    let outcome = Box::pin(mgr.apply_reload_generation(candidate, vec![], datasets)).await;
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert_ne!(live.pin().data, old.data);
+    assert_eq!(loc_rib_count(&real).await, 0);
+    rib.abort();
 }
 
 async fn prepare(
@@ -67,7 +105,18 @@ async fn prepare(
     let path = path.to_str().unwrap();
     mgr.replace_current_config(Config::load_with_diagnostics(path).unwrap());
     mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
-    let peer = keep(mgr, MEMBER, 1).await;
+    let peer = if case == Case::QueuedIdle {
+        let mut client = accept(mgr).await;
+        establish_restarting(mgr, &mut client).await;
+        let peer = mgr.rib_peer_of(&key(MEMBER));
+        announce_burst(&mut client, 1, 1).await;
+        until_retention(&mgr.rib_tx, peer, |n, _| n == 1).await;
+        drop(client);
+        until_retention(&mgr.rib_tx, peer, |_, r| r.stale_routes == 1).await;
+        peer
+    } else {
+        keep(mgr, MEMBER, 1).await
+    };
     if case == Case::Rollback {
         let addr = "192.0.2.8".parse().unwrap();
         mgr.add_peer(make_config(addr, 65008), false).await.unwrap();
@@ -81,13 +130,17 @@ async fn prepare(
     if case != Case::Unchanged {
         std::fs::write(data, "64500\n").unwrap();
     }
-    let prior = &mgr.current_config;
+    let (candidate, datasets) = staged(&mgr.current_config, path);
+    assert_eq!(datasets.changed_names().is_empty(), case == Case::Unchanged);
+    (peer, candidate, datasets)
+}
+
+fn staged(prior: &Config, path: &str) -> (Config, PreparedDatasetGeneration) {
     let bindings = &prior.policy.dataset_bindings;
     let mut candidate = Config::load_with_diagnostics_and_staged_datasets(path, bindings).unwrap();
     let staged = candidate.prepare_staged_datasets(bindings);
     let datasets = staged.prepare_generation(prior, &candidate).unwrap();
-    assert_eq!(datasets.changed_names().is_empty(), case == Case::Unchanged);
-    (peer, candidate, datasets)
+    (candidate, datasets)
 }
 
 async fn generation(case: Case) {

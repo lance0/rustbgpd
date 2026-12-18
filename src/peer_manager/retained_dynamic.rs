@@ -20,6 +20,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rustbgpd_api::peer_types::PeerKey;
+use rustbgpd_policy::PolicyChain;
 use rustbgpd_rib::{PeerId, PeerRetention, RibUpdate};
 use rustbgpd_transport::handle::RibRegistrationState;
 use rustbgpd_transport::{NeighborCounters, RibPeerSlot, SessionEndRetention};
@@ -46,6 +47,8 @@ pub(super) struct RetainedDynamicPeer {
     /// The last session of the neighbor that registered with the RIB, which
     /// its reconnect names as superseded when it registers in turn.
     pub(super) last_session: Option<u64>,
+    /// The supplier can outlive a change to the range for future accepts.
+    import_policy: Option<PolicyChain>,
     /// The retired primary's RIB registration and session id. The reconnect
     /// inherits it, so its `PeerUp` also waits for anything that session
     /// still delivers to the RIB after its task ended, such as its
@@ -149,7 +152,7 @@ impl PeerManager {
     pub(super) fn retain_dynamic_identity(
         &mut self,
         peer: &PeerKey,
-        managed: &ManagedPeerState,
+        managed: &mut ManagedPeerState,
         last_session: Option<u64>,
         end: SessionEndRetention,
         retired: (RibRegistrationState, u64),
@@ -164,6 +167,7 @@ impl PeerManager {
             managed.transport_config.neighbor_counters.clone(),
             managed.remote_asn,
             managed.transport_config.peer.hold_time,
+            managed.import_policy.take(),
             last_session,
             end,
             retired,
@@ -198,6 +202,13 @@ impl PeerManager {
         let counters = managed.transport_config.neighbor_counters.clone();
         let remote_asn = managed.remote_asn;
         let hold_time = managed.transport_config.peer.hold_time;
+        // Promotion reuses the primary's installed chain. The new actor
+        // still needs it; unlike an idle retirement we cannot move it out.
+        let import_policy = if end.theirs {
+            managed.import_policy.clone()
+        } else {
+            None
+        };
         // The retired primary had reached Established, so any older dormant
         // retention from a previous reconnect cycle is superseded by its end.
         self.remove_retained_dynamic(peer);
@@ -212,6 +223,7 @@ impl PeerManager {
             counters,
             remote_asn,
             hold_time,
+            import_policy,
             last_session,
             end,
             (registration.clone(), old_session_id),
@@ -231,6 +243,7 @@ impl PeerManager {
         counters: NeighborCounters,
         remote_asn: u32,
         hold_time: u16,
+        import_policy: Option<PolicyChain>,
         last_session: Option<u64>,
         end: SessionEndRetention,
         retired: (RibRegistrationState, u64),
@@ -259,6 +272,7 @@ impl PeerManager {
         let mut retained = RetainedDynamicPeer {
             slot,
             last_session,
+            import_policy: if end.theirs { import_policy } else { None },
             retired,
             counters,
             accepted,
@@ -520,7 +534,7 @@ impl PeerManager {
     pub(super) fn claim_retained_dynamic_imports(
         &mut self,
         previous: &crate::config::Config,
-        staging: bool,
+        include_primaries: bool,
         changed_datasets: &[String],
     ) {
         // Validation rejects duplicate effective prefixes in a snapshot.
@@ -536,14 +550,15 @@ impl PeerManager {
                 })
                 .collect()
         }
-        if self.retained_dynamic.is_empty() && (!staging || self.dynamic_peer_count == 0) {
+        if self.retained_dynamic.is_empty() && (!include_primaries || self.dynamic_peer_count == 0)
+        {
             return;
         }
         let current = &self.current_config;
         let old_ranges = ranges(previous);
         let new_ranges = ranges(current);
         let mut by_group = HashMap::new();
-        let mut changed = |range: &AcceptedDynamicRange| {
+        let mut changed = |range: &AcceptedDynamicRange, installed: Option<&PolicyChain>| {
             let key = (range.addr, range.prefix_len);
             let (Some(old_range), Some(new_range)) = (old_ranges.get(&key), new_ranges.get(&key))
             else {
@@ -555,41 +570,59 @@ impl PeerManager {
             }
             let name = new_range.peer_group.as_str();
             let (old_asn, new_asn) = (old_range.remote_asn, new_range.remote_asn);
-            *by_group.entry((name, old_asn, new_asn)).or_insert_with(|| {
-                let (Ok(old), Ok(mut new)) = (
-                    previous.retained_dynamic_import(range.addr, old_asn, name),
-                    current.retained_dynamic_import(range.addr, new_asn, name),
-                ) else {
-                    // A sequential rename can temporarily break the winning reference.
-                    return true;
-                };
-                // Dataset slots compare by name and kind, not the contents
-                // published into the shared handle by this generation.
-                super::generation::retain_installed_policy(old.as_ref(), &mut new);
-                old != new
-                    || old.as_ref().is_some_and(|chain| {
-                        changed_datasets
-                            .iter()
-                            .any(|name| chain.references_dataset(name))
-                    })
-            })
+            let Some((edited, next)) =
+                by_group.entry((name, old_asn, new_asn)).or_insert_with(|| {
+                    let old = previous
+                        .retained_dynamic_import(range.addr, old_asn, name)
+                        .ok()?;
+                    let mut new = current
+                        .retained_dynamic_import(range.addr, new_asn, name)
+                        .ok()?;
+                    super::generation::retain_installed_policy(old.as_ref(), &mut new);
+                    Some((old != new, new))
+                })
+            else {
+                // A sequential rename can temporarily break the winning reference.
+                return true;
+            };
+            // Dataset slots compare by name and kind, not by contents.
+            if !changed_datasets.is_empty()
+                && installed.is_some_and(|chain| {
+                    changed_datasets
+                        .iter()
+                        .any(|name| chain.references_dataset(name))
+                })
+            {
+                return true;
+            }
+            // A range edit only changes future accepts. Do not end a
+            // supplier for an unrelated publication or a return to the
+            // import it actually ran.
+            *edited
+                && match (installed, next.as_ref()) {
+                    (Some(old), Some(new)) => {
+                        !old.same_policies(new) && !super::generation::equivalent_rpol(old, new)
+                    }
+                    (None, None) => false,
+                    _ => true,
+                }
         };
         for (peer, retained) in &self.retained_dynamic {
             if retained.theirs
                 && let (Some(handle), Some(through)) = (retained.slot.get(), retained.last_session)
-                && changed(&retained.accepted)
+                && changed(&retained.accepted, retained.import_policy.as_ref())
             {
                 self.retention
                     .pending_imports
                     .insert(peer.clone(), (handle, through));
             }
         }
-        if staging {
+        if include_primaries {
             for managed in self.peers.values() {
                 if managed
                     .accepted_dynamic_range
                     .as_ref()
-                    .is_some_and(&mut changed)
+                    .is_some_and(|range| changed(range, managed.import_policy.as_ref()))
                 {
                     self.retention
                         .claim_on_retirement
