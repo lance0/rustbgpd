@@ -376,10 +376,24 @@ thread_local! {
         std::cell::RefCell::new(None);
 }
 
+/// One configured policy root as resolved when the daemon first accepted that
+/// configured path.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AcceptedSourceRoot {
+    canonical: PathBuf,
+    is_dir: bool,
+}
+
 /// What an API candidate below `operator_only` may name, taken from the
 /// running config by [`Config::candidate_source_limits`].
 #[derive(Debug, Clone, Default)]
 pub(crate) struct CandidateSourceLimits {
+    /// Configured (absolutized) root paths mapped to the canonical path and
+    /// directory/file kind resolved when that configured path was accepted
+    /// (`None` if it could not be resolved then). Across SIGHUP reloads, an
+    /// unchanged configured path keeps its accepted resolution rather than
+    /// following a symlink swapped in between.
+    configured_roots: BTreeMap<PathBuf, Option<AcceptedSourceRoot>>,
     /// Canonical directories every `.rpol`, policy-root and dataset path
     /// must resolve under, resolved once when the config was accepted.
     roots: Vec<PathBuf>,
@@ -437,6 +451,7 @@ impl CandidateSourceLimits {
     /// file the accepted config protected can still be the live one after
     /// its symlink was rotated.
     fn inherit(&mut self, accepted: &Self) {
+        self.configured_roots.clone_from(&accepted.configured_roots);
         self.roots.clone_from(&accepted.roots);
         self.root_files.clone_from(&accepted.root_files);
         for file in &accepted.protected_files {
@@ -1298,9 +1313,31 @@ impl Config {
     /// after the operator accepted the config. Whether each root is a
     /// directory is recorded here too, for the same reason.
     pub(crate) fn candidate_source_limits(&self) -> CandidateSourceLimits {
+        self.candidate_source_limits_with_prior(None)
+    }
+
+    /// Build candidate-source confinement limits for this config. When `prior`
+    /// is supplied (a SIGHUP reload over an accepted snapshot), any configured
+    /// root path that also appeared in `prior` keeps its previously resolved
+    /// canonical target and file/directory kind rather than following a
+    /// symlink or replacement swapped in between; a root whose configured path
+    /// is new or changed in the config text resolves fresh and is adopted.
+    pub(crate) fn candidate_source_limits_with_prior(
+        &self,
+        prior: Option<&CandidateSourceLimits>,
+    ) -> CandidateSourceLimits {
         let parent = |path: &str| std::path::Path::new(path).parent().map(PathBuf::from);
         let canonical = |path: PathBuf| path.canonicalize().ok();
-        let (roots, root_files): (Vec<PathBuf>, Vec<PathBuf>) = self
+        let resolve_root = |path: &std::path::Path| {
+            path.canonicalize()
+                .ok()
+                .map(|canonical| AcceptedSourceRoot {
+                    is_dir: canonical.is_dir(),
+                    canonical,
+                })
+        };
+        let mut configured_roots: BTreeMap<PathBuf, Option<AcceptedSourceRoot>> = BTreeMap::new();
+        for raw in self
             .policy
             .rpol_roots
             .iter()
@@ -1317,9 +1354,40 @@ impl Config {
                     .values()
                     .filter_map(|dataset| parent(&dataset.path)),
             )
-            .filter_map(canonical)
-            .partition(|root| root.is_dir());
+        {
+            if configured_roots.contains_key(&raw) {
+                continue;
+            }
+            let current = resolve_root(&raw);
+            let accepted = if let Some(prior_entry) =
+                prior.and_then(|limits| limits.configured_roots.get(&raw))
+            {
+                if current.as_ref() != prior_entry.as_ref() {
+                    tracing::warn!(
+                        configured_root = %raw.display(),
+                        "reload: configured policy root changed on disk without a config change; keeping the previously accepted confinement root"
+                    );
+                }
+                prior_entry.clone()
+            } else {
+                current
+            };
+            configured_roots.insert(raw, accepted);
+        }
+        let mut roots = Vec::new();
+        let mut root_files = Vec::new();
+        for entry in configured_roots.values().flatten() {
+            let bucket = if entry.is_dir {
+                &mut roots
+            } else {
+                &mut root_files
+            };
+            if !bucket.contains(&entry.canonical) {
+                bucket.push(entry.canonical.clone());
+            }
+        }
         CandidateSourceLimits {
+            configured_roots,
             roots,
             root_files,
             config_file: self.file_path.clone(),

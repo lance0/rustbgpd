@@ -3194,10 +3194,13 @@ Withdrawals in the same UPDATE are always processed. A rejecting UPDATE
 logs at `warn` with the peer, the rejected prefixes, the offending next-hop
 tuple, and a stable `reason` token (`foreign_next_hop`,
 `unverified_link_local_companion`, or `unscoped_link_local`). Each reason
-logs only its 1st, 2nd, 4th, 8th, ... rejecting UPDATE per connection, and
-the line's `warning_updates` field gives that count; a reconnect starts the
-schedule again. `rbgp rib received <peer> --rejected` lists the retained
-rejected prefixes, including those from unlogged UPDATEs.
+ logs only its 1st, 2nd, 4th, 8th, ... rejecting UPDATE per connection, and
+ the line's `warning_updates` field gives that count; a reconnect starts the
+ schedule again. `rbgp rib received <peer> --rejected` lists the retained
+ rejected prefixes, including those from unlogged UPDATEs. Every rejected
+ announcement also increments `bgp_next_hop_ownership_blocked_total{peer,reason}`
+ without WARN gating; see
+ [key metrics](operations.md#key-metrics-to-watch).
 
 `next_hop_ownership` requires `route_server_client = true` and inherits from
 the peer-group. Unset means no ownership enforcement (RFC 7947 transparency
@@ -3866,7 +3869,11 @@ third of the total. Records are counted as each transfer is received:
   becomes a full revalidation.
 
 Each refusal is logged as `RTR session ended` with an `RPKI record limit`
-error. The cache shows as disconnected in `bgp_rpki_cache_connected` and in
+error and counted in
+[`bgp_rpki_rtr_record_limit_refusals_total{cache,limit}`](#monitoring)
+(`limit="per_cache"` for `max_records_per_cache`, `limit="total"` for
+`max_records_total`). `rbgp doctor` flags the cache and names the limit. The
+cache shows as disconnected in `bgp_rpki_cache_connected` and in
 `rbgp rpki caches` between attempts.
 
 ```toml
@@ -3999,6 +4006,7 @@ Prometheus metrics exposed at the configured metrics endpoint:
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Retained validated End-of-Data readiness per cache; includes empty tables and remains ready through reconnect until flush or expiry |
 | `bgp_rpki_cache_connected{cache}` | Whether an RTR session to the cache is established; `0` whenever it is down, including while an ordinary disconnect's retained contribution is still in use |
 | `bgp_rpki_rtr_client_restarts_total{cache}` | Times the cache's RTR client panicked and restarted its session; the restart is handled as an ordinary session loss |
+| `bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` | Times the cache's RTR session was refused for exceeding `max_records_per_cache` (`limit="per_cache"`) or `max_records_total` (`limit="total"`); the last accepted data is retained and the next connection asks for a full table. `0` from startup for each configured cache and limit |
 | `bgp_rpki_task_restarts_total{task}` | Panics the VRP manager (`vrp_manager`) or a validation-table forwarder (`vrp_forwarder`, `aspa_forwarder`) recovered from in place |
 | `bgp_rpki_cache_resync_pending{cache}` | `1` while the VRP manager waits for a full table from the cache after a recovered panic, `0` otherwise. Until its expire, validation uses the cache's last applied data; after it the cache contributes nothing |
 | `bgp_rpki_cache_end_of_data_age_seconds{cache}` | Seconds since the cache's last accepted End of Data; present only while a contribution is retained, removed on flush or expiry |
@@ -5162,7 +5170,7 @@ BMP messages sent to collectors:
 | **Peer Up** (Type 3) | BGP session reaches Established (includes raw OPEN PDUs) |
 | **Peer Down** (Type 2) | BGP session leaves Established |
 | **Route Monitoring** (Type 0) | Inbound UPDATE received (pre-policy, raw PDU); with `rib_out_post`, also every outbound UPDATE (post-policy Adj-RIB-Out, RFC 8671); with `loc_rib`, every Loc-RIB best-path change plus the connect-time table dump (RFC 9069) |
-| **Stats Report** (Type 1) | Periodic per-peer export every 60s (exact pre-policy Adj-RIB-In counts: RFC 9972 type 19 per negotiated IPv4/IPv6-unicast family, plus the RFC 7854 type 7 and RFC 9972 type 18 total when no other family is negotiated, all omitted unless rejected-route retention is enabled with no eviction or max-prefix `Block` withholding since the session reset and unicast Add-Path receive is off; RFC 9972 post-policy Adj-RIB-In gauges type 20 + negotiated IPv4/IPv6-unicast types 21/23, omitted under effective unicast Add-Path receive; exact retained policy-rejection type 22 per negotiated IPv4/IPv6-unicast family, omitted when retention is disabled or has evicted an entry; exact per-path RPKI Invalid/Valid/NotFound types 35/36/37 per negotiated IPv4/IPv6-unicast family, omitted until a VRP table is authoritative and emitted as zero rows for authoritative empty families; post-policy Adj-RIB-Out gauges type 15 + per-AFI/SAFI type 17; with `loc_rib`, Loc-RIB gauges type 8 + per-AFI/SAFI type 10) |
+| **Stats Report** (Type 1) | Periodic per-peer export every 60s (exact pre-policy Adj-RIB-In counts: RFC 9972 type 19 per negotiated IPv4/IPv6-unicast family, plus the RFC 7854 type 7 and RFC 9972 type 18 total when no other family is negotiated, all omitted unless rejected-route retention is enabled with no eviction or max-prefix `Block` withholding since the session reset and unicast Add-Path receive is off; RFC 9972 post-policy Adj-RIB-In gauges: negotiated IPv4/IPv6-unicast types 21/23, omitted under effective unicast Add-Path receive, plus type 20 only when every negotiated family is IPv4/IPv6 unicast and effective unicast Add-Path receive is inactive (otherwise type 20 is omitted); exact retained policy-rejection type 22 per negotiated IPv4/IPv6-unicast family, omitted when retention is disabled or has evicted an entry; exact per-path RPKI Invalid/Valid/NotFound types 35/36/37 per negotiated IPv4/IPv6-unicast family, omitted until a VRP table is authoritative and emitted as zero rows for authoritative empty families; post-policy Adj-RIB-Out gauges type 15 + per-AFI/SAFI type 17; with `loc_rib`, Loc-RIB gauges type 8 + per-AFI/SAFI type 10) |
 | **Termination** (Type 5) | On coordinated daemon shutdown (and on client channel shutdown) |
 
 Route Monitoring messages carry the original raw BGP UPDATE PDU bytes

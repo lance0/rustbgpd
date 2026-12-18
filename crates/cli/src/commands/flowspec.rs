@@ -84,7 +84,10 @@ fn format_action(a: &FlowSpecAction) -> String {
     }
 }
 
-fn route_to_json(route: &crate::proto::FlowSpecRouteEntry) -> serde_json::Value {
+fn route_to_json(
+    route: &crate::proto::FlowSpecRouteEntry,
+    include_components: bool,
+) -> serde_json::Value {
     let mut value = serde_json::json!({
         "components": route.components.iter().map(format_component).collect::<Vec<_>>(),
         "component_details": route.components.iter().map(|component| serde_json::json!({
@@ -100,6 +103,9 @@ fn route_to_json(route: &crate::proto::FlowSpecRouteEntry) -> serde_json::Value 
         "communities": route.communities.iter().map(|c| output::format_community(*c)).collect::<Vec<_>>(),
         "extended_communities": rustbgpctl::extcomm::strings(&route.extended_communities),
     });
+    if !include_components && let Some(object) = value.as_object_mut() {
+        object.remove("components");
+    }
     if !route.ipv6_extended_communities.is_empty() {
         value["ipv6_extended_communities"] = serde_json::json!(route.ipv6_extended_communities);
     }
@@ -137,9 +143,12 @@ fn validation_name(validation: i32) -> &'static str {
     }
 }
 
-fn received_route_to_json(row: &crate::proto::ReceivedFlowSpecRouteEntry) -> serde_json::Value {
+fn received_route_to_json(
+    row: &crate::proto::ReceivedFlowSpecRouteEntry,
+    include_components: bool,
+) -> serde_json::Value {
     serde_json::json!({
-        "route": row.route.as_ref().map(route_to_json),
+        "route": row.route.as_ref().map(|route| route_to_json(route, include_components)),
         "path_id": row.path_id,
         "selected": row.selected,
         "validation": validation_name(row.validation),
@@ -189,6 +198,7 @@ pub async fn list(
     received_peer: Option<String>,
     advertised_peer: Option<String>,
     json: bool,
+    include_components: bool,
 ) -> Result<(), CliError> {
     let mut client = connection.rib_listing_client();
     // Selectors go out as given: a link-local peer keeps its scope, which
@@ -265,7 +275,7 @@ pub async fn list(
             let rows: Vec<_> = resp
                 .received_routes
                 .iter()
-                .map(received_route_to_json)
+                .map(|row| received_route_to_json(row, include_components))
                 .collect();
             output::print_json_pretty(&rows)?;
         } else if resp.received_routes.is_empty() {
@@ -290,7 +300,11 @@ pub async fn list(
             }
         }
     } else if json {
-        let out: Vec<_> = resp.routes.iter().map(route_to_json).collect();
+        let out: Vec<_> = resp
+            .routes
+            .iter()
+            .map(|route| route_to_json(route, include_components))
+            .collect();
         output::print_json_pretty(&out)?;
     } else if resp.routes.is_empty() {
         outln!("No FlowSpec routes")?;

@@ -231,7 +231,7 @@ A first-class target deployment. Weighted toward what matters:
 - **MRT dump:** RFC 6396 TABLE_DUMP_V2 periodic + on-demand with gzip
 - **LLGR (RFC 9494):** two-phase timer, three-tier best-path demotion, per-AFI — critical for large IXes
 - **Config persistence + SIGHUP reload:** gRPC mutations survive restart; live neighbor reconciliation
-- **Operator packaging (v0.4.2):** systemd unit, example configs, operations guide, release checklist, container image CI
+- **Operator packaging:** systemd unit, example configs, operations guide, release checklist, container image CI
 
 **Remaining gaps for IX RS parity:** no material control-plane gaps remain for the target deployment. Remaining work is operator polish: CLI integration tests and other non-protocol hardening.
 

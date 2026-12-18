@@ -287,9 +287,11 @@ def cmd_stats_locrib_counts():
     if not peer:
         fail("no stats report for a regular peer")
     ptypes = _stat_types(peer[-1]["raw"][6 + PER_PEER_LEN :])
-    for required in (19, 20, 21, 22, 23):
+    for required in (19, 21, 22, 23):
         if required not in ptypes:
             fail(f"peer stats types {ptypes} missing RFC 9972 type {required}")
+    if 20 in ptypes:
+        fail(f"peer stats types {ptypes} carry type 20 despite negotiated VPNv4")
     legacy_end = max((i for i, t in enumerate(ptypes) if t in (15, 17)), default=-1)
     rfc_start = min(i for i, t in enumerate(ptypes) if t >= 18)
     if legacy_end >= rfc_start:
@@ -297,17 +299,14 @@ def cmd_stats_locrib_counts():
     rfc_types = ptypes[rfc_start:]
     if rfc_types != sorted(rfc_types):
         fail(f"peer RFC 9972 stats block is not sorted by type: {rfc_types}")
-    if (ptypes.count(20) != 1 or ptypes.count(19) != 2 or ptypes.count(21) != 2
+    if (ptypes.count(19) != 2 or ptypes.count(20) != 0 or ptypes.count(21) != 2
             or ptypes.count(22) != 2 or ptypes.count(23) != 2):
-        fail(f"peer stats types {ptypes}: expected one global and two family gauges")
+        fail(f"peer stats types {ptypes}: expected no global type 20 and two family gauges")
     entries = _stats(peer[-1]["raw"][6 + PER_PEER_LEN :])
-    global_rows = [payload for stat_type, payload in entries if stat_type == 20]
     family_19 = [payload for stat_type, payload in entries if stat_type == 19]
     family_21 = [payload for stat_type, payload in entries if stat_type == 21]
     family_22 = [payload for stat_type, payload in entries if stat_type == 22]
     family_23 = [payload for stat_type, payload in entries if stat_type == 23]
-    if len(global_rows[0]) != 8:
-        fail(f"RFC 9972 type 20 length {len(global_rows[0])} != 8")
     for stat_type, rows in ((19, family_19), (21, family_21), (22, family_22),
                             (23, family_23)):
         if any(len(row) != 11 for row in rows):
@@ -317,29 +316,28 @@ def cmd_stats_locrib_counts():
             fail(f"RFC 9972 type {stat_type} families {families} != v4/v6 unicast")
     if family_21 != family_23:
         fail("RFC 9972 accepted-route type 21/23 family payloads differ")
-    total = int.from_bytes(global_rows[0], "big")
-    family_total = sum(int.from_bytes(row[3:], "big") for row in family_21)
-    if total != family_total:
-        fail(f"RFC 9972 type 20 value {total} != family sum {family_total}")
     _assert_pre_policy_rows(entries)
     ok(f"stats: loc-rib peer carries types 8+10 ({types}); regular peer "
-       f"carries exact pre-policy type 19 without global 7/18 and RFC 9972 "
-       f"Adj-RIB-In gauges ({ptypes})")
+       f"carries exact pre-policy type 19 and family gauges 21/23 without "
+       f"global 7/18/20 (VPNv4 negotiated) ({ptypes})")
 
 
 def _assert_pre_policy_rows(entries):
     """Type 19 rows equal type 21 plus type 22 per family, with no 7/18.
 
-    Both PEs negotiate VPNv4, which has no exact pre-policy count, so the
-    global totals must be absent. The topology has no loop, OTC, or
-    next-hop-ownership rejections, so the exact pre-policy count is accepted
-    (21) plus policy-rejected (22).
+    Both PEs negotiate VPNv4, which has no exact global pre-policy or
+    post-policy count, so global types 7/18 and 20 must be absent. The
+    topology has no loop, OTC, or next-hop-ownership rejections, so the exact
+    pre-policy count is accepted (21) plus policy-rejected (22).
     """
     types = [stat_type for stat_type, _payload in entries]
     for omitted in (7, 18):
         if omitted in types:
             fail(f"stats types {types} carry global pre-policy type {omitted} "
                  "despite a negotiated VPNv4 family")
+    if 20 in types:
+        fail(f"stats types {types} carry global post-policy type 20 "
+             "despite a negotiated VPNv4 family")
     rows = {
         stat_type: {(u16(p, 0), p[2]): int.from_bytes(p[3:], "big")
                     for t, p in entries if t == stat_type and len(p) == 11}
@@ -404,7 +402,7 @@ def cmd_stats_policy_reject_counts(peer_ip):
         _assert_pre_policy_rows(_stats(body))
     ok(f"peer {peer_ip}: exactly two unique type-22 length-11 rows "
        "[(1,1,1), (2,1,1)] with byte-equal v3/v4 Stats body; pre-policy "
-       "type 19 = type 21 + type 22 per family, no 7/18")
+       "type 19 = type 21 + type 22 per family, no 7/18/20")
 
 
 def cmd_stats_rpki_counts(peer_ip):

@@ -550,6 +550,29 @@ mod tests {
     }
 
     #[test]
+    fn long_comment_run_lexes_on_a_two_mib_stack() {
+        use std::fmt::Write as _;
+        let source = format!(
+            "{}policy p\n",
+            (0..100_000).fold(String::new(), |mut out, n| {
+                writeln!(out, "# comment {n}").unwrap();
+                out
+            })
+        );
+        let (tokens, diags) = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || lex(&source, 0))
+            .expect("spawn lexer thread")
+            .join()
+            .expect("100,000 comment lines must lex on a 2 MiB stack");
+        assert!(diags.is_empty(), "unexpected lex errors: {diags:?}");
+        assert_eq!(
+            tokens.iter().map(|token| token.kind).collect::<Vec<_>>(),
+            vec![Tok::PolicyKw, Tok::Ident]
+        );
+    }
+
+    #[test]
     fn unrecognized_tokens_are_reported_and_skipped() {
         let (tokens, diags) = lex("policy @@ demo", 0);
         assert_eq!(diags.len(), 1);

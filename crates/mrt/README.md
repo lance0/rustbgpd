@@ -45,7 +45,7 @@ Part of [rustbgpd](https://github.com/lance0/rustbgpd).
   only when every recovered issue is attribute-discard, using the conservative
   internal-neighbor classification when the snapshot lacks session evidence.
   Separate path-attribute and BGP-LS NLRI discard counters make that bounded
-  interoperability recovery observable; stronger dispositions remain fatal
+  interoperability recovery observable; stronger dispositions remain fatal.
 - **Dump health metrics** — `MrtManager` records `mrt_dump_interval_seconds`,
   `mrt_last_dump_success_timestamp_seconds`,
   `mrt_last_dump_duration_milliseconds`, `mrt_dump_bytes_written_total`, and
