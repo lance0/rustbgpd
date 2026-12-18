@@ -120,6 +120,7 @@ async fn assert_abandoned_session_silent(queued_up: bool) {
         peer_info: sample_peer_info(),
         adj_rib_in_routes: Some(7),
         rfc9972_adj_rib_in_pre: None,
+        rfc9972_adj_rib_in_post_total: None,
         rfc9972_adj_rib_in_post: None,
         rfc9972_policy_rejects: None,
         rfc9972_rpki_adj_rib_in_post: None,
