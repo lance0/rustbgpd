@@ -143,6 +143,106 @@ fn clean_handoff_bounds_both_directions() {
     }
 }
 
+// The paced copy carries only unicast. A mixed session must keep its
+// private advertisements so a later withdrawal still reaches its writer.
+fn mixed_family_move(slow: bool) {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    m.initial_member_replays.min_routes = Some(1);
+    let mut writers = [1, 2].map(|i| {
+        let (tx, mut rx) = mpsc::channel(32);
+        let mut up = registration_with_sender(member(i), 1, tx);
+        let RibUpdate::PeerUp {
+            sendable_families, ..
+        } = &mut up
+        else {
+            unreachable!()
+        };
+        *sendable_families = ipv4_sendable();
+        sendable_families.extend(ipv4_flowspec_sendable());
+        sendable_families.extend(bgpls_sendable());
+        m.handle_update(up);
+        assert_eq!(delivered(rx.try_recv().unwrap()).end_of_rib.len(), 3);
+        rx
+    });
+    let peer = member(1);
+    let gid = m.grouped_member_of(member(2)).unwrap();
+    assert_eq!(m.grouped_member_of(peer), Some(gid));
+    // Below the replay threshold even an eligible peer moves synchronously.
+    let rows = m.initial_member_replay_min_routes();
+    let routes = (0..u32::try_from(rows).unwrap())
+        .map(|n| make_route_with_lp(overlap_prefix(n), OVERLAP_SOURCE, 100))
+        .collect();
+    churn_fixture_source(&mut m, routes, vec![]);
+    let writer = &mut writers[0];
+    assert_eq!(drain(writer), rows);
+    if !slow {
+        // Advertise only after isolation to exercise rejoin independently.
+        m.handle_update(signal(true));
+        finish(&mut m);
+        assert_eq!(m.grouped_member_of(peer), None);
+    }
+
+    let rule = make_flowspec_route(OVERLAP_SOURCE);
+    let flow = rule.selection_key();
+    let (reply, mut result) = oneshot::channel();
+    m.handle_inject_flowspec(rule, reply);
+    result.try_recv().unwrap().unwrap();
+    let ls = make_bgpls_route(OVERLAP_SOURCE, 31, 100);
+    let key = ls.key();
+    m.handle_bgpls_routes_received(ls.peer, vec![ls], vec![]);
+    assert_eq!(
+        delivered(writer.try_recv().unwrap()).flowspec_announce[0].selection_key(),
+        flow
+    );
+    assert_eq!(
+        delivered(writer.try_recv().unwrap()).bgpls_announce[0].key(),
+        key
+    );
+    assert!(writer.is_empty());
+
+    m.handle_update(signal(slow));
+    finish(&mut m);
+    assert_eq!(m.grouped_member_of(peer), (!slow).then_some(gid));
+    assert_eq!(m.actual_unicast_advertised_count(peer), rows);
+    let private = &m.adj_ribs_out[&peer];
+    let retained = (
+        private.get_flowspec(&flow).is_some(),
+        private.get_bgpls(&key).is_some(),
+    );
+    // The ordinary regroup can refresh advertisements. Neither route
+    // should be withdrawn until its source removes it.
+    while let Ok(update) = writer.try_recv().map(delivered) {
+        assert_eq!(update.flowspec_withdraw, []);
+        assert_eq!(update.bgpls_withdraw, []);
+    }
+
+    let (reply, mut result) = oneshot::channel();
+    m.handle_withdraw_flowspec(flow.clone(), false, "", false, None, reply);
+    assert!(result.try_recv().unwrap().unwrap().removed);
+    m.handle_bgpls_routes_received(peer_v4(OVERLAP_SOURCE), vec![], vec![key.clone()]);
+    let mut flows = Vec::new();
+    let mut links = Vec::new();
+    while let Ok(update) = writer.try_recv().map(delivered) {
+        flows.extend(update.flowspec_withdraw);
+        links.extend(update.bgpls_withdraw);
+    }
+    assert_eq!(
+        (retained, flows, links),
+        ((true, true), vec![flow], vec![key])
+    );
+}
+
+#[test]
+fn mixed_family_isolation_preserves_withdrawals() {
+    mixed_family_move(true);
+}
+
+#[test]
+fn mixed_family_rejoin_preserves_withdrawals() {
+    mixed_family_move(false);
+}
+
 #[test]
 fn late_next_hop_self_does_not_grow_a_whole_table_in_one_page() {
     let last = overlap_prefix(8192);
