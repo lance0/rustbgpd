@@ -253,6 +253,7 @@ impl RibManager {
             self.with_selection_readiness(|manager| {
                 manager.resolve_end_of_rib_with_readiness(peer, (afi, safi), is_gr_peer);
             });
+            self.prune_stale_suppliers(peer);
         }
         self.prune_exact_export_rejections();
     }
