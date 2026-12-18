@@ -814,6 +814,9 @@ pub(in crate::manager) struct GroupRibOut {
     /// winner on every staging of the prefix. Always empty for plain
     /// groups.
     runner_up: PolicyRows<Prefix, RunnerUp>,
+    /// Number of lane entries with received communities. A cold controlled
+    /// move cannot rule out a tagged supplement without examining these.
+    lanes_with_communities: usize,
     /// Ranked alternatives for member-specific control-community selection and
     /// diagnostics. A marked diagnostic row can never occupy an advertised slot.
     rs_fallback: PolicyRows<Prefix, RsFallback>,
@@ -1075,6 +1078,7 @@ impl GroupRibOut {
             otc_blocked: OtcBlocked::Ordinary(FastMap::default()),
             vpn_member_counts: AddrMap::default(),
             runner_up: PolicyRows::default(),
+            lanes_with_communities: 0,
             rs_fallback: PolicyRows::default(),
             rs_members: AddrMap::default(),
             rs_tagged: PolicyRows::default(),
@@ -1360,13 +1364,16 @@ impl GroupRibOut {
         let outgoing = match entry {
             Some(entry) => {
                 self.lane_counts.entry(entry.winner_source).or_default()[slot] += 1;
+                self.lanes_with_communities += usize::from(entry.source_attrs.is_some());
                 self.runner_up.insert(prefix, entry)
             }
             None => self.runner_up.remove(&prefix),
         };
-        if let Some(old) = outgoing
-            && let Some(counts) = self.lane_counts.get_mut(&old.winner_source)
-        {
+        if let Some(old) = outgoing {
+            self.lanes_with_communities -= usize::from(old.source_attrs.is_some());
+            let Some(counts) = self.lane_counts.get_mut(&old.winner_source) else {
+                return;
+            };
             counts[slot] = counts[slot].saturating_sub(1);
             if counts.iter().all(|&n| n == 0) {
                 self.lane_counts.remove(&old.winner_source);

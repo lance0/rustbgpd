@@ -13,7 +13,7 @@ fn prefix(i: u16) -> Ipv4Prefix {
     Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + u32::from(i)), 32)
 }
 
-fn reload(k: u8, rows: u16, suppress: Option<u32>) -> (usize, usize) {
+fn reload(k: u8, rows: u16, tagged: Ipv4Addr, suppress: Option<u32>) -> (usize, usize) {
     let (_tx, rx) = mpsc::channel(1);
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     let mut members = Vec::new();
@@ -48,7 +48,7 @@ fn reload(k: u8, rows: u16, suppress: Option<u32>) -> (usize, usize) {
         let routes = (0..rows)
             .map(|i| {
                 let mut route = make_route_with_lp(prefix(i), src, lp);
-                if src == WIN
+                if src == tagged
                     && i % 10 < 7
                     && let Some(target) = suppress
                 {
@@ -74,9 +74,17 @@ fn reload(k: u8, rows: u16, suppress: Option<u32>) -> (usize, usize) {
     };
     let exceptions = match suppress {
         None => 0,
+        Some(_) if tagged == ALT => members.len(),
         Some(RS) => members.len(),
         Some(_) => 1,
     };
+    let builds = || {
+        crate::manager::slice_timing::group_work()
+            .get("synchronous_group_builds")
+            .copied()
+            .unwrap_or_default()
+    };
+    let before = builds();
     let ((), work) = grouped_move_work::measured(|| {
         manager.handle_update(command);
         let pending = response.try_recv().unwrap().unwrap();
@@ -93,7 +101,10 @@ fn reload(k: u8, rows: u16, suppress: Option<u32>) -> (usize, usize) {
         members.len() - exceptions
     );
     assert!(manager.dirty_peers.is_empty());
-    check_winners(&mut feeds, rows, exceptions);
+    if tagged == ALT {
+        assert_eq!(builds() - before, 1, "build only on the paced walk");
+    }
+    check_winners(&mut feeds, rows, if tagged == ALT { 0 } else { exceptions });
     (
         work.total("baseline table rows"),
         work.total("resync table rows"),
@@ -128,8 +139,8 @@ fn check_winners(feeds: &mut [mpsc::Receiver<OutboundRouteUpdate>], rows: u16, e
 fn only_suppression_targets_walk_the_table() {
     for suppress in [None, Some(64601)] {
         for rows in [1024, 4096] {
-            let small = reload(8, rows, suppress);
-            let large = reload(32, rows, suppress);
+            let small = reload(8, rows, WIN, suppress);
+            let large = reload(32, rows, WIN, suppress);
             eprintln!("rows={rows} suppress={suppress:?} K8={small:?} K32={large:?}");
             let bound = if suppress.is_some() {
                 usize::from(rows)
@@ -144,5 +155,13 @@ fn only_suppression_targets_walk_the_table() {
 
 #[test]
 fn suppressing_every_winner_keeps_each_clients_alternate() {
-    reload(8, 32, Some(RS));
+    reload(8, 32, WIN, Some(RS));
+}
+
+#[test]
+fn tagged_runner_up_skips_the_speculative_build() {
+    for k in [8, 32] {
+        let rows = usize::from(k) * 1024;
+        assert_eq!(reload(k, 1024, ALT, Some(64601)), (rows, rows));
+    }
 }

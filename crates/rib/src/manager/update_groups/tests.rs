@@ -1989,6 +1989,10 @@ fn pcb_lane_source_attr_change_records_transition() {
         source_control_input(lane.source_attrs.as_ref()).0,
         &[COMM_NEW]
     );
+    assert_eq!(m.group_ribs[&PCB_GID].lanes_with_communities, 1);
+    seed(&mut m, cand(p, OTHER2, 200));
+    let _ = stage_pcb(&mut m, &[p]);
+    assert_eq!(m.group_ribs[&PCB_GID].lanes_with_communities, 0);
 }
 
 /// Darkness proof, plain-group side: a plain group over the same

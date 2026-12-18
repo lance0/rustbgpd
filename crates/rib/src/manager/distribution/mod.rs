@@ -8568,7 +8568,8 @@ impl RibManager {
     /// test-only `apply_export_policy_replacements_synchronously`, except that
     /// changed residual members are left unapplied, with their installed
     /// chain untouched, and returned in caller order.
-    /// A shared cohort can also hand back individual members on large tables.
+    /// A shared cohort can also hand back individual members on large tables
+    /// or when route-server controls can change per-client best paths.
     /// A residual move resyncs the member's
     /// whole table in every family it sends (EVPN, VPN, labeled unicast,
     /// `FlowSpec`, BGP-LS, or the unicast of an ungrouped, per-client-best or
@@ -9135,6 +9136,18 @@ impl RibManager {
                 residual.extend(members);
                 continue;
             }
+            // Even a small controlled PCB cohort may need ranked fallbacks.
+            // Decide before filtering: a handback keeps lagging members on
+            // OLD with their source tombstones until their paced command.
+            let handback = defer_retries
+                || (matches!(mode, ResidualMode::DeferChanged)
+                    && self
+                        .group_ribs
+                        .get(&source)
+                        .is_some_and(|group| group.per_client_best)
+                    && members
+                        .iter()
+                        .any(|peer| self.peer_rs_control.contains_key(peer)));
             // The shared delta re-exports unicast only; a mover with any
             // other sendable family or private-family row takes the
             // per-member path, which re-exports every family.
@@ -9154,7 +9167,7 @@ impl RibManager {
                             && let Some(cause) = self.admission_proof_refusal(peer)
                         {
                             cause.into()
-                        } else if defer_retries && self.policy_member_lagging(peer) {
+                        } else if handback && self.policy_member_lagging(peer) {
                             PacedFallbackCause::AlreadyDirty
                         } else {
                             return true;
@@ -9173,17 +9186,6 @@ impl RibManager {
                 }
                 continue;
             }
-            // Even a small controlled PCB cohort can need individual ranked
-            // fallbacks. Keep those members on OLD for the paced command.
-            let handback = defer_retries
-                || (matches!(mode, ResidualMode::DeferChanged)
-                    && self
-                        .group_ribs
-                        .get(&source)
-                        .is_some_and(|group| group.per_client_best)
-                    && members
-                        .iter()
-                        .any(|peer| self.peer_rs_control.contains_key(peer)));
             if self.apply_batched_group_transition(
                 source,
                 destination,
@@ -9742,7 +9744,15 @@ impl RibManager {
                 }
             }
         };
-        if inventory.fallback_changed {
+        // Source targets already need their own walk. Only index a cold
+        // destination if a controlled mover still needs a destination verdict.
+        if inventory.fallback_changed
+            && members.iter().any(|&peer| {
+                self.replacement_checkpoint(false);
+                self.rs_control_context(peer)
+                    .is_some_and(|rs| !self.group_ribs[&source].may_need_rs_fallback(rs))
+            })
+        {
             let readiness = &self.replacement_readiness;
             self.group_ribs
                 .get_mut(&destination)
@@ -9796,8 +9806,8 @@ impl RibManager {
             })
             .unwrap_or_default();
         receipt.tombstones += source_tombstones.len();
-        // Small tables move lagging members with the cohort and resync
-        // them here. Large tables already set them aside before the ensure.
+        // Without handback, move lagging members and resync them here.
+        // With handback, the caller already set them aside before the ensure.
         let mut lagging = HashSet::new();
         if handback.is_none() {
             lagging.extend(members.iter().copied().filter(|&peer| {
