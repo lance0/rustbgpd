@@ -217,8 +217,11 @@ impl<P> UnicastDistributionResult<P> {
     }
 }
 
-/// Maximum wire-equivalence cohorts retained per `(group, payload variant)`
-/// and maximum distinct payload variants retained per update group.
+/// Maximum wire-equivalence cohorts retained per `(group, payload variant)`;
+/// total entries retained per update group across all payload variants are
+/// capped at `2 * MAX_SHARED_UNICAST_PROBE_COHORTS` (`16`, covering 8 profiles
+/// across raw plus one rule-class variant without multiplying worst-case
+/// per-group memory across arbitrary variants).
 ///
 /// Eight covers the small set of negotiated/profile variants expected inside
 /// one staging group and keeps rule-class variants from halving the per-variant
@@ -249,6 +252,7 @@ type SharedUnicastProbePayloadKey = (usize, usize);
 #[derive(Default)]
 struct SharedUnicastProbeGroupCache {
     variants: HashMap<SharedUnicastProbePayloadKey, Vec<SharedUnicastProbeCacheEntry>>,
+    total_entries: usize,
 }
 
 /// Successful exact-export probes for one update-group's shared unicast
@@ -258,9 +262,9 @@ struct SharedUnicastProbeGroupCache {
 /// pair of `Arc` slices per payload variant (raw plus each rule-class variant)
 /// and clones those exact Arcs into ordinary clean members. Content-equal
 /// per-peer/resync vectors must not enter this cache. Keying by `(group_id,
-/// payload_key)` isolates each variant's wire-profile budget and bounds both
-/// per-variant compatibility scans and per-group variant count to
-/// [`MAX_SHARED_UNICAST_PROBE_COHORTS`].
+/// payload_key)` isolates each variant's wire-profile budget (`8` per variant)
+/// while bounding total retained entries per group to
+/// `2 * MAX_SHARED_UNICAST_PROBE_COHORTS` (`16`).
 #[derive(Default)]
 pub(in crate::manager) struct SharedUnicastProbeCache {
     groups: HashMap<usize, SharedUnicastProbeGroupCache>,
@@ -295,7 +299,7 @@ pub(in crate::manager) struct SharedUnicastPrecommit<'a> {
     pub(in crate::manager) group_id: usize,
     pub(in crate::manager) probe_cache: &'a mut SharedUnicastProbeCache,
     pub(in crate::manager) lazy_group_prior: Option<LazyCleanGroupPrior<'a>>,
-    pub(in crate::manager) paced_job: Option<super::initial_member_replay::PacedJob>,
+    pub(in crate::manager) paced_job: super::initial_member_replay::PacedJob,
 }
 
 /// A paced replay page's unicast rows, none of which the member holds, with
@@ -855,7 +859,10 @@ impl SharedUnicastProbeCache {
             .variants
             .get(&key)?
             .iter()
-            .filter(|entry| Self::entry_matches_payload(entry, announce, next_hop_override))
+            .filter(|entry| {
+                entry.encoded_lengths.len() == announce.len()
+                    && Self::entry_matches_payload(entry, announce, next_hop_override)
+            })
             .find_map(|entry| {
                 let results = target.reuse_successful_probes_with_checkpoint(
                     entry.source_snapshot.as_ref(),
@@ -909,9 +916,7 @@ impl SharedUnicastProbeCache {
     ) -> bool {
         let key = Self::payload_key(&announce, &next_hop_override);
         let group = self.groups.entry(group_id).or_default();
-        if !group.variants.contains_key(&key)
-            && group.variants.len() >= MAX_SHARED_UNICAST_PROBE_COHORTS
-        {
+        if group.total_entries >= 2 * MAX_SHARED_UNICAST_PROBE_COHORTS {
             super::retire_vec(&mut encoded_lengths, checkpoint);
             return false;
         }
@@ -930,6 +935,7 @@ impl SharedUnicastProbeCache {
             encoded_lengths,
             encoded_maximum,
         });
+        group.total_entries += 1;
         true
     }
     fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
@@ -1673,12 +1679,8 @@ impl CleanPolicyTransitionPhase {
                 inventory,
                 probe_cache,
                 prepared,
-                active_probe,
                 ..
             } => {
-                if let Some(probe) = active_probe {
-                    super::retire_vec(&mut probe.encoded_lengths, &mut || checkpoint(false));
-                }
                 super::retire_vec(prepared, &mut || checkpoint(false));
                 probe_cache.retire_with(&mut || checkpoint(false));
                 inventory.retire_with(checkpoint);
@@ -1799,7 +1801,6 @@ struct CleanPolicyTransitionProbe {
     plan: Option<Box<(super::update_groups::MemberPlan, u32)>>,
     target: CleanProbeTarget,
     cursor: usize,
-    encoded_lengths: Vec<usize>,
     encoded_maximum: usize,
 }
 
@@ -2604,7 +2605,7 @@ mod shared_unicast_probe_cache_tests {
                 profile,
                 rechecks: Arc::new(AtomicUsize::new(0)),
             }),
-            vec![64],
+            vec![64; announce.len()],
             64,
             &mut || {},
         )
@@ -2721,7 +2722,8 @@ mod shared_unicast_probe_cache_tests {
         let announce: Arc<Vec<crate::route::Route>> = Vec::new().into();
         let mut cache = SharedUnicastProbeCache::default();
         let mut retained = Vec::new();
-        for variant in 0..(MAX_SHARED_UNICAST_PROBE_COHORTS + 3) {
+        let total_cap = 2 * MAX_SHARED_UNICAST_PROBE_COHORTS;
+        for variant in 0..(total_cap + 3) {
             let nh: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>> =
                 vec![None; variant + 1].into();
             let stored = store_refusing(
@@ -2733,16 +2735,37 @@ mod shared_unicast_probe_cache_tests {
             );
             assert_eq!(
                 stored,
-                variant < MAX_SHARED_UNICAST_PROBE_COHORTS,
-                "variant count per group must cap at MAX_SHARED_UNICAST_PROBE_COHORTS"
+                variant < total_cap,
+                "total cached entries per group must cap at 2 * MAX_SHARED_UNICAST_PROBE_COHORTS"
             );
             retained.push(nh);
         }
+        assert_eq!(cache.groups[&7].total_entries, total_cap);
         assert_eq!(
             cache.groups[&7].variants.len(),
-            MAX_SHARED_UNICAST_PROBE_COHORTS,
-            "the variant cap applies to the whole group bucket"
+            total_cap,
+            "the total-entries cap applies across all variants in one group bucket"
         );
+        // Filling two variants to 8 profiles each reaches the 16-entry group cap
+        // and rejects a third variant without leaking an empty variant entry.
+        let mut two_variant_cache = SharedUnicastProbeCache::default();
+        let v0: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>> = vec![None].into();
+        let v1: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>> = vec![None; 2].into();
+        let v2: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>> = vec![None; 3].into();
+        for profile in 0..MAX_SHARED_UNICAST_PROBE_COHORTS {
+            let p = u64::try_from(profile).unwrap();
+            assert!(store_refusing(&mut two_variant_cache, 9, &announce, &v0, p));
+            assert!(store_refusing(&mut two_variant_cache, 9, &announce, &v1, p));
+        }
+        assert_eq!(two_variant_cache.groups[&9].total_entries, total_cap);
+        assert!(!store_refusing(
+            &mut two_variant_cache,
+            9,
+            &announce,
+            &v2,
+            0
+        ));
+        assert_eq!(two_variant_cache.groups[&9].variants.len(), 2);
         drop(retained);
     }
 
@@ -2820,7 +2843,6 @@ mod shared_unicast_probe_cache_tests {
             plan: None,
             target: CleanProbeTarget::Raw,
             cursor: 1024,
-            encoded_lengths: Vec::new(),
             encoded_maximum: 256,
         };
         assert!(ruled.advance());
@@ -2849,7 +2871,6 @@ mod shared_unicast_probe_cache_tests {
             plan: None,
             target: CleanProbeTarget::Raw,
             cursor: 2048,
-            encoded_lengths: Vec::new(),
             encoded_maximum: 256,
         };
         assert!(!plain.advance());
@@ -4273,34 +4294,32 @@ impl RibManager {
                                 fall_back!(PacedFallbackCause::ExactExport);
                             }
                             full_probe_count = full_probe_count.saturating_add(results.len());
-                            probe.encoded_lengths.extend(
-                                results.into_iter().inspect(|_| checkpoint()).filter_map(|result| {
-                                    result.ok().map(|accepted| {
-                                        probe.encoded_maximum =
-                                            probe.encoded_maximum.max(accepted.encoded_len);
-                                        accepted.encoded_len
-                                    })
-                                }),
-                            );
+                            for result in results {
+                                checkpoint();
+                                if let Ok(accepted) = result {
+                                    probe.encoded_maximum =
+                                        probe.encoded_maximum.max(accepted.encoded_len);
+                                }
+                            }
                             probe.cursor = end;
                             if probe.cursor < announce.len() {
                                 active_probe = Some(probe);
                             } else {
-                                let mut encoded_lengths = std::mem::take(&mut probe.encoded_lengths);
                                 let encoded_maximum = std::mem::take(&mut probe.encoded_maximum);
-                                if probe.target == CleanProbeTarget::Private {
-                                    // Private rows are this member's own: no
-                                    // sibling can reuse their proof.
-                                    super::retire_vec(&mut encoded_lengths, &mut || checkpoint());
-                                } else if !probe_cache.store(
-                                    destination,
-                                    announce,
-                                    next_hop_override,
-                                    Arc::clone(&probe.snapshot),
-                                    encoded_lengths,
-                                    encoded_maximum,
-                                    &mut || checkpoint(),
-                                ) {
+                                // Clean transitions prove strict all-success cohorts via
+                                // `reuse_grouped_exact_export_maximum`, so cold and variant
+                                // entries need no per-row `encoded_lengths` vector.
+                                if probe.target != CleanProbeTarget::Private
+                                    && !probe_cache.store(
+                                        destination,
+                                        announce,
+                                        next_hop_override,
+                                        Arc::clone(&probe.snapshot),
+                                        Vec::new(),
+                                        encoded_maximum,
+                                        &mut || checkpoint(),
+                                    )
+                                {
                                     manager.note_paced_fallback(
                                         PacedJob::CleanTransition,
                                         PacedFallbackCause::ProbeCacheCap,
@@ -4402,7 +4421,6 @@ impl RibManager {
                                 plan,
                                 target: CleanProbeTarget::Raw,
                                 cursor: 0,
-                                encoded_lengths: Vec::new(),
                                 encoded_maximum: 0,
                             }));
                         }
@@ -6474,8 +6492,12 @@ impl RibManager {
                             encoded_maximum,
                             &mut || self.replacement_checkpoint(false),
                         );
-                        if !stored && let Some(job) = paced_job {
-                            self.note_paced_fallback(job, PacedFallbackCause::ProbeCacheCap, peer);
+                        if !stored {
+                            self.note_paced_fallback(
+                                paced_job,
+                                PacedFallbackCause::ProbeCacheCap,
+                                peer,
+                            );
                         }
                     }
                 }
@@ -11002,25 +11024,24 @@ impl RibManager {
                         self.replacement_checkpoint(true);
                         return Err("shared payload exact-export probe rejected");
                     }
+                    // Authoritative cohorts reuse only the folded maximum via
+                    // `reuse_grouped_exact_export_maximum`, so retain no per-row
+                    // `encoded_lengths` vector.
                     let mut encoded_maximum = 0;
-                    let encoded_lengths = results
-                        .iter()
-                        .inspect(|_| self.replacement_checkpoint(false))
-                        .map(|result| {
-                            let encoded_len = result
-                                .as_ref()
-                                .expect("successful probe validated above")
-                                .encoded_len;
-                            encoded_maximum = encoded_maximum.max(encoded_len);
-                            encoded_len
-                        })
-                        .collect();
+                    for result in &results {
+                        self.replacement_checkpoint(false);
+                        let encoded_len = result
+                            .as_ref()
+                            .expect("successful probe validated above")
+                            .encoded_len;
+                        encoded_maximum = encoded_maximum.max(encoded_len);
+                    }
                     if !probe_cache.store(
                         destination,
                         Arc::clone(announce),
                         Arc::clone(next_hop_override),
                         Arc::clone(snapshot),
-                        encoded_lengths,
+                        Vec::new(),
                         encoded_maximum,
                         &mut || self.replacement_checkpoint(false),
                     ) {
@@ -11540,6 +11561,7 @@ impl RibManager {
                 };
                 let mut group = SharedUnicastProbeGroupCache::default();
                 group.variants.insert(key, vec![entry]);
+                group.total_entries = 1;
                 cache.groups.insert(destination, group);
             } else {
                 self.note_paced_fallback(
@@ -16597,15 +16619,15 @@ impl RibManager {
                                     probe_cache: &mut shared_unicast_probe_cache,
                                     lazy_group_prior,
                                     paced_job: if DRAINING {
-                                        Some(super::initial_member_replay::PacedJob::OwedRows)
+                                        super::initial_member_replay::PacedJob::OwedRows
                                     } else if RELEASING {
-                                        Some(if release_departure {
+                                        if release_departure {
                                             super::initial_member_replay::PacedJob::SourceDeparture
                                         } else {
                                             super::initial_member_replay::PacedJob::ReleaseFanout
-                                        })
+                                        }
                                     } else {
-                                        None
+                                        super::initial_member_replay::PacedJob::GroupedDistribution
                                     },
                                 }),
                                 member_of.is_none().then_some(effective_prefixes.as_ref()),

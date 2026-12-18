@@ -2467,6 +2467,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `destination_prestage` | Optional preparation of a clean policy destination |
 | `policy_inventory` | A fenced rebuild after a missing or incomplete inventory, or retirement of a retained export proof |
 | `owed_rows` | A receiver's owed-row drain or gated stream handed to resync |
+| `grouped_distribution` | Ordinary grouped unicast route distribution |
 
 | `cause` | Meaning |
 |---------|---------|
@@ -2505,7 +2506,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `exact_export` | The cohort could not prove exact export of its announcements |
 | `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers) |
 | `outbound_credit` | Outbound queue credit refused a page or a gated stream |
-| `probe_cache_cap` | A shared unicast exact-export probe could not be retained because the group's probe cache already held 8 wire profiles for that payload variant or 8 distinct payload variants for the group, so later siblings in that profile re-probe |
+| `probe_cache_cap` | A shared unicast exact-export probe could not be retained because the group's probe cache already held 8 wire profiles for that payload variant or 16 total entries for the group, so later siblings in that profile re-probe |
 
 An `initial_replay` can restart as a paced reconcile. The RIB counts each
 new rewind, including one requested by a selection release, forced refresh

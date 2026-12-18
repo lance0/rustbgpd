@@ -4932,7 +4932,7 @@ impl RibManager {
                     peer,
                     deltas: &[],
                 }),
-                paced_job: Some(super::initial_member_replay::PacedJob::InitialReplay),
+                paced_job: super::initial_member_replay::PacedJob::InitialReplay,
             }
         });
         if let Some(seal) = evpn_complete_feed.as_mut() {

@@ -1160,3 +1160,85 @@ fn multi_variant_probe_cache_retires_cleanly_on_mid_probe_abort() {
     );
     assert_announced_prefixes(&mut receivers[..9], &expected_prefixes, Some(0xFDE8_2102));
 }
+
+#[test]
+fn ordinary_distribution_ninth_profile_counts_probe_cache_cap_fallback() {
+    let policy = community_chain(0xFDE8_2101);
+    let from = Ipv4Addr::new(192, 0, 2, 42);
+    let run = |profiles: usize| -> (Vec<usize>, f64) {
+        let members = profiles * 2;
+        let (mut manager, peers, mut receivers) =
+            direct_clean_transition_fixture(&policy, members, 0, None, None);
+        let probe_counters: Vec<Arc<AtomicUsize>> = peers
+            .iter()
+            .enumerate()
+            .map(|(i, &peer)| {
+                let (probes, _) = install_recording_encoder_with_profile(
+                    &mut manager,
+                    peer,
+                    u64::try_from(i + 1).unwrap(),
+                    u64::try_from(i % profiles).unwrap(),
+                    65_535,
+                    LengthRule::PrependedIsLong,
+                );
+                probes
+            })
+            .collect();
+        let cap_before = counter_metric_value(
+            &manager.metrics,
+            "bgp_rib_paced_fallback_total",
+            &[
+                ("job", "grouped_distribution"),
+                ("cause", "probe_cache_cap"),
+            ],
+        );
+        let mut expected_prefixes = std::collections::BTreeSet::new();
+        let routes: Vec<_> = (0..4)
+            .map(|idx| {
+                let p = Ipv4Prefix::new(Ipv4Addr::new(10, 184, 0, idx), 32);
+                expected_prefixes.insert(Prefix::V4(p));
+                crate::test_support::make_route_with_lp(p, from, 100)
+            })
+            .collect();
+        churn_fixture_source(&mut manager, routes, vec![]);
+        let cap_after = counter_metric_value(
+            &manager.metrics,
+            "bgp_rib_paced_fallback_total",
+            &[
+                ("job", "grouped_distribution"),
+                ("cause", "probe_cache_cap"),
+            ],
+        );
+        assert_announced_prefixes(&mut receivers, &expected_prefixes, Some(0xFDE8_2101));
+        let counts = probe_counters
+            .into_iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+        (counts, cap_after - cap_before)
+    };
+
+    let profile_pairs = |profiles: usize, counts: &[usize]| -> Vec<[usize; 2]> {
+        let mut pairs: Vec<[usize; 2]> = (0..profiles)
+            .map(|p| {
+                let mut pair = [counts[p], counts[p + profiles]];
+                pair.sort_unstable();
+                pair
+            })
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    };
+
+    let (counts_8, cap_8) = run(8);
+    assert_eq!(cap_8, 0.0, "8 profiles fit without overflow");
+    assert_eq!(profile_pairs(8, &counts_8), vec![[0, 4]; 8]);
+
+    let (counts_9, cap_9) = run(9);
+    assert_eq!(
+        cap_9, 2.0,
+        "both members in the 9th profile overflow ordinary grouped distribution"
+    );
+    let mut expected_9 = vec![[0, 4]; 8];
+    expected_9.push([4, 4]);
+    assert_eq!(profile_pairs(9, &counts_9), expected_9);
+}

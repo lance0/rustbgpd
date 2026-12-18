@@ -2664,12 +2664,12 @@ impl RibManager {
                 group_id: shared.gid,
                 probe_cache: &mut shared.probe_cache,
                 lazy_group_prior: None,
-                paced_job: Some(match replay_kind {
+                paced_job: match replay_kind {
                     FamilyReplayKind::SelectionRelease => {
                         super::initial_member_replay::PacedJob::ReleaseFanout
                     }
                     _ => super::initial_member_replay::PacedJob::GroupedResync,
-                }),
+                },
             });
         let selection_noop = matches!(replay_kind, FamilyReplayKind::SelectionRelease)
             && unicast.pcb_otc_blocked.is_empty()
