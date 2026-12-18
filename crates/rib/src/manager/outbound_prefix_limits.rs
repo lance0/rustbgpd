@@ -114,6 +114,16 @@ impl OutboundPrefixLimits {
         }
     }
 
+    /// Only a limited family owns an admitted set. Never treat an
+    /// unlimited sibling's empty set as evidence that it sent nothing.
+    pub(in crate::manager) fn grouped_prefixes(&self) -> impl Iterator<Item = Prefix> + '_ {
+        self.grouped_admitted_ipv4
+            .iter()
+            .copied()
+            .map(Prefix::V4)
+            .chain(self.grouped_admitted_ipv6.iter().copied().map(Prefix::V6))
+    }
+
     /// Distinct retained grouped prefixes for one limited family.
     pub(in crate::manager) fn grouped_len(&self, afi: Afi) -> usize {
         match afi {
