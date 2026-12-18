@@ -513,6 +513,30 @@ fn primary_run_budget_bounds_a_backlog_refilled_before_each_receive() {
     assert_eq!(run.start(after, &suspended), after, "a yield ends the run");
 }
 
+#[test]
+fn primary_run_budget_take_active_consumes_only_unsuspended_runs() {
+    let t0 = std::time::Instant::now();
+    let suspended = std::sync::atomic::AtomicBool::new(false);
+    let mut run = PrimaryRunBudget::default();
+
+    assert!(!run.take_active(&suspended));
+    let _ = run.start(t0, &suspended);
+    assert!(run.take_active(&suspended));
+    assert!(!run.take_active(&suspended), "consumed on first take");
+
+    let _ = run.start(t0, &suspended);
+    suspended.store(true, Ordering::Relaxed);
+    assert!(
+        !run.take_active(&suspended),
+        "a suspension ends the open run without demanding another yield"
+    );
+    assert!(!suspended.load(Ordering::Relaxed));
+
+    let _ = run.start(t0, &suspended);
+    run.clear();
+    assert!(!run.take_active(&suspended));
+}
+
 /// The suspension is observed on the whole actor future, not one branch.
 /// After an idle gap, a non-primary branch can win the wakeup and the next
 /// primary update can then be ready at once; that update must still start a
