@@ -212,11 +212,10 @@ struct InventoryRepair {
 
 /// Net growth beyond the reserved suffix must not let `Vec::push` copy the
 /// entire old payload in one poll. Move the aligned rows under the same cap.
-struct PayloadGrowth {
-    routes: std::vec::IntoIter<Route>,
-    hops: std::vec::IntoIter<Option<NextHopAction>>,
-    rules: std::vec::IntoIter<u32>,
-}
+type PayloadGrowth = std::iter::Zip<
+    std::iter::Zip<std::vec::IntoIter<Route>, std::vec::IntoIter<Option<NextHopAction>>>,
+    std::vec::IntoIter<u32>,
+>;
 
 impl InventoryRepair {
     fn new(logs: [InventoryLog; 2], prior_count: usize) -> Self {
@@ -235,23 +234,28 @@ impl InventoryRepair {
         }
     }
 
-    /// Precommit lag can end the job on any page. The logs contain only
-    /// Copy entries, but the pending changes and displaced rows need drops.
-    fn retire_with(&mut self, mut checkpoint: impl FnMut()) {
-        while self.removals.pop_last().is_some() {
-            checkpoint();
+    /// Precommit lag can leave a partial log, pending edits and both halves
+    /// of a payload move. The inventory owns the already moved rows.
+    fn retire_page(&mut self, budget: &mut usize) -> bool {
+        if !crate::adj_rib_out::retire_owned_iter(&mut self.growth, budget, &mut || {}) {
+            return false;
         }
-        while self.additions.pop_last().is_some() {
-            checkpoint();
+        while *budget > 0 && self.removals.pop_last().is_some() {
+            *budget -= 1;
         }
-        if let Some(growth) = self.growth.take() {
-            for _ in growth.routes {
-                checkpoint();
-            }
-            for _ in growth.hops {
-                checkpoint();
-            }
+        while *budget > 0 && self.additions.pop_last().is_some() {
+            *budget -= 1;
         }
+        while *budget > 0 && self.changed.pop_last().is_some() {
+            *budget -= 1;
+        }
+        self.removals.is_empty()
+            && self.additions.is_empty()
+            && self.changed.is_empty()
+            && self
+                .logs
+                .iter_mut()
+                .all(|log| retire_plain_shards(log, budget))
     }
 
     fn next_key(
@@ -316,11 +320,11 @@ impl InventoryRepair {
         new: &GroupRibOut,
         budget: &mut usize,
         mut checkpoint: impl FnMut(),
-    ) -> bool {
+    ) -> Result<bool, PacedFallbackCause> {
         // Highest hole first: pending removals keep their original indices.
         while !self.removals.is_empty() {
             if *budget == 0 {
-                return false;
+                return Ok(false);
             }
             *budget -= 1;
             checkpoint();
@@ -348,37 +352,37 @@ impl InventoryRepair {
                 || needed > state.next_hop_override.capacity()
                 || needed > state.rules.capacity())
         {
-            self.growth = Some(PayloadGrowth {
-                routes: std::mem::replace(&mut state.announce, Vec::with_capacity(needed))
-                    .into_iter(),
-                hops: std::mem::replace(&mut state.next_hop_override, Vec::with_capacity(needed))
-                    .into_iter(),
-                rules: std::mem::replace(&mut state.rules, Vec::with_capacity(needed)).into_iter(),
-            });
+            let rows = std::mem::replace(&mut state.announce, Vec::with_capacity(needed));
+            let hops = std::mem::replace(&mut state.next_hop_override, Vec::with_capacity(needed));
+            let rules = std::mem::replace(&mut state.rules, Vec::with_capacity(needed));
+            self.growth = Some(rows.into_iter().zip(hops).zip(rules));
         }
         if let Some(growth) = &mut self.growth {
-            while growth.routes.len() > 0 {
-                if *budget == 0 {
-                    return false;
-                }
+            for ((route, hop), rule) in growth.by_ref().take(*budget) {
                 *budget -= 1;
                 checkpoint();
                 #[cfg(test)]
                 crate::manager::slice_timing::record_work("fenced_compaction_visits", 1);
-                state.announce.push(growth.routes.next().unwrap());
-                state.next_hop_override.push(growth.hops.next().unwrap());
-                state.rules.push(growth.rules.next().unwrap());
+                state.announce.push(route);
+                state.next_hop_override.push(hop);
+                state.rules.push(rule);
+            }
+            if growth.len() != 0 {
+                return Ok(false);
             }
             self.growth = None;
         }
         while !self.additions.is_empty() {
             if *budget == 0 {
-                return false;
+                return Ok(false);
             }
             *budget -= 1;
             checkpoint();
             let ((prefix, path), (next_hop, rule)) = self.additions.pop_first().unwrap();
-            let route = new.table.get(&prefix, path).expect("fenced destination");
+            let route = new
+                .table
+                .get(&prefix, path)
+                .ok_or(PacedFallbackCause::InventoryRejected)?;
             if let Some(probe) = &mut state.probe {
                 self.changed.insert(state.announce.len());
                 probe.encoded_lengths.push(0);
@@ -387,7 +391,7 @@ impl InventoryRepair {
             state.next_hop_override.push(next_hop);
             state.rules.push(rule);
         }
-        true
+        Ok(true)
     }
 }
 
@@ -420,7 +424,7 @@ impl OptionalInventoryRetirement {
             cursor: _,
             initial_slots: _,
             complete: _,
-            repair: _,
+            repair,
             blocks,
             announce,
             next_hop_override,
@@ -430,6 +434,13 @@ impl OptionalInventoryRetirement {
             failed,
             rs_control_failed,
         } = inventory;
+        if let Some(pending) = repair {
+            if !pending.retire_page(budget) || *budget == 0 {
+                return false;
+            }
+            *budget -= 1;
+            *repair = None;
+        }
         if !retire_inventory_vec(announce, budget)
             || !retire_inventory_vec(next_hop_override, budget)
             || !retire_inventory_vec(rules, budget)
@@ -948,10 +959,11 @@ impl RibManager {
         let Some(mut state) = inventory else {
             return Some(Unusable(PacedFallbackCause::InventoryMissing));
         };
-        let outcome = if let Some(repair) = state.repair.take() {
+        let outcome = if (state.source, state.destination) != (source, destination) {
+            Some(Unusable(PacedFallbackCause::InventoryIncomplete))
+        } else if let Some(repair) = state.repair.take() {
             self.repair_inventory_page(&mut state, repair)
-        } else if (state.source, state.destination) != (source, destination)
-            || logs.iter().any(Option::is_none)
+        } else if logs.iter().any(Option::is_none)
             || !rs_asns
                 .iter()
                 .all(|asn| state.rs_asns.binary_search(asn).is_ok())
@@ -1015,7 +1027,14 @@ impl RibManager {
     ) -> Option<PrestagedInventoryOutcome> {
         let mut budget = POLICY_TRANSITION_ROUTE_SLICE;
         let (source, destination) = (state.source, state.destination);
+        if !self.group_ribs.contains_key(&source) || !self.group_ribs.contains_key(&destination) {
+            state.repair = Some(repair);
+            return Some(PrestagedInventoryOutcome::Degraded(
+                PacedFallbackCause::GroupChanged,
+            ));
+        }
         let index = state.memberless && !state.rs_asns.is_empty();
+        // The pair is frozen for this poll. Checkpoints serve reads only.
         while let Some((key, slot)) = repair.next_key(&self.group_ribs[&destination], &mut budget) {
             self.replacement_checkpoint(false);
             repair.reconcile(
@@ -1025,17 +1044,13 @@ impl RibManager {
                 &self.group_ribs[&source],
                 &self.group_ribs[&destination],
             );
-            if index {
-                let group = self
-                    .group_ribs
-                    .get_mut(&destination)
-                    .expect("fenced destination");
-                if group.members.is_empty()
-                    && group.rs_members.is_empty()
-                    && group.rs_index_proof != Some(super::RsIndexProof::Founder)
-                {
-                    group.reindex_rs_keys(&[key], &mut || {});
-                }
+            if index
+                && let Some(group) = self.group_ribs.get_mut(&destination)
+                && group.members.is_empty()
+                && group.rs_members.is_empty()
+                && group.rs_index_proof != Some(super::RsIndexProof::Founder)
+            {
+                group.reindex_rs_keys(&[key], &mut || {});
             }
         }
         if repair.logs.iter().any(|log| !log.is_empty()) {
@@ -1043,10 +1058,13 @@ impl RibManager {
             return None;
         }
         let checkpoint = || self.replacement_checkpoint(false);
-        if let Some(mut probe) = state
-            .probe
-            .take_if(|_| repair.changed_rows > POLICY_TRANSITION_ROUTE_SLICE)
-        {
+        // The initial proof reserves one re-probe slice of spare lengths.
+        // Never let a shorter buffer copy the full proof on an addition.
+        if let Some(mut probe) = state.probe.take_if(|proof| {
+            repair.changed_rows > POLICY_TRANSITION_ROUTE_SLICE
+                || proof.encoded_lengths.len() - repair.removals.len() + repair.additions.len()
+                    > proof.encoded_lengths.capacity()
+        }) {
             self.note_paced_fallback(
                 PacedJob::PolicyInventory,
                 PacedFallbackCause::DirtyProofRetired,
@@ -1054,14 +1072,21 @@ impl RibManager {
             );
             probe.retire_with(&mut &checkpoint);
         }
-        if !repair.compact(
+        match repair.compact(
             state,
             &self.group_ribs[&destination],
             &mut budget,
             checkpoint,
         ) {
-            state.repair = Some(repair);
-            return None;
+            Ok(true) => {}
+            Ok(false) => {
+                state.repair = Some(repair);
+                return None;
+            }
+            Err(cause) => {
+                state.repair = Some(repair);
+                return Some(PrestagedInventoryOutcome::Degraded(cause));
+            }
         }
         if let Some(mut probe) = state.probe.take_if(|probe| {
             probe.cursor = state.announce.len();
@@ -1215,6 +1240,36 @@ impl RibManager {
         }
     }
 
+    /// A lagged repair still owns the unread part of the old payload. Hand
+    /// it to the same slot as the abandoned preparation, before synchronous
+    /// cleanup can detach its logs and drain the rows in the fallback poll.
+    pub(in crate::manager) fn discard_transition_inventory(&mut self, created: &mut Option<usize>) {
+        if let Some(state) = self
+            .prestaged_inventory
+            .as_ref()
+            .filter(|s| s.repair.is_some())
+        {
+            let gid = state.destination;
+            if !state.memberless {
+                self.retire_borrowed_destination_inventory();
+                return;
+            }
+            if *created == Some(gid)
+                && self
+                    .group_ribs
+                    .get(&gid)
+                    .is_some_and(|g| g.members.is_empty() && g.retires_in_pages())
+                && self.first_group_build.is_none()
+                && !self.optional_destination_retirement_active()
+            {
+                self.retire_cancelled_optional_destination(gid, None);
+                *created = None;
+                return;
+            }
+        }
+        self.retire_prestaged_transition_inventory();
+    }
+
     /// Drop any prestaged inventory and stop its groups' key logs. Every
     /// path that retires or hands off a prepared destination calls this.
     pub(in crate::manager) fn retire_prestaged_transition_inventory(&mut self) {
@@ -1233,7 +1288,9 @@ impl RibManager {
             return;
         };
         if let Some(mut repair) = prestaged.repair.take() {
-            repair.retire_with(|| self.replacement_checkpoint(false));
+            while !repair.retire_page(&mut 1) {
+                self.replacement_checkpoint(false);
+            }
         }
         // As in retire_plain_shards, these maps have no entry destructors.
         // Draining a sparse proof would visit its buckets inside the fence.

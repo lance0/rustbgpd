@@ -293,7 +293,97 @@ async fn lag_during_repair_keeps_the_source_and_discards_partial_rows() {
             .all(|&p| manager.grouped_member_of(p) == Some(source))
     );
     assert!(feeds.iter().all(mpsc::Receiver::is_empty));
+    drain_retirement(&mut manager);
     commit_work(&mut manager, &peers, &policy);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lag_during_growth_retires_unmoved_rows_in_pages() {
+    let (mut manager, peers, mut feeds) = direct_clean_transition_manager(2, 0, None);
+    let policy = community_chain(0xFDE8_2102);
+    let rows = |range: std::ops::Range<u32>| {
+        range
+            .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, i + 100))
+            .collect()
+    };
+    for start in (0..2048).step_by(256) {
+        churn_fixture_source(&mut manager, rows(start..start + 256), vec![]);
+        clear_feeds(&mut feeds);
+    }
+    let (source, dest) = complete_prestage(&mut manager, peers[0], &policy);
+    let saved = &manager.prestaged_inventory.as_ref().unwrap().announce;
+    assert_eq!(saved.len(), 2048);
+    let tail = Arc::downgrade(&saved.last().unwrap().attributes);
+    churn_fixture_source(&mut manager, rows(2048..2064), vec![]);
+    clear_feeds(&mut feeds);
+    let before = visits();
+    let _reply = start_clean_transition(&mut manager, &peers, &policy);
+    while visits() == before {
+        assert_eq!(step_parked_transition(&mut manager).1, "continue");
+    }
+    assert_eq!(
+        manager.prestaged_inventory.as_ref().unwrap().announce.len(),
+        1
+    );
+    let refs = tail.strong_count();
+    tokio::time::advance(crate::manager::MAX_PRECOMMIT_POLICY_TRANSITION_OWNERSHIP).await;
+    assert_eq!(
+        step_parked_transition(&mut manager),
+        ("bounded", "fallback")
+    );
+    assert!(manager.optional_destination_retirement_active());
+    assert!(!manager.group_ribs.contains_key(&dest));
+    assert!(
+        peers
+            .iter()
+            .all(|&p| manager.grouped_member_of(p) == Some(source))
+    );
+    assert!(feeds.iter().all(mpsc::Receiver::is_empty));
+    assert_eq!(
+        manager.advance_optional_destination_retirement(),
+        crate::loc_rib::REGISTRATION_PAGE_SIZE
+    );
+    assert_eq!(
+        tail.strong_count(),
+        refs,
+        "growth tail must survive the first page"
+    );
+    drain_retirement(&mut manager);
+    assert!(tail.strong_count() < refs);
+}
+
+#[test]
+fn vanished_group_during_repair_refuses_the_inventory() {
+    use crate::manager::initial_member_replay::PacedFallbackCause;
+    use crate::manager::update_groups::PrestagedInventoryOutcome;
+
+    for remove_source in [false, true] {
+        let (mut manager, peers, _feeds) = direct_clean_transition_manager(2, 16, None);
+        let (source, dest) =
+            complete_prestage(&mut manager, peers[0], &community_chain(0xFDE8_2102));
+        churn_fixture_source(
+            &mut manager,
+            (1..8)
+                .map(|i| make_route_with_lp(fixture_prefix(i), OVERLAP_SOURCE, 200))
+                .collect(),
+            vec![],
+        );
+        assert!(
+            manager
+                .poll_prestaged_transition_inventory(source, dest, &[])
+                .is_none()
+        );
+        manager
+            .group_ribs
+            .remove(&if remove_source { source } else { dest });
+        assert!(matches!(
+            manager.poll_prestaged_transition_inventory(source, dest, &[]),
+            Some(PrestagedInventoryOutcome::Degraded(
+                PacedFallbackCause::GroupChanged
+            ))
+        ));
+        assert!(manager.prestaged_inventory.is_none());
+    }
 }
 
 #[test]

@@ -993,7 +993,8 @@ changed sessions to the RIB, which moves them by one of three paths.
   When routes change after preparation, the RIB repairs the saved inventory
   before admitting more route input. Each poll spends at most 1,024 units
   on log buckets, removals, row moves and additions combined. A large net
-  increase can require moving the saved rows to a larger buffer in pages.
+  increase beyond the reserved space adds about one fenced poll per
+  1,024 saved rows to move them into larger buffers.
   Readers still see the old policy until commit.
   The last commit poll settles pending End-of-RIB markers and helper-stale
   withdrawals for the movers. The RIB

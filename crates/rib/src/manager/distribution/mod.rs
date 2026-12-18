@@ -2107,7 +2107,11 @@ impl PendingCleanPolicyTransition {
         match self.phase.as_ref() {
             Some(
                 CleanPolicyTransitionPhase::StageDestination { prefixes: None, .. }
-                | CleanPolicyTransitionPhase::BuildInventory { keys: None, .. },
+                | CleanPolicyTransitionPhase::BuildInventory {
+                    keys: None,
+                    rs_asns: None,
+                    ..
+                },
             ) => CleanPolicyTransitionPollKind::PrefixSnapshot,
             Some(CleanPolicyTransitionPhase::Validate { .. }) => {
                 CleanPolicyTransitionPollKind::Finalize
@@ -2156,7 +2160,7 @@ impl PendingCleanPolicyTransition {
             drop(phase);
         }
         manager.replacement_checkpoint_at("retirement", true);
-        manager.retire_prestaged_transition_inventory();
+        manager.discard_transition_inventory(&mut self.created_destination);
         let result = if let Some(destination) = self.created_destination.take()
             && !manager.discard_uncommitted_policy_transition_group(destination)
         {
