@@ -629,6 +629,291 @@ async fn optional_retirement_drain_yields_on_the_flush_budget() {
     }
 }
 
+fn test_joiner_peer_up(
+    peer: PeerId,
+    policy: PolicyChain,
+    sendable_families: Vec<(Afi, Safi)>,
+    per_client_best: bool,
+) -> (RibUpdate, mpsc::Receiver<OutboundRouteUpdate>) {
+    let (outbound_tx, outbound_rx) = mpsc::channel(8);
+    (
+        RibUpdate::PeerUp {
+            supersedes: None,
+            peer,
+            session_id: 0,
+            peer_asn: 65_000,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx,
+            export_policy: Some(policy),
+            sendable_families,
+            is_ebgp: false,
+            route_reflector_client: true,
+            orr_vantage: None,
+            per_client_best,
+            interpret_rfc1997: true,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        },
+        outbound_rx,
+    )
+}
+
+/// Primary units drained in one poll must never stack directly into
+/// `advance_destination_prestage`, `advance_optional_destination_retirement`,
+/// or `advance_pending_initial_registration` in that same poll: yield once
+/// first so the paced page starts on a fresh poll.
+#[tokio::test(start_paused = true)]
+async fn primary_drain_yields_before_optional_retirement_and_prestage() {
+    use crate::manager::PRESTAGE_DRAIN_YIELDS;
+    use crate::manager::slice_timing::group_work;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let retirement_pages = || {
+        group_work()
+            .get("optional_retirement_pages")
+            .copied()
+            .unwrap_or(0)
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // 1. Optional destination retirement must not run in the poll that drained primary units.
+    {
+        let (mut manager, _, _receivers) = retirement_input_fixture();
+        let (tx, rx) = mpsc::channel(8);
+        manager.rx = rx;
+        manager.flush_poll_budget = std::time::Duration::MAX;
+        for index in 0..8_u8 {
+            tx.try_send(test_routes_received(
+                peer_v4(SOURCE),
+                vec![source_route(40 + index, 200, false)],
+            ))
+            .unwrap();
+        }
+        let pages_before = retirement_pages();
+        PRESTAGE_DRAIN_YIELDS.set(0);
+        let mut actor = Box::pin(manager.run_actor());
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(tx.capacity(), tx.max_capacity());
+        assert_eq!(PRESTAGE_DRAIN_YIELDS.get(), 0);
+        assert_eq!(
+            retirement_pages() - pages_before,
+            0,
+            "optional retirement must not stack into the poll that drained primary units"
+        );
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(retirement_pages() - pages_before, 1);
+    }
+
+    // 2a. Active destination prestage must not run in the poll that drained primary units.
+    {
+        let (mut manager, peers, _receivers) = rs_fixture(2, 4);
+        let (tx, rx) = mpsc::channel(8);
+        manager.rx = rx;
+        manager.flush_poll_budget = std::time::Duration::MAX;
+        let policy = one_prefix_chain(0xFDE8_2102);
+        let (prestage_tx, mut prestage_rx) = oneshot::channel();
+        manager.begin_destination_prestage(peers[0], Some(&policy), prestage_tx);
+        for index in 0..4_u8 {
+            tx.try_send(test_routes_received(
+                peer_v4(SOURCE),
+                vec![source_route(60 + index, 200, false)],
+            ))
+            .unwrap();
+        }
+        let mut actor = Box::pin(manager.run_actor());
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(tx.capacity(), tx.max_capacity());
+        assert!(
+            matches!(
+                prestage_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "advance_destination_prestage must not stack into the poll that drained primary units"
+        );
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        assert!(prestage_rx.try_recv().is_ok());
+    }
+
+    // 2b. PrepareExportPolicyDestination received via select! must yield once before
+    // running advance_destination_prestage.
+    {
+        let (mut manager, peers, _receivers) = rs_fixture(2, 4);
+        let (tx, rx) = mpsc::channel(8);
+        manager.rx = rx;
+        manager.flush_poll_budget = std::time::Duration::MAX;
+        let policy = one_prefix_chain(0xFDE8_2102);
+        let (prestage_tx, mut prestage_rx) = oneshot::channel();
+        tx.try_send(RibUpdate::PrepareExportPolicyDestination {
+            preparation: None,
+            peer: peers[0],
+            export_policy: Some(policy),
+            reply: prestage_tx,
+        })
+        .unwrap();
+        let mut actor = Box::pin(manager.run_actor());
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(tx.capacity(), tx.max_capacity());
+        assert!(
+            matches!(
+                prestage_rx.try_recv(),
+                Err(oneshot::error::TryRecvError::Empty)
+            ),
+            "select! primary unit must yield before advance_destination_prestage"
+        );
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        assert!(prestage_rx.try_recv().is_ok());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn primary_drain_yields_before_optional_pending_registration() {
+    use crate::manager::slice_timing::group_work;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let retirement_pages = || {
+        group_work()
+            .get("optional_retirement_pages")
+            .copied()
+            .unwrap_or(0)
+    };
+    let mut cx = Context::from_waker(Waker::noop());
+
+    // Pending initial registration inside the optional-retirement block must not stack
+    // into a poll that drained primary units.
+    let (mut manager, peers, mut receivers) = rs_fixture(2, 4);
+    let policy = one_prefix_chain(0xFDE8_2102);
+    let extra = crate::loc_rib::REGISTRATION_PAGE_SIZE * 2;
+    for start in (0..extra).step_by(256) {
+        churn_fixture_source(
+            &mut manager,
+            (start..(start + 256).min(extra))
+                .map(|i| {
+                    let prefix = Ipv4Prefix::new(
+                        Ipv4Addr::from(0xc612_9000 + u32::try_from(i).unwrap()),
+                        32,
+                    );
+                    crate::test_support::make_route_with_lp(prefix, SOURCE, 100)
+                })
+                .collect(),
+            vec![],
+        );
+        for rx in &mut receivers {
+            while rx.try_recv().map(delivered).is_ok() {}
+        }
+    }
+    complete_prestage(&mut manager, peers[0], &policy);
+    commit_fenced(&mut manager, &peers, &policy);
+    for rx in &mut receivers {
+        while rx.try_recv().map(delivered).is_ok() {}
+    }
+    assert!(manager.optional_destination_retirement_active());
+    crate::manager::tests::distribution_window::untimed_window(&mut manager);
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    manager.flush_poll_budget = std::time::Duration::MAX;
+    manager.initial_dump_defer_min_routes = 1;
+    let mut actor = Box::pin(manager.run_actor());
+    // Poll 1: empty queue runs one optional retirement page and arms optional_registration_due,
+    // leaving optional retirement still active across multiple pages.
+    let pages_before = retirement_pages();
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(retirement_pages() - pages_before, 1);
+
+    // Non-paced (per_client_best + IPv6-only) joiner defers behind the queued routes
+    // and runs its initial table turn on the first `advance_pending_initial_registration` call.
+    let (peer_up, _joiner_rx) = test_joiner_peer_up(
+        peer_v4(Ipv4Addr::new(10, 42, 0, 99)),
+        policy,
+        vec![(Afi::Ipv6, Safi::Unicast)],
+        true,
+    );
+    tx.try_send(peer_up).unwrap();
+    for index in 0..3_u8 {
+        tx.try_send(test_routes_received(
+            peer_v4(SOURCE),
+            vec![source_route(80 + index, 200, false)],
+        ))
+        .unwrap();
+    }
+    let pages_mid = retirement_pages();
+    let initial_turns = || {
+        group_work()
+            .get("initial_table_turns")
+            .copied()
+            .unwrap_or(0)
+    };
+    let turns_before = initial_turns();
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(tx.capacity(), tx.max_capacity());
+    assert_eq!(
+        initial_turns() - turns_before,
+        0,
+        "pending registration must not stack into the poll that drained primary units"
+    );
+    assert_eq!(retirement_pages() - pages_mid, 0);
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        initial_turns() - turns_before,
+        1,
+        "next poll advances pending initial registration"
+    );
+    assert_eq!(retirement_pages() - pages_mid, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn select_primary_yields_before_pending_initial_registration() {
+    use crate::manager::slice_timing::group_work;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let (mut manager, _, _receivers) = rs_fixture(2, 4);
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    manager.flush_poll_budget = std::time::Duration::MAX;
+    manager.initial_dump_defer_min_routes = 1;
+    let (peer_up, mut joiner_rx) = test_joiner_peer_up(
+        peer_v4(Ipv4Addr::new(10, 42, 0, 100)),
+        one_prefix_chain(0xFDE8_2199),
+        ipv4_sendable(),
+        false,
+    );
+    let build_checkpoints = || {
+        group_work()
+            .get("group_build_checkpoints")
+            .copied()
+            .unwrap_or(0)
+    };
+    let cp_before = build_checkpoints();
+    tx.try_send(peer_up).unwrap();
+    let mut actor = Box::pin(manager.run_actor());
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(tx.capacity(), tx.max_capacity());
+    assert_eq!(
+        build_checkpoints() - cp_before,
+        0,
+        "pending registration must not stack into the select! poll that ran PeerUp"
+    );
+    assert!(joiner_rx.try_recv().is_err());
+    // Subsequent polls drive the cold-group build and emit the joiner's initial dump/EoR.
+    let mut delivered_initial = false;
+    for _ in 0..8 {
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        if joiner_rx.try_recv().is_ok() {
+            delivered_initial = true;
+            break;
+        }
+    }
+    assert!(
+        delivered_initial,
+        "following polls advance pending initial registration"
+    );
+}
+
 fn retirement_input_fixture() -> (
     RibManager,
     mpsc::Sender<RibUpdate>,
