@@ -6020,7 +6020,15 @@ async fn run<T>(
                 .with_restart_observer(move || {
                     restart_metrics.record_rpki_rtr_client_restart(&restart_label);
                 })
-                .with_record_limit_observer(move |limit| {
+                .with_record_limit_observer(move |kind| {
+                    let limit = match kind {
+                        rustbgpd_rpki::RecordLimitKind::PerCache => {
+                            rustbgpd_telemetry::metrics::RPKI_RECORD_LIMIT_PER_CACHE
+                        }
+                        rustbgpd_rpki::RecordLimitKind::Total => {
+                            rustbgpd_telemetry::metrics::RPKI_RECORD_LIMIT_TOTAL
+                        }
+                    };
                     record_limit_metrics
                         .record_rpki_rtr_record_limit_refusal(&record_limit_label, limit);
                 });

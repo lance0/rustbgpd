@@ -354,6 +354,15 @@ pub struct RtrClientConfig {
     pub max_expire_interval: Option<u64>,
 }
 
+/// Which configured RPKI record limit refused an RTR transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordLimitKind {
+    /// The cache's `max_records_per_cache` cap.
+    PerCache,
+    /// The shared `max_records_total` budget.
+    Total,
+}
+
 /// Per-cache-server RTR client.
 ///
 /// Runs as a single tokio task: connects, exchanges RTR PDUs, sends VRP
@@ -402,10 +411,9 @@ pub struct RtrClient {
     /// Told each time the client restarts after a panic; see
     /// [`Self::with_restart_observer`].
     restart_observer: Option<Box<dyn Fn() + Send + Sync>>,
-    /// Told when a session ends because a record limit refused a transfer;
-    /// the argument is `"per_cache"` or `"total"`; see
+    /// Told when a record limit refuses a transfer; see
     /// [`Self::with_record_limit_observer`].
-    record_limit_observer: Option<Box<dyn Fn(&'static str) + Send + Sync>>,
+    record_limit_observer: Option<Box<dyn Fn(RecordLimitKind) + Send + Sync>>,
     /// The manager's resync request count this client has answered; see
     /// [`Self::take_resync_request`].
     resync_seen: u64,
@@ -597,6 +605,7 @@ impl RtrClient {
             .saturating_add(records)
             > self.max_records
         {
+            self.observe_record_limit(RecordLimitKind::PerCache);
             return Err(RtrError::RecordLimit(if is_reset {
                 "full table exceeds the per-cache record limit"
             } else {
@@ -604,6 +613,7 @@ impl RtrClient {
             }));
         }
         if !self.record_budget.reserve(records) {
+            self.observe_record_limit(RecordLimitKind::Total);
             return Err(RtrError::RecordLimit("total RPKI record limit reached"));
         }
         reservation.records += records;
@@ -615,6 +625,7 @@ impl RtrClient {
     /// it is applied.
     fn charge_withdrawal(&self, reservation: &mut Reservation) -> Result<(), RtrError> {
         if !self.record_budget.reserve(1) {
+            self.observe_record_limit(RecordLimitKind::Total);
             return Err(RtrError::RecordLimit("total RPKI record limit reached"));
         }
         reservation.records += 1;
@@ -650,15 +661,15 @@ impl RtrClient {
         self
     }
 
-    /// Call `observer` each time a session ends because a transfer exceeds
-    /// `max_records_per_cache` (`"per_cache"`) or the shared total record
-    /// budget (`"total"`). The cache's last accepted data is retained and
-    /// the next connection asks for a full table with a Reset Query. This is
-    /// the hook behind `bgp_rpki_rtr_record_limit_refusals_total`.
+    /// Call `observer` each time a transfer exceeds `max_records_per_cache`
+    /// ([`RecordLimitKind::PerCache`]) or the shared total record budget
+    /// ([`RecordLimitKind::Total`]). The cache's last accepted data is retained
+    /// and the next connection asks for a full table with a Reset Query. This
+    /// is the hook behind `bgp_rpki_rtr_record_limit_refusals_total`.
     #[must_use]
     pub fn with_record_limit_observer(
         mut self,
-        observer: impl Fn(&'static str) + Send + Sync + 'static,
+        observer: impl Fn(RecordLimitKind) + Send + Sync + 'static,
     ) -> Self {
         self.record_limit_observer = Some(Box::new(observer));
         self
@@ -670,16 +681,9 @@ impl RtrClient {
         }
     }
 
-    fn observe_record_limit(&self, error: &RtrError) {
-        let Some(observer) = &self.record_limit_observer else {
-            return;
-        };
-        match error {
-            RtrError::RecordLimit(message) if message.contains("per-cache") => {
-                observer("per_cache");
-            }
-            RtrError::RecordLimit(_) => observer("total"),
-            _ => {}
+    fn observe_record_limit(&self, kind: RecordLimitKind) {
+        if let Some(observer) = &self.record_limit_observer {
+            observer(kind);
         }
     }
 
@@ -869,7 +873,6 @@ impl RtrClient {
                 error = %error,
                 "RTR session ended"
             );
-            self.observe_record_limit(&error);
             disconnect_sent = true;
             if error.disposition() != SessionEndDisposition::FlushAndDrop {
                 self.send_enhanced(EnhancedVrpUpdate::Disconnected {
@@ -974,7 +977,6 @@ impl RtrClient {
                         error = %error,
                         "RTR session ended after v1 fallback"
                     );
-                    self.observe_record_limit(&error);
                     disconnect_sent = true;
                     if error.disposition() != SessionEndDisposition::FlushAndDrop {
                         self.send_enhanced(EnhancedVrpUpdate::Disconnected {
@@ -4719,13 +4721,6 @@ mod tests {
         );
     }
 
-    /// A configured per-cache record cap above the default transaction
-    /// cap raises the transaction cap with it
-    /// (`max(MAX_TRANSACTION_RECORDS, max_records)`): without this, a
-    /// `max_records_per_cache` of 5,000,000 still refused a 4M+1-record
-    /// transaction with `TransactionLimit` the operator's config was
-    /// meant to allow. The wire-byte budget continues to bound collection
-    /// memory. Red on the parent: the parent leaves the cap at 4,000,000.
     #[test]
     fn record_limit_observer_reports_per_cache_and_total() {
         use std::sync::Mutex;
@@ -4733,15 +4728,22 @@ mod tests {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
         let client = zero_retry_client("127.0.0.1:1".parse().unwrap(), updates(1).0)
-            .with_record_limit_observer(move |limit| sink.lock().unwrap().push(limit));
-        client.observe_record_limit(&RtrError::RecordLimit(
-            "full table exceeds the per-cache record limit",
-        ));
-        client.observe_record_limit(&RtrError::RecordLimit("total RPKI record limit reached"));
-        client.observe_record_limit(&RtrError::Expired);
-        assert_eq!(*seen.lock().unwrap(), ["per_cache", "total"]);
+            .with_record_limit_observer(move |kind| sink.lock().unwrap().push(kind));
+        client.observe_record_limit(RecordLimitKind::PerCache);
+        client.observe_record_limit(RecordLimitKind::Total);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [RecordLimitKind::PerCache, RecordLimitKind::Total]
+        );
     }
 
+    /// A configured per-cache record cap above the default transaction
+    /// cap raises the transaction cap with it
+    /// (`max(MAX_TRANSACTION_RECORDS, max_records)`): without this, a
+    /// `max_records_per_cache` of 5,000,000 still refused a 4M+1-record
+    /// transaction with `TransactionLimit` the operator's config was
+    /// meant to allow. The wire-byte budget continues to bound collection
+    /// memory. Red on the parent: the parent leaves the cap at 4,000,000.
     #[test]
     fn a_configured_record_cap_above_default_raises_the_transaction_cap() {
         let budget = std::sync::Arc::new(RecordBudget::new(10_000_000));
@@ -4779,7 +4781,7 @@ mod tests {
         let seen_limits = std::sync::Arc::clone(&observed);
         let client = zero_retry_client(addr, vrp_tx)
             .with_record_limits(3, Arc::clone(&budget))
-            .with_record_limit_observer(move |limit| seen_limits.lock().unwrap().push(limit));
+            .with_record_limit_observer(move |kind| seen_limits.lock().unwrap().push(kind));
         let client_handle = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -4838,7 +4840,7 @@ mod tests {
             "an over-cap delta must not be published, and held data is not flushed: {published:?}"
         );
         assert_eq!(budget.used(), 2);
-        assert_eq!(*observed.lock().unwrap(), ["per_cache"]);
+        assert_eq!(*observed.lock().unwrap(), [RecordLimitKind::PerCache]);
 
         // A full table at exactly the cap is accepted and replaces the charge.
         write_pdus(
