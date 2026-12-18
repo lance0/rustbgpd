@@ -57,6 +57,12 @@ pub(crate) struct CorpusTrace {
     /// `(DatasetId, standard_community)` pairs probed through `InDataset`
     /// (`LocalCommunity`/`ConstCommunity`).
     pub(crate) dataset_community_probes: Vec<(crate::ir::DatasetId, u32)>,
+    /// Earlier staged community additions probed by `RemoveCommunitiesInSet`.
+    pub(crate) removal_staged_standard: Vec<(crate::ir::CommunitySetRef, u32)>,
+    pub(crate) removal_staged_extended:
+        Vec<(crate::ir::CommunitySetRef, rustbgpd_wire::ExtendedCommunity)>,
+    pub(crate) removal_staged_large:
+        Vec<(crate::ir::CommunitySetRef, rustbgpd_wire::LargeCommunity)>,
 }
 
 #[cfg(test)]
@@ -72,6 +78,40 @@ fn record_visited_value(expr: &ValueExpr) {
     CORPUS_TRACE.with(|trace| {
         if let Some(trace) = trace.borrow_mut().as_mut() {
             trace.values.insert(std::ptr::from_ref(expr).addr());
+        }
+    });
+}
+
+#[cfg(test)]
+fn record_removal_staged_probes(
+    set: crate::ir::CommunitySetRef,
+    attribute: CommunityAttribute,
+    staged: Option<&RouteModifications>,
+) {
+    let Some(staged) = staged else {
+        return;
+    };
+    CORPUS_TRACE.with(|trace| {
+        let mut guard = trace.borrow_mut();
+        let Some(trace) = guard.as_mut() else {
+            return;
+        };
+        match attribute {
+            CommunityAttribute::Standard => {
+                for &value in &staged.communities_add {
+                    trace.removal_staged_standard.push((set, value));
+                }
+            }
+            CommunityAttribute::Extended => {
+                for &value in &staged.extended_communities_add {
+                    trace.removal_staged_extended.push((set, value));
+                }
+            }
+            CommunityAttribute::Large => {
+                for &value in &staged.large_communities_add {
+                    trace.removal_staged_large.push((set, value));
+                }
+            }
         }
     });
 }
@@ -1935,6 +1975,8 @@ impl CompiledChain {
                             set,
                             negate,
                         } => {
+                            #[cfg(test)]
+                            record_removal_staged_probes(set, attribute, continued.as_ref());
                             if !matches!(
                                 self.removal_set(set, pinned).and_then(|set| {
                                     exec_remove_communities_in_set(
@@ -2399,6 +2441,8 @@ impl CompiledChain {
                         set,
                         negate,
                     } => {
+                        #[cfg(test)]
+                        record_removal_staged_probes(*set, *attribute, continued.as_ref());
                         if !self
                             .removal_set(*set, pinned)
                             .and_then(|set| {

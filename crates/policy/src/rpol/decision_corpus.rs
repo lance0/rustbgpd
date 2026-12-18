@@ -246,6 +246,7 @@ impl Corpus {
         let mut matched_source_terms: Vec<std::collections::BTreeSet<&str>> = Vec::new();
         let mut loop_body_exec: Vec<std::collections::BTreeMap<&str, ExecutedLoopActions>> =
             Vec::new();
+        let mut executed_fns: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
         for (index, policy) in chain.policies.iter().enumerate() {
             let mut source_terms = std::collections::BTreeSet::new();
             let mut term_loops: std::collections::BTreeMap<&str, ExecutedLoopActions> =
@@ -254,6 +255,7 @@ impl Corpus {
                 visited_guards(&term.guard, &eval_ctx, &mut seen);
                 if matched[index][term_index] > 0 {
                     ir_action(term, &eval_ctx, &mut seen);
+                    record_executed_fn(&term.action, &mut executed_fns);
                     if let Some(name) = &term.name {
                         let source_term = name.split(['.', '/']).next().unwrap_or(name);
                         source_terms.insert(source_term);
@@ -262,6 +264,7 @@ impl Corpus {
                                 node,
                                 &trace,
                                 term_loops.entry(source_term).or_default(),
+                                &mut executed_fns,
                             );
                         }
                         credit_applied_callee_imports(name, &decls, &mut seen);
@@ -272,6 +275,13 @@ impl Corpus {
             loop_body_exec.push(term_loops);
         }
         for (index, def) in policies.iter().enumerate() {
+            let policy_reached = evaluated
+                .get(index)
+                .is_some_and(|rows| rows.iter().any(|&count| count > 0))
+                || trace.default_actions.contains(&index);
+            if !policy_reached {
+                continue;
+            }
             if def.name.span.file != 0 {
                 seen.insert("ast.decl.import");
             }
@@ -291,7 +301,7 @@ impl Corpus {
                 let TermDef { name, stmts } = term;
                 if source_terms.contains(name.node.as_str()) {
                     let loop_exec = term_loops.get(name.node.as_str());
-                    ast_stmts(stmts, &decls, loop_exec, false, &mut seen);
+                    ast_stmts(stmts, &decls, &executed_fns, loop_exec, false, &mut seen);
                 }
             }
             if default_action.is_some() && trace.default_actions.contains(&index) {
@@ -1134,7 +1144,11 @@ enum LoopActionKind {
     Permit,
     Done,
     Deny,
-    Continue,
+    SetLocalPref,
+    SetMed,
+    SetNextHop,
+    Prepend,
+    CommunityLit(bool, CommunityAttribute),
     Bind,
     Break,
     ContinueLoop,
@@ -1152,10 +1166,62 @@ struct ExecutedLoopActions {
     actions: std::collections::HashSet<LoopActionKind>,
 }
 
-fn collect_executed_loop_actions(
-    node: &crate::ir::ForEachNode,
+fn record_loop_mods(mods: &RouteModifications, out: &mut ExecutedLoopActions) {
+    if mods.set_local_pref.is_some() || mods.set_local_pref_computed.is_some() {
+        out.actions.insert(LoopActionKind::SetLocalPref);
+    }
+    if mods.set_med.is_some() || mods.set_med_computed.is_some() {
+        out.actions.insert(LoopActionKind::SetMed);
+    }
+    if mods.set_next_hop.is_some() {
+        out.actions.insert(LoopActionKind::SetNextHop);
+    }
+    if !mods.as_path_prepend.is_empty() {
+        out.actions.insert(LoopActionKind::Prepend);
+    }
+    if !mods.communities_add.is_empty() {
+        out.actions.insert(LoopActionKind::CommunityLit(
+            true,
+            CommunityAttribute::Standard,
+        ));
+    }
+    if !mods.communities_remove.is_empty() {
+        out.actions.insert(LoopActionKind::CommunityLit(
+            false,
+            CommunityAttribute::Standard,
+        ));
+    }
+    if !mods.extended_communities_add.is_empty() {
+        out.actions.insert(LoopActionKind::CommunityLit(
+            true,
+            CommunityAttribute::Extended,
+        ));
+    }
+    if !mods.extended_communities_remove.is_empty() {
+        out.actions.insert(LoopActionKind::CommunityLit(
+            false,
+            CommunityAttribute::Extended,
+        ));
+    }
+    if !mods.large_communities_add.is_empty() {
+        out.actions.insert(LoopActionKind::CommunityLit(
+            true,
+            CommunityAttribute::Large,
+        ));
+    }
+    if !mods.large_communities_remove.is_empty() {
+        out.actions.insert(LoopActionKind::CommunityLit(
+            false,
+            CommunityAttribute::Large,
+        ));
+    }
+}
+
+fn collect_executed_loop_actions<'a>(
+    node: &'a crate::ir::ForEachNode,
     trace: &crate::eval::CorpusTrace,
     out: &mut ExecutedLoopActions,
+    executed_fns: &mut std::collections::BTreeSet<&'a str>,
 ) {
     for body in &node.body {
         if trace
@@ -1167,24 +1233,48 @@ fn collect_executed_loop_actions(
         if !trace.loop_terms.contains(&std::ptr::from_ref(body).addr()) {
             continue;
         }
-        let kind = match &body.action {
-            TermAction::Permit(_) => LoopActionKind::Permit,
-            TermAction::Done(_) => LoopActionKind::Done,
-            TermAction::Deny => LoopActionKind::Deny,
-            TermAction::Continue(_) => LoopActionKind::Continue,
-            TermAction::Bind { .. } => LoopActionKind::Bind,
-            TermAction::Break => LoopActionKind::Break,
-            TermAction::ContinueLoop => LoopActionKind::ContinueLoop,
-            TermAction::CommunityVar { .. } => LoopActionKind::CommunityVar,
-            TermAction::RemoveLargeCommunityAdmin { .. } => LoopActionKind::RemoveLargeAdmin,
-            TermAction::RemoveAllCommunities { .. } => LoopActionKind::RemoveAll,
-            TermAction::RemoveCommunitiesInSet { .. } => LoopActionKind::RemoveInSet,
-            TermAction::ForEach(inner) => {
-                collect_executed_loop_actions(inner, trace, out);
-                LoopActionKind::ForEach
+        match &body.action {
+            TermAction::Permit(mods) => {
+                out.actions.insert(LoopActionKind::Permit);
+                record_loop_mods(mods, out);
             }
-        };
-        out.actions.insert(kind);
+            TermAction::Done(mods) => {
+                out.actions.insert(LoopActionKind::Done);
+                record_loop_mods(mods, out);
+            }
+            TermAction::Deny => {
+                out.actions.insert(LoopActionKind::Deny);
+            }
+            TermAction::Continue(mods) => record_loop_mods(mods, out),
+            TermAction::Bind { name, .. } => {
+                if let Some((fn_name, _)) = name.split_once('(') {
+                    executed_fns.insert(fn_name);
+                }
+                out.actions.insert(LoopActionKind::Bind);
+            }
+            TermAction::Break => {
+                out.actions.insert(LoopActionKind::Break);
+            }
+            TermAction::ContinueLoop => {
+                out.actions.insert(LoopActionKind::ContinueLoop);
+            }
+            TermAction::CommunityVar { .. } => {
+                out.actions.insert(LoopActionKind::CommunityVar);
+            }
+            TermAction::RemoveLargeCommunityAdmin { .. } => {
+                out.actions.insert(LoopActionKind::RemoveLargeAdmin);
+            }
+            TermAction::RemoveAllCommunities { .. } => {
+                out.actions.insert(LoopActionKind::RemoveAll);
+            }
+            TermAction::RemoveCommunitiesInSet { .. } => {
+                out.actions.insert(LoopActionKind::RemoveInSet);
+            }
+            TermAction::ForEach(inner) => {
+                collect_executed_loop_actions(inner, trace, out, executed_fns);
+                out.actions.insert(LoopActionKind::ForEach);
+            }
+        }
     }
 }
 
@@ -1208,20 +1298,37 @@ fn loop_action_executed(action: &ActionStmt, exec: &ExecutedLoopActions) -> bool
         ActionStmt::Accept(_) => has(LoopActionKind::Permit),
         ActionStmt::Done(_) => has(LoopActionKind::Done),
         ActionStmt::Reject(_) => has(LoopActionKind::Deny),
-        ActionStmt::SetLocalPref(..)
-        | ActionStmt::SetMed(..)
-        | ActionStmt::SetNextHop(..)
-        | ActionStmt::Prepend { .. } => {
-            has(LoopActionKind::Continue)
-                || has(LoopActionKind::Permit)
-                || has(LoopActionKind::Done)
-        }
-        ActionStmt::Community { arg, .. } => match arg {
-            CommunityArg::Lit(_) => {
-                has(LoopActionKind::Continue)
-                    || has(LoopActionKind::Permit)
-                    || has(LoopActionKind::Done)
-            }
+        ActionStmt::SetLocalPref(..) => has(LoopActionKind::SetLocalPref),
+        ActionStmt::SetMed(..) => has(LoopActionKind::SetMed),
+        ActionStmt::SetNextHop(..) => has(LoopActionKind::SetNextHop),
+        ActionStmt::Prepend { .. } => has(LoopActionKind::Prepend),
+        ActionStmt::Community { add, kind, arg, .. } => match arg {
+            CommunityArg::Lit(_) => match kind {
+                CommunityKind::Standard => has(LoopActionKind::CommunityLit(
+                    *add,
+                    CommunityAttribute::Standard,
+                )),
+                CommunityKind::Ext => has(LoopActionKind::CommunityLit(
+                    *add,
+                    CommunityAttribute::Extended,
+                )),
+                CommunityKind::Large => has(LoopActionKind::CommunityLit(
+                    *add,
+                    CommunityAttribute::Large,
+                )),
+                CommunityKind::Any => {
+                    has(LoopActionKind::CommunityLit(
+                        *add,
+                        CommunityAttribute::Standard,
+                    )) || has(LoopActionKind::CommunityLit(
+                        *add,
+                        CommunityAttribute::Extended,
+                    )) || has(LoopActionKind::CommunityLit(
+                        *add,
+                        CommunityAttribute::Large,
+                    ))
+                }
+            },
             CommunityArg::LargeAdminWildcard(_) => has(LoopActionKind::RemoveLargeAdmin),
             CommunityArg::All(_) => has(LoopActionKind::RemoveAll),
             CommunityArg::Var(_) => has(LoopActionKind::CommunityVar),
@@ -1236,6 +1343,7 @@ fn loop_action_executed(action: &ActionStmt, exec: &ExecutedLoopActions) -> bool
 fn ast_stmts(
     stmts: &[Stmt],
     decls: &FileDecls<'_>,
+    executed_fns: &std::collections::BTreeSet<&str>,
     loop_exec: Option<&ExecutedLoopActions>,
     in_loop: bool,
     seen: &mut Seen,
@@ -1259,22 +1367,22 @@ fn ast_stmts(
                     span: _,
                 } in branches
                 {
-                    ast_expr(cond, decls, seen);
+                    ast_expr(cond, decls, executed_fns, seen);
                     if body.iter().any(|s| matches!(s, Stmt::If(_))) {
                         seen.insert("ast.stmt.nested-if");
                     }
-                    ast_stmts(body, decls, loop_exec, in_loop, seen);
+                    ast_stmts(body, decls, executed_fns, loop_exec, in_loop, seen);
                 }
                 if let Some(ElseBody { body, span: _ }) = else_body {
                     if body.iter().any(|s| matches!(s, Stmt::If(_))) {
                         seen.insert("ast.stmt.nested-if");
                     }
-                    ast_stmts(body, decls, loop_exec, in_loop, seen);
+                    ast_stmts(body, decls, executed_fns, loop_exec, in_loop, seen);
                 }
             }
             Stmt::Action(action) => {
                 if !in_loop || loop_exec.is_some_and(|exec| loop_action_executed(action, exec)) {
-                    ast_action(action, decls, seen);
+                    ast_action(action, decls, executed_fns, seen);
                 }
             }
             Stmt::Call(CallStmt {
@@ -1307,24 +1415,29 @@ fn ast_stmts(
                 };
                 seen.insert(source);
                 if loop_exec.is_some_and(|exec| exec.ran_any_guard) {
-                    ast_stmts(body, decls, loop_exec, true, seen);
+                    ast_stmts(body, decls, executed_fns, loop_exec, true, seen);
                 }
             }
         }
     }
 }
 
-fn ast_action(action: &ActionStmt, decls: &FileDecls<'_>, seen: &mut Seen) {
+fn ast_action(
+    action: &ActionStmt,
+    decls: &FileDecls<'_>,
+    executed_fns: &std::collections::BTreeSet<&str>,
+    seen: &mut Seen,
+) {
     let name = match action {
         ActionStmt::Accept(_) => "ast.action.accept",
         ActionStmt::Done(_) => "ast.action.done",
         ActionStmt::Reject(_) => "ast.action.reject",
         ActionStmt::SetLocalPref(value, _) => {
-            ast_value(value, decls, seen);
+            ast_value(value, decls, executed_fns, seen);
             "ast.action.set-local-pref"
         }
         ActionStmt::SetMed(value, _) => {
-            ast_value(value, decls, seen);
+            ast_value(value, decls, executed_fns, seen);
             "ast.action.set-med"
         }
         ActionStmt::SetNextHop(NextHopArg::Self_(_), _) => "ast.action.set-next-hop-self",
@@ -1385,7 +1498,7 @@ fn ast_action(action: &ActionStmt, decls: &FileDecls<'_>, seen: &mut Seen) {
             "ast.action.prepend"
         }
         ActionStmt::Let { init, .. } => {
-            ast_value(init, decls, seen);
+            ast_value(init, decls, executed_fns, seen);
             "ast.action.let"
         }
         ActionStmt::Break(_) => "ast.action.break",
@@ -1394,11 +1507,16 @@ fn ast_action(action: &ActionStmt, decls: &FileDecls<'_>, seen: &mut Seen) {
     seen.insert(name);
 }
 
-fn ast_expr(expr: &Expr, decls: &FileDecls<'_>, seen: &mut Seen) {
+fn ast_expr(
+    expr: &Expr,
+    decls: &FileDecls<'_>,
+    executed_fns: &std::collections::BTreeSet<&str>,
+    seen: &mut Seen,
+) {
     let name = match expr {
         Expr::Or(lhs, rhs) | Expr::And(lhs, rhs) => {
-            ast_expr(lhs, decls, seen);
-            ast_expr(rhs, decls, seen);
+            ast_expr(lhs, decls, executed_fns, seen);
+            ast_expr(rhs, decls, executed_fns, seen);
             if matches!(expr, Expr::Or(..)) {
                 "ast.expr.or"
             } else {
@@ -1406,7 +1524,7 @@ fn ast_expr(expr: &Expr, decls: &FileDecls<'_>, seen: &mut Seen) {
             }
         }
         Expr::Not(inner, _) => {
-            ast_expr(inner, decls, seen);
+            ast_expr(inner, decls, executed_fns, seen);
             "ast.expr.not"
         }
         Expr::Cmp { field, op, rhs, .. } => {
@@ -1460,8 +1578,8 @@ fn ast_expr(expr: &Expr, decls: &FileDecls<'_>, seen: &mut Seen) {
             "ast.expr.contains"
         }
         Expr::ValueCmp { lhs, op, rhs, .. } => {
-            ast_value(lhs, decls, seen);
-            ast_value(rhs, decls, seen);
+            ast_value(lhs, decls, executed_fns, seen);
+            ast_value(rhs, decls, executed_fns, seen);
             ast_cmp(*op, seen);
             "ast.expr.value-cmp"
         }
@@ -1477,14 +1595,20 @@ fn ast_expr(expr: &Expr, decls: &FileDecls<'_>, seen: &mut Seen) {
     seen.insert(name);
 }
 
-fn ast_value(value: &ValueExprAst, decls: &FileDecls<'_>, seen: &mut Seen) {
+fn ast_value(
+    value: &ValueExprAst,
+    decls: &FileDecls<'_>,
+    executed_fns: &std::collections::BTreeSet<&str>,
+    seen: &mut Seen,
+) {
     let mut visiting_fns = std::collections::HashSet::new();
-    ast_value_inner(value, decls, &mut visiting_fns, seen);
+    ast_value_inner(value, decls, executed_fns, &mut visiting_fns, seen);
 }
 
 fn ast_value_inner<'a>(
     value: &'a ValueExprAst,
     decls: &'a FileDecls<'a>,
+    executed_fns: &std::collections::BTreeSet<&str>,
     visiting_fns: &mut std::collections::HashSet<&'a str>,
     seen: &mut Seen,
 ) {
@@ -1497,8 +1621,8 @@ fn ast_value_inner<'a>(
             "ast.value.field"
         }
         ValueExprAst::Binary { op, lhs, rhs, .. } => {
-            ast_value_inner(lhs, decls, visiting_fns, seen);
-            ast_value_inner(rhs, decls, visiting_fns, seen);
+            ast_value_inner(lhs, decls, executed_fns, visiting_fns, seen);
+            ast_value_inner(rhs, decls, executed_fns, visiting_fns, seen);
             seen.insert(match op {
                 ArithOp::Add => "ast.arith.add",
                 ArithOp::Sub => "ast.arith.sub",
@@ -1510,9 +1634,10 @@ fn ast_value_inner<'a>(
         }
         ValueExprAst::Call { name, args, .. } => {
             for arg in args {
-                ast_value_inner(arg, decls, visiting_fns, seen);
+                ast_value_inner(arg, decls, executed_fns, visiting_fns, seen);
             }
-            if let Some(def) = decls.fns.iter().find(|f| f.name.node == name.node)
+            if executed_fns.contains(name.node.as_str())
+                && let Some(def) = decls.fns.iter().find(|f| f.name.node == name.node)
                 && visiting_fns.insert(def.name.node.as_str())
             {
                 let FnDef {
@@ -1527,9 +1652,9 @@ fn ast_value_inner<'a>(
                 }
                 for FnLet { name: _, init } in lets {
                     seen.insert("ast.decl.fn.let");
-                    ast_value_inner(init, decls, visiting_fns, seen);
+                    ast_value_inner(init, decls, executed_fns, visiting_fns, seen);
                 }
-                ast_value_inner(result, decls, visiting_fns, seen);
+                ast_value_inner(result, decls, executed_fns, visiting_fns, seen);
                 visiting_fns.remove(def.name.node.as_str());
             }
             "ast.value.call"
@@ -1751,14 +1876,23 @@ enum CommunityProbe<'a> {
         kind: Option<CommunityAttribute>,
     },
     Standard(u32),
+    Extended(rustbgpd_wire::ExtendedCommunity),
+    Large(rustbgpd_wire::LargeCommunity),
 }
 
 fn community_member_matches(member: &CommunityMember, probe: CommunityProbe<'_>) -> bool {
     match probe {
         CommunityProbe::Standard(std_comm) => match member {
-            CommunityMember::Exact(CommunityMatch::Standard { value }) => std_comm == *value,
-            CommunityMember::Exact(_) => false,
+            CommunityMember::Exact(exact) => exact.matches_standard(std_comm),
             CommunityMember::Pattern(pat) => pat.matches_standard(std_comm),
+        },
+        CommunityProbe::Extended(ec) => match member {
+            CommunityMember::Exact(exact) => exact.matches_ec(&ec),
+            CommunityMember::Pattern(pat) => pat.matches_ec(&ec),
+        },
+        CommunityProbe::Large(lc) => match member {
+            CommunityMember::Exact(exact) => exact.matches_large(&lc),
+            CommunityMember::Pattern(pat) => pat.matches_large(&lc),
         },
         CommunityProbe::Route { ctx, kind } => {
             if let Some(kind) = kind
@@ -2152,6 +2286,55 @@ fn prepend_kind(prepends: &[crate::engine::AsPathPrepend], computed: bool) -> bo
         .any(|p| matches!(p.asn, crate::engine::PrependAsn::Computed(_)) == computed)
 }
 
+fn record_executed_fn<'a>(action: &'a TermAction, out: &mut std::collections::BTreeSet<&'a str>) {
+    if let TermAction::Bind { name, .. } = action
+        && let Some((fn_name, _)) = name.split_once('(')
+    {
+        out.insert(fn_name);
+    }
+}
+
+fn credit_removal_in_set(
+    attribute: CommunityAttribute,
+    set: CommunitySetRef,
+    eval: &EvalCreditCtx<'_>,
+    seen: &mut Seen,
+) {
+    let mut probes = vec![CommunityProbe::Route {
+        ctx: eval.ctx,
+        kind: Some(attribute),
+    }];
+    match attribute {
+        CommunityAttribute::Standard => {
+            for &(ref_set, value) in &eval.trace.removal_staged_standard {
+                if ref_set == set {
+                    probes.push(CommunityProbe::Standard(value));
+                }
+            }
+        }
+        CommunityAttribute::Extended => {
+            for &(ref_set, value) in &eval.trace.removal_staged_extended {
+                if ref_set == set {
+                    probes.push(CommunityProbe::Extended(value));
+                }
+            }
+        }
+        CommunityAttribute::Large => {
+            for &(ref_set, value) in &eval.trace.removal_staged_large {
+                if ref_set == set {
+                    probes.push(CommunityProbe::Large(value));
+                }
+            }
+        }
+    }
+    match set {
+        CommunitySetRef::Set(id) => credit_community_set(id, &probes, eval, seen),
+        CommunitySetRef::Dataset(id) => {
+            credit_dataset(id, &DatasetCreditProbe::Community(probes), eval, seen);
+        }
+    }
+}
+
 fn ir_action(term: &Term, eval: &EvalCreditCtx<'_>, seen: &mut Seen) {
     let mods = match &term.action {
         TermAction::Permit(mods) => {
@@ -2215,16 +2398,7 @@ fn ir_action(term: &Term, eval: &EvalCreditCtx<'_>, seen: &mut Seen) {
         }
         TermAction::RemoveCommunitiesInSet { attribute, set, .. } => {
             seen.insert("ir.action.remove-communities-in-set");
-            let probe = CommunityProbe::Route {
-                ctx: eval.ctx,
-                kind: Some(*attribute),
-            };
-            match set {
-                CommunitySetRef::Set(id) => credit_community_set(*id, &[probe], eval, seen),
-                CommunitySetRef::Dataset(id) => {
-                    credit_dataset(*id, &DatasetCreditProbe::Community(vec![probe]), eval, seen);
-                }
-            }
+            credit_removal_in_set(*attribute, *set, eval, seen);
             None
         }
     };
@@ -2842,4 +3016,206 @@ fn declarations_set_members_and_test_forms_credit_only_when_exercised() {
     assert_eq!(fn_case.get("ast.decl.fn.let"), Some(&1));
     assert_eq!(fn_case.get("ast.set.asn.range"), None);
     assert_eq!(fn_case.get("ast.set.community.standard"), None);
+}
+
+#[test]
+fn skipped_imported_chain_member_does_not_credit_import_while_empty_reached_member_does() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    std::fs::write(
+        dir.path().join("lib.rpol"),
+        "policy imported_empty { default-action accept }\n\
+         policy imported_term { term t { accept } }\n",
+    )
+    .expect("write lib.rpol");
+    let main_path = dir.path().join("main.rpol");
+    std::fs::write(
+        &main_path,
+        "import \"lib.rpol\"\n\
+         policy stop { term t { reject } }\n\
+         policy pass { term t { accept } }\n\
+         test skipped_second {\n\
+             route { prefix 192.0.2.0/24 }\n\
+             expect chain [stop, imported_term] == reject\n\
+         }\n\
+         test reached_empty_second {\n\
+             route { prefix 192.0.2.0/24 }\n\
+             expect chain [pass, imported_empty] == accept\n\
+         }\n",
+    )
+    .expect("write main.rpol");
+    let file = RpolFile::load(&main_path, &[], super::modules::DEFAULT_MAX_GRAPH_BYTES)
+        .expect("loads with import");
+    let mut store = SetStore::new();
+    let mut lowerer = lower::Lowerer::from_tables(&file.file, file.tables());
+    let bindings = DatasetBindings::new();
+
+    let run_test = |test_idx: usize, lowerer: &mut lower::Lowerer<'_>, store: &mut SetStore| {
+        let test = &file.file.tests[test_idx];
+        let fixture = Fixture::build(test);
+        let expect = &test.expects[0];
+        let (chain, _members) =
+            super::testing::assemble_chain(expect, lowerer, store, &bindings).expect("assembles");
+        let defs: Vec<&PolicyDef> = expect
+            .calls
+            .iter()
+            .map(|c| file.file.policy(&c.policy.node).expect("policy exists"))
+            .collect();
+        let mut corpus = Corpus::default();
+        corpus.count(
+            &chain,
+            &defs,
+            &file,
+            &fixture.context(),
+            Some((test, expect)),
+        );
+        corpus.counts
+    };
+
+    let skipped = run_test(0, &mut lowerer, &mut store);
+    assert_eq!(
+        skipped.get("ast.decl.import"),
+        None,
+        "rejected first chain member must not credit unreached imported second member"
+    );
+
+    let reached_empty = run_test(1, &mut lowerer, &mut store);
+    assert_eq!(
+        reached_empty.get("ast.decl.import"),
+        Some(&1),
+        "reached empty imported member must still credit import via default_actions"
+    );
+    assert_eq!(
+        reached_empty.get("ast.policy.default-action"),
+        Some(&1),
+        "reached empty member's default action must credit"
+    );
+}
+
+#[test]
+fn loop_continue_branch_credits_only_executed_modification_kind() {
+    let file = RpolFile::parse(
+        "policy p {
+            term t {
+                for c in route.communities {
+                    if c == 65000:1 { set med 1 }
+                    if c == 65000:2 { set local-pref 200 }
+                }
+            }
+        }
+        test one {
+            route { prefix 192.0.2.0/24; communities [65000:1] }
+            expect p == accept
+        }",
+    )
+    .expect("parses");
+    let mut store = SetStore::new();
+    let mut lowerer = lower::Lowerer::from_tables(&file.file, file.tables());
+    let chain = lowerer.instantiate_member("p", &[], &mut store, &DatasetBindings::new());
+    let fixture = Fixture::build(&file.file.tests[0]);
+    let mut corpus = Corpus::default();
+    corpus.count(
+        &chain,
+        &[&file.file.policies[0]],
+        &file,
+        &fixture.context(),
+        None,
+    );
+    assert_eq!(corpus.counts.get("ast.action.set-med"), Some(&1));
+    assert_eq!(
+        corpus.counts.get("ast.action.set-local-pref"),
+        None,
+        "unexecuted loop branch sharing TermAction::Continue must not credit set-local-pref"
+    );
+}
+
+#[test]
+fn unexecuted_branch_fn_call_in_matched_term_does_not_credit_fn_decl() {
+    let file = RpolFile::parse(
+        "fn helper(x: u32) -> u32 {
+            let y = x + 1
+            y
+        }
+        policy p {
+            term t {
+                if route.med == 1 { set med helper(route.med) }
+                accept
+            }
+        }
+        test skip {
+            route { prefix 192.0.2.0/24; med 0 }
+            expect p == accept
+        }
+        test hit {
+            route { prefix 192.0.2.0/24; med 1 }
+            expect p == accept
+        }",
+    )
+    .expect("parses");
+    let mut store = SetStore::new();
+    let mut lowerer = lower::Lowerer::from_tables(&file.file, file.tables());
+    let chain = lowerer.instantiate_member("p", &[], &mut store, &DatasetBindings::new());
+
+    let skip_fix = Fixture::build(&file.file.tests[0]);
+    let mut skipped = Corpus::default();
+    skipped.count(
+        &chain,
+        &[&file.file.policies[0]],
+        &file,
+        &skip_fix.context(),
+        None,
+    );
+    assert_eq!(
+        skipped.counts.get("ast.decl.fn"),
+        None,
+        "skipped branch fn call must not credit ast.decl.fn"
+    );
+    assert_eq!(skipped.counts.get("ast.decl.fn.let"), None);
+
+    let hit_fix = Fixture::build(&file.file.tests[1]);
+    let mut hit = Corpus::default();
+    hit.count(
+        &chain,
+        &[&file.file.policies[0]],
+        &file,
+        &hit_fix.context(),
+        None,
+    );
+    assert_eq!(hit.counts.get("ast.decl.fn"), Some(&1));
+    assert_eq!(hit.counts.get("ast.decl.fn.let"), Some(&1));
+}
+
+#[test]
+fn remove_in_set_credits_pattern_matched_against_staged_community_addition() {
+    let file = RpolFile::parse(
+        "community-set pat { 65000:* }
+        policy p {
+            term t {
+                add community 65000:1
+                remove community in pat
+                accept
+            }
+        }
+        test staged {
+            route { prefix 192.0.2.0/24 }
+            expect p == accept
+        }",
+    )
+    .expect("parses");
+    let mut store = SetStore::new();
+    let mut lowerer = lower::Lowerer::from_tables(&file.file, file.tables());
+    let chain = lowerer.instantiate_member("p", &[], &mut store, &DatasetBindings::new());
+    let fixture = Fixture::build(&file.file.tests[0]);
+    let mut corpus = Corpus::default();
+    corpus.count(
+        &chain,
+        &[&file.file.policies[0]],
+        &file,
+        &fixture.context(),
+        None,
+    );
+    assert_eq!(
+        corpus.counts.get("ast.set.pattern.standard"),
+        Some(&1),
+        "remove-in-set probing staged addition 65000:1 must credit ast.set.pattern.standard"
+    );
 }
