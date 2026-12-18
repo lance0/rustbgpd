@@ -71,6 +71,10 @@ mod inbound_auth {
     const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
     const ACCEPT_TIMEOUT: Duration = Duration::from_secs(2);
     const READ_TIMEOUT: Duration = Duration::from_secs(1);
+    const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
+    const ACK_TIMEOUT: Duration = Duration::from_secs(3);
+    const HOLD_TIMEOUT: Duration = Duration::from_secs(5);
+    const WRITER_JOIN_TIMEOUT: Duration = Duration::from_secs(6);
 
     async fn bind_listener(
         options: ListenerSocketOptions,
@@ -201,41 +205,72 @@ mod inbound_auth {
         );
     }
 
+    type PingWriter = (
+        tokio::sync::oneshot::Receiver<std::io::Result<()>>,
+        std::sync::mpsc::Sender<()>,
+        tokio::task::JoinHandle<()>,
+    );
+
+    /// Write `ping` from a blocking client with a bound on the socket write.
+    /// The client stays open until the release channel succeeds.
+    fn spawn_ping_writer(client: std::net::TcpStream) -> PingWriter {
+        let (written_tx, written_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let writer = tokio::task::spawn_blocking(move || {
+            let mut client = client;
+            let written = client
+                .set_write_timeout(Some(WRITE_TIMEOUT))
+                .and_then(|()| client.write_all(b"ping"));
+            let _ = written_tx.send(written);
+            let _ = release_rx.recv_timeout(HOLD_TIMEOUT);
+        });
+        (written_rx, release_tx, writer)
+    }
+
+    async fn finish_ping_writer(
+        release_tx: std::sync::mpsc::Sender<()>,
+        writer: tokio::task::JoinHandle<()>,
+    ) {
+        let _ = release_tx.send(());
+        tokio::time::timeout(WRITER_JOIN_TIMEOUT, writer)
+            .await
+            .expect("client writer did not exit")
+            .expect("client writer task");
+    }
+
     /// Write from the blocking client and expect the bytes to arrive on the
     /// accepted stream. The client stays open until the server releases the
     /// handshake, so scheduling delay cannot close the socket before the read.
     async fn expect_data_flows(client: std::net::TcpStream, mut accepted: AcceptedConnection) {
         assert_same_client(&client, &accepted);
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let writer = tokio::task::spawn_blocking(move || {
-            let mut client = client;
-            client.write_all(b"ping").expect("client write");
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-        });
+        let (written_rx, release_tx, writer) = spawn_ping_writer(client);
+        tokio::time::timeout(ACK_TIMEOUT, written_rx)
+            .await
+            .expect("client write did not finish")
+            .expect("client write acknowledgement")
+            .expect("client write");
         let mut buf = [0u8; 4];
         let read = tokio::time::timeout(READ_TIMEOUT, accepted.stream.read_exact(&mut buf)).await;
-        let _ = release_tx.send(());
-        writer.await.expect("client writer task");
+        finish_ping_writer(release_tx, writer).await;
         read.expect("inbound data did not arrive on the accepted connection")
             .expect("read accepted stream");
         assert_eq!(&buf, b"ping");
     }
 
     /// Write from the blocking client and expect the accepted stream to see
-    /// nothing: the kernel must drop the client's segments. The client stays
-    /// open until the read timeout expires.
+    /// nothing: the kernel must drop the client's segments. The write must
+    /// succeed before the negative read starts.
     async fn expect_data_blocked(client: std::net::TcpStream, mut accepted: AcceptedConnection) {
         assert_same_client(&client, &accepted);
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let writer = tokio::task::spawn_blocking(move || {
-            let mut client = client;
-            let _ = client.write_all(b"ping");
-            let _ = release_rx.recv_timeout(Duration::from_secs(5));
-        });
+        let (written_rx, release_tx, writer) = spawn_ping_writer(client);
+        tokio::time::timeout(ACK_TIMEOUT, written_rx)
+            .await
+            .expect("client write did not finish")
+            .expect("client write acknowledgement")
+            .expect("client write");
         let mut buf = [0u8; 4];
         let read = tokio::time::timeout(READ_TIMEOUT, accepted.stream.read_exact(&mut buf)).await;
-        let _ = release_tx.send(());
-        writer.await.expect("client writer task");
+        finish_ping_writer(release_tx, writer).await;
         assert!(
             read.is_err(),
             "inbound data from a GTSM-violating peer reached the accepted connection"
