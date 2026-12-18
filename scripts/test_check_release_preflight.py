@@ -232,6 +232,15 @@ class ReleasePreflightTests(unittest.TestCase):
         self.assertEqual(commands[-1][-2:], ["-p", "demo-wire"])
         self.assertNotIn("p", commands[-1])
 
+    def test_heavy_build_matches_release_per_package_build(self):
+        commands = check.heavy_commands(check.publishable_crates(self.tree()))
+        self.assertEqual(
+            " ".join(commands[1]),
+            "bash scripts/build-lock.sh cargo build --locked -p rustbgpd -p rustbgpctl "
+            "-p rs-config-render -p birdwatcher-adapter --release --features rustbgpd/jemalloc",
+        )
+        self.assertNotIn("--workspace", " ".join(" ".join(command) for command in commands))
+
 
 if __name__ == "__main__":
     unittest.main()
