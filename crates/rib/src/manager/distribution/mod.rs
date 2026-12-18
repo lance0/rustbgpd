@@ -862,6 +862,10 @@ impl SharedUnicastProbeCache {
             })
     }
 
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "shared unicast probe cache entry binds group id, shared payload arcs, snapshot, folded maximum, lengths, and checkpoint callback"
+    )]
     fn store(
         &mut self,
         group_id: usize,
@@ -869,6 +873,7 @@ impl SharedUnicastProbeCache {
         next_hop_override: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
         source_snapshot: Arc<dyn crate::update::ExactExportSnapshot>,
         mut encoded_lengths: Vec<usize>,
+        encoded_maximum: usize,
         checkpoint: &mut impl FnMut(),
     ) {
         let group_entries = self.groups.entry(group_id).or_default();
@@ -876,18 +881,9 @@ impl SharedUnicastProbeCache {
             super::retire_vec(&mut encoded_lengths, checkpoint);
             return;
         }
-        let encoded_maximum = encoded_lengths
-            .iter()
-            .inspect(|_| {
-                #[cfg(test)]
-                if self.prestaged_origin.is_some() {
-                    super::slice_timing::record_work("prestaged_max_length_visits", 1);
-                }
-                checkpoint();
-            })
-            .copied()
-            .max()
-            .unwrap_or(0);
+        #[cfg(test)]
+        super::slice_timing::record_work("prestaged_max_length_visits", 1);
+        checkpoint();
         group_entries.push(SharedUnicastProbeCacheEntry {
             announce,
             next_hop_override,
@@ -1758,6 +1754,7 @@ struct CleanPolicyTransitionProbe {
     target: CleanProbeTarget,
     cursor: usize,
     encoded_lengths: Vec<usize>,
+    encoded_maximum: usize,
 }
 
 type CleanProbePayload = (
@@ -1792,6 +1789,7 @@ impl CleanPolicyTransitionProbe {
     /// Move to the member's next payload; `false` once every one is proven.
     fn advance(&mut self) -> bool {
         self.cursor = 0;
+        self.encoded_maximum = 0;
         self.target = match (self.target, self.rules.is_some()) {
             (CleanProbeTarget::Raw, true) => CleanProbeTarget::Variant,
             (CleanProbeTarget::Variant, true) => CleanProbeTarget::Private,
@@ -2561,6 +2559,7 @@ mod shared_unicast_probe_cache_tests {
                     rechecks: Arc::new(AtomicUsize::new(0)),
                 }),
                 vec![64],
+                64,
                 &mut || {},
             );
         }
@@ -2576,6 +2575,7 @@ mod shared_unicast_probe_cache_tests {
                 rechecks: Arc::new(AtomicUsize::new(0)),
             }),
             vec![64],
+            64,
             &mut || {},
         );
         assert_eq!(
@@ -2594,6 +2594,7 @@ mod shared_unicast_probe_cache_tests {
                     rechecks: Arc::new(AtomicUsize::new(0)),
                 }),
                 vec![64],
+                64,
                 &mut || {},
             );
         }
@@ -2642,6 +2643,115 @@ mod shared_unicast_probe_cache_tests {
             MAX_SHARED_UNICAST_PROBE_COHORTS + 1,
             "a lookup must inspect only the requested group-id bucket"
         );
+    }
+
+    #[test]
+    fn clean_probe_advance_resets_maximum_and_store_counts_unconditionally() {
+        let visits = || {
+            super::super::slice_timing::group_work()
+                .get("prestaged_max_length_visits")
+                .copied()
+                .unwrap_or(0)
+        };
+        let announce: Arc<Vec<crate::route::Route>> = Vec::new().into();
+        let next_hop_override: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>> = Vec::new().into();
+        let snapshot: Arc<dyn crate::update::ExactExportSnapshot> = Arc::new(RefusingSnapshot {
+            profile: 1,
+            rechecks: Arc::new(AtomicUsize::new(0)),
+        });
+
+        let mut cache = SharedUnicastProbeCache::default();
+        assert!(cache.prestaged_origin.is_none());
+
+        let before = visits();
+        let mut checkpoints = 0;
+        cache.store(
+            1,
+            Arc::clone(&announce),
+            Arc::clone(&next_hop_override),
+            Arc::clone(&snapshot),
+            vec![],
+            0,
+            &mut || checkpoints += 1,
+        );
+        assert_eq!(visits() - before, 1);
+        assert_eq!(checkpoints, 1);
+        assert_eq!(cache.groups[&1][0].encoded_maximum, 0);
+
+        let before = visits();
+        checkpoints = 0;
+        cache.store(
+            2,
+            Arc::clone(&announce),
+            Arc::clone(&next_hop_override),
+            Arc::clone(&snapshot),
+            vec![192, 256, 256, 64],
+            256,
+            &mut || checkpoints += 1,
+        );
+        assert_eq!(visits() - before, 1);
+        assert_eq!(checkpoints, 1);
+        assert_eq!(cache.groups[&2][0].encoded_maximum, 256);
+
+        // CleanPolicyTransitionProbe::advance must reset cursor and encoded_maximum
+        // across Raw -> Variant -> Private -> done and for unruled Raw -> done.
+        let (sender, _rx) = tokio::sync::mpsc::channel(1);
+        let mut ruled = CleanPolicyTransitionProbe {
+            peer: PeerId::from_ipv4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
+            session_id: 1,
+            export_policy: None,
+            snapshot: Arc::clone(&snapshot),
+            sender: sender.clone(),
+            permit: None,
+            rules: Some(Box::new(PreparedRuleEnvelopes {
+                member: super::super::update_groups::MemberRules {
+                    variant: 0,
+                    exclusion: Arc::new(crate::update::RuleExclusion::default()),
+                    private: Vec::new(),
+                },
+                variant_permit: None,
+                private_announce: Arc::default(),
+                private_next_hop_override: Arc::default(),
+                private_build: None,
+                private_permit: None,
+            })),
+            plan: None,
+            target: CleanProbeTarget::Raw,
+            cursor: 1024,
+            encoded_lengths: Vec::new(),
+            encoded_maximum: 256,
+        };
+        assert!(ruled.advance());
+        assert!(ruled.target == CleanProbeTarget::Variant);
+        assert_eq!((ruled.cursor, ruled.encoded_maximum), (0, 0));
+
+        ruled.cursor = 512;
+        ruled.encoded_maximum = 192;
+        assert!(ruled.advance());
+        assert!(ruled.target == CleanProbeTarget::Private);
+        assert_eq!((ruled.cursor, ruled.encoded_maximum), (0, 0));
+
+        ruled.cursor = 128;
+        ruled.encoded_maximum = 64;
+        assert!(!ruled.advance());
+        assert_eq!((ruled.cursor, ruled.encoded_maximum), (0, 0));
+
+        let mut plain = CleanPolicyTransitionProbe {
+            peer: PeerId::from_ipv4(std::net::Ipv4Addr::new(10, 0, 0, 2)),
+            session_id: 2,
+            export_policy: None,
+            snapshot,
+            sender,
+            permit: None,
+            rules: None,
+            plan: None,
+            target: CleanProbeTarget::Raw,
+            cursor: 2048,
+            encoded_lengths: Vec::new(),
+            encoded_maximum: 256,
+        };
+        assert!(!plain.advance());
+        assert_eq!((plain.cursor, plain.encoded_maximum), (0, 0));
     }
 }
 
@@ -4063,7 +4173,11 @@ impl RibManager {
                             full_probe_count = full_probe_count.saturating_add(results.len());
                             probe.encoded_lengths.extend(
                                 results.into_iter().inspect(|_| checkpoint()).filter_map(|result| {
-                                    result.ok().map(|accepted| accepted.encoded_len)
+                                    result.ok().map(|accepted| {
+                                        probe.encoded_maximum =
+                                            probe.encoded_maximum.max(accepted.encoded_len);
+                                        accepted.encoded_len
+                                    })
                                 }),
                             );
                             probe.cursor = end;
@@ -4071,6 +4185,7 @@ impl RibManager {
                                 active_probe = Some(probe);
                             } else {
                                 let mut encoded_lengths = std::mem::take(&mut probe.encoded_lengths);
+                                let encoded_maximum = std::mem::take(&mut probe.encoded_maximum);
                                 if probe.target == CleanProbeTarget::Private {
                                     // Private rows are this member's own: no
                                     // sibling can reuse their proof.
@@ -4081,7 +4196,10 @@ impl RibManager {
                                         announce,
                                         next_hop_override,
                                         Arc::clone(&probe.snapshot),
-                                        encoded_lengths, &mut || checkpoint());
+                                        encoded_lengths,
+                                        encoded_maximum,
+                                        &mut || checkpoint(),
+                                    );
                                 }
                                 if probe.advance() {
                                     active_probe = Some(probe);
@@ -4179,6 +4297,7 @@ impl RibManager {
                                 target: CleanProbeTarget::Raw,
                                 cursor: 0,
                                 encoded_lengths: Vec::new(),
+                                encoded_maximum: 0,
                             }));
                         }
                     }
@@ -6227,10 +6346,16 @@ impl RibManager {
                         .inspect(|_| self.replacement_checkpoint(false))
                         .all(Result::is_ok)
                 {
+                    let mut encoded_maximum = 0;
                     let encoded_lengths = results
                         .iter()
                         .inspect(|_| self.replacement_checkpoint(false))
-                        .filter_map(|result| result.as_ref().ok().map(|result| result.encoded_len))
+                        .filter_map(|result| {
+                            result.as_ref().ok().map(|result| {
+                                encoded_maximum = encoded_maximum.max(result.encoded_len);
+                                result.encoded_len
+                            })
+                        })
                         .collect();
                     if let Some(precommit) = shared_unicast_precommit.as_mut() {
                         precommit.probe_cache.store(
@@ -6239,6 +6364,7 @@ impl RibManager {
                             Arc::clone(&next_hop_override),
                             Arc::clone(snapshot),
                             encoded_lengths,
+                            encoded_maximum,
                             &mut || self.replacement_checkpoint(false),
                         );
                     }
@@ -10725,14 +10851,17 @@ impl RibManager {
                         self.replacement_checkpoint(true);
                         return Err("shared payload exact-export probe rejected");
                     }
+                    let mut encoded_maximum = 0;
                     let encoded_lengths = results
                         .iter()
                         .inspect(|_| self.replacement_checkpoint(false))
                         .map(|result| {
-                            result
+                            let encoded_len = result
                                 .as_ref()
                                 .expect("successful probe validated above")
-                                .encoded_len
+                                .encoded_len;
+                            encoded_maximum = encoded_maximum.max(encoded_len);
+                            encoded_len
                         })
                         .collect();
                     probe_cache.store(
@@ -10741,6 +10870,7 @@ impl RibManager {
                         Arc::clone(next_hop_override),
                         Arc::clone(snapshot),
                         encoded_lengths,
+                        encoded_maximum,
                         &mut || self.replacement_checkpoint(false),
                     );
                     self.replacement_checkpoint(true);
