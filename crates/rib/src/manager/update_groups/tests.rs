@@ -1190,6 +1190,29 @@ fn strip_communities_chain(comms: Vec<u32>) -> PolicyChain {
 }
 
 #[test]
+fn paged_release_shares_equal_modified_winners_across_prefixes() {
+    let mut manager = staging_manager();
+    manager.group_ribs.insert(
+        PCB_GID,
+        per_client_best_group(Some(strip_communities_chain(vec![1, 2]))),
+    );
+    let mut winners = Vec::new();
+    for i in [1, 2] {
+        let p = prefix(i);
+        seed(&mut manager, cand_with_comm(p, OTHER1, 100, u32::from(i)));
+        let mut walk = crate::manager::distribution::release_pcb::ReleasePcb::default();
+        let prepared = (0..8)
+            .find_map(|_| manager.poll_release_pcb(PCB_GID, p, &mut walk, &mut 1))
+            .expect("one candidate completes in bounded polls");
+        let winner = &prepared.rows.announce[0];
+        assert_eq!(winner.prefix, p);
+        assert_eq!(winner.communities(), &[] as &[u32]);
+        winners.push(Arc::clone(&winner.attributes));
+    }
+    assert!(Arc::ptr_eq(&winners[0], &winners[1]));
+}
+
+#[test]
 fn release_ranks_crowded_per_client_best_candidates_in_pages() {
     let mut manager = staging_manager();
     let prefix = prefix(1);

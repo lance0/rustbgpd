@@ -28,7 +28,7 @@
 //! clone of the source `Arc` so the pointer cannot be reused and a saved result
 //! cannot follow a source that changes underneath it.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use rustbgpd_policy::{NextHopAction, RouteModifications};
 
@@ -38,10 +38,66 @@ use crate::fast_hash::ShardedMap;
 use crate::route::Route;
 use rustbgpd_wire::Prefix;
 
+/// A separate, weak export partition, not a second owner in the strong
+/// ingest table. Only live, fully equal outcomes can be reused. A conflict
+/// costs sharing, never a policy decision. Four ways leave room for both
+/// generations during a reload without a grow, a sweep or a collision chain.
+#[derive(Default)]
+pub(in crate::manager) struct ExportIntern {
+    pages: Vec<Option<Box<[ExportBucket]>>>,
+}
+
+type ExportBucket = [Weak<AttrSet>; 4];
+
+impl ExportIntern {
+    // 256K weak slots, allocated in 4 KiB pages on 64-bit hosts. Losing
+    // the last route drops the value and its vectors immediately; only
+    // the Arc allocation header and inline space can remain until reuse.
+    const PAGES: usize = 512;
+    const BUCKETS: usize = 128;
+
+    fn intern(&mut self, attrs: &mut Arc<AttrSet>) {
+        use std::hash::BuildHasher;
+
+        #[cfg(test)]
+        crate::manager::slice_timing::record_work("export_intern_lookups", 1);
+        let fingerprint = crate::fast_hash::FastState::default().hash_one(&**attrs);
+        self.intern_at(attrs, fingerprint);
+    }
+
+    fn intern_at(&mut self, attrs: &mut Arc<AttrSet>, fingerprint: u64) {
+        if self.pages.is_empty() {
+            self.pages.resize_with(Self::PAGES, || None);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            reason = "only the low 18 bits select slots"
+        )]
+        let index = fingerprint as usize;
+        let page = self.pages[index % Self::PAGES]
+            .get_or_insert_with(|| vec![ExportBucket::default(); Self::BUCKETS].into_boxed_slice());
+        let bucket = &mut page[index / Self::PAGES % Self::BUCKETS];
+        let mut replace = index / (Self::PAGES * Self::BUCKETS) % bucket.len();
+        for (i, slot) in bucket.iter().enumerate() {
+            if let Some(shared) = slot.upgrade() {
+                if shared == *attrs {
+                    *attrs = shared;
+                    return;
+                }
+            } else {
+                replace = i;
+            }
+        }
+        bucket[replace] = Arc::downgrade(attrs);
+    }
+}
+
 /// Memoized export-tail results, owned by one pass or by a paged build.
 #[derive(Default)]
 pub(in crate::manager) struct ExportMemo {
     entries: ShardedMap<usize, MemoEntry>,
+    /// Lent by the actor only for synchronous staging, never parked with a job.
+    unicast: Option<ExportIntern>,
 }
 
 struct MemoEntry {
@@ -160,6 +216,18 @@ impl PrestageBuffers {
 }
 
 impl ExportMemo {
+    pub(in crate::manager) fn attach(&mut self, partition: &mut ExportIntern) -> bool {
+        if self.unicast.is_some() {
+            return false; // Group staging inside an ordinary fanout.
+        }
+        self.unicast = Some(std::mem::take(partition));
+        true
+    }
+
+    pub(in crate::manager) fn detach(&mut self, partition: &mut ExportIntern) {
+        *partition = self.unicast.take().expect("attached export partition");
+    }
+
     #[cfg(feature = "bench-internals")]
     pub(in crate::manager) fn record_replacement_capacities(&self, manager: &super::RibManager) {
         manager.replacement_capacity(
@@ -200,19 +268,21 @@ impl ExportMemo {
         crate::adj_rib_out::release_sharded_map(&mut self.entries, checkpoint);
     }
 
-    fn entry(&mut self, attrs: &Arc<AttrSet>) -> &mut MemoEntry {
-        self.entries
-            .get_or_insert_with(Arc::as_ptr(attrs) as usize, || MemoEntry {
-                _source: Arc::clone(attrs),
-                aspath: None,
-                modified: Vec::new(),
-            })
+    fn entry<'a>(
+        entries: &'a mut ShardedMap<usize, MemoEntry>,
+        attrs: &Arc<AttrSet>,
+    ) -> &'a mut MemoEntry {
+        entries.get_or_insert_with(Arc::as_ptr(attrs) as usize, || MemoEntry {
+            _source: Arc::clone(attrs),
+            aspath: None,
+            modified: Vec::new(),
+        })
     }
 
     /// `AS_PATH` string for policy regex matching, memoized per source
     /// attribute set.
     pub(in crate::manager) fn aspath_str(&mut self, route: &Route) -> Arc<str> {
-        let entry = self.entry(&route.attributes);
+        let entry = Self::entry(&mut self.entries, &route.attributes);
         if entry.aspath.is_none() {
             let s = route
                 .as_path()
@@ -237,7 +307,12 @@ impl ExportMemo {
         if mods.is_empty() {
             return (modified, None);
         }
-        let (attrs, nh) = self.apply_attrs(&route.attributes, mods);
+        let (attrs, nh) = Self::apply_outcome(
+            &mut self.entries,
+            &route.attributes,
+            mods,
+            self.unicast.as_mut(),
+        );
         modified.attributes = attrs;
         if let Some(NextHopAction::Specific(addr)) = &nh {
             modified.next_hop = *addr;
@@ -253,7 +328,16 @@ impl ExportMemo {
         source: &Arc<AttrSet>,
         mods: &RouteModifications,
     ) -> (Arc<AttrSet>, Option<NextHopAction>) {
-        let entry = self.entry(source);
+        Self::apply_outcome(&mut self.entries, source, mods, None)
+    }
+
+    fn apply_outcome(
+        entries: &mut ShardedMap<usize, MemoEntry>,
+        source: &Arc<AttrSet>,
+        mods: &RouteModifications,
+        partition: Option<&mut ExportIntern>,
+    ) -> (Arc<AttrSet>, Option<NextHopAction>) {
+        let entry = Self::entry(entries, source);
         let found = entry.modified.iter().position(|(m, _, _)| m == mods);
         #[cfg(test)]
         crate::manager::slice_timing::record_work(
@@ -266,6 +350,9 @@ impl ExportMemo {
         }
         let mut attrs = Arc::clone(source);
         let nh = AttrSet::apply_export_modifications(&mut attrs, mods);
+        if let Some(partition) = partition {
+            partition.intern(&mut attrs);
+        }
         entry
             .modified
             .push((mods.clone(), Arc::clone(&attrs), nh.clone()));
@@ -378,6 +465,7 @@ mod tests {
         let mut staging = PrestageBuffers {
             memo: ExportMemo {
                 entries: ShardedMap::One(shard),
+                ..Default::default()
             },
             ..Default::default()
         };
@@ -571,6 +659,72 @@ mod tests {
         // Same content from the same source: shared.
         let (a2, _) = memo.apply(&r1, &med100);
         assert!(Arc::ptr_eq(&a.attributes, &a2.attributes));
+    }
+
+    #[test]
+    fn shared_results_keep_med_provenance_and_per_outcome_next_hop() {
+        let route = route(AttrSet::new(attrs(100)));
+        let mut partition = ExportIntern::default();
+        let mut memo = ExportMemo::default();
+        memo.attach(&mut partition);
+        let edits = |hop| RouteModifications {
+            set_next_hop: Some(hop),
+            ..Default::default()
+        };
+        let first = edits(NextHopAction::Self_);
+        let (a, ah) = memo.apply(&route, &first);
+        let lookups = || crate::manager::slice_timing::group_work()["export_intern_lookups"];
+        let before = lookups();
+        let (hit, _) = memo.apply(&route, &first);
+        assert!(Arc::ptr_eq(&a.attributes, &hit.attributes));
+        assert_eq!(lookups(), before);
+        memo.detach(&mut partition);
+
+        let mut other = ExportMemo::default();
+        other.attach(&mut partition);
+        // Specific(v4) writes NEXT_HOP. Restating the existing address
+        // gives the same attributes as Self_, but a different encoder action.
+        let addr = route.next_hop;
+        let (b, bh) = other.apply(&route, &edits(NextHopAction::Specific(addr)));
+        assert!(Arc::ptr_eq(&a.attributes, &b.attributes));
+        assert_eq!(ah, Some(NextHopAction::Self_));
+        assert_eq!(bh, Some(NextHopAction::Specific(addr)));
+        assert_eq!(b.next_hop, addr);
+        let new_addr = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 9));
+        let (changed, _) = other.apply(&route, &edits(NextHopAction::Specific(new_addr)));
+        assert_eq!(changed.next_hop, new_addr);
+        assert!(!Arc::ptr_eq(&a.attributes, &changed.attributes));
+
+        let (c, _) = other.apply(
+            &route,
+            &RouteModifications {
+                set_med: Some(50),
+                ..first
+            },
+        );
+        assert_eq!(a.attributes.as_slice(), c.attributes.as_slice());
+        assert!(!a.attributes.export_policy_med());
+        assert!(c.attributes.export_policy_med());
+        assert!(!Arc::ptr_eq(&a.attributes, &c.attributes));
+    }
+
+    #[test]
+    fn export_intern_collision_cannot_replace_a_route_with_unequal_attributes() {
+        let mut partition = ExportIntern::default();
+        let mut live = Vec::new();
+        for pref in 0..6 {
+            let mut set = AttrSet::new(attrs(pref));
+            partition.intern_at(&mut set, 0);
+            assert_eq!(set.as_slice(), attrs(pref));
+            live.push(set);
+        }
+        let mut equal = AttrSet::new(attrs(5));
+        partition.intern_at(&mut equal, 0);
+        assert!(Arc::ptr_eq(&equal, &live[5]));
+        drop(live);
+        let weak = Arc::downgrade(&equal);
+        drop(equal);
+        assert!(weak.upgrade().is_none());
     }
 
     #[test]

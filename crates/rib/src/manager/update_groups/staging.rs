@@ -372,6 +372,7 @@ impl RibManager {
         let paged_pcb_denials = pcb.as_ref().is_some_and(|pcb| pcb.paged_denials);
         let per_client_best;
         let adjust_rejections;
+        let borrowed;
         {
             let Some(group) = self.group_ribs.get(&gid) else {
                 return out;
@@ -387,6 +388,8 @@ impl RibManager {
             // handle must land in the installed chain's ADR-0096 term
             // hit counters, exactly like the per-peer path's handle.
             let chain = group.export_chain.as_ref().map(PolicyChain::share);
+            // A build page can also run outside an ordinary fanout.
+            borrowed = memo.attach(&mut self.export_intern);
             for prefix in prefixes {
                 #[cfg(test)]
                 super::super::slice_timing::record_work("group_staged_key", 1);
@@ -1019,6 +1022,9 @@ impl RibManager {
                 "group_growing_slab_slots",
                 crate::test_support::GROWING_SLAB_SLOTS.get() - growth_before.1,
             );
+        }
+        if borrowed {
+            memo.detach(&mut self.export_intern);
         }
         out
     }

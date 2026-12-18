@@ -63,14 +63,20 @@ impl RibManager {
     /// Spend `budget` candidate units on one prefix. A poll shares one budget
     /// across the prefixes it ranks.
     pub(in crate::manager) fn poll_release_pcb(
-        &self,
+        &mut self,
         gid: usize,
         prefix: Prefix,
         pcb: &mut ReleasePcb,
         budget: &mut usize,
     ) -> Option<PreparedPcb> {
+        // These winners are already modified when group staging consumes
+        // them. Share here, returning the partition even on a partial rank.
+        let group = self.group_ribs.get(&gid)?;
         let mut memo = ExportMemo::default();
-        self.poll_pcb_prefix(self.group_ribs.get(&gid)?, prefix, pcb, &mut memo, budget)
+        memo.attach(&mut self.export_intern);
+        let result = self.poll_pcb_prefix(group, prefix, pcb, &mut memo, budget);
+        memo.detach(&mut self.export_intern);
+        result
     }
 
     pub(in crate::manager) fn poll_first_group_pcb(
