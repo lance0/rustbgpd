@@ -11,6 +11,7 @@ struct BfdCouplingCounters {
     stop: AtomicU32,
     bfd_down: AtomicU32,
     start: AtomicU32,
+    check_links: AtomicU32,
 }
 
 /// Fake peer handle that counts Stop/Start without exiting (unlike
@@ -30,6 +31,9 @@ fn fake_bfd_peer_handle(counters: Arc<BfdCouplingCounters>) -> PeerHandle {
                 }
                 PeerCommand::Start => {
                     counters.start.fetch_add(1, Ordering::SeqCst);
+                }
+                PeerCommand::CheckLinks => {
+                    counters.check_links.fetch_add(1, Ordering::SeqCst);
                 }
                 _ => {}
             }
@@ -2154,6 +2158,55 @@ async fn link_local_bfd_follows_a_recreated_interface() {
             assert_eq!(session.revision, 3);
         }
     }
+}
+
+/// A link change handled by a wait inside the run loop's own reconcile work,
+/// before the loop parks, still gets its BFD scope move: nothing else wakes
+/// the loop (the link monitor is live, so there is no scope poll).
+///
+/// LOAD-BEARING: without another loop turn the refresh stays due and the
+/// BFD session keeps its old scope until some unrelated event.
+#[tokio::test(start_paused = true)]
+async fn link_change_handled_during_a_reconcile_wait_moves_bfd_scope() {
+    let counters = Arc::new(BfdCouplingCounters::default());
+    let (mut mgr, _desired_rx, reload_rx) =
+        link_local_bfd_mgr("eth1", false, fake_bfd_peer_handle(counters.clone()));
+    let (links, link_rx) = watch::channel(super::link_failover::snapshot_with("eth1", 9));
+    mgr = mgr.with_link_failover(link_rx);
+    for managed in mgr.peers.values_mut() {
+        managed.transport_config.fast_external_failover = true;
+    }
+    // Keep the loop's channels open, and close none it would wake for.
+    let (_commands, command_rx) = mpsc::channel(4);
+    mgr.rx = command_rx;
+    mgr.internal_rx = None;
+    let (rib_tx, mut rib_rx) = mpsc::channel(4);
+    mgr.rib_tx = rib_tx;
+    // The loop's first turn re-installs conditional advertisements and
+    // waits for the RIB's reply.
+    mgr.conditional_install_uncertain = true;
+    mgr.conditional_reconcile_pending = true;
+    let capture = super::wait_sites::conditional_capture().await;
+    let actor = answer_reload(reload_rx, rustbgpd_bfd::SessionState::Up);
+    let manager = tokio::spawn(mgr.run());
+
+    let Some(RibUpdate::InstallConditionalAdvertisements { reply, .. }) = rib_rx.recv().await
+    else {
+        panic!("the reconcile asks the RIB first");
+    };
+    links
+        .send(super::link_failover::snapshot_with("eth1", 9))
+        .unwrap();
+    wait_counter(&counters.check_links, 1).await;
+    reply.send(capture).unwrap();
+
+    let desired = tokio::time::timeout(Duration::from_secs(60), actor)
+        .await
+        .expect("the scope move runs without another wakeup")
+        .unwrap()
+        .expect("the actor was asked to replace the session");
+    assert_eq!(desired.sessions[0].scope_id, Some(9));
+    manager.abort();
 }
 
 /// An unheld strict peer whose interface is recreated is held again: its BGP
