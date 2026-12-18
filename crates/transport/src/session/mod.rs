@@ -1372,7 +1372,9 @@ struct AcceptedTransport {
 /// A dropped session must not free a whole outbound inventory in that one
 /// turn, whether its task returned from `run()` or was cancelled at an await
 /// point (`abort_for_transport_safety`, a `shutdown_timeout` expiry): the remainder
-/// goes to the paced release task. A cancelled or panicked session must also
+/// goes to the paced release task. Any in-flight `connect_task` is also aborted
+/// on drop so an aborted session never leaves an old-inventory dial detached. A
+/// cancelled or panicked session must also
 /// still end in the RIB and at the BMP collectors: the RIB-bound messages it
 /// held, and the end of an Established epoch it never closed, are delivered
 /// by their own task (see [`PeerSession::hand_off_rib_backlog`]), and the
@@ -1388,6 +1390,9 @@ struct AcceptedTransport {
 /// were bound for.
 impl Drop for PeerSession {
     fn drop(&mut self) {
+        if let Some(connect_task) = self.connect_task.take() {
+            connect_task.abort();
+        }
         self.clear_bmp_stream_repair();
         self.abandon_bmp_peer_down();
         self.close_bmp_epoch();
