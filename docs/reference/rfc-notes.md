@@ -2277,8 +2277,8 @@ or finite.
   and RPKI Invalid/Valid/NotFound types
   35/36/37.
 - The family-qualified rows (types 21/23) cover negotiated IPv4/IPv6
-  unicast and are omitted under effective Add-Path receive. Global type 20 is
-  emitted only when every negotiated family is IPv4/IPv6 unicast and
+  unicast and are omitted under effective unicast Add-Path receive. Global
+  type 20 is emitted only when every negotiated family is IPv4/IPv6 unicast and
   effective unicast Add-Path receive is inactive; otherwise it is omitted
   rather than undercounting routes from other families. Type 22 requires
   authoritative reject retention; types 35/36/37 require an authoritative

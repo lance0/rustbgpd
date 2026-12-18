@@ -7,4 +7,5 @@
   BGP-LS and RTC routes. It is now included only when every negotiated family
   is IPv4/IPv6 unicast and effective unicast Add-Path receive is inactive;
   otherwise it is omitted. Types 21/23 remain per negotiated
-  IPv4/IPv6-unicast family.
+  IPv4/IPv6-unicast family and are omitted under effective unicast Add-Path
+  receive.
