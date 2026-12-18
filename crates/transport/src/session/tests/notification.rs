@@ -103,7 +103,9 @@ fn session_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
         || (*metadata.level() == tracing::Level::WARN
             && matches!(
                 metadata.target(),
-                "rustbgpd_transport::session::inbound" | "rustbgpd_transport::session::io"
+                "rustbgpd_transport::session"
+                    | "rustbgpd_transport::session::inbound"
+                    | "rustbgpd_transport::session::io"
             ))
         || (*metadata.level() == tracing::Level::WARN
             && ["peer", "family", "route_type", "discarded"]

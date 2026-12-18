@@ -796,6 +796,15 @@ pub(crate) struct PeerSession {
     teardown_cause: Option<String>,
     /// Root cause of an in-flight local Cease/8 teardown.
     pending_outbound_teardown_cause: Option<crate::handle::SessionFailureCause>,
+    #[cfg(test)]
+    tcp_ao_apply_selection_override: Option<
+        Box<
+            dyn FnOnce() -> Result<
+                    crate::socket_opts::TcpAoRnextApplied,
+                    crate::handle::PeerCommandError,
+                > + Send,
+        >,
+    >,
     /// Latest query-time TCP-AO inspection for the currently owned stream.
     tcp_ao_info: Option<crate::TcpAoInfoSnapshot>,
     /// Secret-free configured MKT identity/rollover metadata. This survives
@@ -2903,6 +2912,8 @@ impl PeerSession {
             last_error_unix_ms: 0,
             teardown_cause: None,
             pending_outbound_teardown_cause: None,
+            #[cfg(test)]
+            tcp_ao_apply_selection_override: None,
             tcp_ao_info,
             tcp_ao_key_metadata,
             tcp_ao_protected,
@@ -3424,6 +3435,70 @@ impl PeerSession {
         &mut self,
         join_result: Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
     ) {
+        self.handle_writer_exit_inner(join_result, false).await;
+    }
+
+    /// Deliver a draining writer's exit after this task deliberately aborted it
+    /// (for example during TCP-AO connection discard): do not log the
+    /// cancellation as an unexpected writer failure, and always drive
+    /// `TcpConnectionFails` even if the writer happened to finish cleanly just
+    /// before the abort landed.
+    async fn handle_writer_exit_after_abort(
+        &mut self,
+        join_result: Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
+    ) {
+        self.handle_writer_exit_inner(join_result, true).await;
+    }
+
+    fn record_deliberate_writer_abort(
+        &mut self,
+        pending_outbound_cause: Option<crate::handle::SessionFailureCause>,
+    ) {
+        if pending_outbound_cause.is_none() {
+            self.record_transport_cause(
+                "TCP-AO key mutation failed; connection discarded".to_owned(),
+            );
+        }
+        self.session_telemetry_metric_lease
+            .latch_down_reason(SessionDownReason::TransportError);
+    }
+
+    fn discard_ended_connection_writer_exit(
+        &mut self,
+        join_result: &Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
+    ) {
+        if matches!(join_result, Err(error) if error.is_panic()) {
+            warn!(
+                peer = %self.peer_label,
+                "an ended connection's writer task panicked"
+            );
+        } else {
+            debug!(
+                peer = %self.peer_label,
+                "discarding an ended connection's writer exit"
+            );
+        }
+        if !self.writer_superseded
+            && !self.notification_ended_connection
+            && let Ok(Err(writer::WriterExit::Io(error))) = join_result
+        {
+            let cause = crate::handle::SessionFailureCause::WriterIo(error.kind());
+            self.set_last_error(cause.to_string());
+        }
+        // The expiry did happen; only its effect on the session is dropped.
+        if matches!(
+            join_result,
+            Ok(Err(writer::WriterExit::SendHoldExpired { .. }))
+        ) {
+            self.metrics.record_send_hold_expiration(&self.peer_label);
+        }
+    }
+
+    async fn handle_writer_exit_inner(
+        &mut self,
+        join_result: Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
+        deliberate_abort: bool,
+    ) {
         // In Connect or Active with no connection installed, an exiting
         // writer belongs to a connection that has already ended: a
         // replacement dial is in flight or has failed, or the reader already
@@ -3438,31 +3513,7 @@ impl PeerSession {
                 SessionState::Connect | SessionState::Active
             )
         {
-            if matches!(&join_result, Err(error) if error.is_panic()) {
-                warn!(
-                    peer = %self.peer_label,
-                    "an ended connection's writer task panicked"
-                );
-            } else {
-                debug!(
-                    peer = %self.peer_label,
-                    "discarding an ended connection's writer exit"
-                );
-            }
-            if !self.writer_superseded
-                && !self.notification_ended_connection
-                && let Ok(Err(writer::WriterExit::Io(error))) = &join_result
-            {
-                let cause = crate::handle::SessionFailureCause::WriterIo(error.kind());
-                self.set_last_error(cause.to_string());
-            }
-            // The expiry did happen; only its effect on the session is dropped.
-            if matches!(
-                join_result,
-                Ok(Err(writer::WriterExit::SendHoldExpired { .. }))
-            ) {
-                self.metrics.record_send_hold_expiration(&self.peer_label);
-            }
+            self.discard_ended_connection_writer_exit(&join_result);
             return;
         }
         // A local Cease/8 cause owns the diagnostic until the writer exit
@@ -3471,11 +3522,15 @@ impl PeerSession {
         // independent connection failure to become visible.
         let pending_outbound_cause = self.pending_outbound_teardown_cause.take();
         match join_result {
-            Ok(Ok(())) => {
-                debug!(peer = %self.peer_label, "writer task exited cleanly");
-                return;
+            Ok(Ok(()) | Err(writer::WriterExit::CloseWriteExpired)) => {
+                if matches!(join_result, Ok(Ok(()))) {
+                    debug!(peer = %self.peer_label, "writer task exited cleanly");
+                }
+                if !deliberate_abort {
+                    return;
+                }
+                self.record_deliberate_writer_abort(pending_outbound_cause);
             }
-            Ok(Err(writer::WriterExit::CloseWriteExpired)) => return,
             Ok(Err(writer::WriterExit::SendHoldExpired { limit })) => {
                 // The writer already logged the expiry at `warn`.
                 self.metrics.record_send_hold_expiration(&self.peer_label);
@@ -3525,6 +3580,13 @@ impl PeerSession {
                 }
                 self.session_telemetry_metric_lease
                     .latch_down_reason(SessionDownReason::TransportError);
+            }
+            Err(e) if deliberate_abort && e.is_cancelled() => {
+                debug!(
+                    peer = %self.peer_label,
+                    "aborted draining writer task during local connection discard"
+                );
+                self.record_deliberate_writer_abort(pending_outbound_cause);
             }
             Err(e) => {
                 let cause = if e.is_cancelled() {
