@@ -977,10 +977,13 @@ before sending the configuration to the daemon. Below `operator_only`, a
 candidate sent over the API (diff, plan, or EVPN apply) may name only `.rpol`
 files, `rpol_roots` and dataset files that resolve under the running config's
 policy directories: its `[policy] rpol_roots` and the directories of its
-`.rpol` and dataset files. The daemon resolves those directories when it
-accepts the config at boot or on SIGHUP and holds them until the next accepted
-reload, so a directory or symlink replaced in between does not move them; a
-config committed over the API keeps the directories already resolved. An
+`.rpol` and dataset files. The daemon resolves each configured policy directory
+when that path is first accepted at boot or on a SIGHUP that introduces or
+changes it in the config text, and keeps that resolved identity across API
+commits and across subsequent SIGHUPs whose config still names the same path
+(logging a warning if the on-disk target moved). A directory or symlink swapped
+in between is therefore not adopted by a no-change or timer-driven SIGHUP; edit
+the config to name the new path and reload to adopt a new confinement root. An
 `rpol_roots` entry that is a regular file admits only that file, as a path the
 candidate names; the directory around it is not a policy directory. Unless
 another policy directory covers that directory, this has two consequences below
