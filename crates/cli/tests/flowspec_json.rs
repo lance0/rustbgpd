@@ -177,6 +177,18 @@ async fn flowspec_json_covers_proto_fields() {
             "communities": [], "extended_communities": [],
         })
     );
+    let mut expected_v2 = rows.clone();
+    for row in expected_v2.as_array_mut().unwrap() {
+        assert!(row.as_object_mut().unwrap().remove("components").is_some());
+    }
+    for (version, format_version, expected) in [("1", "1.6", &rows), ("2", "2.0", &expected_v2)] {
+        let output = run(&["--json", "--json-version", version, "flowspec"]);
+        assert!(output.status.success(), "{output:?}");
+        let versioned: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(versioned["format"], "rbgp-json");
+        assert_eq!(versioned["format_version"], format_version);
+        assert_eq!(&versioned["data"], expected, "version {version}");
+    }
 
     server
         .state
@@ -654,7 +666,30 @@ async fn received_flowspec_json_projection_covers_proto_fields_and_pending_resul
     assert!(output.status.success(), "{output:?}");
     let versioned: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(versioned["format_version"], "1.6");
-    assert_eq!(versioned["data"], serde_json::json!(expected));
+    assert_eq!(versioned["data"], serde_json::json!(expected.clone()));
+
+    let output = run(&[
+        "--json-version",
+        "2",
+        "--json",
+        "flowspec",
+        "received",
+        "2001:db8::1",
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let versioned: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(versioned["format_version"], "2.0");
+    let mut expected_v2 = serde_json::json!(expected);
+    for row in expected_v2.as_array_mut().unwrap() {
+        assert!(
+            row["route"]
+                .as_object_mut()
+                .unwrap()
+                .remove("components")
+                .is_some()
+        );
+    }
+    assert_eq!(versioned["data"], expected_v2);
 
     *server.state.list_flowspec_response.lock().await = proto::ListFlowSpecResponse {
         routes: Vec::new(),
@@ -899,6 +934,11 @@ async fn advertised_flowspec_projects_rows_and_selector() {
     *server.state.list_flowspec_response.lock().await = proto::ListFlowSpecResponse {
         advertised_view: true,
         routes: vec![proto::FlowSpecRouteEntry {
+            components: vec![proto::FlowSpecComponent {
+                r#type: 1,
+                prefix: "192.0.2.0/24".into(),
+                ..Default::default()
+            }],
             peer_address: "0.0.0.0".into(),
             afi_safi: proto::AddressFamily::Ipv6Flowspec as i32,
             communities: vec![(65000 << 16) | 0x002a],
@@ -906,23 +946,56 @@ async fn advertised_flowspec_projects_rows_and_selector() {
         }],
         ..Default::default()
     };
-    let output = Command::new(env!("CARGO_BIN_EXE_rbgp"))
-        .args([
-            "--addr",
-            &server.addr,
-            "--json",
-            "flowspec",
-            "advertised",
-            "2001:db8::1",
-            "-a",
-            "ipv6_flowspec",
-        ])
-        .output()
-        .unwrap();
-    assert!(output.status.success(), "{output:?}");
-    let rows: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(rows[0]["peer_address"], "0.0.0.0");
-    assert_eq!(rows[0]["communities"], serde_json::json!(["65000:42"]));
+    let run = |version: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_rbgp"));
+        command.args(["--addr", &server.addr, "--json"]);
+        if let Some(version) = version {
+            command.args(["--json-version", version]);
+        }
+        command
+            .args([
+                "flowspec",
+                "advertised",
+                "2001:db8::1",
+                "-a",
+                "ipv6_flowspec",
+            ])
+            .output()
+            .unwrap()
+    };
+    for (version, format_version, keep_components) in [
+        (None, None, true),
+        (Some("1"), Some("1.6"), true),
+        (Some("2"), Some("2.0"), false),
+    ] {
+        let output = run(version);
+        assert!(output.status.success(), "{version:?}: {output:?}");
+        let document: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        let payload = match format_version {
+            Some(format_version) => {
+                assert_eq!(document["format"], "rbgp-json");
+                assert_eq!(document["format_version"], format_version);
+                &document["data"]
+            }
+            None => &document,
+        };
+        assert_eq!(payload[0]["peer_address"], "0.0.0.0");
+        assert_eq!(payload[0]["communities"], serde_json::json!(["65000:42"]));
+        assert_eq!(
+            payload[0]["component_details"],
+            serde_json::json!([{
+                "type": 1, "prefix": "192.0.2.0/24", "value": "", "offset": 0
+            }])
+        );
+        if keep_components {
+            assert_eq!(
+                payload[0]["components"],
+                serde_json::json!(["dest=192.0.2.0/24"])
+            );
+        } else {
+            assert!(payload[0].get("components").is_none());
+        }
+    }
     assert_eq!(
         *server.state.last_list_flowspec.lock().await,
         Some(proto::ListFlowSpecRequest {
