@@ -393,6 +393,34 @@ impl Burst {
     }
 }
 
+/// The first UPDATE hands off to the ORR drain. The drain's own yield
+/// after the second UPDATE is too late to separate the two polls.
+#[tokio::test(start_paused = true)]
+async fn owed_resume_hands_off_before_the_next_bgpls_update() {
+    let mut burst = Burst::new();
+    burst.manager.flush_poll_budget = Duration::MAX;
+    burst.manager.after_owed_cut().await;
+    for metric in [5, 6] {
+        burst
+            .tx
+            .try_send(bgpls_update(0, vec![first_link(metric)]))
+            .unwrap();
+    }
+    let before = spf_runs(&burst.metrics);
+    let mut actor = Box::pin(burst.manager.run_actor());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        spf_runs(&burst.metrics),
+        before,
+        "second UPDATE shared the first poll"
+    );
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(spf_runs(&burst.metrics), before + 2, "one SPF per vantage");
+    drop(burst.tx);
+    assert_eq!(actor.await.orr_rebuild_owed_updates, 0);
+}
+
 /// BGP-LS UPDATEs queued back to back rebuild the ORR cache once, when the
 /// last one is dispatched, and leave the cache a one-by-one feed builds.
 #[test]

@@ -682,6 +682,45 @@ fn long_batch(address: Ipv4Addr) -> RibUpdate {
     )
 }
 
+/// A reconnect re-arms the stale timer at zero. The queued read belongs
+/// to that timer's cutoff, but not to the reconnect's poll.
+#[tokio::test(start_paused = true)]
+async fn owed_resume_hands_off_before_draining_a_newly_due_expiry() {
+    let (tx, rx) = mpsc::channel(4);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.flush_poll_budget = Duration::MAX;
+    let _old = connect_peer(&mut manager, SOURCE, 1, false, false);
+    manager.handle_update(received(SOURCE, 1, vec![make_route(followed(), SOURCE)]));
+    while manager.process_next_route_chunk() {}
+    manager.handle_update(restart(SOURCE, 1, 120, 0));
+    manager.after_owed_cut().await;
+    let (out, _new) = mpsc::channel(16);
+    tx.try_send(super::lifecycle::test_peer_up(source(), 2, out))
+        .unwrap();
+    let (reply, mut before) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    let mut actor = Box::pin(manager.run_actor());
+    assert!(
+        actor
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(before.is_empty(), "cutoff drain shared the reconnect poll");
+    let (reply, after) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    assert!(
+        actor
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(before.try_recv().unwrap(), 1);
+    drop(tx);
+    let _ = actor.await;
+    assert_eq!(after.await.unwrap(), 0, "handoff enlarged the cutoff");
+}
+
 /// Polls the actor without letting it sleep until it has answered the
 /// barrier queued behind the updates under test.
 pub(super) fn run_until(

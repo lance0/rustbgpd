@@ -9261,6 +9261,14 @@ impl RibManager {
             // resync tick, a prestage slice, a deferred registration, a
             // validation chunk) can stage from the older cache.
             if self.orr_rebuild_owed_updates > 0 {
+                // The ORR drain yields after dispatch. End an open owed
+                // intake run before it admits the next BGP-LS update.
+                if matches!(self.owed_resume, OwedResume::Ingest(_))
+                    && primary_run.take_active(&self.actor_suspended)
+                {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 if self.drain_ready_updates().await {
                     primary_run.clear();
                     continue;
@@ -9669,6 +9677,20 @@ impl RibManager {
             let (llgr_due, wake_llgr) = schedule(ExpiryTimer::LlgrStale, llgr_due);
             let (refresh_due, wake_refresh) = schedule(ExpiryTimer::RefreshWindow, refresh_due);
             let selection_due = selection_due && !cutoffs.yields(ExpiryTimer::SelectionDeferral);
+            // Capture the cutoff before yielding: arrivals during the
+            // handoff must not join the pre-deadline backlog.
+            if (rtc_eor_due
+                || conditional_due
+                || gr_due
+                || llgr_due
+                || refresh_due
+                || selection_due)
+                && matches!(self.owed_resume, OwedResume::Ingest(_))
+                && primary_run.take_active(&self.actor_suspended)
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
             if rtc_eor_due {
                 // A queued RT-Constrain EoR releases the hold with its
                 // membership applied; let it win over the cap. RFC 4684 §6

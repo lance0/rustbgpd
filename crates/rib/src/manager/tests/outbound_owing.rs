@@ -4064,6 +4064,65 @@ async fn owed_resume_batches_unchanged_updates_before_the_next_receiver() {
     assert_eq!(observed, [1, 1], "primary polls at 64 and 256 updates");
 }
 
+/// Change the owed key and add fresh ones. Compare every receiver with
+/// a continuously credited peer, including the last attribute replacement.
+#[tokio::test(start_paused = true)]
+async fn owed_resume_batches_changed_routes_at_eight_and_thirty_two_receivers() {
+    use super::lifecycle::test_routes_received;
+
+    for count in [8_u8, 32] {
+        let (tx, rx) = mpsc::channel(16);
+        let mut m = manager(32);
+        m.rx = rx;
+        m.flush_poll_budget = Duration::MAX;
+        let source = peer_v4(SOURCE);
+        let _source = up(&mut m, source, ipv4_sendable());
+        let mut reference = up(
+            &mut m,
+            peer_v4(Ipv4Addr::new(10, 0, 34, 0)),
+            ipv4_sendable(),
+        );
+        let mut charges = Vec::new();
+        let mut outputs = Vec::new();
+        for i in 1..=count {
+            let peer = peer_v4(Ipv4Addr::new(10, 0, 34, i));
+            outputs.push(up(&mut m, peer, ipv4_sendable()));
+            charges.push(crate::OutboundCharge::new(
+                &m.outbound_credit_handle(peer),
+                32,
+            ));
+        }
+        received(&mut m, vec![route(0, 0)], vec![], vec![], vec![]);
+        assert_eq!(m.owing_peers.len(), usize::from(count));
+        drop(charges);
+        m.after_owed_cut().await;
+        for variant in 1..=8 {
+            tx.try_send(test_routes_received(
+                source,
+                vec![route(variant % 4, variant)],
+            ))
+            .unwrap();
+        }
+        let (reply, mut behind) = oneshot::channel();
+        tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+        let mut actor = Box::pin(m.run_actor());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        assert_eq!(behind.try_recv(), Ok(4), "K={count}: one primary poll");
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        let mut expected = Wire::default();
+        expected.apply(&send_all(&mut reference));
+        assert_eq!(expected.unicast.len(), 4);
+        for mut out in outputs {
+            let mut actual = Wire::default();
+            actual.apply(&send_all(&mut out));
+            assert_eq!(actual, expected, "K={count}");
+        }
+        drop(tx);
+        assert!(actor.await.owing_peers.is_empty());
+    }
+}
+
 /// A shared retry that became due during inspection must let the head
 /// through, then start its owed send in a separate poll.
 #[tokio::test(start_paused = true)]
