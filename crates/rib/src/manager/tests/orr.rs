@@ -3351,10 +3351,14 @@ async fn expiry_cutoff_is_captured_mid_bgpls_burst_before_post_deadline_updates(
         tx.try_send(update).unwrap();
     }
     drop(tx);
-    // Poll 1 dispatches UPDATE #1 and UPDATE #2 at t=0 (before GrStale is due)
-    // and yields mid-burst with only pre-deadline UPDATE #3 queued.
+    // Poll at t=0 (before GrStale is due) until UPDATE #1 and UPDATE #2 have
+    // been dispatched and the actor yields mid-burst with only pre-deadline
+    // UPDATE #3 queued. Loop so a slow UPDATE #1 hitting the wall-clock flush
+    // budget still advances to UPDATE #2 before paused time moves.
     let mut actor = Box::pin(manager.run_actor());
-    assert!(!poll_once(&mut actor).await, "actor must yield mid-burst");
+    while seen.load(std::sync::atomic::Ordering::SeqCst) < 2 {
+        assert!(!poll_once(&mut actor).await, "actor must yield mid-burst");
+    }
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 2);
     // Advance paused time past the GrStale deadline while only UPDATE #3 is
     // queued; Poll 2 must capture cutoff=1 before draining UPDATE #3.
