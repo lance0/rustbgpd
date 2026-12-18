@@ -959,7 +959,8 @@ because `prefixes_sent` now accepts `null`. Use `--json-version 2` for
 `components` field; `--json-version 1` remains available at 1.6 and keeps
 `components`. Other supported commands still use `--json-version 1` and report
 version 1.6. In either version, `data` contains the plain `-j` result,
-including empty arrays and bounded-list metadata.
+including empty arrays and bounded-list metadata, except that FlowSpec version
+2 omits `components`.
 The version describes the CLI JSON representation, not the daemon version.
 Version 1.1 adds inbound `path_id` to advertised-explain ORR candidates, so
 multiple paths from the same peer and next hop remain distinguishable.

@@ -726,8 +726,9 @@ async fn neighbor_json_version_requires_major_two_and_others_reject_it() {
         assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            stderr.contains("--json-version 2 is only supported for `neighbor` and `summary`")
-                && stderr.contains("use --json-version 1"),
+            stderr.contains(
+                "--json-version 2 is only supported for `neighbor`, `summary`, and `flowspec`"
+            ) && stderr.contains("use --json-version 1"),
             "{args:?}: {stderr}"
         );
         assert!(
