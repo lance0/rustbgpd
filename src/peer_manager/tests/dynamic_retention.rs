@@ -1449,6 +1449,7 @@ async fn other_as_collision_winner_releases_the_retained_identity() {
 
 pub(super) mod ended_import;
 mod import_commit;
+mod preregistration;
 
 /// Park a committed import edit on the retained member's RIB acknowledgement
 /// without adding a third live session to the operator-read matrix.
@@ -1466,7 +1467,6 @@ pub(super) async fn drive_retained_import_wait(manager: &mut PeerManager) {
         .insert(key(MEMBER), (peer, through));
     manager.commit_import_retention().await.unwrap();
 }
-mod preregistration;
 
 /// A collision verdict for a retained member's candidate waits for the
 /// policy walk that owns the actor. The candidate's OPEN, from another AS,

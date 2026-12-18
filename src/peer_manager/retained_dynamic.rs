@@ -541,7 +541,7 @@ impl PeerManager {
         let current = &self.current_config;
         let old_ranges = ranges(previous);
         let new_ranges = ranges(current);
-        let mut changes = HashMap::new();
+        let mut by_group = HashMap::new();
         let mut changed = |range: &AcceptedDynamicRange| {
             let key = (range.addr, range.prefix_len);
             let (Some(old_range), Some(new_range)) = (old_ranges.get(&key), new_ranges.get(&key))
@@ -554,7 +554,7 @@ impl PeerManager {
             }
             let name = new_range.peer_group.as_str();
             let (old_asn, new_asn) = (old_range.remote_asn, new_range.remote_asn);
-            *changes.entry((name, old_asn, new_asn)).or_insert_with(|| {
+            *by_group.entry((name, old_asn, new_asn)).or_insert_with(|| {
                 let (Ok(old), Ok(mut new)) = (
                     previous.retained_dynamic_import(range.addr, old_asn, name),
                     current.retained_dynamic_import(range.addr, new_asn, name),

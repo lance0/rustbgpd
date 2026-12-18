@@ -380,6 +380,7 @@ async fn changing_a_local_as_range_to_accept_any_requires_external_import() {
     assert_eq!(retention(&mgr.rib_tx, peer).await.stale_routes, 0);
     rib.abort();
 }
+
 #[tokio::test]
 async fn live_member_retiring_after_apply_still_owes_its_purge_at_commit() {
     let (mut mgr, _, rib) = manager_with_rib();
@@ -570,6 +571,7 @@ fn retained_import_follows_inline_override_honor_and_missing_policy_rules() {
     ));
     assert!(resolve(&config, config.global.asn).is_none());
 }
+
 #[tokio::test]
 async fn global_rename_purges_only_the_member_inheriting_that_import() {
     let (mut mgr, _, rib) = manager_with_rib();
@@ -619,6 +621,7 @@ async fn global_rename_purges_only_the_member_inheriting_that_import() {
     assert_eq!(loc_rib_count(&mgr.rib_tx).await, 1);
     rib.abort();
 }
+
 #[tokio::test]
 async fn sequential_rename_cannot_assume_an_unresolved_import_is_unchanged() {
     Box::pin(rename_chain(true)).await;
