@@ -44,6 +44,58 @@ fn expect_marker(feeds: &mut [mpsc::Receiver<OutboundRouteUpdate>], tag: u32) {
     }
 }
 
+/// Accepting a cohort parks its first phase. It must not spend that
+/// phase's page budget in the poll that admitted the policy command.
+#[tokio::test(start_paused = true)]
+async fn owed_resume_hands_off_before_the_first_cohort_phase() {
+    let (mut manager, peers, _feeds) = direct_clean_transition_manager(2, 2, None);
+    // The fixture defers the source's registration. Its alternating intake
+    // already yields after every dispatch, masking the owed-resume path.
+    manager.advance_pending_initial_registration();
+    assert!(!manager.registration_runnable());
+    let (tx, rx) = mpsc::channel(1);
+    manager.rx = rx;
+    manager.flush_poll_budget = Duration::MAX;
+    manager.after_owed_cut().await;
+    let metrics = manager.metrics.clone();
+    let polls = || {
+        histogram_sample_counts_by_label(
+            &metrics,
+            "bgp_rib_policy_transition_actor_poll_duration_seconds",
+            "poll_kind",
+        )
+        .values()
+        .sum::<u64>()
+    };
+    let (reply, response) = oneshot::channel();
+    tx.try_send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
+        replacements: peers
+            .into_iter()
+            .map(|peer| crate::update::PeerExportPolicyReplacement {
+                original_registration: None,
+                peer,
+                export_policy: Some(community_chain(0xFDE8_2102)),
+            })
+            .collect(),
+        reply,
+    })
+    .unwrap();
+    let mut actor = Box::pin(manager.run_actor());
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert!(gauge_metric_value(&metrics, "bgp_rib_policy_transition_in_progress", &[]) > 0.5);
+    assert_eq!(polls(), 0, "first phase shared admission's poll");
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(polls(), 1);
+    drop(tx);
+    let _ = actor.await;
+    assert_eq!(
+        response.await.unwrap(),
+        Ok(crate::update::ExportPolicyCohortOutcome::Committed)
+    );
+}
+
 #[test]
 fn cold_discovery_is_paged_on_prepare_and_fenced_rollback() {
     let old = one_prefix_chain(0xFDE8_2101);

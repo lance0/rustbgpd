@@ -1710,6 +1710,13 @@ impl PrimaryRunBudget {
         self.started.take().is_some()
     }
 
+    /// Only owed intake borrows a batch of dispatches. Hand off before
+    /// another owner spends its own page budget in that same poll.
+    fn take_owed_run(&mut self, manager: &RibManager) -> bool {
+        matches!(manager.owed_resume, OwedResume::Ingest(_))
+            && self.take_active(&manager.actor_suspended)
+    }
+
     /// Clear the open primary run after a branch that already suspended.
     fn clear(&mut self) {
         self.started = None;
@@ -9153,6 +9160,15 @@ impl RibManager {
                     self.service_deadline = Some(next);
                 }
             }
+            // Service can arm a stale sweep before the normal timer arms,
+            // and the last dispatch can have accepted a policy cohort.
+            // Both owners yield *after* their page, too late for entry.
+            if (self.stale_expiry.is_some() || self.pending_clean_policy_transition.is_some())
+                && primary_run.take_owed_run(&self)
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
             if self.source_departure.is_none()
                 && let Some(expiry) = self.stale_expiry.take()
             {
@@ -9266,6 +9282,10 @@ impl RibManager {
             if self.orr_rebuild_owed_updates > 0 {
                 let deadlines = self.protocol_deadlines();
                 self.observe_page_cutoffs(deadlines, tokio::time::Instant::now());
+                if primary_run.take_owed_run(&self) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 if self.drain_ready_updates().await {
                     primary_run.clear();
                     continue;
@@ -9682,8 +9702,7 @@ impl RibManager {
                 || llgr_due
                 || refresh_due
                 || selection_due)
-                && matches!(self.owed_resume, OwedResume::Ingest(_))
-                && primary_run.take_active(&self.actor_suspended)
+                && primary_run.take_owed_run(&self)
             {
                 tokio::task::yield_now().await;
                 continue;
@@ -9743,9 +9762,7 @@ impl RibManager {
             } else if resync_due {
                 // The shared retry can become due during the intake run
                 // between owed pages. Give it a fresh poll as well.
-                if matches!(self.owed_resume, OwedResume::Ingest(_))
-                    && primary_run.take_active(&self.actor_suspended)
-                {
+                if primary_run.take_owed_run(&self) {
                     tokio::task::yield_now().await;
                     continue;
                 }

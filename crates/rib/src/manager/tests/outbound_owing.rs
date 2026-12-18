@@ -4070,6 +4070,22 @@ async fn owed_resume_batches_unchanged_updates_before_the_next_receiver() {
 async fn owed_resume_batches_changed_routes_at_eight_and_thirty_two_receivers() {
     use super::lifecycle::test_routes_received;
 
+    fn final_routes(updates: &[OutboundRouteUpdate]) -> BTreeMap<(Prefix, u32), &Route> {
+        let mut routes = BTreeMap::new();
+        for update in updates {
+            for key in update.unicast_withdrawals() {
+                assert!(routes.remove(key).is_some());
+            }
+            for (i, route) in update.announce.iter().enumerate() {
+                if update.announces(i) {
+                    assert!(update.next_hop_override.get(i).is_none_or(Option::is_none));
+                    routes.insert((route.prefix, route.path_id), route);
+                }
+            }
+        }
+        routes
+    }
+
     for count in [8_u8, 32] {
         let (tx, rx) = mpsc::channel(16);
         let mut m = manager(32);
@@ -4097,11 +4113,10 @@ async fn owed_resume_batches_changed_routes_at_eight_and_thirty_two_receivers() 
         drop(charges);
         m.after_owed_cut().await;
         for variant in 1..=8 {
-            tx.try_send(test_routes_received(
-                source,
-                vec![route(variant % 4, variant)],
-            ))
-            .unwrap();
+            let mut changed = route(variant % 4, variant);
+            changed.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, u8::try_from(variant).unwrap()));
+            tx.try_send(test_routes_received(source, vec![changed]))
+                .unwrap();
         }
         let (reply, mut behind) = oneshot::channel();
         tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
@@ -4110,13 +4125,16 @@ async fn owed_resume_batches_changed_routes_at_eight_and_thirty_two_receivers() 
         assert!(actor.as_mut().poll(&mut cx).is_pending());
         assert_eq!(behind.try_recv(), Ok(4), "K={count}: one primary poll");
         assert!(actor.as_mut().poll(&mut cx).is_pending());
-        let mut expected = Wire::default();
-        expected.apply(&send_all(&mut reference));
-        assert_eq!(expected.unicast.len(), 4);
+        let baseline = send_all(&mut reference);
+        let expected = final_routes(&baseline);
+        assert_eq!(expected.len(), 4);
         for mut out in outputs {
-            let mut actual = Wire::default();
-            actual.apply(&send_all(&mut out));
-            assert_eq!(actual, expected, "K={count}");
+            let updates = send_all(&mut out);
+            let actual = final_routes(&updates);
+            assert_eq!(actual.len(), expected.len(), "K={count}");
+            for (key, route) in &expected {
+                super::dataplane_paging::assert_route_field_equivalent(actual[key], route);
+            }
         }
         drop(tx);
         assert!(actor.await.owing_peers.is_empty());

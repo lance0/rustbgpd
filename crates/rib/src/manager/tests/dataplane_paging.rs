@@ -271,7 +271,7 @@ fn peer_group_version_advances_only_on_content_change() {
     assert_eq!(snapshot.observed_version, inserted_again.unwrap());
 }
 
-fn assert_route_field_equivalent(actual: &Route, expected: &Route) {
+pub(super) fn assert_route_field_equivalent(actual: &Route, expected: &Route) {
     assert_eq!(actual.prefix, expected.prefix);
     assert_eq!(actual.next_hop, expected.next_hop);
     assert_eq!(actual.link_local_next_hop, expected.link_local_next_hop);
@@ -286,6 +286,7 @@ fn assert_route_field_equivalent(actual: &Route, expected: &Route) {
     assert_eq!(actual.path_id, expected.path_id);
     assert_eq!(actual.validation_state, expected.validation_state);
     assert_eq!(actual.aspa_state, expected.aspa_state);
+    assert_eq!(actual.received_as_path, expected.received_as_path);
     assert_eq!(actual.aspa_context, expected.aspa_context);
 }
 
