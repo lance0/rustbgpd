@@ -4092,75 +4092,95 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         }
     }
 
-    // 2. Named policy definitions (may reference neighbor_sets).
-    for name in policy_diff
+    // 2. Named policy definitions (may reference neighbor_sets). One snapshot
+    // apply resolves and refreshes a peer once even when it references
+    // several changed definitions.
+    let definition_names: Vec<String> = policy_diff
         .definitions_added
         .iter()
         .chain(policy_diff.definitions_changed.iter())
-    {
-        let bucket = if policy_diff.definitions_added.contains(name) {
+        .cloned()
+        .collect();
+    if !definition_names.is_empty() {
+        let mut events = Vec::with_capacity(definition_names.len());
+        let mut mutations = Vec::with_capacity(definition_names.len());
+        for name in &definition_names {
+            let bucket = if policy_diff.definitions_added.contains(name) {
+                "policy.add"
+            } else {
+                "policy.change"
+            };
+            let Some(definition) = policy_admin::named_policy_from_config(&new_config, name) else {
+                return acknowledge_partial(
+                    &progress,
+                    working_config,
+                    &desired_snapshot,
+                    ReloadStepFailure {
+                        bucket,
+                        target: name.clone(),
+                        error: format!(
+                            "internal: policy {name:?} present in diff but not resolvable from new config"
+                        )
+                        .into(),
+                    },
+                )
+                .await;
+            };
+            events.push(ConfigEvent::SetPolicy {
+                name: name.clone(),
+                definition: definition.clone(),
+                ack: None,
+            });
+            mutations.push((name.clone(), definition));
+        }
+        let failure_bucket = if policy_diff.definitions_added.contains(&definition_names[0]) {
             "policy.add"
         } else {
             "policy.change"
         };
-        let Some(definition) = policy_admin::named_policy_from_config(&new_config, name) else {
-            return acknowledge_partial(
-                &progress,
-                working_config,
-                &desired_snapshot,
-                ReloadStepFailure {
-                    bucket,
-                    target: name.clone(),
-                    error: format!(
-                        "internal: policy {name:?} present in diff but not resolvable from new config"
-                    ).into(),
-                },
-            ).await;
-        };
-        let event = ConfigEvent::SetPolicy {
-            name: name.clone(),
-            definition: definition.clone(),
-            ack: None,
-        };
-        match catalog_step(
+        if let Err(failure) = catalog_step(
             peer_mgr_tx,
             &mut progress,
-            OwnedCatalogMutation::SetPolicy {
-                name: name.clone(),
-                definition: Box::new(definition),
+            OwnedCatalogMutation::SetPolicies {
+                definitions: mutations,
             },
         )
         .await
         {
-            Ok(()) => {
-                progress.record_applied(bucket, name.clone());
-                if let Err(error) = apply_config_event(&mut working_config, &event) {
-                    return acknowledge_partial(
-                        &progress,
-                        working_config,
-                        &desired_snapshot,
-                        ReloadStepFailure {
-                            bucket,
-                            target: name.clone(),
-                            error: format!(
-                                "applied at peer manager but local snapshot rejected the event: {error}"
-                            ).into(),
-                        },
-                    ).await;
-                }
-                info!(name = %name, %bucket, "reload: policy applied");
-            }
-            Err(failure) => {
-                return owned_step_failure(
+            return owned_step_failure(
+                &progress,
+                working_config,
+                &desired_snapshot,
+                failure_bucket,
+                definition_names.join(","),
+                failure,
+            )
+            .await;
+        }
+        for (name, event) in definition_names.iter().zip(&events) {
+            let bucket = if policy_diff.definitions_added.contains(name) {
+                "policy.add"
+            } else {
+                "policy.change"
+            };
+            progress.record_applied(bucket, name.clone());
+            if let Err(error) = apply_config_event(&mut working_config, event) {
+                return acknowledge_partial(
                     &progress,
                     working_config,
                     &desired_snapshot,
-                    bucket,
-                    name.clone(),
-                    failure,
+                    ReloadStepFailure {
+                        bucket,
+                        target: name.clone(),
+                        error: format!(
+                            "applied at peer manager but local snapshot rejected the event: {error}"
+                        )
+                        .into(),
+                    },
                 )
                 .await;
             }
+            info!(name = %name, %bucket, "reload: policy applied");
         }
     }
 
@@ -9413,6 +9433,14 @@ hold_time = 90
         match cmd {
             PeerManagerCommand::OwnedCatalogMutation { mutation, .. } => match mutation {
                 OwnedCatalogMutation::SetPolicy { name, .. } => format!("SetPolicy({name})"),
+                OwnedCatalogMutation::SetPolicies { definitions } => format!(
+                    "SetPolicies({})",
+                    definitions
+                        .iter()
+                        .map(|(name, _)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
                 OwnedCatalogMutation::DeletePolicy { name } => format!("DeletePolicy({name})"),
                 OwnedCatalogMutation::SetNeighborSet { name, .. } => {
                     format!("SetNeighborSet({name})")

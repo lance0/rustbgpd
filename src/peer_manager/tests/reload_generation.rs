@@ -9633,3 +9633,162 @@ async fn failed_generation_arms_the_restart_of_a_breach_reported_while_removing(
     assert!(harness.mgr.peers[&member].enabled);
     harness.shutdown().await;
 }
+
+fn sequential_definition_config(referenced: bool) -> String {
+    use std::fmt::Write as _;
+
+    let chain = if referenced {
+        "import_policy_chain = [\"d1\", \"d2\"]\n"
+    } else {
+        ""
+    };
+    let mut neighbors = String::new();
+    for last in 2..=9 {
+        let peer_chain = if last == 2 { chain } else { "" };
+        writeln!(
+            neighbors,
+            "[[neighbors]]\naddress = \"10.0.0.{last}\"\nremote_asn = 65002\nhold_time = 90\n{peer_chain}"
+        )
+        .unwrap();
+    }
+    format!(
+        r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.auth]
+md5_password = "old-secret"
+
+[[dynamic_neighbors]]
+prefix = "198.51.100.0/24"
+peer_group = "auth"
+remote_asn = 65100
+
+[policy.definitions.d1]
+default_action = "permit"
+
+[policy.definitions.d2]
+default_action = "permit"
+
+[policy.definitions.d3]
+default_action = "permit"
+
+[policy.definitions.d4]
+default_action = "permit"
+
+{neighbors}"#
+    )
+}
+
+async fn drive_sequential_definition_reload(referenced: bool) -> (u32, u32) {
+    use crate::config::AcceptedConfigSnapshot;
+    use crate::reload::{
+        HonorRedrive, SighupCompletion, SighupReloadOutcome, SighupReloadPlan,
+        reload_config_with_tcp_ao,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    let prior_toml = sequential_definition_config(referenced);
+    std::fs::write(&config_path, &prior_toml).unwrap();
+    let prior_snapshot = AcceptedConfigSnapshot::load(&config_path, None).unwrap();
+    let prior = prior_snapshot.config().clone();
+    std::fs::write(
+        &config_path,
+        prior_toml
+            .replace(
+                "md5_password = \"old-secret\"",
+                "md5_password = \"new-secret\"",
+            )
+            .replace("default_action = \"permit\"", "default_action = \"deny\""),
+    )
+    .unwrap();
+    let candidate = Arc::new(
+        AcceptedConfigSnapshot::load_for_reload(
+            &config_path,
+            &prior_snapshot,
+            &prior.policy.dataset_bindings,
+        )
+        .unwrap(),
+    );
+    let diff = crate::config::diff_config(&prior, candidate.config_ref());
+    assert!(
+        matches!(
+            diff.sighup_route,
+            crate::config::SighupReloadRoute::Sequential { .. }
+        ),
+        "listener auth plus policy definitions must stay sequential: {:?}",
+        diff.sighup_route
+    );
+
+    let GenerationHarness {
+        mut mgr,
+        counters,
+        rib,
+    } = GenerationHarness::new(&prior);
+    let (pm_tx, pm_rx) = mpsc::channel(16);
+    let (internal_tx, internal_rx) = mpsc::channel(16);
+    mgr.rx = pm_rx;
+    mgr.internal_rx = Some(internal_rx);
+    let manager_task = tokio::spawn(mgr.run());
+    let outcome = Box::pin(reload_config_with_tcp_ao(
+        SighupReloadPlan {
+            baseline_runtime: prior,
+            desired: candidate,
+            honor_redrive: HonorRedrive::default(),
+            running_cluster_id: None,
+        },
+        None,
+        None,
+        &pm_tx,
+        Some(&internal_tx),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ))
+    .await;
+    manager_task.abort();
+    rib.abort();
+    let SighupReloadOutcome::Acknowledged(authority) = outcome else {
+        panic!("expected Acknowledged sequential reload, got {outcome:?}");
+    };
+    assert!(
+        matches!(authority.completion, SighupCompletion::Complete),
+        "sequential definition reload must complete: {:?}",
+        authority.completion
+    );
+    let state_queries = counters
+        .values()
+        .map(|counters| counters.state_queries.load(Ordering::SeqCst))
+        .sum();
+    let route_refreshes = counters
+        .values()
+        .map(|counters| counters.route_refreshes.load(Ordering::SeqCst))
+        .sum();
+    (state_queries, route_refreshes)
+}
+
+#[tokio::test]
+async fn sequential_definition_changes_query_no_unreferenced_peers() {
+    let (state_queries, route_refreshes) = drive_sequential_definition_reload(false).await;
+    assert_eq!(
+        state_queries, 0,
+        "four unreferenced definitions must not probe eight peers"
+    );
+    assert_eq!(route_refreshes, 0);
+}
+
+#[tokio::test]
+async fn sequential_definition_changes_refresh_a_referencing_peer_once() {
+    let (_state_queries, route_refreshes) = drive_sequential_definition_reload(true).await;
+    assert_eq!(
+        route_refreshes, 1,
+        "one peer referencing two changed definitions gets one refresh"
+    );
+}

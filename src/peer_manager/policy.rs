@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use rustbgpd_api::peer_types::{
     CatalogMutationError, ConfigEvent, DynamicRangeTarget, HonorKnobPartial,
-    ImportValidationDependency, OwnedCatalogMutationOutcome, PeerGroupDefinition, PeerKey,
-    PeerLifecycleError, PeerManagerNeighborConfig, PolicySnapshotApplyError, ResolvedPeerPolicy,
-    RestoredPolicySnapshot,
+    ImportValidationDependency, NamedPolicyDefinition, OwnedCatalogMutationOutcome,
+    PeerGroupDefinition, PeerKey, PeerLifecycleError, PeerManagerNeighborConfig,
+    PolicySnapshotApplyError, ResolvedPeerPolicy, RestoredPolicySnapshot,
 };
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_fsm::SessionState;
@@ -39,6 +39,29 @@ use super::{
     CLEAN_STATE_QUERY_WINDOW, OperatorReadAdmission, PEER_POLICY_UPDATE_TIMEOUT,
     PEER_QUERY_TIMEOUT, PeerManager, RIB_REPLY_TIMEOUT, lifecycle::PeerReshapeSnapshotOutcome,
 };
+
+fn effective_chain_references(
+    changed: &BTreeSet<String>,
+    neighbor_chain: &[String],
+    neighbor_inline_empty: bool,
+    group_chain: &[String],
+    group_inline_empty: bool,
+    global: &[String],
+) -> bool {
+    if !neighbor_chain.is_empty() {
+        return neighbor_chain.iter().any(|name| changed.contains(name));
+    }
+    if !neighbor_inline_empty {
+        return false;
+    }
+    if !group_chain.is_empty() {
+        return group_chain.iter().any(|name| changed.contains(name));
+    }
+    if !group_inline_empty {
+        return false;
+    }
+    global.iter().any(|name| changed.contains(name))
+}
 
 #[cfg(test)]
 #[path = "tests/rollback_target.rs"]
@@ -6174,6 +6197,7 @@ impl PeerManager {
             .conditional_set(candidate)
             .map_err(|error| format!("conditional advertisements: {error}"))?;
         let mut dependents = Vec::new();
+        let mut stores = crate::config::ChunkedSetStore::default();
         for (peer, managed) in &self.peers {
             let mut import = references(&managed.import_policy);
             let mut export = references(&managed.export_policy)
@@ -6188,7 +6212,11 @@ impl PeerManager {
                         .then(|| Self::policy_resolution_neighbor(candidate, peer.address, managed))
                 });
             if let Some(neighbor) = neighbor {
-                match candidate.effective_policy_for_neighbor(&neighbor, managed.rfc8212_external) {
+                match candidate.effective_policy_for_neighbor_in(
+                    &neighbor,
+                    managed.rfc8212_external,
+                    stores.next_store(),
+                ) {
                     Ok(chains) => {
                         import |= references(&chains.import);
                         export |= references(&chains.export);
@@ -7598,6 +7626,65 @@ impl PeerManager {
         }
     }
 
+    fn affected_policy_definition_peers(
+        &self,
+        config: &Config,
+        changed: &BTreeSet<String>,
+    ) -> Vec<PeerKey> {
+        self.peers
+            .iter()
+            .filter_map(|(peer_key, managed)| {
+                let neighbor = config.neighbor_record(peer_key);
+                let group_name = match neighbor.as_deref() {
+                    Some(neighbor) => neighbor.peer_group.as_deref(),
+                    None => managed.peer_group.as_deref(),
+                };
+                let group = group_name.and_then(|name| config.peer_groups.get(name));
+                let (
+                    neighbor_import,
+                    neighbor_import_empty,
+                    neighbor_export,
+                    neighbor_export_empty,
+                ) = match neighbor.as_deref() {
+                    Some(neighbor) => (
+                        neighbor.import_policy_chain.as_slice(),
+                        neighbor.import_policy.is_empty(),
+                        neighbor.export_policy_chain.as_slice(),
+                        neighbor.export_policy.is_empty(),
+                    ),
+                    None => (&[][..], true, &[][..], true),
+                };
+                let (group_import, group_import_empty, group_export, group_export_empty) =
+                    match group {
+                        Some(group) => (
+                            group.import_policy_chain.as_slice(),
+                            group.import_policy.is_empty(),
+                            group.export_policy_chain.as_slice(),
+                            group.export_policy.is_empty(),
+                        ),
+                        None => (&[][..], true, &[][..], true),
+                    };
+                let import = effective_chain_references(
+                    changed,
+                    neighbor_import,
+                    neighbor_import_empty,
+                    group_import,
+                    group_import_empty,
+                    &config.policy.import_chain,
+                );
+                let export = effective_chain_references(
+                    changed,
+                    neighbor_export,
+                    neighbor_export_empty,
+                    group_export,
+                    group_export_empty,
+                    &config.policy.export_chain,
+                );
+                (import || export).then(|| peer_key.clone())
+            })
+            .collect()
+    }
+
     pub(super) async fn apply_policy_change_owned(
         &mut self,
         event: ConfigEvent,
@@ -7649,12 +7736,102 @@ impl PeerManager {
         if next_config == self.current_config {
             return OwnedCatalogMutationOutcome::Success;
         }
+        let affected_peers = match affected_peers {
+            Some(peers) => Some(peers),
+            None => match &event {
+                ConfigEvent::SetPolicy { name, .. } => {
+                    let changed = BTreeSet::from([name.clone()]);
+                    Some(self.affected_policy_definition_peers(&next_config, &changed))
+                }
+                _ => None,
+            },
+        };
         match self
             .refresh_policies_for_config(next_config, affected_peers)
             .await
         {
             Ok(applied) => {
                 self.publish_policy_config_event(&event, applied);
+                OwnedCatalogMutationOutcome::Success
+            }
+            Err(failure) => failure.into_owned_outcome(),
+        }
+    }
+
+    pub(super) async fn apply_policy_changes_owned(
+        &mut self,
+        definitions: Vec<(String, NamedPolicyDefinition)>,
+    ) -> OwnedCatalogMutationOutcome {
+        self.begin_import_retention_scope();
+        let outcome = Box::pin(self.apply_policy_changes_owned_inner(definitions)).await;
+        self.finish_catalog_import_retention(outcome).await
+    }
+
+    async fn apply_policy_changes_owned_inner(
+        &mut self,
+        definitions: Vec<(String, NamedPolicyDefinition)>,
+    ) -> OwnedCatalogMutationOutcome {
+        if definitions.is_empty() {
+            return OwnedCatalogMutationOutcome::Success;
+        }
+        let mut events = Vec::with_capacity(definitions.len());
+        for (name, definition) in definitions {
+            let event = ConfigEvent::SetPolicy {
+                name,
+                definition,
+                ack: None,
+            };
+            if let Err(error) = precheck_catalog_delete(&self.current_config, &event) {
+                return OwnedCatalogMutationOutcome::RejectedNoEffect(error);
+            }
+            if let ConfigEvent::SetPolicy { name, .. } = &event
+                && let Some(entry) = self.current_config.policy.rpol.policies.get(name)
+            {
+                return OwnedCatalogMutationOutcome::RejectedNoEffect(
+                    CatalogMutationError::FailedPrecondition(format!(
+                        "policy {name:?} is defined by rpol file {:?}; rpol and TOML policies share one namespace",
+                        entry.path
+                    )),
+                );
+            }
+            events.push(event);
+        }
+        let mut next_config = self.current_config.clone();
+        for event in &events {
+            if let Err(error) = apply_config_event(&mut next_config, event) {
+                return OwnedCatalogMutationOutcome::RejectedNoEffect(catalog_config_error(error));
+            }
+        }
+        if next_config == self.current_config {
+            return OwnedCatalogMutationOutcome::Success;
+        }
+        let changed_names: BTreeSet<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                ConfigEvent::SetPolicy { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let affected_counts: Vec<usize> = events
+            .iter()
+            .map(|event| match event {
+                ConfigEvent::SetPolicy { name, .. } => {
+                    let changed = BTreeSet::from([name.clone()]);
+                    self.affected_policy_definition_peers(&next_config, &changed)
+                        .len()
+                }
+                _ => 0,
+            })
+            .collect();
+        let affected = self.affected_policy_definition_peers(&next_config, &changed_names);
+        match self
+            .refresh_policies_for_config(next_config, Some(affected))
+            .await
+        {
+            Ok(_) => {
+                for (event, count) in events.iter().zip(affected_counts) {
+                    self.publish_policy_config_event(event, count);
+                }
                 OwnedCatalogMutationOutcome::Success
             }
             Err(failure) => failure.into_owned_outcome(),
@@ -7839,6 +8016,7 @@ impl PeerManager {
         // and may leave the existing per-peer retry intent armed.
         let resolve_started = Instant::now();
         let mut targets: Vec<ResolvedPeerPolicy> = Vec::new();
+        let mut stores = crate::config::ChunkedSetStore::default();
         for peer_key in peers {
             let Some(managed) = self.peers.get(&peer_key) else {
                 continue;
@@ -7880,7 +8058,11 @@ impl PeerManager {
             // so a re-resolution cannot drop enforcement on a wildcard-accepted
             // session whose sentinel ASN was replaced at OPEN.
             let chains = next_config
-                .effective_policy_for_neighbor(&neighbor, managed.rfc8212_external)
+                .effective_policy_for_neighbor_in(
+                    neighbor.as_ref(),
+                    managed.rfc8212_external,
+                    stores.next_store(),
+                )
                 .map(|resolved| (resolved.import, resolved.export));
             let (import_policy, export_policy) = match chains {
                 Ok(chains) => chains,
@@ -8162,6 +8344,7 @@ impl PeerManager {
         let mut rib_budget = LazyRibBudget::default();
         // Likewise one retry allowance for the sessions slow to answer.
         let mut window = CleanStateQueryWindow::default();
+        let mut stores = crate::config::ChunkedSetStore::default();
         for peer_key in targets {
             let address = peer_key.address;
             let Some(managed) = self.peers.get(&peer_key) else {
@@ -8181,7 +8364,11 @@ impl PeerManager {
                 honor_work::resolution();
             }
             let chains = next_config
-                .effective_policy_for_neighbor(&neighbor, managed.rfc8212_external)
+                .effective_policy_for_neighbor_in(
+                    &neighbor,
+                    managed.rfc8212_external,
+                    stores.next_store(),
+                )
                 .map(|resolved| (resolved.import, resolved.export));
             let (mut import_policy, mut export_policy) = match chains {
                 Ok(c) => c,
@@ -8327,6 +8514,7 @@ impl PeerManager {
         let mut rib_budget = LazyRibBudget::default();
         // Likewise one retry allowance for the sessions slow to answer.
         let mut window = CleanStateQueryWindow::default();
+        let mut stores = crate::config::ChunkedSetStore::default();
         for peer_key in targets {
             let address = peer_key.address;
             let Some(managed) = self.peers.get(&peer_key) else {
@@ -8346,7 +8534,11 @@ impl PeerManager {
                 honor_work::resolution();
             }
             let chains = next_config
-                .effective_policy_for_neighbor(&neighbor, managed.rfc8212_external)
+                .effective_policy_for_neighbor_in(
+                    &neighbor,
+                    managed.rfc8212_external,
+                    stores.next_store(),
+                )
                 .map(|resolved| (resolved.import, resolved.export));
             let (mut import_policy, mut export_policy) = match chains {
                 Ok(c) => c,
