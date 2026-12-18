@@ -402,6 +402,10 @@ pub struct RtrClient {
     /// Told each time the client restarts after a panic; see
     /// [`Self::with_restart_observer`].
     restart_observer: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Told when a session ends because a record limit refused a transfer;
+    /// the argument is `"per_cache"` or `"total"`; see
+    /// [`Self::with_record_limit_observer`].
+    record_limit_observer: Option<Box<dyn Fn(&'static str) + Send + Sync>>,
     /// The manager's resync request count this client has answered; see
     /// [`Self::take_resync_request`].
     resync_seen: u64,
@@ -538,6 +542,7 @@ impl RtrClient {
             held_records: 0,
             expire_observer: None,
             restart_observer: None,
+            record_limit_observer: None,
             resync_seen: 0,
             dialer: None,
         }
@@ -645,9 +650,36 @@ impl RtrClient {
         self
     }
 
+    /// Call `observer` each time a session ends because a transfer exceeds
+    /// `max_records_per_cache` (`"per_cache"`) or the shared total record
+    /// budget (`"total"`). The cache's last accepted data is retained and
+    /// the next connection asks for a full table with a Reset Query. This is
+    /// the hook behind `bgp_rpki_rtr_record_limit_refusals_total`.
+    #[must_use]
+    pub fn with_record_limit_observer(
+        mut self,
+        observer: impl Fn(&'static str) + Send + Sync + 'static,
+    ) -> Self {
+        self.record_limit_observer = Some(Box::new(observer));
+        self
+    }
+
     fn observe_expire(&self) {
         if let Some(observer) = &self.expire_observer {
             observer(self.expire_interval.as_secs());
+        }
+    }
+
+    fn observe_record_limit(&self, error: &RtrError) {
+        let Some(observer) = &self.record_limit_observer else {
+            return;
+        };
+        match error {
+            RtrError::RecordLimit(message) if message.contains("per-cache") => {
+                observer("per_cache");
+            }
+            RtrError::RecordLimit(_) => observer("total"),
+            _ => {}
         }
     }
 
@@ -837,6 +869,7 @@ impl RtrClient {
                 error = %error,
                 "RTR session ended"
             );
+            self.observe_record_limit(&error);
             disconnect_sent = true;
             if error.disposition() != SessionEndDisposition::FlushAndDrop {
                 self.send_enhanced(EnhancedVrpUpdate::Disconnected {
@@ -941,6 +974,7 @@ impl RtrClient {
                         error = %error,
                         "RTR session ended after v1 fallback"
                     );
+                    self.observe_record_limit(&error);
                     disconnect_sent = true;
                     if error.disposition() != SessionEndDisposition::FlushAndDrop {
                         self.send_enhanced(EnhancedVrpUpdate::Disconnected {
@@ -4693,6 +4727,22 @@ mod tests {
     /// meant to allow. The wire-byte budget continues to bound collection
     /// memory. Red on the parent: the parent leaves the cap at 4,000,000.
     #[test]
+    fn record_limit_observer_reports_per_cache_and_total() {
+        use std::sync::Mutex;
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let client = zero_retry_client("127.0.0.1:1".parse().unwrap(), updates(1).0)
+            .with_record_limit_observer(move |limit| sink.lock().unwrap().push(limit));
+        client.observe_record_limit(&RtrError::RecordLimit(
+            "full table exceeds the per-cache record limit",
+        ));
+        client.observe_record_limit(&RtrError::RecordLimit("total RPKI record limit reached"));
+        client.observe_record_limit(&RtrError::Expired);
+        assert_eq!(*seen.lock().unwrap(), ["per_cache", "total"]);
+    }
+
+    #[test]
     fn a_configured_record_cap_above_default_raises_the_transaction_cap() {
         let budget = std::sync::Arc::new(RecordBudget::new(10_000_000));
         let client = zero_retry_client("127.0.0.1:1".parse().unwrap(), updates(1).0);
@@ -4716,12 +4766,20 @@ mod tests {
     /// Reset Query. An in-cap delta is applied unchanged, and withdrawing a
     /// record the cache never sent does not lower the charge.
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one session covers the refusal, retained data, Reset Query and accepted replacement"
+    )]
     async fn serial_update_over_the_cache_record_cap_is_refused_while_decoding() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (vrp_tx, mut vrp_rx) = updates(8);
         let budget = RecordBudget::new(100);
-        let client = zero_retry_client(addr, vrp_tx).with_record_limits(3, Arc::clone(&budget));
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_limits = std::sync::Arc::clone(&observed);
+        let client = zero_retry_client(addr, vrp_tx)
+            .with_record_limits(3, Arc::clone(&budget))
+            .with_record_limit_observer(move |limit| seen_limits.lock().unwrap().push(limit));
         let client_handle = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -4780,6 +4838,7 @@ mod tests {
             "an over-cap delta must not be published, and held data is not flushed: {published:?}"
         );
         assert_eq!(budget.used(), 2);
+        assert_eq!(*observed.lock().unwrap(), ["per_cache"]);
 
         // A full table at exactly the cap is accepted and replaces the charge.
         write_pdus(
