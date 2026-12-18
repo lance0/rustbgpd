@@ -2680,6 +2680,9 @@ remote received views have no retained VPN rows. See the
 also emits ordered `component_details` records with the API component `type`,
 `prefix`, `value`, and `offset`. The explicit offset preserves the RFC 8956
 IPv6 prefix-match semantics, including zero and nonzero values.
+`--json-version 2` reports `rbgp-json/2.0` and omits `components` from
+selected, received, and advertised rows; `--json-version 1` and unversioned
+`-j` keep the legacy array.
 When a returned row contains VPN scope, JSON also preserves nonempty `rd`
 and `route_targets`; empty fields are omitted, preserving global output.
 The CLI accepts and renders `l3vpn_ipv4_flowspec` and `l3vpn_ipv6_flowspec`,
