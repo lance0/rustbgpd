@@ -1928,3 +1928,110 @@ fn evpn_shared_fanout_keeps_dirty_and_source_flip_views_private() {
         "the private recovery feed settles after admission"
     );
 }
+
+/// Moving from private storage into a brand-new owned EVPN group
+/// (`deferred_evpn_destination == true`) defers complete-feed construction at
+/// the post-join credit preflight while a prior whole-table operation is live,
+/// and builds exactly one complete feed once idle.
+#[cfg(feature = "bench-internals")]
+#[test]
+fn deferred_owned_evpn_destination_defers_complete_feed_only_while_operation_is_live() {
+    for live_operation in [true, false] {
+        let mut manager = empty_evpn_fixture().with_bench_evpn_group_ownership();
+        let (peer, mut output) =
+            register_evpn_fixture_peer(&mut manager, 30, EvpnFixturePeer::Eligible);
+        let old_gid = manager.evpn_grouped_member_of(peer).unwrap();
+        inject_shared_evpn(&mut manager, vec![received(100)]);
+        assert_eq!(output.try_recv().unwrap().evpn_announce.len(), 1);
+        assert_eq!(manager.evpn_admitted_count(peer), 1);
+
+        // Start a live whole-table operation via EVPN route refresh.
+        manager.send_route_refresh_response(peer, Afi::L2Vpn, Safi::Evpn);
+        let queued: Vec<_> = std::iter::from_fn(|| output.try_recv().ok()).collect();
+        assert!(queued.iter().any(|update| update.latch.is_some()));
+        assert!(manager.outbound_operation_live(peer));
+
+        // Sole member leaves into slow isolation, retiring `old_gid` so the
+        // return below enters `recompute_update_group_inner` with
+        // `deferred_evpn_destination == true`.
+        manager.handle_update(RibUpdate::PeerSlowState {
+            peer,
+            session_id: 7,
+            slow: true,
+        });
+        assert!(manager.grouped_member_of(peer).is_none());
+        assert!(!manager.group_ribs.contains_key(&old_gid));
+        assert!(manager.group_ribs.is_empty());
+        assert!(manager.has_private_evpn_handoff(peer));
+
+        let mut queued = Some(queued);
+        if !live_operation {
+            queued.take();
+            while output.try_recv().is_ok() {}
+            assert!(!manager.outbound_operation_live(peer));
+        }
+
+        let credit_refusals = |m: &RibManager| {
+            super::counter_metric_value(
+                &m.metrics,
+                "bgp_outbound_commit_refusals_total",
+                &[("peer", &peer.label()), ("reason", "outbound_credit")],
+            )
+        };
+        let builds_before = manager.evpn_complete_feed_builds;
+        let refusals_before = credit_refusals(&manager);
+        manager.dirty_peers.remove(&peer);
+
+        manager.handle_update(RibUpdate::PeerSlowState {
+            peer,
+            session_id: 7,
+            slow: false,
+        });
+        assert!(manager.evpn_grouped_member_of(peer).is_some());
+        manager.evpn_recovery.assert_consistent();
+        assert!(!manager.evpn_recovery_reset_pending(peer));
+
+        if live_operation {
+            assert_eq!(
+                manager.evpn_complete_feed_builds, builds_before,
+                "post-join preflight must skip complete-feed construction behind a live operation"
+            );
+            assert_eq!(
+                credit_refusals(&manager),
+                refusals_before + 1.0,
+                "deferred destination must record exactly one outbound-credit refusal"
+            );
+            assert!(manager.dirty_peers.contains(&peer));
+            assert!(manager.has_private_evpn_handoff(peer));
+            assert!(output.try_recv().is_err());
+
+            drop(queued.take());
+            assert!(!manager.outbound_operation_live(peer));
+            for _ in 0..4 {
+                manager.resync_dirty_peers_bounded();
+                manager.retry_eor_markers_bounded();
+                while output.try_recv().is_ok() {}
+            }
+            assert!(!manager.dirty_peers.contains(&peer));
+            assert!(!manager.has_private_evpn_handoff(peer));
+            assert_eq!(manager.evpn_admitted_count(peer), 1);
+            manager.evpn_recovery.assert_consistent();
+            assert!(!manager.evpn_recovery_reset_pending(peer));
+        } else {
+            assert_eq!(
+                manager.evpn_complete_feed_builds,
+                builds_before + 1,
+                "idle move into a new owned destination must build exactly one complete feed"
+            );
+            assert_eq!(
+                credit_refusals(&manager),
+                refusals_before,
+                "idle move into a new owned destination must not record an outbound-credit refusal"
+            );
+            assert!(!manager.dirty_peers.contains(&peer));
+            assert!(!manager.has_private_evpn_handoff(peer));
+            assert_eq!(manager.evpn_admitted_count(peer), 1);
+            assert_eq!(manager.adj_ribs_out[&peer].evpn_len(), 0);
+        }
+    }
+}
