@@ -2161,6 +2161,7 @@ impl RibManager {
                 probe_cache: &mut probes,
                 // The member holds none of these keys.
                 lazy_group_prior: Some(LazyCleanGroupPrior { peer, deltas: &[] }),
+                paced_job: Some(PacedJob::InitialReplay),
             };
             let sent =
                 self.commit_initial_member_batch(peer, batch, FastSet::default(), Some(precommit));

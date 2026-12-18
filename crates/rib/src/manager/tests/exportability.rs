@@ -473,6 +473,7 @@ fn commit_shared_unicast_with_precommit(
                 group_id: 7,
                 probe_cache: cache,
                 lazy_group_prior,
+                paced_job: None,
             }),
         )
         .is_ok()
@@ -1740,6 +1741,7 @@ fn clean_plain_shared_withdrawal_skips_prior_materialization() {
                         peer: member,
                         deltas: &stage.deltas,
                     }),
+                    paced_job: None,
                 }),
             )
             .is_ok()

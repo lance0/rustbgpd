@@ -292,11 +292,15 @@ pub enum PacedFallbackCause {
     SmallDeparture,
     /// A page could not acquire outbound queue credit.
     OutboundCredit,
+    /// A shared unicast exact-export probe could not be retained because the
+    /// group's probe cache reached its per-variant profile cap or per-group
+    /// variant cap.
+    ProbeCacheCap,
 }
 
 impl PacedFallbackCause {
     /// Every bounded fallback cause.
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::GroupChanged,
         Self::AlreadyDirty,
         Self::ScanRepairLimit,
@@ -335,6 +339,7 @@ impl PacedFallbackCause {
         Self::ExactExport,
         Self::SmallDeparture,
         Self::OutboundCredit,
+        Self::ProbeCacheCap,
     ];
 
     /// Canonical cause label shared by metrics and diagnostics.
@@ -379,6 +384,7 @@ impl PacedFallbackCause {
             Self::ExactExport => "exact_export",
             Self::SmallDeparture => "small_departure",
             Self::OutboundCredit => "outbound_credit",
+            Self::ProbeCacheCap => "probe_cache_cap",
         }
     }
 }
