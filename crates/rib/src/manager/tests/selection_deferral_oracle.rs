@@ -63,7 +63,7 @@
 //!
 //! Known open defects are allowed only by their exact signature, each
 //! naming its ticket (`allowed`). `ORACLE_STRICT=1` disables every
-//! allowance and `ORACLE_STRICT=LAN-2692,...` only the listed ones, which
+//! allowance and `ORACLE_STRICT=LAN-2727,...` only the listed ones, which
 //! reproduces them. `PROPTEST_CASES` scales the case count for a deep run;
 //! `ORACLE_TRACE` prints each operation and wire update. A failure prints a
 //! sequence minimized by one-op deletion.
@@ -82,7 +82,7 @@
 //! refusal fallback and selection hold, grouped or after a move to its
 //! private path. Unrelated received aggregates, a leaver without a received
 //! host, and Add-Path receivers stay outside it: the host-key counters prove
-//! the first two, and LAN-2692 owns Add-Path's removed-replacement shape.
+//! the first two, and Add-Path key handover covers removed RTBH replacements.
 //! A prefix that continuously carries a locally admitted exempt row on the
 //! current writer session is a known-key replacement, not this new-key
 //! remainder, and must not be masked. A received BLACKHOLE row keeps the
@@ -1825,21 +1825,6 @@ impl Harness {
         rows
     }
 
-    /// A known open defect that explains `index` losing its exempt rows
-    /// during the hold, or `None`.
-    fn known_unblackhole(&self, index: usize, fallback: bool) -> Option<&'static str> {
-        // LAN-2692: under refused proof, an Add-Path
-        // receiver withdraws a removed exempt path while its exempt
-        // replacement still waits for admission.
-        let removed = self.blackholed[&index]
-            .iter()
-            .all(|&injection| !self.injections[injection].live);
-        if self.config.add_path && fallback && removed {
-            return allowed("LAN-2692");
-        }
-        None
-    }
-
     /// Prefixes whose export carries an exempt path: during the hold, which
     /// exports exempt local paths alone, every prefix with a live one
     /// however received paths rank; otherwise a fresh dump's.
@@ -1874,18 +1859,13 @@ impl Harness {
     fn check_blackholed(&mut self) -> Checked {
         let wanted = self.wanted_blackholes();
         let blackholed = self.exempt_rows();
-        let fallback = self
-            .manager
-            .group_recovery_fallback(peer_v4(OBSERVER))
-            .is_some();
         for &index in self
             .blackholed
             .keys()
             .filter(|index| wanted.contains(index))
         {
             prop_assert!(
-                blackholed.contains_key(&index)
-                    || self.known_unblackhole(index, fallback).is_some(),
+                blackholed.contains_key(&index),
                 "I1: {} lost its exempt row {}; wire {}",
                 prefix(index),
                 if self.held {
@@ -1967,7 +1947,7 @@ impl Harness {
     /// I5 after a drain with a free writer in the hold: an exempt row the
     /// operator deleted has left the wire, unless it is the prefix's last
     /// exempt row while an exempt export is still intended (never
-    /// unblackhole: LAN-2674 and LAN-2692 keep it until its replacement is
+    /// unblackhole: single-best and Add-Path keep it until its replacement is
     /// admitted).
     fn check_deleted_blackholes(&self) -> Checked {
         let wanted = self.wanted_blackholes();
@@ -5338,6 +5318,66 @@ fn refused_grouped_proof_then_slow_regroup_keeps_the_live_exempt_row() {
         Op::Drain,
     ];
     run(refusal_config(false, false), &setup, &hold).unwrap();
+}
+
+/// Under refused recovery proof on an Add-Path receiver, deleting the
+/// advertised RTBH path while a higher-preference RTBH replacement waits for
+/// admission must never unblackhole the prefix during the hold.
+#[test]
+fn add_path_refused_proof_keeps_deleted_rtbh_until_replacement_admits() {
+    let config = Config {
+        grouped: false,
+        add_path: true,
+        per_client_best: false,
+        orf: false,
+        limit: true,
+        late: false,
+    };
+    for cause in [
+        RefusalCause::Allocation,
+        RefusalCause::PeerLimit,
+        RefusalCause::DaemonLimit,
+    ] {
+        let hold = [
+            Op::Inject {
+                prefix: 1,
+                path: 1,
+                preference: 1,
+                blackhole: true,
+            },
+            Op::Inject {
+                prefix: 2,
+                path: 1,
+                preference: 0,
+                blackhole: true,
+            },
+            Op::Backpressure(true),
+            Op::Inject {
+                prefix: 2,
+                path: 0,
+                preference: 0,
+                blackhole: true,
+            },
+            Op::RefuseProof {
+                required: true,
+                cause,
+            },
+            Op::Inject {
+                prefix: 2,
+                path: 1,
+                preference: 1,
+                blackhole: false,
+            },
+            Op::Inject {
+                prefix: 2,
+                path: 2,
+                preference: 2,
+                blackhole: true,
+            },
+            Op::Delete { prefix: 2, path: 0 },
+        ];
+        run(config, &[], &hold).unwrap();
+    }
 }
 
 #[path = "selection_deferral_oracle/blackhole_history.rs"]
