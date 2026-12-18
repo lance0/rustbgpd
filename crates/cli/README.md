@@ -355,9 +355,12 @@ legacy `components` JSON strings print numeric operators once (`port==80`
 instead of `port===80`); `component_details` is unchanged. `rbgp --json flowspec` includes `extended_communities` as
 [extended-community strings](#extended-communities-in-json) in response order,
 including duplicates and values without a curated action. The field is an empty array when the route has none; `actions` retains
-its formatted summaries. `components` retains its legacy formatted component summaries;
-`component_details` preserves each component's API type, prefix, value, and
-offset, including zero offsets and unknown types.
+its formatted summaries. In plain JSON and `--json-version 1`, `components`
+retains its legacy formatted component summaries; `component_details`
+preserves each component's API type, prefix, value, and offset, including zero
+offsets and unknown types. Under `--json-version 2` (`rbgp-json/2.0`),
+`components` is omitted and `component_details` is the only component
+representation.
 
 VPN FlowSpec uses `--family l3vpn_ipv4_flowspec` or
 `--family l3vpn_ipv6_flowspec`. Adds require `--rd` and at least one
@@ -951,9 +954,12 @@ or the EVPN and Linux dataplane support boundaries.
 Use `rbgp -j --json-version 2 neighbor` for a versioned neighbor document:
 `{"format":"rbgp-json","format_version":"2.0","data":...}`. This covers
 `summary` and neighbor actions too. Version 1 is refused on these commands
-because `prefixes_sent` now accepts `null`. Other supported commands still use
-`--json-version 1` and report version 1.6. In either version, `data` contains
-the plain `-j` result, including empty arrays and bounded-list metadata.
+because `prefixes_sent` now accepts `null`. Use `--json-version 2` for
+`flowspec` listings too: it reports `rbgp-json/2.0` and omits the legacy
+`components` field; `--json-version 1` remains available at 1.6 and keeps
+`components`. Other supported commands still use `--json-version 1` and report
+version 1.6. In either version, `data` contains the plain `-j` result,
+including empty arrays and bounded-list metadata.
 The version describes the CLI JSON representation, not the daemon version.
 Version 1.1 adds inbound `path_id` to advertised-explain ORR candidates, so
 multiple paths from the same peer and next hop remain distinguishable.
@@ -974,6 +980,9 @@ resolved name); `stale` and `llgr_stale` to EVPN and FlowSpec route rows
 rows when a dataset change superseded the trace; and
 `notification_graceful_restart` to `neighbor`'s negotiated session object,
 reporting whether both sides advertised RFC 8538 notification support.
+Version 2.0 omits `components` from `flowspec` rows (selected, received, and
+advertised), leaving `component_details`, and lets `neighbor` and `summary`
+report `rib_status` with a nullable `prefixes_sent`.
 
 Consumers should check the format and major version and ignore unknown fields.
 Additive fields increment the minor version; removing or renaming fields, changing
@@ -988,7 +997,9 @@ Version 1 supports `global`, `bfd`, `rpki`, `rib`, `topology`, `orr`,
 `flowspec`, `evpn`, `health`, `reload`, `shutdown`, `gshut`, `neighbor-set`, `peer-group`,
 `dynamic-neighbor`, and `fib-table`, including their actions. It also supports
 `config` except `diff`/`import`, and `policy` except `check`/`fmt`.
-Other commands reject `--json-version` before connection or side effects.
+Version 2 supports `neighbor`, `summary`, and `flowspec`, including their
+actions and views. Other commands reject `--json-version` before connection or
+side effects.
 `--json-lines`, events/watch streams, diff/snapshot formats, doctor bundles and
 local conversion tools retain their separate contracts.
 
