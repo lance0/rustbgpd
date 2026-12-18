@@ -304,7 +304,7 @@ fn mixed_batch_can_adopt_a_warm_destination_after_its_first_cold_refusal() {
 }
 
 #[test]
-fn uncertain_pcb_and_mixed_family_cold_cohorts_do_not_take_the_scratch_slot() {
+fn cold_unicast_pcb_can_share_a_winner_but_mixed_families_still_defer() {
     let old = tagged(OLD);
     let next = next_hop_policy(NEW);
     for pcb in [false, true] {
@@ -330,16 +330,37 @@ fn uncertain_pcb_and_mixed_family_cold_cohorts_do_not_take_the_scratch_slot() {
         assert_eq!(drain(std::slice::from_mut(&mut receiver)), (1, 0));
         let original = manager.grouped_member_of(member(0)).unwrap();
         assert_eq!(manager.group_ribs[&original].per_client_best, pcb);
-        assert_eq!(
-            apply(&mut manager, replacements(&[member(0)], &next)),
-            vec![member(0)]
-        );
+        let deferred = apply(&mut manager, replacements(&[member(0)], &next));
         let receipt = manager.authoritative_transition_receipts.last().unwrap();
-        assert_eq!((receipt.destination_builds, receipt.shared_members), (0, 0));
-        assert!(receiver.is_empty());
-        assert_eq!(manager.grouped_member_of(member(0)), Some(original));
-        assert_eq!(manager.export_policy_for(member(0)), Some(&old));
-        assert!(!manager.optional_destination_retirement_active());
+        if pcb {
+            assert_eq!(deferred, Vec::<PeerId>::new());
+            assert_eq!((receipt.destination_builds, receipt.shared_members), (1, 1));
+            let destination = manager.grouped_member_of(member(0)).unwrap();
+            assert_ne!(destination, original);
+            assert!(manager.group_ribs[&destination].per_client_best);
+            assert_eq!(manager.export_policy_for(member(0)), Some(&next));
+            assert_wire(
+                &mut receiver,
+                &population(1),
+                Some(NEW),
+                Some(&NextHopAction::Self_),
+                0,
+            );
+        } else {
+            assert_eq!(deferred, vec![member(0)]);
+            assert_eq!((receipt.destination_builds, receipt.shared_members), (0, 0));
+            assert!(receiver.is_empty());
+            assert_eq!(manager.grouped_member_of(member(0)), Some(original));
+            assert_eq!(manager.export_policy_for(member(0)), Some(&old));
+            assert!(!manager.optional_destination_retirement_active());
+        }
+        assert_eq!(memberless_groups(&manager), 0);
+        for _ in 0..128 {
+            if !manager.optional_destination_retirement_active() {
+                break;
+            }
+            manager.advance_optional_destination_retirement();
+        }
         assert!(manager.first_group_slot_available());
     }
 }
