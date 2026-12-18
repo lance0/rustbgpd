@@ -3065,6 +3065,67 @@ async fn a_session_end_behind_an_abandoned_waiting_destination_is_applied_at_onc
     assert!(seen.founder_grouped_turn.is_some(), "{seen:?}");
 }
 
+#[tokio::test]
+async fn abandoned_destination_during_retirement_releases_the_retained_route() {
+    use crate::loc_rib::REGISTRATION_PAGE_SIZE;
+
+    let (mut manager, primary, mut receivers) = cold_build_with_policy_members(8192, 2);
+    let incumbent = receiver(1);
+    let own = prefixes(u16::MAX)[0];
+    manager.handle_update(super::lifecycle::test_session_routes_received(
+        incumbent,
+        1,
+        vec![route(own, MEMBER(1), 150)],
+    ));
+    drain_route_chunks(&mut manager);
+    let mut observer = Held::default();
+    observer.drain(&mut receivers[1]);
+    assert_eq!(observer.0.get(&own), Some(&incumbent));
+
+    // Stage enough of the founder's table to keep cleanup active throughout
+    // replay. Force repair overflow by draining all passing chunks without
+    // interleaving build turns; resume normal scheduling for cancellation.
+    for _ in 0..12 {
+        manager.advance_first_group_build();
+    }
+    let (command, reply) = other_destination(incumbent, 0xfde8_2415);
+    manager.handle_update(command);
+    primary
+        .try_send(RibUpdate::PeerDown {
+            peer: incumbent,
+            session_id: 1,
+        })
+        .unwrap();
+    primary.try_send(new_prefixes(0, 5000)).unwrap();
+    while manager.drain_ready_updates().await {}
+    drain_route_chunks(&mut manager);
+    assert!(manager.session_end_retained());
+    manager.advance_first_group_build();
+    let slots = manager.first_group_retiring_slots().unwrap();
+    assert!(slots > 3 * REGISTRATION_PAGE_SIZE);
+    assert!(manager.first_group_pending_writer().is_some());
+    assert_eq!(manager.loc_rib.get(&own).unwrap().peer, incumbent);
+    observer.drain(&mut receivers[1]);
+    assert_eq!(observer.0.get(&own), Some(&incumbent));
+
+    // No chunks remain in flight: one build turn to notice, then two
+    // ordered replays (skip the abandoned batch, apply PeerDown).
+    drop(reply);
+    let (mut primary_due, mut search) = (true, 0);
+    for _ in 0..3 {
+        owner_turn(&mut manager, false, &mut primary_due, &mut search).await;
+    }
+    assert!(manager.loc_rib.get(&own).is_none(), "retained route");
+    observer.drain(&mut receivers[1]);
+    assert!(!observer.0.contains_key(&own), "missing withdrawal");
+    assert!(!manager.session_end_retained());
+    let remaining = manager.first_group_retiring_slots().unwrap();
+    assert!((1..=REGISTRATION_PAGE_SIZE).contains(&(slots - remaining)));
+    finish(&mut manager);
+    assert!(manager.grouped_member_of(receiver(100)).is_some());
+    assert!(manager.loc_rib.get(&own).is_none());
+}
+
 // A live command for a third destination queued behind the abandoned one
 // takes over the reservation when it replays, in its place in the queue, and
 // gets the slot as a command parked alone does.

@@ -1172,6 +1172,8 @@ impl RibManager {
             self.release_first_group_writer(job);
             return;
         }
+        // Retirement still owns the build slot, not the replay queue.
+        self.release_abandoned_reservation(&mut job);
         if matches!(job.phase, FirstGroupPhase::Retiring) {
             self.retire_first_group_page(job);
             return;
@@ -1186,7 +1188,6 @@ impl RibManager {
                             record.rs_control_asn.map(|rs| (rs, record.peer_asn)),
                         )
                 });
-        self.release_abandoned_reservation(&mut job);
         // Input can keep discovery waiting behind repairs for as long as it
         // lasts. A queued rejoin behind this destination needs the same
         // progress bound. A writer can seal; a founder alone can retire.
