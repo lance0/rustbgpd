@@ -524,7 +524,8 @@ impl AcceptedConfigSnapshot {
         let manifest = capture.finish(sha256);
         let source_sha256 = manifest.source_sha256();
         Ok(Self {
-            source_limits: config.candidate_source_limits(),
+            source_limits: config
+                .candidate_source_limits_with_prior(prior.map(|snapshot| &snapshot.source_limits)),
             config: Arc::new(config),
             normalized_toml,
             manifest,
