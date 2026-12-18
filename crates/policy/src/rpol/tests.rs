@@ -7936,7 +7936,9 @@ mod coverage {
                         use != to require its presence, or test `exists route.as-path.unique-len` explicitly";
         for body in [
             "if !(id(route.as-path.unique-len) == 0) { accept }",
+            "if !(id(id(route.as-path.unique-len)) == 0) { accept }",
             "let v = id(route.as-path.unique-len); if !(v == 0) { accept }",
+            "let v = id(id(route.as-path.unique-len)); if !(v == 0) { accept }",
             "let u = route.as-path.unique-len; if !(id(u) == 0) { accept }",
             "if !(via_let(route.as-path.unique-len) == 0) { accept }",
             "let v = via_let(route.as-path.unique-len); if !(v == 0) { accept }",

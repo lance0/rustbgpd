@@ -738,15 +738,19 @@ fn optional_value_field_inner<'a>(
         }
         ValueExprAst::Call { name, args, .. } => {
             if let Some(def) = file.fn_def(&name.node) {
-                if !visiting.insert(def.name.node.as_str()) {
+                if visiting.contains(def.name.node.as_str()) {
                     return None;
                 }
+                // Evaluate arguments in the caller's context before marking the
+                // callee as visited so nested calls like `id(id(x))` are not
+                // mistaken for recursion.
                 let mut fn_missing: MissingBindings<'_> = HashMap::new();
                 for (param, arg) in def.params.iter().zip(args) {
                     if let Some(from) = optional_value_field_inner(arg, missing, file, visiting) {
                         fn_missing.insert(param.node.as_str(), from);
                     }
                 }
+                visiting.insert(def.name.node.as_str());
                 for binding in &def.lets {
                     match optional_value_field_inner(&binding.init, &fn_missing, file, visiting) {
                         Some(from) => fn_missing.insert(binding.name.node.as_str(), from),
