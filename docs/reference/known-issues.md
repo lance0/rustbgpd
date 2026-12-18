@@ -24,15 +24,12 @@ resolved.
   detection without these moves. See
   [Slow peers](operations.md#slow-peers-detection-and-isolation).
 
-- **An import policy change can leave stale routes from a disconnected
-  dynamic neighbor in use.** If the neighbor was already down, a reload,
-  configuration transaction or peer-group edit can succeed without
-  withdrawing routes the new policy denies. To withdraw them before
-  restart retention expires, remove the accepting range in a separate
-  reload if it supports live removal. This affects **all** idle members
-  of that range. See
-  [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart)
-  before restoring it.
+- **A restarted dynamic neighbor can retain routes from more than one
+  session.** If an import change requires separating those routes outside
+  unicast, rustbgpd can report an unconfirmed withdrawal rather than remove
+  a newer session's routes. Check the affected routes after replay or
+  retention expiry. See
+  [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart).
 
 - **Reloads can produce transient readiness failures.** `/readyz` and
   `GetHealth` share one 200 ms core-actor deadline, and either can fail during

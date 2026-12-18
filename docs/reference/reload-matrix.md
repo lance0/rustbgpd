@@ -345,20 +345,43 @@ that rebuild sessions still require fresh scope resolution during planning.
 
 ### Import replay and graceful restart
 
-**Exception for dynamic neighbors that are already down.** Changing the
-import policy does not withdraw routes that Graceful Restart or Long-Lived
-Graceful Restart retained for an idle `[[dynamic_neighbors]]` member.
-Routes the new policy denies can stay in use until retention expires or
-the returning peer completes its replay.
+**Dynamic neighbors that are already down.** When a reload, peer-group
+edit or configuration transaction commits a change to a dynamic neighbor's
+effective import policy, rustbgpd withdraws the routes it kept from that
+neighbor under Graceful Restart or Long-Lived Graceful Restart. This
+includes routes the new policy would still permit. An unchanged import
+policy leaves the routes and their deadlines alone.
 
-If you cannot wait, identify the accepting range in `rbgp doctor` under
-`dynamic_neighbors.retained`. Check `rustbgpd --diff` first: if removing
-the range requires a restart (for example, a TCP-AO owner), a reload
-cannot clear it. Otherwise remove the range in a separate reload.
-This deletes every idle member retained under it and stops new connections
-through the range, but does not disconnect established members. Check that
-the affected routes have disappeared from the RIB before restoring the
-range with the intended policy.
+Changing the contents of a dataset used by the effective import policy
+counts as an import change. A down static neighbor with stale routes
+blocks that dataset reload before publication. A retained dynamic neighbor
+does not: rustbgpd withdraws its old routes only if the generation commits.
+A rollback, unchanged contents or an export-only reference leaves them alone.
+While the session's disconnect notice is still queued, the member is
+still on the active roster. If the dataset preflight refuses the reload,
+nothing changes. Retry after the member leaves that roster.
+
+For an accept-any range (`remote_asn = 0`), the import policy at acceptance
+includes the external `honor_blackhole` and `honor_graceful_shutdown` rules
+when enabled. Learning the local ASN in OPEN does not replace that policy.
+A later honor change skips live iBGP sessions. For retained routes,
+rustbgpd compares the new rules with the policy the session actually
+used. Changing the range for future connections does not by itself
+install those rules on a live session.
+
+If the neighbor reconnects during the change, routes it announces under
+the new policy survive the withdrawal, even if it disconnects again before
+commit. If rustbgpd cannot distinguish the old routes from the new ones
+or confirm their withdrawal, it reports the change as unconfirmed. Check
+the affected routes and `dynamic_neighbors.retained` in `rbgp doctor`.
+A policy edit that leaves the daemon running retries an unconfirmed
+withdrawal at the next import commit. An [honor change](#honor-knob-partial-apply)
+reports `known_partial` and retries on the next sequential SIGHUP if the
+peer manager answers but cannot confirm the withdrawal. Losing the peer
+manager's reply stops the daemon for recovery. So does an unconfirmed
+withdrawal at generation commit, during final SIGHUP snapshot adoption
+or after a configuration transaction has persisted. Restart the daemon
+before making another change in those cases.
 
 After an import policy change, the peer must replay its routes under the new
 chain. This includes catalog and named-set edits that change the peer's
@@ -645,9 +668,8 @@ is left behind when:
 - its chains could not be resolved;
 - its session did not acknowledge the new chains (a policy update timeout or
   a departed session task), so the daemon keeps recording its prior chains;
-- its session did not confirm that routes Graceful Restart still holds from an
-  earlier connection were dropped, so some the new chains reject may remain;
-  or
+- the peer manager could not confirm withdrawal of retained routes, so
+  some routes the new chains reject may remain; or
 - it took the new chains but still owes follow-up work: the RIB rejected its
   new export chain, or the Route Refresh that re-evaluates its `Adj-RIB-In`
   was rejected, was not answered, or is still owed because the session ended
@@ -660,8 +682,11 @@ target counts as applied. Each left-behind peer is a failure and an
 unapplied identity named by its peer key, under the bucket
 `honor_graceful_shutdown.apply` or `honor_blackhole.apply`. Unlike other
 sequential-route failures, the reload continues with its remaining steps.
-The receipt describes only the latest SIGHUP. The per-peer `WARN` log lines
-remain.
+Final snapshot adoption does not retry the honor step or clear its failure.
+For a dynamic neighbor, the retry targets only the original supplier and
+earlier sessions, not routes refreshed by a reconnect. If the peer manager's
+own reply is lost, the reload stops for recovery instead of reporting
+`known_partial`. The receipt describes only the latest SIGHUP.
 
 Nothing retries a left-behind peer on a timer. The next SIGHUP does, even with
 the file unchanged, so the operator action is to fix the cause and send

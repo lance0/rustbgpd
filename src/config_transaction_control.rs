@@ -4758,3 +4758,6 @@ fn fib_error_to_apply_error(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::apply_live_policy_test_transaction;
