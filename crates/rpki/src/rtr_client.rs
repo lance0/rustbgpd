@@ -4890,14 +4890,17 @@ mod tests {
     #[tokio::test]
     async fn total_record_budget_is_shared_across_caches() {
         let budget = RecordBudget::new(3);
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut clients = Vec::new();
         let mut receivers = Vec::new();
         let mut listeners = Vec::new();
         for _ in 0..2 {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (vrp_tx, vrp_rx) = updates(8);
+            let seen_limits = std::sync::Arc::clone(&observed);
             let client = zero_retry_client(listener.local_addr().unwrap(), vrp_tx)
-                .with_record_limits(10, Arc::clone(&budget));
+                .with_record_limits(10, Arc::clone(&budget))
+                .with_record_limit_observer(move |kind| seen_limits.lock().unwrap().push(kind));
             clients.push(Some(client));
             receivers.push(vrp_rx);
             listeners.push(listener);
@@ -4947,6 +4950,7 @@ mod tests {
         assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
         assert!(receivers[1].try_recv().is_err());
         assert_eq!(budget.used(), 2);
+        assert_eq!(*observed.lock().unwrap(), [RecordLimitKind::Total]);
 
         for handle in [first, second] {
             handle.abort();
@@ -5068,7 +5072,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (attachment, handle, _queries) = CacheInventoryAttachment::new([addr]);
         let budget = RecordBudget::new(3);
-        let client = zero_retry_client(addr, handle).with_record_limits(10, Arc::clone(&budget));
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_limits = std::sync::Arc::clone(&observed);
+        let client = zero_retry_client(addr, handle)
+            .with_record_limits(10, Arc::clone(&budget))
+            .with_record_limit_observer(move |kind| seen_limits.lock().unwrap().push(kind));
         let client_handle = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -5120,6 +5128,7 @@ mod tests {
             .unwrap();
         assert_eq!(read_pdu(&mut again).await, RtrPdu::ResetQuery);
         assert_eq!(budget.used(), 3);
+        assert_eq!(*observed.lock().unwrap(), [RecordLimitKind::Total]);
 
         client_handle.abort();
         let _ = client_handle.await;
