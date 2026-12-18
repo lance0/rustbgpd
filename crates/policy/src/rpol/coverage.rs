@@ -257,9 +257,6 @@ impl CoverageReport {
 pub(super) struct CoverageAccum {
     /// Policy name → `policies` index.
     index: HashMap<String, usize>,
-    /// Per-policy, per-term flag: true when the source term lowers through an
-    /// `else if` chain or nested `if` (`!IfStmt::is_flat()`).
-    has_chain: Vec<Vec<bool>>,
     policies: Vec<PolicyCoverage>,
 }
 
@@ -304,27 +301,9 @@ fn record_branch(branches: &mut Vec<BranchCoverage>, name: &str, reached: bool, 
     }
 }
 
-/// Whether a term's top-level statement sequence contains a non-flat `if`
-/// (`else if` chain or nested `if`) that lowers to named per-branch IR terms.
-fn has_if_chain(stmts: &[Stmt]) -> bool {
-    stmts
-        .iter()
-        .any(|stmt| matches!(stmt, Stmt::If(if_stmt) if !if_stmt.is_flat()))
-}
-
 impl CoverageAccum {
     /// A zeroed skeleton mirroring the unit's policies and terms.
     pub(super) fn new(file: &SourceFile) -> Self {
-        let has_chain: Vec<Vec<bool>> = file
-            .policies
-            .iter()
-            .map(|def| {
-                def.terms
-                    .iter()
-                    .map(|term| has_if_chain(&term.stmts))
-                    .collect()
-            })
-            .collect();
         let policies: Vec<PolicyCoverage> = file
             .policies
             .iter()
@@ -349,11 +328,7 @@ impl CoverageAccum {
             .enumerate()
             .map(|(i, p)| (p.name.clone(), i))
             .collect();
-        Self {
-            index,
-            has_chain,
-            policies,
-        }
+        Self { index, policies }
     }
 
     /// Fold one test walk's grids (both `0`/`1`-valued: the term list
@@ -365,6 +340,7 @@ impl CoverageAccum {
         policy: &CompiledPolicy,
         evaluated: &[u64],
         matched: &[u64],
+        branch_rows: &HashMap<String, HashSet<String>>,
     ) {
         let Some(&slot) = policy.name.as_deref().and_then(|name| self.index.get(name)) else {
             return;
@@ -415,24 +391,29 @@ impl CoverageAccum {
                     hit[src] = true;
                 }
             }
-            if own && self.has_chain[slot][src] {
+            if own {
                 let branch_name = ir_name.split('/').next().unwrap_or(ir_name);
-                if let Some(existing) = branch_facts[src]
-                    .iter_mut()
-                    .find(|(name, ..)| *name == branch_name)
+                if branch_rows
+                    .get(entry.name.as_str())
+                    .is_some_and(|set| set.contains(branch_name))
                 {
-                    existing.1 |= was_reached;
-                    if is_conditional {
-                        existing.2 = true;
-                        existing.3 |= was_reached && was_hit;
+                    if let Some(existing) = branch_facts[src]
+                        .iter_mut()
+                        .find(|(name, ..)| *name == branch_name)
+                    {
+                        existing.1 |= was_reached;
+                        if is_conditional {
+                            existing.2 = true;
+                            existing.3 |= was_reached && was_hit;
+                        }
+                    } else {
+                        branch_facts[src].push((
+                            branch_name,
+                            was_reached,
+                            is_conditional,
+                            was_reached && was_hit,
+                        ));
                     }
-                } else {
-                    branch_facts[src].push((
-                        branch_name,
-                        was_reached,
-                        is_conditional,
-                        was_reached && was_hit,
-                    ));
                 }
             }
         }
@@ -458,7 +439,7 @@ impl CoverageAccum {
                 );
             }
         }
-        self.credit_calls(&calls.credits);
+        self.credit_calls(&calls.credits, branch_rows);
     }
 
     /// Credit the called policies' source terms with this walk's facts,
@@ -467,7 +448,11 @@ impl CoverageAccum {
     /// terms was, matched if one of its conditional terms matched or it has
     /// none. Each call specializes the callee, so one invocation's guard can
     /// fold to `true` while another's stays conditional.
-    fn credit_calls(&mut self, credits: &[Credit<'_>]) {
+    fn credit_calls(
+        &mut self,
+        credits: &[Credit<'_>],
+        branch_rows: &HashMap<String, HashSet<String>>,
+    ) {
         let mut per_call: HashMap<(usize, usize, usize), WalkFacts> = HashMap::new();
         let mut branch_order: HashMap<(usize, usize), Vec<&str>> = HashMap::new();
         let mut branch_per_call: HashMap<(usize, usize, &str, usize), WalkFacts> = HashMap::new();
@@ -486,7 +471,10 @@ impl CoverageAccum {
                 .entry((slot, src, credit.invocation))
                 .or_default()
                 .record(credit.reached, credit.conditional, credit.hit);
-            if self.has_chain[slot][src] {
+            if branch_rows
+                .get(credit.policy)
+                .is_some_and(|set| set.contains(credit.term))
+            {
                 let order = branch_order.entry((slot, src)).or_default();
                 if !order.contains(&credit.term) {
                     order.push(credit.term);

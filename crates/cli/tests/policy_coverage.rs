@@ -240,15 +240,11 @@ fn else_if_chain_reports_per_branch_coverage_and_flat_if_is_unchanged() {
         "{stdout}"
     );
     assert!(
-        stdout.contains(
-            "      branch t.2  never evaluated               <- earlier branches always decide\n"
-        ),
+        stdout.contains("      branch t.2  never evaluated               <- not reached\n"),
         "{stdout}"
     );
     assert!(
-        stdout.contains(
-            "      branch t    never evaluated               <- earlier branches always decide\n"
-        ),
+        stdout.contains("      branch t    never evaluated               <- not reached\n"),
         "{stdout}"
     );
 
@@ -287,19 +283,54 @@ fn else_if_chain_reports_per_branch_coverage_and_flat_if_is_unchanged() {
     let flat_text = run(&flat_path, &["--coverage"]);
     assert_eq!(flat_text.status.code(), Some(0), "{flat_text:?}");
     let flat_stdout = String::from_utf8_lossy(&flat_text.stdout);
-    assert!(!flat_stdout.contains("branch "), "{flat_stdout}");
-    assert!(
-        flat_stdout.ends_with(concat!(
-            "coverage: 1/1 terms exercised by tests\n",
-            "matched coverage: 1/1 terms matched by tests\n",
-            "  policy p\n",
-            "    term t  evaluated 1x, matched 1x\n",
-        )),
-        "{flat_stdout}"
+    let expected_flat_text = format!(
+        "{}: 1 passed, 0 failed\n\
+         coverage: 1/1 terms exercised by tests\n\
+         matched coverage: 1/1 terms matched by tests\n\
+         \x20\x20policy p\n\
+         \x20\x20\x20\x20term t  evaluated 1x, matched 1x\n",
+        flat_path.display()
     );
+    assert_eq!(flat_stdout.as_ref(), expected_flat_text);
     let flat_json_out = run(&flat_path, &["--coverage", "-j"]);
     assert_eq!(flat_json_out.status.code(), Some(0), "{flat_json_out:?}");
-    let flat_json: serde_json::Value = serde_json::from_slice(&flat_json_out.stdout).unwrap();
-    let flat_term = &flat_json["coverage"]["policies"][0]["terms"][0];
-    assert!(flat_term.get("branches").is_none(), "{flat_term}");
+    let path_json = serde_json::to_string(&flat_path.display().to_string()).unwrap();
+    let expected_flat_json_bytes = format!(
+        "{{\n\
+         \x20\x20\"format\": \"rbgp-policy-check\",\n\
+         \x20\x20\"format_version\": \"2.0\",\n\
+         \x20\x20\"file\": {path_json},\n\
+         \x20\x20\"ok\": true,\n\
+         \x20\x20\"findings\": [],\n\
+         \x20\x20\"tests_total\": 1,\n\
+         \x20\x20\"tests_passed\": 1,\n\
+         \x20\x20\"failures\": [],\n\
+         \x20\x20\"coverage\": {{\n\
+         \x20\x20\x20\x20\"terms_total\": 1,\n\
+         \x20\x20\x20\x20\"terms_exercised\": 1,\n\
+         \x20\x20\x20\x20\"percent\": 100.0,\n\
+         \x20\x20\x20\x20\"terms_matched\": 1,\n\
+         \x20\x20\x20\x20\"matched_percent\": 100.0,\n\
+         \x20\x20\x20\x20\"policies\": [\n\
+         \x20\x20\x20\x20\x20\x20{{\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\"name\": \"p\",\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\"file\": {path_json},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\"status\": \"tested\",\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\"terms\": [\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20{{\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\"name\": \"t\",\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\"evaluated\": 1,\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\"matched\": 1\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20}}\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20]\n\
+         \x20\x20\x20\x20\x20\x20}}\n\
+         \x20\x20\x20\x20],\n\
+         \x20\x20\x20\x20\"lints\": []\n\
+         \x20\x20}}\n\
+         }}\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&flat_json_out.stdout).as_ref(),
+        expected_flat_json_bytes
+    );
 }

@@ -48,7 +48,7 @@
 //! LAN-290), so the recursive inlining below is statically bounded in
 //! both stack depth and total nodes before lowering ever runs.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::Ipv4Addr;
 use std::sync::Arc;
 
@@ -291,6 +291,10 @@ pub(super) struct Lowerer<'a> {
     /// its latest lowering, keyed by the statement's address in the source
     /// tree.
     call_loop_iterations: HashMap<usize, u64>,
+    /// `(policy_name -> {branch IR names})` recorded by [`Self::lower_policy_body`]
+    /// for real `else if` / nested-`if` branch rows (excluding guard/body
+    /// function-call `Bind` rows and sibling statements outside a chain).
+    branch_rows: HashMap<String, HashSet<String>>,
 }
 
 /// The interned set data of one source file: every defined
@@ -437,6 +441,7 @@ impl<'a> Lowerer<'a> {
             slot_base: 0,
             call_prepends: HashMap::new(),
             call_loop_iterations: HashMap::new(),
+            branch_rows: HashMap::new(),
         };
         for (index, def) in file.prefix_sets.iter().enumerate() {
             let id = SetId(u32::try_from(index).expect("fits u32"));
@@ -530,6 +535,12 @@ impl<'a> Lowerer<'a> {
                 None
             }
         }
+    }
+
+    /// Real `else if` / nested-`if` branch IR names per policy, populated as
+    /// policies are lowered during a test/coverage run.
+    pub(super) fn branch_rows(&self) -> &HashMap<String, HashSet<String>> {
+        &self.branch_rows
     }
 
     /// A chain of every zero-parameter policy, in source order, with
@@ -697,11 +708,18 @@ impl<'a> Lowerer<'a> {
         for term_def in &def.terms {
             let lowered = self.lower_term(term_def, env, store);
             let names = term_names(&term_def.name.node, term_def.stmts.len(), &lowered.terms);
-            for ((guard, action, _, _), name) in lowered.terms.into_iter().zip(names) {
+            for (row, name) in lowered.terms.into_iter().zip(names) {
+                if row.is_branch {
+                    let branch_name = name.split('/').next().unwrap_or(&name);
+                    self.branch_rows
+                        .entry(def.name.node.clone())
+                        .or_default()
+                        .insert(branch_name.to_string());
+                }
                 terms.push(Term {
                     name: Some(name),
-                    guard,
-                    action,
+                    guard: row.guard,
+                    action: row.action,
                 });
             }
         }
@@ -761,7 +779,7 @@ impl<'a> Lowerer<'a> {
     ) -> Lowered {
         // Slots reset per source term: bindings never cross terms.
         let mut lets = LetEnv::starting_at(self.slot_base);
-        self.lower_stmts(&term.stmts, env, &mut lets, store)
+        self.lower_stmts(&term.stmts, env, &mut lets, store, false)
     }
 
     /// Lower one statement sequence — a term body or (recursively) a
@@ -781,6 +799,7 @@ impl<'a> Lowerer<'a> {
         env: &HashMap<&str, u32>,
         lets: &mut LetEnv,
         store: &mut SetStore,
+        in_chain: bool,
     ) -> Lowered {
         let mut out = Lowered::default();
         let mut pending = RouteModifications::default();
@@ -927,7 +946,7 @@ impl<'a> Lowerer<'a> {
                 Stmt::If(if_stmt) => {
                     flush_pending(&mut out, &mut pending);
                     if if_stmt.is_flat() {
-                        self.lower_flat_if(if_stmt, env, lets, store, &mut out);
+                        self.lower_flat_if(if_stmt, env, lets, store, &mut out, in_chain);
                     } else {
                         self.lower_if_chain(if_stmt, env, lets, store, &mut out);
                     }
@@ -942,13 +961,13 @@ impl<'a> Lowerer<'a> {
                     let scope = lets.mark();
                     let slot = lets.declare(&for_stmt.var.node);
                     let body = self
-                        .lower_stmts(&for_stmt.body, env, lets, store)
+                        .lower_stmts(&for_stmt.body, env, lets, store, false)
                         .terms
                         .into_iter()
-                        .map(|(guard, action, _, _)| Term {
+                        .map(|row| Term {
                             name: None,
-                            guard,
-                            action,
+                            guard: row.guard,
+                            action: row.action,
                         })
                         .collect();
                     lets.reset(scope);
@@ -973,7 +992,10 @@ impl<'a> Lowerer<'a> {
     }
 
     /// A single `if` with flat action bodies: the guard on every term of
-    /// the body, its negation on every term of the `else`.
+    /// the body, its negation on every term of the `else`. When `mark_branches`
+    /// is true (a flat `if` nested inside a chain branch), each branch's single
+    /// representative row is flagged as a branch while guard/body function-call
+    /// binds remain unflagged.
     fn lower_flat_if(
         &mut self,
         if_stmt: &IfStmt,
@@ -981,7 +1003,48 @@ impl<'a> Lowerer<'a> {
         lets: &mut LetEnv,
         store: &mut SetStore,
         out: &mut Lowered,
+        mark_branches: bool,
     ) {
+        let is_fn_bind = |action: &TermAction| matches!(action, TermAction::Bind { name, .. } if name.contains(['.', '(']));
+        let push_flat_body = |out: &mut Lowered,
+                              guard: &MatchExpr,
+                              binds: Vec<TermAction>,
+                              tail: Vec<TermAction>,
+                              empty_placeholder: bool| {
+            let mark_bind_idx = if mark_branches && tail.is_empty() && !empty_placeholder {
+                binds.iter().position(|action| !is_fn_bind(action))
+            } else {
+                None
+            };
+            for (idx, bind) in binds.into_iter().enumerate() {
+                out.terms.push(LoweredTerm {
+                    guard: guard.clone(),
+                    action: bind,
+                    suffix: None,
+                    anchor: out.stmt,
+                    is_branch: mark_bind_idx == Some(idx),
+                });
+            }
+            if tail.is_empty() && empty_placeholder {
+                // An empty/no-op then-branch still gates the else.
+                out.terms.push(LoweredTerm {
+                    guard: guard.clone(),
+                    action: TermAction::Continue(RouteModifications::default()),
+                    suffix: None,
+                    anchor: out.stmt,
+                    is_branch: mark_branches,
+                });
+            }
+            for (idx, action) in tail.into_iter().enumerate() {
+                out.terms.push(LoweredTerm {
+                    guard: guard.clone(),
+                    action,
+                    suffix: None,
+                    anchor: out.stmt,
+                    is_branch: mark_branches && idx == 0,
+                });
+            }
+        };
         let branch = &if_stmt.branches[0];
         // Function calls in the guard hoist their binds as
         // unconditional terms ahead of the guard's own
@@ -997,34 +1060,13 @@ impl<'a> Lowerer<'a> {
         let (then_binds, then_tail) = self.lower_body(&branch.body, env, lets);
         lets.reset(scope);
         let needs_else_guard = if_stmt.else_body.is_some();
-        // Body `let`s become Bind terms guarded by the
-        // branch condition, ahead of the body's action
-        // terms (guards are pure, so re-evaluating the
-        // condition per term cannot diverge).
-        for bind in then_binds {
-            out.push((guard.clone(), bind));
-        }
-        if then_tail.is_empty() && needs_else_guard {
-            // An empty/no-op then-branch still gates the else.
-            out.push((
-                guard.clone(),
-                TermAction::Continue(RouteModifications::default()),
-            ));
-        }
-        for action in then_tail {
-            out.push((guard.clone(), action));
-        }
+        push_flat_body(out, &guard, then_binds, then_tail, needs_else_guard);
         if let Some(else_body) = &if_stmt.else_body {
             let scope = lets.mark();
             let (else_binds, else_tail) = self.lower_body(&else_body.body, env, lets);
             lets.reset(scope);
             let negated = MatchExpr::Not(Box::new(guard));
-            for bind in else_binds {
-                out.push((negated.clone(), bind));
-            }
-            for action in else_tail {
-                out.push((negated.clone(), action));
-            }
+            push_flat_body(out, &negated, else_binds, else_tail, false);
         }
     }
 
@@ -1098,21 +1140,72 @@ impl<'a> Lowerer<'a> {
         out: &mut Lowered,
     ) {
         let scope = lets.mark();
-        let terms = self.lower_stmts(body, env, lets, store);
+        let terms = self.lower_stmts(body, env, lets, store, true);
         lets.reset(scope);
         let path_or_true = || path.cloned().unwrap_or(MatchExpr::True);
         if terms.is_empty() && gated {
-            out.push((
-                path_or_true(),
-                TermAction::Continue(RouteModifications::default()),
-            ));
+            out.terms.push(LoweredTerm {
+                guard: path_or_true(),
+                action: TermAction::Continue(RouteModifications::default()),
+                suffix: None,
+                anchor: out.stmt,
+                is_branch: true,
+            });
+            return;
         }
-        for (guard, action, suffix, _) in terms.terms {
-            let guard = match guard {
+        let has_nested_chain = terms.terms.iter().any(|row| row.is_branch);
+        // For a leaf branch (no nested non-flat `if`), pick its single
+        // representative own row: prefer the first own non-`Bind` action (a
+        // call's `#enter` row counts as the call action), falling back to the
+        // first user `let` `Bind` for `let`-only branches. Synthetic function-
+        // call binds (names containing `.` or `(`) are never branch rows.
+        let leaf_chosen = if has_nested_chain {
+            None
+        } else {
+            let is_own = |row: &LoweredTerm| {
+                row.suffix.is_none()
+                    || row
+                        .suffix
+                        .as_deref()
+                        .is_some_and(|s| s.ends_with(":#enter"))
+            };
+            let is_call_enter = |row: &LoweredTerm| {
+                row.suffix
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with(":#enter"))
+            };
+            let is_fn_bind = |row: &LoweredTerm| matches!(&row.action, TermAction::Bind { name, .. } if name.contains(['.', '(']));
+            terms
+                .terms
+                .iter()
+                .position(|row| {
+                    is_own(row)
+                        && (is_call_enter(row) || !matches!(row.action, TermAction::Bind { .. }))
+                })
+                .or_else(|| {
+                    terms
+                        .terms
+                        .iter()
+                        .position(|row| is_own(row) && !is_fn_bind(row))
+                })
+        };
+        for (idx, row) in terms.terms.into_iter().enumerate() {
+            let guard = match row.guard {
                 MatchExpr::True => path_or_true(),
                 inner => conjoin(path, inner),
             };
-            out.terms.push((guard, action, suffix, out.stmt));
+            let is_branch = if has_nested_chain {
+                row.is_branch
+            } else {
+                leaf_chosen == Some(idx)
+            };
+            out.terms.push(LoweredTerm {
+                guard,
+                action: row.action,
+                suffix: row.suffix,
+                anchor: out.stmt,
+                is_branch,
+            });
         }
     }
 
@@ -1745,13 +1838,21 @@ fn lower_cmp(
     }
 }
 
+struct LoweredTerm {
+    guard: MatchExpr,
+    action: TermAction,
+    suffix: Option<String>,
+    anchor: usize,
+    is_branch: bool,
+}
+
 /// Lowered IR terms of one source term, in walk order, before naming. Each
 /// carries the name suffix of a term inlined at an `apply` statement
 /// (`/<call>:<callee-term>`) and the 1-based term-body statement it is
 /// anchored to (see [`term_names`]).
 #[derive(Default)]
 struct Lowered {
-    terms: Vec<(MatchExpr, TermAction, Option<String>, usize)>,
+    terms: Vec<LoweredTerm>,
     /// The statement being lowered: the anchor of every term pushed.
     stmt: usize,
     /// The last statement that staged a modification: the anchor of the
@@ -1761,18 +1862,30 @@ struct Lowered {
 
 impl Lowered {
     fn push(&mut self, (guard, action): (MatchExpr, TermAction)) {
-        self.terms.push((guard, action, None, self.stmt));
+        self.terms.push(LoweredTerm {
+            guard,
+            action,
+            suffix: None,
+            anchor: self.stmt,
+            is_branch: false,
+        });
     }
 
     /// A term with its name suffix under a call site.
     fn push_named(&mut self, guard: MatchExpr, action: TermAction, suffix: String) {
-        self.terms.push((guard, action, Some(suffix), self.stmt));
+        self.terms.push(LoweredTerm {
+            guard,
+            action,
+            suffix: Some(suffix),
+            anchor: self.stmt,
+            is_branch: false,
+        });
     }
 
     fn last_mut(&mut self) -> Option<(&mut MatchExpr, &mut TermAction, &mut usize)> {
         self.terms
             .last_mut()
-            .map(|(guard, action, _, anchor)| (guard, action, anchor))
+            .map(|row| (&mut row.guard, &mut row.action, &mut row.anchor))
     }
 
     fn is_empty(&self) -> bool {
@@ -1791,22 +1904,18 @@ impl Lowered {
 /// any call suffix. A lowering change to one statement can renumber only
 /// that statement's `.<k>` rows, and one that splits a staged run off the
 /// final row adds an earlier row: the bare row keeps its name.
-fn term_names(
-    term: &str,
-    statements: usize,
-    lowered: &[(MatchExpr, TermAction, Option<String>, usize)],
-) -> Vec<String> {
+fn term_names(term: &str, statements: usize, lowered: &[LoweredTerm]) -> Vec<String> {
     let mut group_sizes: HashMap<usize, usize> = HashMap::new();
-    for (.., anchor) in lowered {
-        *group_sizes.entry(*anchor).or_default() += 1;
+    for row in lowered {
+        *group_sizes.entry(row.anchor).or_default() += 1;
     }
-    let final_rows = || (0..lowered.len()).filter(|&i| lowered[i].3 == statements);
+    let final_rows = || (0..lowered.len()).filter(|&i| lowered[i].anchor == statements);
     let bare = final_rows()
         .rev()
         .find(|&i| {
-            lowered[i].2.is_none()
+            lowered[i].suffix.is_none()
                 && matches!(
-                    lowered[i].1,
+                    lowered[i].action,
                     TermAction::Permit(_) | TermAction::Done(_) | TermAction::Deny
                 )
         })
@@ -1815,19 +1924,19 @@ fn term_names(
     lowered
         .iter()
         .enumerate()
-        .map(|(index, (_, _, suffix, anchor))| {
-            let ordinal = ordinals.entry(*anchor).or_default();
+        .map(|(index, row)| {
+            let ordinal = ordinals.entry(row.anchor).or_default();
             *ordinal += 1;
-            let suffix = suffix.as_deref().unwrap_or_default();
+            let suffix = row.suffix.as_deref().unwrap_or_default();
             if bare == Some(index) {
                 return format!("{term}{suffix}");
             }
             let statement = if statements > 1 {
-                format!(".{anchor}")
+                format!(".{}", row.anchor)
             } else {
                 String::new()
             };
-            let ordinal = if group_sizes[anchor] > 1 {
+            let ordinal = if group_sizes[&row.anchor] > 1 {
                 format!(".{ordinal}")
             } else {
                 String::new()
@@ -1989,12 +2098,13 @@ fn conjoin(path: Option<&MatchExpr>, inner: MatchExpr) -> MatchExpr {
 /// (see [`term_names`]).
 fn flush_pending(out: &mut Lowered, pending: &mut RouteModifications) {
     if !pending.is_empty() {
-        out.terms.push((
-            MatchExpr::True,
-            TermAction::Continue(std::mem::take(pending)),
-            None,
-            out.staged,
-        ));
+        out.terms.push(LoweredTerm {
+            guard: MatchExpr::True,
+            action: TermAction::Continue(std::mem::take(pending)),
+            suffix: None,
+            anchor: out.staged,
+            is_branch: false,
+        });
     }
 }
 

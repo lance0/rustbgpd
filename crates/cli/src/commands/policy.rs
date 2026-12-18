@@ -692,8 +692,7 @@ fn write_coverage_text(
                             "never evaluated               <- earlier terms always decide"
                                 .to_string()
                         } else {
-                            "never evaluated               <- earlier branches always decide"
-                                .to_string()
+                            "never evaluated               <- not reached".to_string()
                         }
                     } else if branch.matched == 0 {
                         format!(

@@ -8196,6 +8196,81 @@ test first_only {
         );
     }
 
+    /// Guard function calls emit hoisted `Bind` rows, and chain terms can also
+    /// carry sibling statements or branch-local `let` bindings; none of those
+    /// auxiliary rows appear as phantom branches.
+    #[test]
+    fn guard_calls_sibling_statements_and_branch_lets_emit_no_phantom_branches() {
+        let cov = coverage_of(
+            "
+fn per(x: u32) -> u32 { 10 / max(x, 1) }
+policy p {
+    term guard_call {
+        if route.local-pref >= 500 { set med 1 }
+        else if per(route.med) == 5 { set med 2 }
+    }
+    term nested_call {
+        if route.local-pref >= 900 {
+            if per(route.med) == 5 { set med 3 }
+        }
+    }
+    term with_sibling {
+        set med 10
+        if route.local-pref >= 500 { accept }
+        else if route.local-pref >= 200 { set med 20; accept }
+        else { reject }
+    }
+}
+policy with_let {
+    term t {
+        if route.med >= 100 {
+            let bumped = route.med + 1
+            set local-pref bumped
+            accept
+        } else if route.med >= 50 {
+            accept
+        } else {
+            reject
+        }
+    }
+}
+test skipped_and_hit {
+    route { local-pref 600; med 0 }
+    expect p == accept
+}
+test let_hit {
+    route { med 120 }
+    expect with_let == accept
+}
+",
+        );
+        let br = |name: &str, evaluated, matched| BranchCoverage {
+            name: name.into(),
+            evaluated,
+            matched,
+        };
+        assert_eq!(
+            term(&cov, "p", "guard_call").branches,
+            vec![br("guard_call.1", 1, 1), br("guard_call", 1, 0)]
+        );
+        assert_eq!(
+            term(&cov, "p", "nested_call").branches,
+            vec![br("nested_call", 1, 0)]
+        );
+        assert_eq!(
+            term(&cov, "p", "with_sibling").branches,
+            vec![
+                br("with_sibling.2.1", 1, 1),
+                br("with_sibling.2.2", 0, 0),
+                br("with_sibling", 0, 0),
+            ]
+        );
+        assert_eq!(
+            term(&cov, "with_let", "t").branches,
+            vec![br("t.2", 1, 1), br("t.3", 0, 0), br("t", 0, 0)]
+        );
+    }
+
     /// A term earlier walks always decide past is never evaluated, and
     /// parameterized instantiations aggregate into one policy entry.
     #[test]

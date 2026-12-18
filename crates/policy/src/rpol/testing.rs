@@ -330,6 +330,26 @@ pub(super) fn run_tests(
     run_tests_recording(tests, lowerer, store, None)
 }
 
+fn record_chain_coverage(
+    accum: &mut super::coverage::CoverageAccum,
+    chain: &CompiledChain,
+    members: &[Arc<CompiledChain>],
+    ctx: &RouteContext<'_>,
+    branch_rows: &std::collections::HashMap<String, std::collections::HashSet<String>>,
+) {
+    let mut evaluated = chain.zero_term_hits();
+    let mut matched = chain.zero_term_hits();
+    let _ = chain.evaluate_recording_coverage(ctx, &mut evaluated, &mut matched);
+    for (index, member) in members.iter().enumerate() {
+        accum.record_walk(
+            &member.policies[0],
+            &evaluated[index],
+            &matched[index],
+            branch_rows,
+        );
+    }
+}
+
 /// [`run_tests`] optionally feeding a coverage accumulator (LAN-323):
 /// with `Some`, every `expect` walk is re-run through the
 /// coverage-recording evaluator (identical decision semantics) and its
@@ -382,12 +402,7 @@ pub(super) fn run_tests_recording(
             // the member's own source policy (the spliced copy carries
             // the call name instead).
             if let Some(accum) = coverage.as_deref_mut() {
-                let mut evaluated = chain.zero_term_hits();
-                let mut matched = chain.zero_term_hits();
-                let _ = chain.evaluate_recording_coverage(&ctx, &mut evaluated, &mut matched);
-                for (index, member) in members.iter().enumerate() {
-                    accum.record_walk(&member.policies[0], &evaluated[index], &matched[index]);
-                }
+                record_chain_coverage(accum, &chain, &members, &ctx, lowerer.branch_rows());
             }
             let (result, evaluation) = chain.evaluate_with_attribution(&ctx);
             // ADR-0103 Decision 4: an erroring evaluation is not a
