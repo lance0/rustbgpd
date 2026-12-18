@@ -487,7 +487,7 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_unit() {
                     .unwrap();
             }
             let before = group_work();
-            assert!(manager.drain_primary_unit(true));
+            assert!(manager.drain_primary_unit(true).is_some());
             // An independent general query served after this unit's route work.
             let received = count
                 .try_recv()
@@ -520,7 +520,7 @@ async fn optional_retirement_keeps_query_seams_and_one_chunk_per_unit() {
                     reply,
                 })
                 .unwrap();
-            assert!(manager.drain_primary_unit(true));
+            assert!(manager.drain_primary_unit(true).is_some());
             assert!(stale.try_recv().unwrap().is_none());
             assert_eq!(
                 count.try_recv().unwrap(),
@@ -1095,7 +1095,7 @@ async fn retirement_chunk_start_leaves_a_passed_session_end_at_the_head() {
     })
     .unwrap();
     let (key, permit) = send_metered_answer(&tx, vec![source_route(210, 200, false)], false);
-    assert!(manager.drain_primary_unit(true));
+    assert!(manager.drain_primary_unit(true).is_some());
     assert_eq!(
         crate::manager::tests::inbound_overtake::overtakes(&manager),
         [("drain".to_owned(), 1.0)]
@@ -1105,7 +1105,7 @@ async fn retirement_chunk_start_leaves_a_passed_session_end_at_the_head() {
     );
     assert!(manager.loc_rib.get(&key).is_none());
     assert_eq!(permit.unfinished(), 1);
-    assert!(manager.drain_primary_unit(true));
+    assert!(manager.drain_primary_unit(true).is_some());
     assert_eq!(permit.unfinished(), 0);
     assert!(manager.loc_rib.get(&key).is_some());
 }
@@ -1121,12 +1121,12 @@ async fn retirement_chunk_start_leaves_a_successor_beyond_the_expiry_cutoff_unre
         .observe(timer, Some(now), now, manager.primary_backlog());
     tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
     // The ordinary expiry drain also disables combined work at its caller.
-    assert!(manager.drain_primary_unit(true));
+    assert!(manager.drain_primary_unit(true).is_some());
     assert_eq!(manager.expiry_cutoffs.remaining(timer), 0);
     assert_eq!((manager.parked.len(), manager.rx.len()), (0, 1));
     assert!(manager.loc_rib.get(&key).is_none());
     assert_eq!(permit.unfinished(), 1);
-    assert!(manager.drain_primary_unit(true));
+    assert!(manager.drain_primary_unit(true).is_some());
     assert_eq!(permit.unfinished(), 0);
     assert!(manager.loc_rib.get(&key).is_some());
 }
@@ -1147,12 +1147,12 @@ async fn retirement_chunk_start_defers_a_previously_indexed_fifo_head() {
     set_peer(&mut row, other);
     let (small_key, small) = send_metered_answer(&tx, vec![row], false);
     tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
-    assert!(manager.drain_primary_unit(true));
+    assert!(manager.drain_primary_unit(true).is_some());
     assert_eq!(
         crate::manager::tests::inbound_overtake::overtakes(&manager),
         [("drain".to_owned(), 1.0)]
     );
-    assert!(manager.drain_primary_unit(true));
+    assert!(manager.drain_primary_unit(true).is_some());
     // The small chunk opened the window and admitted the first wide input.
     assert!(manager.loc_rib.get(&small_key).is_some());
     assert!(manager.loc_rib.get(&first_key).is_none());
@@ -1162,7 +1162,7 @@ async fn retirement_chunk_start_defers_a_previously_indexed_fifo_head() {
         (manager.parked.len(), manager.parked.indexed_rows()),
         (1, 17)
     );
-    assert!(manager.drain_primary_unit(true));
+    assert!(manager.drain_primary_unit(true).is_some());
     assert!(manager.loc_rib.get(&first_key).is_some());
     assert_eq!((small.unfinished(), first.unfinished()), (0, 0));
     assert_eq!(
@@ -1170,10 +1170,10 @@ async fn retirement_chunk_start_defers_a_previously_indexed_fifo_head() {
         (1, 17)
     );
     assert!(manager.pending_route_batches.is_empty());
-    assert!(manager.drain_primary_unit(true));
+    assert!(manager.drain_primary_unit(true).is_some());
     assert_eq!(second.unfinished(), 17);
     assert!(manager.loc_rib.get(&key).is_none());
-    assert!(manager.drain_primary_unit(true));
+    assert!(manager.drain_primary_unit(true).is_some());
     assert_eq!(second.unfinished(), 0);
     assert!(manager.loc_rib.get(&key).is_some());
 }
@@ -1198,17 +1198,17 @@ async fn retirement_chunk_start_requires_at_most_one_parked_head_before_and_afte
         }
         tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
         if context_first {
-            assert!(manager.drain_primary_unit(true));
+            assert!(manager.drain_primary_unit(true).is_some());
             assert_eq!(
                 (manager.parked.len(), manager.parked.indexed_rows()),
                 (2, 0)
             );
         }
-        assert!(manager.drain_primary_unit(true));
+        assert!(manager.drain_primary_unit(true).is_some());
         assert_eq!(manager.parked.len(), if context_first { 1 } else { 2 });
         assert_eq!(permit.unfinished(), 17);
         assert!(manager.loc_rib.get(&key).is_none());
-        assert!(manager.drain_primary_unit(true));
+        assert!(manager.drain_primary_unit(true).is_some());
         assert!(manager.loc_rib.get(&key).is_some());
         assert_eq!(permit.unfinished(), 0);
     }
@@ -1227,14 +1227,14 @@ async fn ordinary_drain_starts_no_chunk_on_admission() {
     let rows = (40..57).map(|i| source_route(i, 200, false)).collect();
     let (key, permit) = send_metered_answer(&tx, rows, false);
     tx.try_send(retirement_eor(peer_v4(SOURCE))).unwrap();
-    assert!(manager.drain_primary_unit(false));
+    assert!(manager.drain_primary_unit(false).is_some());
     assert_eq!(
         permit.unfinished(),
         17,
         "the admission must not consume its own chunk"
     );
     assert!(manager.loc_rib.get(&key).is_none());
-    assert!(manager.drain_primary_unit(false));
+    assert!(manager.drain_primary_unit(false).is_some());
     assert_eq!(permit.unfinished(), 0);
     assert!(manager.loc_rib.get(&key).is_some());
 }

@@ -4011,6 +4011,109 @@ async fn ready_owed_cuts_share_turns_without_idle_ticks() {
     }
 }
 
+/// An interrupted drain with credit available offers queued updates one
+/// flush budget. The next receiver still gets a fresh poll, not the tail of
+/// the one that ran the updates.
+#[tokio::test(start_paused = true)]
+async fn owed_resume_batches_unchanged_updates_before_the_next_receiver() {
+    use super::lifecycle::test_routes_received;
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let mut observed = Vec::new();
+    for backlog in [64, 256] {
+        let (tx, rx) = mpsc::channel(backlog + 1);
+        let mut m = manager(8);
+        m.rx = rx;
+        m.flush_poll_budget = Duration::MAX;
+        let source = peer_v4(SOURCE);
+        let _source = up(&mut m, source, ipv4_sendable());
+        let peer = peer_v4(Ipv4Addr::new(10, 0, 33, 1));
+        let mut out = up(&mut m, peer, ipv4_sendable());
+        send_all(&mut out);
+        let spent = crate::OutboundCharge::new(&m.outbound_credit_handle(peer), 8);
+        received(&mut m, vec![route(0, 0)], vec![], vec![], vec![]);
+        assert!(m.owing(peer).is_some());
+        drop(spent);
+        m.after_owed_cut().await;
+
+        for _ in 0..backlog {
+            tx.try_send(test_routes_received(source, vec![route(0, 0)]))
+                .unwrap();
+        }
+        let (reply, mut behind) = oneshot::channel();
+        tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+        let mut actor = Box::pin(m.run_actor());
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut polls = 0;
+        while behind.is_empty() {
+            polls += 1;
+            assert!(polls <= 2 * backlog + 1);
+            assert!(actor.as_mut().poll(&mut cx).is_pending());
+            assert!(out.is_empty(), "owed work stacked with primary input");
+        }
+        assert_eq!(behind.try_recv().unwrap(), 1);
+        observed.push(polls);
+        assert!(actor.as_mut().poll(&mut cx).is_pending());
+        let updates = send_all(&mut out);
+        assert_eq!(rows(&updates), 1);
+        assert_eq!(updates[0].announce[0].prefix, route_prefix(0));
+        drop(tx);
+        assert!(actor.await.owing_peers.is_empty());
+    }
+    assert_eq!(observed, [1, 1], "primary polls at 64 and 256 updates");
+}
+
+/// A shared retry that became due during inspection must let the head
+/// through, then start its owed send in a separate poll.
+#[tokio::test(start_paused = true)]
+async fn owed_resume_yields_before_an_already_due_shared_retry() {
+    use super::lifecycle::test_routes_received;
+    use std::future::Future;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::task::{Context, Waker};
+
+    let (tx, rx) = mpsc::channel(2);
+    let mut m = manager(8);
+    m.rx = rx;
+    m.flush_poll_budget = Duration::MAX;
+    let source = peer_v4(SOURCE);
+    let _source = up(&mut m, source, ipv4_sendable());
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 33, 1));
+    let mut out = up(&mut m, peer, ipv4_sendable());
+    send_all(&mut out);
+    let spent = crate::OutboundCharge::new(&m.outbound_credit_handle(peer), 8);
+    received(&mut m, vec![route(0, 0)], vec![], vec![], vec![]);
+    drop(spent);
+    m.after_owed_cut().await;
+
+    // Force a read-ahead poll without consuming the first admission.
+    tx.try_send(test_routes_received(source, vec![route(0, 0); 17]))
+        .unwrap();
+    let mut other = route(0, 1);
+    other.peer = peer;
+    tx.try_send(test_routes_received(peer, vec![other]))
+        .unwrap();
+    let admitted = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&admitted);
+    m.test_primary_update_hook = Some(Arc::new(move |_| {
+        count.fetch_add(1, Ordering::Relaxed);
+    }));
+    let mut actor = Box::pin(m.run_actor());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(admitted.load(Ordering::Relaxed), 0);
+    tokio::time::advance(Duration::from_millis(11)).await;
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(admitted.load(Ordering::Relaxed), 1);
+    assert!(out.is_empty(), "shared retry stacked with the head");
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(rows(&send_all(&mut out)), 1);
+    drop(tx);
+    assert!(actor.await.owing_peers.is_empty());
+    assert_eq!(admitted.load(Ordering::Relaxed), 2);
+}
+
 /// Keep the actor off the executor for longer than a poll interval after
 /// each cut. A new timeout cannot displace queued input or hide EOF.
 #[tokio::test(start_paused = true)]

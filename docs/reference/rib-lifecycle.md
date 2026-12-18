@@ -841,6 +841,11 @@ finishes, so one unit can be a whole table (`resync_dirty_peers` in
 receiver's unit ends the tick, so queued input runs before the next one.
 A receiver whose channel has closed is dropped without a resync.
 
+When an owed-key drain runs out of time with more receivers ready,
+queued input gets up to one flush budget before the drain resumes.
+The RIB checks timers and serves reads between input units. It yields
+before sending the next batch of owed routes, not after each UPDATE.
+
 - Measured before the cursor: on v0.83.0 a whole unicast send to one
   receiver was one turn of 278–632 ms at 150,000 rows, and recovery after
   credit ran out was 54.9 s at 150 receivers × 190,000 rows in a single

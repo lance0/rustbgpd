@@ -185,7 +185,7 @@ fn queued_update_reaches_the_destination_between_memo_pages() {
                 peer_v4(OVERLAP_SOURCE),
                 vec![make_route_with_lp(changed, OVERLAP_SOURCE, 9999)],
             );
-            assert!(!manager.drain_primary_unit(false));
+            assert!(manager.drain_primary_unit(false).is_none());
             manager.service_deadline = Some(tokio::time::Instant::now());
             tx.try_send(update).unwrap();
             manager.advance_destination_prestage();
@@ -199,7 +199,7 @@ fn queued_update_reaches_the_destination_between_memo_pages() {
                 );
                 assert!(response.is_empty());
             }
-            assert!(manager.drain_primary_unit(false));
+            assert!(manager.drain_primary_unit(false).is_some());
             while manager.process_next_route_chunk() {}
             let gid = manager
                 .pending_destination_prestage
