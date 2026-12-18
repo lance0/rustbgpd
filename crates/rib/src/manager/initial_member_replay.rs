@@ -1983,25 +1983,30 @@ impl RibManager {
     /// Advance rider `peer` to its next log page, taking one from the
     /// cohort's scan when it has worked through the log. Returns the
     /// cohort, its scan and the page's sequence number, or `None` when the
-    /// scan had no keys for it this turn.
+    /// scan had no keys or this turn only queued repairs for later delivery.
     fn next_cohort_page(&mut self, peer: PeerId) -> Option<(usize, u32, u64)> {
         let (index, scan, lap) = self.ride(peer).expect("rider");
         let scan = scan.expect("discovery starts before the first send");
         let cohort = &self.initial_member_replays.cohorts[index];
-        if lap.seq == cohort.base + cohort.log.len() as u64 {
-            #[cfg(test)]
-            let depth = self
-                .initial_member_replays
-                .cohort_log_pages
-                .unwrap_or(COHORT_LOG_PAGES);
-            #[cfg(not(test))]
-            let depth = COHORT_LOG_PAGES;
+        #[cfg(test)]
+        let depth = self
+            .initial_member_replays
+            .cohort_log_pages
+            .unwrap_or(COHORT_LOG_PAGES);
+        #[cfg(not(test))]
+        let depth = COHORT_LOG_PAGES;
+        let caught_up = lap.seq == cohort.base + cohort.log.len() as u64;
+        // Under pressure, waiting for one rider to catch up can overflow
+        // the scan while every writer drains. Spend this turn moving one
+        // repair page into free log space instead. Never evict a rider to
+        // make room for read-ahead: a full log requires delivery progress.
+        if caught_up || (cohort.log.len() < depth && self.loc_rib.cohort_replay_behind(scan)) {
             if cohort.log.len() >= depth {
                 self.evict_cohort_laggards(index);
             }
             // A member that has seen every bucket takes only repairs: the
             // rest of the pass belongs to riders that joined later.
-            let discover = !self.loc_rib.cohort_replay_lap_reached(scan, lap.end);
+            let discover = caught_up && !self.loc_rib.cohort_replay_lap_reached(scan, lap.end);
             let page = self.loc_rib.take_cohort_replay_page(scan, discover);
             #[cfg(test)]
             {
@@ -2018,6 +2023,9 @@ impl RibManager {
                     keys: page.keys,
                     shared: None,
                 });
+            if !caught_up {
+                return None;
+            }
         }
         let replay = self
             .initial_member_replays

@@ -1280,3 +1280,97 @@ fn a_transparent_joiner_finishes_its_initial_replay_during_steady_updates() {
         eprintln!("pages={pages} clean_turns={clean} churn_turns={churn} bound={budget}");
     }
 }
+
+// One replay turn per returning source. The writers drain, but an
+// individual rider gets fewer turns than it takes to empty the repair
+// queue. A full log must still use the normal overflow path.
+#[test]
+fn rejoining_riders_keep_one_scan_during_a_reannouncement_burst() {
+    const PER_SOURCE: u16 = 572;
+    const ROW_COUNT: usize = 12_000;
+    let mut visits = Vec::new();
+    for (joiners, depth) in [(8, None), (32, None), (23, None), (8, Some(1))] {
+        let Published {
+            mut manager,
+            tx: _tx,
+            ..
+        } = published_with(ROW_COUNT);
+        // Start the extra lap at every size: a rider joining inside the
+        // single shard needs a full pass after the current one finishes.
+        let before = buckets();
+        let mut riders: Vec<_> = (1..joiners)
+            .map(|n| Rider::join(&mut manager, n, 64))
+            .collect();
+        run(&mut manager, &mut riders, &[], |_, riders| {
+            !riders[0].table.is_empty()
+        });
+        riders.push(Rider::join(&mut manager, joiners, 64));
+        run(&mut manager, &mut riders, &[], |_, riders| {
+            riders.iter().all(|rider| !rider.table.is_empty())
+        });
+        assert!(riders.iter().all(|rider| rider.table.len() < ROW_COUNT));
+        let scans = manager.cohort_scan_riders();
+        assert_eq!(scans.len(), 1);
+        assert_eq!(scans[0].0, usize::from(joiners));
+        manager.initial_member_replays.cohort_log_pages = depth;
+        let mut desired = table_from(SOURCE, ROW_COUNT);
+        let rewinds = work("scan_repair_limit");
+        for n in 0..9 {
+            let source = Ipv4Addr::new(192, 0, 2, 100 + u8::try_from(n).unwrap());
+            register_test_peer(&mut manager, peer_v4(source), 0);
+            let routes = (n * PER_SOURCE..(n + 1) * PER_SOURCE)
+                .map(|i| {
+                    let key = prefixes(i)[0];
+                    desired.insert(key, peer_v4(source));
+                    route(key, source, 200)
+                })
+                .collect();
+            manager.handle_update(test_routes_received(peer_v4(source), routes));
+            drain_route_chunks(&mut manager);
+            let start = work("initial_member_replay_visits");
+            turn(&mut manager);
+            assert!(work("initial_member_replay_visits") - start <= REGISTRATION_PAGE_SIZE);
+            for rider in &mut riders {
+                rider.read();
+            }
+        }
+        // Revisit the first batch before all readers have consumed it.
+        // The old source wins again, even for a reader behind the log.
+        let mut loss = test_routes_received(peer_v4(Ipv4Addr::new(192, 0, 2, 100)), vec![]);
+        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut loss else {
+            unreachable!()
+        };
+        for i in 0..PER_SOURCE {
+            let key = prefixes(i)[0];
+            withdrawn.push((key, 0));
+            desired.insert(key, peer_v4(SOURCE));
+        }
+        manager.handle_update(loss);
+        drain_route_chunks(&mut manager);
+        run(&mut manager, &mut riders, &[], complete);
+        for rider in &riders {
+            assert!(
+                rider.table == desired,
+                "rider {}: wrong final sources after withdrawal ({} rows)",
+                rider.n,
+                rider.table.len()
+            );
+        }
+        let rescans = work("scan_repair_limit") - rewinds;
+        let scanned = buckets() - before;
+        eprintln!("joiners={joiners} depth={depth:?} rewinds={rescans} buckets={scanned}");
+        if depth.is_some() {
+            assert_eq!(rescans, usize::from(joiners));
+        } else {
+            assert_eq!(rescans, 0);
+            visits.push(scanned);
+            crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+        }
+    }
+    assert!(
+        visits
+            .iter()
+            .all(|&count| count <= visits[0] + REGISTRATION_PAGE_SIZE),
+        "one reannouncement burst rescanned buckets per receiver: {visits:?}"
+    );
+}

@@ -497,7 +497,7 @@ holds under [Restart](#restart)).
   key from the member's current slot. Each page also counts the fallback
   rows a per-client-best route-server client's slot searched, so a page of
   crowded prefixes spreads across turns. When the replay loses track of the
-  member's changes (more than about 4,096 changed keys during the join, a
+  member's changes (more than 4,096 keys awaiting scan repair at once, a
   change outside its scan, a selection release, or a forced outbound
   refresh without an ORF filter), it rewinds into a paced reconcile instead
   of a one-turn resync: it rescans the table in pages, sending each key's
@@ -539,8 +539,11 @@ holds under [Restart](#restart)).
   change to a row drops the resolved rows of the pages that hold its key,
   not of the others. A
   late joiner starts at the scan's position and completes when the scan
-  comes back around to it. Each joiner works through the log at its own
-  writer's pace; one that falls 64 pages behind the newest, or whose scan
+  comes back around to it. If more than half the scan's repair queue is
+  full, a joiner still reading older pages can spend its turn moving one
+  page of changes into free log space. This never evicts another joiner
+  or advances the reader past unsent rows. Each joiner works through the
+  log at its own writer's pace; one that falls 64 pages behind, or whose scan
   overflows its 4,096 changed keys, leaves the shared scan and rescans on
   its own in pages (the reconcile above), so a stalled peer does not hold
   the others back. Waiters start in

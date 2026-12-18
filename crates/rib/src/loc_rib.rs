@@ -764,6 +764,11 @@ impl LocRib {
         self.cohort_scan(id).overflow
     }
 
+    /// Whether repairs take precedence over discovery on this scan.
+    pub(crate) fn cohort_replay_behind(&self, id: u32) -> bool {
+        self.cohort_scan(id).behind()
+    }
+
     /// Whether cohort `id`'s scan holds changed keys no page has taken.
     pub(crate) fn cohort_replay_repairs_pending(&self, id: u32) -> bool {
         !self.cohort_scan(id).repairs.is_empty()
