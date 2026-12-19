@@ -568,11 +568,19 @@ impl proto::event_service_server::EventService for EventService {
         // Tonic's connection tasks outlive a failed listener. A stalled
         // HTTP/2 client can also stop polling the body, so the subscriptions
         // and slot must have an owner that can observe shutdown independently.
-        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        // Keep one event slot and reserve the other for the terminal status.
+        // Shutdown must never wait for a client to read the buffered event.
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
         tokio::spawn(async move {
+            let Ok(terminal) = tx.try_reserve() else {
+                return; // Receiver already dropped.
+            };
             tokio::select! {
                 biased;
-                () = stopped => {}
+                () = stopped => {
+                    drop(events);
+                    terminal.send(Err(Status::unavailable("gRPC server shutting down")));
+                }
                 () = tx.closed() => {}
                 () = async {
                     while let Ok(slot) = tx.reserve().await {
@@ -865,7 +873,45 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(events.receiver_count(), 0);
+        let status = idle.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
         assert!(idle.next().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn shutdown_releases_full_watch_before_client_reads_terminal_status() {
+        let (rib_tx, events) = spawn_fake_rib();
+        let (peer_tx, _, _) = spawn_fake_peer_manager();
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let service = EventService::new(rib_tx, peer_tx).with_shutdown(shutdown);
+        let mut stream = service
+            .watch_events(Request::new(watch_event_request(
+                WatchEventAdmission::Route,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        events
+            .send(Arc::new(route_event(
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24)),
+                IpAddr::V4(Ipv4Addr::LOCALHOST),
+            )))
+            .unwrap();
+        within_test_deadline(async {
+            while stream.as_ref().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await;
+        stop.send(true).unwrap();
+        let _all = within_test_deadline(service.watch_slots.0.acquire_many(64))
+            .await
+            .unwrap();
+        assert_eq!(events.receiver_count(), 0);
+        assert_eq!(stream.next().await.unwrap().unwrap().prefix, "203.0.113.0");
+        let status = stream.next().await.unwrap().unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        assert!(stream.next().await.is_none());
     }
 
     #[tokio::test]

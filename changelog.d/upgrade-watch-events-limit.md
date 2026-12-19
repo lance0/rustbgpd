@@ -6,3 +6,6 @@
   At the HTTP/2 limit of 128 streams per connection across all services,
   calls can wait or hit their deadline without receiving `RESOURCE_EXHAUSTED`.
   Use a separate connection for ordinary calls if you keep many streams open.
+  When the gRPC server stops or restarts, it releases watch slots and reports
+  `UNAVAILABLE`. `rbgp watch` exits nonzero. Reconnect and check retained
+  history for missed events where available.
