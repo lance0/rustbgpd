@@ -412,6 +412,10 @@ pub(crate) struct CandidateSourceLimits {
     /// by then ([`Self::for_load`]). Nothing removes an entry before the next
     /// accepted reload.
     protected_files: Vec<PathBuf>,
+    /// File identities captured for those protected paths when the config was
+    /// accepted and as credential paths are resolved again for a load. They
+    /// keep a protected file refused under a new name after a rename.
+    protected_identities: Vec<(PathBuf, rustbgpd_policy::datasets::SourceFileIdentity)>,
     /// Running config path, used to refuse adjacent unconfirmed backups.
     config_file: Option<PathBuf>,
     source_file_target: Option<rustbgpd_policy::datasets::SourceFileTarget>,
@@ -436,10 +440,19 @@ impl CandidateSourceLimits {
             ..self.clone()
         };
         for path in &self.credential_files {
-            if let Ok(canonical) = std::path::Path::new(path).canonicalize()
-                && !limits.protected_files.contains(&canonical)
-            {
-                limits.protected_files.push(canonical);
+            if let Ok(canonical) = std::path::Path::new(path).canonicalize() {
+                if !limits.protected_files.contains(&canonical) {
+                    limits.protected_files.push(canonical.clone());
+                }
+                if let Some(identity) =
+                    rustbgpd_policy::datasets::SourceFileIdentity::capture(&canonical)
+                    && !limits
+                        .protected_identities
+                        .iter()
+                        .any(|(path, recorded)| *path == canonical && *recorded == identity)
+                {
+                    limits.protected_identities.push((canonical, identity));
+                }
             }
         }
         limits
@@ -457,6 +470,15 @@ impl CandidateSourceLimits {
         for file in &accepted.protected_files {
             if !self.protected_files.contains(file) {
                 self.protected_files.push(file.clone());
+            }
+        }
+        for (path, identity) in &accepted.protected_identities {
+            if !self
+                .protected_identities
+                .iter()
+                .any(|(recorded_path, recorded)| recorded_path == path && recorded == identity)
+            {
+                self.protected_identities.push((path.clone(), *identity));
             }
         }
     }
@@ -493,6 +515,7 @@ impl CandidateSourceLimits {
                     protected_files,
                     config_file,
                 )
+                .with_protected_identities(self.protected_identities.clone())
                 .confined()
                 .snapshot(target.as_ref())
                 .map_err(|error| {
@@ -1364,17 +1387,26 @@ impl Config {
             let accepted = if let Some(prior_entry) =
                 prior.and_then(|limits| limits.configured_roots.get(&raw))
             {
-                if current.as_ref() != prior_entry.as_ref() {
-                    tracing::warn!(
-                        configured_root = %raw.display(),
-                        "reload: configured policy root changed on disk without a config change; keeping the previously accepted confinement root"
-                    );
+                let prior_root = prior_entry
+                    .clone()
+                    .filter(|root| !directory_only || root.is_dir);
+                if prior_root.is_some() {
+                    if current != prior_root {
+                        tracing::warn!(
+                            configured_root = %raw.display(),
+                            "reload: configured policy root changed on disk without a config change; keeping the previously accepted confinement root"
+                        );
+                    }
+                    prior_root
+                } else {
+                    // A prior file root cannot serve as a derived directory
+                    // parent; adopt the current directory resolution instead
+                    // of logging that a dropped root is being kept.
+                    current
                 }
-                prior_entry.clone()
             } else {
                 current
-            }
-            .filter(|root| !directory_only || root.is_dir);
+            };
             configured_roots.insert(raw, accepted);
         }
         let mut roots = Vec::new();
@@ -1389,6 +1421,25 @@ impl Config {
                 bucket.push(entry.canonical.clone());
             }
         }
+        let protected_files: Vec<PathBuf> = self
+            .file_path
+            .iter()
+            .cloned()
+            .chain(self.grpc_credential_files().map(PathBuf::from))
+            .filter_map(canonical)
+            .chain(
+                self.source_file_target
+                    .as_ref()
+                    .map(|target| target.path().to_path_buf()),
+            )
+            .collect();
+        let protected_identities = protected_files
+            .iter()
+            .filter_map(|path| {
+                rustbgpd_policy::datasets::SourceFileIdentity::capture(path)
+                    .map(|identity| (path.clone(), identity))
+            })
+            .collect();
         CandidateSourceLimits {
             configured_roots,
             roots,
@@ -1397,18 +1448,8 @@ impl Config {
             source_file_target: self.source_file_target.clone(),
             inventory: std::sync::OnceLock::new(),
             credential_files: self.grpc_credential_files().map(str::to_string).collect(),
-            protected_files: self
-                .file_path
-                .iter()
-                .cloned()
-                .chain(self.grpc_credential_files().map(PathBuf::from))
-                .filter_map(canonical)
-                .chain(
-                    self.source_file_target
-                        .as_ref()
-                        .map(|target| target.path().to_path_buf()),
-                )
-                .collect(),
+            protected_files,
+            protected_identities,
             max_graph_bytes: self.policy.rpol_max_graph_bytes,
         }
     }

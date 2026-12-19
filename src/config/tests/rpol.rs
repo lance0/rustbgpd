@@ -15,6 +15,76 @@ fn non_directory_parent_of_rpol_file_is_not_recorded_as_a_file_root() {
 }
 
 #[test]
+fn explicit_file_root_wins_when_the_same_path_is_also_a_derived_parent() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plain = dir.path().join("plain");
+    fs::write(&plain, "not a directory").unwrap();
+    let mut config = parse(valid_toml()).expect("config");
+    config.policy.rpol_roots = vec![plain.display().to_string()];
+    config.policy.rpol_files = vec![plain.join("child.rpol").display().to_string()];
+    let limits = config.candidate_source_limits();
+    let canonical = plain.canonicalize().unwrap();
+    assert!(limits.root_files.contains(&canonical));
+    assert!(!limits.roots.contains(&canonical));
+    assert!(crate::config::confined_source_path(&plain, &limits, true).is_ok());
+}
+
+#[test]
+fn derived_parent_drops_a_filtered_prior_file_root_without_claiming_to_keep_it() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shared");
+    fs::write(&path, "a file when accepted").unwrap();
+    let mut prior_config = parse(valid_toml()).expect("prior config");
+    prior_config.policy.rpol_roots = vec![path.display().to_string()];
+    let prior = prior_config.candidate_source_limits();
+    let canonical_file = path.canonicalize().unwrap();
+    assert!(prior.root_files.contains(&canonical_file));
+
+    fs::remove_file(&path).unwrap();
+    fs::create_dir(&path).unwrap();
+    let child = path.join("child.rpol");
+    fs::write(&child, "policy p { term t { accept } }\n").unwrap();
+    let mut next = parse(valid_toml()).expect("next config");
+    next.policy.rpol_files = vec![child.display().to_string()];
+
+    let sink = Sink(Arc::new(Mutex::new(Vec::new())));
+    let writer_sink = sink.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_writer(move || writer_sink.clone())
+        .finish();
+    let limits = tracing::subscriber::with_default(subscriber, || {
+        drop(next.candidate_source_limits_with_prior(Some(&prior)));
+        tracing::callsite::rebuild_interest_cache();
+        sink.0.lock().unwrap().clear();
+        next.candidate_source_limits_with_prior(Some(&prior))
+    });
+    let output = String::from_utf8(sink.0.lock().unwrap().clone()).expect("utf8 log output");
+    assert!(
+        !output.contains("keeping the previously accepted confinement root"),
+        "{output}"
+    );
+    let canonical_dir = path.canonicalize().unwrap();
+    assert!(limits.roots.contains(&canonical_dir));
+    assert!(!limits.root_files.contains(&canonical_file));
+}
+
+#[test]
 fn rpol_default_action_survives_imported_parameterized_chain_splicing() {
     use rustbgpd_policy::{PolicyAction, RouteContext};
 

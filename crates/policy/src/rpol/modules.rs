@@ -569,6 +569,10 @@ impl Resolver<'_> {
                 resolved = Some(canon);
                 break;
             }
+            if !self.confined {
+                outside = Some(canon);
+                break;
+            }
             outside.get_or_insert(canon);
         }
         let Some(canon) = resolved else {
@@ -872,26 +876,39 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn import_uses_an_admitted_root_copy_when_the_first_hit_escapes() {
+    fn confined_import_uses_an_admitted_root_copy_when_the_first_hit_escapes() {
         let outside = tempfile::tempdir().expect("tempdir");
         write(outside.path(), "lib.rpol", BOGONS);
         let dir = tempfile::tempdir().expect("tempdir");
-        let shared = dir.path().join("shared");
+        let main_dir = dir.path().canonicalize().expect("canonical tempdir");
+        let shared = main_dir.join("shared");
         write(&shared, "lib.rpol", BOGONS);
-        std::os::unix::fs::symlink(outside.path().join("lib.rpol"), dir.path().join("lib.rpol"))
+        std::os::unix::fs::symlink(outside.path().join("lib.rpol"), main_dir.join("lib.rpol"))
             .expect("symlink");
         write(
-            dir.path(),
+            &main_dir,
             "main.rpol",
             "import \"lib.rpol\"\n\
              policy p { term t { if route.prefix in bogons { reject } } }",
         );
-        let file = RpolFile::load(
-            &dir.path().join("main.rpol"),
-            &[shared],
+        let main = main_dir.join("main.rpol");
+        let on_disk = RpolFile::load(
+            &main,
+            std::slice::from_ref(&shared),
             DEFAULT_MAX_GRAPH_BYTES,
+        );
+        assert!(
+            on_disk.is_err(),
+            "an on-disk load still refuses an escaping first hit"
+        );
+        let file = RpolFile::load_canonical(
+            &main,
+            std::slice::from_ref(&shared),
+            true,
+            DEFAULT_MAX_GRAPH_BYTES,
+            &crate::datasets::SourceFileProtection::default().confined(),
         )
-        .expect("the admitted root copy must resolve");
+        .expect("the confined loader accepts the admitted root copy");
         assert_eq!(file.modules().len(), 2);
     }
 

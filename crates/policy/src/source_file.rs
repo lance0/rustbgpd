@@ -37,6 +37,40 @@ use std::os::unix::fs::MetadataExt;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FileIdentity(u64, u64);
 
+/// A recorded source file identity accepted by a candidate-source boundary.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceFileIdentity {
+    #[cfg(unix)]
+    inner: FileIdentity,
+}
+
+impl SourceFileIdentity {
+    /// Capture the current file identity at `path`, if it can be inspected.
+    #[must_use]
+    pub fn capture(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            let metadata = std::fs::metadata(path).ok()?;
+            Some(Self {
+                inner: FileIdentity::of(&metadata),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    #[cfg(unix)]
+    fn of_metadata(metadata: &Metadata) -> Self {
+        Self {
+            inner: FileIdentity::of(metadata),
+        }
+    }
+}
+
 #[cfg(unix)]
 impl FileIdentity {
     #[cfg(unix)]
@@ -339,8 +373,7 @@ pub struct SourceFileProtection {
     pub files: Vec<PathBuf>,
     pub config_file: Option<PathBuf>,
     backups: Option<Arc<BackupSnapshot>>,
-    #[cfg(unix)]
-    protected_identities: Vec<FileIdentity>,
+    protected_identities: Vec<(PathBuf, SourceFileIdentity)>,
     confined: bool,
 }
 
@@ -352,10 +385,19 @@ impl SourceFileProtection {
             files,
             config_file,
             backups: None,
-            #[cfg(unix)]
             protected_identities: Vec::new(),
             confined: false,
         }
+    }
+
+    /// Attach identities recorded when protected paths were accepted.
+    #[must_use]
+    pub fn with_protected_identities(
+        mut self,
+        identities: Vec<(PathBuf, SourceFileIdentity)>,
+    ) -> Self {
+        self.protected_identities = identities;
+        self
     }
 
     /// Read every source through the `O_NOFOLLOW` descriptor walk, even with
@@ -376,13 +418,6 @@ impl SourceFileProtection {
     pub fn snapshot(self, target: Option<&SourceFileTarget>) -> io::Result<Self> {
         #[cfg(unix)]
         let mut self_ = self;
-        #[cfg(unix)]
-        for path in &self_.files {
-            count!(fixed_stats);
-            if let Ok(metadata) = std::fs::metadata(path) {
-                self_.protected_identities.push(FileIdentity::of(&metadata));
-            }
-        }
         #[cfg(unix)]
         if let Some(target) = target {
             count!(directory_checks);
@@ -539,9 +574,11 @@ impl SourceFileProtection {
         }
         #[cfg(unix)]
         {
+            let identity = SourceFileIdentity::of_metadata(metadata);
             if self
                 .protected_identities
-                .contains(&FileIdentity::of(metadata))
+                .iter()
+                .any(|(_, recorded)| *recorded == identity)
             {
                 return Err(denied());
             }
@@ -567,10 +604,14 @@ impl SourceFileProtection {
                 match std::fs::metadata(protected) {
                     Ok(other) if same_file(metadata, &other) => return Err(denied()),
                     Ok(_) => {}
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error)
-                        if error.kind() == io::ErrorKind::NotFound
-                            || error.kind() == io::ErrorKind::PermissionDenied
-                            || error.raw_os_error() == Some(libc::ENOTDIR) => {}
+                        if (error.kind() == io::ErrorKind::PermissionDenied
+                            || error.raw_os_error() == Some(libc::ENOTDIR))
+                            && self
+                                .protected_identities
+                                .iter()
+                                .any(|(path, _)| path == protected) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -861,7 +902,9 @@ mod tests {
         std::fs::create_dir(&secrets).unwrap();
         let credential = secrets.join("credential.key");
         std::fs::write(&credential, "secret").unwrap();
+        let identity = SourceFileIdentity::capture(&credential).expect("identity");
         let protection = SourceFileProtection::new(vec![credential.clone()], Some(config))
+            .with_protected_identities(vec![(credential.clone(), identity)])
             .snapshot(Some(&target))
             .unwrap();
         let renamed = secrets.join("renamed.key");
@@ -885,7 +928,9 @@ mod tests {
         std::fs::write(&credential, "secret").unwrap();
         let source = base.join("safe.rpol");
         std::fs::write(&source, "safe").unwrap();
+        let identity = SourceFileIdentity::capture(&credential).expect("identity");
         let protection = SourceFileProtection::new(vec![credential.clone()], Some(config))
+            .with_protected_identities(vec![(credential.clone(), identity)])
             .snapshot(Some(&target))
             .unwrap();
         let _guard = set_mode(&secrets, 0o000);
@@ -896,6 +941,33 @@ mod tests {
         protection
             .check_opened(&source, &std::fs::metadata(&source).unwrap())
             .expect("an unrelated source must stay readable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_protected_path_without_a_recorded_identity_still_fails_closed() {
+        let (dir, target, config) = fixture();
+        let base = dir.path().canonicalize().unwrap();
+        let secrets = base.join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let credential = secrets.join("credential.key");
+        std::fs::write(&credential, "secret").unwrap();
+        let alias = base.join("alias.rpol");
+        std::fs::hard_link(&credential, &alias).unwrap();
+        let protection = SourceFileProtection::new(vec![credential.clone()], Some(config))
+            .snapshot(Some(&target))
+            .unwrap();
+        let _guard = set_mode(&secrets, 0o000);
+        if std::fs::metadata(&credential).is_ok() {
+            eprintln!("skipped: this process bypasses directory search permission");
+            return;
+        }
+        assert!(
+            protection
+                .check_opened(&alias, &std::fs::metadata(&alias).unwrap())
+                .is_err(),
+            "without a recorded identity an unreadable protected path must fail closed"
+        );
     }
 
     #[test]
@@ -1151,9 +1223,7 @@ mod tests {
         );
         assert_eq!(work.source_opens, 0);
         assert_eq!(work.source_stats, 0);
-        // The fixed stats count target verification plus one protected-file
-        // identity capture.
-        assert_eq!(work.fixed_stats, 3);
+        assert_eq!(work.fixed_stats, 2);
         assert_eq!(work.directory_checks, 2);
         assert_eq!(work.reads, 0);
         drop(protection);
@@ -1172,9 +1242,7 @@ mod tests {
         assert_eq!(work.directory_opens, 1);
         assert_eq!(work.source_opens, 0);
         assert_eq!(work.source_stats, 0);
-        // The protected-file identity capture still precedes the refused
-        // inventory.
-        assert_eq!(work.fixed_stats, 1);
+        assert_eq!(work.fixed_stats, 0);
         assert_eq!(work.directory_checks, 1);
         assert_eq!(work.reads, 0);
     }

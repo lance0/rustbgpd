@@ -145,6 +145,74 @@ async fn diff_error(manager: PeerManager, candidate_toml: String) -> String {
     }
 }
 
+async fn plan_error(mut manager: PeerManager, candidate_toml: String) -> String {
+    let (rib_tx, mut rib_rx) = mpsc::channel(4);
+    manager.rib_tx = rib_tx;
+    let responder = tokio::spawn(async move {
+        if let Some(RibUpdate::QueryUpdateGroupSnapshot { reply }) = rib_rx.recv().await {
+            let _ = reply.send(rustbgpd_rib::UpdateGroupSnapshot::default());
+        }
+    });
+    let result = manager
+        .plan_config_transaction(&candidate_toml, None, true)
+        .await;
+    responder.await.unwrap();
+    match result.unwrap_err() {
+        rustbgpd_api::peer_types::RuntimeConfigTransactionPlanError::InvalidCandidate(message) => {
+            message
+        }
+        other => panic!("expected an invalid candidate, got {other:?}"),
+    }
+}
+
+/// Confined import failures for a missing, escaping or protected target must
+/// not be distinguishable from either API caller; both render locations only.
+#[tokio::test]
+async fn confined_import_refusals_match_missing_for_diff_and_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (policy, outside) = (base.join("policy"), base.join("outside"));
+    std::fs::create_dir_all(&policy).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("escape.rpol"), OUTSIDE_POLICY).unwrap();
+    let running = policy.join("rustbgpd.toml");
+    std::fs::write(&running, "# running config\n").unwrap();
+    let main = policy.join("main.rpol");
+    let variants = [
+        ("missing", "import \"missing.rpol\"\n"),
+        ("outside", "import \"../outside/escape.rpol\"\n"),
+        ("protected", "import \"rustbgpd.toml\"\n"),
+    ];
+    let mut diff_errors = Vec::new();
+    let mut plan_errors = Vec::new();
+    for (name, text) in variants {
+        std::fs::write(&main, text).unwrap();
+        let mut manager = manager_with_policy_dir(&policy);
+        manager.current_config.file_path = Some(running.clone());
+        let diffed = diff_error(manager, candidate(&[&main], "")).await;
+        let mut manager = manager_with_policy_dir(&policy);
+        manager.current_config.file_path = Some(running.clone());
+        let planned = plan_error(manager, candidate(&[&main], "")).await;
+        for error in [&diffed, &planned] {
+            assert!(
+                error.contains("main.rpol:1:8: resolve-error"),
+                "{name}: {error}"
+            );
+        }
+        diff_errors.push((name, diffed));
+        plan_errors.push((name, planned));
+    }
+    for errors in [&diff_errors, &plan_errors] {
+        let first = &errors[0].1;
+        for (name, error) in errors {
+            assert_eq!(
+                error, first,
+                "{name} differs from missing for the API caller"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn candidate_rpol_outside_policy_directories_is_refused_without_its_content() {
     let policy_dir = tempfile::tempdir().unwrap();
@@ -1938,6 +2006,124 @@ fn a_credential_symlink_rotated_after_accept_protects_both_targets() {
             }
         }
     }
+}
+
+/// A protected credential renamed after accept stays refused by its accepted
+/// identity across API commits and symlink rotations.
+#[test]
+fn a_renamed_protected_credential_is_refused_after_accept_commit_and_rotations() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let policy = base.join("policy");
+    std::fs::create_dir(&policy).unwrap();
+    let write_token = |path: &Path| {
+        std::fs::write(path, POLICY).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let (v2, v3, v4) = (
+        policy.join("token-v2"),
+        policy.join("token-v3"),
+        policy.join("token-v4"),
+    );
+    for path in [&v2, &v3, &v4] {
+        write_token(path);
+    }
+    let link = policy.join("token");
+    std::os::unix::fs::symlink("token-v2", &link).unwrap();
+    let with_token = |toml: String| {
+        toml.replace(
+            "[global.telemetry.grpc_uds]\n",
+            &format!(
+                "[global.telemetry.grpc_uds]\ntoken_file = {:?}\n",
+                link.display().to_string()
+            ),
+        )
+    };
+    let (manager, accepted) =
+        accepted_manager_with(&base, |edge| with_token(candidate(&[edge], "")));
+
+    let old = policy.join("token-v2.old");
+    std::fs::rename(&v2, &old).unwrap();
+    write_token(&v2);
+    let check_refused = |limits: &crate::config::CandidateSourceLimits| {
+        let loaded = Config::load_rpc_candidate(
+            &with_token(candidate(&[&old], "")),
+            "candidate",
+            false,
+            Some(limits),
+        );
+        assert!(
+            loaded.is_err(),
+            "renamed protected credential {} was accepted as a source",
+            old.display()
+        );
+    };
+    check_refused(&manager.candidate_source_limits());
+    let committed = accepted.derive_config(accepted.config()).unwrap();
+    check_refused(&committed.candidate_source_limits());
+
+    for name in ["token-v3", "token-v4"] {
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(name, &link).unwrap();
+    }
+    check_refused(&manager.candidate_source_limits());
+    let committed = accepted.derive_config(accepted.config()).unwrap();
+    check_refused(&committed.candidate_source_limits());
+}
+
+/// An unreadable protected credential with an accepted identity does not block
+/// an unrelated candidate source read.
+#[test]
+fn unreadable_protected_credential_does_not_block_unrelated_candidate_source() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let policy = base.join("policy");
+    let secrets = policy.join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    let token = secrets.join("token");
+    std::fs::write(&token, format!("{SECRET}\n")).unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let with_token = |toml: String| {
+        toml.replace(
+            "[global.telemetry.grpc_uds]\n",
+            &format!(
+                "[global.telemetry.grpc_uds]\ntoken_file = {:?}\n",
+                token.display().to_string()
+            ),
+        )
+    };
+    let (manager, _accepted) =
+        accepted_manager_with(&base, |edge| with_token(candidate(&[edge], "")));
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let restore = secrets.clone();
+    let _restore = Restore(restore);
+    if std::fs::metadata(&token).is_ok() {
+        eprintln!("skipped: this process bypasses directory search permission");
+        return;
+    }
+    let edge = policy.join("edge.rpol");
+    let loaded = Config::load_rpc_candidate(
+        &candidate(&[&edge], ""),
+        "candidate",
+        false,
+        Some(&manager.candidate_source_limits()),
+    );
+    assert!(
+        loaded.is_ok(),
+        "unrelated source must stay readable: {:?}",
+        loaded.err()
+    );
 }
 
 /// Imports written in an entry admitted only as a file root are looked up
