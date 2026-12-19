@@ -1048,7 +1048,11 @@ async fn create_vlan_upper(
         return adopt_existing_vlan_upper(request, name, link, spec, ownership_stamp).await;
     }
     if let Err(err) = ensure_vlan_upper_attrs(name, link, spec) {
-        rollback_unstamped_create(request, link.ifindex, name, "managed VLAN upper").await;
+        if let Some(unconfirmed) =
+            rollback_unstamped_create(request, link.ifindex, name, "managed VLAN upper").await
+        {
+            return Err(unconfirmed);
+        }
         return Err(err);
     }
     let stamped_ifindex = link.ifindex;
@@ -1677,16 +1681,19 @@ fn ensure_exact_vlan_upper_stamp(
 /// to stamp. An unstamped link would be classified foreign-present on
 /// every later pass — a self-inflicted permanent wedge — so the failed
 /// create rolls its own creation back and leaves the kernel as if the
-/// create never ran; the next pass retries from absent.
+/// create never ran; the next pass retries from absent. Returns
+/// `Some(Unconfirmed)` when the rollback delete itself went unanswered
+/// so callers stop further writes in the same pass.
 async fn rollback_unstamped_create(
     request: &mut FdbRequest,
     ifindex: u32,
     name: &str,
     context: &str,
-) {
+) -> Option<DataplaneError> {
     match del_link(request, ifindex, "managed link rollback").await {
         Ok(()) => {
             tracing::debug!(name, context, "rolled back unstamped just-created link");
+            None
         }
         Err(err) => {
             tracing::warn!(
@@ -1696,6 +1703,7 @@ async fn rollback_unstamped_create(
                 "failed to roll back unstamped just-created link; \
                  it will be reported foreign-present until removed out of band"
             );
+            matches!(err, DataplaneError::Unconfirmed(_)).then_some(err)
         }
     }
 }
@@ -1772,16 +1780,19 @@ async fn ensure_stamp_landed_or_roll_back(
             ))
         })),
         PostStamp::StampHeldElsewhere => {
-            rollback_unstamped_create(request, stamped_ifindex, name, context).await;
+            let rollback_unconfirmed =
+                rollback_unstamped_create(request, stamped_ifindex, name, context).await;
             // Transient, not permanent: a permanent failure stays
             // suppressed while the name is desired, so freeing the
             // altname would never let the create resume.
-            Err(stamp_unconfirmed.unwrap_or_else(|| {
-                DataplaneError::Other(format!(
-                    "{context} {name}: ownership stamp {ownership_stamp} is held by another link; \
-                     the unstamped create was rolled back and retries on backoff"
-                ))
-            }))
+            Err(stamp_unconfirmed
+                .or(rollback_unconfirmed)
+                .unwrap_or_else(|| {
+                    DataplaneError::Other(format!(
+                        "{context} {name}: ownership stamp {ownership_stamp} is held by another link; \
+                         the unstamped create was rolled back and retries on backoff"
+                    ))
+                }))
         }
     }
 }
@@ -1847,7 +1858,11 @@ async fn stamp_or_roll_back(
     match stamp_link(request, ifindex, ownership_stamp, stamp_context).await {
         Ok(unconfirmed) => Ok(unconfirmed),
         Err(err) => {
-            rollback_unstamped_create(request, ifindex, name, context).await;
+            if let Some(unconfirmed) =
+                rollback_unstamped_create(request, ifindex, name, context).await
+            {
+                return Err(unconfirmed);
+            }
             Err(err)
         }
     }
@@ -2626,6 +2641,164 @@ mod tests {
             let mut req = nack_req(libc::EINVAL);
             let err = delete_svd_vlan(&mut req, 7, 100, false).await.unwrap_err();
             assert!(matches!(err, DataplaneError::InvalidArgument(_)), "{err:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn unconfirmed_rollback_delete_returns_unconfirmed_to_stop_pass() {
+            let name = "br-rb";
+            let stamp = "rustbgpd:bridge:leaf-1:br-rb";
+
+            // (A) Rejected stamp (EPERM) followed by unanswered rollback DelLink
+            // must return Unconfirmed (not PermissionDenied) so the pass stops.
+            let created = Arc::new(AtomicUsize::new(0));
+            let created_flag = Arc::clone(&created);
+            let mut req =
+                FdbRequest::from_handle(scripted_socket::handle(move |msg| match &msg.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query)) => {
+                        if query.header.interface_family == AddressFamily::Bridge
+                            || created_flag.load(Ordering::Relaxed) == 0
+                        {
+                            dump_links_reply(&[], false)
+                        } else {
+                            dump_links_reply(&[bridge_msg(7, name, false, None)], false)
+                        }
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                        created_flag.store(1, Ordering::Relaxed);
+                        ack_reply()
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLinkProp(_)) => {
+                        errno_reply(libc::EPERM)
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(_)) => Vec::new(),
+                    other => panic!("unexpected message: {other:?}"),
+                }));
+            let res = tokio::time::timeout(
+                WRITE_TIMEOUT * 2,
+                create_bridge(&mut req, name, false, stamp),
+            )
+            .await
+            .expect("rejected stamp rollback exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "unconfirmed rollback after rejected stamp must return Unconfirmed: {res:?}"
+            );
+            assert!(req.is_retired());
+
+            // (B) StampHeldElsewhere (EEXIST stamp, complete dump shows unstamped
+            // stamped_ifindex) followed by unanswered rollback DelLink must return
+            // Unconfirmed (not Other) so the pass stops.
+            let created = Arc::new(AtomicUsize::new(0));
+            let created_flag = Arc::clone(&created);
+            let mut req =
+                FdbRequest::from_handle(scripted_socket::handle(move |msg| match &msg.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query)) => {
+                        if query.header.interface_family == AddressFamily::Bridge
+                            || created_flag.load(Ordering::Relaxed) == 0
+                        {
+                            dump_links_reply(&[], false)
+                        } else {
+                            dump_links_reply(&[bridge_msg(7, name, false, None)], false)
+                        }
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                        created_flag.store(1, Ordering::Relaxed);
+                        ack_reply()
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLinkProp(_)) => {
+                        errno_reply(libc::EEXIST)
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(_)) => Vec::new(),
+                    other => panic!("unexpected message: {other:?}"),
+                }));
+            let res = tokio::time::timeout(
+                WRITE_TIMEOUT * 2,
+                create_bridge(&mut req, name, false, stamp),
+            )
+            .await
+            .expect("StampHeldElsewhere rollback exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "unconfirmed rollback after StampHeldElsewhere must return Unconfirmed: {res:?}"
+            );
+            assert!(req.is_retired());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn lost_create_reply_leaves_unstamped_link_that_next_pass_never_adopts_stamps_or_deletes()
+         {
+            let name = "br-lost";
+            let stamp = "rustbgpd:bridge:leaf-1:br-lost";
+
+            // Pass 1: create request reaches kernel (link created without stamp)
+            // but the reply never arrives -> Unconfirmed, socket retired, no delete.
+            let sock1_writes = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let sock1_log = Arc::clone(&sock1_writes);
+            let sock1 = scripted_socket::handle(move |msg| match &msg.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_)) => {
+                    dump_links_reply(&[], false)
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                    sock1_log.lock().unwrap().push("newlink");
+                    Vec::new()
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLinkProp(_)) => {
+                    sock1_log.lock().unwrap().push("prop");
+                    ack_reply()
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(_)) => {
+                    sock1_log.lock().unwrap().push("del");
+                    ack_reply()
+                }
+                other => panic!("unexpected sock1 message: {other:?}"),
+            });
+
+            // Pass 2: complete dump shows the unstamped link at ifindex 7.
+            let sock2_writes = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let sock2_log = Arc::clone(&sock2_writes);
+            let sock2 = scripted_socket::handle(move |msg| match &msg.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query)) => {
+                    if query.header.interface_family == AddressFamily::Bridge {
+                        dump_links_reply(&[], false)
+                    } else {
+                        dump_links_reply(&[bridge_msg(7, name, false, None)], false)
+                    }
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                    sock2_log.lock().unwrap().push("newlink");
+                    ack_reply()
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLinkProp(_)) => {
+                    sock2_log.lock().unwrap().push("prop");
+                    ack_reply()
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(_)) => {
+                    sock2_log.lock().unwrap().push("del");
+                    ack_reply()
+                }
+                other => panic!("unexpected sock2 message: {other:?}"),
+            });
+
+            let mut req = FdbRequest::from_handles([sock1, sock2]);
+            let first = create_bridge(&mut req, name, false, stamp).await;
+            assert!(
+                matches!(first, Err(DataplaneError::Unconfirmed(_))),
+                "lost create reply must return Unconfirmed: {first:?}"
+            );
+            assert!(req.is_retired());
+            assert_eq!(*sock1_writes.lock().unwrap(), vec!["newlink"]);
+
+            // Next pass sees the unstamped bridge and refuses to adopt, stamp, or delete it.
+            let second = create_bridge(&mut req, name, false, stamp).await;
+            assert!(
+                matches!(second, Err(DataplaneError::InvalidArgument(_))),
+                "unstamped bridge must be refused on the next pass: {second:?}"
+            );
+            assert_eq!(
+                *sock2_writes.lock().unwrap(),
+                Vec::<&'static str>::new(),
+                "next pass must not adopt/raise, stamp, or delete an unstamped link"
+            );
         }
     }
 }

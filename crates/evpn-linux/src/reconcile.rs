@@ -3957,10 +3957,10 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let mut applied = Vec::with_capacity(plan.len());
         let mut failed = Vec::new();
         let now_ms = self.state.now_ms();
-        // Every later FDB write in this pass is withheld once an FDB write
-        // outcome is unknown or a pre-write check stopped getting answers.
+        // Every later FDB, port, or managed-device write in this pass is
+        // withheld once a write outcome is unknown or a pre-write check
+        // stopped getting answers (including an earlier SELF repair in this pass).
         let mut fdb_pass_stopped = self.state.pending_fdb_attempt.is_some();
-        let mut managed_pass_stopped = false;
 
         // A full plan is authoritative for L2 apply failures. A matching
         // entry survives permanent suppression and transient backoff; an
@@ -4057,13 +4057,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             {
                 continue;
             }
-            if (fdb_pass_stopped
+            if fdb_pass_stopped
                 && (is_fdb_write(op)
                     || matches!(
                         op,
                         DataplaneOp::SetBumPortFlags { .. } | DataplaneOp::SetAcPortState { .. }
-                    )))
-                || (managed_pass_stopped && managed_op_key(op).is_some())
+                    )
+                    || managed_op_key(op).is_some())
             {
                 tracing::debug!(
                     ?op,
@@ -4294,7 +4294,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                     if err.stops_fdb_pass() {
                         fdb_pass_stopped = true;
-                        managed_pass_stopped = true;
                     }
                     let class = err.class();
                     self.state.current_failure_sequence =
@@ -18832,6 +18831,45 @@ mod accepted_probe_tests {
         assert!(
             snap.iter_fdb()
                 .any(|((_, m), _)| m == MacAddress::new([0x02, 0, 0, 0, 0, 2]))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn pending_fdb_attempt_from_earlier_self_repair_holds_back_managed_netdevs() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        let (mut actor, _intent_tx) = port_test_actor(dp, DataplaneIntent::empty());
+        actor.state.pending_fdb_attempt = Some(PendingFdbAttempt::SelfLeg {
+            vni: EvpnInstanceId::new(100).unwrap(),
+            mac: MacAddress::new([0x02, 0, 0, 0, 0, 1]),
+            vlan: None,
+            expected: None,
+            want: Some("10.0.0.2".parse().unwrap()),
+            receipt: SelfReceiptAction::Own,
+        });
+        let plan = Plan {
+            ops: vec![DataplaneOp::CreateManagedBridge {
+                name: "br-self".to_string(),
+                vlan_filtering: false,
+                ownership_stamp: "rustbgpd:bridge:leaf-1:br-self".to_string(),
+            }],
+            ..Default::default()
+        };
+        let (applied, failed) = actor
+            .apply_plan(
+                &plan,
+                &RemoteMacTable::default(),
+                &KernelSnapshot::new(),
+                &SelfOnlyRows::new(),
+                &FdbKeySet::new(),
+            )
+            .await;
+        assert_eq!(applied.len(), 0);
+        assert_eq!(failed.len(), 0);
+        assert_eq!(
+            handle.apply_count(),
+            0,
+            "an earlier lost SELF repair reply in the same pass must hold back managed-netdev writes"
         );
     }
 

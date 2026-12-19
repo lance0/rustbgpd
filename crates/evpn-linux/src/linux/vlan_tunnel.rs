@@ -75,32 +75,37 @@ pub(crate) async fn dump_port_vlans(ifindex: u32) -> Result<Vec<VlanEntry>, Data
         .connect(&SocketAddr::new(0, 0))
         .map_err(io)?;
     let seq = 1;
-    socket
-        .send(&encode_dump_request(seq, ifindex))
-        .await
-        .map_err(io)?;
-
-    read_port_vlan_dump(super::request::LOOKUP_TIMEOUT, seq, ifindex, || async {
-        socket
-            .recv_from_full()
-            .await
-            .map(|(buf, _)| buf)
-            .map_err(io)
-    })
+    let request = encode_dump_request(seq, ifindex);
+    run_port_vlan_dump(
+        super::request::LOOKUP_TIMEOUT,
+        seq,
+        ifindex,
+        async { socket.send(&request).await.map(|_| ()).map_err(io) },
+        || async {
+            socket
+                .recv_from_full()
+                .await
+                .map(|(buf, _)| buf)
+                .map_err(io)
+        },
+    )
     .await
 }
 
-async fn read_port_vlan_dump<F, Fut>(
+async fn run_port_vlan_dump<SendFut, F, RecvFut>(
     timeout: std::time::Duration,
     seq: u32,
     ifindex: u32,
+    send: SendFut,
     mut recv: F,
 ) -> Result<Vec<VlanEntry>, DataplaneError>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<Vec<u8>, DataplaneError>>,
+    SendFut: std::future::Future<Output = Result<(), DataplaneError>>,
+    F: FnMut() -> RecvFut,
+    RecvFut: std::future::Future<Output = Result<Vec<u8>, DataplaneError>>,
 {
     let Ok(result) = tokio::time::timeout(timeout, async {
+        send.await?;
         let mut entries = Vec::new();
         loop {
             let buf = recv().await?;
@@ -400,17 +405,43 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn unanswered_port_vlan_dump_times_out_as_unconfirmed() {
+        let timeout = super::super::request::LOOKUP_TIMEOUT;
+
+        // Stalled send times out under the shared limit.
+        let started = tokio::time::Instant::now();
         let result = tokio::time::timeout(
-            super::super::request::LOOKUP_TIMEOUT * 2,
-            read_port_vlan_dump(super::super::request::LOOKUP_TIMEOUT, 3, 42, || {
-                std::future::pending()
-            }),
+            timeout * 2,
+            run_port_vlan_dump(timeout, 3, 42, std::future::pending(), std::future::pending),
         )
         .await
-        .expect("port VLAN dump exceeded LOOKUP_TIMEOUT");
+        .expect("stalled port VLAN send exceeded LOOKUP_TIMEOUT");
         assert!(
             matches!(result, Err(DataplaneError::Unconfirmed(_))),
-            "expected Unconfirmed on timeout, got {result:?}"
+            "expected Unconfirmed on stalled send, got {result:?}"
         );
+        assert_eq!(started.elapsed(), timeout);
+
+        // Send and receive share one deadline rather than getting one each.
+        let started = tokio::time::Instant::now();
+        let result = tokio::time::timeout(
+            timeout * 2,
+            run_port_vlan_dump(
+                timeout,
+                3,
+                42,
+                async {
+                    tokio::time::sleep(timeout / 2).await;
+                    Ok(())
+                },
+                std::future::pending,
+            ),
+        )
+        .await
+        .expect("port VLAN dump exceeded shared LOOKUP_TIMEOUT");
+        assert!(
+            matches!(result, Err(DataplaneError::Unconfirmed(_))),
+            "expected Unconfirmed on stalled recv, got {result:?}"
+        );
+        assert_eq!(started.elapsed(), timeout);
     }
 }

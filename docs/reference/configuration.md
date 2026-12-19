@@ -6769,7 +6769,10 @@ matches an `[[evpn_ip_vrfs]].l3vxlan_device`, the managed `vni`, `local`, and
 
 rustbgpd preserves foreign links. A same-name bridge, VXLAN, VLAN upper, VRF,
 SVD VXLAN, or L3VXLAN without the exact ownership stamp is reported
-`foreign-present` and is not modified. A link with the expected stamp plus any
+`foreign-present` and is not modified. If a create request times out or loses
+its reply after the kernel creates the link without a stamp, later passes
+report it `foreign-present` without adopting, stamping, or deleting it, and the
+operator must remove that unstamped link out of band. A link with the expected stamp plus any
 other rustbgpd stamp, a wrong owner stamp, a stamp/name mismatch, or
 protected-attribute drift is reported `owned-unsafe` and is not repaired or
 deleted by v1. A
