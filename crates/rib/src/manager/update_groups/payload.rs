@@ -2287,7 +2287,11 @@ impl EvpnGroupDelta {
             (Some(_), None) => Some(EvpnMemberDelta::Withdraw),
             (old, Some(new))
                 if old.is_none_or(|old| {
-                    !crate::manager::helpers::evpn_routes_equal(&old.route, &new.route)
+                    !crate::manager::helpers::evpn_routes_equal_for_target(
+                        &old.route,
+                        &new.route,
+                        group.is_ebgp,
+                    )
                 }) =>
             {
                 Some(EvpnMemberDelta::Announce(&new.route))
@@ -2297,11 +2301,20 @@ impl EvpnGroupDelta {
     }
 
     /// The canonical changed announcement before per-member eligibility.
-    pub(in crate::manager) fn changed_announce(&self) -> Option<&crate::route::EvpnRibRoute> {
+    pub(in crate::manager) fn changed_announce(
+        &self,
+        target_is_ebgp: bool,
+    ) -> Option<&crate::route::EvpnRibRoute> {
         let new = self.new.as_ref()?;
         self.old
             .as_ref()
-            .is_none_or(|old| !crate::manager::helpers::evpn_routes_equal(&old.route, &new.route))
+            .is_none_or(|old| {
+                !crate::manager::helpers::evpn_routes_equal_for_target(
+                    &old.route,
+                    &new.route,
+                    target_is_ebgp,
+                )
+            })
             .then_some(&new.route)
     }
 }
