@@ -4123,6 +4123,7 @@ fn defer_route(
 
 #[derive(Default)]
 struct DrainedOutbound {
+    messages: usize,
     counts: std::collections::BTreeMap<Prefix, (usize, usize)>,
     saw_v4_eor: bool,
 }
@@ -4133,13 +4134,14 @@ impl DrainedOutbound {
     }
 
     fn is_empty(&self) -> bool {
-        self.counts.is_empty() && !self.saw_v4_eor
+        self.messages == 0
     }
 }
 
 fn drain_outbound(rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> DrainedOutbound {
     let mut out = DrainedOutbound::default();
     while let Ok(update) = rx.try_recv().map(delivered) {
+        out.messages += 1;
         for route in update.announce.iter() {
             out.counts.entry(route.prefix).or_default().0 += 1;
         }
@@ -4495,7 +4497,10 @@ fn orf_defer_receiver_matrix_pins_live_update_and_sweep_behavior() {
                 let res = run_defer_matrix_cell(kind, dir, trigger);
                 let mut cell_errs = Vec::new();
                 if !res.on_defer.is_empty() {
-                    cell_errs.push(format!("on_defer={:?}", res.on_defer.counts));
+                    cell_errs.push(format!(
+                        "on_defer={} msgs ({:?})",
+                        res.on_defer.messages, res.on_defer.counts
+                    ));
                 }
                 if res.filter_permits_after_defer != expected_permit {
                     cell_errs.push(format!(
