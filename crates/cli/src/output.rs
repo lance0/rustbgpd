@@ -319,9 +319,12 @@ pub struct JsonNeighbor {
     pub state: String,
     /// Administrative state: `enabled`, `operator_disabled`,
     /// `config_admin_down`, `max_prefix_latched` or `session_crash_latched`.
-    /// While held down, `state` is `Idle` and `last_error` is the failure
-    /// from before the hold (the latch message for the two latches).
-    /// Omitted from a daemon that does not report it.
+    /// While held down, `state` is `Idle`. For `operator_disabled`,
+    /// `last_error` names the failed cleanup when the daemon retained the
+    /// peer, or otherwise the failure from before the hold; for
+    /// `config_admin_down` it is the failure from before the hold. The two
+    /// latches report their latch message. Omitted from a daemon that does
+    /// not report it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin_state: Option<&'static str>,
     /// True when the daemon couldn't read fresh state from the peer
@@ -968,7 +971,9 @@ pub(crate) fn admin_state_label(n: &proto::NeighborState) -> Option<&'static str
 /// while enabled or from an older daemon.
 pub(crate) fn admin_down_detail(n: &proto::NeighborState) -> Option<&'static str> {
     match proto::NeighborAdminState::try_from(n.admin_state) {
-        Ok(proto::NeighborAdminState::OperatorDisabled) => Some("disabled by operator"),
+        Ok(proto::NeighborAdminState::OperatorDisabled) => Some(
+            "disabled by an operator, or by the daemon after a failed cleanup; last_error says which",
+        ),
         Ok(proto::NeighborAdminState::ConfigAdminDown) => Some("disabled by config admin_down"),
         Ok(proto::NeighborAdminState::MaxPrefixLatched) => {
             Some("latched down after max-prefix shutdown")

@@ -840,13 +840,71 @@ fn collection_check(
     }
 }
 
+/// Administrative state reported by the daemon in the neighbor JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportedAdminState {
+    Enabled,
+    OperatorDisabled,
+    ConfigAdminDown,
+    MaxPrefixLatched,
+    SessionCrashLatched,
+}
+
+fn reported_admin_state(admin_state: Option<&str>) -> Option<ReportedAdminState> {
+    match admin_state? {
+        "enabled" => Some(ReportedAdminState::Enabled),
+        "operator_disabled" => Some(ReportedAdminState::OperatorDisabled),
+        "config_admin_down" => Some(ReportedAdminState::ConfigAdminDown),
+        "max_prefix_latched" => Some(ReportedAdminState::MaxPrefixLatched),
+        "session_crash_latched" => Some(ReportedAdminState::SessionCrashLatched),
+        _ => None,
+    }
+}
+
 /// The latch holding a neighbor down until `rbgp neighbor <id> enable`, if
 /// any, from its JSON admin state.
 fn held_latch(admin_state: Option<&str>) -> Option<&'static str> {
-    match admin_state {
-        Some("session_crash_latched") => Some("latched down after repeated session task crashes"),
-        Some("max_prefix_latched") => Some("latched down after max-prefix shutdown"),
+    match reported_admin_state(admin_state) {
+        Some(ReportedAdminState::SessionCrashLatched) => {
+            Some("latched down after repeated session task crashes")
+        }
+        Some(ReportedAdminState::MaxPrefixLatched) => {
+            Some("latched down after max-prefix shutdown")
+        }
         _ => None,
+    }
+}
+
+fn session_evidence_age(
+    session_evidence: SessionHistoryEvidence,
+    now: u64,
+) -> (CheckStatus, String) {
+    match session_evidence {
+        SessionHistoryEvidence::Retained {
+            last_transition_unix: Some(ts),
+            ..
+        } => {
+            let elapsed = now.saturating_sub(ts);
+            let status = if elapsed >= STUCK_PEER_SECS {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Warn
+            };
+            (status, format!("for {}", output::format_duration(elapsed)))
+        }
+        SessionHistoryEvidence::Retained {
+            last_transition_unix: None,
+            ..
+        } => (
+            CheckStatus::Warn,
+            format!(
+                "for an unknown duration (no transition retained in the bounded {EVENT_HISTORY_LIMIT}-event fleet history)"
+            ),
+        ),
+        SessionHistoryEvidence::Unavailable => (
+            CheckStatus::Warn,
+            "for an unknown duration (session-event history unavailable)".to_string(),
+        ),
     }
 }
 
@@ -870,8 +928,9 @@ fn peer_checks(
     admin_state: Option<&str>,
 ) -> Vec<Check> {
     let mut checks = Vec::new();
-    // A latch holds the neighbor down until an explicit enable, so it is a
-    // stuck peer even when the retained history ends in a disable.
+    // The daemon's reported admin state owns every hold. History is only the
+    // fallback for an older daemon that sends UNSPECIFIED.
+    let reported = reported_admin_state(admin_state);
     let latch = held_latch(admin_state);
     if stale {
         checks.push(Check {
@@ -880,8 +939,7 @@ fn peer_checks(
             detail: format!("peer {address} state read timed out (stale) — session task busy"),
         });
     } else if let Some(remaining) = max_prefix_restart_remaining_millis
-        // A max-prefix restart cannot lift a crash latch.
-        .filter(|_| admin_state != Some("session_crash_latched"))
+        .filter(|_| matches!(reported, Some(ReportedAdminState::MaxPrefixLatched) | None))
     {
         checks.push(Check {
             name: format!("peer.{address}.session"),
@@ -889,6 +947,32 @@ fn peer_checks(
             detail: format!(
                 "peer {address} is intentionally held down after max-prefix shutdown; automatic restart countdown has {remaining}ms remaining (state {state})"
             ),
+        });
+    } else if let Some(latch) = latch {
+        let (status, since) = session_evidence_age(session_evidence, now);
+        let cause = if last_error.is_empty() {
+            String::new()
+        } else {
+            format!("; last error: {last_error}")
+        };
+        checks.push(Check {
+            name: format!("peer.{address}.session"),
+            status,
+            detail: format!("peer {address} in {state} ({latch}) {since}{cause}"),
+        });
+    } else if let Some(detail) = match reported {
+        Some(ReportedAdminState::OperatorDisabled) => Some(format!(
+            "peer {address} is administratively disabled by an operator, or by the daemon after a failed cleanup; last_error says which (state {state})"
+        )),
+        Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
+            "peer {address} is administratively disabled by config admin_down (state {state})"
+        )),
+        _ => None,
+    } {
+        checks.push(Check {
+            name: format!("peer.{address}.session"),
+            status: CheckStatus::Ok,
+            detail,
         });
     } else if state == "Established" {
         checks.push(Check {
@@ -899,7 +983,7 @@ fn peer_checks(
                 output::format_duration(uptime_seconds)
             ),
         });
-    } else if latch.is_none()
+    } else if reported.is_none()
         && matches!(
             session_evidence,
             SessionHistoryEvidence::Retained {
@@ -914,43 +998,16 @@ fn peer_checks(
             detail: format!("peer {address} administratively disabled (state {state})"),
         });
     } else {
-        let (status, since) = match session_evidence {
-            SessionHistoryEvidence::Retained {
-                last_transition_unix: Some(ts),
-                ..
-            } => {
-                let elapsed = now.saturating_sub(ts);
-                let status = if elapsed >= STUCK_PEER_SECS {
-                    CheckStatus::Fail
-                } else {
-                    CheckStatus::Warn
-                };
-                (status, format!("for {}", output::format_duration(elapsed)))
-            }
-            SessionHistoryEvidence::Retained {
-                last_transition_unix: None,
-                ..
-            } => (
-                CheckStatus::Warn,
-                format!(
-                    "for an unknown duration (no transition retained in the bounded {EVENT_HISTORY_LIMIT}-event fleet history)"
-                ),
-            ),
-            SessionHistoryEvidence::Unavailable => (
-                CheckStatus::Warn,
-                "for an unknown duration (session-event history unavailable)".to_string(),
-            ),
-        };
+        let (status, since) = session_evidence_age(session_evidence, now);
         let cause = if last_error.is_empty() {
             String::new()
         } else {
             format!("; last error: {last_error}")
         };
-        let latch = latch.map_or_else(String::new, |latch| format!(" ({latch})"));
         checks.push(Check {
             name: format!("peer.{address}.session"),
             status,
-            detail: format!("peer {address} in {state}{latch} {since}{cause}"),
+            detail: format!("peer {address} in {state} {since}{cause}"),
         });
     }
     if slow_peer {
@@ -6730,6 +6787,163 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
             );
             assert_eq!(checks[0].status, CheckStatus::Ok, "{admin_state}");
         }
+    }
+
+    #[test]
+    fn reported_admin_state_owns_every_hold_without_history() {
+        let histories = [
+            SessionHistoryEvidence::Unavailable,
+            retained_session_evidence_with_admin(None, None, None),
+            retained_session_evidence_with_admin(Some(1), None, Some(RetainedAdminState::Enabled)),
+        ];
+        let latch_details = [
+            (
+                "operator_disabled",
+                Some(
+                    "disabled by an operator, or by the daemon after a failed cleanup; last_error says which",
+                ),
+                None,
+            ),
+            (
+                "config_admin_down",
+                Some("administratively disabled by config admin_down"),
+                None,
+            ),
+            (
+                "max_prefix_latched",
+                None,
+                Some("latched down after max-prefix shutdown"),
+            ),
+            (
+                "session_crash_latched",
+                None,
+                Some("latched down after repeated session task crashes"),
+            ),
+        ];
+        for (admin_state, disabled_detail, latch_detail) in latch_details {
+            for (index, evidence) in histories.into_iter().enumerate() {
+                let checks = peer_checks(
+                    "10.0.0.2",
+                    "10.0.0.2",
+                    "Idle",
+                    false,
+                    None,
+                    false,
+                    "",
+                    0,
+                    0,
+                    evidence,
+                    1_000_000,
+                    "last error",
+                    Some(admin_state),
+                );
+                let session = &checks[0];
+                assert_eq!(session.name, "peer.10.0.0.2.session");
+                if let Some(detail) = disabled_detail {
+                    assert_eq!(session.status, CheckStatus::Ok, "{admin_state} #{index}");
+                    assert!(
+                        session.detail.contains(detail),
+                        "{admin_state} #{index}: {}",
+                        session.detail
+                    );
+                } else {
+                    let latch = latch_detail.unwrap();
+                    assert_ne!(session.status, CheckStatus::Ok, "{admin_state} #{index}");
+                    assert!(
+                        session.detail.contains(latch),
+                        "{admin_state} #{index}: {}",
+                        session.detail
+                    );
+                    assert!(
+                        !session.detail.contains("administratively disabled"),
+                        "{admin_state} #{index}: {}",
+                        session.detail
+                    );
+                }
+            }
+        }
+
+        for (evidence, want_status, want_detail) in [
+            (
+                SessionHistoryEvidence::Unavailable,
+                CheckStatus::Warn,
+                "session-event history unavailable",
+            ),
+            (
+                retained_session_evidence_with_admin(
+                    Some(1),
+                    None,
+                    Some(RetainedAdminState::Disabled),
+                ),
+                CheckStatus::Fail,
+                "peer 10.0.0.2 in Idle for 11d 13h",
+            ),
+        ] {
+            let checks = peer_checks(
+                "10.0.0.2",
+                "10.0.0.2",
+                "Idle",
+                false,
+                None,
+                false,
+                "",
+                0,
+                0,
+                evidence,
+                1_000_000,
+                "",
+                Some("enabled"),
+            );
+            assert_eq!(checks[0].status, want_status);
+            assert!(
+                checks[0].detail.contains(want_detail),
+                "{}",
+                checks[0].detail
+            );
+            assert!(!checks[0].detail.contains("administratively disabled"));
+        }
+    }
+
+    #[test]
+    fn unspecified_admin_state_falls_back_to_history() {
+        let disabled = peer_checks(
+            "10.0.0.2",
+            "10.0.0.2",
+            "Idle",
+            false,
+            None,
+            false,
+            "",
+            0,
+            0,
+            retained_session_evidence_with_admin(Some(1), None, Some(RetainedAdminState::Disabled)),
+            1_000_000,
+            "",
+            None,
+        );
+        assert_eq!(disabled[0].status, CheckStatus::Ok);
+        assert_eq!(
+            disabled[0].detail,
+            "peer 10.0.0.2 administratively disabled (state Idle)"
+        );
+
+        let enabled = peer_checks(
+            "10.0.0.2",
+            "10.0.0.2",
+            "Idle",
+            false,
+            None,
+            false,
+            "",
+            0,
+            0,
+            retained_session_evidence_with_admin(Some(1), None, Some(RetainedAdminState::Enabled)),
+            1_000_000,
+            "",
+            None,
+        );
+        assert_eq!(enabled[0].status, CheckStatus::Fail);
+        assert!(!enabled[0].detail.contains("administratively disabled"));
     }
 
     /// Load-bearing blocking predicate and scope proof: removing the

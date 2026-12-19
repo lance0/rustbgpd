@@ -798,6 +798,9 @@ struct ManagedPeerState {
     /// reloaded with. Reload compares it with the candidate: only a change
     /// overrides the runtime `enabled` toggle.
     admin_down: Option<String>,
+    /// Why the daemon retained this peer disabled after a failed cleanup.
+    /// Reported as `last_error` while no newer session error exists.
+    retained_disabled_error: Option<String>,
     hold_time: Option<u16>,
     max_prefixes: Option<u32>,
     /// Manager-owned max-prefix restart policy. Session tasks only report the
@@ -905,6 +908,11 @@ impl ManagedPeerState {
             && !self.export_install_unknown
     }
 }
+
+/// Reported as `last_error` when the daemon retained a dynamic peer disabled
+/// after a failed RIB retirement fence, until a newer session error replaces it.
+pub(super) const RETAINED_CLEANUP_ERROR: &str =
+    "disabled by the daemon after a failed cleanup: RIB retirement fence failed";
 
 use rustbgpd_api::peer_types::MaxPrefixLatch;
 

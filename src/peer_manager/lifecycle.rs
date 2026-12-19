@@ -802,6 +802,7 @@ impl PeerManager {
             if self.bfd_should_withhold(&address) {
                 if let Some(managed) = self.peers.get_mut(&peer) {
                     managed.enabled = true;
+                    managed.retained_disabled_error = None;
                 }
                 self.publish_peer_admin_enabled_metric(&peer, true);
                 let _ = self.max_prefix_latches.remove(&peer);
@@ -844,6 +845,7 @@ impl PeerManager {
                 Ok(()) => {
                     if let Some(managed) = self.peers.get_mut(&peer) {
                         managed.enabled = true;
+                        managed.retained_disabled_error = None;
                     }
                     self.publish_peer_admin_enabled_metric(&peer, true);
                     let _ = self.max_prefix_latches.remove(&peer);
@@ -1714,6 +1716,7 @@ impl PeerManager {
                 handle,
                 session_id,
                 ManagedPeerState {
+                    retained_disabled_error: None,
                     policy_known_down: false,
                     import_install_unknown: false,
                     export_install_unknown: false,
@@ -3783,10 +3786,9 @@ impl PeerManager {
         // Enable is the sole recovery operation for a max-prefix shutdown.
         // Clear the manager-owned error only after the session accepted Start,
         // so a failed command cannot accidentally reopen passive acceptance.
-        self.peers
-            .get_mut(&peer)
-            .expect("enable owns the peer")
-            .enabled = true;
+        let managed = self.peers.get_mut(&peer).expect("enable owns the peer");
+        managed.enabled = true;
+        managed.retained_disabled_error = None;
         self.publish_peer_admin_enabled_metric(&peer, true);
         if acknowledge {
             self.remove_max_prefix_latch(&peer);
@@ -3824,6 +3826,7 @@ impl PeerManager {
                 .get_mut(&peer)
                 .ok_or_else(|| PeerLifecycleError::NotFound(peer.clone()))?;
             managed.enabled = false;
+            managed.retained_disabled_error = None;
             managed.pending_inbound.take()
         };
         self.publish_peer_admin_enabled_metric(&peer, false);

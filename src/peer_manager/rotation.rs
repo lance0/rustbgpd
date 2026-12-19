@@ -1925,6 +1925,7 @@ mod tests {
                 session_id,
                 ManagedPeerState {
                     admin_down: None,
+                    retained_disabled_error: None,
                     policy_known_down: false,
                     import_install_unknown: false,
                     export_install_unknown: false,

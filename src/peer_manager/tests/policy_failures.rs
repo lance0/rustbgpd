@@ -573,6 +573,7 @@ async fn import_apply_failure_on_established_peer_bails_without_refresh() {
             1,
             ManagedPeerState {
                 admin_down: None,
+                retained_disabled_error: None,
                 policy_known_down: false,
                 import_install_unknown: false,
                 export_install_unknown: false,
@@ -767,6 +768,7 @@ async fn import_apply_failure_on_idle_peer_bails_and_sets_pending_refresh() {
             1,
             ManagedPeerState {
                 admin_down: None,
+                retained_disabled_error: None,
                 policy_known_down: false,
                 import_install_unknown: false,
                 export_install_unknown: false,
@@ -971,6 +973,7 @@ async fn export_apply_failure_bails_without_advancing_bookkeeping() {
             1,
             ManagedPeerState {
                 admin_down: None,
+                retained_disabled_error: None,
                 policy_known_down: false,
                 import_install_unknown: false,
                 export_install_unknown: false,
@@ -1194,6 +1197,7 @@ async fn import_succeeds_export_fails_then_retry_fires_refresh() {
             1,
             ManagedPeerState {
                 admin_down: None,
+                retained_disabled_error: None,
                 policy_known_down: false,
                 import_install_unknown: false,
                 export_install_unknown: false,
@@ -1447,6 +1451,7 @@ async fn rib_failure_preserves_pending_refresh_for_retry() {
             1,
             ManagedPeerState {
                 admin_down: None,
+                retained_disabled_error: None,
                 policy_known_down: false,
                 import_install_unknown: false,
                 export_install_unknown: false,

@@ -872,9 +872,13 @@ A neighbor the daemon holds down keeps `state` `Idle` and adds `admin_state`
 (`operator_disabled`, `config_admin_down`, `max_prefix_latched` or
 `session_crash_latched`; `enabled` otherwise). Human output shows it as
 `Idle (Admin)`, `Idle (PfxCt)` for a max-prefix latch or `Idle (Crash)` for a
-session-crash latch, and the detail view adds `Admin State` and labels the
-retained error `Error Before Disable` outside a latch, since disabling a
-session does not replace it.
+session-crash latch, and the detail view adds `Admin State`. For
+`operator_disabled` it reads `disabled by an operator, or by the daemon after
+a failed cleanup; last_error says which`, and the detail view shows
+`last_error` as `Last Error`: either the failed cleanup that retained the
+peer or the failure from before an operator disable. For `config_admin_down`
+it reads `disabled by config admin_down` and labels `last_error`
+`Error Before Disable`, since disabling a session does not replace it.
 `remote_asn` is a number only when `remote_asn_mode` is `numeric`; for
 `external` or `internal` it is 0, and the ASN the peer actually sent is
 `negotiated_session.remote_asn`. Read `remote_asn_mode` before `remote_asn`.

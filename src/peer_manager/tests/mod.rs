@@ -585,6 +585,7 @@ fn insert_test_managed_peer_for_key(
             session_id,
             ManagedPeerState {
                 admin_down: None,
+                retained_disabled_error: None,
                 policy_known_down: false,
                 import_install_unknown: false,
                 export_install_unknown: false,
@@ -963,6 +964,7 @@ fn insert_test_scoped_managed_peer(
             session_id,
             ManagedPeerState {
                 admin_down: None,
+                retained_disabled_error: None,
                 policy_known_down: false,
                 import_install_unknown: false,
                 export_install_unknown: false,
@@ -1512,6 +1514,7 @@ fn insert_test_dynamic_managed_peer(
             session_id,
             ManagedPeerState {
                 admin_down: None,
+                retained_disabled_error: None,
                 policy_known_down: false,
                 import_install_unknown: false,
                 export_install_unknown: false,

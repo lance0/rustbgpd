@@ -1342,8 +1342,10 @@ the peer's OPEN, as the configuration's `remote_asn = <number>`,
 and which owner did:
 
 - `ENABLED`: not held down; the session connects or accepts as configured.
-- `OPERATOR_DISABLED`: a runtime `DisableNeighbor` (`rbgp neighbor <addr>
-  disable`). `EnableNeighbor` clears it.
+- `OPERATOR_DISABLED`: disabled by an operator (`DisableNeighbor`, `rbgp
+  neighbor <addr> disable`), or by the daemon after a failed cleanup (such as
+  a dynamic peer retained after a failed RIB retirement fence); `last_error`
+  says which. `EnableNeighbor` clears it.
 - `CONFIG_ADMIN_DOWN`: the neighbor's configured `admin_down`.
 - `MAX_PREFIX_LATCHED`: a max-prefix shutdown latch. `EnableNeighbor`, or the
   single automatic attempt that `max_prefix_restart_seconds` arms, clears it.
@@ -1366,9 +1368,11 @@ outranks a later operator disable.
 
 A held-down neighbor settles to `state` `IDLE` and is not trying to connect.
 Disabling a session sends a Cease without replacing `last_error`, so for
-`OPERATOR_DISABLED` and `CONFIG_ADMIN_DOWN` that field is the failure from
-before the hold, not its cause. For the two latches it is the latch message:
-the max-prefix breach, or the crash with its time and the recovery command.
+`CONFIG_ADMIN_DOWN` that field is the failure from before the hold, not its
+cause. For `OPERATOR_DISABLED` it is the failed cleanup when the daemon
+retained the peer disabled, otherwise the failure from before an operator
+disable; it says which. For the two latches it is the latch message: the
+max-prefix breach, or the crash with its time and the recovery command.
 `bgp_peer_admin_enabled` carries the same enabled or held-down state, without
 the owner; `bgp_max_prefix_latched` and `bgp_session_crash_latched` separate
 the two latches.

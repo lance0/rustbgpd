@@ -2122,8 +2122,10 @@ replacement, explicit disable, neighbor removal, and dynamic-range replacement
 cancel an existing countdown rather than carrying it into new policy.
 
 An operator disable or a configured `admin_down` reads as `Idle (Admin)` in
-`rbgp neighbor` and its detail view, with `Admin State` naming the owner
-(`disabled by operator` or `disabled by config admin_down`). A neighbor whose
+`rbgp neighbor` and its detail view, with `Admin State` naming the owner:
+`disabled by an operator, or by the daemon after a failed cleanup; last_error
+says which` for `operator_disabled`, or `disabled by config admin_down` for
+`config_admin_down`. A neighbor whose
 session task crashed three times within ten minutes reads as `Idle (Crash)`,
 with `Admin State` `latched down after repeated session task crashes` and a
 `Last Error` that names the crash, its time and the enable command. The JSON
@@ -2132,9 +2134,11 @@ with `Admin State` `latched down after repeated session task crashes` and a
 `state` stays `Idle`. When several owners hold one neighbor, the crash latch
 wins, then the max-prefix latch, then `admin_down`, then the operator (see
 [Administrative state](api.md#administrative-state)). Disabling a session
-does not replace its error, so for an operator or `admin_down` hold the detail
-view labels it `Error Before Disable`: it is the failure from before the hold,
-not why the neighbor is down. A plain `Idle` with no suffix is not held down
+does not replace its error. For a `config_admin_down` hold the detail view
+labels it `Error Before Disable`: it is the failure from before the hold, not
+why the neighbor is down. For `operator_disabled` it is `Last Error`: the
+failed cleanup when the daemon retained the peer, otherwise the failure from
+before an operator disable. A plain `Idle` with no suffix is not held down
 administratively; the daemon starts it when nothing else withholds it (strict
 BFD, or an interface-only neighbor with no bound link-local address).
 `rbgp doctor` reports a crash latch, or a max-prefix latch with no armed

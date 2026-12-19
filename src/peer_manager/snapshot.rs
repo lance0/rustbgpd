@@ -320,7 +320,7 @@ fn manager_peer_info(
         flap_count: totals.flaps(),
         uptime_secs: 0,
         reconnect_in_secs: 0,
-        last_error: String::new(),
+        last_error: managed.retained_disabled_error.clone().unwrap_or_default(),
         last_error_unix_ms: 0,
         authentication: authentication_label(
             managed.tcp_ao_protected,
@@ -485,8 +485,10 @@ fn apply_session_state(info: &mut PeerInfo, md5_configured: bool, state: &PeerSe
     info.flap_count = state.flap_count;
     info.uptime_secs = state.uptime_secs;
     info.reconnect_in_secs = state.reconnect_in_secs;
-    info.last_error.clone_from(&state.last_error);
-    info.last_error_unix_ms = state.last_error_unix_ms;
+    if !state.last_error.is_empty() {
+        info.last_error.clone_from(&state.last_error);
+        info.last_error_unix_ms = state.last_error_unix_ms;
+    }
     info.authentication = authentication_label(state.tcp_ao_protected, md5_configured).to_string();
     info.tcp_ao_info = state.tcp_ao_info.as_deref().cloned();
     info.stale = false;

@@ -717,8 +717,10 @@ message PathsLimitState {
 // and which owner did. A held-down neighbor settles to SessionState IDLE and
 // is not trying to connect; last_error is then the failure from before the
 // hold, except for SESSION_CRASH_LATCHED and MAX_PREFIX_LATCHED, where it is
-// the latch message. When several owners hold one neighbor, the value names
-// the first of: SESSION_CRASH_LATCHED, MAX_PREFIX_LATCHED, CONFIG_ADMIN_DOWN,
+// the latch message, and for OPERATOR_DISABLED when the daemon retained the
+// peer disabled after a failed cleanup, where it names that failure. When
+// several owners hold one neighbor, the value names the first of:
+// SESSION_CRASH_LATCHED, MAX_PREFIX_LATCHED, CONFIG_ADMIN_DOWN,
 // OPERATOR_DISABLED.
 enum NeighborAdminState {
   // A daemon that does not report administrative state, or a retention-only
@@ -726,8 +728,9 @@ enum NeighborAdminState {
   NEIGHBOR_ADMIN_STATE_UNSPECIFIED = 0;
   // Not held down: the session connects or accepts as configured.
   NEIGHBOR_ADMIN_STATE_ENABLED = 1;
-  // Disabled at runtime by an operator (DisableNeighbor or rbgp neighbor
-  // disable). EnableNeighbor clears it.
+  // Disabled by an operator (DisableNeighbor or rbgp neighbor disable), or by
+  // the daemon after a failed cleanup; last_error says which. EnableNeighbor
+  // clears it.
   NEIGHBOR_ADMIN_STATE_OPERATOR_DISABLED = 2;
   // Held down by the neighbor's configured admin_down.
   NEIGHBOR_ADMIN_STATE_CONFIG_ADMIN_DOWN = 3;
@@ -958,8 +961,9 @@ message NeighborState {
   NeighborAdminState admin_state = 69;
   // Unix epoch milliseconds when last_error was recorded by the session; 0
   // when last_error is empty or its source records no time (a manager-owned
-  // latch or crash message). last_error is not cleared when the session
-  // reaches Established, so compare this with uptime_seconds: an error older
+  // latch, crash message, or failed-cleanup reason). last_error is not
+  // cleared when the session reaches Established, so compare this with
+  // uptime_seconds: an error older
   // than the current session's establishment is history, not the cause of
   // anything now.
   int64 last_error_unix_ms = 70;

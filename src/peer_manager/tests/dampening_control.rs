@@ -692,7 +692,25 @@ fn barrier_filler() -> RibUpdate {
 /// A dynamic wire-history source whose primary reported `BackToIdle`, with
 /// the manager's RIB lane in `state`, and its retirement running.
 async fn retire_dynamic_source(state: BarrierLane) -> BarrierFixture {
+    retire_dynamic_source_with_range(state, false).await
+}
+
+async fn retire_dynamic_source_with_range(
+    state: BarrierLane,
+    admitted_dynamic_range: bool,
+) -> BarrierFixture {
     let mut fixture = Box::pin(CapacityFixture::new()).await;
+    if admitted_dynamic_range {
+        let mut config = make_dynamic_manager_config();
+        config.dynamic_neighbors[0].prefix = "192.0.2.0/24".to_string();
+        fixture.manager.current_config = config;
+        fixture.manager.dynamic_ranges =
+            PeerManager::parse_dynamic_ranges(&fixture.manager.current_config);
+        let accepted = fixture.manager.dynamic_ranges[0].accepted_attribution();
+        let managed = fixture.manager.peers.get_mut(&fixture.peer).unwrap();
+        managed.accepted_dynamic_range = Some(accepted.clone());
+        managed.transport_config.accepted_dynamic_range = Some(accepted);
+    }
     fixture
         .manager
         .peers
@@ -842,4 +860,108 @@ async fn dynamic_retirement_barrier_unanswered_past_its_bound_still_fail_stops()
     assert_eq!(manager.dynamic_peer_count, 1);
     drop(held_reply);
     fixture.rib_task.abort();
+}
+
+async fn failed_fence_manager() -> (PeerManager, PeerKey, tokio::task::JoinHandle<()>) {
+    let mut fixture = retire_dynamic_source_with_range(BarrierLane::Full, true).await;
+    let (_, held_reply) = receive_through_barrier(&mut fixture.lane).await;
+    let BarrierFixture {
+        retiring,
+        peer,
+        rib_task,
+        ..
+    } = fixture;
+    let manager = retiring.await.unwrap();
+    drop(held_reply);
+    (manager, peer, rib_task)
+}
+
+/// A failed retirement fence retains the dynamic peer disabled under the
+/// generic operator state, with a manager error naming the failed cleanup.
+/// `EnableNeighbor` clears it and restores the peer; both latches still win.
+#[tokio::test]
+async fn failed_fence_cleanup_error_is_reported_and_cleared_by_enable() {
+    let (mut manager, peer, rib_task) = failed_fence_manager().await;
+    assert!(manager.dampening_control_failed);
+    assert!(!manager.peers[&peer].enabled);
+    assert_eq!(
+        manager.peers[&peer].retained_disabled_error.as_deref(),
+        Some(crate::peer_manager::RETAINED_CLEANUP_ERROR)
+    );
+
+    let info = manager.get_peer_info(&peer).await.unwrap();
+    assert_eq!(
+        info.admin_down_reason,
+        Some(rustbgpd_api::peer_types::AdminDownReason::Operator)
+    );
+    assert_eq!(info.last_error, crate::peer_manager::RETAINED_CLEANUP_ERROR);
+    assert_eq!(info.last_error_unix_ms, 0);
+
+    manager.test_install_max_prefix_latch(&peer, "max-prefix limit exceeded".to_string(), None);
+    let info = manager.get_peer_info(&peer).await.unwrap();
+    assert_eq!(
+        info.admin_down_reason,
+        Some(rustbgpd_api::peer_types::AdminDownReason::MaxPrefixLatched)
+    );
+    assert_eq!(info.last_error, "max-prefix limit exceeded");
+    assert!(manager.remove_max_prefix_latch(&peer).is_some());
+
+    manager.test_record_session_crashes(&peer, 3);
+    let info = manager.get_peer_info(&peer).await.unwrap();
+    assert_eq!(
+        info.admin_down_reason,
+        Some(rustbgpd_api::peer_types::AdminDownReason::SessionCrashLatched)
+    );
+    assert!(
+        info.last_error.contains("injected session panic"),
+        "{}",
+        info.last_error
+    );
+
+    manager.enable_peer(peer.clone()).await.unwrap();
+    assert!(manager.peers[&peer].enabled);
+    assert!(manager.peers[&peer].retained_disabled_error.is_none());
+    let info = manager.get_peer_info(&peer).await.unwrap();
+    assert_eq!(info.admin_down_reason, None);
+    assert!(info.last_error.is_empty(), "{}", info.last_error);
+    assert_eq!(manager.dynamic_peer_count, 1);
+    rib_task.abort();
+}
+
+/// A session error after the respawn replaces the cleanup reason instead of
+/// being masked by it.
+#[tokio::test]
+async fn failed_fence_cleanup_error_yields_to_a_later_session_error() {
+    let (mut manager, peer, rib_task) = failed_fence_manager().await;
+    let mut state = manager.peers[&peer].handle().query_state().await.unwrap();
+    state.last_error = "TCP connect failure (ConnectionRefused)".to_string();
+    state.last_error_unix_ms = 1_234;
+    let (commands, mut command_rx) = mpsc::channel(4);
+    let task = tokio::spawn(async move {
+        while let Some(command) = command_rx.recv().await {
+            match command {
+                rustbgpd_transport::PeerCommand::QueryState { reply } => {
+                    let _ = reply.send(state.clone());
+                }
+                rustbgpd_transport::PeerCommand::Shutdown => break,
+                _ => {}
+            }
+        }
+        Ok(())
+    });
+    let session_id = manager.peers[&peer].session_id();
+    let old = manager
+        .peers
+        .replace_handle(&peer, PeerHandle::from_parts(commands, task), session_id)
+        .unwrap();
+    drop(old);
+
+    let info = manager.get_peer_info(&peer).await.unwrap();
+    assert_eq!(
+        info.admin_down_reason,
+        Some(rustbgpd_api::peer_types::AdminDownReason::Operator)
+    );
+    assert_eq!(info.last_error, "TCP connect failure (ConnectionRefused)");
+    assert_eq!(info.last_error_unix_ms, 1_234);
+    rib_task.abort();
 }
