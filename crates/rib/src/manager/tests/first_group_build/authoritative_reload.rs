@@ -942,17 +942,27 @@ async fn queued_regroup_waits_for_accepted_reload_build_commit() {
         if !reload_seen {
             reload_seen = reply.received();
             if !reload_seen {
-                assert!(
-                    matches!(
-                        policy_reply.try_recv(),
-                        Err(oneshot::error::TryRecvError::Empty)
-                    ),
-                    "policy replacement replied before the reload commit"
-                );
+                match policy_reply.try_recv() {
+                    Err(oneshot::error::TryRecvError::Empty) => {}
+                    Ok(Ok(())) => panic!("policy replacement replied before the reload commit"),
+                    Ok(Err(error)) => {
+                        panic!("policy replacement failed before the reload commit: {error}")
+                    }
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        panic!("policy replacement dropped its reply before the reload commit")
+                    }
+                }
             }
         }
         if reload_seen && !policy_seen {
-            policy_seen = matches!(policy_reply.try_recv(), Ok(Ok(())));
+            match policy_reply.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Ok(Ok(())) => policy_seen = true,
+                Ok(Err(error)) => panic!("policy replacement failed: {error}"),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    panic!("policy replacement dropped its reply")
+                }
+            }
         }
         if reload_seen
             && policy_seen
