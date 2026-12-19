@@ -2707,3 +2707,190 @@ fn a_waiting_cache_update_keeps_its_place_before_a_newer_one() {
     while manager.advance_validation_walk() {}
     assert!(Arc::ptr_eq(manager.aspa_table.as_ref().unwrap(), &newest));
 }
+
+fn setup_rearmed_partial_stage(
+    waiters_private: bool,
+) -> (
+    RibManager,
+    mpsc::Receiver<crate::update::OutboundRouteUpdate>,
+    usize,
+    HashSet<Prefix>,
+    Vec<mpsc::Receiver<crate::update::OutboundRouteUpdate>>,
+) {
+    use super::selection_deferral_dirty_rtbh::{connect, connect_session};
+    use crate::outbound_credit::CHUNK_ROWS;
+
+    let [w1, w2, w3] = [1, 2, 3].map(|n| Ipv4Addr::new(10, 0, 0, n));
+    let recv_addr = Ipv4Addr::new(198, 51, 100, 1);
+    let staged_route = make_indexed_route(20_000, SOURCE);
+    let mut manager = held_families(
+        mpsc::channel(1).1,
+        &[w1, w2, w3].map(|ip| (peer_v4(ip), FAMILY)),
+    );
+    super::distribution_window::untimed_window(&mut manager);
+
+    // W1 awaits EoR; W2's replacement teardown puts survivor 21 in
+    // `AwaitingRefresh`; W3 stays dormant (`AwaitingSession`).
+    let mut keep = vec![
+        connect_session(&mut manager, w1, 11, 256, true, false, waiters_private),
+        connect_session(&mut manager, w2, 21, 256, true, false, waiters_private),
+        connect_session(&mut manager, w2, 22, 256, true, false, waiters_private),
+    ];
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(w2),
+        session_id: 22,
+    });
+    assert!(manager.selection_deferred(FAMILY));
+
+    register_test_peer(&mut manager, peer_v4(SOURCE), 1);
+    let initial_routes: Vec<Route> = (0..=u32::try_from(CHUNK_ROWS).unwrap())
+        .map(|n| make_indexed_route(n, SOURCE))
+        .collect();
+    let expected: HashSet<Prefix> = initial_routes
+        .iter()
+        .map(|r| r.prefix)
+        .chain(std::iter::once(staged_route.prefix))
+        .collect();
+    manager.handle_update(update(initial_routes, vec![]));
+    drain_route_chunks(&mut manager);
+    assert_eq!(
+        manager.deferred_selection_storage_shape_for_test(FAMILY).0,
+        CHUNK_ROWS + 1
+    );
+
+    // W1's EoR starts `Stage`. Advance until batch 1 (CHUNK_ROWS) retires while
+    // batch 2 (1 key) stays open, then admit `staged_route` while staged.
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(w1),
+        session_id: 11,
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    for _ in 0..128 {
+        if manager.deferred_selection_storage_shape_for_test(FAMILY).0 == 1 {
+            break;
+        }
+        manager.advance_unicast_release();
+    }
+    assert_eq!(
+        manager.deferred_selection_storage_shape_for_test(FAMILY).0,
+        1
+    );
+    assert!(manager.unicast_release_in_progress(FAMILY.0));
+    manager.handle_update(update(vec![staged_route], vec![]));
+    drain_route_chunks(&mut manager);
+    assert_eq!(
+        manager.deferred_selection_storage_shape_for_test(FAMILY).0,
+        1
+    );
+
+    // Dormant W3 cancels the partial `Stage` and re-arms deferral. A grouped
+    // receiver joins during the hold (new group when `waiters_private`, else
+    // existing group) and receives nothing before release.
+    keep.push(connect_session(
+        &mut manager,
+        w3,
+        31,
+        256,
+        true,
+        false,
+        waiters_private,
+    ));
+    assert!(manager.selection_deferred(FAMILY));
+    let recv_rx = connect(&mut manager, recv_addr, 256, false, false);
+    let gid = manager
+        .grouped_member_of(peer_v4(recv_addr))
+        .expect("receiver is grouped");
+    if waiters_private {
+        assert!(manager.group_ribs[&gid].table.is_empty());
+    }
+    assert!(!manager.deferred_selection_ledger_state_for_test(FAMILY).1);
+    (manager, recv_rx, gid, expected, keep)
+}
+
+/// Re-arming after a partial `Stage` walk has already retired its first batch
+/// from `deferred_selection_keys.unicast` (and admitted a new prefix while
+/// `selection_staged == true`) must still stage and deliver those prefixes to
+/// grouped receivers that found or join a group during the re-armed hold.
+#[tokio::test]
+async fn rearm_after_partial_stage_still_delivers_retired_and_staged_routes() {
+    let w2 = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let w3 = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+    let absorb = |msg: crate::update::OutboundRouteUpdate,
+                  seen: &mut HashSet<Prefix>,
+                  eors: &mut Vec<(Afi, Safi)>| {
+        for (p, _) in msg.unicast_withdrawals() {
+            seen.remove(p);
+        }
+        seen.extend(msg.announce.iter().map(|r| r.prefix));
+        eors.extend(msg.end_of_rib);
+    };
+
+    for waiters_private in [true, false] {
+        let (mut manager, mut recv_rx, gid, expected, _keep) =
+            setup_rearmed_partial_stage(waiters_private);
+        let (mut seen, mut eors) = (HashSet::new(), Vec::new());
+        while let Ok(msg) = recv_rx.try_recv() {
+            absorb(msg, &mut seen, &mut eors);
+        }
+        assert!(seen.is_empty());
+        assert_eq!(eors, []);
+
+        let (tx, rx) = mpsc::channel(8);
+        manager.rx = rx;
+        for msg in [
+            RibUpdate::EndOfRib {
+                peer: w3,
+                session_id: 31,
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            },
+            RibUpdate::BeginRouteRefresh {
+                peer: w2,
+                session_id: 21,
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            },
+            RibUpdate::EndRouteRefresh {
+                peer: w2,
+                session_id: 21,
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            },
+        ] {
+            tx.try_send(msg).unwrap();
+        }
+        let mut tx = Some(tx);
+        let manager = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut actor = tokio::spawn(manager.run_actor());
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(msg) = recv_rx.recv() => {
+                        absorb(msg, &mut seen, &mut eors);
+                        if tx.is_some() && eors.contains(&FAMILY) {
+                            assert_eq!(
+                                seen, expected,
+                                "waiters_private={waiters_private}: End-of-RIB arrived before all retired and staged routes"
+                            );
+                            tx.take();
+                        }
+                    }
+                    res = &mut actor => break res.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("actor finishes release");
+        while let Ok(msg) = recv_rx.try_recv() {
+            absorb(msg, &mut seen, &mut eors);
+        }
+
+        assert_eq!(eors, vec![FAMILY]);
+        assert_eq!(
+            seen, expected,
+            "waiters_private={waiters_private}: receiver must get retired batch-1 and staged routes"
+        );
+        assert_eq!(manager.group_ribs[&gid].table.len(), expected.len());
+    }
+}
