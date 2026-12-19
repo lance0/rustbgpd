@@ -239,7 +239,7 @@ async fn failed_publication_restores_the_policy_without_withdrawing_at_a_later_c
         .send(InternalCommand::RestoreTransactionConfig { rollback, reply })
         .await
         .unwrap();
-    reverted.await.unwrap();
+    reverted.await.unwrap().unwrap();
     let (reply, committed) = oneshot::channel();
     tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply })
         .await

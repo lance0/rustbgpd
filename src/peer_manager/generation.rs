@@ -337,8 +337,13 @@ impl PeerManager {
             }
             outcome => {
                 self.abort_bfd_reload();
-                let _ = self.end_import_retention_scope(false).await;
-                outcome
+                match self.end_import_retention_scope(false).await {
+                    Ok(()) => outcome,
+                    Err(failure) => ReloadGenerationOutcome::CompensationAmbiguous(format!(
+                        "restored policy could not withdraw the discarded policy's retained routes: {}",
+                        failure.message
+                    )),
+                }
             }
         }
     }

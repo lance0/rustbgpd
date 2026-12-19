@@ -2401,8 +2401,18 @@ impl PeerManager {
         debug_assert!(self.import_retention_scope.is_some());
         self.import_retention_scope = None;
         if !committed {
-            self.discard_pending_import_retention();
-            return Ok(());
+            if self.config_snapshot_staged {
+                // The transaction owner restores the prior snapshot and
+                // settles its exposed retained members after that restore.
+                self.discard_pending_import_retention();
+                return Ok(());
+            }
+            return self.rollback_import_retention().await.map_err(|message| {
+                PolicySnapshotFailure::ambiguous_code(
+                    RuntimeConfigPolicyFailureCode::RollbackPendingDebt,
+                    message,
+                )
+            });
         }
         if self.config_snapshot_staged {
             // The config transaction owns the next persistence boundary; its
@@ -2464,6 +2474,7 @@ impl PeerManager {
     /// generation and durable transaction failures fence for restart.
     pub(super) async fn commit_import_retention(&mut self) -> Result<(), PolicySnapshotFailure> {
         let mut claims = std::mem::take(&mut self.pending_import_retention);
+        self.clear_rollback_marks();
         claims.extend(self.outstanding_import_retention.iter().cloned());
         claims.retain(|key| !self.collect_retained_import_claim(key));
         let mut failures = Vec::new();
@@ -2777,6 +2788,53 @@ impl PeerManager {
         settled
     }
 
+    /// After a transaction rollback restored the prior config, withdraw only
+    /// the retained dynamic routes whose session could have accepted the
+    /// discarded policy. Members that were already down before the change
+    /// drop their forward claim and keep their rows and deadline. Older
+    /// committed retries stay outstanding.
+    pub(super) async fn rollback_import_retention(&mut self) -> Result<(), String> {
+        for key in &self.pending_import_retention {
+            if !self.outstanding_import_retention.contains(key)
+                && let Some(peer) = self.peers.get(key)
+            {
+                peer.handle().retained_connection_state().settle_redial();
+            }
+        }
+        self.pending_import_retention.clear();
+        self.retention.claim_on_retirement.clear();
+        let mut forward = std::mem::take(&mut self.retention.pending_imports);
+        let mut exposed = std::collections::BTreeMap::new();
+        for (key, retained) in &self.retained_dynamic {
+            if !retained.rollback_purge || !retained.theirs {
+                continue;
+            }
+            let claim = retained.slot.get().zip(retained.last_session);
+            forward.remove(key);
+            let Some(claim) = claim else {
+                continue;
+            };
+            exposed.insert(key.clone(), claim);
+        }
+        self.clear_rollback_marks();
+        self.retention.pending_imports = exposed;
+        if self.retention.pending_imports.is_empty() {
+            return Ok(());
+        }
+        let mut failures = Vec::new();
+        self.settle_retained_imports(&mut LazyRibBudget::default(), &mut failures)
+            .await;
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures
+                .into_iter()
+                .map(|(peer, reason)| format!("{peer}: {reason}"))
+                .collect::<Vec<_>>()
+                .join("; "))
+        }
+    }
+
     /// The transaction never committed. Drop its forward claims here; the
     /// actors settle the restore separately, including any replay still due.
     /// Outstanding claims from earlier committed transactions stay owed.
@@ -2851,19 +2909,27 @@ impl PeerManager {
     /// failed transaction drops the claim with its scope instead of purging
     /// rows the restore put back.
     ///
-    /// Include an Established install until replay settles. A disconnect
-    /// before the commit binds a retention; after commit the session owns
-    /// the decision at disconnect.
+    /// Every changed dynamic member belongs here until the outer commit or
+    /// rollback, whether or not its replay has settled: a retirement during
+    /// the uncommitted change decides rollback exposure from this membership.
+    /// Static members keep recording only a captured claim.
     pub(super) fn record_import_retention(&mut self, claimed: bool, peer_key: &PeerKey) {
         if !claimed {
             return;
         }
-        if self
-            .peers
-            .get(peer_key)
-            .is_some_and(|managed| managed.handle().capture_import_retention_claim())
-        {
+        let tracked = self.peers.get(peer_key).is_some_and(|managed| {
+            managed.is_dynamic || managed.handle().capture_import_retention_claim()
+        });
+        if tracked {
             self.pending_import_retention.insert(peer_key.clone());
+        }
+    }
+
+    /// End rollback exposure for every retained record. The enclosing commit
+    /// or rollback, or a superseded stage, owns this boundary.
+    pub(super) fn clear_rollback_marks(&mut self) {
+        for retained in self.retained_dynamic.values_mut() {
+            retained.rollback_purge = false;
         }
     }
 
