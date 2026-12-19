@@ -3474,14 +3474,95 @@ FlowSpec routes pass through the same policy engine as unicast routes:
 import/export policy, iBGP split-horizon, and route reflector rules all
 apply. See [ADR-0035](../adr/0035-flowspec.md).
 
-Received FlowSpec rules are unbounded unless the neighbor sets
-`max_prefixes_ipv4_flowspec` or `max_prefixes_ipv6_flowspec`; set them for a
-FlowSpec peer that is not fully trusted. The bounds count rules, not bytes.
-Each rule refers to at most one UPDATE's path attributes (under 64 KiB with
-Extended Messages, plus what import or export policy adds), and rules with
-equal attributes share one copy. The rule bound therefore also limits the
-attribute memory that peer's rules can hold in the Adj-RIB-In, the Loc-RIB and
-each neighbor's Adj-RIB-Out.
+#### Limits and memory growth
+
+Received FlowSpec rules are unbounded unless the neighbor configures an
+enforcing limit with `max_prefixes_ipv4_flowspec`, `max_prefixes_ipv6_flowspec`,
+or the aggregate `max_prefixes`; set them for a FlowSpec peer that is not fully
+trusted. Whether a limit actually bounds received rules depends on
+`max_prefix_action`:
+
+- `"shutdown"` (default) enforces both per-family and aggregate limits by
+  tearing down the session when exceeded (with optional timed restart when
+  `max_prefix_restart_seconds` is set).
+- `"block"` enforces per-family limits only (configuration validation rejects
+  combining `"block"` with the aggregate `max_prefixes`) by withholding net-new
+  rules above the limit while keeping the session up.
+- `"warning"` only logs and counts threshold crossings; it does not bound
+  received rules and continues accepting rules indefinitely.
+
+The bounds count rules, not bytes. Each rule refers to at most one UPDATE's
+path attributes (under 64 KiB with Extended Messages, plus what import or
+export policy adds), and received rules with equal attributes share one
+interned copy across peers and families.
+
+Because a FlowSpec rule is a variable-length list of match components (with
+numeric and bitmask components each holding a list of operator terms, while
+prefix components are stored inline), FlowSpec memory does not scale only with
+rule count: rule match payloads are cloned by value into each table key and
+route value rather than reference-counted, whereas path attributes are
+reference-counted.
+
+- **Per rule (received or injected):**
+  - Every stored map entry (`Adj-RIB-In`, `Loc-RIB`, and `Adj-RIB-Out`) holds
+    the rule's components and operator terms in both its map key and its route
+    value.
+  - Received FlowSpec does not negotiate Add-Path, so each advertising peer
+    contributes at most one path per distinct rule. For each peer-received rule,
+    memory grows with the number of advertising peers times the rule's
+    components and operator terms: one accepted-rule key in the sending
+    session's prefix-limit tracking set, one `Adj-RIB-In` entry per advertising
+    peer, and one `Loc-RIB` entry per distinct selected rule across all peers.
+  - Path attributes grow with the number of distinct received attribute sets
+    across the daemon (interned and shared across `Adj-RIB-In`, `Loc-RIB`, and
+    unmodified exports). If import policy rewrites `AS_PATH`, the route also
+    keeps a shared reference to the received `AS_PATH`. Locally API-injected
+    rules (global or VPN FlowSpec) occupy local `Adj-RIB-In` and `Loc-RIB` the
+    same way, add an ownership-index entry when leased, and keep one attribute
+    allocation per injected rule (shared across local `Adj-RIB-In`, `Loc-RIB`,
+    and unmodified exports for that rule).
+  - When `[flowspec] validation = "rfc9117"` is enabled, each distinct global
+    (SAFI 133) rule adds one candidate-index key, one candidate record per
+    advertising source referencing the shared attributes, and — if the rule has
+    a destination-prefix component — one rule copy in the destination-prefix
+    index. VPN FlowSpec (SAFI 134) rules do not enter this index.
+  - Transient per-source sets also retain rule keys while active: locally added
+    `LLGR_STALE` tags during LLGR retention and stale-key sets during an
+    Enhanced Route Refresh.
+
+- **Per receiving peer:**
+  - FlowSpec does not use shared update-group outbound tables (update groups
+    cover unicast, VPN, and EVPN only); every receiving peer that negotiates a
+    FlowSpec family maintains its own `Adj-RIB-Out` map for FlowSpec.
+  - Advertised FlowSpec state therefore grows proportionally to **advertised
+    rules × receiving peers × rule complexity (components and operator
+    terms)**, with each receiving peer holding its own `Adj-RIB-Out` key and
+    value copies of every rule advertised to it.
+  - Unmodified exports share the `Loc-RIB` path-attribute allocation across all
+    receiving peers. When export policy modifies attributes, modified attribute
+    sets are memoized only within a single pass — per `(source attribute set,
+    export modification)` — and are not shared across passes. A shared live
+    distribution pass shares one modified attribute allocation across peers
+    that produce the same modification, whereas separate passes (such as
+    separate per-peer initial dumps, refreshes, or resyncs) create separate
+    modified allocations that remain retained in each receiving peer's
+    `Adj-RIB-Out` until replaced or withdrawn.
+  - In-flight announcements and withdrawals queued between the RIB and a
+    receiving session also hold owned copies of each rule until the session
+    writes and drops the envelope. Incremental updates are gated per peer by
+    the weighted outbound row-credit admission threshold
+    ([ADR-0145](../adr/0145-flowspec-outbound-credit.md)): a rule whose
+    component and operator-list vector capacities total up to 128 heap bytes
+    (`H <= 128`) costs one credit unit (so additional terms within that
+    threshold cost no extra credit), and larger rules cost
+    `ceil((80 + H) / 128)` units. Because credit is checked before admitting a
+    pass, a peer still under its credit admits the entire next pass, and
+    envelopes admitted while fewer peers were registered (under a higher
+    per-peer share) remain charged until drained, so queued memory can exceed
+    the nominal per-peer share by up to one oversize pass plus that retained
+    excess. Whole-table operations (initial dumps, refreshes, and resyncs) are
+    bounded to one live operation per peer rather than charged against row
+    credit.
 
 ### Per-neighbor policy
 
