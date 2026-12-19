@@ -92,7 +92,7 @@ pub(crate) async fn dump_port_vlans(ifindex: u32) -> Result<Vec<VlanEntry>, Data
     .await
 }
 
-async fn run_port_vlan_dump<SendFut, F, RecvFut>(
+pub(crate) async fn run_port_vlan_dump<SendFut, F, RecvFut>(
     timeout: std::time::Duration,
     seq: u32,
     ifindex: u32,
@@ -116,7 +116,7 @@ where
     })
     .await
     else {
-        return Err(DataplaneError::Unconfirmed(
+        return Err(DataplaneError::Unanswered(
             "bridge VLAN db read timed out".into(),
         ));
     };
@@ -404,7 +404,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn unanswered_port_vlan_dump_times_out_as_unconfirmed() {
+    async fn unanswered_port_vlan_dump_times_out_as_unanswered() {
         let timeout = super::super::request::LOOKUP_TIMEOUT;
 
         // Stalled send times out under the shared limit.
@@ -415,10 +415,13 @@ mod tests {
         )
         .await
         .expect("stalled port VLAN send exceeded LOOKUP_TIMEOUT");
+        let err = result.expect_err("stalled send must fail");
         assert!(
-            matches!(result, Err(DataplaneError::Unconfirmed(_))),
-            "expected Unconfirmed on stalled send, got {result:?}"
+            matches!(err, DataplaneError::Unanswered(_)),
+            "expected Unanswered on stalled send, got {err:?}"
         );
+        assert!(err.stops_fdb_pass());
+        assert_eq!(err.class(), crate::error::FailureClass::Transient);
         assert_eq!(started.elapsed(), timeout);
 
         // Send and receive share one deadline rather than getting one each.
@@ -438,10 +441,13 @@ mod tests {
         )
         .await
         .expect("port VLAN dump exceeded shared LOOKUP_TIMEOUT");
+        let err = result.expect_err("stalled recv must fail");
         assert!(
-            matches!(result, Err(DataplaneError::Unconfirmed(_))),
-            "expected Unconfirmed on stalled recv, got {result:?}"
+            matches!(err, DataplaneError::Unanswered(_)),
+            "expected Unanswered on stalled recv, got {err:?}"
         );
+        assert!(err.stops_fdb_pass());
+        assert_eq!(err.class(), crate::error::FailureClass::Transient);
         assert_eq!(started.elapsed(), timeout);
     }
 }

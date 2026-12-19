@@ -682,7 +682,11 @@ async fn ensure_svd_binding(
 
 /// `EEXIST` on a tunnel-mapping add is success only when a fresh
 /// target-scoped dump shows the exact desired (vid, vni).
-async fn settle_svd_tunnel_add<Dump>(
+///
+/// This runs after earlier writes in `CreateManagedSvdVxlan`, so an
+/// unanswered VLAN db read reports [`DataplaneError::Unconfirmed`] to keep
+/// the pass stopped and mark the operation's outcome unknown.
+pub(crate) async fn settle_svd_tunnel_add<Dump>(
     added: Result<(), rtnetlink::Error>,
     binding: ManagedSvdVxlanBinding,
     dump: impl FnOnce() -> Dump,
@@ -693,7 +697,10 @@ where
     match added {
         Ok(()) => Ok(()),
         Err(err) if is_errno(&err, ERRNO_EEXIST) => {
-            let entries = dump().await?;
+            let entries = dump().await.map_err(|err| match err {
+                DataplaneError::Unanswered(detail) => DataplaneError::Unconfirmed(detail),
+                other => other,
+            })?;
             if super::vlan_tunnel::entries_map_vlan_to_tunnel(
                 &entries,
                 binding.bridge_vlan,

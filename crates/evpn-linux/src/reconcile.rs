@@ -18873,6 +18873,197 @@ mod accepted_probe_tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn vlan_read_timeout_before_fdb_write_never_sets_pending_attempt_and_retries() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_links(port_test_bridge_links("br100", Vec::new()));
+        let vni100 = EvpnInstanceId::new(100).unwrap();
+        handle.set_probe(vni100, InstanceProbe::Ready);
+        let mut instances = EvpnInstanceTable::new();
+        instances
+            .insert(
+                EvpnInstance::new(
+                    vni100,
+                    rustbgpd_evpn::RouteDistinguisher::new([0, 0, 0, 1, 0, 0, 0, 100]),
+                    vec![rustbgpd_evpn::RouteTarget::TwoOctetAs {
+                        asn: 65000,
+                        value: 100,
+                    }],
+                    "10.0.0.1".parse().unwrap(),
+                    Some("br100".to_string()),
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let single_homed = |ip: &str| rustbgpd_evpn::RemoteMacEntry {
+            remote_vtep_ip: ip.parse().unwrap(),
+            mobility_sequence: None,
+            alias_vtep_ips: Vec::new(),
+            alias_group_key: None,
+            single_active_backup_vtep_ip: None,
+            source: rustbgpd_evpn::RemoteMacSource::EvpnRibBestPath,
+        };
+        let mac1 = MacAddress::new([0x02, 0, 0, 0, 0, 1]);
+        let mac2 = MacAddress::new([0x02, 0, 0, 0, 0, 2]);
+        let mut remote_table = RemoteMacTable::builder();
+        remote_table
+            .insert(vni100, mac1, single_homed("10.0.0.2"))
+            .unwrap();
+        remote_table
+            .insert(vni100, mac2, single_homed("10.0.0.2"))
+            .unwrap();
+        let mut intent = DataplaneIntent::empty();
+        intent.instances = Arc::new(instances);
+        intent.remote_macs = Arc::new(remote_table.build());
+        intent.managed_netdevs = Arc::new(ManagedNetdevTable::from_maps(
+            "leaf-1".to_string(),
+            BTreeMap::from([("br200".to_string(), false)]),
+            BTreeMap::new(),
+        ));
+
+        // Drive the real `run_port_vlan_dump` timeout that FDB pre-write guards
+        // (`read_guard_rows` / `confirm_fdb_vxlan_target`) propagate before any
+        // FDB write is sent.
+        let timeout_err = crate::linux::run_port_vlan_dump(
+            crate::linux::LOOKUP_TIMEOUT,
+            1,
+            6,
+            std::future::ready(Ok(())),
+            std::future::pending,
+        )
+        .await
+        .expect_err("silent port VLAN dump must time out");
+        let add_mac1 = DataplaneOp::AddRemoteFdb {
+            vni: vni100,
+            mac: mac1,
+            vlan: None,
+            dst: "10.0.0.2".parse().unwrap(),
+        };
+        match &timeout_err {
+            DataplaneError::Unanswered(msg) => {
+                handle.inject_failure_unanswered(Some(add_mac1), msg);
+            }
+            DataplaneError::Unconfirmed(_) => {
+                handle.inject_lost_reply(add_mac1, false);
+            }
+            other => panic!("unexpected VLAN timeout error: {other:?}"),
+        }
+
+        let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+        actor.reconcile_once_for_test().await;
+
+        assert!(
+            actor.state.pending_fdb_attempt.is_none(),
+            "VLAN read timeout before an FDB write must never record pending_fdb_attempt"
+        );
+        assert_eq!(
+            handle.apply_count(),
+            1,
+            "VLAN read timeout must stop the pass before mac2 or br200"
+        );
+        let snap = handle.kernel_snapshot();
+        assert!(
+            !snap.iter_fdb().any(|((_, m), _)| m == mac1 || m == mac2),
+            "nothing may be written to the kernel when pre-write VLAN read times out"
+        );
+        assert!(!snap.links.contains_key("br200"));
+
+        // Next pass after FDB retry backoff installs both MACs and br200.
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+        actor.reconcile_once_for_test().await;
+        assert!(actor.state.pending_fdb_attempt.is_none());
+        let snap = handle.kernel_snapshot();
+        assert!(snap.iter_fdb().any(|((_, m), _)| m == mac1));
+        assert!(snap.iter_fdb().any(|((_, m), _)| m == mac2));
+        assert!(snap.links.contains_key("br200"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test(start_paused = true)]
+    async fn post_write_svd_vlan_read_timeout_maps_to_unconfirmed_and_stops_pass() {
+        let mut eexist = netlink_packet_core::ErrorMessage::default();
+        eexist.code = std::num::NonZeroI32::new(-libc::EEXIST);
+        let binding = rustbgpd_evpn::ManagedSvdVxlanBinding {
+            bridge_vlan: 100,
+            vni: 10100,
+        };
+        let post_write_err = crate::linux::settle_svd_tunnel_add(
+            Err(rtnetlink::Error::NetlinkError(eexist)),
+            binding,
+            || {
+                crate::linux::run_port_vlan_dump(
+                    crate::linux::LOOKUP_TIMEOUT,
+                    1,
+                    11,
+                    std::future::ready(Ok(())),
+                    std::future::pending,
+                )
+            },
+        )
+        .await
+        .expect_err("timed-out post-write SVD VLAN check must fail");
+        assert!(
+            matches!(post_write_err, DataplaneError::Unconfirmed(_)),
+            "post-write SVD VLAN read timeout must report Unconfirmed: {post_write_err:?}"
+        );
+
+        // Feed that Unconfirmed outcome through `apply_plan` alongside a later
+        // managed-device write and an FDB write: both later writes are withheld,
+        // `pending_fdb_attempt` stays empty, and the next pass converges.
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        let svd_spec = rustbgpd_evpn::ManagedSvdVxlanNetdevSpec {
+            bridge: "br-svd".to_string(),
+            local_ip: Some("10.0.0.1".parse().unwrap()),
+            dstport: 4789,
+            bindings: vec![binding],
+        };
+        let create_svd = DataplaneOp::CreateManagedSvdVxlan {
+            name: "vxlan-svd".to_string(),
+            spec: svd_spec,
+            ownership_stamp: "rustbgpd:svd-vxlan:leaf-1:vxlan-svd".to_string(),
+        };
+        handle.inject_lost_reply(create_svd.clone(), false);
+        let (mut actor, _intent_tx) = port_test_actor(dp, DataplaneIntent::empty());
+        let plan = Plan {
+            ops: vec![
+                create_svd,
+                DataplaneOp::CreateManagedBridge {
+                    name: "br-after".to_string(),
+                    vlan_filtering: false,
+                    ownership_stamp: "rustbgpd:bridge:leaf-1:br-after".to_string(),
+                },
+                DataplaneOp::AddRemoteFdb {
+                    vni: EvpnInstanceId::new(100).unwrap(),
+                    mac: MacAddress::new([0x02, 0, 0, 0, 0, 9]),
+                    vlan: None,
+                    dst: "10.0.0.2".parse().unwrap(),
+                },
+            ],
+            ..Default::default()
+        };
+        let (applied, failed) = actor
+            .apply_plan(
+                &plan,
+                &RemoteMacTable::default(),
+                &KernelSnapshot::new(),
+                &SelfOnlyRows::new(),
+                &FdbKeySet::new(),
+            )
+            .await;
+        assert_eq!(applied.len(), 0);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(
+            handle.apply_count(),
+            1,
+            "Unconfirmed post-write SVD check must withhold later managed and FDB writes"
+        );
+        assert!(actor.state.pending_fdb_attempt.is_none());
+    }
+
     #[tokio::test(start_paused = true)]
     async fn managed_netdev_lost_reply_converges_on_next_complete_dump() {
         for applied in [true, false] {
