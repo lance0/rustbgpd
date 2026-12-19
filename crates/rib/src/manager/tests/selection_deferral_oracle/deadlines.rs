@@ -29,11 +29,18 @@ enum Timer {
     Rtc,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Arrival {
+    BeforeCapture,
+    BetweenDeadlines,
+    AfterCapture,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct Race {
     timer: Timer,
     gap: Duration,
-    late: bool,
+    arrival: Arrival,
     batches: usize,
 }
 
@@ -43,10 +50,23 @@ impl Race {
         for _ in 0..self.batches {
             h.queue_bulk();
         }
-        h.advance_and_poll(if self.late { past } else { first });
-        input(h);
-        if !self.late {
-            h.advance_and_poll(past);
+        // run_actor captures primary_backlog for every due timer before
+        // drain_before_expiry admits anything. Input behind the bulk but
+        // already queued at capture still precedes both expirations.
+        match self.arrival {
+            Arrival::BeforeCapture => {
+                input(h);
+                h.advance_and_poll(past);
+            }
+            Arrival::BetweenDeadlines => {
+                h.advance_and_poll(first);
+                input(h);
+                h.advance_and_poll(past);
+            }
+            Arrival::AfterCapture => {
+                h.advance_and_poll(past);
+                input(h);
+            }
         }
         h.settle();
     }
@@ -73,7 +93,7 @@ impl Race {
         });
         let updates: Vec<_> = std::iter::from_fn(|| witness.try_recv().ok()).collect();
         assert_eq!(trace_of(&updates, other), ["withdraw"]);
-        let expected: &[&str] = if self.late {
+        let expected: &[&str] = if self.arrival == Arrival::AfterCapture {
             &["withdraw", "announce"]
         } else {
             &["announce"]
@@ -112,7 +132,7 @@ impl Race {
         assert_eq!(followed_trace(&mut a), ["eor"]);
         // A plain refresh has its own trailing marker when the initial
         // marker already went out at the cap (FamilyReplayKind::PeerRefresh).
-        let expected: &[&str] = if self.late {
+        let expected: &[&str] = if self.arrival == Arrival::AfterCapture {
             &["eor", "announce", "eor"]
         } else {
             &["announce", "eor"]
@@ -145,7 +165,7 @@ impl Race {
             h.queue(eor(1, RTC));
         });
         assert_eq!(vpn_trace(&mut a), ["eor"]);
-        let expected = if self.late {
+        let expected = if self.arrival == Arrival::AfterCapture {
             ["eor", "announce"]
         } else {
             ["announce", "eor"]
@@ -181,7 +201,11 @@ proptest! {
     fn later_owner_obeys_capture(
         timer in prop_oneof![Just(Timer::Llgr), Just(Timer::Orf), Just(Timer::Rtc)],
         gap_ms in 1..5_000u64,
-        late in any::<bool>(),
+        arrival in prop_oneof![
+            Just(Arrival::BeforeCapture),
+            Just(Arrival::BetweenDeadlines),
+            Just(Arrival::AfterCapture),
+        ],
         batches in 1..=3usize,
     ) {
         let mut h = Harness::new(Config {
@@ -190,7 +214,7 @@ proptest! {
         });
         let rt = Rc::clone(&h.rt);
         let _clock = rt.enter();
-        let race = Race { timer, gap: Duration::from_millis(gap_ms), late, batches };
+        let race = Race { timer, gap: Duration::from_millis(gap_ms), arrival, batches };
         match race.timer {
             Timer::Llgr => race.llgr(&mut h),
             Timer::Orf => race.orf(&mut h),

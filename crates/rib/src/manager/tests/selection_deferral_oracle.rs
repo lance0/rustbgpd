@@ -60,6 +60,7 @@
 //! not run inside the random unicast hold: its receiver, lease-free routes
 //! and selection timer stay independent of these longer advances.
 //! Not modelled: IPv6, leases, export policy edits or a second hold.
+//! Inputs use bare updates, not the transport's metered `SessionRoutes` wrapper.
 //! The one waiter always releases by
 //! End-of-RIB, which retires the receipt, so no case reaches a receipt that
 //! outlives a release; a direct test covers that and the second hold
@@ -511,22 +512,42 @@ fn timer_race_strategy() -> impl Strategy<Value = Vec<Op>> {
         )
 }
 
-/// Keep setup and early races in their original proportions. A late race
-/// starts with staggered deadlines and no preceding actor poll.
+/// Draw the late race separately so it never replaces setup or an early
+/// race. Give the source a path whose expiry can be seen on the wire.
 fn pre_hold_strategy() -> impl Strategy<Value = Vec<Op>> {
-    proptest::collection::vec(
+    let setup = proptest::collection::vec(
         prop_oneof![
-            6 => setup_strategy().prop_map(|op| vec![op]),
-            2 => timer_race_strategy(),
-            1 => (1u8..=2, 1u8..=3).prop_map(|(restart, gap)| vec![
-                Op::RestartPeer { source: false, restart, stale: 0 },
-                Op::RestartPeer { source: true, restart: 1, stale: restart + gap },
-                Op::AdvancePastDeadlinesAndRefresh,
-            ]),
+            3 => setup_strategy().prop_map(|op| vec![op]),
+            1 => timer_race_strategy(),
         ],
         0..10,
-    )
-    .prop_map(|parts| parts.into_iter().flatten().collect())
+    );
+    let late = prop::option::of((1u8..=2, 1u8..=3, 0..PREFIXES, any::<bool>()));
+    (setup, late, any::<bool>()).prop_map(|(mut parts, late, first)| {
+        if let Some((restart, gap, prefix, blackhole)) = late {
+            let race = vec![
+                Op::Receive {
+                    prefix,
+                    path: 0,
+                    preference: 0,
+                    blackhole,
+                },
+                Op::RestartPeer {
+                    source: false,
+                    restart,
+                    stale: 0,
+                },
+                Op::RestartPeer {
+                    source: true,
+                    restart: 1,
+                    stale: restart + gap,
+                },
+                Op::AdvancePastDeadlinesAndRefresh,
+            ];
+            parts.insert(if first { 0 } else { parts.len() }, race);
+        }
+        parts.into_iter().flatten().collect()
+    })
 }
 
 fn hold_strategy() -> impl Strategy<Value = Op> {
@@ -678,6 +699,10 @@ struct Harness {
     source_gr: Option<SourceGr>,
     /// An I7 violation a settled segment found, reported by `observe`.
     timer_failure: Option<String>,
+    late_races: usize,
+    /// Keys that must leave before the fresh source can refill their prefix.
+    late_withdrawals: HashSet<(Prefix, u32)>,
+    late_announcements: HashSet<Prefix>,
 }
 
 type Checked = Result<(), TestCaseError>;
@@ -741,6 +766,9 @@ impl Harness {
             absent: None,
             source_gr: None,
             timer_failure: None,
+            late_races: 0,
+            late_withdrawals: HashSet::new(),
+            late_announcements: HashSet::new(),
         };
         if !config.late {
             harness.establish();
@@ -1375,7 +1403,40 @@ impl Harness {
         let (Some(absent), Some(gr)) = (&self.absent, &self.source_gr) else {
             return;
         };
-        let past = absent.deadline.max(gr.deadline) + Duration::from_millis(1);
+        // A preceding race may have kept one window open. Only a source
+        // strictly later than the absent peer exercises the capture bound.
+        if gr.deadline <= absent.deadline {
+            return;
+        }
+        self.late_races += 1;
+        let past = gr.deadline + Duration::from_millis(1);
+        // Backpressure can coalesce the sweep with the refresh. With a
+        // ready writer a stale-only prefix must disappear first. A local
+        // or already refreshed alternate can instead replace it in place.
+        if self.occupied.is_empty() && !self.manager.dirty_peers.contains(&peer_v4(OBSERVER)) {
+            for (&key, &id) in &self.wire {
+                let index = self.injections[id].prefix;
+                if self.stale.contains(&key)
+                    || self
+                        .local
+                        .range((index, 0)..(index + 1, 0))
+                        .next()
+                        .is_some()
+                    || !gr
+                        .stale
+                        .iter()
+                        .any(|path| self.received.get(path) == Some(&id))
+                    || self
+                        .received
+                        .range((index, 0)..(index + 1, 0))
+                        .any(|(path, _)| !gr.stale.contains(path))
+                {
+                    continue;
+                }
+                self.late_withdrawals.insert(key);
+                self.late_announcements.insert(key.0);
+            }
+        }
         self.queue_bulk();
         self.advance_and_poll(past);
         self.queue_refresh(Refresh::AfterCapture);
@@ -1721,6 +1782,7 @@ impl Harness {
                 }
             }
             for key in update.unicast_withdrawals() {
+                self.late_withdrawals.remove(key);
                 self.wire.remove(key);
                 self.stale.remove(key);
             }
@@ -1744,6 +1806,12 @@ impl Harness {
                 }
             }
         }
+        prop_assert!(
+            self.late_withdrawals.is_empty() && self.late_announcements.is_empty(),
+            "I7: late refresh missing withdrawals {:?} or announcements {:?}",
+            self.late_withdrawals,
+            self.late_announcements
+        );
         self.check_receipt()?;
         Ok(updates)
     }
@@ -1770,6 +1838,19 @@ impl Harness {
             .split_at(update.exempt_announce.min(update.announce.len()));
         for route in worst(lead).into_iter().chain(worst(rest)) {
             let injection = Self::identity(route);
+            if self.late_announcements.contains(&route.prefix)
+                && self.received.values().any(|&id| id == injection)
+            {
+                prop_assert!(
+                    !self
+                        .late_withdrawals
+                        .iter()
+                        .any(|key| key.0 == route.prefix),
+                    "I7: refreshed {} before withdrawing its expired paths",
+                    route.prefix
+                );
+                self.late_announcements.remove(&route.prefix);
+            }
             let resurrected = self.injections[injection].exempt && !self.injections[injection].live;
             prop_assert!(
                 !resurrected,
@@ -2489,6 +2570,15 @@ fn start_hold(harness: &mut Harness, setup: &[Op]) -> Checked {
 /// [`run`] plus the fixed case's drain-boundary assertions. The setup, hold,
 /// allowances, release and convergence are the same phase driver.
 fn run_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> Checked {
+    run_counted(config, setup, hold, require).map(|_| ())
+}
+
+fn run_counted(
+    config: Config,
+    setup: &[Op],
+    hold: &[Op],
+    require: Require,
+) -> Result<usize, TestCaseError> {
     let mut harness = Harness::new(config);
     let rt = Rc::clone(&harness.rt);
     let _clock = rt.enter();
@@ -2531,7 +2621,8 @@ fn run_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> 
         harness.check_hold(drained)?;
     }
     harness.release()?;
-    harness.check_converged()
+    harness.check_converged()?;
+    Ok(harness.late_races)
 }
 
 fn failure_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> Option<String> {
@@ -2637,9 +2728,16 @@ fn gr_hold_matches_a_fresh_session_model() {
         pre_hold_strategy(),
         proptest::collection::vec(hold_strategy(), 1..40),
     );
+    let late_races = std::cell::Cell::new(0);
     let Err(error) = runner.run(&strategy, |(config, setup, hold)| {
-        run(config, &setup, &hold)
+        let count = run_counted(config, &setup, &hold, Require::default())?;
+        late_races.set(late_races.get() + count);
+        Ok(())
     }) else {
+        eprintln!("staggered late GR races: {}", late_races.get());
+        if runner.config().cases >= 128 {
+            assert!(late_races.get() > 0, "never raced a later GR deadline");
+        }
         return;
     };
     let proptest::test_runner::TestError::Fail(reason, (config, setup, hold)) = error else {
@@ -4231,7 +4329,10 @@ fn late_refresh_reannounces_an_expired_blackhole() {
         harness.apply(op);
         harness.observe().unwrap();
     }
+    assert_eq!(harness.late_withdrawals, HashSet::from([(prefix(0), 0)]));
+    assert_eq!(harness.late_announcements, HashSet::from([prefix(0)]));
     harness.settle();
+    // observe requires the withdrawal before the fresh announcement.
     harness.observe().unwrap();
     assert_eq!(harness.wire.len(), 1);
     assert_eq!(
