@@ -894,6 +894,7 @@ fn residual_cohort_reload(size: usize, arm: ResidualArm) -> Work {
     const NEW: u32 = 0xFC00_0011;
     let (_tx, mut manager) = manager();
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
+    manager.paced_recompute_for_test = Some(Duration::ZERO);
     let mut receivers: Vec<_> = (0..size)
         .map(|index| {
             let peer = member(index);
@@ -1109,6 +1110,7 @@ fn paced_restore_runs_without_its_caller_and_skips_a_departed_member() {
     let all: Vec<PeerId> = (0..4).map(member).collect();
     let (_tx, mut manager) = manager();
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
+    manager.paced_recompute_for_test = Some(Duration::ZERO);
     let up = |peer: PeerId, tag: u32| {
         let (outbound_tx, receiver) = mpsc::channel(4096);
         let mut up = test_peer_up(peer, 1, outbound_tx);
@@ -1507,6 +1509,7 @@ fn restoring_an_untouched_ungrouped_member_costs_no_resync() {
     let arm = ResidualArm::Ungrouped;
     let (_tx, mut manager) = manager();
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
+    manager.paced_recompute_for_test = Some(Duration::ZERO);
     let register = |manager: &mut RibManager, index: usize, session_id: u64, tag: u32| {
         let (outbound_tx, receiver) = mpsc::channel(4096);
         let mut up = test_peer_up(member(index), session_id, outbound_tx);

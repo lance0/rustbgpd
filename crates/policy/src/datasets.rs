@@ -512,7 +512,7 @@ pub fn load_dataset_file_canonical(
 
 #[doc(hidden)]
 pub use crate::source_file::{
-    MAX_BACKUP_DIRECTORY_ENTRIES, SourceFileProtection, SourceFileTarget,
+    MAX_BACKUP_DIRECTORY_ENTRIES, SourceFileIdentity, SourceFileProtection, SourceFileTarget,
 };
 
 /// Refuse a file that changed during the read.
