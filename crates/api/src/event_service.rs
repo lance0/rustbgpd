@@ -75,6 +75,7 @@ pub struct EventService {
     dataplane_route_events: DataplaneRouteEventBroadcaster,
     bfd_events: BfdEventBroadcaster,
     watch_slots: WatchEventSlots,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
     metrics: BgpMetrics,
     /// Published managed-peer roster for scoped neighbor selectors.
     roster: Option<crate::import_roster::ImportRosterReader>,
@@ -170,9 +171,16 @@ impl EventService {
             dataplane_route_events,
             bfd_events,
             watch_slots,
+            shutdown: None,
             metrics,
             roster: None,
         }
+    }
+
+    #[must_use]
+    pub(crate) fn with_shutdown(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
     }
 
     /// Resolve scoped neighbor selectors against the managed-peer roster.
@@ -217,25 +225,19 @@ impl EventService {
         );
         rx
     }
-}
-
-#[tonic::async_trait]
-impl proto::event_service_server::EventService for EventService {
-    type WatchEventsStream =
-        Pin<Box<dyn Stream<Item = Result<proto::BgpEvent, Status>> + Send + 'static>>;
 
     #[expect(
         clippy::too_many_lines,
         reason = "WatchEvents assembles route, session, policy, and dataplane source streams with per-source filters and metrics"
     )]
-    async fn watch_events(
+    async fn subscribe(
         &self,
         request: Request<proto::WatchEventsRequest>,
-    ) -> Result<Response<Self::WatchEventsStream>, Status> {
+    ) -> Result<impl Stream<Item = Result<proto::BgpEvent, Status>> + use<>, Status> {
         let req = request.into_inner();
         let filter = parse_watch_events_filter(&req, self.roster.as_ref())?;
         // Reserve before subscribing to any source. Admission failure or
-        // cancellation drops the permit here; success moves it into the body.
+        // cancellation drops the permit here; success moves it into the stream.
         let permit = self
             .watch_slots
             .0
@@ -528,17 +530,60 @@ impl proto::event_service_server::EventService for EventService {
                 Box::pin(tokio_stream::empty())
             };
 
-        Ok(Response::new(Box::pin(
-            route_stream
-                .merge(session_stream)
-                .merge(policy_stream)
-                .merge(dataplane_stream)
-                .merge(evpn_stream)
-                .merge(bfd_stream)
-                .map(move |event| {
-                    let _permit = &permit;
-                    event
-                }),
+        Ok(route_stream
+            .merge(session_stream)
+            .merge(policy_stream)
+            .merge(dataplane_stream)
+            .merge(evpn_stream)
+            .merge(bfd_stream)
+            .map(move |event| {
+                let _permit = &permit;
+                event
+            }))
+    }
+}
+
+#[tonic::async_trait]
+impl proto::event_service_server::EventService for EventService {
+    type WatchEventsStream =
+        tokio_stream::wrappers::ReceiverStream<Result<proto::BgpEvent, Status>>;
+
+    async fn watch_events(
+        &self,
+        request: Request<proto::WatchEventsRequest>,
+    ) -> Result<Response<Self::WatchEventsStream>, Status> {
+        let shutdown = self.shutdown.clone();
+        let mut stopped = Box::pin(async move {
+            match shutdown {
+                Some(rx) => crate::server::await_shutdown(rx).await,
+                None => std::future::pending().await,
+            }
+        });
+        let mut events = tokio::select! {
+            biased;
+            () = &mut stopped => return Err(Status::unavailable("gRPC server shutting down")),
+            result = self.subscribe(request) => result?,
+        };
+
+        // Tonic's connection tasks outlive a failed listener. A stalled
+        // HTTP/2 client can also stop polling the body, so the subscriptions
+        // and slot must have an owner that can observe shutdown independently.
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                () = stopped => {}
+                () = tx.closed() => {}
+                () = async {
+                    while let Ok(slot) = tx.reserve().await {
+                        let Some(event) = events.next().await else { break };
+                        slot.send(event);
+                    }
+                } => {}
+            }
+        });
+        Ok(Response::new(tokio_stream::wrappers::ReceiverStream::new(
+            rx,
         )))
     }
 
@@ -784,8 +829,43 @@ mod tests {
         };
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         drop(streams.pop());
+        drop(
+            within_test_deadline(listener.watch_slots.0.acquire())
+                .await
+                .unwrap(),
+        );
         streams.push(listener.watch_events(route()).await.unwrap());
         assert_eq!(events.receiver_count(), 64);
+    }
+
+    #[tokio::test]
+    async fn shutdown_reclaims_unpolled_watch_and_pending_admission() {
+        let (rib_tx, events) = spawn_fake_rib();
+        let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(1);
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let service = EventService::new(rib_tx, peer_tx).with_shutdown(shutdown);
+        let mut idle = service
+            .watch_events(Request::new(watch_event_request(
+                WatchEventAdmission::Route,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        let pending = service.watch_events(Request::new(proto::WatchEventsRequest::default()));
+        tokio::pin!(pending);
+        let _held = tokio::select! {
+            command = peer_rx.recv() => command.unwrap(),
+            _ = &mut pending => panic!("session admission was not held"),
+        };
+        assert_eq!(events.receiver_count(), 2);
+        stop.send(true).unwrap();
+        let status = within_test_deadline(pending).await.unwrap_err();
+        assert_eq!(status.code(), tonic::Code::Unavailable);
+        let _all = within_test_deadline(service.watch_slots.0.acquire_many(64))
+            .await
+            .unwrap();
+        assert_eq!(events.receiver_count(), 0);
+        assert!(idle.next().await.is_none());
     }
 
     #[tokio::test]

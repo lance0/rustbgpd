@@ -1809,6 +1809,93 @@ fn latest_bound_grpc_port(daemon: &Daemon) -> u16 {
         .expect("a logged gRPC TCP bound_addr")
 }
 
+/// Keep the clients alive through a real listener failure. Restart must
+/// reclaim every watch, not strand permits in tonic's connection tasks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpc_listener_restart_reclaims_watches_across_tcp_and_uds() {
+    use proto::event_service_client::EventServiceClient;
+
+    let temp = private_tempdir();
+    let config = write_config_with_metrics(temp.path(), DAEMON_CHOOSES, DAEMON_CHOOSES, Some(0));
+    let mut daemon = spawn_daemon_with_env(
+        temp.path(),
+        &config,
+        Some(("RUSTBGPD_TEST_GRPC_TCP_LISTENER_UNUSABLE_AFTER", "2")),
+    );
+    let port = wait_for_bound_grpc_port(&mut daemon);
+    let metrics = wait_for_logged_port_with_message(&mut daemon, "metrics server listening");
+    let connect = |addr| async move {
+        let channel = Endpoint::from_shared(addr)
+            .unwrap()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(10))
+            .connect()
+            .await
+            .unwrap();
+        EventServiceClient::new(channel)
+    };
+    let route = || proto::WatchEventsRequest {
+        categories: vec![proto::EventCategory::Route as i32],
+        ..Default::default()
+    };
+    let mut uds = connect(wait_for_owner_socket(&mut daemon, temp.path())).await;
+    let mut tcp = connect(format!("http://127.0.0.1:{port}")).await;
+    let mut old = Vec::new();
+    for _ in 0..32 {
+        old.push(uds.watch_events(route()).await.unwrap().into_inner());
+        old.push(
+            tcp.watch_events(observer_request(route()))
+                .await
+                .unwrap()
+                .into_inner(),
+        );
+    }
+    assert_eq!(
+        uds.watch_events(route()).await.unwrap_err().code(),
+        Code::ResourceExhausted
+    );
+    // Wait for the TCP cancellation to reach the daemon before replacing
+    // the watch through the other listener.
+    drop(old.pop());
+    wait_for_metric_row(
+        &mut daemon,
+        metrics,
+        "bgp_event_stream_subscribers{service=\"watch_events\",source=\"route\"} 63\n",
+    );
+    old.push(uds.watch_events(route()).await.unwrap().into_inner());
+    assert_eq!(
+        tcp.watch_events(observer_request(route()))
+            .await
+            .unwrap_err()
+            .code(),
+        Code::ResourceExhausted
+    );
+
+    let _trigger = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    wait_for_metric_row(
+        &mut daemon,
+        metrics,
+        "bgp_management_server_crashes_total{server=\"grpc\"} 1\n",
+    );
+    let mut restarted = connect(wait_for_owner_socket(&mut daemon, temp.path())).await;
+    let mut fresh = Vec::new();
+    for _ in 0..64 {
+        fresh.push(
+            restarted
+                .watch_events(route())
+                .await
+                .expect("restart must free all slots"),
+        );
+    }
+    tokio::time::timeout(Duration::from_secs(5), async {
+        for mut stream in old {
+            assert!(stream.message().await.unwrap().is_none());
+        }
+    })
+    .await
+    .expect("old watches must end even when their clients stay connected");
+}
+
 /// A gRPC listener whose socket becomes unusable ends the gRPC server, and
 /// the daemon restarts that server in place instead of shutting down. An open
 /// watch stream holds the failed listener for its whole 1 s drain grace. The

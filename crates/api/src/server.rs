@@ -2177,6 +2177,7 @@ async fn run_tcp_listener(
             watch_slots,
             metrics.clone(),
         )
+        .with_shutdown(shutdown_rx.clone())
         .with_peer_roster(import_roster.clone())
         .with_operator_queries(peer_mgr_operator_tx.clone()),
         interceptor.clone(),
@@ -2470,6 +2471,7 @@ async fn run_uds_listener(
             watch_slots,
             metrics.clone(),
         )
+        .with_shutdown(shutdown_rx.clone())
         .with_peer_roster(import_roster.clone())
         .with_operator_queries(peer_mgr_operator_tx.clone()),
         interceptor.clone(),
@@ -3052,12 +3054,12 @@ fn accept_end_drain_expired(listener: &str) -> String {
     )
 }
 
-/// Leave room for ordinary RPCs on a connection carrying all 64 watches.
+/// Shared by all RPCs on the connection; no reserved unary capacity.
 pub(crate) fn grpc_server() -> Server {
     Server::builder().max_concurrent_streams(128)
 }
 
-async fn await_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
+pub(crate) async fn await_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
     if *shutdown_rx.borrow() {
         return;
     }

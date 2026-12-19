@@ -3719,8 +3719,14 @@ The daemon admits up to 64 concurrent `WatchEvents` calls across all listeners.
 A call counts once, regardless of the number of sources, from admission until
 it fails, ends or is canceled. At capacity, new calls return `RESOURCE_EXHAUSTED`.
 Close unused streams and back off before reconnecting. One client can use all
-64 slots. Each HTTP/2 connection also allows at most 128 concurrent RPCs across
-all services.
+64 slots. A server restart ends existing watches. Reconnect and check retained
+history for missed events where available.
+
+Each HTTP/2 connection allows up to 128 concurrent RPCs across all services.
+For example, 64 watches and 64 gNMI `POLL` subscriptions leave no room for
+ordinary calls. A new call can wait for a free stream or hit its deadline
+before reaching the handler, without receiving `RESOURCE_EXHAUSTED`. Use a
+separate connection for ordinary calls if you keep many streams open.
 
 Slow live-stream consumers do not block the daemon. If a `WatchEvents`
 subscriber falls behind the bounded broadcast channel, missed events are
