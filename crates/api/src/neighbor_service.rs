@@ -1376,6 +1376,7 @@ fn peer_info_to_proto(info: &PeerInfo) -> proto::NeighborState {
             }
             .into(),
             interpret_rfc1997: info.interpret_rfc1997,
+            accept_origin_validation_state: Some(info.accept_origin_validation_state),
             rs_control_communities: info.rs_control_communities,
             orr_vantage: info.orr_vantage.map(|vantage| vantage.to_string()),
         }),
@@ -6162,12 +6163,14 @@ mod tests {
         );
         assert_ne!(posture.next_hop_ownership, 0);
         assert!(!posture.interpret_rfc1997);
+        assert_eq!(posture.accept_origin_validation_state, Some(false));
         assert!(!posture.rs_control_communities);
         assert!(posture.orr_vantage.is_none());
 
         let mut enabled = peer_info("10.0.0.2".parse().unwrap());
         enabled.next_hop_ownership_strict_peer = true;
         enabled.interpret_rfc1997 = true;
+        enabled.accept_origin_validation_state = true;
         enabled.rs_control_communities = true;
         enabled.orr_vantage = Some("192.0.2.7".parse().unwrap());
         let posture = peer_info_to_proto(&enabled)
@@ -6178,6 +6181,7 @@ mod tests {
             proto::NextHopOwnershipMode::StrictPeer
         );
         assert!(posture.interpret_rfc1997);
+        assert_eq!(posture.accept_origin_validation_state, Some(true));
         assert!(posture.rs_control_communities);
         assert_eq!(posture.orr_vantage.as_deref(), Some("192.0.2.7"));
     }

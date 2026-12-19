@@ -11,6 +11,26 @@ resolved.
 
 ## Open issues
 
+- **Some slow-peer isolation moves hold the RIB for a whole table.** With
+  `slow_peer_isolation = true` and at least 10,000 routes in the Loc-RIB,
+  a caught-up eBGP unicast peer in a single-best group with no locally
+  originated routes or export-policy denials leaves and rejoins its group
+  in pages, and other peers' updates run between pages. Other moves, such
+  as an iBGP peer's, and moves that fall back resync the peer's whole
+  table in one RIB turn each way. Updates to other peers wait for that
+  turn. At that table size,
+  `bgp_rib_paced_fallback_total{job="grouped_resync"}` counts these moves
+  with their cause. Leave isolation off (the default) to keep slow-peer
+  detection without these moves. See
+  [Slow peers](operations.md#slow-peers-detection-and-isolation).
+
+- **A restarted dynamic neighbor can retain routes from more than one
+  session.** If an import change requires separating those routes outside
+  unicast, rustbgpd can report an unconfirmed withdrawal rather than remove
+  a newer session's routes. Check the affected routes after replay or
+  retention expiry. See
+  [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart).
+
 - **Reloads can produce transient readiness failures.** `/readyz` and
   `GetHealth` share one 200 ms core-actor deadline, and either can fail during
   a policy reload; observed `/readyz` HTTP latency can also exceed that
@@ -297,12 +317,12 @@ resolved.
   Queued updates are discarded when a session ends, so the RIB cannot
   tell whether the helper holds the stale RTBH at that key or an ordinary
   route that was never replaced; withdrawing it could remove a route the
-  helper rightly keeps. The candidate counts even when this peer's export
-  policy denies it. The same uncertainty applies when a route-server control
-  community suppresses a previously advertised RTBH toward a reconnecting
-  client. A permitted ordinary route replaces the stale blackhole when the
-  helper processes it at the same key. If no replacement reaches that key,
-  the helper clears the stale blackhole when it processes the family's
+  helper rightly keeps. A candidate still counts if export policy or a
+  route-server control community suppresses it for this client. Once the
+  last candidate disappears, a shared table entry withheld from this client
+  does not prevent withdrawal. A permitted ordinary route replaces the stale
+  blackhole when the helper processes it at the same key. If no replacement
+  reaches that key, the helper clears the stale blackhole at the family's
   End-of-RIB and keeps the routes refreshed during replay.
   Selection release distributes routes while the grace window still holds
   End-of-RIB, so an exportable replacement normally reaches the helper at
@@ -610,8 +630,15 @@ resolved.
   update; the RTBH route arrives late, never wrong. `rbgp doctor` names the
   case on the peer's `outbound_resync` check. Any new RTBH route can also wait
   for such a peer, without that note, after the RIB sends it a change the RIB
-  cannot count. See [update-group recovery
-  fallback](operations.md#update-group-recovery-fallback).
+  cannot count.
+
+  A withdrawal can also wait if you change export policy during the hold
+  and the client's sent-route record cannot grow. The RIB keeps the record
+  to withdraw routes the new policy denies. A new RTBH host route or a
+  withdrawal batched with an announcement that needs more space can wait
+  through the remaining selection window and the sweep of old routes.
+  A standalone withdrawal needs no extra space. See
+  [update-group recovery fallback](operations.md#update-group-recovery-fallback).
 
 - **Required-family enforcement is local.** `required_families` lets rustbgpd
   require selected AFI/SAFIs from a peer's OPEN, but BGP has no symmetric
@@ -799,8 +826,8 @@ resolved.
 - **Injected routes support multiple paths via path_id.** `InjectionService`
   supports multiple injected routes per prefix using explicit `path_id`.
   Path ID 0 is the default path.
-- **EVPN runtime mutation is alpha-complete with one by-design
-  exception.** SIGHUP and the gRPC `EvpnService.ApplyEvpnRuntime` path
+- **Some EVPN changes require a restart.** SIGHUP and the gRPC
+  `EvpnService.ApplyEvpnRuntime` path
   both use the ADR-0063 coordinator for supported live shapes:
   L2VNI / IP-VRF / Ethernet-Segment add/delete/redefine (including the
   first segment on a daemon started without one), additive
@@ -815,8 +842,10 @@ resolved.
   and increment `evpn_runtime_decomposed_fail_stops_total`; fully compensated
   steps preserve the prior committed model. SIGHUP fences a partial sequence
   even when the failing step was compensated.
-  L3VNI/device/table IP-VRF identity changes remain outside the hot-apply
-  boundary by design (restart-required — kernel VRF lifecycle).
+  Restart to change an IP-VRF's L3VNI, device or table, or to add, remove
+  or remap a VLAN-to-VNI binding on a startup-managed SVD. For a binding
+  change, SIGHUP keeps the whole committed EVPN model and reports the
+  affected mappings. `ApplyEvpnRuntime` refuses even a validation-only request.
 - **`esi = "auto-lacp"` readiness is polled.**
   The bond's LACP partner is read every two seconds, so a partner change
   takes up to that long to re-originate the segment. `rbgp evpn es list`
@@ -917,9 +946,10 @@ resolved.
   `gr_restart_time`) if that matters. See
   [operations](operations.md#graceful-restart) and the
   [ADR-0040 update](../adr/0040-gr-restarting-speaker.md#update-2026-12-07).
-- **Route Refresh is unconditional.** The ROUTE-REFRESH capability
-  (code 2) is always advertised. Inbound route refresh requests check
-  peer capability, but there is no config option to disable the feature.
+- **Route Refresh cannot be disabled.** rustbgpd always advertises
+  capability 2. A peer can request a refresh for a negotiated family even
+  if it did not advertise that capability. To request a refresh from the
+  peer, rustbgpd requires the peer to have advertised it.
 - **RTR over TLS or SSH is not supported.** RPKI cache (RTR) sessions are
   authenticated at the TCP layer only: per-cache `md5_password` (RFC 2385)
   or `tcp_ao` (RFC 5925) installed before connect. TCP-AO on RTR sockets is

@@ -1852,7 +1852,9 @@ server are discarded. Routes are re-validated against the remaining VRP table.
 A cache that sends more records than `max_records_per_cache` allows, or
 that would take all caches past `max_records_total`, is refused the same way:
 its last accepted data stays, and it reconnects to ask for a full table. See
-[record limits](configuration.md#record-limits).
+[record limits](configuration.md#record-limits); each refusal increments
+`bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` and `rbgp doctor`
+flags the cache with the limit name.
 
 When all caches are down, the VRP table is empty and all routes have
 validation state `NotFound`. If your policy denies `NotFound` routes, this
@@ -2003,6 +2005,9 @@ Look for:
 
 The session's routes are withdrawn, not held under Graceful Restart, and the
 session reconnects on its normal retry timer once the link is back. A
+configuration change in progress does not hold the check until it ends: the
+peer manager continues serving link-state changes while it waits on the RIB
+or a session. A
 confirmed interface-down that follows an earlier transport loss also purges
 the routes that loss left under Graceful Restart, through the neighbor's
 session. An idle `[[dynamic_neighbors]]` member has no session left to do
@@ -2495,7 +2500,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `clean_transition` | A clean policy transition occupied or took over the requested slot |
 | `owed_row_cap` | The receiver fell behind the owed-row list cap during the job and was evicted to a whole-table resync; `bgp_rib_outbound_owing_fallback_total` counts the same eviction |
 | `inventory_missing`, `inventory_incomplete` | A dense scan started because a prepared inventory was absent, unfinished or no longer covered the cohort |
-| `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. The smaller denial table must fit in 16,384 hash buckets (up to 14,336 unchanged unicast denials) or 16,384 ordered entries. Two oversized hash tables can force authoritative apply even after most denials are removed. Empty tables always pass the size check. |
+| `inventory_rejected` | The comparison of the old and new tables, during preparation or at commit, failed a check on group state, route identity, a next-hop-only change, the groups' export denials or a member's denial history. The smaller denial table must fit in 16,384 hash buckets (up to 14,336 unchanged unicast denials) or 16,384 ordered entries. Each scanned prefix must have exactly one denied path. Two oversized hash tables can force authoritative apply even after most denials are removed. Empty tables always pass the size check. |
 | `rs_control_changed` | A changed route's RFC 7947 control communities differ between the current and destination groups' copies of its source route, so a member's suppression or prepend could change. Both groups normally hold the same source route, so this cause marks a defensive check. Routes whose control communities are unchanged go through the clean transition under shared rules |
 | `rs_control_member` | `authoritative_cohort` only: a route-server member held by selection deferral, or holding an exact-export refusal, could not take the shared move's RFC 7947 rule rows and took a whole-table resync alone. It counts once per member, not once per batch |
 | `dirty_proof_retired` | Dirty-row reconciliation discarded a completed export proof. More than 1,024 rows needed probing or the changed-row probe failed. Withdrawals alone require no new encoded lengths. |
@@ -3247,6 +3252,7 @@ without a `reason` label encode the mechanism in the metric name.
 | Metric | What it tells you |
 |--------|-------------------|
 | `bgp_otc_routes_blocked_total{peer,reason}` | RFC 9234 Only-to-Customer route-leak blocks (ADR-0071). `reason` is `ingress_from_customer_rsclient` (OTC-tagged route arrived while we act as Provider / Route Server), `ingress_peer_mismatch` (lateral Peer session, OTC value is not the peer's ASN), `malformed_length` (OTC attribute undecodable; announcements dropped treat-as-withdraw style per RFC 7606), or `egress_to_upstream_via_otc` (post-policy route rejected before grouped/private Adj-RIB-Out commit toward a Provider / Peer / Route Server). Ingress remains per rejected UPDATE decision; egress increments once per transition of a peer/route identity into the blocked disposition, and permit, withdrawal, or session reset re-arms it. Export explain remains current decision truth; transport retains a defense-only check. |
+| `bgp_next_hop_ownership_blocked_total{peer,reason}` | Strict-peer next-hop ownership unicast announcements rejected before import policy (ADR-0107). `reason` is `foreign_next_hop`, `unverified_link_local_companion`, or `unscoped_link_local`. Counts every rejected route identity, not only logged WARNs; the WARN schedule stays 1, 2, 4, 8, ... per reason per connection and reconnect re-arms it. Configured-peer deletion reaps the peer's series. |
 | `bgp_role_mismatch_total{peer,local_role,remote_role}` | OPENs refused with RFC 9234 Role Mismatch (NOTIFICATION 2/11). `local_role` is the configured Role, or `none`. `remote_role` is the first assigned Role in the OPEN (`provider`, `route_server`, `route_server_client`, `customer`, `peer`); `unrecognized` when the OPEN carries Role capabilities with only unassigned values (5-255) or a length other than 1, with the raw value in the warning log's `remote_role_raw` field; `none` when the OPEN carries no Role capability (a `strict_role` rejection). See [RFC notes](rfc-notes.md#rfc-9234--roles-and-only-to-customer). |
 | `bgp_as_path_loop_detected_total{peer}` | Announced NLRI rejected because our own ASN appears in the received `AS_PATH` (RFC 4271 §9.1.2), counted across every address family, including EVPN and FlowSpec. No `reason` label — the mechanism is the metric name; withdrawals in the same UPDATE are still processed |
 | `bgp_rr_loop_detected_total{peer}` | UPDATEs rejected by route-reflection loop detection (RFC 4456 §8). No `reason` label; the debug log line emitted with each increment carries `reason=originator_id` (received `ORIGINATOR_ID` equals our router-id) or `reason=cluster_list` (our cluster-id already in `CLUSTER_LIST`) |
@@ -3269,11 +3275,12 @@ non-negotiated `MP_REACH_NLRI` families, IPv4 body NLRI from scoped link-local
 peers, strict-peer next-hop rejection (one count per `reason`), and policy OTC
 rejection. Each class logs at counts 1, 2, 4, 8, ... and includes its count as
 `warning_updates`. Reconnect re-arms every class. Suppressing a warning does
-not change route handling. `bgp_messages_received_total{type="update"}` and
-`bgp_otc_routes_blocked_total` still count every event. Strict-peer next-hop
-rejection, non-negotiated `MP_REACH_NLRI` and scoped-peer body NLRI have no
-counter: `warning_updates` shows them only to power-of-two resolution, and
-`rbgp rib received <peer> --rejected` lists retained next-hop rejections.
+not change route handling. `bgp_messages_received_total{type="update"}`,
+`bgp_otc_routes_blocked_total` and
+`bgp_next_hop_ownership_blocked_total` still count every event. Non-negotiated
+`MP_REACH_NLRI` and scoped-peer body NLRI still have no counter:
+`warning_updates` shows them only to power-of-two resolution. `rbgp rib
+received <peer> --rejected` lists retained next-hop rejections.
 
 Ignored ROUTE-REFRESH messages use the same schedule, with an independent
 per-connection count for each "ignoring …" class: an unknown AFI/SAFI, an unnegotiated family, BoRR or EoRR
@@ -3496,7 +3503,9 @@ What to do when it fires:
    changes until the switch, so the group gauge can trail the slow flag.
    Tables with local routes use the ordinary resync to preserve withdrawals
    across a restart. A missed send, a changed group or too many changes to
-   reconcile can also require a full resync in one turn.
+   reconcile can also require a full resync in one turn. Updates to other
+   peers wait for that turn, so on a large table each such move delays them.
+   Leave isolation off to keep detection without these moves.
 4. A peer that stops draining *entirely* is handled by the existing
    guards, not this feature: the RFC 9687 send-hold timer tears down a
    wedged socket with local error `8/0`, without a NOTIFICATION. Large
@@ -4036,6 +4045,7 @@ batches run between messages.
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Per-cache retained End-of-Data readiness: `0` at startup and after flush/expiry; `1` after validated End of Data, including an empty table, and through reconnect/resync |
 | `bgp_rpki_cache_connected{cache}` | Per-cache RTR session state: `1` while a session to that configured cache is established, `0` at startup and whenever it is down, whether or not a contribution is still retained (compare `bgp_rpki_cache_end_of_data_ready`) |
 | `bgp_rpki_rtr_client_restarts_total{cache}` | Times that cache's RTR client panicked and restarted its session. `0` from startup for each configured cache. Each restart is an ordinary session loss: retained data stays in use until the effective expire and the client reconnects after `retry_interval` with a Reset Query |
+| `bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` | Times that cache's RTR session was refused for exceeding `max_records_per_cache` (`limit="per_cache"`) or `max_records_total` (`limit="total"`). The last accepted data stays until replaced or expired; `0` from startup for each configured cache and limit. `rbgp doctor` warns per cache and names the limit |
 | `bgp_rpki_task_restarts_total{task}` | Panics the VRP manager (`vrp_manager`) or a validation-table forwarder (`vrp_forwarder`, `aspa_forwarder`) recovered from in place. All three series are `0` from startup. BGP sessions are not affected and the validation tables in use are kept; see [RPKI subsystem task exits unexpectedly](#rpki-subsystem-task-exits-unexpectedly). `RpkiTaskRestarted` fires on any increase |
 | `bgp_rpki_cache_resync_pending{cache}` | `1` while the VRP manager waits for a full table from that cache after losing one of its updates to a recovered panic, `0` otherwise and from startup. While `1`, until its expire, validation uses the cache's last applied VRPs and ASPAs, unrefreshed (`bgp_rpki_cache_end_of_data_age_seconds{cache}` is their age); after it the cache contributes nothing and the gauge stays `1` until the full table is applied. `RpkiCacheResyncPending` fires after 15 minutes |
 | `bgp_rpki_cache_end_of_data_age_seconds{cache}` | Seconds since the cache's last accepted End of Data, computed at scrape time from a monotonic clock (the age `rbgp rpki caches` shows). Absent until the first End of Data and after a flush or expiry; advances through an ordinary disconnect. `bgp_rpki_cache_effective_expire_seconds` minus this value is the time left before the retained contribution expires |
@@ -4666,8 +4676,12 @@ per `log_format`, so no log file is collected by default — the manifest
 records that instead. If stdout is redirected to a file, pass it explicitly:
 
 ```bash
-rbgp doctor --log-file /var/log/rustbgpd.jsonl   # tails the last 1000 lines
+rbgp doctor --log-file /var/log/rustbgpd.jsonl
 ```
+
+`rbgp doctor` collects up to 1,000 lines from the last 4 MiB of the file.
+If the byte limit cuts the tail short, the manifest's `logs` section
+reports how many lines fit.
 
 Crash reports: a daemon panic writes a small TOML report (panic message,
 source location, thread, version — never environment variables or argv)
@@ -4711,8 +4725,9 @@ reports the neighbor's lifetime flap, UPDATE, NOTIFICATION, OTC and policy
 counters. Its total message counts read 0 until a session answers again.
 
 Neighbor detail includes an Effective Posture block for the resolved running
-NEXT_HOP ownership, RFC 1997 interpretation, route-server control-community
-handling, and ORR vantage. This is the quickest inheritance audit for both
+NEXT_HOP ownership, RFC 1997 interpretation, RFC 8097 Origin Validation State
+acceptance, route-server control-community handling, and ORR vantage. This is
+the quickest inheritance audit for both
 static and accepted dynamic peers. During a rolling CLI upgrade,
 `unknown (not exposed by daemon)` means the server predates this nested state;
 it must not be interpreted as an explicitly disabled posture. JSON preserves

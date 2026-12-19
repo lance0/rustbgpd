@@ -291,12 +291,13 @@ if dualstack:
 # mode deliberately keeps the import body equal so its selected changed-member
 # cohort is genuinely export-only.
 #
-# Marker communities MUST NOT be administered by GLOBAL_ASN (or 0): the
-# config's route-server-client neighbors default rs_control_communities on,
-# and standard communities under the RS ASN are RFC 7947 §2.3.2 control
-# forms — scrubbed from the wire toward enabled members, which would blind
-# the harness to its own generation evidence. 65400 may be a stub ASN; it is
-# neither GLOBAL_ASN nor zero, which is the control-community distinction.
+# Marker communities MUST NOT be RFC 7947 §2.3.2 control forms: the config's
+# route-server-client neighbors default rs_control_communities on, and
+# standard communities under administrator 0 or a 16-bit RS ASN, plus large
+# communities under the four-octet GLOBAL_ASN, are scrubbed from the wire
+# toward enabled members. 65400 may be a stub ASN; it is neither 0 nor
+# GLOBAL_ASN (a four-octet ASN cannot administer a standard community), so the
+# harness markers pass through.
 GENERATIONS = [
     ("gen-a.rpol", "192.0.2.0/24", "65400:1000"),
     (

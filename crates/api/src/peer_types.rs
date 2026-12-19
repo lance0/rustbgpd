@@ -428,7 +428,7 @@ pub enum OwnedDampeningControlOutcome {
 pub struct HonorKnobPartial {
     /// EBGP peers the fan-out targeted.
     pub targeted: usize,
-    /// Each peer whose effective chains were not updated, with the reason.
+    /// Each failed install or withdrawal, with the reason.
     pub failed: Vec<(PeerKey, String)>,
 }
 
@@ -1762,6 +1762,11 @@ pub enum OwnedCatalogMutation {
         name: String,
         definition: Box<NamedPolicyDefinition>,
     },
+    /// Apply several named-policy additions/changes as one resolved snapshot.
+    SetPolicies {
+        /// Full replacement definitions in application order.
+        definitions: Vec<(String, NamedPolicyDefinition)>,
+    },
     DeletePolicy {
         name: String,
     },
@@ -2457,6 +2462,9 @@ pub struct PeerManagerNeighborConfig {
     /// RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` egress enforcement
     /// (resolved; config default `!route_server_client`).
     pub interpret_rfc1997: bool,
+    /// RFC 8097 origin-validation-state extended-community opt-out for
+    /// ordinary eBGP sessions (resolved; config default `false`).
+    pub accept_origin_validation_state: bool,
     /// RFC 7947 §2.3.2 route-server control communities: per-target
     /// announce/prepend steering plus outbound scrub (resolved; config
     /// default `route_server_client`).
@@ -2962,6 +2970,8 @@ pub struct PeerInfo {
     pub next_hop_ownership_strict_peer: bool,
     /// Effective RFC 1997 `NO_EXPORT` / `NO_EXPORT_SUBCONFED` interpretation.
     pub interpret_rfc1997: bool,
+    /// Effective RFC 8097 origin-validation-state extended-community opt-out.
+    pub accept_origin_validation_state: bool,
     /// Effective RFC 7947 / RFC 8195 route-server control-community handling.
     pub rs_control_communities: bool,
     /// Effective RFC 9107 ORR vantage inherited by this running peer.

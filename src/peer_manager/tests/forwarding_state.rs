@@ -139,7 +139,7 @@ async fn forwarding_state_transaction_stage_commit_rollback_and_reload_publicati
         })
         .await
         .unwrap();
-    done.await.unwrap();
+    done.await.unwrap().unwrap();
     assert_eq!(
         roles.kernel_families(),
         vec![(Afi::Ipv4, Safi::Unicast), (Afi::Ipv6, Safi::Unicast)]

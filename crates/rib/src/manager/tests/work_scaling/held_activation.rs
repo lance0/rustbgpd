@@ -1,10 +1,6 @@
-//! The selection-hold activation hook settles every held receiver in one
-//! turn. When a daemon-limit refusal leaves each clean grouped member
-//! unproven, the hook walks the member's advertised view to count host
-//! keys. That walk is per refused member over the whole group table
-//! (split-horizon skips included), so it costs refused members x group
-//! rows. This contract records that product and caps it at one full pass
-//! per refused member; it does not require the walk to happen.
+//! A selection hold settles every receiver in one turn. Refusing the
+//! admission proof must not multiply a shared host recount by the number
+//! of receivers, even when split horizon gives them different receipts.
 
 use super::*;
 
@@ -64,22 +60,34 @@ fn connect_waiter(manager: &mut RibManager) -> mpsc::Receiver<OutboundRouteUpdat
 
 /// Run one daemon-limit hold activation and return `(visits, table_rows)`.
 ///
-/// Every fixture route is a `/32`, so a member's exact host receipt follows
-/// from the topology: it advertises the whole group table except the
-/// `own_hosts` rows it sources itself. That receipt is asserted for every
-/// member here; the returned visit count is the `grouped_advertised_input`
-/// work the activation spent.
+/// Only the first eight members source hosts, so both fleet sizes have
+/// the same table and larger fleets include non-sourcing receivers too.
 fn hold_activation(refused_members: usize, rows: usize, own_hosts: usize) -> (usize, usize) {
     let mut manager = deferred_manager();
     let mut receivers = members(&mut manager, refused_members, false, None);
     manager.handle_update(routes_from(external(), 0, 1, rows));
-    for index in 0..refused_members {
-        if own_hosts > 0 {
+    if own_hosts > 0 {
+        for index in 0..SMALL {
             manager.handle_update(routes_from(member(index), 1, 100 + index, own_hosts));
         }
+        manager.handle_update(test_routes_received(
+            external(),
+            vec![make_route(
+                Ipv4Prefix::new(Ipv4Addr::new(10, 42, 0, 0), 16),
+                Ipv4Addr::new(198, 51, 100, 1),
+            )],
+        ));
     }
     drain_route_chunks(&mut manager);
-    let _ = drain(&mut receivers);
+    let hosts = rows + SMALL * own_hosts;
+    let aggregates = usize::from(own_hosts > 0);
+    let sent_hosts = |index| hosts - if index < SMALL { own_hosts } else { 0 };
+    for (index, rx) in receivers.iter_mut().enumerate() {
+        assert_eq!(
+            drain(std::slice::from_mut(rx)),
+            (sent_hosts(index) + aggregates, 0)
+        );
+    }
     assert!(
         !manager.selection_deferred(FAMILY),
         "the gate is dormant until its waiter registers"
@@ -93,11 +101,7 @@ fn hold_activation(refused_members: usize, rows: usize, own_hosts: usize) -> (us
         "the fixture stages one group"
     );
     let table_rows = manager.group_ribs[&group].table.len();
-    assert_eq!(
-        table_rows,
-        rows + own_hosts * refused_members,
-        "every fixture row is a /32 in one table"
-    );
+    assert_eq!(table_rows, hosts + aggregates);
 
     manager.pending_group_admitted.set_test_daemon_limit(0);
     let mut waiter = None;
@@ -117,40 +121,112 @@ fn hold_activation(refused_members: usize, rows: usize, own_hosts: usize) -> (us
             .unwrap_or_else(|| panic!("member {index} has no admission receipt"));
         assert_eq!(
             [stored[6], stored[7]],
-            [table_rows - own_hosts, 0],
+            [sent_hosts(index), 0],
             "member {index} host receipt from the group topology"
         );
     }
+    assert_eq!(drain(&mut receivers), (0, 0), "refusal must not send");
     let visits = work.get("grouped_advertised_input").copied().unwrap_or(0);
     (visits, table_rows)
 }
 
-/// The permanent bound: the host-key walk may not exceed one full group
-/// table pass per refused member. A correct O(1) or shared projection
-/// passes; a second pass per member fails. The actual product at each shape
-/// is recorded in the failure message and printed for the ticket.
 #[test]
-fn hold_activation_host_key_walk_stays_within_one_pass_per_refused_member() {
-    let mut measured = Vec::new();
-    for (refused_members, rows, own_hosts) in [
-        (SMALL, ROUTES, 0),
-        (LARGE, ROUTES, 0),
-        (SMALL, ROUTES * 4, 0),
-        (LARGE, ROUTES * 4, 0),
-        (LARGE, ROUTES, OWN_HOSTS),
-    ] {
-        let (visits, table_rows) = hold_activation(refused_members, rows, own_hosts);
-        let bound = refused_members * table_rows;
-        assert!(
-            visits <= bound,
-            "{refused_members} refused members at {rows} external rows ({own_hosts} own): \
-             the hold activation visited {visits} staged rows; one full advertised-view \
-             pass per refused member is {bound}"
-        );
-        measured.push((refused_members, rows, own_hosts, table_rows, visits));
+fn hold_activation_counts_hosts_at_most_once_per_group() {
+    for (rows, own_hosts) in [(ROUTES, 0), (ROUTES * 4, 0), (ROUTES, OWN_HOSTS)] {
+        let small = hold_activation(SMALL, rows, own_hosts);
+        let large = hold_activation(LARGE, rows, own_hosts);
+        eprintln!("rows={rows} own={own_hosts} K=8 {small:?} K=32 {large:?}");
+        assert_eq!(small, large, "more receivers must not add table visits");
+        assert!(large.0 <= large.1, "more than one table walk: {large:?}");
     }
-    eprintln!(
-        "hold activation host-key walks (refused members, external rows, own rows, \
-         table rows, visits): {measured:?}"
-    );
+}
+
+#[test]
+fn refused_host_counts_match_the_wire_with_member_overlays() {
+    use crate::manager::tests::exportability::MockExactExportEncoder;
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+    use crate::update::ExactExportKey;
+
+    let mut manager = deferred_manager();
+    let mut receivers = members(&mut manager, SMALL, true, None);
+    let encoder = MockExactExportEncoder::accepting(1);
+    encoder.set_profile(1, [ExactExportKey::Unicast(Prefix::V4(prefix(1, 2)), 0)]);
+    manager.peer_export_encoders.insert(member(1), encoder);
+    let config = limit_config(&[(member(2), Some(2), None)], &[]);
+    prepare(&mut manager, 1, config).unwrap();
+    apply(&mut manager, 1, true).unwrap();
+    let mut update = routes_from(external(), 0, 1, ROUTES);
+    if let RibUpdate::RoutesReceived { announced, .. } = &mut update {
+        // A global suppression naming the member too must count only once.
+        for (route, tags) in announced
+            .iter_mut()
+            .zip([vec![RS_AS, 65_100], vec![65_100]])
+        {
+            AttrSet::edit(&mut route.attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(tags));
+            });
+        }
+    }
+    manager.handle_update(update);
+    drain_route_chunks(&mut manager);
+    let sent: Vec<_> = receivers
+        .iter_mut()
+        .map(|rx| drain(std::slice::from_mut(rx)))
+        .collect();
+    assert_eq!(&sent[..4], &[(6, 0), (6, 0), (2, 0), (7, 0)]);
+    manager.pending_group_admitted.set_test_daemon_limit(0);
+    let work = checkpoints_in(|| {
+        let _waiter = connect_waiter(&mut manager);
+    });
+    for (index, (hosts, _)) in sent.into_iter().enumerate() {
+        let peer = member(index);
+        assert!(manager.group_recovery_fallback(peer).is_some());
+        let counts = manager.initial_group_admitted_counts(peer).unwrap();
+        assert_eq!([counts[6], counts[7]], [hosts, 0], "member {index}");
+    }
+    assert!(work["grouped_advertised_input"] <= ROUTES);
+    assert_eq!(drain(&mut receivers), (0, 0));
+}
+
+#[test]
+fn refused_host_counts_include_the_sources_eligible_alternate() {
+    let mut manager = deferred_manager();
+    let mut receivers: Vec<_> = (0..SMALL)
+        .map(|index| {
+            let (tx, rx) = mpsc::channel(16);
+            let mut up = test_peer_up(member(index), 1, tx);
+            if let RibUpdate::PeerUp {
+                per_client_best, ..
+            } = &mut up
+            {
+                *per_client_best = true;
+            }
+            manager.handle_update(up);
+            rx
+        })
+        .collect();
+    for (source, session, pref, rows) in [(member(0), 1, 200, ROUTES), (external(), 0, 100, 3)] {
+        let mut update = routes_from(source, session, 1, rows);
+        if let RibUpdate::RoutesReceived { announced, .. } = &mut update {
+            for route in announced {
+                AttrSet::edit(&mut route.attributes, |attrs| {
+                    attrs.retain(|a| !matches!(a, PathAttribute::LocalPref(_)));
+                    attrs.push(PathAttribute::LocalPref(pref));
+                });
+            }
+        }
+        manager.handle_update(update);
+        drain_route_chunks(&mut manager);
+    }
+    assert_eq!(drain(&mut receivers[..1]), (3, 0));
+    assert_eq!(drain(&mut receivers[1..]), ((SMALL - 1) * ROUTES, 0));
+    manager.pending_group_admitted.set_test_daemon_limit(0);
+    let _waiter = connect_waiter(&mut manager);
+    for index in 0..SMALL {
+        let peer = member(index);
+        assert!(manager.group_recovery_fallback(peer).is_some());
+        let counts = manager.initial_group_admitted_counts(peer).unwrap();
+        assert_eq!(counts[6], if index == 0 { 3 } else { ROUTES });
+    }
+    assert_eq!(drain(&mut receivers), (0, 0));
 }

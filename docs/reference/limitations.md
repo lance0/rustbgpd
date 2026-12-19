@@ -42,7 +42,8 @@ out of alpha.
   of [ADR-0144](../adr/0144-guarded-flowspec-mutations.md) fence a controller's
   late-committing adds and deletes with mutation windows and rule revisions.
   Both pin the API shape only, with no forwarding guarantee. RFC 9117
-  feasibility validation of received rules remains alpha and is opt-in (`[flowspec] validation = "rfc9117"`; the default is `"off"`); see
+  feasibility validation of received rules remains alpha and is opt-in
+  (`[flowspec] validation = "rfc9117"`; the default is `"off"`); see
   [ADR-0135](../adr/0135-flowspec-feasibility.md). IPv4/IPv6 VPN FlowSpec
   (SAFI 134) supports opt-in controller origination with explicit RD/RT
   scope, outside v1; see the [VPN API contract](api.md#vpn-flowspec-controller-api).
@@ -151,7 +152,8 @@ receipts above cover other route types. See the
 
 Known EVPN gaps:
 
-- L3VNI/device/table IP-VRF identity changes remain restart-required by design.
+- Restart to change an IP-VRF's L3VNI, device or table, or to add, remove
+  or remap a VLAN-to-VNI binding on a startup-managed SVD.
   Supported decomposable EVPN runtime edits commit live in ordered primitive steps;
   unsupported dependency cycles fail closed before commit, and residual
   mid-sequence convergence failures fail-stop on the last committed generation.

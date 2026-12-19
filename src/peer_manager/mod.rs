@@ -69,9 +69,14 @@ mod unnumbered {
 
     pub(crate) enum Unnumbered {}
     pub(crate) enum DiscoveryEvent {}
+    pub(super) enum GtsmCompletion {}
     #[derive(Default)]
     pub(crate) struct UnnumberedRuntime {
         pub(crate) config_due: bool,
+    }
+
+    impl UnnumberedRuntime {
+        pub(super) fn clear_gtsm_in_flight(&mut self) {}
     }
 
     impl Unnumbered {
@@ -92,6 +97,12 @@ mod unnumbered {
         }
         pub(super) fn handle_discovery_event(&mut self, event: DiscoveryEvent) {
             match event {}
+        }
+        pub(super) async fn receive_gtsm_completion(_: &mut UnnumberedRuntime) -> GtsmCompletion {
+            std::future::pending().await
+        }
+        pub(super) fn finish_gtsm_completion(&mut self, completion: GtsmCompletion) {
+            match completion {}
         }
         pub(super) fn unnumbered_reconcile_due(&self) -> bool {
             false
@@ -613,12 +624,11 @@ pub(crate) enum TransactionConfigScope {
 #[derive(Debug)]
 pub(crate) struct TransactionConfigRollbackToken {
     previous: Box<Config>,
-    scope: TransactionConfigScope,
 }
 
 impl TransactionConfigRollbackToken {
-    pub(crate) fn capture(previous: Box<Config>, scope: TransactionConfigScope) -> Self {
-        Self { previous, scope }
+    pub(crate) fn capture(previous: Box<Config>) -> Self {
+        Self { previous }
     }
 
     pub(crate) fn previous(&self) -> &Config {
@@ -733,11 +743,11 @@ pub(crate) enum InternalCommand {
     ReplaceConfigSnapshot {
         config: Box<Config>,
         deletions: Vec<crate::policy_admin::CatalogDeletion>,
-        /// Optional acknowledgement, sent after `current_config` is assigned.
+        /// Sent after snapshot adoption and settlement of retained imports.
         /// The SIGHUP reload path awaits this before releasing the FIB
         /// coordinator lock so a following gRPC FIB-table CRUD can't have its
         /// snapshot overtaken by this (stale) one on the separate channel.
-        ack: Option<oneshot::Sender<()>>,
+        ack: Option<oneshot::Sender<Result<(), String>>>,
     },
     /// Plan a retained accepted snapshot for an apply and return the exact
     /// typed object that was planned.
@@ -1055,8 +1065,9 @@ pub struct PeerManager {
     /// `Some` while a resolved policy snapshot's walk owns the actor (set and
     /// cleared by `apply_resolved_policy_snapshot_with_prestage_reads`).
     /// While it is, the walk serves BFD, link and session events at its
-    /// seams ([`Self::serve_owned_walk_events`]) and its waits serve link
-    /// changes; a notification that would retire a dynamic peer is held.
+    /// seams ([`Self::serve_owned_walk_events`]); a notification that would
+    /// retire a dynamic peer is held. Link changes are served by every
+    /// readiness wait, walk or not.
     owned_walk: Option<OwnedWalkEvents>,
     /// Notifications a nested drain left for the outermost handler because
     /// they belong to a different peer, with the peer their session resolved
@@ -1410,7 +1421,21 @@ impl PeerManager {
     /// Replace the live configuration, republishing its dataset bindings in
     /// the import roster. Every wholesale replacement goes through here.
     fn replace_current_config(&mut self, config: Config) -> Config {
+        self.replace_current_config_with_datasets(config, &[])
+    }
+
+    fn replace_current_config_with_datasets(
+        &mut self,
+        config: Config,
+        changed_datasets: &[String],
+    ) -> Config {
         let (previous, bfd) = self.install_current_config(config);
+        if self.import_retention_scope.is_some() {
+            self.claim_retained_dynamic_imports(
+                &previous,
+                retained_dynamic::ImportEdit::Policy { changed_datasets },
+            );
+        }
         if let Err(error) = bfd {
             warn!(%error, "BFD membership not updated for the configuration change");
         }
@@ -1422,7 +1447,10 @@ impl PeerManager {
         config: Config,
         deletions: Vec<crate::policy_admin::CatalogDeletion>,
     ) {
-        self.replace_current_config(config);
+        let previous = self.replace_current_config(config);
+        // A range-only edit has no Apply step. Include primaries whose
+        // end is published but whose idle notice is still queued.
+        self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
         for deletion in deletions {
             self.publish_policy_config_event(
                 &deletion.kind.delete_event(deletion.name),
@@ -1719,10 +1747,11 @@ impl PeerManager {
         F: Future,
     {
         tokio::pin!(future);
-        // A policy walk's waits can be long (one RIB unit, or the cohort's
-        // whole clean transition): fast external failover does not wait
-        // behind them. Both arms are non-blocking, as in the budget variant.
-        let serve_links = self.owned_walk.is_some();
+        // An owned step's waits can be long (a policy walk's RIB unit or
+        // clean transition, a dataset reload's export re-evaluation, a full
+        // RIB queue): fast external failover does not wait behind them. Both
+        // link arms are non-blocking and change no peer, as in the budget
+        // variant.
         loop {
             tokio::select! {
                 biased;
@@ -1751,7 +1780,7 @@ impl PeerManager {
                         None => self.operator_rx = None,
                     }
                 }
-                changed = Self::receive_link_change(&mut self.link_check.changes), if serve_links => {
+                changed = Self::receive_link_change(&mut self.link_check.changes) => {
                     if changed {
                         self.handle_links_changed();
                     }
@@ -1761,7 +1790,7 @@ impl PeerManager {
                         Some(deadline) => tokio::time::sleep_until(deadline).await,
                         None => std::future::pending::<()>().await,
                     }
-                }, if serve_links => self.retry_link_checks(),
+                } => self.retry_link_checks(),
             }
         }
     }
@@ -2148,7 +2177,8 @@ impl PeerManager {
     /// and with it the new session's series. This waits for mailbox room.
     /// Its callers are static adds (operator and reconcile adds run as owned
     /// mutations under the settlement watchdog) and the replacement of a
-    /// session whose peer is still in the table. An interface-only bind never
+    /// session whose peer is still in the table, except a crashed one's,
+    /// which a notification handler serves. An interface-only bind never
     /// reaches this wait: it retries or refuses first (`bind_would_wait`).
     /// Inbound accepts refuse instead
     /// (`refuse_inbound_behind_deferred_cleanup`).
@@ -2619,6 +2649,7 @@ impl PeerManager {
         // RFC 1997: resolved in config (default !route_server_client);
         // pinned by the build_transport_config field-threading test.
         transport.interpret_rfc1997 = config.interpret_rfc1997;
+        transport.accept_origin_validation_state = config.accept_origin_validation_state;
         // RFC 7947 §2.3.2: resolved in config (default
         // route_server_client); same field-threading hazard as the
         // knobs above — without this line control communities are
@@ -3070,6 +3101,9 @@ impl PeerManager {
                             None,
                         )
                         .await
+                    }
+                    OwnedCatalogMutation::SetPolicies { definitions } => {
+                        self.apply_policy_changes_owned(definitions).await
                     }
                     OwnedCatalogMutation::DeletePolicy { name } => {
                         self.apply_policy_change_owned(
@@ -3679,6 +3713,7 @@ impl PeerManager {
                     }
                 }
                 // Final lifetime-0 Router Advertisements (RFC 4861 §6.2.5).
+                self.unnumbered_runtime.clear_gtsm_in_flight();
                 if let Some(unnumbered) = self.unnumbered.take() {
                     unnumbered.shutdown().await;
                 }
@@ -3762,6 +3797,7 @@ impl PeerManager {
                     && self.deferred_session_notifications.is_empty()
                     && self.deferred_session_notification_counts.is_empty()
             );
+            let links_handled = self.link_check.handled;
             // Link-local BFD scope moves run after the link checks they
             // follow were dispatched, never ahead of them.
             self.run_due_bfd_scope_refresh().await;
@@ -3786,6 +3822,12 @@ impl PeerManager {
                 // a sender; none is, but nothing queued is ever stranded.
                 self.deferred_rib.sender =
                     Some(tokio_util::sync::PollSender::new(self.rib_tx.clone()));
+            }
+            // A wait in the work above handled a link change: nothing wakes
+            // the select for the BFD scope refresh or reconcile it made due.
+            // Each repeat needs a new link change, so this cannot spin.
+            if self.link_check.handled != links_handled {
+                continue;
             }
             tokio::select! {
                 query = Self::receive_readiness_query(&mut self.readiness_rx) => {
@@ -3848,13 +3890,14 @@ impl PeerManager {
                             let _ = reply.send(outcome);
                         }
                         Some(InternalCommand::ReplaceConfigSnapshot { config, deletions, ack }) => {
-                            self.adopt_sighup_catalog(*config, deletions);
-                            self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
+                            // Discard the superseded stage, not the claims of
+                            // this publication. A range-only SIGHUP has no
+                            // earlier policy command to collect them.
+                            self.discard_pending_import_retention();
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
-                            // A staged transaction's claims belong to a
-                            // snapshot this replacement supersedes.
-                            self.discard_pending_import_retention();
+                            self.adopt_sighup_catalog(*config, deletions);
+                            self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
                         // #338: rebuild the live dynamic-neighbor accept-matcher so
                         // [[dynamic_neighbors]] edits applied via SIGHUP take effect
                         // (previously only `current_config` was swapped). The shared
@@ -3876,8 +3919,9 @@ impl PeerManager {
                         // (the daemon re-accepted the artifacts). A rejected
                         // reload aborts before this command is ever sent.
                         self.metrics.record_policy_generation_loaded();
+                            let result = boxed(|| self.settle_snapshot_imports()).await;
                             if let Some(ack) = ack {
-                                let _ = ack.send(());
+                                let _ = ack.send(result);
                             }
                         }
                         Some(InternalCommand::PlanAcceptedTransactionConfig {
@@ -3983,8 +4027,8 @@ impl PeerManager {
                                 }
                             }
                             .map(|staged| {
-                                    let previous = self.replace_current_config(staged,
-                                    );
+                                    let previous = self.replace_current_config(staged);
+                                    self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
                                     self.dynamic_ranges =
                                         Self::parse_dynamic_ranges(&self.current_config);
                                     self.retention.admission_dirty = true;
@@ -3993,7 +4037,6 @@ impl PeerManager {
                                     self.metrics.record_policy_generation_loaded();
                                     TransactionConfigRollbackToken::capture(
                                         Box::new(previous),
-                                        scope,
                                     )
                                 });
                             let _ = reply.send(result);
@@ -4017,10 +4060,6 @@ impl PeerManager {
                             // A restored session may still owe a replay.
                             self.discard_pending_import_retention();
                             self.metrics.record_policy_generation_loaded();
-                            if rollback.scope == TransactionConfigScope::Full {
-                                self.reap_dynamic_peers_not_allowed_by_current_ranges()
-                                    .await;
-                            }
                             let _ = reply.send(());
                         }
                         None => {}
@@ -4088,6 +4127,9 @@ impl PeerManager {
                     if let Some(event) = event {
                         self.handle_discovery_event(event);
                     }
+                }
+                completion = Self::receive_gtsm_completion(&mut self.unnumbered_runtime) => {
+                    self.finish_gtsm_completion(completion);
                 }
                 () = async {
                     match unnumbered_retry_at {

@@ -19,8 +19,8 @@ ignore = [
     # author archived the repo). Informational, no security
     # vulnerability. The netlink stack no longer carries it; the sole
     # remaining chain is tikv-jemalloc-ctl → paste. We accept this
-    # build-time proc-macro surface while tracking its removal under the
-    # "`cargo deny` for license / dependency / advisory audit" bullet.
+    # build-time proc-macro surface. Revisit when tikv-jemalloc-ctl drops
+    # `paste`, or when an advisory is filed against `paste` itself.
     "RUSTSEC-2024-0436",
     # RUSTSEC-2026-0543 — `chrono` unmaintained, all versions affected.
     # Informational, no security vulnerability; alternatives are `jiff`

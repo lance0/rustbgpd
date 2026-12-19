@@ -793,7 +793,7 @@ async fn replace_config_snapshot_rebuilds_dynamic_range_matcher() {
         })
         .await
         .unwrap();
-    ack_rx.await.unwrap();
+    ack_rx.await.unwrap().unwrap();
 
     let (reply_tx, reply_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::ListDynamicRanges { reply: reply_tx })
@@ -849,7 +849,7 @@ async fn replace_config_snapshot_updates_dynamic_neighbor_limit_and_metrics() {
         })
         .await
         .unwrap();
-    ack_rx.await.unwrap();
+    ack_rx.await.unwrap().unwrap();
 
     assert_eq!(
         process_global_metric(&metrics, "bgp_dynamic_neighbor_slots_limit"),

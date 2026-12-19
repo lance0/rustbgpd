@@ -1221,6 +1221,89 @@ async fn a_deferred_policy_clear_does_not_rebuild_the_waiting_founders_table() {
     }
 }
 
+// Publication installs the table and commits the waiting policy command; it
+// sends the founder nothing. The founder registers afterwards. A full writer
+// leaves the synchronous initial table owed to the dirty resync, or parks a
+// paced replay; a closed writer leaves nothing for its `PeerDown` to clean.
+// The command's reply and the moved incumbent's routes do not depend on the
+// founder's writer, and neither outcome is a paced fallback.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_policy_command_commits_whether_the_founders_writer_is_full_or_closed() {
+    let founder = receiver(100);
+    for paced in [false, true] {
+        for closed in [false, true] {
+            let (mut manager, primary, mut outputs) = cold_build_with_policy_members(2048, 1);
+            if paced {
+                manager.initial_member_replays.min_routes = Some(1);
+            }
+            let incumbent = receiver(1);
+            let source_group = manager.grouped_member_of(incumbent).unwrap();
+            let mut reply = clear_policy(&mut manager, incumbent);
+            let mut founder_rx = outputs.pop().unwrap();
+            let writer = manager.live_sessions[&founder]
+                .last()
+                .unwrap()
+                .outbound_tx
+                .clone();
+            if closed {
+                founder_rx.close();
+            } else {
+                while writer.try_send(OutboundRouteUpdate::default()).is_ok() {}
+            }
+            commit_claimed_writer(&mut manager);
+            assert_eq!(
+                reply.try_recv().unwrap(),
+                Ok(()),
+                "paced {paced} closed {closed}"
+            );
+            let destination = manager.grouped_member_of(incumbent).unwrap();
+            assert_ne!(destination, source_group);
+            finish(&mut manager);
+            assert_eq!(manager.grouped_member_of(founder), Some(destination));
+            assert_eq!(
+                manager.dirty_peers.contains(&founder),
+                !paced && !closed,
+                "paced {paced} closed {closed}"
+            );
+            // A paced replay meets its writer on its first page.
+            for _ in 0..8 {
+                manager.advance_pending_initial_registration();
+            }
+            assert_eq!(
+                manager.is_initial_member_replay(founder),
+                paced && !closed,
+                "paced {paced} closed {closed}"
+            );
+            crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+
+            let actor = tokio::spawn(manager.run_actor());
+            if closed {
+                primary
+                    .try_send(RibUpdate::PeerDown {
+                        peer: founder,
+                        session_id: 1,
+                    })
+                    .unwrap();
+            } else {
+                assert_initial(&mut founder_rx, &initial_inventory(2048), &DUAL).await;
+            }
+            drop(primary);
+            let manager = actor.await.unwrap();
+            assert!(founder_rx.try_recv().is_err(), "a second table or marker");
+            assert_eq!(manager.current_session_id(founder), (!closed).then_some(1));
+            assert!(!manager.dirty_peers.contains(&founder));
+            assert!(!manager.is_initial_member_replay(founder));
+            assert!(manager.eor_pending(founder).is_empty());
+            // The incumbent's old policy denied only a default route, so its
+            // move to the founder's table changes no row and sends no marker.
+            assert!(outputs[0].try_recv().is_err());
+            let group = &manager.group_ribs[&manager.grouped_member_of(incumbent).unwrap()];
+            assert_eq!(group.advertised_count_for(incumbent), 4096);
+            crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+        }
+    }
+}
+
 fn refuse_policy_clear(manager: &mut RibManager, peer: PeerId) {
     let (writer, _rx) = mpsc::channel(1);
     let (reply, mut result) = oneshot::channel();
@@ -3063,6 +3146,67 @@ async fn a_session_end_behind_an_abandoned_waiting_destination_is_applied_at_onc
         "{seen:?}"
     );
     assert!(seen.founder_grouped_turn.is_some(), "{seen:?}");
+}
+
+#[tokio::test]
+async fn abandoned_destination_during_retirement_releases_the_retained_route() {
+    use crate::loc_rib::REGISTRATION_PAGE_SIZE;
+
+    let (mut manager, primary, mut receivers) = cold_build_with_policy_members(8192, 2);
+    let incumbent = receiver(1);
+    let own = prefixes(u16::MAX)[0];
+    manager.handle_update(super::lifecycle::test_session_routes_received(
+        incumbent,
+        1,
+        vec![route(own, MEMBER(1), 150)],
+    ));
+    drain_route_chunks(&mut manager);
+    let mut observer = Held::default();
+    observer.drain(&mut receivers[1]);
+    assert_eq!(observer.0.get(&own), Some(&incumbent));
+
+    // Stage enough of the founder's table to keep cleanup active throughout
+    // replay. Force repair overflow by draining all passing chunks without
+    // interleaving build turns; resume normal scheduling for cancellation.
+    for _ in 0..12 {
+        manager.advance_first_group_build();
+    }
+    let (command, reply) = other_destination(incumbent, 0xfde8_2415);
+    manager.handle_update(command);
+    primary
+        .try_send(RibUpdate::PeerDown {
+            peer: incumbent,
+            session_id: 1,
+        })
+        .unwrap();
+    primary.try_send(new_prefixes(0, 5000)).unwrap();
+    while manager.drain_ready_updates().await {}
+    drain_route_chunks(&mut manager);
+    assert!(manager.session_end_retained());
+    manager.advance_first_group_build();
+    let slots = manager.first_group_retiring_slots().unwrap();
+    assert!(slots > 3 * REGISTRATION_PAGE_SIZE);
+    assert!(manager.first_group_pending_writer().is_some());
+    assert_eq!(manager.loc_rib.get(&own).unwrap().peer, incumbent);
+    observer.drain(&mut receivers[1]);
+    assert_eq!(observer.0.get(&own), Some(&incumbent));
+
+    // No chunks remain in flight: one build turn to notice, then two
+    // ordered replays (skip the abandoned batch, apply PeerDown).
+    drop(reply);
+    let (mut primary_due, mut search) = (true, 0);
+    for _ in 0..3 {
+        owner_turn(&mut manager, false, &mut primary_due, &mut search).await;
+    }
+    assert!(manager.loc_rib.get(&own).is_none(), "retained route");
+    observer.drain(&mut receivers[1]);
+    assert!(!observer.0.contains_key(&own), "missing withdrawal");
+    assert!(!manager.session_end_retained());
+    let remaining = manager.first_group_retiring_slots().unwrap();
+    assert!((1..=REGISTRATION_PAGE_SIZE).contains(&(slots - remaining)));
+    finish(&mut manager);
+    assert!(manager.grouped_member_of(receiver(100)).is_some());
+    assert!(manager.loc_rib.get(&own).is_none());
 }
 
 // A live command for a third destination queued behind the abandoned one

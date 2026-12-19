@@ -214,7 +214,8 @@ impl PeerManager {
     /// room, so it is admitted ahead of a barrier the caller sends next.
     /// Without it, as from a notification handler that a policy walk serves
     /// where its stall detector is not polled, a full mailbox defers that
-    /// `PeerDown` as a late end instead.
+    /// `PeerDown` as a late end instead, and the replacement does not wait
+    /// for deferred cleanup under the peer's label.
     pub(super) async fn replace_unstoppable_primary(
         &mut self,
         peer_key: &rustbgpd_api::peer_types::PeerKey,
@@ -242,7 +243,15 @@ impl PeerManager {
             )
         })?;
 
-        self.admit_deferred_rib_updates_for(peer_key).await;
+        // A crash handler does not wait for deferred cleanup either. A live
+        // peer's own label has none queued: every session start admits or
+        // refuses behind it. Only a reload's config install can relabel a
+        // static scoped neighbor it is about to remove as an interface-only
+        // neighbor's, and that neighbor's deferred cleanup never named this
+        // session's series.
+        if wait_for_rib {
+            self.admit_deferred_rib_updates_for(peer_key).await;
+        }
         transport.supersedes_session = superseded;
         let new_session_id = self.allocate_session_id();
         let replacement = PeerHandle::spawn_at_tcp_ao_generation(
@@ -524,6 +533,10 @@ impl PeerManager {
         }
         let dynamic = managed.is_dynamic;
         let enabled = managed.enabled;
+        // The label the session emits, frozen at its spawn. A reload's
+        // config can relabel the peer before removing it, and its removal
+        // reaps only this one.
+        let crash_label = managed.transport_config.peer_label();
         let blocked = managed
             .transport_config
             .dampening_admission
@@ -546,10 +559,8 @@ impl PeerManager {
         {
             return;
         }
-        self.metrics.record_session_task_crash(
-            &self.peer_metric_label(&peer_key),
-            peer_key.interface.as_deref().unwrap_or(""),
-        );
+        self.metrics
+            .record_session_task_crash(&crash_label, peer_key.interface.as_deref().unwrap_or(""));
         if pending || (dynamic && enabled && !blocked) {
             // Recorded first: a latched dynamic peer's retirement keeps it.
             let (count, latch, error) = self.record_session_crash(&peer_key, &cause);
@@ -1663,6 +1674,12 @@ impl PeerManager {
         let (primary, primary_id, mut managed) = managed.into_parts();
         let end_retention = primary.session_end_retention();
         let registration = primary.rib_registration_state();
+        // After Apply the actor knows whether replay finished before the drop.
+        // Transfer only a bound claim, never a newer reconnect's clean end.
+        if self.pending_import_retention.contains(peer) && primary.capture_import_retention_purge()
+        {
+            self.retention.claim_on_retirement.insert(primary_id);
+        }
         let mut sessions = Vec::new();
         if let Some(pending) = managed.pending_inbound.take() {
             sessions.push(RetiringNotificationSession {
@@ -1757,7 +1774,7 @@ impl PeerManager {
             // retention it waited on stands, unchanged.
         } else if self.retain_dynamic_identity(
             peer_key,
-            &managed,
+            &mut managed,
             superseded,
             end_retention,
             (registration, primary_id),

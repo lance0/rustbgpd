@@ -703,7 +703,7 @@ async fn reconcile_changed_peer_failed_replacement_preserves_scoped_sibling() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn peer_presence_rollback_reap_after_shutdown_preserves_scoped_sibling() {
+async fn peer_presence_idle_dynamic_release_after_shutdown_preserves_scoped_sibling() {
     let mut mgr = dynamic_test_manager();
     mgr.dynamic_ranges.clear();
     let metrics = mgr.metrics.clone();
@@ -716,7 +716,7 @@ async fn peer_presence_rollback_reap_after_shutdown_preserves_scoped_sibling() {
         address,
         89,
         stalled_shutdown_peer_handle(dropped.clone()).await,
-        true,
+        false,
         "2001:db8::".parse().unwrap(),
         64,
         "ix-members",
@@ -725,7 +725,7 @@ async fn peer_presence_rollback_reap_after_shutdown_preserves_scoped_sibling() {
     mgr.unregister_session(89);
     mgr.peers.insert(stale.clone(), managed);
     mgr.register_session(89, &stale);
-    mgr.seed_peer_truth_metrics(&stale, true);
+    mgr.seed_peer_truth_metrics(&stale, false);
 
     let mut sibling_config = make_config(address, 65002);
     sibling_config.interface = Some("eth1".to_string());
@@ -734,10 +734,7 @@ async fn peer_presence_rollback_reap_after_shutdown_preserves_scoped_sibling() {
         .await
         .unwrap();
 
-    assert_eq!(
-        mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await,
-        1
-    );
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     let removed = query_session_event_history(
         &mgr,
@@ -1304,6 +1301,7 @@ async fn periodic_bmp_stats_carry_adj_rib_out_counts() {
             peer_info,
             adj_rib_in_routes,
             rfc9972_adj_rib_in_pre,
+            rfc9972_adj_rib_in_post_total,
             rfc9972_adj_rib_in_post,
             rfc9972_policy_rejects,
             rfc9972_rpki_adj_rib_in_post,
@@ -1314,6 +1312,7 @@ async fn periodic_bmp_stats_carry_adj_rib_out_counts() {
             // the pre-policy statistics.
             assert_eq!(adj_rib_in_routes, Some(24));
             assert_eq!(rfc9972_adj_rib_in_pre, Some(vec![(1, 1, 14), (2, 1, 10)]));
+            assert_eq!(rfc9972_adj_rib_in_post_total, Some(19));
             assert_eq!(rfc9972_adj_rib_in_post, Some(vec![(1, 1, 12), (2, 1, 7)]));
             assert_eq!(rfc9972_policy_rejects, Some(vec![(1, 1, 2), (2, 1, 3)]));
             assert_eq!(
@@ -1457,9 +1456,14 @@ fn rfc9972_stats_use_exact_unicast_counts_and_omit_for_effective_add_path() {
         ipv6_unicast: 5,
     });
 
+    let counts = super::super::snapshot::rfc9972_adj_rib_in_counts(&state).unwrap();
     assert_eq!(
-        super::super::snapshot::rfc9972_adj_rib_in_counts(&state),
-        Some(vec![(1, 1, 12), (2, 1, 7)]),
+        counts.total, None,
+        "a negotiated non-unicast family omits the global type 20 total"
+    );
+    assert_eq!(
+        counts.per_family,
+        vec![(1, 1, 12), (2, 1, 7)],
         "only exact IPv4/IPv6-unicast gauges are emitted in wire-family order"
     );
     assert_eq!(
@@ -1473,9 +1477,14 @@ fn rfc9972_stats_use_exact_unicast_counts_and_omit_for_effective_add_path() {
         .as_mut()
         .unwrap()
         .add_path_receive_families = vec![(Afi::Ipv4, Safi::MplsVpn)];
+    let counts = super::super::snapshot::rfc9972_adj_rib_in_counts(&state).unwrap();
     assert_eq!(
-        super::super::snapshot::rfc9972_adj_rib_in_counts(&state),
-        Some(vec![(1, 1, 12), (2, 1, 7)]),
+        counts.total, None,
+        "the negotiated non-unicast family still omits the global total"
+    );
+    assert_eq!(
+        counts.per_family,
+        vec![(1, 1, 12), (2, 1, 7)],
         "non-unicast Add-Path does not make the unicast gauges inexact"
     );
 
@@ -1520,6 +1529,36 @@ fn rfc9972_stats_use_exact_unicast_counts_and_omit_for_effective_add_path() {
         super::super::snapshot::rfc9972_policy_reject_counts(&state),
         None,
         "unavailable retention authority omits type 22"
+    );
+}
+
+#[test]
+fn rfc9972_type_20_total_is_exact_only_for_unicast_only_sessions() {
+    let addr = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2));
+    let mut state = policy_test_peer_state(addr, SessionState::Established);
+    state.max_prefix.prefix_count_ipv4 = 12;
+    state.max_prefix.prefix_count_ipv6 = 7;
+    let mut negotiated = test_negotiated_session(true);
+    negotiated.families = vec![(Afi::Ipv6, Safi::Unicast), (Afi::Ipv4, Safi::Unicast)];
+    state.negotiated_session = Some(negotiated);
+
+    let counts = super::super::snapshot::rfc9972_adj_rib_in_counts(&state).unwrap();
+    assert_eq!(
+        counts.total,
+        Some(19),
+        "unicast-only sessions emit the exact all-family type 20 total"
+    );
+    assert_eq!(counts.per_family, vec![(1, 1, 12), (2, 1, 7)]);
+
+    state
+        .negotiated_session
+        .as_mut()
+        .unwrap()
+        .add_path_receive_families = vec![(Afi::Ipv4, Safi::Unicast)];
+    assert_eq!(
+        super::super::snapshot::rfc9972_adj_rib_in_counts(&state),
+        None,
+        "effective unicast Add-Path receive suppresses the gauge set"
     );
 }
 
@@ -1650,6 +1689,7 @@ async fn periodic_bmp_stats_channel_full_records_the_source_drop() {
             },
             adj_rib_in_routes: Some(0),
             rfc9972_adj_rib_in_pre: None,
+            rfc9972_adj_rib_in_post_total: None,
             rfc9972_adj_rib_in_post: None,
             rfc9972_policy_rejects: None,
             rfc9972_rpki_adj_rib_in_post: None,

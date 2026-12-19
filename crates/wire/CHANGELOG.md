@@ -3,7 +3,10 @@
 This changelog covers the independently published `rustbgpd-wire` crate. Daemon
 and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-## Unreleased
+## 0.30.0 - 2026-12-19
+
+- Upgrade `rustbgpd-fsm` to 0.17 and `rustbgpd-rpki` to 0.12 if your
+  application exchanges wire types with those crates.
 
 - **Breaking (wire behavior):** BGP-LS and BGP-LS VPN decoding discards a
   known NLRI with repeated, unordered or truncated Node Descriptor sub-TLVs.
@@ -27,8 +30,11 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   the 16-bit extended length field, and when encoding an empty `Communities`,
   `CommunitiesPartial`, `ExtendedCommunities`, `ExtendedCommunitiesPartial`,
   `LargeCommunities`, `LargeCommunitiesPartial`, or `ClusterList` attribute
-  (matching `Ipv6ExtendedCommunities` and RFC 7606 / RFC 8092). No Rust type
-  or function signature changed.
+  (matching `Ipv6ExtendedCommunities` and RFC 7606 / RFC 8092). Omit empty
+  attributes and use `try_build` for unchecked input: `UpdateMessage::build`
+  panics if encoding fails.
+- `encode_path_attributes`, `encode_evpn_nlri` and `encode_route_refresh_orf`
+  now leave the caller's buffer unchanged on error.
 - `UpdateValidationOptions::allow_scoped_unspecified_link_local_next_hop` now
   also accepts the 48-octet VPNv6 pair with an unspecified first address and
   a link-local second address (RFC 4659 §3.2.1.1). The default remains strict.
@@ -46,10 +52,9 @@ and workspace changes remain in the repository-level `CHANGELOG.md`.
   now encodes and decodes as `0x40` (was `0x80`), `OrfAction::RemoveAll` now
   encodes and decodes as `0x80` (was `0xC0`), and the unassigned `0xC0`
   pattern (`Action = 3`) now decodes to `OrfEntries::Malformed` instead of
-  `RemoveAll`. Downstream callers that consume `OrfEntries::Malformed` by
-  emitting a `RemoveAll` reset (RFC 5291 §6) keep interoperating with FRR
-  releases up to 10.7.1, which send `0xC0` for `REMOVE-ALL` and never send
-  single-entry `0x80` `REMOVE`. No Rust type or function signature changed.
+  `RemoveAll`. Regenerate stored ORF payloads using the new action codes.
+  On `OrfEntries::Malformed`, clear the received filter of that type as
+  for `RemoveAll` (RFC 5291 §6).
 - **Breaking (wire behavior):** Every UPDATE and path-attribute decoder now
   rejects an `AS_PATH` with a zero-length segment (RFC 7606 §7.2). Revised
   decoding records it as treat-as-withdraw and omits the attribute; the other

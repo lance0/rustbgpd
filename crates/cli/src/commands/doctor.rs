@@ -2417,6 +2417,63 @@ fn rpki_cache_session_checks(
         .collect()
 }
 
+/// One `rpki.cache.<addr>.record_limit` warning per configured cache whose
+/// RTR session refused a transfer for exceeding `max_records_per_cache` or
+/// `max_records_total`; the detail names the offending limit. Historical
+/// refusals keep counting in `bgp_rpki_rtr_record_limit_refusals_total` until
+/// restart, so a cache that previously hit a limit stays flagged.
+fn rpki_cache_record_limit_checks(
+    configured_caches: &[String],
+    metrics: Option<&str>,
+) -> Vec<Check> {
+    let Some(metrics) = metrics else {
+        return Vec::new();
+    };
+    let Some(refusals) = crate::commands::control::rpki_rtr_record_limit_refusals(metrics) else {
+        return vec![Check {
+            name: "rpki.record_limit".to_string(),
+            status: CheckStatus::Warn,
+            detail: "configured RPKI record-limit counter is malformed; inspect \
+                     bgp_rpki_rtr_record_limit_refusals_total"
+                .to_string(),
+        }];
+    };
+    let mut checks = Vec::new();
+    for configured in configured_caches {
+        let Ok(addr) = configured.parse::<std::net::SocketAddr>() else {
+            continue;
+        };
+        let Some(limits) = refusals.get(&addr) else {
+            continue;
+        };
+        let mut parts = Vec::new();
+        for (limit, config_key) in [
+            ("per_cache", "max_records_per_cache"),
+            ("total", "max_records_total"),
+        ] {
+            if let Some(count) = limits.get(limit).copied().filter(|&count| count > 0) {
+                parts.push(format!(
+                    "{count} time(s) against {config_key} (limit={limit})"
+                ));
+            }
+        }
+        if parts.is_empty() {
+            continue;
+        }
+        checks.push(Check {
+            name: format!("rpki.cache.{configured}.record_limit"),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "RTR session refused for exceeding the RPKI record limit: {}; the last \
+                 accepted data is retained and the next connection asks for a full table \
+                 (see bgp_rpki_rtr_record_limit_refusals_total)",
+                parts.join(", ")
+            ),
+        });
+    }
+    checks
+}
+
 /// One `evpn.es.<interface>.auto_esi` check per `esi = "auto-lacp"`
 /// Ethernet Segment, from the daemon's `evpn_es_auto_esi_state` gauge.
 /// A NotReady segment is absent from `rbgp evpn es list` once its state
@@ -4611,6 +4668,12 @@ async fn run_with_deadlines(
                                 for check in rpki_cache_session_checks(
                                     &rpki_caches,
                                     inventory.as_ref().map_err(String::as_str),
+                                ) {
+                                    reporter.record(check.name, check.status, check.detail)?;
+                                }
+                                for check in rpki_cache_record_limit_checks(
+                                    &rpki_caches,
+                                    metrics_text.as_deref(),
                                 ) {
                                     reporter.record(check.name, check.status, check.detail)?;
                                 }
@@ -8246,6 +8309,52 @@ paths = ["x"]
                 "{reason}: {detail}"
             );
         }
+    }
+
+    #[test]
+    fn rpki_cache_record_limit_checks_name_each_limit() {
+        let caches = vec![
+            "192.0.2.1:8282".to_string(),
+            "[2001:0db8::1]:8282".to_string(),
+            "192.0.2.2:8282".to_string(),
+        ];
+        let metrics = "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"per_cache\"} 2\n\
+                       bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"total\"} 0\n\
+                       bgp_rpki_rtr_record_limit_refusals_total{cache=\"[2001:0db8::1]:8282\",limit=\"total\"} 3\n\
+                       bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.2:8282\",limit=\"per_cache\"} 0";
+        let checks = rpki_cache_record_limit_checks(&caches, Some(metrics));
+        assert_eq!(checks.len(), 2);
+        assert_eq!(checks[0].name, "rpki.cache.192.0.2.1:8282.record_limit");
+        assert_eq!(checks[0].status, CheckStatus::Warn);
+        assert!(
+            checks[0]
+                .detail
+                .contains("2 time(s) against max_records_per_cache (limit=per_cache)"),
+            "{}",
+            checks[0].detail
+        );
+        assert_eq!(
+            checks[1].name,
+            "rpki.cache.[2001:0db8::1]:8282.record_limit"
+        );
+        assert!(
+            checks[1]
+                .detail
+                .contains("3 time(s) against max_records_total (limit=total)"),
+            "{}",
+            checks[1].detail
+        );
+        assert!(
+            rpki_cache_record_limit_checks(&caches, None).is_empty(),
+            "no metrics snapshot means no record-limit check"
+        );
+        let malformed = rpki_cache_record_limit_checks(
+            &caches,
+            Some("bgp_rpki_rtr_record_limit_refusals_total 1"),
+        );
+        assert_eq!(malformed.len(), 1);
+        assert_eq!(malformed[0].name, "rpki.record_limit");
+        assert_eq!(malformed[0].status, CheckStatus::Warn);
     }
 
     #[test]

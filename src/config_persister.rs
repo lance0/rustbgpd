@@ -260,12 +260,9 @@ impl ConfigPersister {
         new_config: Arc<AcceptedConfigSnapshot>,
     ) -> ConfigPersistCommitOutcome {
         self.discard_staged();
-        let previous = Arc::clone(&self.current);
         info!("replacing persister config snapshot and persisting it");
-        self.current = new_config;
-        let result = self.persist();
+        let result = self.persist(new_config);
         if let ConfigPersistCommitOutcome::NotPublished(error) = &result {
-            self.current = previous;
             error!(
                 path = %self.config_path.display(),
                 error = %error,
@@ -398,16 +395,19 @@ impl ConfigPersister {
         }
     }
 
-    fn persist(&mut self) -> ConfigPersistCommitOutcome {
+    fn persist(&mut self, new_config: Arc<AcceptedConfigSnapshot>) -> ConfigPersistCommitOutcome {
         // Durable atomic write: temp file → fsync → rename → fsync parent dir.
         // Reuses the commit-confirm journal's proven primitive so a crash in the
         // settle window can never leave a torn/zero-length config (LAN-206).
         // Every durable config write funnels through this method, so recording
         // here gives the applied-config history exactly one choke point:
         // transaction commits, gRPC CRUD mutations, and boot all land in it.
+        if let Err(error) = self.verify_on_disk(&self.config_path, None) {
+            return ConfigPersistCommitOutcome::NotPublished(error.to_string());
+        }
         let staged = match crate::confirm_journal::stage_atomic(
             &self.config_path,
-            self.current.normalized_toml().as_bytes(),
+            new_config.normalized_toml().as_bytes(),
         ) {
             Ok(staged) => staged,
             Err(error) => return ConfigPersistCommitOutcome::NotPublished(error.to_string()),
@@ -420,10 +420,11 @@ impl ConfigPersister {
                 ));
             }
         };
-        let written = sha256_of(self.current.normalized_toml());
+        let written = sha256_of(new_config.normalized_toml());
         match staged.commit_if(|directory, target| self.verify_on_disk(target, Some(directory))) {
             Ok(()) => {
-                self.current.record_published_file(retained_file);
+                new_config.record_published_file(retained_file);
+                self.current = new_config;
                 self.on_disk = Some(written);
                 self.record_current_history(None, None);
                 ConfigPersistCommitOutcome::PublishedDurable
@@ -432,7 +433,8 @@ impl ConfigPersister {
                 ConfigPersistCommitOutcome::NotPublished(error.to_string())
             }
             Err(crate::confirm_journal::AtomicPublishError::PublicationAmbiguous(error)) => {
-                self.current.record_published_file(retained_file);
+                new_config.record_published_file(retained_file);
+                self.current = new_config;
                 self.on_disk = Some(written);
                 ConfigPersistCommitOutcome::PublicationAmbiguous(error.to_string())
             }
@@ -440,29 +442,45 @@ impl ConfigPersister {
     }
 
     /// The stale-source fence: `path`, the config file or the destination a
-    /// stage resolved it to, must still hold the version the daemon last
-    /// read or wrote. An operator edit not yet adopted by SIGHUP fails the
-    /// write before anything is published, and the edit stays on disk. A
-    /// save in the moment between the commit's check and its rename is not
-    /// caught; see [`crate::confirm_journal::StagedWrite::commit_if`].
+    /// stage resolved it to, must still resolve to the accepted target (when
+    /// one is pinned) and hold the version the daemon last read or wrote. An
+    /// operator edit or retargeted launch symlink not yet adopted by SIGHUP
+    /// fails the write before anything is published, and the files stay
+    /// untouched on disk. A save in the moment between the commit's check and
+    /// its rename is not caught; see
+    /// [`crate::confirm_journal::StagedWrite::commit_if`].
     fn verify_on_disk(
         &self,
         path: &std::path::Path,
         directory: Option<&std::fs::File>,
     ) -> std::io::Result<()> {
-        let Some(expected) = self.on_disk else {
-            return Ok(());
-        };
-        if directory.is_some() {
+        let accepted_target = self
+            .current
+            .config_ref()
+            .source_file_target
+            .as_ref()
+            .map(rustbgpd_policy::datasets::SourceFileTarget::path);
+        if accepted_target.is_some() || (directory.is_some() && self.on_disk.is_some()) {
             match std::fs::canonicalize(&self.config_path) {
-                Ok(resolved) if resolved == path => {}
-                Ok(_) => return Err(self.config_changed_on_disk()),
+                Ok(resolved) => {
+                    if let Some(accepted) = accepted_target
+                        && resolved != accepted
+                    {
+                        return Err(self.config_changed_on_disk());
+                    }
+                    if directory.is_some() && resolved != path {
+                        return Err(self.config_changed_on_disk());
+                    }
+                }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                     return Err(self.config_changed_on_disk());
                 }
                 Err(error) => return Err(error),
             }
         }
+        let Some(expected) = self.on_disk else {
+            return Ok(());
+        };
         let bytes = if let Some(directory) = directory {
             (|| {
                 let file = std::fs::File::from(
@@ -783,6 +801,7 @@ log_format = "json"
             per_client_best: Some(false),
             next_hop_ownership: None,
             interpret_rfc1997: None,
+            accept_origin_validation_state: None,
             rs_control_communities: None,
             role: None,
             strict_role: None,
@@ -2005,6 +2024,10 @@ log_format = "json"
                 read_regular_file_bounded_protected(&published_alias, 1024 * 1024, &published)
                     .is_err()
             );
+            assert!(
+                read_regular_file_bounded_protected(&old_alias, 1024 * 1024, &published).is_err(),
+                "a hardlink to the superseded published inode must stay protected"
+            );
             let replacement = base.join("replacement");
             std::fs::write(&replacement, "benign replacement").unwrap();
             std::fs::rename(&replacement, &path).unwrap();
@@ -2019,5 +2042,211 @@ log_format = "json"
                     .is_err()
             );
         }
+    }
+
+    #[test]
+    fn sighup_carries_superseded_files_and_rejected_reload_keeps_protection() {
+        use rustbgpd_policy::datasets::{
+            SourceFileProtection, read_regular_file_bounded_protected,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let path = base.join("config.toml");
+        let raw = crate::test_support::tier_authorized_uds_test_config(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n[global.telemetry]\nprometheus_addr = \"0.0.0.0:9179\"\nlog_format = \"json\"\n",
+        );
+        std::fs::write(&path, raw).unwrap();
+        let prior = Arc::new(AcceptedConfigSnapshot::load(&path, None).unwrap());
+        let protection = |snapshot: &Arc<AcceptedConfigSnapshot>| {
+            SourceFileProtection::new(vec![path.clone()], Some(path.clone()))
+                .snapshot(snapshot.config_ref().source_file_target.as_ref())
+        };
+        let old_alias = base.join("old-a.rpol");
+        std::fs::hard_link(&path, &old_alias).unwrap();
+        assert!(
+            read_regular_file_bounded_protected(
+                &old_alias,
+                1024 * 1024,
+                &protection(&prior).unwrap()
+            )
+            .is_err()
+        );
+
+        let mut changed = prior.config();
+        changed.global.asn = 65002;
+        let candidate = prior.derive_config(changed).unwrap();
+        let published_b = Arc::clone(&candidate);
+        let (_tx, rx) = mpsc::channel(1);
+        let mut persister =
+            ConfigPersister::new_accepted(rx, path.clone(), Arc::clone(&prior), None);
+        assert_eq!(
+            persister.replace_ack(candidate),
+            ConfigPersistCommitOutcome::PublishedDurable
+        );
+        let published_b_alias = base.join("old-b.rpol");
+        std::fs::hard_link(&path, &published_b_alias).unwrap();
+        let live_bindings = published_b.config_ref().policy.dataset_bindings.clone();
+
+        let mut aliases = vec![old_alias, published_b_alias];
+        let mut running = published_b;
+        for (index, asn) in [65003_u32, 65004, 65005, 65006, 65007, 65008, 65009]
+            .into_iter()
+            .enumerate()
+        {
+            let mut changed = prior.config();
+            changed.global.asn = asn;
+            let generated = prior.derive_config(changed).unwrap();
+            let staged = base.join(format!("config-next-{index}.toml"));
+            std::fs::write(&staged, generated.normalized_toml().as_bytes()).unwrap();
+            std::fs::rename(&staged, &path).unwrap();
+            running = Arc::new(
+                AcceptedConfigSnapshot::load_for_reload(&path, &running, &live_bindings).unwrap(),
+            );
+            let alias = base.join(format!("old-{index}.rpol"));
+            std::fs::hard_link(&path, &alias).unwrap();
+            aliases.push(alias);
+        }
+
+        let full_protection = protection(&running).unwrap();
+        for alias in &aliases {
+            assert!(
+                read_regular_file_bounded_protected(alias, 1024 * 1024, &full_protection).is_err(),
+                "{} must stay refused with a full history",
+                alias.display()
+            );
+        }
+
+        let restore = base.join("restore-current.rpol");
+        std::fs::hard_link(&path, &restore).unwrap();
+        let invalid = base.join("invalid.toml");
+        std::fs::write(&invalid, b"not valid toml = [").unwrap();
+        std::fs::rename(&invalid, &path).unwrap();
+        assert!(AcceptedConfigSnapshot::load_for_reload(&path, &running, &live_bindings).is_err());
+        std::fs::rename(&restore, &path).unwrap();
+        let after_rejection = protection(&running).unwrap();
+        for alias in &aliases[..8] {
+            assert!(
+                read_regular_file_bounded_protected(alias, 1024 * 1024, &after_rejection).is_err(),
+                "{} must survive a rejected reload",
+                alias.display()
+            );
+        }
+    }
+
+    /// Retargeting the launch config symlink to a byte-identical file the
+    /// daemon never accepted must refuse persistence across both `replace_ack`
+    /// and `stage`/`commit_staged` until SIGHUP adopts the new target.
+    #[test]
+    fn retargeted_launch_symlink_to_identical_file_refuses_persist_until_reload() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let active = base.join("active.toml");
+        let other_dir = base.join("other");
+        std::fs::create_dir(&other_dir).unwrap();
+        let other = other_dir.join("other.toml");
+        let link = base.join("config.toml");
+        let raw = crate::test_support::tier_authorized_uds_test_config(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n\
+             [global.telemetry]\nprometheus_addr = \"0.0.0.0:9179\"\nlog_format = \"json\"\n",
+        );
+        std::fs::write(&active, &raw).unwrap();
+        std::fs::write(&other, &raw).unwrap();
+        std::os::unix::fs::symlink(&active, &link).unwrap();
+
+        let prior = Arc::new(AcceptedConfigSnapshot::load(&link, None).unwrap());
+        let mut changed = prior.config();
+        changed.global.asn = 65002;
+        let candidate = prior.derive_config(changed).unwrap();
+
+        // Retarget the launch symlink to an unaccepted byte-identical file.
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(&other, &link).unwrap();
+
+        // 1) `replace_ack` must refuse publication and leave both files untouched.
+        let (_tx, rx) = mpsc::channel(1);
+        let mut persister =
+            ConfigPersister::new_accepted(rx, link.clone(), Arc::clone(&prior), None);
+        let outcome = persister.replace_ack(Arc::clone(&candidate));
+        let ConfigPersistCommitOutcome::NotPublished(error) = &outcome else {
+            panic!("replace_ack must refuse retargeted symlink target: {outcome:?}");
+        };
+        assert!(error.contains(CONFIG_CHANGED_ON_DISK), "{error}");
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), raw);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), raw);
+        assert!(!other_dir.join("other.toml.tmp").exists());
+        assert!(
+            persister
+                .current
+                .config_ref()
+                .source_file_target
+                .as_ref()
+                .unwrap()
+                .verify_target()
+                .is_ok(),
+            "prior accepted snapshot authority must remain intact after refusal"
+        );
+
+        // 2) `stage` must refuse before creating a stage beside the unaccepted target,
+        //    and the commit-time `verify_on_disk` branch must also refuse if reached.
+        let stage_error = persister
+            .stage(Arc::clone(&candidate))
+            .expect_err("stage must refuse retargeted symlink target");
+        assert!(
+            stage_error.to_string().contains(CONFIG_CHANGED_ON_DISK),
+            "{stage_error}"
+        );
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), raw);
+        assert!(!other_dir.join("other.toml.tmp").exists());
+
+        let other_parent = std::fs::File::open(&other_dir).unwrap();
+        let commit_check_error = persister
+            .verify_on_disk(&other, Some(&other_parent))
+            .expect_err("commit-time verify_on_disk must refuse unaccepted target");
+        assert!(
+            commit_check_error
+                .to_string()
+                .contains(CONFIG_CHANGED_ON_DISK),
+            "{commit_check_error}"
+        );
+
+        // Even if a stage was somehow created against the unaccepted target
+        // (e.g., race), `commit_staged` must return NotPublished and leave it untouched.
+        let staged_other =
+            crate::confirm_journal::stage_atomic(&link, candidate.normalized_toml().as_bytes())
+                .unwrap();
+        persister.staged = Some((staged_other, Arc::clone(&candidate)));
+        let staged_outcome = persister.commit_staged(None);
+        let ConfigPersistCommitOutcome::NotPublished(error) = &staged_outcome else {
+            panic!("commit_staged must refuse retargeted symlink target: {staged_outcome:?}");
+        };
+        assert!(error.contains(CONFIG_CHANGED_ON_DISK), "{error}");
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), raw);
+        assert_eq!(std::fs::read_to_string(&other).unwrap(), raw);
+        assert!(!other_dir.join("other.toml.tmp").exists());
+
+        // 3) After SIGHUP adopts the retargeted file, both paths publish to `other`
+        //    and the published snapshot's target verification stays healthy.
+        let reloaded = Arc::new(AcceptedConfigSnapshot::load(&link, Some(&prior)).unwrap());
+        persister.current = Arc::clone(&reloaded);
+        persister.on_disk = reloaded.read_sha256();
+        let mut after_reload = reloaded.config();
+        after_reload.global.asn = 65003;
+        let post_reload_candidate = reloaded.derive_config(after_reload).unwrap();
+        persister.stage(Arc::clone(&post_reload_candidate)).unwrap();
+        assert_eq!(
+            persister.commit_staged(None),
+            ConfigPersistCommitOutcome::PublishedDurable
+        );
+        assert_eq!(std::fs::read_to_string(&active).unwrap(), raw);
+        assert!(std::fs::read_to_string(&other).unwrap().contains("65003"));
+        assert!(
+            post_reload_candidate
+                .config_ref()
+                .source_file_target
+                .as_ref()
+                .unwrap()
+                .verify_target()
+                .is_ok()
+        );
     }
 }

@@ -10,7 +10,7 @@ async fn install_and_read_refresh(
     session
         .send_route_refresh(Afi::Ipv4, Safi::Unicast)
         .unwrap();
-    session.gr_retained_connection.commit_import_claim();
+    let _ = session.gr_retained_connection.commit_import_claim();
     read_refresh(peer).await;
 }
 
@@ -137,7 +137,7 @@ async fn activity_in_one_family_does_not_cover_rows_in_another() {
                 .unwrap()
                 .stamp_for_test();
         }
-        cell.commit_import_claim();
+        let _ = cell.commit_import_claim();
         cell.observe_basic_update(|afi, _| afi == Afi::Ipv4);
         tokio::time::advance(rustbgpd_rib::ERR_REFRESH_TIMEOUT).await;
         let may_retain = cell.finish_connection(Some(retained()), "test", |afi, _| {
@@ -165,7 +165,7 @@ async fn an_update_after_the_refresh_write_is_inside_the_basic_window() {
     session
         .send_route_refresh(Afi::Ipv4, Safi::Unicast)
         .unwrap();
-    session.gr_retained_connection.commit_import_claim();
+    let _ = session.gr_retained_connection.commit_import_claim();
     // The writer took the request and completed its write; it is held there.
     tokio::time::timeout(Duration::from_secs(1), paused)
         .await
@@ -198,7 +198,7 @@ async fn an_update_before_the_refresh_write_stays_outside_the_window() {
     session
         .send_route_refresh(Afi::Ipv4, Safi::Unicast)
         .unwrap();
-    session.gr_retained_connection.commit_import_claim();
+    let _ = session.gr_retained_connection.commit_import_claim();
     tokio::time::timeout(Duration::from_secs(1), admitted)
         .await
         .expect("the writer takes the request")
@@ -226,7 +226,7 @@ async fn an_update_before_the_refresh_request_stays_outside_the_window() {
     session
         .send_route_refresh(Afi::Ipv4, Safi::Unicast)
         .unwrap();
-    session.gr_retained_connection.commit_import_claim();
+    let _ = session.gr_retained_connection.commit_import_claim();
     read_refresh(&mut peer).await;
 
     tokio::time::advance(Duration::from_secs(360)).await;

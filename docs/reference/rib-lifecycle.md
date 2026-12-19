@@ -52,7 +52,7 @@ finishes the unit it is in, and one unit can be a whole table.
 | Kept private: ORF, ORR, conditional advertisement, peer-context policy, slow-peer isolation | Initial table **one turn** per receiver; not measured | Window; work grows with receivers | **paced** row cursor; fallback resync one turn | One turn per request | Members **paced** by command, a whole-table resync each; not measured | **paced** row cursor | Large fanout **paced**. Private single-best measured |
 | Add-Path send | As kept private; not measured | As kept private | As kept private; not measured with several paths | One turn per request | As kept private | As kept private; not measured with several paths | Large fanout uses narrow key pages. Not measured |
 | Dual-stack (IPv4 and IPv6 unicast) | As its row above; one table holds both families | As its row above | As above, per family | Per family | As its row above | Each family released separately | One selection turn, separate unicast pages per AFI |
-| Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN in teardown turn |
+| Unicast plus EVPN or VPN | Table build and initial table together in **one turn**; not measured | EVPN fanout in **bounded turns**; later input waits for it | EVPN and private VPN **paced** cursor; grouped VPN: member resync one turn | One turn; RT change walks the group VPN table | Members **paced** by command; not measured | Unicast as plain; VPN and EVPN selection one turn, private rows by cursor | Large unicast fanout **paced**. EVPN and VPN selection in teardown turn. Last member's group output **paced**, including VPN and per-client best paths, unless the group owns EVPN routes |
 | Labeled unicast | Initial table one turn; not measured | One message at a time; not measured | **paced** cursor per AFI; fallback resync one turn | One turn; not measured | Members **paced** by command; not measured | Selection one turn; rows by cursor; not timed | Labeled routes in teardown turn. Not measured |
 | Group member holding a private family | Private family built in the initial-table turn | Private family staged per receiver | EVPN or labeled cursor; far behind: a capture of the group table | As the family's row | Members **paced** by command; not measured | Private family follows from the resync ticks | By family. Large unicast and FlowSpec fanout **paced** |
 
@@ -973,7 +973,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   groups, with no dirty member, Add-Path, per-client best, ORF,
   RT-Constrain, VPN or other private family, and no route blocked by a
   role's OTC check in either group. Both groups must filter the same routes
-  for the same reasons (`stable_denials`). The check scans the smaller of
+  for the same reasons (`stable_denials`). An outstanding encoding refusal
+  also prevents a clean move. Once a policy move or resync settles a denied
+  prefix for a client with no remaining route to advertise, the earlier
+  refusal no longer blocks that client's next reload.
+  The check scans the smaller of
   the two filtered-route tables, up to 16,384 allocated hash buckets
   (14,336 routes) or 16,384 ordered entries. If both tables retain larger
   allocations, even a few remaining denials can cause a handoff. Two empty
@@ -1064,6 +1068,18 @@ changed sessions to the RIB, which moves them by one of three paths.
   and skip per-member resync
   (`batched_authoritative_pcb_cohort_commits_in_one_shared_transition` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
+  With route-server controls, a changed fallback list sends clients that
+  could be suppressed under either policy to the remaining-members path.
+  A lagging client in that cohort keeps its old policy and pending
+  withdrawals until its own command, even below 10,000 winners.
+  Other clients can still share the winning routes when only the winners
+  carry control tags. An announce-to-none rule can send the whole group
+  back. So can a changed control-tagged or OTC-blocked runner-up. Before
+  building a new table for a controlled group, the RIB takes the individual
+  path if any runner-up carries received standard or large communities,
+  even unrelated ones. This avoids building the table twice on refusal.
+  The shared build is not paged and the clean transition still excludes
+  per-client best.
 - **Remaining members, paced by command.** Every other changed member
   (ungrouped, still in its initial replay or a paced reconcile, per-client
   best outside a shared cohort, with an outbound prefix limit, held by a
@@ -1238,9 +1254,11 @@ private advertised routes, pending regroup baseline, OTC records and exact
 export rejections. When the last member disconnects, the same job frees
 the group's unicast and VPN tables, including per-client best paths,
 fallback paths and OTC records. If the last member was behind, the RIB
-first clears the group's pending unicast and VPN withdrawals in one pass,
-outside the page budget. Reflectors keep EVPN output private. Output
-replaced during collision or failover still retires in one turn.
+first clears the group's shared lists of pending unicast and VPN withdrawals
+in one pass, outside the page budget. The separate record of withdrawals
+during a selection hold is freed in pages. Reflectors keep EVPN output
+private. Output replaced during collision or failover still retires in
+one turn.
 
 Detached rows become inaccessible immediately. Terminal teardown also frees
 export-policy denial history. A restart that retains a family keeps that
@@ -1362,7 +1380,11 @@ session end behind a claimed export-policy change:
   waiting writer holds the queue once table growth has forced it to rescan
   64 pages of the current build. If a policy change needs a different
   destination, the initial build gives up its slot instead. Each count
-  adds up over one attempt.
+  adds up over one attempt. A live command waits for the partial table
+  to retire. For a plain policy-free build, divide the number of staged
+  slots (including holes) by 1,024 and round up to get the number of
+  cleanup turns. These are build turns, not elapsed time or turns spent
+  processing other input.
   In the tested shape, an UPDATE of 16,378 routes (16 route
   chunks of 1,024) keeps the log past half for 13 turns, so four back to
   back fit the budget and five spend it. That is not the largest UPDATE:
@@ -1376,6 +1398,11 @@ session end behind a claimed export-policy change:
   in
   [`tests/first_group_build.rs`](../../crates/rib/src/manager/tests/first_group_build.rs)).
 - While the end waits the peer's routes stay selected and advertised.
+  If the caller abandons a queued authoritative replacement for another
+  destination before acceptance, the next build turn releases its
+  reservation even during cleanup. Already admitted route chunks finish,
+  then the queue replays in order, skipping the abandoned command.
+  Cleanup keeps the build slot. An accepted reload still runs to completion.
 - Tests: `unrelated_update_passes_a_session_end_that_waits_for_the_cold_build`,
   `only_plain_route_input_from_another_peer_passes_a_retained_session_end`
   and `full_window_holds_the_ninth_session_end_at_the_head` in

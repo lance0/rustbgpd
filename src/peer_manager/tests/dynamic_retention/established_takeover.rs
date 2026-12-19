@@ -621,11 +621,12 @@ async fn takeover_respects_range_removal_and_admission_gates() {
     rib_task.abort();
 }
 
-/// Case 3 (disable, post-promotion range removal, and rollback reap):
+/// Case 3 (disable, post-promotion range removal, and idle release):
 /// disabling during takeover stops pending and primary; deleting the range
-/// after promotion or reaping via rollback cleans up the dormant retention.
+/// after promotion preserves an enabled member until it goes idle, and idle
+/// release of a disabled member cleans up the dormant retention.
 #[tokio::test]
-async fn takeover_respects_disable_post_promotion_removal_and_rollback() {
+async fn takeover_respects_disable_post_promotion_removal_and_idle_release() {
     // Disabling during takeover closes the pending candidate and stops primary.
     let (mut mgr, _rib_tx, rib_task) = manager_with_rib();
     let mut old = accept(&mut mgr).await;
@@ -668,7 +669,8 @@ async fn takeover_respects_disable_post_promotion_removal_and_rollback() {
     drop(old);
     rib_task.abort();
 
-    // Config rollback reap after promotion cleans up dormant retention.
+    // Idle release after range removal preserves the enabled promoted member,
+    // and once disabled cleans up both the peer and its dormant retention.
     let (mut mgr, rib_tx, rib_task) = manager_with_rib();
     let mut old = accept(&mut mgr).await;
     establish_restarting(&mut mgr, &mut old).await;
@@ -683,9 +685,13 @@ async fn takeover_respects_disable_post_promotion_removal_and_rollback() {
     assert!(mgr.retained_dynamic.contains_key(&key(MEMBER)));
     mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
     assert_eq!(
-        mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await,
-        1
+        mgr.release_unadmitted_idle_dynamic().await,
+        0,
+        "enabled promoted member survives range removal"
     );
+    assert!(mgr.peers.contains_key(&key(MEMBER)));
+    mgr.peers.get_mut(&key(MEMBER)).unwrap().enabled = false;
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
     assert!(mgr.peers.is_empty());
     assert!(mgr.retained_dynamic.is_empty());
     assert_eq!(mgr.dynamic_peer_count, 0);

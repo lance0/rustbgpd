@@ -112,6 +112,8 @@ enum Drive {
     ForwardRetryWalk,
     /// Forward owner rolling back a changed import after the source has exited.
     EndedImport,
+    /// A committed change for an idle dynamic member.
+    RetainedImport,
     /// One target moving the RFC 8212 import verdict (preflight qualifies it).
     Rfc8212Transition {
         established: bool,
@@ -655,6 +657,17 @@ const WAIT_SITES: &[WaitSite] = &[
         contract: Contract::Served,
         completion: Completion::Finished,
     },
+    WaitSite {
+        site: "policy.rs::settle_dynamic_imports",
+        awaits: "ordered EndRetainedThrough acknowledgement at policy commit",
+        drive: Drive::RetainedImport,
+        rib: RibHold::Reply(|update| matches!(update, RibUpdate::EndRetainedThrough { .. })),
+        session: answer_all,
+        additional_entry: None,
+        window: HELD_FOREVER,
+        contract: Contract::Served,
+        completion: Completion::Finished,
+    },
     // Deliberately served together with the rollback enqueue row above.
     WaitSite {
         site: "policy.rs::restore_resolved_policies",
@@ -1143,6 +1156,9 @@ fn answer_rib(
     capture: Option<&ConditionalAdvertisementCapture>,
 ) {
     match update {
+        RibUpdate::EndRetainedThrough { reply, .. } => {
+            let _ = reply.send(rustbgpd_rib::RetainedEnd::Nothing);
+        }
         RibUpdate::QueryInstalledExportChain { reply, .. } => {
             let _ = reply.send(None);
         }
@@ -1611,6 +1627,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         ),
         Drive::CatalogPolicyRefresh
         | Drive::EndedImport
+        | Drive::RetainedImport
         | Drive::HonorGracefulShutdown
         | Drive::HonorBlackhole
         | Drive::CompensatingReplay
@@ -1652,6 +1669,10 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
             .map_err(|failure| failure.message),
         Drive::EndedImport => {
             super::dynamic_retention::ended_import::drive_wait_site(manager).await;
+            Ok(())
+        }
+        Drive::RetainedImport => {
+            super::dynamic_retention::drive_retained_import_wait(manager).await;
             Ok(())
         }
         Drive::ApiPolicyImpact => manager
@@ -2079,7 +2100,7 @@ async fn run(row: &WaitSite) {
     let (handle, _) = spawn_session(second, true, gate.clone(), answer_all, false);
     insert_test_managed_peer_with_asn(&mut manager, second, 65003, handle, false);
     let _unnumbered = if matches!(row.drive, Drive::UnboundRetention) {
-        let (attached, channels) = super::unnumbered::attach_unbound_port(manager).await;
+        let (attached, channels) = Box::pin(super::unnumbered::attach_unbound_port(manager)).await;
         manager = attached;
         Some(channels)
     } else {
@@ -2179,6 +2200,7 @@ async fn run(row: &WaitSite) {
         | Drive::ForwardWalk { .. }
         | Drive::ForwardRetryWalk
         | Drive::EndedImport
+        | Drive::RetainedImport
         | Drive::ApiPolicyImpact
         | Drive::CatalogPolicyRefresh
         | Drive::HonorGracefulShutdown
@@ -2977,6 +2999,13 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
         "hot_apply_session_policy polls queue admission and reply together under \
          await_with_readiness_budget (500 ms); readiness is served, ordinary \
          operator reads stay fenced during the session step",
+    ),
+    (
+        "policy.rs::settle_dynamic_imports",
+        1,
+        "the live session send and retired registration's delivered wait are alternatives \
+         in the same join_all under await_with_readiness; admission, teardown and RIB \
+         replies share one batch deadline",
     ),
     (
         "policy.rs::try_apply_export_only_policy_cohort",
@@ -4400,6 +4429,8 @@ async fn readiness_ping_runs_while_commands_stay_queued() {
 /// label. The two notification reinsertion sites instead retain the same
 /// locally owned peer state, identity slot and retirement fence throughout;
 /// no mutating input or deletion can run during their owned session waits.
+/// A crashed primary's replacement keeps its peer's state the same way, so
+/// it fences only on the owned path that waits for the RIB.
 #[test]
 fn every_session_spawn_is_fenced_behind_deferred_rib_cleanup() {
     const FENCES: [&str; 2] = [

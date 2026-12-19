@@ -1203,6 +1203,23 @@ pub struct PacedApplyOutcome {
     pub cost: Option<PacedMemberCost>,
 }
 
+/// Answer to [`RibUpdate::EndRetainedThrough`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RetainedEnd {
+    /// This many retained routes ended; nothing else changed.
+    Ended {
+        /// Routes removed.
+        routes: usize,
+    },
+    /// No retained route was supplied by the named session or an earlier
+    /// one. Nothing changed.
+    Nothing,
+    /// Some retained route's supplier is not tracked (a family other than
+    /// unicast, or an emitter without session identity), so the end would
+    /// have to guess. Nothing changed.
+    Unproven,
+}
+
 /// Ordered acknowledgement for one member of an exact rollback-only export
 /// policy batch.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2336,11 +2353,27 @@ pub type RouteQueryFilter = Box<dyn Fn(&Route) -> bool + Send + Sync>;
 type OrderedRouteQuery = (Option<Afi>, Option<u64>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixRouteQuery {
+    pub(crate) prefix: Prefix,
+    pub(crate) known_total: Option<u64>,
+    pub(crate) filter_is_prefix_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RouteQueryPlan {
     Ordered(OrderedRouteQuery),
-    Prefix(Prefix),
+    Prefix(PrefixRouteQuery),
     /// An opaque filter that matches only this unicast family.
     Family(Afi),
+}
+
+/// Test-facing identity of a paged route filter's registered plan.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteQueryPlanKind {
+    Ordered,
+    Prefix,
+    Family,
 }
 
 static ROUTE_QUERY_PLANS: OnceLock<Mutex<HashMap<usize, RouteQueryPlan>>> = OnceLock::new();
@@ -2392,9 +2425,26 @@ pub fn prefix_route_query_filter(
     prefix: Prefix,
     filter: impl Fn(&Route) -> bool + Send + Sync + 'static,
 ) -> RouteQueryFilter {
+    prefix_route_query_filter_with_total(prefix, filter, None, false)
+}
+
+/// Build an exact-prefix filter that carries a continuation page's known total
+/// and whether the predicate is only the prefix equality.
+#[doc(hidden)]
+#[must_use = "the filter must be passed to a paged route query"]
+pub fn prefix_route_query_filter_with_total(
+    prefix: Prefix,
+    filter: impl Fn(&Route) -> bool + Send + Sync + 'static,
+    known_total: Option<u64>,
+    filter_is_prefix_only: bool,
+) -> RouteQueryFilter {
     registered_route_query_filter(
         move |route| route.prefix == prefix && filter(route),
-        RouteQueryPlan::Prefix(prefix),
+        RouteQueryPlan::Prefix(PrefixRouteQuery {
+            prefix,
+            known_total,
+            filter_is_prefix_only,
+        }),
     )
 }
 
@@ -2447,6 +2497,17 @@ fn route_query_plan(filter: &RouteQueryFilter) -> Option<RouteQueryPlan> {
         .copied()
 }
 
+/// The registered plan kind for `filter`, for API-level wiring tests.
+#[doc(hidden)]
+#[must_use]
+pub fn route_query_plan_kind(filter: &RouteQueryFilter) -> Option<RouteQueryPlanKind> {
+    match route_query_plan(filter)? {
+        RouteQueryPlan::Ordered(_) => Some(RouteQueryPlanKind::Ordered),
+        RouteQueryPlan::Prefix(_) => Some(RouteQueryPlanKind::Prefix),
+        RouteQueryPlan::Family(_) => Some(RouteQueryPlanKind::Family),
+    }
+}
+
 pub(crate) fn ordered_route_query(filter: &RouteQueryFilter) -> Option<OrderedRouteQuery> {
     match route_query_plan(filter)? {
         RouteQueryPlan::Ordered(query) => Some(query),
@@ -2455,8 +2516,12 @@ pub(crate) fn ordered_route_query(filter: &RouteQueryFilter) -> Option<OrderedRo
 }
 
 pub(crate) fn prefix_route_query(filter: &RouteQueryFilter) -> Option<Prefix> {
+    prefix_route_query_plan(filter).map(|query| query.prefix)
+}
+
+pub(crate) fn prefix_route_query_plan(filter: &RouteQueryFilter) -> Option<PrefixRouteQuery> {
     match route_query_plan(filter)? {
-        RouteQueryPlan::Prefix(prefix) => Some(prefix),
+        RouteQueryPlan::Prefix(query) => Some(query),
         RouteQueryPlan::Ordered(_) | RouteQueryPlan::Family(_) => None,
     }
 }
@@ -2466,8 +2531,14 @@ pub(crate) fn prefix_route_query(filter: &RouteQueryFilter) -> Option<Prefix> {
 pub(crate) fn route_query_family(filter: &RouteQueryFilter) -> Option<Afi> {
     match route_query_plan(filter)? {
         RouteQueryPlan::Ordered((family, _)) => family,
-        RouteQueryPlan::Prefix(Prefix::V4(_)) => Some(Afi::Ipv4),
-        RouteQueryPlan::Prefix(Prefix::V6(_)) => Some(Afi::Ipv6),
+        RouteQueryPlan::Prefix(PrefixRouteQuery {
+            prefix: Prefix::V4(_),
+            ..
+        }) => Some(Afi::Ipv4),
+        RouteQueryPlan::Prefix(PrefixRouteQuery {
+            prefix: Prefix::V6(_),
+            ..
+        }) => Some(Afi::Ipv6),
         RouteQueryPlan::Family(family) => Some(family),
     }
 }
@@ -3378,6 +3449,22 @@ pub enum RibUpdate {
     /// otherwise it is handled as the end it wraps. Only the hand-off sends
     /// it: every other session end keeps its authoritative handling.
     LateSessionEnd(Box<RibUpdate>),
+    /// End the routes `peer` retains (GR- or LLGR-stale) that session
+    /// `through` or an earlier session supplied, and keep those a later
+    /// session supplied. Session ids increase over the peer manager's
+    /// lifetime. Routes of a registered session are never stale, so a live
+    /// successor keeps its own. Whatever cannot be attributed is left alone
+    /// and answered [`RetainedEnd::Unproven`]. The reply follows the
+    /// removal in the same turn; ending a retired session's whole retention
+    /// is the teardown its own `PeerDown` applies, paced the same way.
+    EndRetainedThrough {
+        /// The peer whose retention is narrowed.
+        peer: PeerId,
+        /// The newest session whose retained routes end.
+        through: u64,
+        /// What was ended.
+        reply: oneshot::Sender<RetainedEnd>,
+    },
     /// Peer was *deleted* from the configuration (not a session flap):
     /// after clearing any remaining per-peer state, remove the peer's
     /// metric label sets so the exposition stops advertising a peer
@@ -3908,11 +3995,13 @@ pub enum RibUpdate {
     /// Destinations are the sessions registered for outbound updates plus,
     /// when `managed` is set, every managed peer without one, in
     /// destination order per key, keys in query order, at most `page_size`
-    /// entries per page. The caller bounds `keys` (non-empty, unique, at most
-    /// [`crate::manager::LOCAL_ROUTE_EXPORT_MAX_KEYS`]).
+    /// entries per page. The caller bounds `keys` (non-empty, unique parsed
+    /// keys, at most [`crate::manager::LOCAL_ROUTE_EXPORT_MAX_KEYS`]).
     QueryLocalRouteExport {
-        /// Local route keys, in walk order.
-        keys: Vec<(Prefix, u32)>,
+        /// Local route keys, in walk order. `None` holds the place of a key
+        /// the caller could not parse: it lists like a key with no local
+        /// route.
+        keys: Vec<Option<(Prefix, u32)>>,
         /// Managed peers, listed as not Established unless registered.
         managed: Option<Vec<ExportDestination>>,
         /// Resume here, provided the walk's state still matches the version
@@ -5285,6 +5374,7 @@ impl RibUpdate {
             | Self::RetireEorGraceInterface { .. }
             | Self::ReleasePeer { .. }
             | Self::RebindPeer { .. }
+            | Self::EndRetainedThrough { .. }
             | Self::PeerGracefulRestart { .. } => RibActorTurnKind::PeerLifecycle,
             Self::PeerFamilySendable { .. }
             | Self::PeerOrfUpdate { .. }

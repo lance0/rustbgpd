@@ -2037,6 +2037,17 @@ impl PolicyChain {
         Ok(canonical.into_bytes())
     }
 
+    /// Whether the resolver installed the built-in receiver rule for this
+    /// community. An operator rule matching the same marker does not count.
+    #[must_use]
+    pub fn honors_community(&self, marker: u32) -> bool {
+        self.policies
+            .iter()
+            .rev()
+            .take_while(|named| named.honor_tail)
+            .any(|named| honor_marker(&named.policy) == Some(marker))
+    }
+
     /// Whether some compiled guard probes the named external dataset
     /// (LAN-305). Dataset-swap callers use this exactly like the
     /// RPKI/ASPA `requires_*` gates: a content swap refreshes only the

@@ -252,11 +252,12 @@ const NLRI_PER_MSG: usize = 900;
 /// message under the 4096-byte maximum with headroom for attributes.
 const NLRI6_PER_MSG: usize = 500;
 const HOLD_TIME: u16 = 180;
-// Marker admin 65400 — deliberately NOT the route server's ASN (65500):
-// rs_control_communities defaults on for rs-clients, and RS-administered
-// standard communities are RFC 7947 control forms scrubbed from the wire,
-// which would hide these markers from the observers. Must match
-// gen-scenario.py's GENERATIONS / stable-out.
+// Marker admin 65400 — deliberately NOT the route server's ASN (4200000000):
+// rs_control_communities defaults on for rs-clients, and RFC 7947 control
+// forms are standard communities with admin 0 or a 16-bit RS ASN, or large
+// communities whose global admin is RS_ASN. A four-octet RS ASN cannot be a
+// standard-community admin, and 65400 is neither 0 nor RS_ASN, so these
+// markers pass through. Must match gen-scenario.py's GENERATIONS / stable-out.
 const COMMUNITY_GEN_A: u32 = (65_400 << 16) | 1_000;
 const COMMUNITY_GEN_B: u32 = (65_400 << 16) | 2_000;
 const COMMUNITY_STABLE: u32 = (65_400 << 16) | 9_000;

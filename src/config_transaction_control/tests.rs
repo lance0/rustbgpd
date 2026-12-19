@@ -676,7 +676,9 @@ fn runtime_config_coordinator_inventory_is_complete_and_closed() {
         1,
         "gNMI Set must carry one unary attachment context"
     );
-    let credential_reload = main.find("match credentials.reload()").unwrap();
+    let credential_reload = main
+        .find("match reload_sighup_credentials(credentials.clone()).await")
+        .unwrap();
     let credential_success = main[credential_reload..].find("Ok(generation) =>").unwrap();
     let credential_mutating = main[credential_reload..]
         .find("operation.advance_phase(RuntimeConfigSettlementPhase::Mutating)")
@@ -1986,7 +1988,7 @@ async fn fake_typed_transaction_manager_actor(
                 let previous = std::mem::replace(&mut *current, staged);
                 *snapshot_toml.lock().await = crate::config::persisted_config_document(&current)
                     .expect("typed fake staged config must serialize");
-                let rollback = TransactionConfigRollbackToken::capture(Box::new(previous), scope);
+                let rollback = TransactionConfigRollbackToken::capture(Box::new(previous));
                 control.faults.effect(TransactionTestActor::Typed);
                 transaction_test_reply(reply, Ok(rollback), fault).await;
             }
@@ -2274,6 +2276,53 @@ remote_asn = 65002
 import_policy_chain = ["f"]
 "#
     ))
+}
+
+/// Exercise the actual planner, stage, apply and persistence boundary with a
+/// peer manager whose dynamic session has already gone idle.
+pub(crate) async fn apply_live_policy_test_transaction(
+    peers: mpsc::Sender<PeerManagerCommand>,
+    internal: mpsc::Sender<InternalCommand>,
+    candidate_toml: String,
+    persist: bool,
+) {
+    let plan = plan_candidate(&peers, candidate_toml.clone(), String::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(plan.status, RuntimeConfigTransactionStatus::Committable);
+    let (config_tx, mut config_rx) = mpsc::channel(1);
+    let apply = apply_config_transaction_with_internal(
+        deps(None, peers, Some(config_tx), Vec::new()),
+        proto::ApplyConfigTransactionRequest {
+            expected_runtime_snapshot_token: plan.runtime_snapshot_token,
+            candidate_toml,
+            ..Default::default()
+        },
+        internal,
+    );
+    let save = async {
+        let Some(ConfigEvent::ConfigTransactionCommitted { ack: Some(ack), .. }) =
+            config_rx.recv().await
+        else {
+            panic!("expected a persistence request");
+        };
+        if persist {
+            ack.accept().await;
+        } else {
+            ack.fail_write("test refused persistence");
+        }
+    };
+    let (result, ()) = tokio::join!(apply, save);
+    if persist {
+        let response = result.unwrap();
+        assert!(response.human_text.contains("live policy-impact"));
+    } else {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, ConfigTransactionApplyError::FailedPrecondition(msg) if msg == "test refused persistence"),
+            "{error:?}"
+        );
+    }
 }
 
 fn dynamic_live_policy_toml(action: &str) -> String {
@@ -4424,10 +4473,9 @@ families = ["ipv4_unicast"]
                         }
                     };
                     let previous = std::mem::replace(&mut *current, staged);
-                    let _ = reply.send(Ok(TransactionConfigRollbackToken::capture(
-                        Box::new(previous),
-                        scope,
-                    )));
+                    let _ = reply.send(Ok(TransactionConfigRollbackToken::capture(Box::new(
+                        previous,
+                    ))));
                 }
                 InternalCommand::RestoreTransactionConfig { rollback, reply } => {
                     *current.lock().await = rollback.previous().clone();

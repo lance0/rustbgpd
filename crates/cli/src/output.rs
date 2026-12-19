@@ -603,6 +603,8 @@ pub struct JsonInboundPrefixLimit {
 pub struct JsonEffectiveNeighborPosture {
     pub next_hop_ownership: String,
     pub interpret_rfc1997: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accept_origin_validation_state: Option<bool>,
     pub rs_control_communities: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub orr_vantage: Option<String>,
@@ -2342,6 +2344,7 @@ mod tests {
             effective_posture: Some(JsonEffectiveNeighborPosture {
                 next_hop_ownership: "strict_peer".to_string(),
                 interpret_rfc1997: false,
+                accept_origin_validation_state: Some(false),
                 rs_control_communities: true,
                 orr_vantage: Some("192.0.2.7".to_string()),
             }),
@@ -2440,6 +2443,10 @@ mod tests {
             "strict_peer"
         );
         assert_eq!(value["effective_posture"]["interpret_rfc1997"], false);
+        assert_eq!(
+            value["effective_posture"]["accept_origin_validation_state"],
+            false
+        );
         assert_eq!(value["effective_posture"]["rs_control_communities"], true);
         assert_eq!(value["effective_posture"]["orr_vantage"], "192.0.2.7");
         assert_eq!(value["role"], "route_server");
@@ -2599,6 +2606,17 @@ mod tests {
         let value = serde_json::to_value(&detail).expect("JSON serialize");
         assert_eq!(value["graceful_shutdown_advertise_intent"], false);
         detail.graceful_shutdown_advertise_intent = None;
+        detail
+            .effective_posture
+            .as_mut()
+            .unwrap()
+            .accept_origin_validation_state = None;
+        let value = serde_json::to_value(&detail).expect("JSON serialize");
+        assert!(
+            value["effective_posture"]
+                .get("accept_origin_validation_state")
+                .is_none()
+        );
         detail.effective_posture = None;
         let value = serde_json::to_value(&detail).expect("JSON serialize");
         // Load-bearing: the nested shape is conditional on the optional

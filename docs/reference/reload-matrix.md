@@ -57,6 +57,7 @@ which cannot carry the config-file-only group fields: `admin_down`,
 `prefix_orf_receive`, `disable_ipv4_unicast`, `link_local_next_hop`, `bfd`, the slow-peer knobs,
 the per-family and received prefix limits, `max_prefix_action`,
 `max_prefix_warning_percent`, `next_hop_ownership`, `interpret_rfc1997`,
+`accept_origin_validation_state`,
 `rs_control_communities`, `send_non_transitive_extended_communities`,
 `fast_external_failover`, `log_level`, `route_flap_dampening`,
 `gr_eor_grace_time`, and `conditional_advertisements`. A sequential candidate that adds or changes one of them is
@@ -324,6 +325,7 @@ that rebuild sessions still require fresh scope resolution during planning.
 | `per_client_best` | live (effective next session) | RFC 7947 §2.3.2 per-client best-path selection mode. Registered with the RIB manager at session establishment (like `orr_vantage`); on SIGHUP the reconciler rebuilds the session so the new mode applies right away. |
 | `next_hop_ownership` | live (effective next session) | ADR-0107 pre-policy `NEXT_HOP` ownership enforcement for route-server clients (RFC 7948 §4.8). Bound at session establishment; on SIGHUP the reconciler rebuilds the session so the new mode applies right away. Annotated "session reset: session re-establish" by `rustbgpd --diff`. |
 | `interpret_rfc1997` | live (effective next session) | RFC 1997 `NO_EXPORT` egress enforcement (derived default: `true` unless `route_server_client` is set). Same session-re-establish bucket as `next_hop_ownership`. |
+| `accept_origin_validation_state` | live (effective next session) | RFC 8097 Origin Validation State ingress filter on external peers. Default `false` strips the community before import policy and RIB insertion; route-server clients and iBGP peers are exempt. Same session-re-establish bucket as `next_hop_ownership`. |
 | `rs_control_communities` | live (effective next session) | RFC 7947 §2.3.2 / RFC 8195 route-server control-community enforcement (derived default: `true` when `route_server_client` is set). Same session-re-establish bucket as `next_hop_ownership`. |
 | `role` | live (effective next session) | RFC 9234 BGP Role capability — advertised in OPEN. Compatibility check + NOTIFICATION 2/11 enforcement happen at OPEN time, so role changes require a session bounce to renegotiate. The §5 OTC procedures (driven by the local role) re-evaluate against the next received/emitted UPDATE. |
 | `strict_role` | live (effective next session) | Strict-mode toggle. On SIGHUP the reconciler rebuilds the session immediately and applies the new requirement to OPEN negotiation. |
@@ -343,6 +345,44 @@ that rebuild sessions still require fresh scope resolution during planning.
 
 ### Import replay and graceful restart
 
+**Dynamic neighbors that are already down.** When a reload, peer-group
+edit or configuration transaction commits a change to a dynamic neighbor's
+effective import policy, rustbgpd withdraws the routes it kept from that
+neighbor under Graceful Restart or Long-Lived Graceful Restart. This
+includes routes the new policy would still permit. An unchanged import
+policy leaves the routes and their deadlines alone.
+
+Changing the contents of a dataset used by the effective import policy
+counts as an import change. A down static neighbor with stale routes
+blocks that dataset reload before publication. A retained dynamic neighbor
+does not: rustbgpd withdraws its old routes only if the generation commits.
+A rollback, unchanged contents or an export-only reference leaves them alone.
+While the session's disconnect notice is still queued, the member is
+still on the active roster. If the dataset preflight refuses the reload,
+nothing changes. Retry after the member leaves that roster.
+
+For an accept-any range (`remote_asn = 0`), the import policy at acceptance
+includes the external `honor_blackhole` and `honor_graceful_shutdown` rules
+when enabled. Learning the local ASN in OPEN does not replace that policy.
+A later honor change skips live iBGP sessions. For retained routes,
+rustbgpd compares the new rules with the policy the session actually
+used. Changing the range for future connections does not by itself
+install those rules on a live session.
+
+If the neighbor reconnects during the change, routes it announces under
+the new policy survive the withdrawal, even if it disconnects again before
+commit. If rustbgpd cannot distinguish the old routes from the new ones
+or confirm their withdrawal, it reports the change as unconfirmed. Check
+the affected routes and `dynamic_neighbors.retained` in `rbgp doctor`.
+A policy edit that leaves the daemon running retries an unconfirmed
+withdrawal at the next import commit. An [honor change](#honor-knob-partial-apply)
+reports `known_partial` and retries on the next sequential SIGHUP if the
+peer manager answers but cannot confirm the withdrawal. Losing the peer
+manager's reply stops the daemon for recovery. So does an unconfirmed
+withdrawal at generation commit, during final SIGHUP snapshot adoption
+or after a configuration transaction has persisted. Restart the daemon
+before making another change in those cases.
+
 After an import policy change, the peer must replay its routes under the new
 chain. This includes catalog and named-set edits that change the peer's
 effective import policy. If the connection drops before replay finishes,
@@ -359,6 +399,7 @@ a live connection, requires a fresh replay under the restored policy. A
 disconnect before that replay finishes withdraws the routes even if the peer
 was quiet throughout the edit. If the peer stayed down from before the change
 through rollback, its retained routes keep their original expiry time.
+Rollback does not cancel a withdrawal still due from an earlier commit.
 
 With Enhanced Route Refresh, each affected family needs a refresh window
 opened under the new chain. The window closes at End-of-RIB-Refresh or when
@@ -518,6 +559,7 @@ static neighbors.
 | `per_client_best` | live (effective next session) | Inherited per-client best-path mode; same semantics as the neighbor field. |
 | `next_hop_ownership` | live (effective next session) | Inherited ADR-0107 ownership enforcement; same semantics as the neighbor field. |
 | `interpret_rfc1997` | live (effective next session) | Same as neighbor. |
+| `accept_origin_validation_state` | live (effective next session) | Inherited RFC 8097 ingress posture; same semantics as the neighbor field. |
 | `rs_control_communities` | live (effective next session) | Same as neighbor. |
 | `role` | live (effective next session) | |
 | `strict_role` | live (effective next session) | |
@@ -626,9 +668,8 @@ is left behind when:
 - its chains could not be resolved;
 - its session did not acknowledge the new chains (a policy update timeout or
   a departed session task), so the daemon keeps recording its prior chains;
-- its session did not confirm that routes Graceful Restart still holds from an
-  earlier connection were dropped, so some the new chains reject may remain;
-  or
+- the peer manager could not confirm withdrawal of retained routes, so
+  some routes the new chains reject may remain; or
 - it took the new chains but still owes follow-up work: the RIB rejected its
   new export chain, or the Route Refresh that re-evaluates its `Adj-RIB-In`
   was rejected, was not answered, or is still owed because the session ended
@@ -641,8 +682,19 @@ target counts as applied. Each left-behind peer is a failure and an
 unapplied identity named by its peer key, under the bucket
 `honor_graceful_shutdown.apply` or `honor_blackhole.apply`. Unlike other
 sequential-route failures, the reload continues with its remaining steps.
-The receipt describes only the latest SIGHUP. The per-peer `WARN` log lines
-remain.
+Final snapshot adoption does not retry the honor step or clear its failure.
+For a dynamic neighbor, the retry targets only the original supplier and
+earlier sessions, not routes refreshed by a reconnect. If the peer manager's
+own reply is lost, the reload stops for recovery instead of reporting
+`known_partial`. The receipt describes only the latest SIGHUP.
+
+An established neighbor without Route Refresh refuses a changed import
+policy and stays connected. If a dynamic neighbor then disconnects, the
+next unchanged SIGHUP withdraws routes it retained under the old policy.
+The reload stays `known_partial` until the RIB confirms the withdrawal.
+If both settings were refused, reverting only one still leaves the other
+change due. Restoring both settings to the values the neighbor ran before
+the retry keeps its routes and the original restart deadline.
 
 Nothing retries a left-behind peer on a timer. The next SIGHUP does, even with
 the file unchanged, so the operator action is to fix the cause and send
@@ -958,10 +1010,13 @@ before sending the configuration to the daemon. Below `operator_only`, a
 candidate sent over the API (diff, plan, or EVPN apply) may name only `.rpol`
 files, `rpol_roots` and dataset files that resolve under the running config's
 policy directories: its `[policy] rpol_roots` and the directories of its
-`.rpol` and dataset files. The daemon resolves those directories when it
-accepts the config at boot or on SIGHUP and holds them until the next accepted
-reload, so a directory or symlink replaced in between does not move them; a
-config committed over the API keeps the directories already resolved. An
+`.rpol` and dataset files. The daemon resolves each configured policy directory
+when that path is first accepted at boot or on a SIGHUP that introduces or
+changes it in the config text, and keeps that resolved identity across API
+commits and across subsequent SIGHUPs whose config still names the same path
+(logging a warning if the on-disk target moved). A directory or symlink swapped
+in between is therefore not adopted by a no-change or timer-driven SIGHUP; edit
+the config to name the new path and reload to adopt a new confinement root. An
 `rpol_roots` entry that is a regular file admits only that file, as a path the
 candidate names; the directory around it is not a policy directory. Unless
 another policy directory covers that directory, this has two consequences below

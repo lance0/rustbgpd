@@ -14,11 +14,13 @@
 //! a hand-off delivers after the session's task ended, and its answer is
 //! handled as its own run-loop event.
 
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use rustbgpd_api::peer_types::PeerKey;
+use rustbgpd_policy::PolicyChain;
 use rustbgpd_rib::{PeerId, PeerRetention, RibUpdate};
 use rustbgpd_transport::handle::RibRegistrationState;
 use rustbgpd_transport::{NeighborCounters, RibPeerSlot, SessionEndRetention};
@@ -45,6 +47,8 @@ pub(super) struct RetainedDynamicPeer {
     /// The last session of the neighbor that registered with the RIB, which
     /// its reconnect names as superseded when it registers in turn.
     pub(super) last_session: Option<u64>,
+    /// The supplier can outlive a change to the range for future accepts.
+    import_policy: Option<PolicyChain>,
     /// The retired primary's RIB registration and session id. The reconnect
     /// inherits it, so its `PeerUp` also waits for anything that session
     /// still delivers to the RIB after its task ended, such as its
@@ -82,8 +86,49 @@ pub(super) struct CandidateIdentity {
     pub(super) counters: NeighborCounters,
 }
 
+/// An unconfirmed withdrawal is due at any import commit. A refused
+/// install is conditional on the same honor step running with the same
+/// value after the supplier has gone down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ImportRetry {
+    Unconfirmed,
+    GracefulShutdown(bool),
+    Blackhole(bool),
+}
+
+impl ImportRetry {
+    /// Both commands install a combined chain, but a refusal can be due
+    /// solely to the other setting. Only the tail this step changes belongs
+    /// to its retry. Check at refusal, while the supplier is still known.
+    pub(super) fn applies_to(self, installed: Option<&PolicyChain>) -> bool {
+        let (marker, enabled) = match self {
+            Self::GracefulShutdown(enabled) => {
+                (rustbgpd_wire::COMMUNITY_GRACEFUL_SHUTDOWN, enabled)
+            }
+            Self::Blackhole(enabled) => (rustbgpd_wire::COMMUNITY_BLACKHOLE, enabled),
+            Self::Unconfirmed => return true,
+        };
+        installed.is_some_and(|chain| chain.honors_community(marker)) != enabled
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ImportEdit<'a> {
+    Policy { changed_datasets: &'a [String] },
+    Snapshot,
+    Honor(ImportRetry),
+}
+
 /// The checks that end each retention.
 pub(super) struct RetentionChecks {
+    /// Sessions still on the old policy between Stage and Apply, or ending
+    /// with replay debt after Apply. Only their own retirement binds a claim.
+    pub(super) claim_on_retirement: HashSet<u64>,
+    /// A reconnect can replace the retention before commit. Keep the original
+    /// handle and supplier watermark, never just the address or latest owner.
+    pub(super) pending_imports: BTreeMap<PeerKey, (PeerId, u64)>,
+    /// Independent steps can owe different supplier cutoffs at one address.
+    pub(super) outstanding_imports: BTreeMap<(PeerKey, ImportRetry), (PeerId, u64)>,
     /// The one batched RIB retention query in flight.
     pub(super) pass: Option<RetentionPass>,
     /// The retry delay after an unanswered query; doubles to a cap.
@@ -104,6 +149,9 @@ impl Default for RetentionChecks {
         Self {
             pass: None,
             backoff: RETENTION_RETRY,
+            claim_on_retirement: HashSet::new(),
+            pending_imports: BTreeMap::new(),
+            outstanding_imports: BTreeMap::new(),
             admission_dirty: false,
             orphaned: Vec::new(),
         }
@@ -137,7 +185,7 @@ impl PeerManager {
     pub(super) fn retain_dynamic_identity(
         &mut self,
         peer: &PeerKey,
-        managed: &ManagedPeerState,
+        managed: &mut ManagedPeerState,
         last_session: Option<u64>,
         end: SessionEndRetention,
         retired: (RibRegistrationState, u64),
@@ -152,6 +200,7 @@ impl PeerManager {
             managed.transport_config.neighbor_counters.clone(),
             managed.remote_asn,
             managed.transport_config.peer.hold_time,
+            managed.import_policy.take(),
             last_session,
             end,
             retired,
@@ -186,6 +235,13 @@ impl PeerManager {
         let counters = managed.transport_config.neighbor_counters.clone();
         let remote_asn = managed.remote_asn;
         let hold_time = managed.transport_config.peer.hold_time;
+        // Promotion reuses the primary's installed chain. The new actor
+        // still needs it; unlike an idle retirement we cannot move it out.
+        let import_policy = if end.theirs {
+            managed.import_policy.clone()
+        } else {
+            None
+        };
         // The retired primary had reached Established, so any older dormant
         // retention from a previous reconnect cycle is superseded by its end.
         self.remove_retained_dynamic(peer);
@@ -200,6 +256,7 @@ impl PeerManager {
             counters,
             remote_asn,
             hold_time,
+            import_policy,
             last_session,
             end,
             (registration.clone(), old_session_id),
@@ -219,6 +276,7 @@ impl PeerManager {
         counters: NeighborCounters,
         remote_asn: u32,
         hold_time: u16,
+        import_policy: Option<PolicyChain>,
         last_session: Option<u64>,
         end: SessionEndRetention,
         retired: (RibRegistrationState, u64),
@@ -247,6 +305,7 @@ impl PeerManager {
         let mut retained = RetainedDynamicPeer {
             slot,
             last_session,
+            import_policy: if end.theirs { import_policy } else { None },
             retired,
             counters,
             accepted,
@@ -263,6 +322,17 @@ impl PeerManager {
         };
         if !dormant && !end.theirs {
             log_retained(peer, &mut retained, None);
+        }
+        if self
+            .retention
+            .claim_on_retirement
+            .remove(&retained.retired.1)
+            && retained.theirs
+            && let (Some(handle), Some(through)) = (retained.slot.get(), retained.last_session)
+        {
+            self.retention
+                .pending_imports
+                .insert(peer.clone(), (handle, through));
         }
         self.retained_dynamic.insert(peer.clone(), retained);
         self.publish_retained_dynamic(peer);
@@ -489,6 +559,146 @@ impl PeerManager {
             }
             released.push(handle);
             self.release_side_handle(handle);
+        }
+    }
+
+    /// Compare the accepting range in each snapshot, not today's longest
+    /// match or the ASN learned at OPEN. A removed range has its own cleanup.
+    pub(super) fn claim_retained_dynamic_imports(
+        &mut self,
+        previous: &crate::config::Config,
+        edit: ImportEdit<'_>,
+    ) {
+        // Validation rejects duplicate effective prefixes in a snapshot.
+        fn ranges(
+            config: &crate::config::Config,
+        ) -> HashMap<(std::net::IpAddr, u8), &crate::config::DynamicNeighborConfig> {
+            config
+                .dynamic_neighbors
+                .iter()
+                .filter_map(|range| {
+                    let prefix = crate::config::effective_prefix_str(&range.prefix)?;
+                    Some((prefix, range))
+                })
+                .collect()
+        }
+        let include_primaries = !matches!(edit, ImportEdit::Policy { .. });
+        if self.retained_dynamic.is_empty() && (!include_primaries || self.dynamic_peer_count == 0)
+        {
+            return;
+        }
+        let current = &self.current_config;
+        let old_ranges = ranges(previous);
+        let new_ranges = ranges(current);
+        let mut by_group = HashMap::new();
+        let mut changed = |range: &AcceptedDynamicRange, installed: Option<&PolicyChain>| {
+            let key = (range.addr, range.prefix_len);
+            let (Some(old_range), Some(new_range)) = (old_ranges.get(&key), new_ranges.get(&key))
+            else {
+                return false;
+            };
+            if old_range.peer_group != range.peer_group || new_range.peer_group != range.peer_group
+            {
+                return false;
+            }
+            let name = new_range.peer_group.as_str();
+            let (old_asn, new_asn) = (old_range.remote_asn, new_range.remote_asn);
+            let Some((edited, next)) =
+                by_group.entry((name, old_asn, new_asn)).or_insert_with(|| {
+                    let old = previous
+                        .retained_dynamic_import(range.addr, old_asn, name)
+                        .ok()?;
+                    let mut new = current
+                        .retained_dynamic_import(range.addr, new_asn, name)
+                        .ok()?;
+                    super::generation::retain_installed_policy(old.as_ref(), &mut new);
+                    Some((old != new, new))
+                })
+            else {
+                // A sequential rename can temporarily break the winning reference.
+                return true;
+            };
+            // A sequential honor step changes only one tail. The other can
+            // still differ until the next command in this very reload.
+            if let ImportEdit::Honor(step) = edit {
+                return *edited && step.applies_to(installed);
+            }
+            // Dataset slots compare by name and kind, not by contents.
+            if let ImportEdit::Policy { changed_datasets } = edit
+                && !changed_datasets.is_empty()
+                && installed.is_some_and(|chain| {
+                    changed_datasets
+                        .iter()
+                        .any(|name| chain.references_dataset(name))
+                })
+            {
+                return true;
+            }
+            // A range edit only changes future accepts. Do not end a
+            // supplier for an unrelated publication or a return to the
+            // import it actually ran.
+            *edited
+                && match (installed, next.as_ref()) {
+                    (Some(old), Some(new)) => {
+                        !old.same_policies(new) && !super::generation::equivalent_rpol(old, new)
+                    }
+                    (None, None) => false,
+                    _ => true,
+                }
+        };
+        for (peer, retained) in &self.retained_dynamic {
+            if retained.theirs
+                && let (Some(handle), Some(through)) = (retained.slot.get(), retained.last_session)
+                && changed(&retained.accepted, retained.import_policy.as_ref())
+            {
+                self.retention
+                    .pending_imports
+                    .insert(peer.clone(), (handle, through));
+            }
+        }
+        if include_primaries {
+            for managed in self.peers.values() {
+                if managed
+                    .accepted_dynamic_range
+                    .as_ref()
+                    .is_some_and(|range| changed(range, managed.import_policy.as_ref()))
+                {
+                    self.retention
+                        .claim_on_retirement
+                        .insert(managed.session_id());
+                }
+            }
+        }
+    }
+
+    /// An acknowledged end through the idle member's last registration
+    /// settles all its suppliers. A narrower cutoff or a live reconnect
+    /// still needs the usual retention check.
+    pub(super) fn confirm_retained_end(&mut self, key: &PeerKey, peer: PeerId, through: u64) {
+        if let Some(retained) = self.retained_dynamic.get_mut(key)
+            && retained.check_at.is_some()
+            && retained.slot.get() == Some(peer)
+            && retained.last_session == Some(through)
+        {
+            retained.theirs = false;
+            retained.theirs_until = None;
+            self.publish_retained_dynamic(key);
+        }
+    }
+
+    /// A range-only stage has no policy Apply. Resolve the stage markers
+    /// before giving up ownership, including ends whose idle notice is still
+    /// queued. Never transfer a marker to a different primary at that address.
+    pub(super) fn claim_ended_staged_imports(&mut self) {
+        for id in std::mem::take(&mut self.retention.claim_on_retirement) {
+            if let Some(key) = self.peer_key_for_session(id)
+                && let Some(managed) = self.peers.get(&key)
+                && managed.session_id() == id
+                && managed.handle().session_end_retention().theirs
+                && let Some(peer) = managed.transport_config.rib_peer.get()
+            {
+                self.retention.pending_imports.insert(key, (peer, id));
+            }
         }
     }
 

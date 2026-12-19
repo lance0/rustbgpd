@@ -1078,7 +1078,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `send_hold_time`       | u32      | no       | (auto)  | RFC 9687 send hold timer in seconds: tear the session down when the peer stops draining its TCP socket for this long. 0 disables; non-zero must be > `hold_time`. Default: `max(480, 2 × hold_time)` per RFC 9687 §6. Pending outbound queue admission uses the same interval: with the writer's frame queue full and no write completing for that long, the session sends Cease/8; when the next frame's reserved byte allowance cannot fit the writer's byte budget, the send hold timer itself bounds the write in flight. When 0, admission still has the default finite resource deadline (Cease/8) for either wait, counted from the last completed write |
 | `slow_peer_threshold_pct` | u8    | no       | 50      | Slow-peer detection: backlog threshold as a percentage (1--100) of the outbound writer buffer. The peer is a slow-peer candidate while its buffered outbound updates stay at or above this fraction of the writer's frame capacity, or its writer's unwritten bytes stay at or above this fraction of the byte admission ceiling. That ceiling is the 655,358-byte writer budget less one maximum-size UPDATE, plus one byte (589,824 B with Extended Messages, 651,263 B without): the level at which admission waits for writes to complete, so 100 means byte-blocked |
 | `slow_peer_duration`   | u32      | no       | 30      | How long (seconds) the backlog must persist above the threshold before the peer is flagged slow (neighbor status flag, warn log, `bgp_peer_slow` metric). 0 disables detection. Purely observational unless `slow_peer_isolation` is set |
-| `slow_peer_isolation`  | bool     | no       | false   | Move a flagged-slow peer onto its own per-peer update path so it stops holding back its update-group's shared encode; it regroups automatically when the flag clears. Requires detection (`slow_peer_duration > 0`) |
+| `slow_peer_isolation`  | bool     | no       | false   | Move a flagged-slow peer onto its own per-peer update path so it stops holding back its update-group's shared encode; it regroups automatically when the flag clears. Only some moves are paged; the others resync the peer's whole table in one RIB turn, which delays other peers on a large table; see [Slow peers](operations.md#slow-peers-detection-and-isolation). Requires detection (`slow_peer_duration > 0`) |
 | `fast_external_failover` | bool  | no       | true    | Close this session at once when the kernel confirms the interface carrying it is down, instead of waiting for the hold timer. Applies only to eBGP sessions proven directly connected; see [Fast external failover](#fast-external-failover). Inherits from the peer group, then `[global]` |
 | `max_prefixes`         | u32      | no       | --      | Maximum prefixes accepted from the peer, all families together. Crossing it applies `max_prefix_action`: `shutdown` (default) tears the session down with Cease/1 and latches it off until explicit enable, unless `max_prefix_restart_seconds` is set; `warning` logs and keeps accepting. `block` applies only to the per-family bounds and is rejected while this is set |
 | `max_prefixes_ipv4_unicast`    | u32      | no       | --      | Maximum unique IPv4-unicast prefixes accepted (after import policy) before `max_prefix_action` applies; under the default `shutdown`, a latched teardown. Without Notification GR, Cease/1 carries RFC 4486 AFI/SAFI/bound data; with the N-bit, RFC 8538 Cease/9 encapsulates that complete Cease/1. Enforced independently of `max_prefixes` — each configured bound applies to its own count, the aggregate stays a global backstop (ADR-0108) |
@@ -1108,14 +1108,15 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `required_families`    | [string] | no       | `[]`    | Families that must appear in the final negotiated intersection; must be a subset of effective `families` |
 | `graceful_restart`     | bool     | no       | true    | Enable Graceful Restart receiving speaker (RFC 4724) |
 | `gr_restart_time`      | u16      | no       | 120     | Restart time advertised in GR capability (seconds, 1--4095) |
-| `gr_peer_restart_time_max` | u16  | no       | 4095    | Local upper bound on the peer-advertised Restart Time used for initial disconnected stale-route retention (seconds, 1--4095); requires `graceful_restart`; does not change this daemon's OPEN |
-| `gr_stale_routes_time` | u64      | no       | 360     | Time to retain stale routes after peer reconnects (seconds, 1--3600); requires `graceful_restart` |
+| `gr_peer_restart_time_max` | u16  | no       | 4095    | Local upper bound on the peer-advertised Restart Time used for initial disconnected stale-route retention (seconds, 1--4095); ignored when `graceful_restart` is off; does not change this daemon's OPEN |
+| `gr_stale_routes_time` | u64      | no       | 360     | Time to retain stale routes after peer reconnects (seconds, 1--3600); ignored when `graceful_restart` is off |
 | `gr_eor_grace_time`    | u16      | no       | 0 (off) | Planned-restart End-of-RIB grace window toward this static neighbor (seconds, at most the effective `gr_restart_time`); see [End-of-RIB grace window](#planned-restart-end-of-rib-grace-window) |
 | `route_server_client`  | bool     | no       | false   | Transparent route-server mode for eBGP peers (see below) |
 | `send_non_transitive_extended_communities` | bool | no | false | Permit non-transitive Extended Communities to cross a plain eBGP boundary. iBGP and `route_server_client` sessions always preserve them. Inherits from the peer-group |
 | `per_client_best`      | bool     | no       | false   | RFC 7947 §2.3.2 per-client best-path for route-server clients: advertise the best candidate allowed by export policy and the OTC egress rule of the local `role`. Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `next_hop_ownership`   | string   | no       | --      | ADR-0107 pre-policy NEXT_HOP ownership enforcement for route-server clients (RFC 7948 §4.8). `"strict_peer"` accepts a unicast announcement only when its complete wire next-hop identity is the advertising session's own address; non-conforming announcements are rejected before import policy (fail-closed, treat-as-withdraw). Requires `route_server_client = true`; inherits from the peer-group (see below) |
 | `interpret_rfc1997`    | bool     | no       | (derived) | Honor RFC 1997 `NO_EXPORT`/`NO_EXPORT_SUBCONFED` at egress: routes received with either community are not advertised to this neighbor when it is eBGP. Default: `true` unless `route_server_client = true` (route servers pass communities through transparently and let members enforce them). Inherits from the peer-group; set explicitly to override either default (see below) |
+| `accept_origin_validation_state` | bool | no | `false` | Accept RFC 8097 Origin Validation State Extended Communities from external (eBGP) peers. Default `false` drops these communities from received routes before policy evaluation and before the route enters the RIB; other extended communities are preserved and route-server clients and iBGP peers keep them. Inherits from the peer-group (see below) |
 | `rs_control_communities` | bool   | no       | (derived) | Interpret RFC 7947 §2.3.2 / RFC 8195 route-server control communities set by this member: per-target announce suppression, announce-only overrides, and prepend toward a target, keyed on the *target* peer's ASN. Acted-on control communities are scrubbed from this session's outbound announcements. Default: `true` when `route_server_client = true`, `false` otherwise. Inherits from the peer-group; set explicitly to override either default (see below) |
 | `role`                 | string   | no       | --      | Local BGP Role for RFC 9234 route-leak protection: `"provider"`, `"route_server"`, `"route_server_client"`, `"customer"`, or `"peer"` (eBGP only; `"rs"` and `"rs-client"` are accepted aliases) |
 | `strict_role`          | bool     | no       | false   | Require the peer to advertise a compatible BGP Role capability; only valid when `role` is set |
@@ -1132,7 +1133,7 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `import_policy`        | [table]  | no       | --      | Inline import policy statements (`[[neighbors.import_policy]]`, see [Policy entries](#policy-entries)); mutually exclusive with `import_policy_chain` |
 | `export_policy`        | [table]  | no       | --      | Inline export policy statements (`[[neighbors.export_policy]]`, see [Policy entries](#policy-entries)); mutually exclusive with `export_policy_chain` |
 | `conditional_advertisements` | [string] | no | `[]` | Names of [conditional advertisement](#conditional-advertisements) definitions attached to this static neighbor. A non-empty list replaces the peer group's list; an empty one inherits it |
-| `llgr_stale_time`      | u32      | no       | 0       | LLGR stale time in seconds (0 = disabled, max 16777215; RFC 9494); requires `graceful_restart` |
+| `llgr_stale_time`      | u32      | no       | 0       | LLGR stale time in seconds (0 = disabled, max 16777215; RFC 9494); ignored when `graceful_restart` is off |
 | `add_path`             | table    | no       | --      | Add-Path (RFC 7911) config table (see below)                         |
 | `log_level`            | string   | no       | --      | Override log level for this peer: `"error"`, `"warn"`, `"info"`, `"debug"`, or `"trace"` |
 
@@ -2678,6 +2679,7 @@ withdraws GR and LLGR routes if the peer could have sent them under the
 discarded policy. A live peer must replay under the restored policy before
 a disconnect can retain routes again. A peer that stayed down throughout
 the change and rollback keeps its routes and their original deadlines.
+A withdrawal already due from an earlier commit still applies.
 
 The stale-route timers, the long-lived stale timer and the Enhanced Route
 Refresh timeout sweep at their deadline, after the input the RIB had already
@@ -3192,10 +3194,13 @@ Withdrawals in the same UPDATE are always processed. A rejecting UPDATE
 logs at `warn` with the peer, the rejected prefixes, the offending next-hop
 tuple, and a stable `reason` token (`foreign_next_hop`,
 `unverified_link_local_companion`, or `unscoped_link_local`). Each reason
-logs only its 1st, 2nd, 4th, 8th, ... rejecting UPDATE per connection, and
-the line's `warning_updates` field gives that count; a reconnect starts the
-schedule again. `rbgp rib received <peer> --rejected` lists the retained
-rejected prefixes, including those from unlogged UPDATEs.
+ logs only its 1st, 2nd, 4th, 8th, ... rejecting UPDATE per connection, and
+ the line's `warning_updates` field gives that count; a reconnect starts the
+ schedule again. `rbgp rib received <peer> --rejected` lists the retained
+ rejected prefixes, including those from unlogged UPDATEs. Every rejected
+ announcement also increments `bgp_next_hop_ownership_blocked_total{peer,reason}`
+ without WARN gating; see
+ [key metrics](operations.md#key-metrics-to-watch).
 
 `next_hop_ownership` requires `route_server_client = true` and inherits from
 the peer-group. Unset means no ownership enforcement (RFC 7947 transparency
@@ -3237,6 +3242,30 @@ per_client_best = true       # this member cannot do Add-Path receive
 Precedence: if the session negotiates Add-Path send for a family, that
 family uses Add-Path and `per_client_best` is ignored for it — the
 negotiated capability outranks the fallback (this is not an error).
+
+#### RFC 8097 Origin Validation State communities (`accept_origin_validation_state`)
+
+RFC 8097 defines the non-transitive Origin Validation State Extended
+Community as type `0x43`, subtype `0x00`, with the state in the last octet:
+`0` valid, `1` not found, or `2` invalid. RFC 8097 §2 requires an eBGP speaker
+to remove the community from routes it did not validate itself. rustbgpd
+therefore drops Origin Validation State Extended Communities from every route
+received from an external (eBGP) peer before import policy runs and before the
+route enters the RIB or an iBGP export: policy and Adj-RIB-In never observe a
+foreign state, and other extended communities in the same attribute are kept.
+
+Set `accept_origin_validation_state = true` when the external peer is an
+adjacent AS under common administration whose validation state policy should
+inspect. It is accepted on any neighbor or peer-group and inherits like other
+posture knobs. iBGP peers always keep the community (RFC 8097 §2 does not ask
+an iBGP speaker to strip it), and route-server clients keep it transparently
+regardless of the setting so members can evaluate it themselves. The same
+treatment applies to the Partial-flavored Extended Communities attribute; when
+every community in an attribute is removed, the attribute is omitted.
+
+`rbgp neighbor <address>` reports the resolved value in the Effective
+Posture block, and `NeighborState.effective_posture` exposes it to API
+clients.
 
 #### RFC 1997 `NO_EXPORT` egress enforcement (`interpret_rfc1997`)
 
@@ -3305,7 +3334,8 @@ Full community matrix and evaluation ladder:
 
 To audit the result after neighbor, peer-group, and derived defaults are
 resolved, use `rbgp neighbor <address>`. Its Effective Posture block reports
-`next_hop_ownership`, `interpret_rfc1997`, `rs_control_communities`, and
+`next_hop_ownership`, `interpret_rfc1997`, `accept_origin_validation_state`,
+`rs_control_communities`, and
 `orr_vantage` from the running peer. `rbgp --json neighbor <address>` exposes
 the same values under `effective_posture`; an absent object means the daemon is
 too old to expose this view, not that the features are disabled. Static and
@@ -3839,7 +3869,11 @@ third of the total. Records are counted as each transfer is received:
   becomes a full revalidation.
 
 Each refusal is logged as `RTR session ended` with an `RPKI record limit`
-error. The cache shows as disconnected in `bgp_rpki_cache_connected` and in
+error and counted in
+[`bgp_rpki_rtr_record_limit_refusals_total{cache,limit}`](#monitoring)
+(`limit="per_cache"` for `max_records_per_cache`, `limit="total"` for
+`max_records_total`). `rbgp doctor` flags the cache and names the limit. The
+cache shows as disconnected in `bgp_rpki_cache_connected` and in
 `rbgp rpki caches` between attempts.
 
 ```toml
@@ -3972,6 +4006,7 @@ Prometheus metrics exposed at the configured metrics endpoint:
 | `bgp_rpki_cache_end_of_data_ready{cache}` | Retained validated End-of-Data readiness per cache; includes empty tables and remains ready through reconnect until flush or expiry |
 | `bgp_rpki_cache_connected{cache}` | Whether an RTR session to the cache is established; `0` whenever it is down, including while an ordinary disconnect's retained contribution is still in use |
 | `bgp_rpki_rtr_client_restarts_total{cache}` | Times the cache's RTR client panicked and restarted its session; the restart is handled as an ordinary session loss |
+| `bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` | Times the cache's RTR session was refused for exceeding `max_records_per_cache` (`limit="per_cache"`) or `max_records_total` (`limit="total"`); the last accepted data is retained and the next connection asks for a full table. `0` from startup for each configured cache and limit |
 | `bgp_rpki_task_restarts_total{task}` | Panics the VRP manager (`vrp_manager`) or a validation-table forwarder (`vrp_forwarder`, `aspa_forwarder`) recovered from in place |
 | `bgp_rpki_cache_resync_pending{cache}` | `1` while the VRP manager waits for a full table from the cache after a recovered panic, `0` otherwise. Until its expire, validation uses the cache's last applied data; after it the cache contributes nothing |
 | `bgp_rpki_cache_end_of_data_age_seconds{cache}` | Seconds since the cache's last accepted End of Data; present only while a contribution is retained, removed on flush or expiry |
@@ -5135,7 +5170,7 @@ BMP messages sent to collectors:
 | **Peer Up** (Type 3) | BGP session reaches Established (includes raw OPEN PDUs) |
 | **Peer Down** (Type 2) | BGP session leaves Established |
 | **Route Monitoring** (Type 0) | Inbound UPDATE received (pre-policy, raw PDU); with `rib_out_post`, also every outbound UPDATE (post-policy Adj-RIB-Out, RFC 8671); with `loc_rib`, every Loc-RIB best-path change plus the connect-time table dump (RFC 9069) |
-| **Stats Report** (Type 1) | Periodic per-peer export every 60s (exact pre-policy Adj-RIB-In counts: RFC 9972 type 19 per negotiated IPv4/IPv6-unicast family, plus the RFC 7854 type 7 and RFC 9972 type 18 total when no other family is negotiated, all omitted unless rejected-route retention is enabled with no eviction or max-prefix `Block` withholding since the session reset and unicast Add-Path receive is off; RFC 9972 post-policy Adj-RIB-In gauges type 20 + negotiated IPv4/IPv6-unicast types 21/23, omitted under effective unicast Add-Path receive; exact retained policy-rejection type 22 per negotiated IPv4/IPv6-unicast family, omitted when retention is disabled or has evicted an entry; exact per-path RPKI Invalid/Valid/NotFound types 35/36/37 per negotiated IPv4/IPv6-unicast family, omitted until a VRP table is authoritative and emitted as zero rows for authoritative empty families; post-policy Adj-RIB-Out gauges type 15 + per-AFI/SAFI type 17; with `loc_rib`, Loc-RIB gauges type 8 + per-AFI/SAFI type 10) |
+| **Stats Report** (Type 1) | Periodic per-peer export every 60s (exact pre-policy Adj-RIB-In counts: RFC 9972 type 19 per negotiated IPv4/IPv6-unicast family, plus the RFC 7854 type 7 and RFC 9972 type 18 total when no other family is negotiated, all omitted unless rejected-route retention is enabled with no eviction or max-prefix `Block` withholding since the session reset and unicast Add-Path receive is off; RFC 9972 post-policy Adj-RIB-In gauges: negotiated IPv4/IPv6-unicast types 21/23, omitted under effective unicast Add-Path receive, plus type 20 only when every negotiated family is IPv4/IPv6 unicast and effective unicast Add-Path receive is inactive (otherwise type 20 is omitted); exact retained policy-rejection type 22 per negotiated IPv4/IPv6-unicast family, omitted when retention is disabled or has evicted an entry; exact per-path RPKI Invalid/Valid/NotFound types 35/36/37 per negotiated IPv4/IPv6-unicast family, omitted until a VRP table is authoritative and emitted as zero rows for authoritative empty families; post-policy Adj-RIB-Out gauges type 15 + per-AFI/SAFI type 17; with `loc_rib`, Loc-RIB gauges type 8 + per-AFI/SAFI type 10) |
 | **Termination** (Type 5) | On coordinated daemon shutdown (and on client channel shutdown) |
 
 Route Monitoring messages carry the original raw BGP UPDATE PDU bytes

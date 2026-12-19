@@ -8,9 +8,9 @@ use std::time::Instant;
 
 use rustbgpd_api::peer_types::{
     CatalogMutationError, ConfigEvent, DynamicRangeTarget, HonorKnobPartial,
-    ImportValidationDependency, OwnedCatalogMutationOutcome, PeerGroupDefinition, PeerKey,
-    PeerLifecycleError, PeerManagerNeighborConfig, PolicySnapshotApplyError, ResolvedPeerPolicy,
-    RestoredPolicySnapshot,
+    ImportValidationDependency, NamedPolicyDefinition, OwnedCatalogMutationOutcome,
+    PeerGroupDefinition, PeerKey, PeerLifecycleError, PeerManagerNeighborConfig,
+    PolicySnapshotApplyError, ResolvedPeerPolicy, RestoredPolicySnapshot,
 };
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_fsm::SessionState;
@@ -30,15 +30,124 @@ use crate::config::{
     normalized_discard_path_attributes,
 };
 use crate::policy_admin::{
-    apply_config_event, apply_peer_group_definition, catalog_config_error, precheck_catalog_delete,
+    apply_config_event, apply_config_events, apply_peer_group_definition, catalog_config_error,
+    precheck_catalog_delete,
 };
 
 use super::ManagedPeerState;
 use super::conditional::ConditionalRequestError;
+use super::retained_dynamic::{ImportEdit, ImportRetry};
 use super::{
     CLEAN_STATE_QUERY_WINDOW, OperatorReadAdmission, PEER_POLICY_UPDATE_TIMEOUT,
     PEER_QUERY_TIMEOUT, PeerManager, RIB_REPLY_TIMEOUT, lifecycle::PeerReshapeSnapshotOutcome,
 };
+
+#[cfg(test)]
+pub(in crate::peer_manager) mod definition_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WORK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(in crate::peer_manager) fn begin() {
+        WORK.set(0);
+    }
+
+    pub(in crate::peer_manager) fn take() -> usize {
+        WORK.with(Cell::take)
+    }
+
+    pub(super) fn record(units: usize) {
+        WORK.with(|work| work.set(work.get() + units));
+    }
+}
+
+#[cfg(test)]
+fn record_definition_work(units: usize) {
+    definition_work::record(units);
+}
+
+#[cfg(not(test))]
+fn record_definition_work(_: usize) {}
+
+fn effective_chain_matches(
+    changed: &BTreeSet<String>,
+    matches: &mut BTreeSet<String>,
+    neighbor_chain: &[String],
+    neighbor_inline_empty: bool,
+    group_chain: &[String],
+    group_inline_empty: bool,
+    global: &[String],
+) {
+    let chain = if !neighbor_chain.is_empty() {
+        neighbor_chain
+    } else if !neighbor_inline_empty {
+        return;
+    } else if !group_chain.is_empty() {
+        group_chain
+    } else if !group_inline_empty {
+        return;
+    } else {
+        global
+    };
+    for name in chain {
+        record_definition_work(1);
+        if changed.contains(name) {
+            matches.insert(name.clone());
+        }
+    }
+}
+
+struct PolicyNeighborIndex<'a> {
+    addressed: BTreeMap<(&'a str, Option<&'a str>), &'a crate::config::Neighbor>,
+    interface_only: BTreeMap<&'a str, &'a crate::config::Neighbor>,
+}
+
+impl<'a> PolicyNeighborIndex<'a> {
+    fn new(config: &'a Config) -> Self {
+        let mut addressed = BTreeMap::new();
+        for neighbor in &config.neighbors {
+            record_definition_work(1);
+            addressed.insert(
+                (neighbor.address.as_str(), neighbor.interface.as_deref()),
+                neighbor,
+            );
+        }
+        let mut interface_only = BTreeMap::new();
+        for neighbor in config.neighbors.interface_only() {
+            record_definition_work(1);
+            if let Some(interface) = neighbor.interface.as_deref() {
+                interface_only.insert(interface, neighbor);
+            }
+        }
+        Self {
+            addressed,
+            interface_only,
+        }
+    }
+
+    fn record(&self, peer_key: &PeerKey) -> Option<std::borrow::Cow<'_, crate::config::Neighbor>> {
+        record_definition_work(1);
+        let address = peer_key.address.to_string();
+        if let Some(neighbor) = self
+            .addressed
+            .get(&(address.as_str(), peer_key.interface.as_deref()))
+        {
+            return Some(std::borrow::Cow::Borrowed(*neighbor));
+        }
+        let IpAddr::V6(learned) = peer_key.address else {
+            return None;
+        };
+        if !learned.is_unicast_link_local() {
+            return None;
+        }
+        let neighbor = self.interface_only.get(peer_key.interface.as_deref()?)?;
+        let mut bound = (*neighbor).clone();
+        bound.address = address;
+        Some(std::borrow::Cow::Owned(bound))
+    }
+}
 
 #[cfg(test)]
 #[path = "tests/rollback_target.rs"]
@@ -626,6 +735,12 @@ impl LazyRibBudget {
             *deadline += since.elapsed();
         }
     }
+}
+
+/// The producer whose FIFO must precede a selective withdrawal.
+enum DynamicImportOwner {
+    Session(tokio::sync::mpsc::Sender<rustbgpd_transport::PeerCommand>),
+    Retired(rustbgpd_transport::handle::RibRegistrationState),
 }
 
 /// An open outer import-retention scope, which is one operator edit or one
@@ -2286,7 +2401,7 @@ impl PeerManager {
         debug_assert!(self.import_retention_scope.is_some());
         self.import_retention_scope = None;
         if !committed {
-            self.pending_import_retention.clear();
+            self.discard_pending_import_retention();
             return Ok(());
         }
         if self.config_snapshot_staged {
@@ -2314,6 +2429,11 @@ impl PeerManager {
             return;
         }
         self.pending_import_retention.remove(peer_key);
+        if self.collect_dynamic_import_claim(peer_key) {
+            // The dynamic batch needs the RIB's reply, not just admission
+            // to the session FIFO. It shares the fan-out's RIB deadline.
+            return;
+        }
         let Err(error) = self.settle_import_retention_claim(peer_key).await else {
             return;
         };
@@ -2339,12 +2459,20 @@ impl PeerManager {
     ///
     /// Every claim is attempted once. A session that cannot confirm its
     /// ordered end leaves runtime state unknown: the policy edit committed, but
-    /// rows it denied may still be advertised. The claim stays outstanding
-    /// and the caller reports a typed ambiguity, never a clean success.
+    /// rows it denied may still be advertised. A later in-process commit
+    /// retries outstanding claims only if the caller can continue. Owned
+    /// generation and durable transaction failures fence for restart.
     pub(super) async fn commit_import_retention(&mut self) -> Result<(), PolicySnapshotFailure> {
         let mut claims = std::mem::take(&mut self.pending_import_retention);
         claims.extend(self.outstanding_import_retention.iter().cloned());
-        let mut unconfirmed = Vec::new();
+        claims.retain(|key| !self.collect_dynamic_import_claim(key));
+        let mut failures = Vec::new();
+        self.retry_dynamic_imports(&mut LazyRibBudget::default(), &mut failures)
+            .await;
+        let mut unconfirmed: Vec<_> = failures
+            .into_iter()
+            .map(|(peer, reason)| format!("{peer}: {reason}"))
+            .collect();
         for peer_key in claims {
             if let Err(error) = self.settle_import_retention_claim(&peer_key).await {
                 unconfirmed.push(format!("{peer_key}: {error}"));
@@ -2367,6 +2495,253 @@ impl PeerManager {
         ))
     }
 
+    /// Decide under the session's replay lock. If commit wins, the session
+    /// withholds GR on a later drop. Otherwise the bound supplier may be
+    /// this actor (idle notice still queued) or its retired predecessor.
+    fn collect_dynamic_import_claim(&mut self, key: &PeerKey) -> bool {
+        let Some(managed) = self.peers.get(key).filter(|m| m.is_dynamic) else {
+            return false;
+        };
+        if let Some(through) = managed.handle().commit_import_retention_claim() {
+            let peer = managed
+                .transport_config
+                .rib_peer
+                .get()
+                .expect("a retained dynamic connection has a resolved RIB identity");
+            self.retention
+                .pending_imports
+                .insert(key.clone(), (peer, through));
+        }
+        self.outstanding_import_retention.remove(key);
+        true
+    }
+
+    /// Snapshot adoption owns only the range edits it just published.
+    /// An earlier partial honor step has its own receipt and re-drive;
+    /// retrying it here would turn a known partial into a restart.
+    pub(super) async fn settle_snapshot_imports(&mut self) -> Result<(), String> {
+        let mut failures = Vec::new();
+        self.settle_dynamic_imports(&mut LazyRibBudget::default(), &mut failures)
+            .await;
+        if failures.is_empty() {
+            return Ok(());
+        }
+        Err(failures
+            .into_iter()
+            .map(|(peer, reason)| format!("{peer}: {reason}"))
+            .collect::<Vec<_>>()
+            .join("; "))
+    }
+
+    /// Take only this step's claims. Reversing the knob cancels a refusal,
+    /// not an unconfirmed withdrawal. A still-live supplier goes through
+    /// the normal install again and renews its claim if it refuses again.
+    fn take_dynamic_import_retries(&mut self, step: ImportRetry) {
+        let due = self
+            .retention
+            .outstanding_imports
+            .extract_if(.., |(_, reason), _| {
+                std::mem::discriminant(reason) == std::mem::discriminant(&step)
+            });
+        for ((key, reason), (peer, through)) in due {
+            if reason != step {
+                continue;
+            }
+            if step != ImportRetry::Unconfirmed
+                && self.peers.get(&key).is_some_and(|managed| {
+                    managed.session_id() == through
+                        && !managed.handle().session_end_retention().theirs
+                })
+            {
+                continue;
+            }
+            // A later edit may already cover more suppliers. Never widen
+            // a claim to a reconnect just because it now owns the address.
+            let pending = self
+                .retention
+                .pending_imports
+                .entry(key)
+                .or_insert((peer, through));
+            if pending.0 == peer {
+                pending.1 = pending.1.max(through);
+            }
+        }
+    }
+
+    fn record_refused_honor(
+        &mut self,
+        key: &PeerKey,
+        step: ImportRetry,
+        error: &PolicyApplyFailure,
+    ) {
+        if error.refused_without_effect()
+            && let Some(managed) = self.peers.get(key).filter(|m| m.is_dynamic)
+            && step.applies_to(managed.import_policy.as_ref())
+            && let Some(peer) = managed.transport_config.rib_peer.get()
+        {
+            self.retention
+                .outstanding_imports
+                .insert((key.clone(), step), (peer, managed.session_id()));
+        }
+    }
+
+    async fn retry_dynamic_imports(
+        &mut self,
+        budget: &mut LazyRibBudget,
+        failures: &mut Vec<(PeerKey, String)>,
+    ) -> usize {
+        self.take_dynamic_import_retries(ImportRetry::Unconfirmed);
+        self.settle_dynamic_imports(budget, failures).await
+    }
+
+    /// Also report whether the live external honor fan-out already
+    /// counted this address, even if a reconnect now owns it.
+    fn dynamic_import_owner(
+        &mut self,
+        key: &PeerKey,
+        peer: PeerId,
+        through: u64,
+    ) -> Option<(DynamicImportOwner, bool)> {
+        let live = self.peers.get(key);
+        let counted = live.is_some_and(|p| p.remote_asn != self.local_asn);
+        if let Some(primary) = live.filter(|m| {
+            m.is_dynamic
+                && m.session_id() == through
+                && m.transport_config.rib_peer.get() == Some(peer)
+        }) {
+            // delivered() only covers a tail handed off at task exit.
+            // Before then, the actor's own FIFO can still hold the GR.
+            return Some((
+                DynamicImportOwner::Session(primary.handle().commands_sender()),
+                counted,
+            ));
+        }
+        let retained = self
+            .retained_dynamic
+            .get_mut(key)
+            .filter(|r| r.theirs && r.slot.get() == Some(peer))?;
+        if retained.check_at.is_some() {
+            retained.check_at = Some(tokio::time::Instant::now());
+        }
+        Some((
+            DynamicImportOwner::Retired(retained.retired.0.clone()),
+            counted,
+        ))
+    }
+
+    /// The address may now have a new speaker, and even the same speaker
+    /// may have restarted again. Wait for its current teardown tail, but
+    /// end only suppliers up to the registration captured by the edit.
+    async fn settle_dynamic_imports(
+        &mut self,
+        budget: &mut LazyRibBudget,
+        failures: &mut Vec<(PeerKey, String)>,
+    ) -> usize {
+        use rustbgpd_rib::RetainedEnd;
+
+        self.claim_ended_staged_imports();
+        let claims = std::mem::take(&mut self.retention.pending_imports);
+        if claims.is_empty() {
+            return 0;
+        }
+        let deadline = budget.deadline();
+        let tx = self.rib_tx.clone();
+        let mut additional = 0;
+        let mut ends = Vec::with_capacity(claims.len());
+        for (key, (peer, through)) in claims {
+            let Some((owner, counted)) = self.dynamic_import_owner(&key, peer, through) else {
+                continue;
+            };
+            additional += usize::from(!counted);
+            let rib_tx = &tx;
+            ends.push(async move {
+                let end = async {
+                    let (reply, answer) = oneshot::channel();
+                    match owner {
+                        DynamicImportOwner::Session(commands) => {
+                            // timeout_at polls ready work before its timer.
+                            // A slot can also free while this batch is suspended.
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(walk_budget_spent());
+                            }
+                            let slot = commands.reserve().await.map_err(|_| {
+                                "retention owner exited before withdrawal".to_owned()
+                            })?;
+                            if tokio::time::Instant::now() >= deadline {
+                                return Err(walk_budget_spent());
+                            }
+                            slot.send(rustbgpd_transport::PeerCommand::EndRetainedThrough {
+                                peer,
+                                through,
+                                reply,
+                            });
+                        }
+                        DynamicImportOwner::Retired(registration) => {
+                            registration.delivered().await;
+                            admit_rib_command_before(
+                                rib_tx,
+                                deadline,
+                                RibUpdate::EndRetainedThrough {
+                                    peer,
+                                    through,
+                                    reply,
+                                },
+                            )
+                            .await?;
+                        }
+                    }
+                    match answer.await {
+                        Ok(RetainedEnd::Ended { .. } | RetainedEnd::Nothing) => Ok(()),
+                        Ok(RetainedEnd::Unproven) => {
+                            Err("retained route supplier unproven".to_owned())
+                        }
+                        Err(_) => Err("RIB dropped retained-route end reply".to_owned()),
+                    }
+                };
+                let result = tokio::time::timeout_at(deadline, end)
+                    .await
+                    .unwrap_or_else(|_| Err(walk_budget_spent()));
+                (key, peer, through, result)
+            });
+        }
+        if ends.is_empty() {
+            return 0;
+        }
+        // An earlier answer could postpone rechecking a now-empty slot.
+        // Other members of the cancelled batch remain due.
+        if let Some(pass) = self.retention.pass.take() {
+            pass.answer.abort();
+        }
+        let results = self
+            .await_with_readiness(
+                futures::future::join_all(ends),
+                OperatorReadAdmission::Served,
+            )
+            .await;
+        // Claims are unique. Only the preceding live fan-out can already
+        // have reported a failure for the same peer.
+        let live_failures = failures.len();
+        for (key, peer, through, result) in results {
+            if let Err(reason) = result {
+                self.retention
+                    .outstanding_imports
+                    .insert((key.clone(), ImportRetry::Unconfirmed), (peer, through));
+                if let Some((_, detail)) = failures[..live_failures]
+                    .iter_mut()
+                    .find(|(failed, _)| failed == &key)
+                {
+                    detail.push_str("; ");
+                    detail.push_str(&reason);
+                } else {
+                    failures.push((key, reason));
+                }
+            } else {
+                self.confirm_retained_end(&key, peer, through);
+            }
+        }
+        additional
+    }
+
     /// Attempt one committed claim. It stays outstanding, for a later commit
     /// to retry, until its end is confirmed.
     async fn settle_import_retention_claim(
@@ -2387,6 +2762,8 @@ impl PeerManager {
     /// Outstanding claims from earlier committed transactions stay owed.
     pub(super) fn discard_pending_import_retention(&mut self) {
         self.pending_import_retention.clear();
+        self.retention.pending_imports.clear();
+        self.retention.claim_on_retirement.clear();
     }
 
     /// One peer's post-commit purge. A failed delivery is settled only by
@@ -2400,7 +2777,7 @@ impl PeerManager {
         let Some(managed) = self.peers.get(peer_key) else {
             return Ok(());
         };
-        if !managed.handle().commit_import_retention_claim() {
+        if managed.handle().commit_import_retention_claim().is_none() {
             return Ok(());
         }
         let commands = managed.handle().commands_sender();
@@ -4888,6 +5265,9 @@ impl PeerManager {
         static_targets: Vec<ResolvedPeerPolicy>,
         dynamic_ranges: Vec<DynamicRangeTarget>,
     ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotApplyError> {
+        // Transfer ended primaries even when their idle notice is queued.
+        // The walk now owns the remaining sessions and replay evidence.
+        self.claim_ended_staged_imports();
         let targets = self.resolve_policy_impact_targets(static_targets, &dynamic_ranges)?;
         self.apply_resolved_policy_snapshot_with_prestage_reads(
             targets,
@@ -4908,6 +5288,7 @@ impl PeerManager {
         priors: Vec<ResolvedPeerPolicy>,
         dynamic_ranges: Vec<DynamicRangeTarget>,
     ) -> Result<RestoredPolicySnapshot, PolicySnapshotApplyError> {
+        self.retention.claim_on_retirement.clear();
         let targets = self.resolve_policy_impact_targets(priors, &dynamic_ranges)?;
         self.restore_resolved_policy_snapshot(targets, false, OperatorReadAdmission::Served)
             .await
@@ -6174,6 +6555,7 @@ impl PeerManager {
             .conditional_set(candidate)
             .map_err(|error| format!("conditional advertisements: {error}"))?;
         let mut dependents = Vec::new();
+        let mut stores = crate::config::ChunkedSetStore::default();
         for (peer, managed) in &self.peers {
             let mut import = references(&managed.import_policy);
             let mut export = references(&managed.export_policy)
@@ -6188,7 +6570,11 @@ impl PeerManager {
                         .then(|| Self::policy_resolution_neighbor(candidate, peer.address, managed))
                 });
             if let Some(neighbor) = neighbor {
-                match candidate.effective_policy_for_neighbor(&neighbor, managed.rfc8212_external) {
+                match candidate.effective_policy_for_neighbor_in(
+                    &neighbor,
+                    managed.rfc8212_external,
+                    stores.next_store(),
+                ) {
                     Ok(chains) => {
                         import |= references(&chains.import);
                         export |= references(&chains.export);
@@ -7587,8 +7973,8 @@ impl PeerManager {
             .await
         {
             Ok(priors) => {
-                if let Some(name) = migrated_policy {
-                    self.current_config.policy.definitions.remove(&name);
+                if let Some(candidate) = candidate {
+                    self.replace_current_config(candidate);
                 }
                 self.metrics.record_policy_generation_loaded();
                 self.reap_retired_policy_routes(&prior);
@@ -7596,6 +7982,75 @@ impl PeerManager {
             }
             Err(failure) => (failure.into_owned_outcome(), 0),
         }
+    }
+
+    fn policy_definition_dependents(
+        &self,
+        config: &Config,
+        changed: &BTreeSet<String>,
+    ) -> BTreeMap<PeerKey, BTreeSet<String>> {
+        let neighbors = PolicyNeighborIndex::new(config);
+        let mut dependents = BTreeMap::new();
+        for (peer_key, managed) in &self.peers {
+            let neighbor = neighbors.record(peer_key);
+            let group_name = match neighbor.as_deref() {
+                Some(neighbor) => neighbor.peer_group.as_deref(),
+                None => managed.peer_group.as_deref(),
+            };
+            let group = group_name.and_then(|name| config.peer_groups.get(name));
+            let (neighbor_import, neighbor_import_empty, neighbor_export, neighbor_export_empty) =
+                match neighbor.as_deref() {
+                    Some(neighbor) => (
+                        neighbor.import_policy_chain.as_slice(),
+                        neighbor.import_policy.is_empty(),
+                        neighbor.export_policy_chain.as_slice(),
+                        neighbor.export_policy.is_empty(),
+                    ),
+                    None => (&[][..], true, &[][..], true),
+                };
+            let (group_import, group_import_empty, group_export, group_export_empty) = match group {
+                Some(group) => (
+                    group.import_policy_chain.as_slice(),
+                    group.import_policy.is_empty(),
+                    group.export_policy_chain.as_slice(),
+                    group.export_policy.is_empty(),
+                ),
+                None => (&[][..], true, &[][..], true),
+            };
+            let mut matches = BTreeSet::new();
+            effective_chain_matches(
+                changed,
+                &mut matches,
+                neighbor_import,
+                neighbor_import_empty,
+                group_import,
+                group_import_empty,
+                &config.policy.import_chain,
+            );
+            effective_chain_matches(
+                changed,
+                &mut matches,
+                neighbor_export,
+                neighbor_export_empty,
+                group_export,
+                group_export_empty,
+                &config.policy.export_chain,
+            );
+            if !matches.is_empty() {
+                dependents.insert(peer_key.clone(), matches);
+            }
+        }
+        dependents
+    }
+
+    fn affected_policy_definition_peers(
+        &self,
+        config: &Config,
+        changed: &BTreeSet<String>,
+    ) -> Vec<PeerKey> {
+        self.policy_definition_dependents(config, changed)
+            .into_keys()
+            .collect()
     }
 
     pub(super) async fn apply_policy_change_owned(
@@ -7649,12 +8104,111 @@ impl PeerManager {
         if next_config == self.current_config {
             return OwnedCatalogMutationOutcome::Success;
         }
+        let affected_peers = match affected_peers {
+            Some(peers) => Some(peers),
+            None => match &event {
+                ConfigEvent::SetPolicy { name, .. } => {
+                    let changed = BTreeSet::from([name.clone()]);
+                    Some(self.affected_policy_definition_peers(&next_config, &changed))
+                }
+                _ => None,
+            },
+        };
         match self
             .refresh_policies_for_config(next_config, affected_peers)
             .await
         {
             Ok(applied) => {
-                self.publish_policy_config_event(&event, applied);
+                self.publish_policy_config_event(&event, applied.len());
+                OwnedCatalogMutationOutcome::Success
+            }
+            Err(failure) => failure.into_owned_outcome(),
+        }
+    }
+
+    pub(super) async fn apply_policy_changes_owned(
+        &mut self,
+        definitions: Vec<(String, NamedPolicyDefinition)>,
+    ) -> OwnedCatalogMutationOutcome {
+        self.begin_import_retention_scope();
+        let outcome = Box::pin(self.apply_policy_changes_owned_inner(definitions)).await;
+        self.finish_catalog_import_retention(outcome).await
+    }
+
+    async fn apply_policy_changes_owned_inner(
+        &mut self,
+        definitions: Vec<(String, NamedPolicyDefinition)>,
+    ) -> OwnedCatalogMutationOutcome {
+        if definitions.is_empty() {
+            return OwnedCatalogMutationOutcome::Success;
+        }
+        let mut events = Vec::with_capacity(definitions.len());
+        for (name, definition) in definitions {
+            let event = ConfigEvent::SetPolicy {
+                name,
+                definition,
+                ack: None,
+            };
+            if let Err(error) = precheck_catalog_delete(&self.current_config, &event) {
+                return OwnedCatalogMutationOutcome::RejectedNoEffect(error);
+            }
+            if let ConfigEvent::SetPolicy { name, .. } = &event
+                && let Some(entry) = self.current_config.policy.rpol.policies.get(name)
+            {
+                return OwnedCatalogMutationOutcome::RejectedNoEffect(
+                    CatalogMutationError::FailedPrecondition(format!(
+                        "policy {name:?} is defined by rpol file {:?}; rpol and TOML policies share one namespace",
+                        entry.path
+                    )),
+                );
+            }
+            events.push(event);
+        }
+        let mut next_config = self.current_config.clone();
+        if let Err(error) = apply_config_events(&mut next_config, &events) {
+            return OwnedCatalogMutationOutcome::RejectedNoEffect(catalog_config_error(error));
+        }
+        if next_config == self.current_config {
+            return OwnedCatalogMutationOutcome::Success;
+        }
+        let changed_names: BTreeSet<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                ConfigEvent::SetPolicy { name, .. } => Some(name.clone()),
+                _ => None,
+            })
+            .collect();
+        let dependents = self.policy_definition_dependents(&next_config, &changed_names);
+        let affected: Vec<PeerKey> = dependents.keys().cloned().collect();
+        match self
+            .refresh_policies_for_config(next_config, Some(affected))
+            .await
+        {
+            Ok(applied) => {
+                // Count only peers the snapshot actually installed, not every
+                // candidate whose effective chain named the definition: an
+                // unresolvable retained dynamic peer keeps its prior chains.
+                let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+                for applied_peer in &applied {
+                    let peer_key =
+                        PeerKey::new(applied_peer.address, applied_peer.interface.clone());
+                    if let Some(names) = dependents.get(&peer_key) {
+                        for name in names {
+                            if changed_names.contains(name) {
+                                *counts.entry(name.as_str()).or_default() += 1;
+                            }
+                        }
+                    }
+                }
+                for event in &events {
+                    let count = match event {
+                        ConfigEvent::SetPolicy { name, .. } => {
+                            counts.get(name.as_str()).copied().unwrap_or(0)
+                        }
+                        _ => 0,
+                    };
+                    self.publish_policy_config_event(event, count);
+                }
                 OwnedCatalogMutationOutcome::Success
             }
             Err(failure) => failure.into_owned_outcome(),
@@ -7708,8 +8262,7 @@ impl PeerManager {
     /// Shared catalog-change fan-out: resolve every affected peer's
     /// chains against `next_config`, commit them through the rollback-capable
     /// resolved-policy snapshot path, then adopt `next_config` as the
-    /// manager's snapshot. Returns the number of peers whose chains
-    /// were applied.
+    /// manager's snapshot. Returns the peers whose chains were applied.
     /// ADR-0137: install the candidate's conditional advertisements before
     /// its chains, so a changed `advertise_policy` gates before any
     /// re-evaluated export can reach the wire. A failed snapshot restores the
@@ -7768,7 +8321,7 @@ impl PeerManager {
         &mut self,
         next_config: Config,
         affected_peers: Option<Vec<PeerKey>>,
-    ) -> Result<usize, PolicySnapshotFailure> {
+    ) -> Result<Vec<ResolvedPeerPolicy>, PolicySnapshotFailure> {
         let peers: Vec<PeerKey> = affected_peers.map_or_else(
             || self.peers.keys().cloned().collect(),
             |peers| {
@@ -7821,7 +8374,7 @@ impl PeerManager {
         self.metrics.record_policy_generation_loaded();
         self.replace_current_config(next_config);
         self.reconcile_stale_dynamic_max_prefix_restarts();
-        Ok(applied.len())
+        Ok(applied)
     }
 
     fn resolve_catalog_targets(
@@ -7839,6 +8392,7 @@ impl PeerManager {
         // and may leave the existing per-peer retry intent armed.
         let resolve_started = Instant::now();
         let mut targets: Vec<ResolvedPeerPolicy> = Vec::new();
+        let mut stores = crate::config::ChunkedSetStore::default();
         for peer_key in peers {
             let Some(managed) = self.peers.get(&peer_key) else {
                 continue;
@@ -7880,7 +8434,11 @@ impl PeerManager {
             // so a re-resolution cannot drop enforcement on a wildcard-accepted
             // session whose sentinel ASN was replaced at OPEN.
             let chains = next_config
-                .effective_policy_for_neighbor(&neighbor, managed.rfc8212_external)
+                .effective_policy_for_neighbor_in(
+                    neighbor.as_ref(),
+                    managed.rfc8212_external,
+                    stores.next_store(),
+                )
                 .map(|resolved| (resolved.import, resolved.export));
             let (import_policy, export_policy) = match chains {
                 Ok(chains) => chains,
@@ -8006,6 +8564,7 @@ impl PeerManager {
             per_client_best: None,
             next_hop_ownership: None,
             interpret_rfc1997: None,
+            accept_origin_validation_state: None,
             rs_control_communities: None,
             role: None,
             strict_role: None,
@@ -8103,12 +8662,35 @@ impl PeerManager {
         }
     }
 
+    async fn commit_honor_dynamic_imports(
+        &mut self,
+        next: Config,
+        step: ImportRetry,
+        redrive: bool,
+        budget: &mut LazyRibBudget,
+        failures: &mut Vec<(PeerKey, String)>,
+    ) -> usize {
+        if !redrive {
+            let previous = self.replace_current_config(next);
+            if self.import_retention_scope.is_none() {
+                // Wildcard accepts that learned our ASN skip the live
+                // eBGP walk but may have ended with an external honor tail.
+                self.claim_retained_dynamic_imports(&previous, ImportEdit::Honor(step));
+            }
+            self.reconcile_stale_dynamic_max_prefix_restarts();
+        }
+        if self.import_retention_scope.is_some() || self.config_snapshot_staged {
+            return 0;
+        }
+        self.retry_dynamic_imports(budget, failures).await
+    }
+
     /// This fan-out and [`Self::set_honor_blackhole`] open no
     /// import-retention scope and do not check the RIB's queue for room
     /// first. Each neighbor is its own best-effort edit, every RIB wait
     /// shares the fan-out's one budget, and a neighbor that runs out of it is
-    /// reported in the partial result: a full queue neither refuses the knob
-    /// nor leaves the daemon in an unknown state.
+    /// reported in the partial result. The next unchanged SIGHUP retries
+    /// unconfirmed withdrawals. Losing the manager's own reply still fences.
     #[expect(clippy::too_many_lines, reason = "preserve fan-out order")]
     pub(super) async fn set_honor_graceful_shutdown(
         &mut self,
@@ -8122,6 +8704,8 @@ impl PeerManager {
             honor_work::command();
         }
         let redrive = self.current_config.global.honor_graceful_shutdown == enabled;
+        let step = ImportRetry::GracefulShutdown(enabled);
+        self.take_dynamic_import_retries(step);
 
         // Best-effort fan-out: precompute every EBGP peer's resolved chains
         // against the *new* snapshot, advance the snapshot unconditionally,
@@ -8162,6 +8746,7 @@ impl PeerManager {
         let mut rib_budget = LazyRibBudget::default();
         // Likewise one retry allowance for the sessions slow to answer.
         let mut window = CleanStateQueryWindow::default();
+        let mut stores = crate::config::ChunkedSetStore::default();
         for peer_key in targets {
             let address = peer_key.address;
             let Some(managed) = self.peers.get(&peer_key) else {
@@ -8181,7 +8766,11 @@ impl PeerManager {
                 honor_work::resolution();
             }
             let chains = next_config
-                .effective_policy_for_neighbor(&neighbor, managed.rfc8212_external)
+                .effective_policy_for_neighbor_in(
+                    &neighbor,
+                    managed.rfc8212_external,
+                    stores.next_store(),
+                )
                 .map(|resolved| (resolved.import, resolved.export));
             let (mut import_policy, mut export_policy) = match chains {
                 Ok(c) => c,
@@ -8230,6 +8819,7 @@ impl PeerManager {
                 .await;
             let apply_failed = apply_res.is_err();
             if let Err(e) = apply_res {
+                self.record_refused_honor(&peer_key, step, &e);
                 warn!(
                     peer = %address,
                     error = %e,
@@ -8267,10 +8857,16 @@ impl PeerManager {
         // alternative (shortcircuit on first failure with no rollback)
         // leaves successfully-updated peers running ahead of the
         // snapshot, which is the worse drift.
-        if !redrive {
-            self.replace_current_config(next_config);
-            self.reconcile_stale_dynamic_max_prefix_restarts();
-        }
+        let targeted = targeted
+            + self
+                .commit_honor_dynamic_imports(
+                    next_config,
+                    step,
+                    redrive,
+                    &mut rib_budget,
+                    &mut failures,
+                )
+                .await;
 
         for peer_key in open_purges {
             self.settle_honor_import_retention("honor_graceful_shutdown", &peer_key, &mut failures)
@@ -8304,6 +8900,8 @@ impl PeerManager {
             honor_work::command();
         }
         let redrive = self.current_config.global.honor_blackhole == enabled;
+        let step = ImportRetry::Blackhole(enabled);
+        self.take_dynamic_import_retries(step);
 
         let mut next_config = self.current_config.clone();
         next_config.global.honor_blackhole = enabled;
@@ -8327,6 +8925,7 @@ impl PeerManager {
         let mut rib_budget = LazyRibBudget::default();
         // Likewise one retry allowance for the sessions slow to answer.
         let mut window = CleanStateQueryWindow::default();
+        let mut stores = crate::config::ChunkedSetStore::default();
         for peer_key in targets {
             let address = peer_key.address;
             let Some(managed) = self.peers.get(&peer_key) else {
@@ -8346,7 +8945,11 @@ impl PeerManager {
                 honor_work::resolution();
             }
             let chains = next_config
-                .effective_policy_for_neighbor(&neighbor, managed.rfc8212_external)
+                .effective_policy_for_neighbor_in(
+                    &neighbor,
+                    managed.rfc8212_external,
+                    stores.next_store(),
+                )
                 .map(|resolved| (resolved.import, resolved.export));
             let (mut import_policy, mut export_policy) = match chains {
                 Ok(c) => c,
@@ -8395,6 +8998,7 @@ impl PeerManager {
                 .await;
             let apply_failed = apply_res.is_err();
             if let Err(e) = apply_res {
+                self.record_refused_honor(&peer_key, step, &e);
                 warn!(
                     peer = %address,
                     error = %e,
@@ -8427,10 +9031,16 @@ impl PeerManager {
             rib_budget.exclude_since(settle_started);
         }
 
-        if !redrive {
-            self.replace_current_config(next_config);
-            self.reconcile_stale_dynamic_max_prefix_restarts();
-        }
+        let targeted = targeted
+            + self
+                .commit_honor_dynamic_imports(
+                    next_config,
+                    step,
+                    redrive,
+                    &mut rib_budget,
+                    &mut failures,
+                )
+                .await;
 
         for peer_key in open_purges {
             self.settle_honor_import_retention("honor_blackhole", &peer_key, &mut failures)
@@ -8505,6 +9115,7 @@ impl PeerManager {
             slow_peer_isolation: tc.slow_peer_isolation,
             fast_external_failover: tc.fast_external_failover,
             interpret_rfc1997: tc.interpret_rfc1997,
+            accept_origin_validation_state: tc.accept_origin_validation_state,
             rs_control_communities: tc.rs_control_communities,
             remove_private_as: tc.remove_private_as,
             discard_path_attributes: tc.discard_path_attributes.clone(),

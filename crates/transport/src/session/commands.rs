@@ -659,12 +659,17 @@ impl PeerSession {
             if let Some(join) = self.writer_join.take() {
                 join.abort();
                 let exit = join.await;
-                if self.fsm.state() == SessionState::Established {
+                if matches!(
+                    self.fsm.state(),
+                    SessionState::Established | SessionState::OpenSent | SessionState::OpenConfirm
+                ) {
                     // A local hard teardown is waiting for this exit to end
-                    // the session; deliver it as the run loop would have.
-                    self.handle_writer_exit(exit).await;
+                    // the session; deliver it as the run loop would have,
+                    // without treating the deliberate abort as unexpected.
+                    self.handle_writer_exit_after_abort(exit).await;
                 } else {
                     self.pending_outbound_teardown_cause = None;
+                    self.local_notification_teardown = false;
                 }
             }
             return;
@@ -700,6 +705,12 @@ impl PeerSession {
         &mut self,
         desired: crate::config::TcpAoSessionSelection,
     ) -> Result<(), PeerCommandError> {
+        #[cfg(test)]
+        if let Some(override_fn) = self.tcp_ao_apply_selection_override.take() {
+            return self
+                .apply_tcp_ao_selection_with(desired, |_, _, _, _| override_fn())
+                .await;
+        }
         self.apply_tcp_ao_selection_with(
             desired,
             |stream, owners, selected_owner, connected_peer| {
@@ -2144,7 +2155,7 @@ impl PeerSession {
                             // Restore is final, not another provisional edit.
                             // Start every family over, including any still owed
                             // by an older commit. A request is not a replay.
-                            self.gr_retained_connection.commit_import_claim();
+                            let _ = self.gr_retained_connection.commit_import_claim();
                         }
                     } else if install == ImportPolicyInstall::Change {
                         self.gr_retained_connection.bind_import_purge();
@@ -2158,6 +2169,23 @@ impl PeerSession {
                 }
                 self.install_import_policy(policy);
                 let _ = reply.send(Ok(()));
+                ControlFlow::Continue(())
+            }
+            PeerCommand::EndRetainedThrough {
+                peer,
+                through,
+                reply,
+            } => {
+                if self.session_identity.id == through
+                    && self.rib_peer() == peer
+                    && self.fsm.state() != SessionState::Established
+                {
+                    let _ = self.send_to_rib(RibUpdate::EndRetainedThrough {
+                        peer,
+                        through,
+                        reply,
+                    });
+                }
                 ControlFlow::Continue(())
             }
             PeerCommand::PurgeImportRetention { reply } => {

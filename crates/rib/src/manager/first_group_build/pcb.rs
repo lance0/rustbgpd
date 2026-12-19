@@ -140,6 +140,6 @@ impl FirstGroupPcb {
         self.discard();
         self.selection.retire(&mut budget)
             && self.commit.retire(&mut budget)
-            && group.retire_first_pcb_page(&mut self.commit, &mut budget)
+            && group.retire_first_pcb_page(&mut self.commit, &mut budget, None)
     }
 }

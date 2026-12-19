@@ -248,8 +248,9 @@ def root_changelog_errors(root: Path) -> list[str]:
 
 def heavy_commands(crates: dict[str, tuple[str, str]]) -> list[list[str]]:
     lock = ["bash", "scripts/build-lock.sh"]
-    # The build is release.yml's, for the host target only.
-    build = "cargo build --locked --workspace --release --features rustbgpd/jemalloc"
+    # The build is release.yml's per-package set, for the host target only.
+    # `--workspace` would unify bench-internals into the daemon binary.
+    build = "cargo build --locked -p rustbgpd -p rustbgpctl -p rs-config-render -p birdwatcher-adapter --release --features rustbgpd/jemalloc"
     # Dry-run every publishable crate together, so a dependent resolves a wire
     # version that is not registry-visible yet. A dry run only warns about a
     # version that is already on the registry.

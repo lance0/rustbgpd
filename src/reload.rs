@@ -49,7 +49,8 @@ use crate::evpn_runtime_converger::{
 use crate::fib_runtime::{FibRuntimeCommand, OwnedFibReplaceOutcome};
 use crate::peer_manager::{InternalCommand, ReloadGenerationOutcome};
 use crate::policy_admin::{
-    self, CatalogKind, apply_config_event, catalog_config_error, precheck_catalog_delete,
+    self, CatalogKind, apply_config_event, apply_config_events, catalog_config_error,
+    precheck_catalog_delete,
 };
 
 #[cfg(debug_assertions)]
@@ -302,6 +303,7 @@ pub(crate) fn build_peer_mgr_config(
         slow_peer_isolation: tc.slow_peer_isolation,
         fast_external_failover: tc.fast_external_failover,
         interpret_rfc1997: tc.interpret_rfc1997,
+        accept_origin_validation_state: tc.accept_origin_validation_state,
         rs_control_communities: tc.rs_control_communities,
         remove_private_as: tc.remove_private_as,
         discard_path_attributes: tc.discard_path_attributes.clone(),
@@ -2171,12 +2173,22 @@ pub(crate) async fn finalize_sighup_authority(
             RuntimeConfigFenceReason::KnownDivergence,
         );
     }
-    if ack_rx.await.is_err() {
-        return fenced(
-            "peer_mgr_snapshot",
-            ReloadStepError::AcknowledgementLost,
-            RuntimeConfigFenceReason::AcknowledgementLost,
-        );
+    match ack_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return fenced(
+                "peer_mgr_snapshot",
+                ReloadStepError::Rejected(error),
+                RuntimeConfigFenceReason::KnownDivergence,
+            );
+        }
+        Err(_) => {
+            return fenced(
+                "peer_mgr_snapshot",
+                ReloadStepError::AcknowledgementLost,
+                RuntimeConfigFenceReason::AcknowledgementLost,
+            );
+        }
     }
     operation.mark_sighup_accepted_effect();
     if let Some(trace) = trace {
@@ -4092,75 +4104,102 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         }
     }
 
-    // 2. Named policy definitions (may reference neighbor_sets).
-    for name in policy_diff
+    // 2. Named policy definitions (may reference neighbor_sets). One snapshot
+    // apply resolves and refreshes a peer once even when it references
+    // several changed definitions.
+    let definition_names: Vec<String> = policy_diff
         .definitions_added
         .iter()
         .chain(policy_diff.definitions_changed.iter())
-    {
-        let bucket = if policy_diff.definitions_added.contains(name) {
+        .cloned()
+        .collect();
+    if !definition_names.is_empty() {
+        let mut events = Vec::with_capacity(definition_names.len());
+        let mut mutations = Vec::with_capacity(definition_names.len());
+        for name in &definition_names {
+            let bucket = if policy_diff.definitions_added.contains(name) {
+                "policy.add"
+            } else {
+                "policy.change"
+            };
+            let Some(definition) = policy_admin::named_policy_from_config(&new_config, name) else {
+                return acknowledge_partial(
+                    &progress,
+                    working_config,
+                    &desired_snapshot,
+                    ReloadStepFailure {
+                        bucket,
+                        target: name.clone(),
+                        error: format!(
+                            "internal: policy {name:?} present in diff but not resolvable from new config"
+                        )
+                        .into(),
+                    },
+                )
+                .await;
+            };
+            events.push(ConfigEvent::SetPolicy {
+                name: name.clone(),
+                definition: definition.clone(),
+                ack: None,
+            });
+            mutations.push((name.clone(), definition));
+        }
+        let failure_bucket = if policy_diff.definitions_added.contains(&definition_names[0]) {
             "policy.add"
         } else {
             "policy.change"
         };
-        let Some(definition) = policy_admin::named_policy_from_config(&new_config, name) else {
+        if let Err(failure) = catalog_step(
+            peer_mgr_tx,
+            &mut progress,
+            OwnedCatalogMutation::SetPolicies {
+                definitions: mutations,
+            },
+        )
+        .await
+        {
+            return owned_step_failure(
+                &progress,
+                working_config,
+                &desired_snapshot,
+                failure_bucket,
+                definition_names.join(","),
+                failure,
+            )
+            .await;
+        }
+        for name in &definition_names {
+            let bucket = if policy_diff.definitions_added.contains(name) {
+                "policy.add"
+            } else {
+                "policy.change"
+            };
+            progress.record_applied(bucket, name.clone());
+        }
+        if let Err(error) = apply_config_events(&mut working_config, &events) {
             return acknowledge_partial(
                 &progress,
                 working_config,
                 &desired_snapshot,
                 ReloadStepFailure {
-                    bucket,
-                    target: name.clone(),
+                    bucket: failure_bucket,
+                    target: definition_names.join(","),
                     error: format!(
-                        "internal: policy {name:?} present in diff but not resolvable from new config"
-                    ).into(),
+                        "applied at peer manager but local snapshot rejected the batch: {error}"
+                    )
+                    .into(),
                 },
-            ).await;
-        };
-        let event = ConfigEvent::SetPolicy {
-            name: name.clone(),
-            definition: definition.clone(),
-            ack: None,
-        };
-        match catalog_step(
-            peer_mgr_tx,
-            &mut progress,
-            OwnedCatalogMutation::SetPolicy {
-                name: name.clone(),
-                definition: Box::new(definition),
-            },
-        )
-        .await
-        {
-            Ok(()) => {
-                progress.record_applied(bucket, name.clone());
-                if let Err(error) = apply_config_event(&mut working_config, &event) {
-                    return acknowledge_partial(
-                        &progress,
-                        working_config,
-                        &desired_snapshot,
-                        ReloadStepFailure {
-                            bucket,
-                            target: name.clone(),
-                            error: format!(
-                                "applied at peer manager but local snapshot rejected the event: {error}"
-                            ).into(),
-                        },
-                    ).await;
-                }
-                info!(name = %name, %bucket, "reload: policy applied");
-            }
-            Err(failure) => {
-                return owned_step_failure(
-                    &progress,
-                    working_config,
-                    &desired_snapshot,
-                    bucket,
-                    name.clone(),
-                    failure,
-                )
-                .await;
-            }
+            )
+            .await;
+        }
+        for name in &definition_names {
+            let bucket = if policy_diff.definitions_added.contains(name) {
+                "policy.add"
+            } else {
+                "policy.change"
+            };
+            info!(name = %name, %bucket, "reload: policy applied");
         }
     }
 
@@ -5261,8 +5300,8 @@ async fn settle_honor_step(
             warn!(
                 bucket,
                 error = %partial,
-                "reload: [global] honor knob installed, but some EBGP peers kept their prior \
-                 chains; the next SIGHUP retargets them"
+                "reload: [global] honor knob installed, but some peer updates or retained-route \
+                 withdrawals are unconfirmed; the next SIGHUP retargets them"
             );
             progress.record_applied(bucket, "[global]");
             for (peer, reason) in partial.failed {
@@ -6055,15 +6094,15 @@ local_vtep_ip = "10.0.0.1"
         else {
             panic!("first internal command must retain its identity");
         };
-        ack.unwrap().send(()).unwrap();
+        ack.unwrap().send(Ok(())).unwrap();
         second.await.unwrap();
         let InternalCommand::ReplaceConfigSnapshot { ack, .. } = internal_rx.recv().await.unwrap()
         else {
             panic!("second internal command must retain its identity");
         };
-        ack.unwrap().send(()).unwrap();
-        first_ack_rx.await.unwrap();
-        second_ack_rx.await.unwrap();
+        ack.unwrap().send(Ok(())).unwrap();
+        first_ack_rx.await.unwrap().unwrap();
+        second_ack_rx.await.unwrap().unwrap();
 
         let snapshot = AcceptedConfigSnapshot::from_config_for_test(config);
         let (replace_tx, mut replace_rx) = mpsc::channel(1);
@@ -9413,6 +9452,14 @@ hold_time = 90
         match cmd {
             PeerManagerCommand::OwnedCatalogMutation { mutation, .. } => match mutation {
                 OwnedCatalogMutation::SetPolicy { name, .. } => format!("SetPolicy({name})"),
+                OwnedCatalogMutation::SetPolicies { definitions } => format!(
+                    "SetPolicies({})",
+                    definitions
+                        .iter()
+                        .map(|(name, _)| name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(",")
+                ),
                 OwnedCatalogMutation::DeletePolicy { name } => format!("DeletePolicy({name})"),
                 OwnedCatalogMutation::SetNeighborSet { name, .. } => {
                     format!("SetNeighborSet({name})")
@@ -17567,6 +17614,7 @@ remote_asn = 65002
                     slow_peer_isolation: false,
                     fast_external_failover: true,
                     interpret_rfc1997: true,
+                    accept_origin_validation_state: false,
                     rs_control_communities: false,
                     remove_private_as: RemovePrivateAs::Disabled,
                     discard_path_attributes: std::sync::Arc::from([]),
@@ -17695,6 +17743,7 @@ remote_asn = 65002
                     slow_peer_isolation: false,
                     fast_external_failover: true,
                     interpret_rfc1997: true,
+                    accept_origin_validation_state: false,
                     rs_control_communities: false,
                     remove_private_as: RemovePrivateAs::Disabled,
                     discard_path_attributes: std::sync::Arc::from([]),
