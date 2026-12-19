@@ -3344,6 +3344,8 @@ fn max_prefix_scopes_split_into_metric_family_and_stage() {
             ("ipv4_flowspec", "accepted"),
             ("ipv6_flowspec", "accepted"),
             ("rtc", "accepted"),
+            ("linkstate", "accepted"),
+            ("linkstate_vpn", "accepted"),
         ]
     );
     for (family, _) in labels.into_iter().skip(1) {

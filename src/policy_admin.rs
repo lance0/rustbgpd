@@ -580,6 +580,8 @@ fn raw_neighbor(raw: &PresenceAwareNeighborCreate) -> Result<Neighbor, ConfigErr
         max_prefixes_ipv4_flowspec: None,
         max_prefixes_ipv6_flowspec: None,
         max_prefixes_rtc: None,
+        max_prefixes_linkstate: None,
+        max_prefixes_linkstate_vpn: None,
         max_prefix_action: None,
         max_prefix_warning_percent: None,
         max_prefixes_out_ipv4_unicast: None,
@@ -880,6 +882,8 @@ fn apply_config_event_unvalidated(
                     max_prefixes_ipv4_flowspec: None,
                     max_prefixes_ipv6_flowspec: None,
                     max_prefixes_rtc: None,
+                    max_prefixes_linkstate: None,
+                    max_prefixes_linkstate_vpn: None,
                     max_prefix_action: None,
                     max_prefix_warning_percent: None,
                     // Also absent from the runtime neighbor-add surface:
@@ -2160,8 +2164,7 @@ peer_group = "fabric"
         assert!(!tcp_ao.deprecated);
     }
 
-    #[test]
-    fn peer_group_event_preserves_every_config_file_only_field() {
+    fn config_with_peer_group_dependencies() -> crate::config::Config {
         let mut config = minimal_config();
         let attached = conditional_advertisement_config();
         config.policy.definitions = attached.policy.definitions;
@@ -2172,6 +2175,12 @@ peer_group = "fabric"
             min_rx_interval: 300,
             multiplier: 3,
         });
+        config
+    }
+
+    #[test]
+    fn peer_group_event_preserves_every_config_file_only_field() {
+        let mut config = config_with_peer_group_dependencies();
         let bfd = crate::config::BfdConfig {
             profile: "fast".into(),
             enabled: true,
@@ -2205,6 +2214,8 @@ peer_group = "fabric"
                 max_prefixes_ipv4_flowspec: Some(105),
                 max_prefixes_ipv6_flowspec: Some(106),
                 max_prefixes_rtc: Some(107),
+                max_prefixes_linkstate: Some(108),
+                max_prefixes_linkstate_vpn: Some(109),
                 max_prefix_action: Some("warning".into()),
                 max_prefix_warning_percent: Some(90),
                 max_prefixes_out_ipv4_unicast: std::num::NonZeroU32::new(100),

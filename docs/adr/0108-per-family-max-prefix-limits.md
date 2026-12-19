@@ -192,3 +192,16 @@ the full family at the same admission seam, before accounting and delivery,
 and requests one route refresh for that family when the episode ends;
 `warning` reports per crossing. Runtime lowering enforces immediately, and
 removing a bound drops its metric scope.
+
+## Amendment: independent BGP-LS limits
+
+**Date:** 2026-12-18
+
+The aggregate cannot protect a peer in `block` mode: that mode requires
+`max_prefixes` to be unset. Add `max_prefixes_linkstate` (SAFI 71) and
+`max_prefixes_linkstate_vpn` (SAFI 72) to the accepted-route limits above.
+Each counts distinct objects after import policy, including the route
+distinguisher in a VPN object's identity. A full family still accepts
+updates to known objects and withdrawals. Neither family consumes the
+other's slots. Both limits are optional, inherit from the peer group and
+support live changes. The aggregate still counts both families when set.
