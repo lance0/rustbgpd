@@ -553,25 +553,56 @@ impl Resolver<'_> {
             candidates.push(importer_dir);
         }
         candidates.extend(self.roots.iter().cloned());
-        let Some(canon) = candidates
-            .iter()
-            .find_map(|dir| dir.join(rel).canonicalize().ok())
-        else {
-            self.diags.push(Diagnostic::coded(
-                DiagnosticCode::Resolve,
-                import.span,
-                format!("cannot resolve import {:?}", import.node),
-                "not found relative to this file or any configured policy root",
-            ));
+        let mut outside = None;
+        let mut resolved = None;
+        for dir in &candidates {
+            let Ok(canon) = dir.join(rel).canonicalize() else {
+                continue;
+            };
+            // An excluded file reads exactly like one outside the roots.
+            let inside = if self.confined {
+                canon.parent().is_some_and(admitted) && !self.excluded.protects_path(&canon)
+            } else {
+                admitted(&canon)
+            };
+            if inside {
+                resolved = Some(canon);
+                break;
+            }
+            if !self.confined {
+                outside = Some(canon);
+                break;
+            }
+            outside.get_or_insert(canon);
+        }
+        let Some(canon) = resolved else {
+            if let Some(outside) = outside {
+                self.diags.push(
+                    Diagnostic::coded(
+                        DiagnosticCode::Resolve,
+                        import.span,
+                        format!(
+                            "import {:?} escapes the configured policy roots",
+                            import.node
+                        ),
+                        format!("resolves to {}", outside.display()),
+                    )
+                    .with_note(
+                        "imports (including symlink targets) must stay under the main file's \
+                         directory or a configured policy root",
+                    ),
+                );
+            } else {
+                self.diags.push(Diagnostic::coded(
+                    DiagnosticCode::Resolve,
+                    import.span,
+                    format!("cannot resolve import {:?}", import.node),
+                    "not found relative to this file or any configured policy root",
+                ));
+            }
             return None;
         };
-        // An excluded file reads exactly like one outside the roots.
-        let inside = if self.confined {
-            canon.parent().is_some_and(admitted)
-        } else {
-            admitted(&canon)
-        };
-        if !inside || self.excluded.protects_path(&canon) {
+        if self.excluded.protects_path(&canon) {
             self.diags.push(
                 Diagnostic::coded(
                     DiagnosticCode::Resolve,
@@ -841,6 +872,119 @@ mod tests {
         );
         let file = load(dir.path(), "main.rpol").expect("clean load");
         assert_eq!(file.modules().len(), 2, "symlink and target are one module");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_import_uses_an_admitted_root_copy_when_the_first_hit_escapes() {
+        let outside = tempfile::tempdir().expect("tempdir");
+        write(outside.path(), "lib.rpol", BOGONS);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_dir = dir.path().canonicalize().expect("canonical tempdir");
+        let shared = main_dir.join("shared");
+        write(&shared, "lib.rpol", BOGONS);
+        std::os::unix::fs::symlink(outside.path().join("lib.rpol"), main_dir.join("lib.rpol"))
+            .expect("symlink");
+        write(
+            &main_dir,
+            "main.rpol",
+            "import \"lib.rpol\"\n\
+             policy p { term t { if route.prefix in bogons { reject } } }",
+        );
+        let main = main_dir.join("main.rpol");
+        let on_disk = RpolFile::load(
+            &main,
+            std::slice::from_ref(&shared),
+            DEFAULT_MAX_GRAPH_BYTES,
+        );
+        assert!(
+            on_disk.is_err(),
+            "an on-disk load still refuses an escaping first hit"
+        );
+        let file = RpolFile::load_canonical(
+            &main,
+            std::slice::from_ref(&shared),
+            true,
+            DEFAULT_MAX_GRAPH_BYTES,
+            &crate::datasets::SourceFileProtection::default().confined(),
+        )
+        .expect("the confined loader accepts the admitted root copy");
+        assert_eq!(file.modules().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_import_skips_protected_first_hit_for_a_later_root_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_dir = dir.path().canonicalize().expect("canonical tempdir");
+        let shared = main_dir.join("shared");
+        write(&shared, "lib.rpol", BOGONS);
+        let main = main_dir.join("main.rpol");
+        let main_text = "import \"lib.rpol\"\n\
+             policy p { term t { if route.prefix in bogons { reject } } }";
+        let protection_for = |protected: &Path| {
+            crate::datasets::SourceFileProtection::new(vec![protected.to_path_buf()], None)
+                .confined()
+        };
+        let outside = tempfile::tempdir().expect("tempdir");
+        write(outside.path(), "real.rpol", BOGONS);
+        write(&main_dir, "main.rpol", main_text);
+        for variant in ["missing", "outside", "protected"] {
+            let _ = std::fs::remove_file(main_dir.join("lib.rpol"));
+            let protected = if variant == "protected" {
+                write(&main_dir, "lib.rpol", BOGONS);
+                main_dir.join("lib.rpol")
+            } else if variant == "outside" {
+                std::os::unix::fs::symlink(
+                    outside.path().join("real.rpol"),
+                    main_dir.join("lib.rpol"),
+                )
+                .expect("symlink");
+                main_dir.join("not-protected")
+            } else {
+                main_dir.join("not-protected")
+            };
+            let file = RpolFile::load_canonical(
+                &main,
+                std::slice::from_ref(&shared),
+                true,
+                DEFAULT_MAX_GRAPH_BYTES,
+                &protection_for(&protected),
+            )
+            .expect("missing, outside and protected first hits resolve from the later root");
+            assert_eq!(file.modules().len(), 2, "{variant}");
+        }
+        // An outside first hit and a protected first hit behave alike without
+        // a later copy: both escape, neither reads as missing.
+        let _ = std::fs::remove_file(shared.join("lib.rpol"));
+        let _ = std::fs::remove_file(main_dir.join("lib.rpol"));
+        std::os::unix::fs::symlink(outside.path().join("real.rpol"), main_dir.join("lib.rpol"))
+            .expect("symlink");
+        let outside_err = RpolFile::load_canonical(
+            &main,
+            std::slice::from_ref(&shared),
+            true,
+            DEFAULT_MAX_GRAPH_BYTES,
+            &protection_for(&main_dir.join("not-protected")),
+        )
+        .expect_err("an outside first hit escapes");
+        let _ = std::fs::remove_file(main_dir.join("lib.rpol"));
+        write(&main_dir, "lib.rpol", BOGONS);
+        let protected_err = RpolFile::load_canonical(
+            &main,
+            std::slice::from_ref(&shared),
+            true,
+            DEFAULT_MAX_GRAPH_BYTES,
+            &protection_for(&main_dir.join("lib.rpol")),
+        )
+        .expect_err("a protected first hit escapes");
+        let _ = std::fs::remove_file(shared.join("lib.rpol"));
+        let outside_text = outside_err.render(false);
+        let protected_text = protected_err.render(false);
+        assert!(outside_text.contains("escapes the configured policy roots"));
+        assert!(protected_text.contains("escapes the configured policy roots"));
+        assert!(!outside_text.contains("cannot resolve import"));
+        assert!(!protected_text.contains("cannot resolve import"));
     }
 
     #[cfg(unix)]
