@@ -2868,7 +2868,13 @@ async fn rearm_after_partial_stage_still_delivers_retired_and_staged_routes() {
                     biased;
                     Some(msg) = recv_rx.recv() => {
                         absorb(msg, &mut seen, &mut eors);
-                        if eors.contains(&FAMILY) { tx.take(); }
+                        if tx.is_some() && eors.contains(&FAMILY) {
+                            assert_eq!(
+                                seen, expected,
+                                "waiters_private={waiters_private}: End-of-RIB arrived before all retired and staged routes"
+                            );
+                            tx.take();
+                        }
                     }
                     res = &mut actor => break res.unwrap(),
                 }
