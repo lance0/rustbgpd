@@ -341,6 +341,47 @@ async fn family_limit_warning_reports_once_and_keeps_accepting() {
 }
 
 #[tokio::test]
+async fn linkstate_vpn_counts_distinct_rds_and_admits_replay_after_withdrawal() {
+    let family = PrefixLimitFamily::LinkStateVpn;
+    let (afi, safi) = family.afi_safi();
+    let mut second = family_bgpls_nlri(safi, 1);
+    second.route_distinguisher = Some([0, 0, 0xfd, 0xe8, 0, 0, 0, 8]);
+    let mut reach = empty_nonunicast_reach(afi, safi, family_next_hop(family));
+    reach.bgpls_announced.push(second.clone());
+    let mut attrs = nonunicast_accepted_attrs();
+    attrs.push(PathAttribute::MpReachNlri(Box::new(reach)));
+    let announce_second =
+        || UpdateMessage::build(&[], &[], &attrs, true, false, Ipv4UnicastMode::Body);
+
+    for bound in [1, 2] {
+        let config = family_config(family, bound, MaxPrefixAction::Block);
+        let (mut session, mut rx, _notify, _wire) = notifying_session(config).await;
+        install_family_session(&mut session, family, false);
+        session.process_update(announce(family, &[1])).await;
+        assert_eq!(drain_delivered_announcements(&mut rx), 1);
+
+        // Same object, RD 65000:8 instead of 65000:7. This is not a replacement.
+        session.process_update(announce_second()).await;
+        assert_eq!(family_usage(&session, family), bound as usize);
+        if bound == 1 {
+            assert_eq!(drain_delivered_announcements(&mut rx), 0);
+            session
+                .process_update(family_update(family, &[], &[(1, 0)], false))
+                .await;
+            assert_eq!(family_usage(&session, family), 0);
+            assert_eq!(drain_delivered_announcements(&mut rx), 0);
+            session.process_update(announce_second()).await;
+            assert_eq!(family_usage(&session, family), 1);
+        }
+        let RibUpdate::BgpLsRoutesReceived { announced, .. } = rx.try_recv().unwrap() else {
+            panic!("expected the second RD to reach the RIB");
+        };
+        assert_eq!(announced.len(), 1);
+        assert_eq!(announced[0].nlri, second);
+    }
+}
+
+#[tokio::test]
 async fn linkstate_refresh_frees_only_the_swept_safis_slots() {
     let plain = PrefixLimitFamily::LinkState;
     let vpn = PrefixLimitFamily::LinkStateVpn;

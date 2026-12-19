@@ -2034,8 +2034,9 @@ on SIGHUP), or in `[global]` (restart-required).
 When a peer exceeds `max_prefixes`, `max_prefixes_ipv4_unicast`, `max_prefixes_ipv6_unicast`,
 the pre-policy `max_prefixes_received_ipv4_unicast` / `max_prefixes_received_ipv6_unicast`
 bounds, or a non-unicast `max_prefixes_<family>` bound (VPN, labeled unicast,
-EVPN, FlowSpec, RT-Constrain), the daemon sends a NOTIFICATION and tears down
-the session. Without negotiated Notification GR this is Cease/1 (Maximum Number of
+EVPN, FlowSpec, RT-Constrain, BGP-LS `linkstate` or BGP-LS VPN `linkstate_vpn`),
+the daemon sends a NOTIFICATION and tears down the session. Without negotiated
+Notification GR this is Cease/1 (Maximum Number of
 Prefixes Reached). With the RFC 8538 N-bit, the daemon sends outer Cease/9
 (Hard Reset) whose data encapsulates the same Cease/1 reason and RFC 4486 data,
 preventing the over-limit routes from being retained as stale. By default the
@@ -2188,7 +2189,8 @@ Prometheus exposes the same live actor authority as
 `bgp_max_prefix_headroom`, keyed by `peer`, `family` and `stage`. `family` is
 `aggregate` or a canonical family label (`ipv4_unicast`, `ipv6_unicast`,
 `l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`,
-`ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`).
+`ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`,
+`linkstate`, `linkstate_vpn`).
 `stage` is `accepted` (counted after import policy) or `received` (counted
 before import policy). The two labels name the bound's configuration key:
 `max_prefixes_ipv4_unicast` is `family="ipv4_unicast",stage="accepted"`,
