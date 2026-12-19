@@ -239,10 +239,15 @@ enum Revalidation<T> {
 /// Keep a batch's verdicts only when the session validated against the very
 /// table the RIB holds (or neither has one). Any other combination, including
 /// a session table the RIB has not installed yet, yields the RIB's verdict.
-fn revalidation<T>(ours: Option<&Arc<T>>, sessions: Option<&Arc<T>>) -> Revalidation<T> {
+fn revalidation<T>(
+    ours: Option<&Arc<T>>,
+    sessions: Option<&std::sync::Weak<T>>,
+) -> Revalidation<T> {
     match (ours, sessions) {
         (None, None) => Revalidation::Keep,
-        (Some(ours), Some(sessions)) if Arc::ptr_eq(ours, sessions) => Revalidation::Keep,
+        (Some(ours), Some(sessions)) if std::ptr::eq(Arc::as_ptr(ours), sessions.as_ptr()) => {
+            Revalidation::Keep
+        }
         (ours, _) => Revalidation::With(ours.map(Arc::clone)),
     }
 }
@@ -2026,7 +2031,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         announced: Vec<crate::route::Route>,
-        validated_with: Option<&rustbgpd_rpki::ValidationSnapshot>,
+        validated_with: Option<&crate::update::ValidationProvenance>,
     ) {
         let active_refresh = self
             .refresh_in_progress
@@ -2035,8 +2040,9 @@ impl RibManager {
             .unwrap_or_default();
         // The session computed each verdict from the same received path,
         // session context and eBGP/iBGP rule, so re-validate only when it
-        // did not use the RIB's own table. The message holds the session's
-        // tables, so a pointer match cannot be a reused allocation.
+        // did not use the RIB's own table. The message holds weak references
+        // to the session's tables, which keep their allocations from being
+        // reused, so a pointer match cannot be a different table.
         let vrp = revalidation(
             self.vrp_table.as_ref(),
             validated_with.and_then(|v| v.vrp_table.as_ref()),

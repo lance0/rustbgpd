@@ -3133,7 +3133,7 @@ struct PendingRoutesReceived {
     flowspec_announced: std::vec::IntoIter<crate::route::FlowSpecRoute>,
     evpn_withdrawn: std::vec::IntoIter<rustbgpd_wire::EvpnRouteKey>,
     evpn_announced: std::vec::IntoIter<crate::route::EvpnRibRoute>,
-    validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+    validated_with: Option<crate::update::ValidationProvenance>,
     phase: PendingRoutePhase,
     /// A chunk of this batch parked its EVPN fanout; the batch continues,
     /// or finishes its message, once [`RibManager::pending_evpn_fanout`]
@@ -3157,7 +3157,7 @@ impl PendingRoutesReceived {
         flowspec_withdrawn: Vec<crate::route::FlowSpecKey>,
         evpn_announced: Vec<crate::route::EvpnRibRoute>,
         evpn_withdrawn: Vec<rustbgpd_wire::EvpnRouteKey>,
-        validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+        validated_with: Option<crate::update::ValidationProvenance>,
     ) -> Self {
         let route_capacity_hint = (announced.len() + withdrawn.len()).max(16);
         let flowspec_capacity_hint = (flowspec_announced.len() + flowspec_withdrawn.len()).max(4);
