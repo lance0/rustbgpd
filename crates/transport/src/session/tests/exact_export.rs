@@ -56,8 +56,12 @@ async fn typed_probe_builds_once_per_wire_shape_across_interleaved_sources() {
         });
         SLICE_PROBE.replace(None);
         assert_eq!(results.len(), candidates.len());
-        assert!(results.iter().all(Result::is_ok));
         assert_eq!(checkpoints - fixed, candidates.len());
+        for (row, result) in candidates.into_iter().zip(results) {
+            let scalar = ExactExportSnapshot::probe_announcement(profile.as_ref(), row);
+            assert!(scalar.is_ok());
+            assert_eq!(result, scalar);
+        }
         prepares.get()
     });
     assert_eq!(builds, [2; 5], "one full check per family");
@@ -101,6 +105,14 @@ async fn typed_probe_checks_vpnv6_scope_even_with_add_path() {
     let mut local = missing.clone();
     local.next_hop_scope = session.link_local_next_hop_scope.clone().map(Box::new);
     let rows = [&local, &missing, &local].map(Candidate::Vpn);
+    let expected = rows.map(|row| ExactExportSnapshot::probe_announcement(scoped.as_ref(), row));
+    assert!(expected[0].is_ok());
+    assert!(expected[1].is_err());
+    assert_eq!(scoped.probe_announcements(&rows), expected);
+
+    let mut without_companion = local.clone();
+    without_companion.link_local_next_hop = None;
+    let rows = [&local, &without_companion].map(Candidate::Vpn);
     let expected = rows.map(|row| ExactExportSnapshot::probe_announcement(scoped.as_ref(), row));
     assert!(expected[0].is_ok());
     assert!(expected[1].is_err());
