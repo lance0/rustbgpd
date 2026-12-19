@@ -8366,6 +8366,124 @@ async fn wait_for_swp1_bound(tx: &mpsc::Sender<PeerManagerCommand>, expected: Ip
     .expect("swp1 bound on async listener");
 }
 
+struct ListenerAcceptTracker {
+    accepted: Arc<std::sync::atomic::AtomicUsize>,
+    notify: Arc<tokio::sync::Notify>,
+}
+
+impl ListenerAcceptTracker {
+    fn new() -> (
+        Self,
+        Arc<std::sync::atomic::AtomicUsize>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let accepted = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let notify = Arc::new(tokio::sync::Notify::new());
+        (
+            Self {
+                accepted: Arc::clone(&accepted),
+                notify: Arc::clone(&notify),
+            },
+            accepted,
+            notify,
+        )
+    }
+}
+
+struct MessageMatches(&'static str, bool);
+
+impl tracing::field::Visit for MessageMatches {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "message" && value == self.0 {
+            self.1 = true;
+        }
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" && format!("{value:?}") == self.0 {
+            self.1 = true;
+        }
+    }
+}
+
+impl tracing::Subscriber for ListenerAcceptTracker {
+    fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+    fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut visitor = MessageMatches("inbound TCP connection", false);
+        event.record(&mut visitor);
+        if visitor.1 {
+            self.accepted
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+            self.notify.notify_waiters();
+        }
+    }
+
+    fn enter(&self, _span: &tracing::span::Id) {}
+
+    fn exit(&self, _span: &tracing::span::Id) {}
+}
+
+async fn wait_for_listener_accepts(
+    accepted: &std::sync::atomic::AtomicUsize,
+    notify: &tokio::sync::Notify,
+    target: usize,
+) {
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let notified = notify.notified();
+            if accepted.load(std::sync::atomic::Ordering::Acquire) >= target {
+                return;
+            }
+            notified.await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "timed out waiting for listener accept #{target} (saw {})",
+            accepted.load(std::sync::atomic::Ordering::Acquire)
+        )
+    });
+}
+
+async fn drain_expected_inbound(
+    peer_mgr_rx: &mut mpsc::Receiver<PeerManagerCommand>,
+    expected: &[(&str, SocketAddr)],
+) {
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(2), peer_mgr_rx.recv())
+            .await
+            .expect("receive filler command"),
+        Some(PeerManagerCommand::ListPeers { .. })
+    ));
+    for &(label, expected_addr) in expected {
+        match tokio::time::timeout(Duration::from_secs(2), peer_mgr_rx.recv())
+            .await
+            .unwrap_or_else(|_| panic!("timed out draining {label}"))
+        {
+            Some(PeerManagerCommand::AcceptInbound { peer_addr, .. }) => {
+                assert_eq!(
+                    peer_addr, expected_addr,
+                    "drained connection mismatch for {label}"
+                );
+            }
+            Some(_) => panic!("expected AcceptInbound for {label}, got another command"),
+            None => panic!("expected AcceptInbound for {label}, channel closed"),
+        }
+    }
+}
+
 /// Steady-state channel cycle probe (`PeerManager <-> BgpListener <->
 /// bgp_forwarder`): with `peer_mgr_tx` full, the forwarder parked on
 /// `peer_mgr_tx.send().await`, `accept_tx` full, and an additional accepted
@@ -8375,6 +8493,8 @@ async fn wait_for_swp1_bound(tx: &mpsc::Sender<PeerManagerCommand>, expected: Ip
 /// backpressure (`#4316`) and `PeerManager` dispatches GTSM off-actor.
 #[tokio::test]
 async fn steady_state_listener_gtsm_update_completes_under_full_accept_and_forwarder_channels() {
+    use tracing::instrument::WithSubscriber as _;
+
     let (accept_tx, mut accept_rx) = mpsc::channel(1);
     let listener = rustbgpd_transport::BgpListener::bind(
         SocketAddr::from((Ipv6Addr::LOCALHOST, 0)),
@@ -8384,9 +8504,10 @@ async fn steady_state_listener_gtsm_update_completes_under_full_accept_and_forwa
     .expect("bind loopback IPv6 listener");
     let addr = listener.local_addr().expect("listener local addr");
     let control = listener.tcp_ao_rotation_handle();
-    let listener_task = tokio::spawn(listener.run());
+    let (tracker, accepted_count, accepted_notify) = ListenerAcceptTracker::new();
+    let listener_task = tokio::spawn(listener.run().with_subscriber(tracker));
 
-    let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel::<PeerManagerCommand>(1);
+    let (peer_mgr_tx, mut peer_mgr_rx) = mpsc::channel::<PeerManagerCommand>(1);
     let (fill_reply, _fill_rx) = oneshot::channel();
     peer_mgr_tx
         .try_send(PeerManagerCommand::ListPeers { reply: fill_reply })
@@ -8411,17 +8532,27 @@ async fn steady_state_listener_gtsm_update_completes_under_full_accept_and_forwa
     });
 
     // c1 blocks the forwarder on `peer_mgr_tx`; c2 fills `accept_tx` (cap 1);
-    // c3 is accepted by `BgpListener` and parked in `pending_conn`.
-    let _c1 = TcpStream::connect(addr).await.expect("connect c1");
+    // c3 is accepted by `BgpListener` while `accept_tx` is already full and
+    // must wait in `pending_conn` until the pipeline drains.
+    let c1 = TcpStream::connect(addr).await.expect("connect c1");
+    let c1_addr = c1.local_addr().expect("c1 local addr");
     forwarder_parked_rx.await.expect("forwarder parked on c1");
-    let _c2 = TcpStream::connect(addr).await.expect("connect c2");
-    while accept_tx.capacity() > 0 {
-        tokio::task::yield_now().await;
-    }
-    let _c3 = TcpStream::connect(addr).await.expect("connect c3");
-    for _ in 0..16 {
-        tokio::task::yield_now().await;
-    }
+    wait_for_listener_accepts(&accepted_count, &accepted_notify, 1).await;
+
+    let c2 = TcpStream::connect(addr).await.expect("connect c2");
+    let c2_addr = c2.local_addr().expect("c2 local addr");
+    wait_for_listener_accepts(&accepted_count, &accepted_notify, 2).await;
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while accept_tx.capacity() > 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("c2 must fill accept_tx");
+
+    let c3 = TcpStream::connect(addr).await.expect("connect c3");
+    let c3_addr = c3.local_addr().expect("c3 local addr");
+    wait_for_listener_accepts(&accepted_count, &accepted_notify, 3).await;
     assert_eq!(accept_tx.capacity(), 0, "accept_tx must remain full");
 
     let mut f = gtsm_actor_fixture();
@@ -8434,9 +8565,31 @@ async fn steady_state_listener_gtsm_update_completes_under_full_accept_and_forwa
         current: Some(endpoint(2, 7)),
     });
     wait_for_swp1_bound(&f.tx, ll(2)).await;
+    assert_eq!(
+        accept_tx.capacity(),
+        0,
+        "accept_tx must stay full across the GTSM update"
+    );
+    let mut probe = [0u8; 1];
+    assert_eq!(
+        c3.try_read(&mut probe)
+            .expect_err("c3 must stay open while waiting")
+            .kind(),
+        std::io::ErrorKind::WouldBlock,
+        "c3 must still be parked in pending_conn, not dropped"
+    );
+
+    // Drain the blocked pipeline and prove c3 was waiting in `pending_conn`
+    // and is delivered only after c1 and c2 vacate `accept_tx`.
+    drain_expected_inbound(
+        &mut peer_mgr_rx,
+        &[("c1", c1_addr), ("c2", c2_addr), ("c3", c3_addr)],
+    )
+    .await;
 
     let _ = f.tx.send(PeerManagerCommand::Shutdown).await;
     let _ = tokio::time::timeout(Duration::from_secs(2), mgr_task).await;
+    drop((c1, c2, c3));
     forwarder_task.abort();
     listener_task.abort();
 }
