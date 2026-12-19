@@ -397,8 +397,10 @@ If a static neighbor reconnects by Graceful Restart before a configuration
 transaction commits, either side can open the new connection while the old
 one still owes a replay. At commit, rustbgpd waits for confirmation that it
 withdrew the old connection's retained routes. Routes announced on the new
-connection keep their deadlines, even if it drops again. An unconfirmed withdrawal
-after persistence requires a restart.
+connection keep their deadlines, even if it drops again. If retained unicast
+routes share the restart with VPN or other families whose supplier cannot be
+verified, rustbgpd reports the selective withdrawal as unconfirmed. An
+unconfirmed withdrawal after persistence requires a restart.
 
 Rollback changes the import policy again. If the peer could have sent routes
 under the discarded policy, rustbgpd withdraws its retained routes or, on

@@ -2428,8 +2428,8 @@ impl PeerManager {
             return;
         }
         self.pending_import_retention.remove(peer_key);
-        if self.collect_dynamic_import_claim(peer_key) {
-            // The dynamic batch needs the RIB's reply, not just admission
+        if self.collect_retained_import_claim(peer_key) {
+            // The selective withdrawal needs the RIB's reply, not just admission
             // to the session FIFO. It shares the fan-out's RIB deadline.
             return;
         }
@@ -2464,7 +2464,7 @@ impl PeerManager {
     pub(super) async fn commit_import_retention(&mut self) -> Result<(), PolicySnapshotFailure> {
         let mut claims = std::mem::take(&mut self.pending_import_retention);
         claims.extend(self.outstanding_import_retention.iter().cloned());
-        claims.retain(|key| !self.collect_dynamic_import_claim(key));
+        claims.retain(|key| !self.collect_retained_import_claim(key));
         let mut failures = Vec::new();
         self.retry_retained_imports(&mut LazyRibBudget::default(), &mut failures)
             .await;
@@ -2497,16 +2497,27 @@ impl PeerManager {
     /// Decide under the session's replay lock. If commit wins, the session
     /// withholds GR on a later drop. Otherwise the bound supplier may be
     /// this actor (idle notice still queued) or its retired predecessor.
-    fn collect_dynamic_import_claim(&mut self, key: &PeerKey) -> bool {
-        let Some(managed) = self.peers.get(key).filter(|m| m.is_dynamic) else {
+    fn collect_retained_import_claim(&mut self, key: &PeerKey) -> bool {
+        let Some(managed) = self.peers.get(key) else {
             return false;
         };
-        if let Some(through) = managed.handle().commit_import_retention_claim() {
+        let through = if managed.is_dynamic {
+            managed.handle().commit_import_retention_claim()
+        } else {
+            // A static takeover can inherit a bound claim or bind the old
+            // supplier itself before Established. Only a retired supplier
+            // can bypass the session's own ordered purge.
+            let Some(through) = managed.handle().take_inherited_import_supplier() else {
+                return false;
+            };
+            Some(through)
+        };
+        if let Some(through) = through {
             let peer = managed
                 .transport_config
                 .rib_peer
                 .get()
-                .expect("a retained dynamic connection has a resolved RIB identity");
+                .expect("a retained connection has a resolved RIB identity");
             self.retention
                 .pending_imports
                 .insert(key.clone(), (peer, through));

@@ -127,8 +127,8 @@ async fn same_actor_redial_before_commit_withdraws_the_denied_route() {
     }
 }
 
-#[tokio::test]
-async fn retry_after_a_second_drop_preserves_the_new_route_and_deadline() {
+async fn unconfirmed_then_dropped() -> (Retained, mpsc::Receiver<RibUpdate>, Prefix, PeerRetention)
+{
     let (hold, mut rx) = mpsc::channel(1);
     let (mut fixture, mut new, _) = Box::pin(redial(Some(hold), false)).await;
     let mut first = Box::pin(commit(&mut fixture.mgr));
@@ -149,6 +149,12 @@ async fn retry_after_a_second_drop_preserves_the_new_route_and_deadline() {
     drop(new);
     let before = await_retention(&fixture.rib_tx, fixture.source_peer, 2).await;
     assert!(before.next_deadline.is_some());
+    (fixture, rx, fresh, before)
+}
+
+#[tokio::test]
+async fn retry_after_a_second_drop_preserves_the_new_route_and_deadline() {
+    let (mut fixture, mut rx, fresh, before) = Box::pin(unconfirmed_then_dropped()).await;
     let mut retry = Box::pin(commit(&mut fixture.mgr));
     let update = tokio::select! {
         result = &mut retry => panic!("retry forgot the withdrawal: {result:?}"),
@@ -162,6 +168,36 @@ async fn retry_after_a_second_drop_preserves_the_new_route_and_deadline() {
     fixture.observer.await_withdrawn(prefix()).await;
     fixture.observer.drain();
     assert_eq!(fixture.observer.routes, BTreeSet::from([fresh]));
+    fixture.rib_task.abort();
+}
+
+#[tokio::test]
+async fn a_new_bound_change_after_an_unconfirmed_redial_ends_both_suppliers() {
+    let (mut fixture, mut rx, fresh, _) = Box::pin(unconfirmed_then_dropped()).await;
+    // The first policy denied only A. This one also denies B, the only
+    // route announced by the second connection before it went down.
+    stage(&mut fixture.mgr, deny_policy_chain()).await;
+    let mut second = Box::pin(commit(&mut fixture.mgr));
+    tokio::select! {
+        result = &mut second => result.unwrap(),
+        update = rx.recv() => {
+            fixture.rib_tx.send(update.unwrap()).await.unwrap();
+            second.as_mut().await.unwrap();
+        }
+    }
+    drop(second);
+    // Query through the same relay as the session's ordered end.
+    let after = peer_retention(&fixture.mgr.rib_tx, fixture.source_peer).await;
+    assert_eq!(
+        after.stale_routes, 0,
+        "newly denied route survived the second commit"
+    );
+    assert_eq!(loc_rib_count(&fixture.rib_tx).await, 0);
+    fixture.observer.drain();
+    assert_eq!(
+        fixture.observer.withdrawn,
+        BTreeSet::from([prefix(), fresh])
+    );
     fixture.rib_task.abort();
 }
 

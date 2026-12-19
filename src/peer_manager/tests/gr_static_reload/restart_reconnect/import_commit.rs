@@ -50,6 +50,87 @@ async fn static_reconnect_before_commit_withdraws_the_denied_route() {
 }
 
 #[tokio::test]
+async fn import_bound_after_takeover_in_open_confirm_ends_the_inherited_supplier() {
+    Box::pin(install_after_takeover(false)).await;
+}
+
+#[tokio::test]
+async fn import_bound_after_takeover_in_open_sent_ends_the_inherited_supplier() {
+    Box::pin(install_after_takeover(true)).await;
+}
+
+async fn install_after_takeover(idle_first: bool) {
+    let (mut fixture, old) = Box::pin(established_source(
+        make_config(SOURCE, SOURCE_ASN),
+        graceful_open(SOURCE_ASN),
+    ))
+    .await;
+    let mgr = &mut fixture.mgr;
+    let supplier = mgr.peers[&key(SOURCE)].session_id();
+    let mut open = restarting_open();
+    open.capabilities.push(Capability::RouteRefresh);
+    let (mut new, expected) = if idle_first {
+        drop_source_into_retention(mgr, &fixture.rib_tx, fixture.source_peer, old).await;
+        let mut new = accept_reconnect(mgr).await;
+        assert!(matches!(
+            read_bgp_message(&mut new, &mut BytesMut::new()).await,
+            Message::Open(_)
+        ));
+        (new, SessionState::OpenSent)
+    } else {
+        let (mut new, _) = reconnect_with(mgr, open.clone()).await;
+        assert!(matches!(
+            read_bgp_message(&mut new, &mut BytesMut::new()).await,
+            Message::Keepalive
+        ));
+        (new, SessionState::OpenConfirm)
+    };
+    let replacement = &mgr.peers[&key(SOURCE)];
+    assert_ne!(replacement.session_id(), supplier);
+    let commands = replacement.handle().commands_sender();
+    assert_eq!(
+        PeerHandle::query_state_with(commands, Duration::from_secs(1))
+            .await
+            .unwrap()
+            .fsm_state,
+        expected
+    );
+    stage(mgr, deny_one_prefix_chain()).await;
+    assert!(
+        mgr.peers[&key(SOURCE)]
+            .handle()
+            .capture_import_retention_purge()
+    );
+    if idle_first {
+        send_bgp_message(&mut new, &Message::Open(open)).await;
+    }
+    send_bgp_message(&mut new, &Message::Keepalive).await;
+    await_source_established(mgr).await;
+    send_bgp_message(&mut new, &peer_update(NEW, None)).await;
+    await_loc_rib_count(&fixture.rib_tx, 2).await;
+    let fresh = Prefix::V4(Ipv4Prefix::new(NEW.into(), 24));
+    fixture.observer.await_advertised(fresh).await;
+    let before = peer_retention(&fixture.rib_tx, fixture.source_peer).await;
+    assert_eq!(before.stale_routes, 1);
+    commit(mgr).await.unwrap();
+    assert_eq!(
+        loc_rib_count(&fixture.rib_tx).await,
+        1,
+        "inherited denied route survived commit"
+    );
+    fixture.observer.await_withdrawn(prefix()).await;
+    fixture.observer.drain();
+    assert_eq!(fixture.observer.routes, BTreeSet::from([fresh]));
+    assert_eq!(
+        peer_retention(&fixture.rib_tx, fixture.source_peer)
+            .await
+            .next_deadline,
+        before.next_deadline
+    );
+    fixture.rib_task.abort();
+}
+
+#[tokio::test]
 async fn takeover_keeps_the_new_route_and_its_deadline_even_after_a_second_drop() {
     for disconnect in [false, true] {
         let (mut fixture, mut new, _, _) = Box::pin(staged_takeover(false)).await;

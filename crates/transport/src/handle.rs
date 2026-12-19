@@ -1666,7 +1666,9 @@ struct RetainedConnectionValue {
     session_written: bool,
     claim: ImportClaim,
     /// Kept across subsequent connections until commit is confirmed or discarded.
-    redial: Option<(u64, Arc<RetainedRedial>)>,
+    /// A different actor already has a distinct supplier ID; only a reused
+    /// ID needs a generation boundary stamped before the next `PeerUp`.
+    redial: Option<(u64, Option<Arc<RetainedRedial>>)>,
 }
 
 /// One basic ROUTE-REFRESH request's completion receipt.
@@ -1744,15 +1746,16 @@ impl RetainedConnectionState {
         let bound = matches!(current.claim, ImportClaim::Bound { .. });
         current.claim = ImportClaim::None;
         current.session_written = true;
-        if bound && retained.is_some_and(|r| r.session_id == id) && current.redial.is_none() {
-            let boundary = Arc::default();
-            current.redial = Some((id, Arc::clone(&boundary)));
-            return Some(boundary);
+        if bound && let Some(retained) = retained {
+            let through = retained.session_id;
+            let boundary = (through == id).then(Arc::default);
+            current.redial = Some((through, boundary.clone()));
+            return boundary;
         }
         None
     }
 
-    pub(crate) fn redial(&self) -> Option<(u64, Arc<RetainedRedial>)> {
+    pub(crate) fn redial(&self) -> Option<(u64, Option<Arc<RetainedRedial>>)> {
         self.lock_ref().redial.clone()
     }
 
@@ -2024,16 +2027,8 @@ impl RetainedConnectionState {
         }
     }
 
-    /// Read the stopped actor's bound supplier without committing the change.
-    /// A successor can clear its inherited claim before the transaction settles.
-    #[doc(hidden)]
-    #[must_use]
-    pub fn bound_import_supplier(&self) -> Option<u64> {
-        let current = self.lock_ref();
-        match current.claim {
-            ImportClaim::Bound { .. } => current.retained.map(|retained| retained.session_id),
-            ImportClaim::None | ImportClaim::Replay(_) => None,
-        }
+    pub(crate) fn bound_import_purge(&self) -> bool {
+        matches!(self.lock_ref().claim, ImportClaim::Bound { .. })
     }
 
     pub(crate) fn import_purge(&self) -> bool {
@@ -3157,6 +3152,26 @@ impl PeerHandle {
     #[doc(hidden)]
     pub fn inherit_retained_connection(&self, previous: &RetainedConnectionState) {
         self.gr_retained_connection.inherit(previous);
+    }
+
+    /// Move a retired supplier's claim to the manager's selective batch
+    /// at commit. Only the inherited registration fences its delivery.
+    /// This actor's own ends and marked redials need its session FIFO.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_inherited_import_supplier(&self) -> Option<u64> {
+        let predecessor = self.established.registration.supersedes()?;
+        let mut current = self.gr_retained_connection.lock_ref();
+        let through = match (&current.claim, &current.redial) {
+            (ImportClaim::Bound { .. }, _) if current.retained?.session_id == predecessor => {
+                predecessor
+            }
+            (ImportClaim::None, Some((through, None))) => *through,
+            _ => return None,
+        };
+        current.claim = ImportClaim::None;
+        current.redial = None;
+        Some(through)
     }
 
     /// Whether an acknowledged forward import change still owes a retention's
