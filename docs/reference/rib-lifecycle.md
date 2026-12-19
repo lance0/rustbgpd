@@ -705,11 +705,12 @@ flowchart TD
     D --> H["Resync tick: whole table, one receiver a unit"]
 ```
 
-The diagram covers the seven families with a row cursor (unicast,
-labeled unicast, VPN and EVPN). A cursor family the receiver holds
+The diagram covers unicast, labeled unicast, VPN and EVPN. Global and
+VPN FlowSpec skip the per-receiver key set and start at the row cursor
+on the first refusal. A cursor family the receiver holds
 privately is recorded as owed and sent later in charged steps; a family it
 shares with its group, or a receiver too far behind, is resynced whole by
-the resync tick. FlowSpec, BGP-LS and RT-Constrain have no cursor: they
+the resync tick. BGP-LS and RT-Constrain have no cursor: they
 are owed only whole and drain as one family-scoped resync outside the row
 credit (whole-family drain, below).
 
@@ -723,7 +724,7 @@ FlowSpec, BGP-LS and RT-Constrain are private for every receiver.
 **Owed keys.** Before a pass stages a private family toward a receiver it
 reads the receiver's row credit and channel (`owing_gate`). When either is
 spent the pass stages nothing: for a cursor family it records which keys
-the receiver is owed, and for FlowSpec, BGP-LS and RT-Constrain it owes
+the receiver is owed, and for BGP-LS and RT-Constrain it owes
 the whole family. Either way the receiver stays clean, with no resync and
 no group capture. The resync tick drains the set once credit returns,
 staging each key from current state by diff against what the receiver
@@ -735,9 +736,8 @@ its keys to the set, or log them in the shared list under a cursor. Test:
 
 **Row cursor.** A family whose owed set outgrows a quarter of the family's
 Loc-RIB plus the receiver's advertised table (at least 64 keys), or that a
-selection release owes whole, moves to a row cursor. Seven families have
-one: IPv4 and IPv6 unicast, IPv4 and IPv6 labeled unicast, VPNv4, VPNv6
-and EVPN. Each has one list, shared by every receiver, of the keys passes
+selection release owes whole, moves to a row cursor. Each family has
+one list, shared by every receiver, of the keys passes
 carried since the oldest debt began, in the order they last changed. A
 receiver holds a position in it. A step sends the next keys after the
 position, at most 1,024 and no more than its free credit, as an ordinary
@@ -747,7 +747,15 @@ visited again; one changed ahead of it is visited once. Tests are named
 under [what backs each paced mark](#shape-by-stage); they count work and
 check wire content, and none is timed.
 
-**Whole-family drain.** FlowSpec, BGP-LS and RT-Constrain owed whole still
+**FlowSpec.** IPv4 and IPv6 each have separate global and VPN lists.
+A step stops at 1,024 rules or when the next complete rule brings it to
+or above the free credit, whichever comes first. Large rules cost more
+on withdrawal as well as announcement. During selection deferral a
+separate position lets local changes and withdrawals through without
+skipping held changes at release. Route Refresh and operator replay
+still absorb outstanding changes before their own markers.
+
+**Whole-family drain.** BGP-LS and RT-Constrain owed whole still
 drain as one family-scoped resync per receiver under an operation latch,
 not charged against the credit: one RIB turn that grows with the family's
 table ([known issues](known-issues.md)).
@@ -755,8 +763,10 @@ table ([known issues](known-issues.md)).
 **Eviction.** Each list has a cap of twice its peak plus 4,096 keys. The
 peak is the most keys one pass has accounted for while a cursor was held:
 the family's Loc-RIB after the pass plus the keys the pass carried, so the
-rows a pass withdrew still count; it returns to zero when the list is
-freed (`OwedRows::peak` in
+rows a pass withdrew still count. For a FlowSpec source departure,
+the pass includes every changed rule in that family, even when delivery
+takes several pages. The peak returns to zero when the list is freed
+(`OwedRows::peak` in
 [`outbound_owing.rs`](../../crates/rib/src/manager/outbound_owing.rs)).
 A pass that carries every key of an N-key table (an EVPN selection
 release logs its whole inventory, for example) sets a peak of 2N, so the
@@ -772,13 +782,15 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
 - An ungrouped receiver is marked dirty in the pass, with no table walk
   (`a_stalled_vpn_receiver_is_evicted_in_the_pass_and_rebuilt_one_a_tick`
   in [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs)).
-- A group member evicted from an EVPN or labeled cursor waits clean; the
-  resync tick makes it dirty and captures what its group sent it, for one
+- A group member evicted from an EVPN, labeled or FlowSpec cursor waits
+  clean. The resync tick marks it dirty and captures what its group sent it, for one
   such receiver per tick and never in the pass
   (`a_labeled_eviction_of_group_members_walks_no_group_table_in_its_turn`
   in [`tests/owed_labeled_cursor.rs`](../../crates/rib/src/manager/tests/owed_labeled_cursor.rs)).
 - Neither is rebuilt inside a selection hold of an EVPN or labeled family
-  it is sent; its resync follows the release.
+  it is sent; its resync follows the release. A FlowSpec hold alone does
+  not delay recovery: local rules and withdrawals go out during the hold.
+  Received rules wait for release, then drain from a fresh inventory.
 
 Owed rows that cannot drain for a reason other than credit or channel
 space (a missing encoder, EVPN recovery, a selection gate) are dropped,
