@@ -682,6 +682,89 @@ fn long_batch(address: Ipv4Addr) -> RibUpdate {
     )
 }
 
+/// The reconnect empties the FIFO just as the periodic service becomes
+/// due. Service can arm a sweep before the ordinary timer branch runs.
+#[test]
+fn owed_resume_hands_off_before_a_service_gr_sweep() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let _clock = rt.enter();
+    let (tx, rx) = mpsc::channel(1);
+    let metrics = BgpMetrics::new();
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, metrics.clone());
+    manager.flush_poll_budget = Duration::MAX;
+    let _old = connect_peer(&mut manager, SOURCE, 1, false, false);
+    manager.handle_update(received(SOURCE, 1, vec![make_route(followed(), SOURCE)]));
+    drain_route_chunks(&mut manager);
+    manager.handle_update(restart(SOURCE, 1, 120, 0));
+    rt.block_on(manager.after_owed_cut());
+    // Poll the actor directly so the dispatch hook can advance the paused
+    // service clock inside PeerUp without nesting a running executor.
+    manager.test_primary_update_hook = Some(Arc::new(|update| {
+        if matches!(update, RibUpdate::PeerUp { .. }) {
+            tokio::runtime::Handle::current()
+                .block_on(tokio::time::advance(super::super::FLUSH_POLL_BUDGET));
+        }
+    }));
+    let (out, _new) = mpsc::channel(16);
+    tx.try_send(super::lifecycle::test_peer_up(source(), 2, out))
+        .unwrap();
+    let mut actor = Box::pin(manager.run_actor());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(tx.capacity(), 1, "reconnect dispatched");
+    assert!(
+        gr_timer_expirations(&metrics) < 0.5,
+        "sweep shared the reconnect poll"
+    );
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert!(gr_timer_expirations(&metrics) > 0.5);
+    drop(tx);
+    assert!(rt.block_on(actor).loc_rib.is_empty());
+}
+
+/// A reconnect re-arms the stale timer at zero. The queued read belongs
+/// to that timer's cutoff, but not to the reconnect's poll.
+#[tokio::test(start_paused = true)]
+async fn owed_resume_hands_off_before_draining_a_newly_due_expiry() {
+    let (tx, rx) = mpsc::channel(4);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.flush_poll_budget = Duration::MAX;
+    let _old = connect_peer(&mut manager, SOURCE, 1, false, false);
+    manager.handle_update(received(SOURCE, 1, vec![make_route(followed(), SOURCE)]));
+    while manager.process_next_route_chunk() {}
+    manager.handle_update(restart(SOURCE, 1, 120, 0));
+    manager.after_owed_cut().await;
+    let (out, _new) = mpsc::channel(16);
+    tx.try_send(super::lifecycle::test_peer_up(source(), 2, out))
+        .unwrap();
+    let (reply, mut before) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    let mut actor = Box::pin(manager.run_actor());
+    assert!(
+        actor
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert!(before.is_empty(), "cutoff drain shared the reconnect poll");
+    let (reply, after) = oneshot::channel();
+    tx.try_send(RibUpdate::QueryLocRibCount { reply }).unwrap();
+    assert!(
+        actor
+            .as_mut()
+            .poll(&mut Context::from_waker(Waker::noop()))
+            .is_pending()
+    );
+    assert_eq!(before.try_recv().unwrap(), 1);
+    drop(tx);
+    let _ = actor.await;
+    assert_eq!(after.await.unwrap(), 0, "handoff enlarged the cutoff");
+}
+
 /// Polls the actor without letting it sleep until it has answered the
 /// barrier queued behind the updates under test.
 pub(super) fn run_until(

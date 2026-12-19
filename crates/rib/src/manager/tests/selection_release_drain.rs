@@ -400,9 +400,13 @@ async fn marker_visit_waits_for_older_metered_batch_before_admitting_successors(
     })
     .unwrap();
 
-    assert!(manager.drain_primary_unit(false));
-    assert!(manager.drain_primary_unit(false));
-    assert!(manager.drain_primary_unit(false));
+    // Apply the EoR, admit the older batch and run its first chunk.
+    for _ in 0..3 {
+        assert!(matches!(
+            manager.drain_primary_unit(false),
+            Some(PrimaryUnit::Applied)
+        ));
+    }
     let manual_chunks = route_chunk_count(&metrics) - initial_chunks;
     let expected_chunks = older_rows.div_ceil(crate::manager::ROUTES_RECEIVED_CHUNK_SIZE) as u64;
     assert!(
