@@ -3943,10 +3943,10 @@ third of the total. Records are counted as each transfer is received:
   - two in the handoff from the RPKI manager, when the queue to route
     selection or to session revalidation is full.
 
-  That bound does not cover received routes still waiting to be applied, for
-  example in a session's backlog behind busy route selection. Each such batch
-  keeps the tables it was validated against until it is applied, so a replaced
-  table can stay in memory that long.
+  Received routes still waiting to be applied, for example in a session's
+  backlog behind busy route selection, keep only the identity of the tables
+  they were validated against. They do not extend a replaced table's life;
+  if the current table differs, they are revalidated against it.
 
   Each table travels with a list of the entries that changed. No such list is larger than `max_records_total`. From the
   handoff on, each is also no larger than its own table, and a larger one

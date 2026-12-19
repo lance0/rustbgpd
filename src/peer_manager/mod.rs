@@ -1080,6 +1080,8 @@ pub struct PeerManager {
     /// family, stage), so a later warning for that scope merges without a
     /// queue scan. The warning carries the total when it is released.
     deferred_warning_crossings: HashMap<(u64, &'static str, &'static str), u64>,
+    #[cfg(test)]
+    pub(super) deferred_notification_scan_visits: usize,
     session_lifecycle_tx: mpsc::Sender<SessionLifecycleNotification>,
     session_lifecycle_rx: mpsc::Receiver<SessionLifecycleNotification>,
     session_notification_event_tx: mpsc::Sender<TransportNotificationEvent>,
@@ -2417,6 +2419,8 @@ impl PeerManager {
             deferred_session_notifications: VecDeque::new(),
             deferred_session_notification_counts: HashMap::new(),
             deferred_warning_crossings: HashMap::new(),
+            #[cfg(test)]
+            deferred_notification_scan_visits: 0,
             session_lifecycle_tx,
             session_lifecycle_rx,
             session_notification_event_tx,

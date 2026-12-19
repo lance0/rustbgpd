@@ -847,6 +847,10 @@ impl PeerManager {
                 else {
                     break;
                 };
+                #[cfg(test)]
+                {
+                    self.deferred_notification_scan_visits += 1;
+                }
                 let collision = self.is_collision_notification(notification);
                 if collision
                     || peer
@@ -895,24 +899,36 @@ impl PeerManager {
         self.session_notification_depth -= 1;
     }
 
+    /// Only notifications that can resolve a live collision run outside the
+    /// ordinary cohort. Treating ordinary `OpenReceived` notices as non-colliding
+    /// lets peer B's ordinary OPEN run ahead of an earlier queued collision of
+    /// peer A, which is safe because A's collision is decided from A's live
+    /// state when A is handled (RFC 4271 §6.8).
     fn is_collision_notification(&self, notification: &SessionNotification) -> bool {
-        if matches!(notification, SessionNotification::OpenReceived { .. }) {
-            return true;
+        match notification {
+            SessionNotification::OpenReceived { session_id, .. } => {
+                self.peer_key_for_session(*session_id).is_some_and(|peer| {
+                    self.retained_dynamic_candidate_pending(&peer)
+                        || self
+                            .peers
+                            .get(&peer)
+                            .is_some_and(|managed| managed.pending_inbound.is_some())
+                })
+            }
+            SessionNotification::BackToIdle { session_id, .. } => {
+                self.peer_key_for_session(*session_id)
+                    .and_then(|peer| self.peers.get(&peer))
+                    .is_some_and(|managed| {
+                        managed.session_id() == *session_id
+                            && managed.pending_inbound.as_ref().is_some_and(|pending| {
+                                !managed.is_dynamic || pending.restart_reconnect
+                            })
+                            && managed.enabled
+                            && !self.bfd_withholding(&managed.transport_config.remote_addr.ip())
+                    })
+            }
+            _ => false,
         }
-        let SessionNotification::BackToIdle { session_id, .. } = notification else {
-            return false;
-        };
-        self.peer_key_for_session(*session_id)
-            .and_then(|peer| self.peers.get(&peer))
-            .is_some_and(|managed| {
-                managed.session_id() == *session_id
-                    && managed
-                        .pending_inbound
-                        .as_ref()
-                        .is_some_and(|pending| !managed.is_dynamic || pending.restart_reconnect)
-                    && managed.enabled
-                    && !self.bfd_withholding(&managed.transport_config.remote_addr.ip())
-            })
     }
 
     fn queue_notification_retirement(
