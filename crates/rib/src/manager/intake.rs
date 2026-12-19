@@ -28,6 +28,8 @@ pub(super) fn session_end(message: &RibUpdate) -> bool {
 pub(super) struct Primary {
     pub(super) update: RibUpdate,
     pub(super) shape: Option<RouteInput>,
+    /// Sequence of the parked entry this envelope was taken from.
+    pub(super) seq: Option<u64>,
 }
 
 impl From<RibUpdate> for Primary {
@@ -35,6 +37,7 @@ impl From<RibUpdate> for Primary {
         Self {
             update,
             shape: None,
+            seq: None,
         }
     }
 }

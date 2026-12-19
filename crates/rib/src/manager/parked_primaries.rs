@@ -521,9 +521,11 @@ impl ParkedPrimaries {
         if self.entries.is_empty() {
             self.tail_pending = false;
         }
+        let seq = entry.seq;
         Some(super::intake::Primary {
             shape: Some(entry.shape),
             update: self.release(entry),
+            seq: Some(seq),
         })
     }
 
@@ -534,11 +536,11 @@ impl ParkedPrimaries {
     }
 
     pub(super) fn put_classified(&mut self, primary: super::intake::Primary) {
-        let super::intake::Primary { update, shape } = primary;
-        let seq = match self.entries.front() {
+        let super::intake::Primary { update, shape, seq } = primary;
+        let seq = seq.unwrap_or_else(|| match self.entries.front() {
             Some(head) => head.seq - 1,
             None => self.take_seq(),
-        };
+        });
         self.entries.push_front(Entry {
             seq,
             shape: shape.unwrap_or_else(|| RouteInput::inspect(operation(&update))),
@@ -777,5 +779,27 @@ impl ParkedPrimaries {
         self.candidate = None;
         let entry = self.entries.remove(at)?;
         Some(self.release(entry))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rustbgpd_wire::{Afi, Safi};
+    use std::net::Ipv4Addr;
+
+    #[test]
+    fn reparking_a_taken_sole_head_keeps_its_sequence() {
+        let mut parked = ParkedPrimaries::default();
+        parked.put(RibUpdate::EndOfRib {
+            peer: PeerId::from_ipv4(Ipv4Addr::new(192, 0, 2, 1)),
+            session_id: 0,
+            afi: Afi::Ipv4,
+            safi: Safi::Unicast,
+        });
+        let seq = parked.head_seq().unwrap();
+        let held = parked.take_classified().unwrap();
+        parked.put_classified(held);
+        assert_eq!(parked.head_seq(), Some(seq));
     }
 }
