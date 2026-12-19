@@ -1240,8 +1240,8 @@ pub struct RibManager {
     /// Includes withdrawals so restored rows absent from Adj-RIB-In are
     /// still removed when the gate releases.
     deferred_selection_keys: selection_deferral::DeferredSelectionKeys,
-    /// Route-refresh responses received while family convergence and `EoR`
-    /// remain held. Replayed after the convergence `EoR` is queued.
+    /// Peer requests and local forced resends waiting for family convergence.
+    /// Replayed after the convergence `EoR` is queued.
     selection_deferred_refresh: HashMap<(Afi, Safi), BTreeSet<PeerId>>,
     /// Local BGP autonomous system number used for RFC 6811 §2 origin
     /// validation of routes with an absent or empty `AS_PATH` (locally

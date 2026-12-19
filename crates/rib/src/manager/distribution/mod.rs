@@ -11488,6 +11488,49 @@ impl RibManager {
         drop(reply);
     }
 
+    /// Transfer only the families this force skipped. Until admission a
+    /// retry (including one held by unicast or VPN) can still send them.
+    /// An unchanged row needs fresh wire attributes, not a dirty diff.
+    /// A local refresh coalesces with a peer request and uses the same
+    /// RFC 7313 brackets, backpressure handling and session teardown.
+    fn finish_forced_resync(&mut self, peer: PeerId) {
+        self.force_outbound_peers.remove(&peer);
+        if !self.selection_deferred_any() {
+            return;
+        }
+        let Some(out) = self.adj_ribs_out.get(&peer) else {
+            return;
+        };
+        // A session that joined under the hold has no prior rows to
+        // refresh. Its first table already uses the current attributes.
+        let lens = out.family_lens();
+        for &family in self.peer_sendable_families.get(&peer).into_iter().flatten() {
+            if !self.selection_deferred(family) {
+                continue;
+            }
+            let slot = usize::from(family.0 == Afi::Ipv6);
+            let admitted = match family.1 {
+                Safi::LabeledUnicast => lens.labeled[slot],
+                Safi::Evpn if self.evpn_grouped_member_of(peer).is_some() => {
+                    self.evpn_admitted_count(peer)
+                }
+                Safi::Evpn => out.evpn_len(),
+                Safi::BgpLs => lens.bgpls[0],
+                Safi::BgpLsVpn => lens.bgpls[1],
+                Safi::RtConstrain => out.rtc_len(),
+                Safi::FlowSpec => lens.flowspec[slot],
+                Safi::FlowSpecVpn => lens.flowspec_vpn[slot],
+                _ => continue,
+            };
+            if admitted != 0 {
+                self.selection_deferred_refresh
+                    .entry(family)
+                    .or_default()
+                    .insert(peer);
+            }
+        }
+    }
+
     /// Force re-emission of all currently-advertised routes to a peer
     /// without changing policy. The export-policy path already does
     /// the same thing as a side-effect of policy replacement; this
@@ -15086,7 +15129,7 @@ impl RibManager {
                             self.resync_settles_eor(peer, resync_operation.as_mut());
                         }
                         if is_force && !self.selection_resync_held(peer) {
-                            self.force_outbound_peers.remove(&peer);
+                            self.finish_forced_resync(peer);
                             if is_dirty {
                                 self.refresh_eor_retry(peer);
                             } else {
@@ -16531,7 +16574,7 @@ impl RibManager {
                                 // A force request is complete only when every covered
                                 // family's data reached its actual admission boundary.
                                 if is_force && evpn_covered && !self.selection_resync_held(peer) {
-                                    self.force_outbound_peers.remove(&peer);
+                                    self.finish_forced_resync(peer);
                                     // A forced resync alone held the markers
                                     // a release found behind it.
                                     if is_dirty {
@@ -16684,7 +16727,7 @@ impl RibManager {
                                 self.resync_settles_eor(peer, resync_operation.as_mut());
                             }
                             if is_force && evpn_covered && !self.selection_resync_held(peer) {
-                                self.force_outbound_peers.remove(&peer);
+                                self.finish_forced_resync(peer);
                                 if is_dirty {
                                     self.refresh_eor_retry(peer);
                                 } else {

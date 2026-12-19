@@ -5789,6 +5789,10 @@ and survives session flaps mid-maintenance. The toggle does NOT
 persist across daemon restart by design (RFC 8326 is a maintenance-
 window action, not a steady state).
 
+If route selection is on hold when you set or clear `gshut`, the daemon
+refreshes the affected routes with the current setting when the hold ends.
+Wait for traffic to shift before taking the session down.
+
 `--all` and `--all --clear` also reach neighbors that are between sessions,
 so one that comes back during the maintenance window follows the latest
 all-peers toggle:
