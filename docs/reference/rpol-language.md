@@ -2218,9 +2218,10 @@ additive `branches` array of `{name, evaluated, matched}` objects
 named consistently with explain traces (for example `t.1`, `t.2`, `t`),
 and text output prints indented `branch` lines beneath those terms;
 flat `if`, non-chain terms, and branches inside `for`-loop bodies
-(unnamed in IR and explain traces) omit `branches`; terms in untested
-or apply-only policies still list their chain branches with zero counts.
-`percent`
+(unnamed in IR and explain traces) omit `branches`. An unparameterized
+policy that no test reaches still lists its chain branches with zero
+counts; a parameterized policy that no test reaches omits `branches`
+because its branch names depend on the call arguments. `percent`
 continues to mean evaluated-term coverage; `matched_percent` is the
 separate matched-term percentage. The existing top-level `ok` describes
 compilation and test success; use the process exit code to enforce a

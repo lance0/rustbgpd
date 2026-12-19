@@ -8182,8 +8182,10 @@ test b3 { route { med 10 } expect chain == reject }
         );
     }
 
-    /// A policy no test reaches still lists each chain branch in IR order
-    /// with zero counts, while flat `if` terms keep an empty branch list.
+    /// An unparameterized policy no test reaches still lists each chain
+    /// branch in IR order with zero counts, flat `if` terms keep an empty
+    /// branch list, and parameterized policies list none because their
+    /// branch layout depends on call arguments.
     #[test]
     fn untested_chains_list_zero_branch_skeleton() {
         let cov = coverage_of(
@@ -8248,20 +8250,9 @@ policy parameterized(s: prefix-set) {
                 },
             ]
         );
-        assert_eq!(
-            term(&cov, "parameterized", "t").branches,
-            vec![
-                BranchCoverage {
-                    name: "t.1".into(),
-                    evaluated: 0,
-                    matched: 0,
-                },
-                BranchCoverage {
-                    name: "t".into(),
-                    evaluated: 0,
-                    matched: 0,
-                },
-            ]
+        assert!(
+            term(&cov, "parameterized", "t").branches.is_empty(),
+            "parameterized policies need call arguments for branch names"
         );
     }
 
@@ -8475,6 +8466,11 @@ test via_apply {
 ",
         );
         let branches = &term(&cov, "p", "t").branches;
+        assert_eq!(
+            branches.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+            vec!["t.1", "t.3", "t"],
+            "branch names come from the real instantiations: {branches:?}"
+        );
         assert_eq!(
             branches.len(),
             3,
@@ -13674,7 +13670,18 @@ mod callable_policies_review_one {
             .find(|policy| policy.name == "lib")
             .unwrap();
         assert_eq!(lib.status.label(), "tested");
+        assert_eq!(lib.terms.len(), TERMS);
+        assert!(
+            lib.terms
+                .iter()
+                .all(|term| term.evaluated == 1 && term.matched == 1),
+            "every callee term must be credited by the walk"
+        );
         let probes = super::super::coverage::credit_term_probes();
+        assert!(
+            probes >= TERMS,
+            "every inlined term needs at least one name lookup ({probes})"
+        );
         assert!(
             probes <= 2 * cov.terms_total(),
             "attribution probes {probes} for {} source terms",

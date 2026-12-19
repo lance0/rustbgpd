@@ -273,16 +273,14 @@ pub(super) fn credit_term_probes() -> usize {
 /// probe counts candidate source terms compared; call attribution must stay
 /// linear in the number of inlined terms, not quadratic in the callee's
 /// term count.
-fn credit_term_index(
-    terms: &[TermCoverage],
-    lookup: &HashMap<String, usize>,
-    ir_term: &str,
-) -> Option<usize> {
+fn credit_term_index(lookup: &HashMap<String, usize>, ir_term: &str) -> Option<usize> {
     let base = ir_term.split('.').next().unwrap_or(ir_term);
+    let found = lookup.get(base).copied();
     #[cfg(test)]
-    CREDIT_TERM_PROBES.with(|probes| probes.set(probes.get() + 1));
-    let _ = terms;
-    lookup.get(base).copied()
+    if found.is_some() {
+        CREDIT_TERM_PROBES.with(|probes| probes.set(probes.get() + 1));
+    }
+    found
 }
 
 type BranchKey = (u32, usize, usize);
@@ -363,10 +361,8 @@ fn record_branch(
 }
 
 impl CoverageAccum {
-    /// A zeroed skeleton mirroring the unit's policies and terms, including
-    /// the static branch layout of every chain term so untested policies
-    /// still list their branches with zero counts.
-    pub(super) fn new(file: &SourceFile, tables: &super::lower::SetTables) -> Self {
+    /// A zeroed skeleton mirroring the unit's policies and terms.
+    pub(super) fn new(file: &SourceFile) -> Self {
         let policies: Vec<PolicyCoverage> = file
             .policies
             .iter()
@@ -401,52 +397,69 @@ impl CoverageAccum {
                     .collect()
             })
             .collect();
-        let mut accum = Self {
+        Self {
             index,
             policies,
             term_lookup,
             branch_spans: HashMap::new(),
-        };
-        // Lower each policy once with placeholder arguments for the branch
-        // spans and names an unexecuted walk would have seen. A tested
-        // policy's later walks then update these zero entries by span.
+        }
+    }
+
+    /// Compile each untested unparameterized policy once, after the tests,
+    /// to list its chain branches with zero counts. Parameterized policies
+    /// are skipped because their branch layout depends on call arguments.
+    fn seed_unparameterized_branches(
+        &mut self,
+        file: &SourceFile,
+        tables: &super::lower::SetTables,
+    ) {
         let mut lowerer = Lowerer::from_tables(file, tables);
         let mut store = SetStore::new();
         for (slot, def) in file.policies.iter().enumerate() {
-            let (compiled, row_branches) = lowerer.skeleton_policy(def, &mut store);
-            let src_count = accum.policies[slot].terms.len();
-            let mut branches: Vec<Vec<(Span, String)>> =
-                (0..src_count).map(|_| Vec::new()).collect();
-            let mut src = 0usize;
-            let mut walk = CallWalk::default();
-            for (i, term) in compiled.terms.iter().enumerate() {
-                let Some(ir_name) = term.name.as_deref() else {
-                    continue;
-                };
-                while src < src_count && !belongs(ir_name, &accum.policies[slot].terms[src].name) {
-                    src += 1;
-                }
-                if src >= src_count {
-                    break;
-                }
-                let row_branch = row_branches.get(i).copied().flatten();
-                let own = walk.step(ir_name, &term.guard, false, false, row_branch);
-                if own && let Some(span) = row_branch {
-                    let name = ir_name.split('/').next().unwrap_or(ir_name);
-                    if !branches[src].iter().any(|(existing, _)| *existing == span) {
-                        branches[src].push((span, name.to_string()));
-                    }
-                }
+            if self.policies[slot].status != PolicyTestStatus::Untested || !def.params.is_empty() {
+                continue;
             }
-            let terms = &mut accum.policies[slot].terms;
-            for (src_idx, (term, list)) in terms.iter_mut().zip(branches).enumerate() {
-                let spans = accum.branch_spans.entry((slot, src_idx)).or_default();
-                for (span, name) in list {
-                    record_branch(&mut term.branches, spans, span, &name, false, false);
+            let (compiled, row_branches) = lowerer.compile_plain_with_branches(def, &mut store);
+            self.record_zero_branches(slot, &compiled, &row_branches);
+        }
+    }
+
+    fn record_zero_branches(
+        &mut self,
+        slot: usize,
+        compiled: &CompiledPolicy,
+        row_branches: &[Option<Span>],
+    ) {
+        let src_count = self.policies[slot].terms.len();
+        let mut branches: Vec<Vec<(Span, String)>> = (0..src_count).map(|_| Vec::new()).collect();
+        let mut src = 0usize;
+        let mut walk = CallWalk::default();
+        for (i, term) in compiled.terms.iter().enumerate() {
+            let Some(ir_name) = term.name.as_deref() else {
+                continue;
+            };
+            while src < src_count && !belongs(ir_name, &self.policies[slot].terms[src].name) {
+                src += 1;
+            }
+            if src >= src_count {
+                break;
+            }
+            let row_branch = row_branches.get(i).copied().flatten();
+            let own = walk.step(ir_name, &term.guard, false, false, row_branch);
+            if own && let Some(span) = row_branch {
+                let name = ir_name.split('/').next().unwrap_or(ir_name);
+                if !branches[src].iter().any(|(existing, _)| *existing == span) {
+                    branches[src].push((span, name.to_string()));
                 }
             }
         }
-        accum
+        let terms = &mut self.policies[slot].terms;
+        for (src_idx, (term, list)) in terms.iter_mut().zip(branches).enumerate() {
+            let spans = self.branch_spans.entry((slot, src_idx)).or_default();
+            for (span, name) in list {
+                record_branch(&mut term.branches, spans, span, &name, false, false);
+            }
+        }
     }
 
     /// Fold one test walk's grids (both `0`/`1`-valued: the term list
@@ -573,11 +586,7 @@ impl CoverageAccum {
             let Some(&slot) = self.index.get(credit.policy) else {
                 continue;
             };
-            let Some(src) = credit_term_index(
-                &self.policies[slot].terms,
-                &self.term_lookup[slot],
-                credit.term,
-            ) else {
+            let Some(src) = credit_term_index(&self.term_lookup[slot], credit.term) else {
                 continue;
             };
             per_call
@@ -630,8 +639,13 @@ impl CoverageAccum {
         }
     }
 
-    /// Finalize: mark apply-only policies and attach the static lints.
-    pub(super) fn finish(mut self, file: &SourceFile) -> CoverageReport {
+    /// Finalize: mark apply-only policies, seed untested branch skeletons
+    /// and attach the static lints.
+    pub(super) fn finish(
+        mut self,
+        file: &SourceFile,
+        tables: &super::lower::SetTables,
+    ) -> CoverageReport {
         // `apply` edges: policy → targets (a static reference walk —
         // whether the guard containing the apply ever evaluates is
         // exactly the fact we cannot attribute; see module docs).
@@ -663,6 +677,7 @@ impl CoverageAccum {
                 }
             }
         }
+        self.seed_unparameterized_branches(file, tables);
         CoverageReport {
             policies: self.policies,
             lints: lints(file),

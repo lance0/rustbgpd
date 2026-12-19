@@ -299,14 +299,14 @@ impl RpolFile {
     pub fn run_tests_with_coverage(&self) -> (TestReport, CoverageReport) {
         let mut store = SetStore::new();
         let mut lowerer = lower::Lowerer::from_tables(&self.file, self.tables());
-        let mut accum = coverage::CoverageAccum::new(&self.file, self.tables());
+        let mut accum = coverage::CoverageAccum::new(&self.file);
         let report = testing::run_tests_recording(
             &self.file.tests,
             &mut lowerer,
             &mut store,
             Some(&mut accum),
         );
-        (report, accum.finish(&self.file))
+        (report, accum.finish(&self.file, self.tables()))
     }
 
     /// The static lints of the compilation unit (unused sets, datasets

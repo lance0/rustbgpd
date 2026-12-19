@@ -674,7 +674,7 @@ removed the `diagnostics` string array; read the compile errors from
 | `findings` | array of object | Located compile errors and lints, described below |
 | `tests_total`, `tests_passed` | number | Test counts |
 | `failures` | array of object | `name` and `message` of each failing test |
-| `coverage` | object | Present only under `--coverage` or a coverage threshold; terms with `else if` chains or nested `if` add a `branches` array of `{name, evaluated, matched}` entries (omitted for flat `if` terms and `for`-loop bodies; untested and apply-only policies include zero counts) |
+| `coverage` | object | Present only under `--coverage` or a coverage threshold; terms with `else if` chains or nested `if` add a `branches` array of `{name, evaluated, matched}` entries (omitted for flat `if` terms and `for`-loop bodies; untested unparameterized policies include zero counts, while untested parameterized policies omit the array because branch names depend on call arguments) |
 
 Each finding has `severity` (`error` fails the check, `warning` does not),
 `code` (a compiler-stage code or a lint name), `message`, and its location: `file`
