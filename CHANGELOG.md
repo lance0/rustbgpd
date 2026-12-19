@@ -11,7 +11,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-## [0.88.0] — 2026-12-19
+## [0.88.0] — 2026-12-20
 
 ### Added
 
@@ -87,6 +87,21 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `bgp_rib_export_attr_sets` counts live export-modified attribute sets. A set
   shared by many routes counts once. Separate copies with identical attributes
   count separately. Compare this diagnostic gauge after updates settle.
+- `bgp_next_hop_ownership_blocked_total{peer,reason}` counts every unicast
+  announcement rejected by the strict-peer pre-policy NEXT_HOP ownership gate
+  (ADR-0107), independently of the per-connection WARN schedule. `reason` is
+  the existing bounded vocabulary `foreign_next_hop`,
+  `unverified_link_local_companion`, or `unscoped_link_local`. Non-negotiated
+  `MP_REACH_NLRI` and scoped-peer body NLRI warnings remain log-only. See
+  [NEXT_HOP ownership](docs/reference/configuration.md#next_hop-ownership-enforcement-next_hop_ownership-adr-0107)
+  and [key metrics](docs/reference/operations.md#key-metrics-to-watch).
+- `bgp_rpki_rtr_record_limit_refusals_total{cache,limit}` counts RTR sessions
+  refused for exceeding [`max_records_per_cache`](docs/reference/configuration.md#record-limits)
+  (`limit="per_cache"`) or `max_records_total` (`limit="total"`), seeded at
+  zero from startup for each configured cache and limit. The last accepted data
+  is retained and the next connection asks for a full table. `rbgp doctor`
+  flags a cache with refusals and names the offending limit.
+- `rbgp policy check --coverage` (text and `-j` JSON): terms with `else if` chains or nested `if` statements now report per-branch `evaluated` and `matched` counts named consistently with explain traces (`t.1`, `t.2`, …, `t`). JSON adds an optional `branches` array on chain terms and omits it for flat `if` and non-chain terms, keeping flat `if` output unchanged.
 
 ### Changed
 
@@ -189,6 +204,14 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - The RIB can resume sending owed private routes between credit polls when
   receivers have room. Queued updates get a turn first. Receivers without
   credit or channel space still wait for the next poll.
+- `rbgp -j --json-version 2 flowspec` selects `rbgp-json/2.0` and omits the
+  legacy formatted `components` array from selected, received, and advertised
+  rows. `component_details` remains; `--json-version 1` still reports 1.6 and
+  retains `components`. See [FlowSpec read-back](docs/reference/api.md#flowspec-read-back).
+- `rbgp policy check --coverage -j`: an `untested` policy without parameters now includes zero-count `branches` entries for its `else if` chains and nested `if` terms; an `untested` policy with parameters and an `apply-only` policy omit `branches` because branch names depend on call arguments. Text output is unchanged. Call attribution resolves an inlined term through a per-policy source-term index instead of rescanning the callee's source terms for each inlined term.
+- Route-server clients using per-client best can share more export-policy
+  reload work. Clients that may need a different fallback route still get
+  an individual update when the alternatives change.
 
 ### Removed
 
@@ -1191,6 +1214,121 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   a disconnect behind it no longer waits for a different group's partial
   table to finish cleanup. The RIB can withdraw the peer's routes while
   cleanup continues. Accepted changes still run to completion.
+- `BatchListPathExportDispositions` no longer rejects the whole batch when one
+  requested unicast route key is malformed. A malformed key keeps its position
+  as one entry with `found = false`, no rows and a per-key `error`
+  (`invalid_key`, with a `keys[i]:` message), matching the FlowSpec batch
+  contract. Parsed duplicate keys and request-level errors still return
+  `INVALID_ARGUMENT`.
+- BMP Stats Reports no longer emit the RFC 9972 global post-policy
+  Adj-RIB-In total (type 20) for sessions that negotiate families outside
+  IPv4/IPv6 unicast. Type 20 was the sum of only the IPv4/IPv6-unicast family
+  gauges (types 21/23), undercounting VPN, labeled-unicast, FlowSpec, EVPN,
+  BGP-LS and RTC routes. It is now included only when every negotiated family
+  is IPv4/IPv6 unicast and effective unicast Add-Path receive is inactive;
+  otherwise it is omitted. Types 21/23 remain per negotiated
+  IPv4/IPv6-unicast family and are omitted under effective unicast Add-Path
+  receive.
+- Config persistence now refuses writes when the launch config symlink has been
+  retargeted to a different file that the daemon has not accepted, even if that
+  file is byte-identical to the accepted config.
+  **Operator-visible:** API config mutations and transaction applies now return
+  a stale-config refusal until SIGHUP adopts the new symlink target instead of
+  overwriting the unaccepted target and invalidating subsequent external-source
+  verification.
+- A session task that crashed while a reload turned a static neighbor's
+  interface into an interface-only neighbor's no longer stalls the peer
+  manager. Its replacement waited for room in a full RIB mailbox when
+  cleanup of an earlier interface-only neighbor on that interface was still
+  deferred; the crash handler now restarts the session without that wait.
+  The crash is also counted in `bgp_session_task_crashes_total` under the
+  static neighbor's `peer` label, which the reload removes, instead of
+  under the interface-only neighbor's.
+- Paged received Add-Path route listings resume inside a crowded prefix by path ID
+  instead of collecting and sorting every sibling path on each page. Unfiltered
+  and exact-prefix filtered listings keep per-page path-index work bounded as
+  the sibling count grows.
+- An earlier encoding refusal no longer forces later export-policy reloads
+  off the clean path once the client's policy denies the route and the
+  client has caught up. Other eligibility checks still apply.
+- A committed import policy change now withdraws routes kept under Graceful
+  Restart or Long-Lived Graceful Restart for a disconnected dynamic neighbor.
+  A reconnect keeps routes it announced under the new policy, even if it
+  disconnects again before commit. See [Import replay and graceful
+  restart](docs/reference/reload-matrix.md#import-replay-and-graceful-restart).
+- A rolled-back config transaction no longer drops a healthy dynamic neighbor whose range was removed earlier.
+- Bounded Linux managed-device netlink writes and bridge VLAN confirmation reads with reply deadlines, retiring the request socket and stopping further writes in the same pass when a reply times out or the reply stream closes instead of hanging or treating a closed stream as success.
+- EVPN BUM flood-flag and single-active AC-gate bridge-port netlink writes no
+  longer wait indefinitely for a kernel reply: an unanswered write times out
+  after 2 seconds and a closed netlink connection fails at once, keeping the
+  port unconfirmed until a subsequent complete link dump settles its observed
+  state (guarded by interface name and index), and logging failed or incomplete
+  shutdown restores at `WARN` instead of treating them as clean. Also fixed a
+  bug where a failed or unconfirmed AC-gate unblock could leave a managed CE
+  port disabled on shutdown.
+- Bound clean export-policy reload inventory walks to one physical slab
+  page per fenced actor poll when a prepared inventory is missing or
+  unusable, replacing the single-turn destination key snapshot.
+- Fast external failover no longer waits for a configuration change that is
+  itself waiting on the RIB. A link going down during a dataset-only reload's
+  export re-evaluation, a conditional advertisement install, or another step
+  outside the policy walk, while the RIB was busy or its queue was full,
+  closed the affected eBGP sessions only after that step finished (up to the
+  change's settlement budget). The peer manager now asks sessions to check
+  their links while it waits, as it already did inside the policy walk.
+- Peer manager interface-only GTSM listener updates (`set_learned_gtsm`, `raise_gtsm_outbound_v6`, and stale-selector cleanup): dispatched async updates off-actor and settled their completions on the peer-manager run loop, so a slow or not-yet-started BGP listener no longer blocks the actor for up to 5 s, starves `/readyz`, or deadlocks startup `AddConfiguredPeers` when an RA arrives before the listener starts.
+- Yield once before entering `advance_destination_prestage`,
+  `advance_optional_destination_retirement`, `advance_pending_initial_registration`,
+  or `advance_first_group_build` whenever the current RIB actor poll has already
+  run primary updates without suspending, preventing paced work pages from
+  stacking onto the end of a primary drain burst.
+- Fold the largest exact-export encoded length across paced probe slices and
+  sync probe collectors before storing a shared unicast probe cache entry,
+  removing the remaining full-table length scan in
+  `SharedUnicastProbeCache::store` for cold, invalidated-proof, and ruled
+  variant clean export-policy transitions.
+- An unchanged reload now withdraws routes kept by a dynamic neighbor
+  that refused an `honor_graceful_shutdown` or `honor_blackhole` change
+  without Route Refresh and then disconnected. Previously the reload
+  could report success while those routes remained until restart expiry.
+- Drop RFC 8097 Origin Validation State Extended Communities from routes
+  received from external BGP peers before import policy and RIB insertion.
+  Unrelated extended communities remain; iBGP peers and route-server clients
+  preserve the state, and `accept_origin_validation_state = true` retains it
+  from an explicitly trusted adjacent external AS.
+- Debug builds no longer overflow the thread stack while lexing a `.rpol`
+  policy source containing a long run of `#` comments. A debug daemon or test
+  thread could abort on a policy file or API-submitted policy source with a
+  few thousand consecutive comment lines; the lexer now iterates over skipped
+  whitespace and comments instead of recursing once per match. Release builds
+  were unaffected at tested sizes.
+- rpol `optional-field-negation` lint: follow user-defined `fn` return-expression dependencies instead of treating every call as strict in all arguments, avoiding false positives when a function ignores an optional argument (directly or through a `let` binding).
+- SIGHUP reloads now preserve the previously resolved candidate-source
+  confinement roots for configured policy root paths that did not change in the
+  config text, logging a warning if the on-disk target moved instead of
+  following a nested root swapped for a symlink.
+  **Operator-visible:** a no-change or automated SIGHUP no longer widens
+  below-`operator_only` candidate confinement to a symlink target swapped into a
+  policy directory between reloads; editing the config to name a new or changed
+  root path still adopts it on SIGHUP. See the
+  [reload matrix](docs/reference/reload-matrix.md).
+- SIGHUP configuration loads and gRPC credential reloads now run on the blocking
+  thread pool (`spawn_blocking`) instead of inline on Tokio runtime worker
+  threads shared with BGP sessions, without changing reload outcomes or
+  settlement semantics.
+- A configuration transaction that changes a static neighbor's import
+  policy now withdraws old routes still awaiting replay when a Graceful
+  Restart reconnect takes over before commit. Routes announced by the
+  replacement keep their original deadlines.
+- Candidate-source protection keeps the eight most recent replaced config files
+  open and refused as `.rpol` or dataset hardlinks across a replacement or
+  SIGHUP; older ones and history from before a restart are not protected.
+- Failed TCP-AO key-mutation resets with an already-closed read half and a
+  draining writer now immediately drive `TcpConnectionFails` in `OpenSent` and
+  `OpenConfirm` (clearing the `local_notification_teardown` backoff latch),
+  suppress the spurious `"writer task ended unexpectedly"` warning on deliberate
+  writer aborts, and abort any in-flight `connect_task` when a `PeerSession`
+  drops so an aborted session does not leave an old-inventory dial detached.
 
 ### Documentation
 
@@ -1428,6 +1566,25 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   returns OK with plan status `REJECTED` (CLI exit 3), matching
   `PlanConfigTransaction`. A prefix change counts as a removal and an
   addition. Apply these changes by SIGHUP instead.
+- A `BatchListPathExportDispositions` request that used to return
+  `INVALID_ARGUMENT` for one malformed key now returns `OK` with that key at
+  its position in `routes`, `found = false`, and `error.code = invalid_key`
+  (`error.message` starts with `keys[i]:`). Request-level errors (empty or
+  oversized key list, parsed duplicate keys, bad page token) still return
+  `INVALID_ARGUMENT`. Clients that treated any call error as a batch-wide
+  failure must read per-key `error` fields. See
+  [batch read-back](docs/reference/api.md#batch-read-back).
+- FlowSpec scripts using `--json-version 2` must read `component_details`:
+  `rbgp-json/2.0` omits the legacy `components` array from `flowspec`,
+  `flowspec received`, and `flowspec advertised`. Stay on `--json-version 1`
+  (or plain `-j`) to retain `components` until the next major version. See
+  [FlowSpec read-back](docs/reference/api.md#flowspec-read-back).
+- Routes learned from eBGP no longer carry RFC 8097 Origin Validation State
+  Extended Communities into import policy or the RIB by default. Operators
+  whose iBGP/route-reflector policy reads OV state relayed from an eBGP peer
+  lose that state after upgrading; set `accept_origin_validation_state = true`
+  on the neighbor or peer-group for an adjacent AS under common administration
+  whose validation state is trusted.
 
 ## [0.87.0] — 2026-12-11
 
