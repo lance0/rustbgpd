@@ -156,5 +156,6 @@ ORR, VPN or EVPN families, scale, graceful restart, or non-client peers. Two
 receipts record one passing steady-state run each:
 [vJunos-router 25.4R1.12](../../../docs/artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md)
 and [cJunos Evolved 25.2R1.8-EVO](../../../docs/artifacts/interop/rr-evo-bmp-20261206T012938Z/README.md).
-The churn receipt records the three churn transitions and one single-row
-negative control on vJunos-router 25.4R1.12.
+The [churn receipt](../../../docs/artifacts/interop/rr-vjunos-bmp-churn-20261219T214846Z/README.md)
+records the three churn transitions and one single-row negative control on
+vJunos-router 25.4R1.12.

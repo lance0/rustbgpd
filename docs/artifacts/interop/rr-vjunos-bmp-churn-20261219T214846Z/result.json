@@ -1,0 +1,216 @@
+{
+  "schema": "rr-vjunos-bmp-trial/1",
+  "mode": "churn",
+  "run_started_utc": "2026-12-19T21:48:46Z",
+  "harness_commit": "ebe57d66d95e0bb79dafb08029617b1f2bbeaed3",
+  "from_bmp_fix_commit": "70d4ec34952e40579b36846950920caf3f77480a",
+  "rustbgpd": {
+    "version": "0.88.0",
+    "source_id": "d3e0fea7fdcda3050ce4a9d676880610545eb314e650d0e9e1f3d9fec5d7b75f",
+    "image": "sha256:bc65a0a5c6cb03def5ab2f92cb536797b416ec6ffc9e8f8b10cf598ce4b68425",
+    "daemon_sha256": "cc88717a88724ee103f47ff7fde79547e27e0ca228056a87d02cc6e5b971208b",
+    "rbgp_sha256": "8f483e9aef93709ca062ffa660d4a3bf82a744613ffab496e3e0e7fb91f8e3dd"
+  },
+  "incumbent": {
+    "product": "vJunos-router 25.4R1.12",
+    "bmp_initiation": {
+      "sys_descr": "Juniper Networks, Inc. vmx internet router, kernel FreeBSD JNPR-15.0-20251024.861cae5_buil, Build date: 2025-12-16 17:32:10 UTC Copyright (c) 1996-2025 Juniper Networks, Inc.",
+      "sys_name": "incumbent"
+    },
+    "image": "sha256:5fc6a9afd97b4a7d06eb7aa1e55dde141e69da729a1b8be67bdf8173e190ab5a",
+    "image_note": "operator-built vrnetlab image; start-junos.sh CPU_FLAG check changed to count vmx or svm for an AMD host",
+    "config": "tests/interop/configs/vjunos-rr-bmp.conf"
+  },
+  "clients": {
+    "gobgp": "4.10.0",
+    "originators": 2,
+    "observer": "10.97.0.30",
+    "originator_import_policy": "reject every route from both reflectors"
+  },
+  "shape": {
+    "families": [
+      "ipv4_unicast",
+      "ipv6_unicast"
+    ],
+    "prefixes": {
+      "ipv4_unicast": 200,
+      "ipv6_unicast": 100
+    },
+    "announcements": 375,
+    "contested_prefixes": 75,
+    "contested_decision_steps": [
+      "local_pref",
+      "as_path_length",
+      "med_same_neighbor_as",
+      "lowest_bgp_identifier"
+    ],
+    "withdraw_subset": {
+      "originator": 1,
+      "prefixes": 12,
+      "ipv4": [
+        "198.18.0.0/24",
+        "198.18.1.0/24",
+        "198.18.4.0/24",
+        "198.18.5.0/24",
+        "198.18.8.0/24",
+        "198.18.12.0/24"
+      ],
+      "ipv6": [
+        "2001:db8:1::/64",
+        "2001:db8:1:1::/64",
+        "2001:db8:1:4::/64",
+        "2001:db8:1:5::/64",
+        "2001:db8:1:8::/64",
+        "2001:db8:1:c::/64"
+      ]
+    },
+    "flip_subset": {
+      "originator": 1,
+      "local_pref": 300,
+      "prefixes": 8,
+      "ipv4": [
+        "198.18.0.0/24",
+        "198.18.8.0/24",
+        "198.18.16.0/24",
+        "198.18.24.0/24"
+      ],
+      "ipv6": [
+        "2001:db8:1::/64",
+        "2001:db8:1:8::/64",
+        "2001:db8:1:10::/64",
+        "2001:db8:1:18::/64"
+      ]
+    },
+    "cluster_id": "192.0.2.1",
+    "add_path": false
+  },
+  "churn": {
+    "driver_exit": 0,
+    "cleanup_exit": 0,
+    "settlement": {
+      "quiet_polls": 3,
+      "poll_seconds": 1,
+      "timeout_seconds": 120,
+      "attempts_per_phase": 4,
+      "criterion": "both BMP snapshots match the expected state, then active connections emit no new route-monitoring message for 3 consecutive polls; statistics messages do not reset quiet"
+    },
+    "phases": {
+      "baseline": {
+        "rbgp_exit": 0,
+        "result": {"verdict": "in_sync", "matched": 300, "incumbent_only": 0, "rustbgpd_only": 0, "attribute_changed": 0, "multiplicity_changed": 0},
+        "incumbent_snapshot": {"routes": 300, "cluster_list": ["192.0.2.1"], "winners": {"1": 187, "2": 113}},
+        "rustbgpd_snapshot": {"routes": 300, "cluster_list": ["192.0.2.1"], "winners": {"1": 187, "2": 113}},
+        "candidates": {
+          "incumbent_from_originator_1": {"originator": 1, "routes": 225, "contested": 75},
+          "incumbent_from_originator_2": {"originator": 2, "routes": 150, "contested": 75},
+          "main_from_originator_1": {"originator": 1, "routes": 225, "contested": 75},
+          "main_from_originator_2": {"originator": 2, "routes": 150, "contested": 75}
+        },
+        "captures": {
+          "incumbent": {"connection": 0, "messages": 727, "observer_updates": {"announce": 338, "eor": 2}},
+          "rustbgpd": {"connection": 0, "messages": 724, "observer_updates": {"announce": 338, "eor": 2}}
+        }
+      },
+      "withdraw": {
+        "rbgp_exit": 0,
+        "state_change": {"counts_changed": true, "winners_changed": true, "routes_before": 300, "routes_after": 296, "winners_before": {"1": 187, "2": 113}, "winners_after": {"1": 179, "2": 117}},
+        "result": {"verdict": "in_sync", "matched": 296, "incumbent_only": 0, "rustbgpd_only": 0, "attribute_changed": 0, "multiplicity_changed": 0},
+        "incumbent_snapshot": {"routes": 296, "cluster_list": ["192.0.2.1"], "winners": {"1": 179, "2": 117}},
+        "rustbgpd_snapshot": {"routes": 296, "cluster_list": ["192.0.2.1"], "winners": {"1": 179, "2": 117}},
+        "candidates": {
+          "incumbent_from_originator_1": {"originator": 1, "routes": 213, "contested": 67},
+          "incumbent_from_originator_2": {"originator": 2, "routes": 150, "contested": 67},
+          "main_from_originator_1": {"originator": 1, "routes": 213, "contested": 67},
+          "main_from_originator_2": {"originator": 2, "routes": 150, "contested": 67}
+        },
+        "captures": {
+          "incumbent": {"connection": 0, "messages": 747, "observer_updates": {"announce": 342, "withdraw": 4, "eor": 2}},
+          "rustbgpd": {"connection": 0, "messages": 744, "observer_updates": {"announce": 342, "withdraw": 4, "eor": 2}}
+        }
+      },
+      "churn-mark": {
+        "rbgp_exit": 1,
+        "negative_control": true,
+        "expected_rows": 1,
+        "row": "198.18.2.0/24",
+        "result": {"verdict": "divergent", "matched": 295, "incumbent_only": 0, "rustbgpd_only": 0, "attribute_changed": 1, "multiplicity_changed": 0, "row": "198.18.2.0/24"},
+        "first_entry": {
+          "class": "attribute_changed",
+          "attribute_deltas": [{"attribute": "communities", "incumbent": [4259840002, 4259841002], "rustbgpd": [4259840002, 4259841002, 4259849999]}]
+        },
+        "incumbent_snapshot": {"routes": 296, "cluster_list": ["192.0.2.1"], "winners": {"1": 179, "2": 117}},
+        "rustbgpd_snapshot": {"routes": 296, "cluster_list": ["192.0.2.1"], "winners": {"1": 179, "2": 117}},
+        "captures": {
+          "incumbent": {"connection": 0, "messages": 747, "observer_updates": {"announce": 342, "withdraw": 4, "eor": 2}},
+          "rustbgpd": {"connection": 1, "messages": 673, "observer_updates": {"announce": 329, "eor": 2}}
+        }
+      },
+      "reannounce": {
+        "rbgp_exit": 0,
+        "state_change": {"counts_changed": true, "winners_changed": true, "routes_before": 296, "routes_after": 300, "winners_before": {"1": 179, "2": 117}, "winners_after": {"1": 187, "2": 113}},
+        "result": {"verdict": "in_sync", "matched": 300, "incumbent_only": 0, "rustbgpd_only": 0, "attribute_changed": 0, "multiplicity_changed": 0},
+        "incumbent_snapshot": {"routes": 300, "cluster_list": ["192.0.2.1"], "winners": {"1": 187, "2": 113}},
+        "rustbgpd_snapshot": {"routes": 300, "cluster_list": ["192.0.2.1"], "winners": {"1": 187, "2": 113}},
+        "candidates": {
+          "incumbent_from_originator_1": {"originator": 1, "routes": 225, "contested": 75},
+          "incumbent_from_originator_2": {"originator": 2, "routes": 150, "contested": 75},
+          "main_from_originator_1": {"originator": 1, "routes": 225, "contested": 75},
+          "main_from_originator_2": {"originator": 2, "routes": 150, "contested": 75}
+        },
+        "captures": {
+          "incumbent": {"connection": 0, "messages": 767, "observer_updates": {"announce": 350, "withdraw": 4, "eor": 2}},
+          "rustbgpd": {"connection": 2, "messages": 659, "observer_updates": {"announce": 304, "eor": 2}}
+        }
+      },
+      "flip": {
+        "rbgp_exit": 0,
+        "state_change": {"counts_changed": false, "winners_changed": true, "routes_before": 300, "routes_after": 300, "winners_before": {"1": 187, "2": 113}, "winners_after": {"1": 195, "2": 105}},
+        "result": {"verdict": "in_sync", "matched": 300, "incumbent_only": 0, "rustbgpd_only": 0, "attribute_changed": 0, "multiplicity_changed": 0},
+        "incumbent_snapshot": {"routes": 300, "cluster_list": ["192.0.2.1"], "winners": {"1": 195, "2": 105}},
+        "rustbgpd_snapshot": {"routes": 300, "cluster_list": ["192.0.2.1"], "winners": {"1": 195, "2": 105}},
+        "candidates": {
+          "incumbent_from_originator_1": {"originator": 1, "routes": 225, "contested": 75},
+          "incumbent_from_originator_2": {"originator": 2, "routes": 150, "contested": 75},
+          "main_from_originator_1": {"originator": 1, "routes": 225, "contested": 75},
+          "main_from_originator_2": {"originator": 2, "routes": 150, "contested": 75}
+        },
+        "captures": {
+          "incumbent": {"connection": 0, "messages": 791, "observer_updates": {"announce": 358, "withdraw": 4, "eor": 2}},
+          "rustbgpd": {"connection": 2, "messages": 683, "observer_updates": {"announce": 312, "eor": 2}}
+        }
+      },
+      "reset-down": {
+        "rbgp_exit": 0,
+        "state_change": {"counts_changed": true, "winners_changed": true, "routes_before": 300, "routes_after": 150, "winners_before": {"1": 195, "2": 105}, "winners_after": {"1": 0, "2": 150}},
+        "result": {"verdict": "in_sync", "matched": 150, "incumbent_only": 0, "rustbgpd_only": 0, "attribute_changed": 0, "multiplicity_changed": 0},
+        "incumbent_snapshot": {"routes": 150, "cluster_list": ["192.0.2.1"], "winners": {"1": 0, "2": 150}},
+        "rustbgpd_snapshot": {"routes": 150, "cluster_list": ["192.0.2.1"], "winners": {"1": 0, "2": 150}},
+        "candidates": {
+          "incumbent_from_originator_2": {"originator": 2, "routes": 150, "contested": 0},
+          "main_from_originator_2": {"originator": 2, "routes": 150, "contested": 0}
+        },
+        "captures": {
+          "incumbent": {"connection": 0, "messages": 842, "observer_updates": {"announce": 403, "withdraw": 6, "eor": 2}},
+          "rustbgpd": {"connection": 2, "messages": 735, "observer_updates": {"announce": 357, "withdraw": 3, "eor": 2}}
+        }
+      },
+      "reset-up": {
+        "rbgp_exit": 0,
+        "state_change": {"counts_changed": true, "winners_changed": true, "routes_before": 150, "routes_after": 300, "winners_before": {"1": 0, "2": 150}, "winners_after": {"1": 195, "2": 105}},
+        "result": {"verdict": "in_sync", "matched": 300, "incumbent_only": 0, "rustbgpd_only": 0, "attribute_changed": 0, "multiplicity_changed": 0},
+        "incumbent_snapshot": {"routes": 300, "cluster_list": ["192.0.2.1"], "winners": {"1": 195, "2": 105}},
+        "rustbgpd_snapshot": {"routes": 300, "cluster_list": ["192.0.2.1"], "winners": {"1": 195, "2": 105}},
+        "candidates": {
+          "incumbent_from_originator_1": {"originator": 1, "routes": 225, "contested": 75},
+          "incumbent_from_originator_2": {"originator": 2, "routes": 150, "contested": 75},
+          "main_from_originator_1": {"originator": 1, "routes": 225, "contested": 75},
+          "main_from_originator_2": {"originator": 2, "routes": 150, "contested": 75}
+        },
+        "captures": {
+          "incumbent": {"connection": 0, "messages": 1541, "observer_updates": {"announce": 598, "withdraw": 6, "eor": 2}},
+          "rustbgpd": {"connection": 2, "messages": 1285, "observer_updates": {"announce": 552, "withdraw": 3, "eor": 2}}
+        }
+      }
+    }
+  }
+}
