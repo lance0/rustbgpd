@@ -327,6 +327,17 @@ def bmp_progress(path, connection):
             "route_monitoring": sum(row["type"] == RR.M81.RM for row in selected)}
 
 
+def latest_connection(path, expected=None):
+    """Latest BMP connection in a raw sink JSONL; optionally require it."""
+    rows = RR.M81.load(path)
+    require(rows, "capture has no BMP rows")
+    latest = max(row["conn"] for row in rows)
+    if expected is not None:
+        require(latest == int(expected),
+                f"latest BMP connection is {latest}, expected {expected}")
+    return {"connection": latest}
+
+
 def self_test():
     # Format-level controls for this checker only; no daemon qualification.
     model = list(announcements())
@@ -517,10 +528,17 @@ def self_test():
     with tempfile.TemporaryDirectory(prefix="rr-vjunos-progress-") as directory:
         raw = Path(directory) / "raw.jsonl"
         raw.write_text("".join(json.dumps({"conn": conn, "type": kind, "hex": "00"}) + "\n"
-                               for conn, kind in [(0, 4), (0, 0), (0, 0), (1, 0)]))
+                              for conn, kind in [(0, 4), (0, 0), (0, 0), (1, 0)]))
         require(bmp_progress(raw, 0) == {"connection": 0, "messages": 3, "route_monitoring": 2},
                 "BMP progress counted the wrong connection")
         require(bmp_progress(raw, 1)["route_monitoring"] == 1, "BMP progress lost the second connection")
+        require(latest_connection(raw, 1) == {"connection": 1}, "latest connection is not the newest")
+        try:
+            latest_connection(raw, 0)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("a capture with a newer main connection passed")
     return {"checker_controls": "passed"}
 
 
@@ -549,6 +567,8 @@ if __name__ == "__main__":
             result = state_change(*args)
         elif command == "bmp-progress":
             result = bmp_progress(*args)
+        elif command == "latest-connection":
+            result = latest_connection(*args)
         elif command == "initiation":
             result = initiation(*args)
         elif command == "--self-test":
@@ -556,7 +576,7 @@ if __name__ == "__main__":
         else:
             raise ValueError(
                 "expected routes, churn, observer, candidates, candidates-state, snapshot, report, "
-                "state-summary, state-change, bmp-progress, initiation or --self-test"
+                "state-summary, state-change, bmp-progress, latest-connection, initiation or --self-test"
             )
         print(json.dumps(result, indent=2))
     except (ValueError, KeyError, IndexError, TypeError, OSError, StopIteration) as error:

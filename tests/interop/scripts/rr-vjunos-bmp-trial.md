@@ -61,6 +61,7 @@ after each churn state:
 | `baseline` | none | Exit 0, 300 routes matched |
 | `withdraw` | originator 1 withdraws 12 prefixes (6 IPv4, 6 IPv6), including 4 contested winners | Exit 0, 296 routes matched; 4 contested winners move to originator 2 |
 | `churn-mark` | rustbgpd adds `65000:9999` to `198.18.2.0/24` only | Exit 1, exactly that one route attribute-changed |
+| `withdrawn-after-control` | rustbgpd restarts with the equal configuration | Exit 0, 296 routes matched in the withdrawn state before re-announcing |
 | `reannounce` | originator 1 re-announces the withdraw set | Exit 0, 300 routes matched with the original winners |
 | `flip` | originator 1 raises LOCAL_PREF to 300 on 8 contested prefixes (4 IPv4, 4 IPv6) | Exit 0, all 300 routes matched with the 8 winners flipped |
 | `reset-down` | originator 1 disables its sessions to both reflectors | Exit 0, 150 remaining routes matched, all won by originator 2 |
@@ -70,9 +71,12 @@ A phase is settled only when both converted BMP snapshots match the expected
 state and then the active connections emit no new route-monitoring message for
 `SETTLE_QUIET_POLLS` consecutive polls (`SETTLE_POLL_SECONDS`, default 3 at
 1 s) within the overall `SETTLE_TIMEOUT` (default 120 s). Statistics messages
-do not reset the quiet window. Before each comparison, the checker requires
-the expected route count or winner counts to have changed from the previous
-comparison state, so an in-sync result on an unchanged table fails. The
+do not reset the quiet window. Each churn transition requires the expected
+route count or winner counts to have changed from the previous state, so an
+in-sync result on an unchanged table fails. The reconnect settle after the
+negative control is the exception: it deliberately waits for the withdrawn
+state to match again before re-announcing. The candidate check runs for every
+settled comparison, including `churn-mark` in the withdrawn state. The
 reset-down candidate check covers originator 2; the snapshots prove
 originator 1's routes are gone from both reflectors.
 

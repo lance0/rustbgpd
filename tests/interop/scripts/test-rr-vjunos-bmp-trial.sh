@@ -150,9 +150,10 @@ sed "s/CLUSTER_ID/192.0.2.2/" tests/interop/configs/rustbgpd-rr-vjunos-bmp.toml 
             "${range%:*}" "${range##*:}"
     done
 } > "$ARTIFACT_DIR/main-community.toml"
-{
-    cat "$ARTIFACT_DIR/main-equal.toml"
-    cat <<'EOF'
+if [ "$MODE" = churn ]; then
+    {
+        cat "$ARTIFACT_DIR/main-equal.toml"
+        cat <<'EOF'
 
 [[neighbors.export_policy]]
 prefix = "198.18.2.0/24"
@@ -170,7 +171,8 @@ prefix = "::/0"
 le = 128
 action = "permit"
 EOF
-} > "$ARTIFACT_DIR/main-churn-mark.toml"
+    } > "$ARTIFACT_DIR/main-churn-mark.toml"
+fi
 for role in originator originator2 observer; do
     case $role in originator) identity=192.0.2.20 ;; originator2) identity=192.0.2.21 ;; *) identity=192.0.2.30 ;; esac
     sed -e "s/PEER_ID/$identity/g" -e "s/INCUMBENT_ADDR/$VJ_IP/g" -e "s/MAIN_ADDR/$MAIN_IP/g" \
@@ -191,14 +193,20 @@ done
 for index in 1 2; do python3 "$CHECKER" routes "$index" > "$ARTIFACT_DIR/routes-$index.sh"; done
 docker cp "$ARTIFACT_DIR/routes-1.sh" "$ORIGINATOR:/tmp/routes.sh"
 docker cp "$ARTIFACT_DIR/routes-2.sh" "$ORIGINATOR2:/tmp/routes.sh"
-for action in withdraw reannounce flip; do
-    python3 "$CHECKER" churn "$action" > "$ARTIFACT_DIR/churn-$action.sh"
-    docker cp "$ARTIFACT_DIR/churn-$action.sh" "$ORIGINATOR:/tmp/churn-$action.sh"
-done
-for name in equal cluster community churn-mark; do
+if [ "$MODE" = churn ]; then
+    for action in withdraw reannounce flip; do
+        python3 "$CHECKER" churn "$action" > "$ARTIFACT_DIR/churn-$action.sh"
+        docker cp "$ARTIFACT_DIR/churn-$action.sh" "$ORIGINATOR:/tmp/churn-$action.sh"
+    done
+fi
+for name in equal cluster community; do
     docker cp "$ARTIFACT_DIR/main-$name.toml" "$MAIN:/tmp/config.toml"
     docker exec "$MAIN" rustbgpd --check --strict /tmp/config.toml > "$ARTIFACT_DIR/main-$name-config-check.log" 2>&1
 done
+if [ "$MODE" = churn ]; then
+    docker cp "$ARTIFACT_DIR/main-churn-mark.toml" "$MAIN:/tmp/config.toml"
+    docker exec "$MAIN" rustbgpd --check --strict /tmp/config.toml > "$ARTIFACT_DIR/main-churn-mark-config-check.log" 2>&1
+fi
 docker cp "$ARTIFACT_DIR/main-equal.toml" "$MAIN:/tmp/config.toml"
 
 sink_ready() { docker exec "$SINK" sh -c 'grep -q "listening on :11019" /tmp/sink.log && grep -q "listening on :11020" /tmp/sink.log'; }
@@ -376,10 +384,17 @@ settled_phase() {
     local name=$1 state=$2 connection=$3 cluster=$4 generation=$5 expected=$6 kind=$7
     local dir=$ARTIFACT_DIR/$name deadline=$((SECONDS + SETTLE_TIMEOUT))
     local quiet=0 last="" attempts=0 status=0 incumbent_conn progress1 progress2
+    local phase_ok checked=0
     mkdir -p "$dir"
     while [ "$SECONDS" -lt "$deadline" ]; do
         attempts=$((attempts + 1))
-        if convert_phase "$name" "$connection" "$cluster" "$generation" "$state" > "$dir/settle-last.log" 2>&1; then
+        phase_ok=0
+        convert_phase "$name" "$connection" "$cluster" "$generation" "$state" > "$dir/settle-last.log" 2>&1 || phase_ok=$?
+        if [ "$phase_ok" -eq 0 ]; then
+            if ! python3 "$CHECKER" latest-connection "$dir/main.jsonl" "$connection" > /dev/null; then
+                echo "FAIL: $name: latest main BMP connection is not $connection" >&2
+                return 1
+            fi
             incumbent_conn=$(latest_connection "$dir/incumbent.jsonl")
             progress1=$(python3 "$CHECKER" bmp-progress "$dir/incumbent.jsonl" "$incumbent_conn" | jq -c '{connection,route_monitoring}')
             progress2=$(python3 "$CHECKER" bmp-progress "$dir/main.jsonl" "$connection" | jq -c '{connection,route_monitoring}')
@@ -400,6 +415,11 @@ settled_phase() {
                 return 0
             fi
         else
+            checked=$(python3 "$CHECKER" latest-connection "$dir/main.jsonl" 2>/dev/null | jq -r .connection || true)
+            if [ -n "$checked" ] && [ "$checked" != "$connection" ]; then
+                echo "FAIL: $name: latest main BMP connection is $checked, expected $connection" >&2
+                return 1
+            fi
             quiet=0
             last=""
         fi
@@ -433,13 +453,16 @@ if [ "$MODE" = churn ]; then
     restart_main equal 2
     main_connection=2
 
+    log "Churn: settle the reconnected rustbgpd in the withdrawn state"
+    settled_phase withdrawn-after-control withdrawn "$main_connection" "$CLUSTER" 4 0 equal
+
     log "Churn: re-announce the withdrawn subset"
     docker exec "$ORIGINATOR" sh /tmp/churn-reannounce.sh > "$ARTIFACT_DIR/churn-reannounce.log" 2>&1
-    churn_phase reannounce withdrawn baseline "$main_connection" "$CLUSTER" 4 0 equal
+    churn_phase reannounce withdrawn baseline "$main_connection" "$CLUSTER" 5 0 equal
 
     log "Churn: flip contested winners at originator 1"
     docker exec "$ORIGINATOR" sh /tmp/churn-flip.sh > "$ARTIFACT_DIR/churn-flip.log" 2>&1
-    churn_phase flip baseline flipped "$main_connection" "$CLUSTER" 5 0 equal
+    churn_phase flip baseline flipped "$main_connection" "$CLUSTER" 6 0 equal
 
     log "Churn: reset originator 1 sessions to both reflectors"
     for peer in "$VJ_IP" "$MAIN_IP"; do
@@ -448,14 +471,14 @@ if [ "$MODE" = churn ]; then
     for peer in "$VJ_IP" "$MAIN_IP"; do
         wait_until 30 1 peer_down "$ORIGINATOR" "$peer"
     done
-    churn_phase reset-down flipped session-down "$main_connection" "$CLUSTER" 6 0 equal
+    churn_phase reset-down flipped session-down "$main_connection" "$CLUSTER" 7 0 equal
     for peer in "$VJ_IP" "$MAIN_IP"; do
         docker exec "$ORIGINATOR" gobgp neighbor "$peer" enable
     done
     for peer in "$VJ_IP" "$MAIN_IP"; do
         wait_until 60 1 peer_ready "$ORIGINATOR" "$peer"
     done
-    churn_phase reset-up session-down flipped "$main_connection" "$CLUSTER" 7 0 equal
+    churn_phase reset-up session-down flipped "$main_connection" "$CLUSTER" 8 0 equal
 
     log "PASS: churn states settled InSync; one-row churn control reported exactly 198.18.2.0/24"
     exit 0
