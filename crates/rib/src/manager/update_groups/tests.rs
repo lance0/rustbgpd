@@ -5428,6 +5428,151 @@ fn join_view_and_count_synthesis_track_deltas() {
     assert_eq!(group.table.len(), 1);
 }
 
+// Both rows are globally suppressed, but OTC already excludes the
+// second one from the raw count. Only the first needs a correction.
+fn add_suppressed_v6_rows(group: &mut GroupRibOut, rs: u32) {
+    use crate::test_support::{make_v6_route, set_peer};
+
+    for blocked in [false, true] {
+        let p = Ipv6Prefix::new(
+            Ipv6Addr::new(0x2001, 0xdb8, u16::from(blocked), 0, 0, 0, 0, 0),
+            64,
+        );
+        let mut row = make_v6_route(p, Ipv6Addr::LOCALHOST);
+        set_peer(&mut row, MEMBER);
+        AttrSet::edit(&mut row.attributes, |attrs| {
+            attrs.push(PathAttribute::LargeCommunities(vec![LargeCommunity {
+                global_admin: rs,
+                local_data1: 0,
+                local_data2: 0,
+            }]));
+        });
+        if blocked {
+            row = with_otc_attr(row);
+        }
+        group.apply_delta(&GroupDelta {
+            prefix: row.prefix,
+            path_id: 0,
+            source_attrs: capture_source_attrs(&row),
+            new: Some((row, None)),
+            policy_label: group.permit_policy_label.clone(),
+            local_source: None,
+            old_source: None,
+            prior_source_attrs: None,
+            prior: None,
+            lane: None,
+        });
+    }
+}
+
+#[test]
+fn shared_count_matches_individual_slots_for_sources_and_overlapping_controls() {
+    const RS: u32 = 65_000;
+    const TARGET: u32 = 65_101;
+    let peers = [
+        (MEMBER, (RS, TARGET)),
+        (OTHER1, (RS, TARGET)),
+        (OTHER2, (RS, RS)),
+        (OTHER3, (70_000, TARGET)),
+        (peer_v4(Ipv4Addr::new(10, 9, 0, 5)), (70_000, 70_001)),
+    ];
+    for strip in [false, true] {
+        let mut group = plain_group_with_chain(strip.then(|| strip_communities_chain(vec![RS])));
+        group.local_role = Some(BgpRole::Customer);
+        let mut counts = CleanRsCounts::default();
+        for (peer, control) in peers {
+            counts.include(&group, peer, control);
+        }
+        for (i, (source, standard, large)) in [
+            (MEMBER, vec![RS], vec![]),
+            (OTHER1, vec![RS, (RS << 16) | TARGET], vec![(RS, 0, 0)]),
+            (OTHER2, vec![TARGET], vec![(RS, 0, 0), (RS, 1, TARGET)]),
+            (OTHER3, vec![], vec![(70_000, 0, 0), (70_000, 1, TARGET)]),
+            (MEMBER, vec![TARGET], vec![]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let p = prefix(u8::try_from(i).unwrap());
+            let mut delta = announce_delta(p, source, None);
+            delta.policy_label = group.permit_policy_label.clone();
+            let staged = &mut delta.new.as_mut().unwrap().0;
+            AttrSet::edit(&mut staged.attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(standard));
+                attrs.push(PathAttribute::LargeCommunities(
+                    large
+                        .into_iter()
+                        .map(|(global_admin, local_data1, local_data2)| LargeCommunity {
+                            global_admin,
+                            local_data1,
+                            local_data2,
+                        })
+                        .collect(),
+                ));
+            });
+            delta.source_attrs = capture_source_attrs(staged);
+            if strip {
+                AttrSet::edit(&mut staged.attributes, |attrs| {
+                    attrs.retain(|a| !matches!(a, PathAttribute::Communities(_)));
+                });
+            }
+            group.apply_delta(&delta);
+        }
+        add_suppressed_v6_rows(&mut group, RS);
+        for (peer, control) in peers {
+            group.add_rs_member(peer, control, Some(&mut counts), &mut || {});
+            let mut expected = [0; 2];
+            for row in group.table.iter() {
+                let slot = usize::from(matches!(row.prefix, Prefix::V6(_)));
+                expected[slot] += group.rs_slot_adjust(peer, control, (row.prefix, row.path_id));
+            }
+            if peer == OTHER1 {
+                assert_eq!(expected[1], -1);
+            }
+            assert_eq!(
+                group
+                    .rs_count_adjust
+                    .get(&peer)
+                    .copied()
+                    .unwrap_or_default(),
+                expected,
+                "source {peer:?}, control {control:?}, strip {strip}"
+            );
+        }
+    }
+}
+
+#[test]
+fn shared_counts_use_exact_slots_outside_the_validated_members() {
+    const RS: u32 = 65_000;
+    const TARGET: u32 = 65_101;
+    let mut group = empty_group();
+    let mut delta = announce_delta(prefix(1), MEMBER, None);
+    let staged = &mut delta.new.as_mut().unwrap().0;
+    AttrSet::edit(&mut staged.attributes, |attrs| {
+        attrs.push(PathAttribute::Communities(vec![RS, (RS << 16) | TARGET]));
+    });
+    delta.source_attrs = capture_source_attrs(staged);
+    group.apply_delta(&delta);
+    group.add_rs_member(OTHER3, (RS, TARGET), None, &mut || {});
+    group.rs_all.insert((prefix(2), 0), ());
+
+    let mut counts = CleanRsCounts::default();
+    counts.include(&group, MEMBER, (RS, TARGET));
+    counts.include(&group, OTHER1, (RS, RS));
+    // A new peer, an unregistered ASN, and a source changing to another
+    // registered ASN. Its old split-horizon correction no longer applies.
+    for (peer, target) in [(OTHER2, RS), (OTHER1, TARGET + 1), (MEMBER, RS)] {
+        let control = (RS, target);
+        let exact = group.rs_install_adjustment(peer, control, None, &mut || {});
+        assert_eq!(
+            group.rs_install_adjustment(peer, control, Some(&mut counts), &mut || {}),
+            exact,
+            "{peer:?} target {target}"
+        );
+    }
+}
+
 #[test]
 fn source_control_passthrough_keeps_dense_residue_empty() {
     const CONTROL: u32 = 65_001 << 16 | 7;

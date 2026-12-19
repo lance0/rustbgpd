@@ -1628,6 +1628,7 @@ impl RibManager {
         destination: usize,
         page_source_retirement: bool,
         source_batch: Option<u64>,
+        counts: Option<&mut super::CleanRsCounts>,
     ) {
         #[cfg(test)]
         crate::manager::slice_timing::record_work("shared_transition_member_commits", 1);
@@ -1637,6 +1638,7 @@ impl RibManager {
             destination,
             page_source_retirement,
             source_batch,
+            counts,
         );
     }
 
@@ -1674,7 +1676,7 @@ impl RibManager {
         destination: usize,
     ) {
         let last = self.group_ribs[&source].members.len() == 1;
-        self.transfer_policy_member(peer, source, destination, last, None);
+        self.transfer_policy_member(peer, source, destination, last, None, None);
         self.group_ribs
             .get_mut(&destination)
             .expect("installed group")
@@ -1691,6 +1693,7 @@ impl RibManager {
         destination: usize,
         page_source_retirement: bool,
         source_batch: Option<u64>,
+        counts: Option<&mut super::CleanRsCounts>,
     ) {
         // Every mover can leave the source control index for the retiring table.
         if self.leave_group_keeping_table(source, peer, page_source_retirement) {
@@ -1713,7 +1716,7 @@ impl RibManager {
         self.update_groups
             .members
             .insert(peer, GroupMembership::Grouped(destination));
-        self.install_group_member(destination, peer);
+        self.install_group_member_with_counts(destination, peer, counts);
         self.metrics.record_update_group_regroup();
     }
 

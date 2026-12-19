@@ -470,7 +470,8 @@ async fn one_ordered_event_at_the_first_install_does_not_wait_for_the_fleet() {
     // either size. That fixed cost cancels in the additional 24 members.
     let [small, large] = idle;
     assert!(small <= 10_030 && large <= 11_050, "{idle:?}");
-    assert_eq!(large, small + 1_020);
+    // Sharing removes two posting checkpoints per additional member.
+    assert_eq!(large, small + 972, "{idle:?}");
 }
 
 #[tokio::test(start_paused = true)]

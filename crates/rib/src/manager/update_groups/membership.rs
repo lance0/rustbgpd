@@ -1363,6 +1363,15 @@ impl RibManager {
     /// transition commit. Ungrouped peers never pass through it and retain
     /// their independently installed chain.
     pub(super) fn install_group_member(&mut self, gid: usize, peer: PeerId) {
+        self.install_group_member_with_counts(gid, peer, None);
+    }
+
+    pub(super) fn install_group_member_with_counts(
+        &mut self,
+        gid: usize,
+        peer: PeerId,
+        counts: Option<&mut super::CleanRsCounts>,
+    ) {
         #[cfg(test)]
         let _work = crate::manager::slice_timing::GroupBuildWork::start();
         // Grouped unicast state belongs to GroupRibOut. Install the private
@@ -1418,7 +1427,7 @@ impl RibManager {
                 checkpoint(false);
             });
             if let Some(rs_control) = rs_control {
-                group.add_rs_member(peer, rs_control, &mut || {
+                group.add_rs_member(peer, rs_control, counts, &mut || {
                     checkpoint(false);
                 });
             }
