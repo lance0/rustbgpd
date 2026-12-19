@@ -1203,6 +1203,11 @@ pub struct PacedApplyOutcome {
     pub cost: Option<PacedMemberCost>,
 }
 
+/// One connection boundary within a reused session ID. The session queues
+/// the capture before its new `PeerUp`; the RIB alone stamps the generation.
+#[derive(Debug, Default)]
+pub struct RetainedRedial(pub(crate) OnceLock<usize>);
+
 /// Answer to [`RibUpdate::EndRetainedThrough`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetainedEnd {
@@ -3449,6 +3454,13 @@ pub enum RibUpdate {
     /// otherwise it is handled as the end it wraps. Only the hand-off sends
     /// it: every other session end keeps its authoritative handling.
     LateSessionEnd(Box<RibUpdate>),
+    /// A staged import still owns the preceding connection's retention.
+    /// Split the supplier generation only if this actor drops again.
+    CaptureRetainedRedial {
+        peer: PeerId,
+        session_id: u64,
+        boundary: Arc<RetainedRedial>,
+    },
     /// End the routes `peer` retains (GR- or LLGR-stale) that session
     /// `through` or an earlier session supplied, and keep those a later
     /// session supplied. Session ids increase over the peer manager's
@@ -3462,6 +3474,8 @@ pub enum RibUpdate {
         peer: PeerId,
         /// The newest session whose retained routes end.
         through: u64,
+        /// Narrow a reused session ID to its pre-redial connection.
+        before_redial: Option<Arc<RetainedRedial>>,
         /// What was ended.
         reply: oneshot::Sender<RetainedEnd>,
     },
@@ -5374,6 +5388,7 @@ impl RibUpdate {
             | Self::RetireEorGraceInterface { .. }
             | Self::ReleasePeer { .. }
             | Self::RebindPeer { .. }
+            | Self::CaptureRetainedRedial { .. }
             | Self::EndRetainedThrough { .. }
             | Self::PeerGracefulRestart { .. } => RibActorTurnKind::PeerLifecycle,
             Self::PeerFamilySendable { .. }

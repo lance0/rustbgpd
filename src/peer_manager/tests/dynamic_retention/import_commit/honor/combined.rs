@@ -68,13 +68,19 @@ async fn enabling_both_after_retirement_waits_for_one_confirmed_end() {
                 if matches!(update, RibUpdate::QueryPeerRetentions { .. }) {
                     continue;
                 }
-                if let RibUpdate::EndRetainedThrough { peer: target, through: bound, reply } = update {
+                if let RibUpdate::EndRetainedThrough {
+                    peer: target,
+                    through: bound,
+                    before_redial: None,
+                    reply,
+                } = update {
                     assert!(!confirmed, "second honor step repeated the withdrawal");
                     assert_eq!((target, bound), (peer, through));
                     let (respond, answer) = oneshot::channel();
                     real.send(RibUpdate::EndRetainedThrough {
                         peer,
                         through,
+                        before_redial: None,
                         reply: respond,
                     }).await.unwrap();
                     let result = answer.await.unwrap();

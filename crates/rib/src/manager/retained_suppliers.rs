@@ -14,9 +14,10 @@
 use super::RibManager;
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use crate::PeerId;
-use crate::update::RetainedEnd;
+use crate::update::{RetainedEnd, RetainedRedial};
 use rustbgpd_wire::Safi;
 use std::collections::HashSet;
+use std::sync::{Arc, Weak};
 use tracing::info;
 
 /// Retained-route provenance for one peer.
@@ -29,12 +30,32 @@ pub(super) struct StaleSuppliers {
     /// The newest session that can have supplied each generation's routes,
     /// indexed by generation.
     bounds: Vec<u64>,
+    /// The transaction owns the boundary. Rollback drops it without a RIB walk.
+    redial: Weak<RetainedRedial>,
     /// A route was already stale at a mark without a tracked supplier: a
     /// family other than unicast, or one retained before any recorded mark.
     untracked_older: bool,
 }
 
 impl RibManager {
+    pub(super) fn capture_retained_redial(
+        &mut self,
+        peer: PeerId,
+        session_id: u64,
+        boundary: &Arc<RetainedRedial>,
+    ) {
+        if self.retained_stale_count(peer) == 0 {
+            // No supplier can match this boundary, even after a later drop.
+            let _ = boundary.0.set(0);
+        } else if let Some(suppliers) = self.stale_suppliers.get_mut(&peer)
+            && suppliers.newest == session_id
+            && suppliers.redial.strong_count() == 0
+            && boundary.0.set(suppliers.bounds.len()).is_ok()
+        {
+            suppliers.redial = Arc::downgrade(boundary);
+        }
+    }
+
     /// Record, before its routes are marked stale, that session `retiring`
     /// is the newest supplier of `peer`'s retained routes. Returns the
     /// generation the mark walk files already-stale unicast routes under,
@@ -46,16 +67,21 @@ impl RibManager {
         let fresh = |untracked_older| StaleSuppliers {
             newest: retiring,
             bounds: Vec::new(),
+            redial: Weak::new(),
             untracked_older,
         };
+        // Split once, at the first mark across a live import boundary.
+        let split = previous.as_ref().is_some_and(|p| {
+            p.redial
+                .upgrade()
+                .is_some_and(|cut| cut.0.get() == Some(&p.bounds.len()))
+        });
         let (record, generation) = match previous {
             _ if stale == 0 => {
                 rib.clear_inherited();
                 (fresh(retiring == 0), None)
             }
-            // A reconnect in the same task reuses its id: what it left
-            // stale and unfiled is its own, so no generation opens.
-            Some(previous) if previous.newest == retiring && retiring != 0 => (previous, None),
+            Some(p) if p.newest == retiring && retiring != 0 && !split => (p, None),
             Some(mut previous) if previous.newest != 0 && retiring != 0 => {
                 let unicast: u64 = rib
                     .stale_route_counts()
@@ -99,7 +125,12 @@ impl RibManager {
 
     /// [`crate::RibUpdate::EndRetainedThrough`]: end the routes `peer`
     /// retains from session `through` or an earlier one.
-    pub(super) fn end_retained_through(&mut self, peer: PeerId, through: u64) -> RetainedEnd {
+    pub(super) fn end_retained_through(
+        &mut self,
+        peer: PeerId,
+        through: u64,
+        before_redial: Option<&Arc<RetainedRedial>>,
+    ) -> RetainedEnd {
         let stale = self.retained_stale_count(peer);
         if stale == 0 {
             self.forget_stale_suppliers(peer);
@@ -112,7 +143,17 @@ impl RibManager {
         if through == 0 || newest == 0 {
             return RetainedEnd::Unproven;
         }
-        if through >= newest && self.current_session_id(peer).is_none() {
+        let last = match before_redial {
+            None => usize::MAX,
+            Some(cut) => match cut.0.get() {
+                None => return RetainedEnd::Unproven,
+                Some(&generation) if suppliers.redial.as_ptr() == Arc::as_ptr(cut) => generation,
+                // The original record expired with its last stale route.
+                Some(_) => return RetainedEnd::Nothing,
+            },
+        };
+        let all = through >= newest && suppliers.bounds.len() <= last;
+        if all && self.current_session_id(peer).is_none() {
             // Every route the peer holds is retained and old enough: end it
             // exactly as the owner's own late `PeerDown` would.
             if self.retention_owner.get(&peer) != Some(&newest) || !self.in_graceful_restart(peer) {
@@ -124,17 +165,18 @@ impl RibManager {
                 routes: usize::try_from(stale).unwrap_or(usize::MAX),
             };
         }
-        if through < newest && suppliers.untracked_older {
+        if !all && suppliers.untracked_older {
             return RetainedEnd::Unproven;
         }
         let ends: Vec<bool> = suppliers
             .bounds
             .iter()
-            .map(|&bound| bound <= through)
+            .enumerate()
+            .map(|(index, &bound)| index <= last && bound <= through)
             .collect();
         self.advance_all_route_pages();
         let ended = self.with_selection_readiness(|manager| {
-            manager.end_retained_with_readiness(peer, through >= newest, stale, &ends)
+            manager.end_retained_with_readiness(peer, all, stale, &ends)
         });
         self.prune_stale_suppliers(peer);
         self.publish_gr_stale_routes(peer);

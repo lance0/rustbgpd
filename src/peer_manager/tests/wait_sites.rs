@@ -658,7 +658,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "policy.rs::settle_dynamic_imports",
+        site: "policy.rs::settle_retained_imports",
         awaits: "ordered EndRetainedThrough acknowledgement at policy commit",
         drive: Drive::RetainedImport,
         rib: RibHold::Reply(|update| matches!(update, RibUpdate::EndRetainedThrough { .. })),
@@ -3001,7 +3001,7 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
          operator reads stay fenced during the session step",
     ),
     (
-        "policy.rs::settle_dynamic_imports",
+        "policy.rs::settle_retained_imports",
         1,
         "the live session send and retired registration's delivered wait are alternatives \
          in the same join_all under await_with_readiness; admission, teardown and RIB \
@@ -4548,7 +4548,7 @@ fn spawn_honor_test_session(
                     PeerCommand::PurgeImportRetention { reply },
                 ) => {
                     tokio::time::sleep(Duration::from_millis(400)).await;
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(None));
                 }
                 (_, cmd) => {
                     if let PeerCommand::UpdateImportPolicy { policy, .. } = &cmd {
@@ -5333,7 +5333,7 @@ fn insert_purge_session(
                 PeerCommand::PurgeImportRetention { reply } => {
                     session.attempts.fetch_add(1, Ordering::SeqCst);
                     if session.answers.load(Ordering::SeqCst) {
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(None));
                     } else {
                         parked.push(reply);
                     }

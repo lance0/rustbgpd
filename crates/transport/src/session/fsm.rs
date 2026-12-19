@@ -1460,7 +1460,14 @@ impl PeerSession {
                     // without a predecessor session or a remote restart bit.
                     self.inherited_stale_replay = self.gr_retained_connection.get().is_some()
                         || self.local_gr_restart_active();
-                    self.gr_retained_connection.set(None);
+                    let session_id = self.session_identity.id;
+                    if let Some(boundary) = self.gr_retained_connection.establish(session_id) {
+                        let _ = self.send_to_rib(RibUpdate::CaptureRetainedRedial {
+                            peer: self.rib_peer(),
+                            session_id,
+                            boundary,
+                        });
+                    }
                     let negotiated = if let Some(shared) = self.fsm.negotiated_shared() {
                         debug_assert_eq!(shared.as_ref(), legacy_negotiated.as_ref());
                         drop(legacy_negotiated);
