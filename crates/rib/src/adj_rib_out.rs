@@ -1931,25 +1931,26 @@ impl AdjRibOut {
         self.rtc_routes.clear();
     }
 
-    /// Retire every advertised family while retaining its backing allocations.
+    /// Retire every advertised family before dropping the table. Release
+    /// slab segments here so the final drop cannot free them all at once.
     pub(crate) fn retire_with(&mut self, checkpoint: &mut impl RetirementCheckpoint) {
         self.handoff = None;
         self.second_family = SecondFamilyCounts::default();
         self.unicast_key_counts = UnicastKeyCounts::default();
-        self.routes.retire_with(checkpoint);
+        self.routes.release_with(checkpoint);
         self.next_hop_overrides.retire_with(checkpoint);
         self.local_export_sources.retire_with(checkpoint);
         self.self_next_hop.clear();
         self.self_next_hop_count = 0;
         self.prefix_path_ids.retire_with(checkpoint);
-        self.path_lists.retire_with(checkpoint);
+        self.path_lists.release_with(checkpoint);
         retire_hash_map(&mut self.flowspec_routes, checkpoint);
         // Slab slot, then index entry: an EVPN row reports `Progress` from
         // both, as a unicast row does from its slab and its prefix index.
         // The instrumented build's count of productive callbacks is a
         // lower bound on retired rows (at least one per row) that no
         // consumer compares for equality; it is not a row count.
-        self.evpn_bodies.retire_with(checkpoint);
+        self.evpn_bodies.release_with(checkpoint);
         retire_sharded_map(&mut self.evpn_index, checkpoint);
         retire_hash_map(&mut self.bgpls_routes, checkpoint);
         self.vpn_keys_released();
@@ -5283,6 +5284,34 @@ mod tests {
             panic!("sparse RTC retirement did not finish");
         }
         assert_eq!(work(256), work(32_768));
+    }
+
+    #[test]
+    fn retire_with_releases_sparse_slabs_before_table_drop() {
+        const ROWS: usize = 1_000_000;
+        let mut rib = AdjRibOut::with_capacity(PeerId::LOCAL, ROWS);
+        // Reserve only the bodies so index cleanup cannot mask missing checkpoints.
+        rib.evpn_bodies.reserve_with(ROWS, &mut || {});
+        rib.insert(make_route(prefix_a(), 1));
+        rib.insert(make_route(prefix_a(), 2));
+        rib.insert_evpn(evpn_mac_ip(7));
+        assert_eq!(rib.path_lists.len(), 1);
+
+        let mut boundaries = 0;
+        rib.retire_with(&mut ClassifiedCheckpoint(|progress| {
+            if matches!(progress, RetirementProgress::Boundary) {
+                boundaries += 1;
+            }
+        }));
+
+        let segments = 2 * ROWS.div_ceil(SEGMENT) + 1;
+        assert!(
+            boundaries >= 2 * segments,
+            "{boundaries} boundaries for {segments} slab segments"
+        );
+        assert!(rib.routes.retirement_finished());
+        assert!(rib.path_lists.retirement_finished());
+        assert!(rib.evpn_bodies.retirement_finished());
     }
 
     #[test]
