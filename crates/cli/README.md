@@ -869,12 +869,14 @@ while `rbgp neighbor` reports `state` in display form (`Idle`, `Connect`,
 existing fields and keep their spelling; a consumer joining the two maps one
 vocabulary to the other rather than comparing strings directly.
 A neighbor the daemon holds down keeps `state` `Idle` and adds `admin_state`
-(`operator_disabled`, `config_admin_down`, `max_prefix_latched` or
-`session_crash_latched`; `enabled` otherwise). Human output shows it as
-`Idle (Admin)`, `Idle (PfxCt)` for a max-prefix latch or `Idle (Crash)` for a
-session-crash latch, and the detail view adds `Admin State` and labels the
-retained error `Error Before Disable` outside a latch, since disabling a
-session does not replace it.
+(`operator_disabled`, `config_admin_down`, `max_prefix_latched`,
+`session_crash_latched` or `dampening_capacity_latched`; `enabled`
+otherwise). Human output shows it as `Idle (Admin)`, `Idle (PfxCt)` for a
+max-prefix latch, `Idle (Crash)` for a session-crash latch or `Idle (DampCap)`
+for a dampening-capacity latch, and the detail view adds `Admin State` and
+labels the retained error `Error Before Disable` outside a latch, since
+disabling a session does not replace it. A dampening capacity latch names the
+capacity reason as its `Last Error`.
 `remote_asn` is a number only when `remote_asn_mode` is `numeric`; for
 `external` or `internal` it is 0, and the ASN the peer actually sent is
 `negotiated_session.remote_asn`. Read `remote_asn_mode` before `remote_asn`.

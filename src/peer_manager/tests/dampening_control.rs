@@ -446,7 +446,167 @@ async fn capacity_enable_waits_for_prepare_and_complete_acknowledgements() {
     assert!(matches!(outcome, Outcome::Applied));
     assert!(manager.peers.get(&fixture.peer).unwrap().enabled);
     assert!(!fixture.admission.is_blocked());
+    let info = manager.get_peer_info(&fixture.peer).await.unwrap();
+    assert_eq!(info.admin_down_reason, None);
+    assert!(info.last_error.is_empty(), "{}", info.last_error);
     fixture.rib_task.abort();
+}
+
+/// The capacity latch is derived from the admission, carries the capacity
+/// reason as the existing error text, and clears when the owned enable
+/// recovers the source. Covered for a static and a dynamic peer.
+#[tokio::test]
+async fn capacity_latch_reads_through_peer_info_and_enable_clears_it() {
+    for dynamic in [false, true] {
+        let mut fixture = Box::pin(CapacityFixture::new()).await;
+        if dynamic {
+            let mut config = make_dynamic_manager_config();
+            config.dynamic_neighbors[0].prefix = "192.0.2.0/24".to_string();
+            fixture.manager.current_config = config;
+            fixture.manager.dynamic_ranges =
+                PeerManager::parse_dynamic_ranges(&fixture.manager.current_config);
+            let accepted = fixture.manager.dynamic_ranges[0].accepted_attribution();
+            let managed = fixture.manager.peers.get_mut(&fixture.peer).unwrap();
+            managed.is_dynamic = true;
+            managed.accepted_dynamic_range = Some(accepted.clone());
+            managed.transport_config.accepted_dynamic_range = Some(accepted);
+            fixture.manager.dynamic_peer_count = 1;
+        }
+        fixture.disable_and_free_capacity().await;
+        let info = fixture.manager.get_peer_info(&fixture.peer).await.unwrap();
+        assert_eq!(
+            info.admin_down_reason,
+            Some(rustbgpd_api::peer_types::AdminDownReason::DampeningCapacityLatched),
+            "dynamic={dynamic}"
+        );
+        assert_eq!(
+            info.last_error, "dampening retained-source capacity exhausted",
+            "dynamic={dynamic}"
+        );
+        assert!(!info.enabled, "dynamic={dynamic}");
+
+        let counters = Arc::new(FakePeerCounters::default());
+        fixture
+            .replace_idle(fake_peer_handle(
+                fixture.peer.address,
+                SessionState::Idle,
+                None,
+                counters.clone(),
+            ))
+            .await;
+        assert!(matches!(
+            fixture
+                .manager
+                .enable_peer_owned(fixture.peer.clone())
+                .await,
+            Outcome::Applied
+        ));
+        let info = fixture.manager.get_peer_info(&fixture.peer).await.unwrap();
+        assert_eq!(info.admin_down_reason, None, "dynamic={dynamic}");
+        assert!(
+            info.last_error.is_empty(),
+            "dynamic={dynamic}: {}",
+            info.last_error
+        );
+        assert!(info.enabled, "dynamic={dynamic}");
+        assert!(
+            counters.start.load(Ordering::SeqCst) == 1,
+            "dynamic={dynamic}"
+        );
+        fixture.rib_task.abort();
+    }
+}
+
+/// The hold order is crash latch, max-prefix latch, dampening capacity,
+/// config `admin_down`, operator. Each adjacent pair is checked through the
+/// same row path an operator reads.
+#[tokio::test]
+async fn admin_down_owner_order_includes_capacity_latch() {
+    let mut fixture = Box::pin(CapacityFixture::new()).await;
+    fixture.disable_and_free_capacity().await;
+    let peer = fixture.peer.clone();
+    assert_eq!(
+        fixture
+            .manager
+            .get_peer_info(&peer)
+            .await
+            .unwrap()
+            .admin_down_reason,
+        Some(rustbgpd_api::peer_types::AdminDownReason::DampeningCapacityLatched)
+    );
+
+    // Capacity outranks configured admin_down.
+    fixture.manager.peers.get_mut(&peer).unwrap().admin_down = Some("maintenance".to_string());
+    assert_eq!(
+        fixture
+            .manager
+            .get_peer_info(&peer)
+            .await
+            .unwrap()
+            .admin_down_reason,
+        Some(rustbgpd_api::peer_types::AdminDownReason::DampeningCapacityLatched)
+    );
+
+    // The max-prefix latch outranks capacity.
+    fixture
+        .manager
+        .test_install_max_prefix_latch(&peer, "max-prefix".to_string(), None);
+    let info = fixture.manager.get_peer_info(&peer).await.unwrap();
+    assert_eq!(
+        info.admin_down_reason,
+        Some(rustbgpd_api::peer_types::AdminDownReason::MaxPrefixLatched)
+    );
+    assert_eq!(info.last_error, "max-prefix");
+
+    // The crash latch outranks the max-prefix latch.
+    fixture.manager.test_record_session_crashes(&peer, 3);
+    let info = fixture.manager.get_peer_info(&peer).await.unwrap();
+    assert_eq!(
+        info.admin_down_reason,
+        Some(rustbgpd_api::peer_types::AdminDownReason::SessionCrashLatched)
+    );
+    assert!(
+        info.last_error.contains("injected session panic"),
+        "{}",
+        info.last_error
+    );
+    fixture.rib_task.abort();
+
+    // Config admin_down outranks an operator disable when no latch holds.
+    let mut manager = test_peer_manager();
+    let address = "192.0.2.1".parse().unwrap();
+    let peer = key(address);
+    insert_test_managed_peer(
+        &mut manager,
+        address,
+        fake_peer_handle(
+            address,
+            SessionState::Idle,
+            None,
+            Arc::new(FakePeerCounters::default()),
+        ),
+        false,
+    );
+    let peer_state = manager.peers.get_mut(&peer).unwrap();
+    peer_state.enabled = false;
+    peer_state.admin_down = Some("maintenance".to_string());
+    assert_eq!(
+        manager
+            .get_peer_info(&peer)
+            .await
+            .unwrap()
+            .admin_down_reason,
+        Some(rustbgpd_api::peer_types::AdminDownReason::ConfigAdminDown)
+    );
+    manager.peers.get_mut(&peer).unwrap().admin_down = None;
+    assert_eq!(
+        manager
+            .get_peer_info(&peer)
+            .await
+            .unwrap()
+            .admin_down_reason,
+        Some(rustbgpd_api::peer_types::AdminDownReason::Operator)
+    );
 }
 
 #[tokio::test]
@@ -654,6 +814,15 @@ async fn dynamic_retirement_waits_for_queued_wire_capacity_decision() {
             ));
             assert!(fixture.admission.capacity_disable_complete());
             assert!(!manager.peers.get(&fixture.peer).unwrap().enabled);
+            let info = manager.get_peer_info(&fixture.peer).await.unwrap();
+            assert_eq!(
+                info.admin_down_reason,
+                Some(rustbgpd_api::peer_types::AdminDownReason::DampeningCapacityLatched)
+            );
+            assert_eq!(
+                info.last_error,
+                "dampening retained-source capacity exhausted"
+            );
         } else {
             assert!(
                 !fixture.admission.is_blocked(),

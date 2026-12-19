@@ -2229,8 +2229,9 @@ mod tests {
     }
 
     /// A held-down neighbor reads as disabled with its owner, in the table,
-    /// the detail view and JSON, instead of a plain Idle; outside a
-    /// max-prefix latch its error is labeled as predating the hold.
+    /// the detail view and JSON, instead of a plain Idle. Outside a latch
+    /// its error is labeled as predating the hold; a latch reports its own
+    /// message or reason.
     #[test]
     fn administratively_held_neighbors_render_their_owner() {
         use crate::proto::NeighborAdminState as Admin;
@@ -2265,6 +2266,13 @@ mod tests {
                 Some("Idle (PfxCt)"),
                 Some("latched down after max-prefix shutdown"),
                 Some("max_prefix_latched"),
+                "Last Error:",
+            ),
+            (
+                Admin::DampeningCapacityLatched,
+                Some("Idle (DampCap)"),
+                Some("latched down: route-flap dampening is out of capacity"),
+                Some("dampening_capacity_latched"),
                 "Last Error:",
             ),
             (Admin::Enabled, None, None, Some("enabled"), "Last Error:"),

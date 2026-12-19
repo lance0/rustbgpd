@@ -1025,6 +1025,9 @@ fn admin_state_to_proto(info: &PeerInfo) -> proto::NeighborAdminState {
         AdminDownReason::ConfigAdminDown => proto::NeighborAdminState::ConfigAdminDown,
         AdminDownReason::MaxPrefixLatched => proto::NeighborAdminState::MaxPrefixLatched,
         AdminDownReason::SessionCrashLatched => proto::NeighborAdminState::SessionCrashLatched,
+        AdminDownReason::DampeningCapacityLatched => {
+            proto::NeighborAdminState::DampeningCapacityLatched
+        }
     }
 }
 
@@ -6225,6 +6228,10 @@ mod tests {
             (
                 Some(AdminDownReason::SessionCrashLatched),
                 Admin::SessionCrashLatched,
+            ),
+            (
+                Some(AdminDownReason::DampeningCapacityLatched),
+                Admin::DampeningCapacityLatched,
             ),
         ] {
             info.admin_down_reason = reason;

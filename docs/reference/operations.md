@@ -2126,15 +2126,19 @@ An operator disable or a configured `admin_down` reads as `Idle (Admin)` in
 (`disabled by operator` or `disabled by config admin_down`). A neighbor whose
 session task crashed three times within ten minutes reads as `Idle (Crash)`,
 with `Admin State` `latched down after repeated session task crashes` and a
-`Last Error` that names the crash, its time and the enable command. The JSON
-`admin_state` is `operator_disabled`, `config_admin_down`,
-`session_crash_latched` or `max_prefix_latched`, and `enabled` otherwise;
-`state` stays `Idle`. When several owners hold one neighbor, the crash latch
-wins, then the max-prefix latch, then `admin_down`, then the operator (see
-[Administrative state](api.md#administrative-state)). Disabling a session
-does not replace its error, so for an operator or `admin_down` hold the detail
-view labels it `Error Before Disable`: it is the failure from before the hold,
-not why the neighbor is down. A plain `Idle` with no suffix is not held down
+`Last Error` that names the crash, its time and the enable command. A
+dampening capacity latch reads as `Idle (DampCap)`, with `Admin State`
+`latched down: route-flap dampening is out of capacity` and its `Last Error`
+naming the capacity reason. The JSON `admin_state` is `operator_disabled`,
+`config_admin_down`, `session_crash_latched`, `max_prefix_latched`,
+`dampening_capacity_latched` or `enabled` otherwise; `state` stays `Idle`.
+When several owners hold one neighbor, the crash latch wins, then the
+max-prefix latch, then the dampening capacity latch, then `admin_down`, then
+the operator (see [Administrative state](api.md#administrative-state)).
+Disabling a session does not replace its error, so for an operator or
+`admin_down` hold the detail view labels it `Error Before Disable`: it is the
+failure from before the hold, not why the neighbor is down. A plain `Idle`
+with no suffix is not held down
 administratively; the daemon starts it when nothing else withholds it (strict
 BFD, or an interface-only neighbor with no bound link-local address).
 `rbgp doctor` reports a crash latch, or a max-prefix latch with no armed
