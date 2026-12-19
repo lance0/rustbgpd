@@ -1819,8 +1819,11 @@ impl RibManager {
         let mut matched = 0;
         let mut rejected = None;
         let mut fallback_changed = false;
-        'destination: for route in destination.table.iter() {
+        'destination: for route in destination.table.iter_slots() {
             checkpoint(false);
+            let Some(route) = route else {
+                continue 'destination;
+            };
             let key = (route.prefix, route.path_id);
             let next_hop = destination.nh_override(key);
             let prior = source.table.get(&route.prefix, route.path_id);
@@ -2023,11 +2026,14 @@ impl RibManager {
         let mut withdraw = Vec::with_capacity(missing.unwrap_or(source.table.len()));
         checkpoint(true);
         if missing != Some(0) {
-            for route in source.table.iter() {
+            for route in source.table.iter_slots() {
+                checkpoint(false);
+                let Some(route) = route else {
+                    continue;
+                };
                 #[cfg(test)]
                 crate::manager::WITHDRAW_SCAN_VISITS
                     .set(crate::manager::WITHDRAW_SCAN_VISITS.get() + 1);
-                checkpoint(false);
                 if destination
                     .table
                     .get(&route.prefix, route.path_id)

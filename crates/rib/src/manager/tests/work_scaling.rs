@@ -415,6 +415,50 @@ fn peer_up_initial_table_work_is_linear() {
     );
 }
 
+/// A new member's initial replay walks the group table slot by slot: 240
+/// vacant slots left by withdrawals add at least one `initial_group_replay`
+/// checkpoint each.
+#[test]
+fn initial_group_replay_checkpoints_vacant_group_slots() {
+    let replay = |vacated: usize| {
+        let (_tx, mut manager) = manager();
+        let mut receivers = members(&mut manager, 1, false, None);
+        let total = 8 + vacated;
+        manager.handle_update(routes_from(external(), 0, 1, total));
+        drain_route_chunks(&mut manager);
+        let _ = drain(&mut receivers);
+        if vacated > 0 {
+            manager.handle_update(RibUpdate::RoutesReceived {
+                peer: external(),
+                session_id: 0,
+                announced: Vec::new(),
+                withdrawn: (8..total)
+                    .map(|index| (Prefix::V4(prefix(1, index)), 0))
+                    .collect(),
+                flowspec_announced: Vec::new(),
+                flowspec_withdrawn: Vec::new(),
+                evpn_announced: Vec::new(),
+                evpn_withdrawn: Vec::new(),
+                validated_with: None,
+            });
+            drain_route_chunks(&mut manager);
+            let _ = drain(&mut receivers);
+        }
+        let observed = owned_checkpoints(&mut manager, |manager| {
+            let _ = join(manager, 1, false, None);
+        });
+        observed
+            .iter()
+            .filter(|(stage, _)| *stage == "initial_group_replay")
+            .count()
+    };
+    let (dense, sparse) = (replay(0), replay(240));
+    assert!(
+        sparse >= dense + 240,
+        "initial_group_replay checkpoints {dense} dense, {sparse} with 240 vacant slots"
+    );
+}
+
 /// The last rs-control member of a group holding `ROUTES * LARGE` prefixes
 /// goes down. With every route carrying `0:64999`, a control community
 /// naming no member, the group's control index is as large as the table;

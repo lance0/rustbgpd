@@ -5513,8 +5513,11 @@ impl RibManager {
         let mut boxed_scope_count = 0usize;
         let mut evpn_count = 0usize;
         for rib in self.ribs.values() {
-            for route in rib.iter() {
+            for slot in rib.iter_slots() {
                 budget.check()?;
+                let Some(route) = slot else {
+                    continue;
+                };
                 if route_is_allowed(route) {
                     route_count = route_count
                         .checked_add(1)
@@ -5568,8 +5571,11 @@ impl RibManager {
             .try_reserve_exact(evpn_count)
             .map_err(|_| format!("failed to reserve {evpn_count} warm checkpoint EVPN routes"))?;
         for rib in self.ribs.values() {
-            for route in rib.iter() {
+            for slot in rib.iter_slots() {
                 budget.check()?;
+                let Some(route) = slot else {
+                    continue;
+                };
                 if route_is_allowed(route) {
                     routes.push(route.clone());
                 }

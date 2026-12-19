@@ -1670,6 +1670,12 @@ impl AdjRibOut {
         self.routes.iter()
     }
 
+    /// Every allocated unicast slot, vacancies included, so a checkpointed
+    /// walk can yield between holes of a sparse table.
+    pub(crate) fn iter_slots(&self) -> impl Iterator<Item = Option<&Route>> {
+        self.routes.iter_slots()
+    }
+
     /// Slab handles and routes in (prefix, path ID) order for the sorted recovery universe.
     pub(crate) fn iter_unicast_in_key_order(&self) -> impl Iterator<Item = (u32, &Route)> {
         self.prefix_path_ids

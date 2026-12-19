@@ -41,8 +41,11 @@ pub(super) struct HoldHosts {
 impl HoldHosts {
     fn collect(manager: &RibManager, group: &GroupRibOut) -> Self {
         let mut hosts = Self::default();
-        for row in group.table.iter() {
+        for row in group.table.iter_slots() {
             manager.replacement_checkpoint_at("grouped_advertised_input", false);
+            let Some(row) = row else {
+                continue;
+            };
             if !is_unicast_host(&row.prefix) {
                 continue;
             }
@@ -253,8 +256,11 @@ impl RibManager {
         use crate::manager::distribution::rs_control::rs_control_route_rewrite;
         checkpoint(true);
         let mut suppressed_withdraws: HashSet<(Prefix, u32)> = HashSet::new();
-        for staged in group.table.iter() {
+        for staged in group.table.iter_slots() {
             checkpoint(false);
+            let Some(staged) = staged else {
+                continue;
+            };
             #[cfg(test)]
             crate::manager::tests::grouped_move_work::count("resync table rows", 1);
             let key = (staged.prefix, staged.path_id);
@@ -548,8 +554,11 @@ impl RibManager {
         held: [bool; 2],
         rows: &mut Vec<(Option<String>, PolicyAction, u64)>,
     ) {
-        for route in group.table.iter() {
+        for route in group.table.iter_slots() {
             self.replacement_checkpoint(false);
+            let Some(route) = route else {
+                continue;
+            };
             if family.is_some_and(|f| f != crate::manager::helpers::prefix_family(&route.prefix)) {
                 continue;
             }

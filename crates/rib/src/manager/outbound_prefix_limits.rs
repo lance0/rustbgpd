@@ -2148,8 +2148,9 @@ impl RibManager {
                         |rib| {
                             TypedGroupedAdmitted::collect_with_capacity(
                                 afi,
-                                rib.iter()
+                                rib.iter_slots()
                                     .inspect(|_| checkpoint())
+                                    .flatten()
                                     .map(|route| route.prefix),
                                 rib.unicast_prefix_count(afi),
                             )

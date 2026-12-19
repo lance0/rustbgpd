@@ -2490,8 +2490,11 @@ impl GroupRibOut {
         let mut snapshot =
             FastMap::with_capacity_and_hasher(self.table.len(), FastState::default());
         let mut next_hop_overrides = FastMap::default();
-        for staged in self.table.iter() {
+        for staged in self.table.iter_slots() {
             checkpoint(false);
+            let Some(staged) = staged else {
+                continue;
+            };
             #[cfg(test)]
             crate::manager::tests::grouped_move_work::count("baseline table rows", 1);
             let key = (staged.prefix, staged.path_id);
@@ -3458,8 +3461,11 @@ impl RibManager {
                         )?;
                     }
                 } else if let Some(rib) = rib {
-                    for route in rib.iter() {
+                    for route in rib.iter_slots() {
                         checkpoint(false);
+                        let Some(route) = route else {
+                            continue;
+                        };
                         ledger.push_capture_with_checkpoint(
                             peer,
                             Key::Unicast(route.prefix, route.path_id),

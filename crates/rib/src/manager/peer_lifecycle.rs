@@ -158,8 +158,11 @@ pub(super) fn group_replay_rs_inert(
         !tags
             .get_or_insert_with(|| {
                 let mut tags = super::distribution::rs_control::ControlTagInventory::default();
-                for route in group.table.iter() {
+                for route in group.table.iter_slots() {
                     checkpoint();
+                    let Some(route) = route else {
+                        continue;
+                    };
                     let (communities, large_communities) =
                         group.source_control((route.prefix, route.path_id));
                     tags.record(communities, large_communities);
@@ -3845,8 +3848,11 @@ impl RibManager {
         let mut next_hop_override = Vec::new();
         let mut only_source = None;
         let mut unicast_deferral_exemptions = crate::fast_hash::FastMap::default();
-        for route in group.table.iter() {
+        for route in group.table.iter_slots() {
             super::replacement_readiness_checkpoint_at(&self.replacement_readiness, label, false);
+            let Some(route) = route else {
+                continue;
+            };
             let route_family = prefix_family(&route.prefix);
             if family.is_some_and(|family| family != route_family)
                 || (self.initial_selection_deferred(route_family)
@@ -3939,9 +3945,16 @@ impl RibManager {
         let mut replay = Vec::new();
         let mut unicast_deferral_exemptions = crate::fast_hash::FastMap::default();
         #[cfg(test)]
-        let before = crate::test_support::VISITED_SLAB_SLOTS.get();
-        for staged in group.table.iter() {
+        let mut visits = 0usize;
+        for staged in group.table.iter_slots() {
+            #[cfg(test)]
+            {
+                visits += 1;
+            }
             checkpoint();
+            let Some(staged) = staged else {
+                continue;
+            };
             // adv(m) resolves the slot ([`GroupRibOut::adv_entry`],
             // ADR-0126 Decision 4): the staged winner for a
             // non-source member, the lane runner-up for the
@@ -3961,10 +3974,7 @@ impl RibManager {
             replay.push(entry);
         }
         #[cfg(test)]
-        super::slice_timing::record_work(
-            "initial_member_replay_visits",
-            crate::test_support::VISITED_SLAB_SLOTS.get() - before,
-        );
+        super::slice_timing::record_work("initial_member_replay_visits", visits);
         replay
     }
 
@@ -4776,22 +4786,27 @@ impl RibManager {
         let omitted_unicast = member_of
             .and_then(|gid| self.group_ribs.get(&gid))
             .is_some_and(|group| {
-                group.table.iter().inspect(|_| checkpoint()).any(|staged| {
-                    let Some(entry) = group.adv_entry_post_backstop_for(
-                        peer,
-                        &staged.prefix,
-                        staged.path_id,
-                        rs_control_asn.zip(target_peer_asn),
-                    ) else {
-                        return false;
-                    };
-                    let family = prefix_family(&entry.route.prefix);
-                    self.selection_deferred(family)
-                        && !self.unicast_export_deferral_exempt(
-                            entry.route,
-                            &mut unicast_deferral_exemptions,
-                        )
-                })
+                group
+                    .table
+                    .iter_slots()
+                    .inspect(|_| checkpoint())
+                    .flatten()
+                    .any(|staged| {
+                        let Some(entry) = group.adv_entry_post_backstop_for(
+                            peer,
+                            &staged.prefix,
+                            staged.path_id,
+                            rs_control_asn.zip(target_peer_asn),
+                        ) else {
+                            return false;
+                        };
+                        let family = prefix_family(&entry.route.prefix);
+                        self.selection_deferred(family)
+                            && !self.unicast_export_deferral_exempt(
+                                entry.route,
+                                &mut unicast_deferral_exemptions,
+                            )
+                    })
             });
         let omitted_vpn = self
             .vpn_grouped_member_of(peer)

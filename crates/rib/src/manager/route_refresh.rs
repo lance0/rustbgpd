@@ -1981,13 +1981,18 @@ impl RibManager {
                 // captured source, scrub post-policy).
                 if cohort.is_none() {
                     let rs_control = rs_control_asn.zip(target_peer_asn);
-                    for staged in group.table.iter().inspect(|_| {
-                        super::replacement_readiness_checkpoint_at(
-                            &self.replacement_readiness,
-                            "refresh",
-                            false,
-                        );
-                    }) {
+                    for staged in group
+                        .table
+                        .iter_slots()
+                        .inspect(|_| {
+                            super::replacement_readiness_checkpoint_at(
+                                &self.replacement_readiness,
+                                "refresh",
+                                false,
+                            );
+                        })
+                        .flatten()
+                    {
                         if prefix_family(&staged.prefix) != family {
                             continue;
                         }

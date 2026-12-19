@@ -10387,11 +10387,12 @@ impl RibManager {
                 route.prefix
             }));
             if let Some(group) = group {
-                filtered_scope.extend(group.table.iter().map(|route| {
+                filtered_scope.extend(group.table.iter_slots().filter_map(|route| {
+                    self.replacement_checkpoint(false);
+                    let route = route?;
                     #[cfg(test)]
                     super::DENIAL_DEST_VISITS.set(super::DENIAL_DEST_VISITS.get() + 1);
-                    self.replacement_checkpoint(false);
-                    route.prefix
+                    Some(route.prefix)
                 }));
             }
         }
