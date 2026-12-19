@@ -401,7 +401,13 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     overflow restart, a second overflow completes the member through the
     one-turn build, at the next route-batch boundary even while input stays
     queued. A crowded prefix whose partial rank input discards twice is
-    ranked whole in one turn, at the cost of that prefix's candidates. The
+    ranked whole in one turn, at the cost of that prefix's candidates. That
+    forced rank checks every path of that one prefix in one step and is not
+    split across turns. On one shared machine at commit `76ec3a12b`, 700
+    clients with 1, 8 and 1,024 paths for one prefix took about 0.36, 1.19
+    and 152 ms. The last row needs very many paths for one prefix (every
+    donor at the default Add-Path receive cap); these are indications, not a
+    bound, and the highest configurable receive limit was not measured. The
     completed group replays to the member in pages (see the initial table
     below). If any registered peer already uses control communities, the
     paged build indexes tagged rows even for a transparent first member.
@@ -657,6 +663,19 @@ run once. Members get the shared result, each less its own routes
 ([ADR-0099](../adr/0099-update-groups-v2.md); encode sharing in
 [ADR-0109](../adr/0109-update-group-shared-encode.md); per-client best in
 [ADR-0126](../adr/0126-shared-group-per-client-best.md)).
+
+**ORR topology rebuild.** A BGP-LS topology change rebuilds the optimal route
+reflection topology and recomputes the shortest paths for each vantage in one
+actor step (`recompute_orr_owned` in
+[`manager/mod.rs`](../../crates/rib/src/manager/mod.rs);
+`OrrTopology::build_with_checkpoint` and `spf_with_checkpoint` in
+[`orr.rs`](../../crates/rib/src/orr.rs)). The rebuild is not split across
+turns. On one shared machine at commit `76ec3a12b` (median of three rebuilds,
+about three links per router), it took 0.7–1.2 ms at 100 routers, 3–7 ms at
+500 routers, and 18–22 ms at 2,000 routers with 1–8 vantage points, reaching
+27–30 ms at 2,000 routers and 32 vantage points. It grows with the number of
+BGP-LS routes and with routers times vantage points; reading the BGP-LS
+attributes was most of the time. These are indications, not a bound.
 
 **Private receivers.** The same pass stages each private receiver in turn,
 so its cost grows with receivers times changed rows. Two known
