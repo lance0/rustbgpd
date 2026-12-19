@@ -9,7 +9,7 @@ use rustbgpd_wire::{ExtendedCommunity, LargeCommunity, PathAttribute, Prefix, Vp
 
 use super::{GroupRibOut, PolicyLabel, RtcMembership};
 use crate::attr_set::AttrSet;
-use crate::fast_hash::{AddrMap, FastMap};
+use crate::fast_hash::{AddrMap, FastMap, FastSet};
 use crate::route::{Route, VpnRibRoute, VpnRibRouteKey};
 
 /// One entry of a shared group staging pass: the new staged route (or a
@@ -701,15 +701,15 @@ pub(in crate::manager) struct GroupStageOutput {
     /// the old source of a withdraw delta (withdraw → skip/lane
     /// withdraw), or a consumed lane transition's `emit_target`
     /// (member-scoped emission the shared payload does not carry).
-    pub(super) exceptions: HashSet<PeerId>,
+    pub(super) exceptions: FastSet<PeerId>,
     /// Exception members that cannot be expressed as the shared payload minus
     /// their own-sourced announcements and withdrawals, and therefore still
     /// need the full per-member matrix walk.
-    source_exclusion_unsafe: HashSet<PeerId>,
+    source_exclusion_unsafe: FastSet<PeerId>,
     /// Number of shared announcements sourced by each member. This makes the
     /// all-own-source no-op test O(1): emitting an otherwise empty envelope
     /// changes marker ordering even though transport would encode no UPDATE.
-    shared_source_counts: HashMap<PeerId, usize>,
+    shared_source_counts: FastMap<PeerId, usize>,
     /// RS ASNs for which some delta's prior source carried a control-form
     /// community. Recorded by [`Self::build_shared_emit`]; `None` before
     /// that, or when a delta keeps a per-member prior snapshot.

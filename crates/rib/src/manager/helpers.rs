@@ -17,6 +17,16 @@ use crate::route::{BgpLsFamily, RouteOrigin};
 /// Sentinel peer for locally-injected routes.
 pub(super) const LOCAL_PEER: crate::PeerId = crate::PeerId::LOCAL;
 
+/// Resolve a route source's client role once at the caller; a missing source
+/// is a non-client, matching the historical map lookup.
+#[expect(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "every caller already holds a reference to the route source"
+)]
+pub(super) fn rr_client_role(peer_is_rr_client: &HashMap<PeerId, bool>, source: &PeerId) -> bool {
+    peer_is_rr_client.get(source).copied().unwrap_or(false)
+}
+
 /// Controller RTBH intent may be selected while received routes are incomplete.
 pub(super) fn unicast_deferral_exempt(route: &crate::route::Route) -> bool {
     route.peer == LOCAL_PEER
@@ -388,14 +398,15 @@ pub(super) fn afi_safi_label(afi: Afi, safi: Safi) -> &'static str {
 /// - iBGP-learned from an RR client: reflect to all (clients + non-clients)
 /// - iBGP-learned from a non-client: reflect to clients only
 ///
-/// Standard iBGP split-horizon (no RR): suppress all iBGP-learned routes to iBGP peers.
+/// `source_is_rr_client` is the caller's lookup of the route source's client
+/// role; an absent source is non-client (`false`). Standard iBGP split-horizon
+/// (no RR): suppress all iBGP-learned routes to iBGP peers.
 pub(super) fn should_suppress_ibgp_inner(
-    source: PeerId,
+    source_is_rr_client: bool,
     origin_type: crate::route::RouteOrigin,
     target_is_ebgp: bool,
     target_is_rr_client: bool,
     cluster_id: Option<Ipv4Addr>,
-    peer_is_rr_client: &HashMap<PeerId, bool>,
 ) -> bool {
     // eBGP targets never suppressed
     if target_is_ebgp {
@@ -408,9 +419,7 @@ pub(super) fn should_suppress_ibgp_inner(
     // At this point: route is iBGP-learned, target is iBGP
     match cluster_id {
         Some(_) => {
-            // RR mode: check if source was a client
-            let source_is_client = peer_is_rr_client.get(&source).copied().unwrap_or(false);
-            if source_is_client {
+            if source_is_rr_client {
                 // Client route → reflect to all (clients + non-clients)
                 false
             } else {

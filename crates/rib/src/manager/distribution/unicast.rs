@@ -279,12 +279,11 @@ fn orr_candidates<'a>(
         }
         // iBGP split-horizon / RFC 4456 reflection
         !should_suppress_ibgp_inner(
-            route.peer,
+            super::rr_client_role(peer_is_rr_client, &route.peer),
             route.origin_type,
             target_is_ebgp,
             target_is_rr_client,
             cluster_id,
-            peer_is_rr_client,
         )
     })
 }
@@ -472,12 +471,11 @@ fn orr_candidates_with_checkpoint<'a>(
         checkpoint();
         if Some(route.peer) == target_peer
             || should_suppress_ibgp_inner(
-                route.peer,
+                super::rr_client_role(peer_is_rr_client, &route.peer),
                 route.origin_type,
                 target_is_ebgp,
                 target_is_rr_client,
                 cluster_id,
-                peer_is_rr_client,
             )
         {
             continue;
@@ -1249,22 +1247,21 @@ impl RibManager {
             "route did not originate from the target peer".to_string(),
         );
 
+        let source_is_rr_client = super::rr_client_role(peer_is_rr_client, &best.peer);
         if should_suppress_ibgp_inner(
-            best.peer,
+            source_is_rr_client,
             best.origin_type,
             target_is_ebgp,
             target_is_rr_client,
             cluster_id,
-            peer_is_rr_client,
         ) {
             explain.decision = ExplainDecision::Deny;
             let (code, message) = super::rr_suppression_reason(
-                best.peer,
+                source_is_rr_client,
                 best.origin_type,
                 target_is_ebgp,
                 target_is_rr_client,
                 cluster_id,
-                peer_is_rr_client,
             );
             gate(
                 &mut explain.gates,
@@ -2950,22 +2947,21 @@ impl RibManager {
         });
 
         // iBGP split-horizon / RFC 4456 reflection rules
+        let source_is_rr_client = super::rr_client_role(peer_is_rr_client, &best.peer);
         if should_suppress_ibgp_inner(
-            best.peer,
+            source_is_rr_client,
             best.origin_type,
             target_is_ebgp,
             target_is_rr_client,
             cluster_id,
-            peer_is_rr_client,
         ) {
             if let Some(trace) = target.trace() {
                 let (code, detail) = rr_suppression_reason(
-                    best.peer,
+                    source_is_rr_client,
                     best.origin_type,
                     target_is_ebgp,
                     target_is_rr_client,
                     cluster_id,
-                    peer_is_rr_client,
                 );
                 trace.push("rr_reflection", code, Stop, detail.to_string());
             }

@@ -244,12 +244,11 @@ impl RibManager {
                 if (!local_only || super::unicast_deferral_exempt(candidate))
                     && crate::srv6::unicast_eligible(candidate)
                     && !should_suppress_ibgp_inner(
-                        candidate.peer,
+                        super::rr_client_role(&self.peer_is_rr_client, &candidate.peer),
                         candidate.origin_type,
                         group.is_ebgp,
                         group.is_rr_client,
                         self.cluster_id,
-                        &self.peer_is_rr_client,
                     )
                     && !multipath_candidate_suppressed(
                         candidate,
