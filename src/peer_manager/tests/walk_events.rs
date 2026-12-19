@@ -853,7 +853,7 @@ async fn due_bfd_down_retry_is_delivered_at_a_walk_seam() {
 /// A link change is served while the walk waits for a RIB reply, not only
 /// at the seam after it: fast external failover does not wait for a unit.
 ///
-/// LOAD-BEARING: the plain readiness wait has no link arm, so the check is
+/// LOAD-BEARING: without the readiness wait's link arm, the check is
 /// dispatched only once the reply has arrived.
 #[tokio::test(start_paused = true)]
 async fn link_change_is_served_while_the_walk_waits_for_the_rib() {

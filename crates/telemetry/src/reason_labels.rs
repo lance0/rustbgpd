@@ -640,11 +640,11 @@ impl std::fmt::Display for OtcBlockReason {
 /// Surfaces sharing this vocabulary today:
 ///
 /// - the `reason` token on the transport warn log line emitted when the
-///   pre-policy ownership gate rejects an UPDATE's unicast
-///   announcements.
+///   pre-policy ownership gate rejects an UPDATE's unicast announcements;
+/// - `bgp_next_hop_ownership_blocked_total{peer, reason}` label values
+///   ([`crate::BgpMetrics::record_next_hop_ownership_blocked`]).
 ///
-/// A `bgp_next_hop_ownership_blocked_total{peer, reason}` counter and a
-/// structured event are planned follow-ups; they must consume these
+/// A structured event remains a planned follow-up; it must consume these
 /// exact strings.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NextHopOwnershipBlockReason {

@@ -72,6 +72,14 @@ fn family_flowspec_rule(index: u8) -> FlowSpecRule {
     }
 }
 
+fn family_bgpls_nlri(safi: Safi, index: u8) -> BgpLsNlri {
+    let mut nlri = make_bgpls_route(index).nlri;
+    if safi == Safi::BgpLsVpn {
+        nlri.route_distinguisher = Some([0, 0, 0xfd, 0xe8, 0, 0, 0, 7]);
+    }
+    nlri
+}
+
 fn family_rtc_nlri(index: u8) -> RtcNlri {
     RtcNlri::new(65002, 0x0002_fdea_0000_0000 | u64::from(index), 96).unwrap()
 }
@@ -100,6 +108,9 @@ fn family_update(
             Safi::Evpn => reach.evpn_announced.push(family_evpn_route(index)),
             Safi::FlowSpec => reach.flowspec_announced.push(family_flowspec_rule(index)),
             Safi::RtConstrain => reach.rtc_announced.push(family_rtc_nlri(index)),
+            Safi::BgpLs | Safi::BgpLsVpn => {
+                reach.bgpls_announced.push(family_bgpls_nlri(safi, index));
+            }
             _ => unreachable!("fixture covers the bounded families"),
         }
     }
@@ -116,6 +127,9 @@ fn family_update(
             Safi::Evpn => unreach.evpn_withdrawn.push(family_evpn_route(index)),
             Safi::FlowSpec => unreach.flowspec_withdrawn.push(family_flowspec_rule(index)),
             Safi::RtConstrain => unreach.rtc_withdrawn.push(family_rtc_nlri(index)),
+            Safi::BgpLs | Safi::BgpLsVpn => {
+                unreach.bgpls_withdrawn.push(family_bgpls_nlri(safi, index));
+            }
             _ => unreachable!("fixture covers the bounded families"),
         }
     }
@@ -172,6 +186,7 @@ fn drain_delivered_announcements(rib_rx: &mut mpsc::Receiver<RibUpdate>) -> usiz
             RibUpdate::VpnRoutesReceived { announced, .. } => announced.len(),
             RibUpdate::LabeledRoutesReceived { announced, .. } => announced.len(),
             RibUpdate::RtcRoutesReceived { announced, .. } => announced.len(),
+            RibUpdate::BgpLsRoutesReceived { announced, .. } => announced.len(),
             _ => 0,
         };
     }
@@ -236,6 +251,14 @@ async fn family_limits_do_not_share_budget_across_families() {
     // VPNv4 and VPNv6 share `known_vpn`; FlowSpec v4/v6 share
     // `known_flowspec`; labeled v4/v6 share `known_labeled`.
     for (bounded, other) in [
+        (
+            PrefixLimitFamily::LinkState,
+            PrefixLimitFamily::LinkStateVpn,
+        ),
+        (
+            PrefixLimitFamily::LinkStateVpn,
+            PrefixLimitFamily::LinkState,
+        ),
         (PrefixLimitFamily::L3vpnIpv4, PrefixLimitFamily::L3vpnIpv6),
         (
             PrefixLimitFamily::Ipv4LabeledUnicast,
@@ -315,6 +338,72 @@ async fn family_limit_warning_reports_once_and_keeps_accepting() {
             "{family:?}"
         );
     }
+}
+
+#[tokio::test]
+async fn linkstate_vpn_counts_distinct_rds_and_admits_replay_after_withdrawal() {
+    let family = PrefixLimitFamily::LinkStateVpn;
+    let (afi, safi) = family.afi_safi();
+    let mut second = family_bgpls_nlri(safi, 1);
+    second.route_distinguisher = Some([0, 0, 0xfd, 0xe8, 0, 0, 0, 8]);
+    let mut reach = empty_nonunicast_reach(afi, safi, family_next_hop(family));
+    reach.bgpls_announced.push(second.clone());
+    let mut attrs = nonunicast_accepted_attrs();
+    attrs.push(PathAttribute::MpReachNlri(Box::new(reach)));
+    let announce_second =
+        || UpdateMessage::build(&[], &[], &attrs, true, false, Ipv4UnicastMode::Body);
+
+    for bound in [1, 2] {
+        let config = family_config(family, bound, MaxPrefixAction::Block);
+        let (mut session, mut rx, _notify, _wire) = notifying_session(config).await;
+        install_family_session(&mut session, family, false);
+        session.process_update(announce(family, &[1])).await;
+        assert_eq!(drain_delivered_announcements(&mut rx), 1);
+
+        // Same object, RD 65000:8 instead of 65000:7. This is not a replacement.
+        session.process_update(announce_second()).await;
+        assert_eq!(family_usage(&session, family), bound as usize);
+        if bound == 1 {
+            assert_eq!(drain_delivered_announcements(&mut rx), 0);
+            session
+                .process_update(family_update(family, &[], &[(1, 0)], false))
+                .await;
+            assert_eq!(family_usage(&session, family), 0);
+            assert_eq!(drain_delivered_announcements(&mut rx), 0);
+            session.process_update(announce_second()).await;
+            assert_eq!(family_usage(&session, family), 1);
+        }
+        let RibUpdate::BgpLsRoutesReceived { announced, .. } = rx.try_recv().unwrap() else {
+            panic!("expected the second RD to reach the RIB");
+        };
+        assert_eq!(announced.len(), 1);
+        assert_eq!(announced[0].nlri, second);
+    }
+}
+
+#[tokio::test]
+async fn linkstate_refresh_frees_only_the_swept_safis_slots() {
+    let plain = PrefixLimitFamily::LinkState;
+    let vpn = PrefixLimitFamily::LinkStateVpn;
+    let mut config = family_config(plain, 1, MaxPrefixAction::Block);
+    config.max_prefixes_family.0[vpn as usize] = Some(1);
+    let (mut session, mut rx, _notify, _wire) = notifying_session(config).await;
+    let mut negotiated = negotiated_session(65002, false);
+    negotiated.negotiated_families = vec![plain.afi_safi(), vpn.afi_safi()];
+    install_test_negotiated_session(&mut session, negotiated);
+    for family in [plain, vpn] {
+        session.process_update(announce(family, &[1, 2])).await;
+        assert_eq!(drain_delivered_announcements(&mut rx), 1);
+    }
+    session.begin_refresh_accounting(Afi::BgpLs, Safi::BgpLsVpn);
+    session.end_refresh_accounting(Afi::BgpLs, Safi::BgpLsVpn);
+    assert_eq!(family_usage(&session, plain), 1);
+    assert_eq!(family_usage(&session, vpn), 0);
+    session.process_update(announce(plain, &[2])).await;
+    assert_eq!(drain_delivered_announcements(&mut rx), 0);
+    session.process_update(announce(vpn, &[2])).await;
+    assert_eq!(drain_delivered_announcements(&mut rx), 1);
+    assert_eq!(session.known_prefix_count(), 2);
 }
 
 fn enable_replay(session: &mut PeerSession, family: PrefixLimitFamily) {
@@ -464,6 +553,11 @@ async fn gr_replay_block_withdraws_withheld_keys_of_every_family() {
                     ..
                 } => (announced.len(), withdrawn.len()),
                 RibUpdate::RtcRoutesReceived {
+                    announced,
+                    withdrawn,
+                    ..
+                } => (announced.len(), withdrawn.len()),
+                RibUpdate::BgpLsRoutesReceived {
                     announced,
                     withdrawn,
                     ..

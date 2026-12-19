@@ -16,7 +16,8 @@ use rustbgpd_wire::LargeCommunity;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::OnceLock;
 
-/// The daemon's ASN; MUST match gen-scenario.py's `GLOBAL_ASN`.
+/// The daemon's ASN; MUST match `GLOBAL_ASN`/`RS_ASN` in the native, BIRD,
+/// OpenBGPD, and IRR scenario generators.
 const RS_ASN: u32 = 4_200_000_000;
 /// Zipf exponent over the member ranking: at 700 members the five heaviest
 /// ranks draw about two thirds of all targets.

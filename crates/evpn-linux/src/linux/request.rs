@@ -34,7 +34,7 @@ pub(crate) const WRITE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Deadline for one multipart dump or preflight read.
 pub(crate) const DUMP_TIMEOUT: Duration = Duration::from_secs(30);
 /// Deadline for one exact `RTM_GETNEIGH` key lookup, or one link by index.
-pub(super) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
+pub(crate) const LOOKUP_TIMEOUT: Duration = Duration::from_secs(5);
 /// Deadline for all requests about one L3 row that a full read left out.
 pub(super) const SKIPPED_L3_ROW_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -85,9 +85,31 @@ pub(super) enum FdbWrite {
     Delete,
 }
 
+/// Link mutation shape over `FdbRequest`; the adapter owns the flags and deadlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinkWrite {
+    /// `RTM_NEWLINK` with `NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL`
+    /// (matches `LinkHandle::add`).
+    Add,
+    /// `RTM_NEWLINK` with `NLM_F_REQUEST | NLM_F_ACK`
+    /// (matches `LinkHandle::set_port` and `LinkHandle::change`).
+    SetPort,
+    /// `RTM_SETLINK` with `NLM_F_REQUEST | NLM_F_ACK | NLM_F_EXCL | NLM_F_CREATE`
+    /// (matches `LinkHandle::set`).
+    SetLink,
+    /// `RTM_NEWLINKPROP` with `NLM_F_REQUEST | NLM_F_ACK | NLM_F_EXCL | NLM_F_CREATE | NLM_F_APPEND`
+    /// (matches `LinkHandle::property_add`).
+    PropertyAdd,
+    /// `RTM_DELLINK` with `NLM_F_REQUEST | NLM_F_ACK`
+    /// (matches `LinkHandle::del` and `LinkHandle::del_with_message`).
+    Delete,
+}
+
 /// One dedicated `NETLINK_ROUTE` connection for FDB writes and dumps.
 pub(crate) struct FdbRequest {
     socket: Option<RequestSocket>,
+    #[cfg(test)]
+    reconnect_handles: std::collections::VecDeque<Handle>,
     #[cfg(debug_assertions)]
     counters: RequestCounters,
 }
@@ -100,6 +122,8 @@ impl FdbRequest {
             .map_err(|detail| DataplaneError::Io(std::io::Error::other(detail)))?;
         Ok(Self {
             socket: Some(socket),
+            #[cfg(test)]
+            reconnect_handles: std::collections::VecDeque::new(),
             #[cfg(debug_assertions)]
             counters: RequestCounters::default(),
         })
@@ -109,6 +133,13 @@ impl FdbRequest {
     fn current(&mut self) -> Result<Handle, DataplaneError> {
         if let Some(socket) = &self.socket {
             return Ok(socket.handle().clone());
+        }
+        #[cfg(test)]
+        if let Some(handle) = self.reconnect_handles.pop_front() {
+            let driver = tokio::spawn(std::future::pending::<()>());
+            let cloned = handle.clone();
+            self.socket = Some(RequestSocket::from_parts(handle, driver));
+            return Ok(cloned);
         }
         let (socket, _) = RequestSocket::connect("evpn-fdb", false)
             .map_err(|detail| DataplaneError::Io(std::io::Error::other(detail)))?;
@@ -133,12 +164,30 @@ impl FdbRequest {
     /// never polls the connection the test owns.
     #[cfg(test)]
     pub(super) fn from_handle(handle: Handle) -> Self {
-        let driver = tokio::spawn(std::future::pending::<()>());
+        Self::from_handles([handle])
+    }
+
+    /// Test-only: wrap a sequence of externally driven handles, using each
+    /// successive handle when `current()` reconnects after `retire()`.
+    #[cfg(test)]
+    pub(super) fn from_handles(handles: impl IntoIterator<Item = Handle>) -> Self {
+        let mut queue: std::collections::VecDeque<Handle> = handles.into_iter().collect();
+        let socket = queue.pop_front().map(|handle| {
+            let driver = tokio::spawn(std::future::pending::<()>());
+            RequestSocket::from_parts(handle, driver)
+        });
         Self {
-            socket: Some(RequestSocket::from_parts(handle, driver)),
+            socket,
+            reconnect_handles: queue,
             #[cfg(debug_assertions)]
             counters: RequestCounters::default(),
         }
+    }
+
+    /// Test-only: true after `retire()` dropped the active request socket.
+    #[cfg(test)]
+    pub(super) fn is_retired(&self) -> bool {
+        self.socket.is_none()
     }
 
     /// Close this connection and await its driver. The observer connection
@@ -226,6 +275,84 @@ impl FdbRequest {
                 Err(DataplaneError::Io(std::io::Error::other(detail)))
             }
             RequestOutcome::Unconfirmed(detail) => Err(DataplaneError::Unconfirmed(detail)),
+        }
+    }
+
+    /// Program one link mutation under [`WRITE_TIMEOUT`]. A timeout or closed
+    /// reply stream retires the socket and returns [`DataplaneError::Unconfirmed`];
+    /// a kernel NACK is returned as `Ok(Err(error))` so callers can inspect
+    /// errnos (`EEXIST`, `ENOENT`, `ENODEV`) before classifying.
+    pub(super) async fn send_link_write(
+        &mut self,
+        mode: LinkWrite,
+        message: LinkMessage,
+    ) -> Result<Result<(), rtnetlink::Error>, DataplaneError> {
+        let (inner, flags, action) = match mode {
+            LinkWrite::Add => (
+                RouteNetlinkMessage::NewLink(message),
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_CREATE | NLM_F_EXCL,
+                "link-add",
+            ),
+            LinkWrite::SetPort => (
+                RouteNetlinkMessage::NewLink(message),
+                NLM_F_REQUEST | NLM_F_ACK,
+                "link-set-port",
+            ),
+            LinkWrite::SetLink => (
+                RouteNetlinkMessage::SetLink(message),
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_EXCL | NLM_F_CREATE,
+                "link-set",
+            ),
+            LinkWrite::PropertyAdd => (
+                RouteNetlinkMessage::NewLinkProp(message),
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_EXCL | NLM_F_CREATE | NLM_F_APPEND,
+                "link-property-add",
+            ),
+            LinkWrite::Delete => (
+                RouteNetlinkMessage::DelLink(message),
+                NLM_F_REQUEST | NLM_F_ACK,
+                "link-del",
+            ),
+        };
+        let mut message = NetlinkMessage::from(inner);
+        message.header.flags = flags;
+
+        let handle = self.current()?;
+        let Ok(outcome) = timeout_at(
+            Instant::now() + WRITE_TIMEOUT,
+            netlink_request::request_route_ack(&handle, message, action, false),
+        )
+        .await
+        else {
+            self.retire().await;
+            return Err(DataplaneError::Unconfirmed(
+                "no ACK before the write deadline".to_owned(),
+            ));
+        };
+        if outcome.retires_socket() {
+            self.retire().await;
+        }
+        match outcome {
+            RequestOutcome::Confirmed => Ok(Ok(())),
+            RequestOutcome::Rejected(error) => Ok(Err(error)),
+            RequestOutcome::Build(detail) | RequestOutcome::NotSent(detail) => {
+                Err(DataplaneError::Io(std::io::Error::other(detail)))
+            }
+            RequestOutcome::Unconfirmed(detail) => Err(DataplaneError::Unconfirmed(detail)),
+        }
+    }
+
+    /// Program one link mutation under [`WRITE_TIMEOUT`], classifying any
+    /// kernel NACK through `rejected`.
+    pub(super) async fn write_link_with(
+        &mut self,
+        mode: LinkWrite,
+        message: LinkMessage,
+        rejected: impl FnOnce(&rtnetlink::Error) -> DataplaneError,
+    ) -> Result<(), DataplaneError> {
+        match self.send_link_write(mode, message).await? {
+            Ok(()) => Ok(()),
+            Err(error) => Err(rejected(&error)),
         }
     }
 
@@ -704,5 +831,132 @@ mod tests {
             ),
             "retired request socket did not reconnect: {result:?}"
         );
+    }
+
+    fn ack_capture(
+        forward_ack: bool,
+    ) -> (
+        Handle,
+        std::sync::Arc<std::sync::Mutex<Vec<super::super::scripted_socket::Message>>>,
+    ) {
+        let sent = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = std::sync::Arc::clone(&sent);
+        let answer = move |msg: &super::super::scripted_socket::Message| {
+            log.lock().unwrap().push(msg.clone());
+            vec![(
+                NetlinkPayload::Error(netlink_packet_core::ErrorMessage::default()),
+                0,
+            )]
+        };
+        let handle = if forward_ack {
+            super::super::scripted_socket::handle(answer)
+        } else {
+            super::super::scripted_socket::handle_rtnetlink(answer)
+        };
+        (handle, sent)
+    }
+
+    async fn check_mode<F, Fut>(label: &str, mode: LinkWrite, msg: LinkMessage, rtnetlink_call: F)
+    where
+        F: FnOnce(Handle) -> Fut,
+        Fut: std::future::Future<Output = Result<(), rtnetlink::Error>>,
+    {
+        let (rt_handle, rt_sent) = ack_capture(false);
+        rtnetlink_call(rt_handle).await.unwrap();
+        let (req_handle, req_sent) = ack_capture(true);
+        let mut req = FdbRequest::from_handle(req_handle);
+        req.send_link_write(mode, msg).await.unwrap().unwrap();
+        let expected = &rt_sent.lock().unwrap()[0];
+        let actual = &req_sent.lock().unwrap()[0];
+        assert_eq!(
+            actual.header.message_type, expected.header.message_type,
+            "{label}"
+        );
+        assert_eq!(actual.header.flags, expected.header.flags, "{label}");
+        assert_eq!(actual.payload, expected.payload, "{label}");
+    }
+
+    #[tokio::test]
+    async fn link_write_messages_match_rtnetlink_wire_shape() {
+        use netlink_packet_route::link::{BridgeVlanInfoFlags, LinkAttribute, LinkMessage, Prop};
+        use rtnetlink::{LinkBridge, LinkBridgePort, LinkBridgeVlan, LinkUnspec};
+
+        let add_msg = LinkBridge::new("br-wire").vlan_filtering(true).build();
+        check_mode(
+            "Add",
+            LinkWrite::Add,
+            add_msg.clone(),
+            move |h| async move { h.link().add(add_msg).execute().await },
+        )
+        .await;
+
+        let port_msg = LinkBridgePort::new(7).vlan_tunnel(true).build();
+        check_mode(
+            "SetPort/set_port",
+            LinkWrite::SetPort,
+            port_msg.clone(),
+            move |h| async move { h.link().set_port(port_msg).execute().await },
+        )
+        .await;
+
+        let up_msg = LinkUnspec::new_with_index(7).up().build();
+        check_mode(
+            "SetPort/change",
+            LinkWrite::SetPort,
+            up_msg.clone(),
+            move |h| async move { h.link().change(up_msg).execute().await },
+        )
+        .await;
+
+        let vlan_msg = LinkBridgeVlan::new(7)
+            .vlan(100, BridgeVlanInfoFlags::empty())
+            .build();
+        check_mode(
+            "SetLink",
+            LinkWrite::SetLink,
+            vlan_msg.clone(),
+            move |h| async move { h.link().set(vlan_msg).execute().await },
+        )
+        .await;
+
+        let stamp = "rustbgpd:bridge:leaf-1:br-wire";
+        let mut prop_msg = LinkMessage::default();
+        prop_msg.header.index = 7;
+        prop_msg
+            .attributes
+            .push(LinkAttribute::PropList(vec![Prop::AltIfName(
+                stamp.to_string(),
+            )]));
+        check_mode(
+            "PropertyAdd",
+            LinkWrite::PropertyAdd,
+            prop_msg,
+            move |h| async move {
+                h.link()
+                    .property_add(7)
+                    .alt_ifname(&[stamp])
+                    .execute()
+                    .await
+            },
+        )
+        .await;
+
+        let mut del_msg = LinkMessage::default();
+        del_msg.header.index = 7;
+        check_mode("Delete/del", LinkWrite::Delete, del_msg, |h| async move {
+            h.link().del(7).execute().await
+        })
+        .await;
+
+        let del_vlan_msg = LinkBridgeVlan::new(7)
+            .vlan(100, BridgeVlanInfoFlags::empty())
+            .build();
+        check_mode(
+            "Delete/del_with_message",
+            LinkWrite::Delete,
+            del_vlan_msg.clone(),
+            move |h| async move { h.link().del_with_message(del_vlan_msg).execute().await },
+        )
+        .await;
     }
 }

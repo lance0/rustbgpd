@@ -845,6 +845,9 @@ log_format = "json"
 max_prefixes_l3vpn_ipv4_unicast = 500
 max_prefixes_l2vpn_evpn = 300
 max_prefixes_rtc = 40
+max_prefixes_linkstate = 120
+max_prefixes_linkstate_vpn = 130
+max_prefix_action = "block"
 
 [[neighbors]]
 address = "10.0.0.2"
@@ -856,6 +859,7 @@ max_prefixes_ipv4_labeled_unicast = 70
 max_prefixes_ipv6_labeled_unicast = 80
 max_prefixes_ipv4_flowspec = 90
 max_prefixes_ipv6_flowspec = 100
+max_prefixes_linkstate_vpn = 110
 "#;
     let config = parse(toml_str).unwrap();
     let peers = config.to_peer_configs().unwrap();
@@ -869,6 +873,8 @@ max_prefixes_ipv6_flowspec = 100
         (PrefixLimitFamily::Ipv4Flowspec, Some(90)),
         (PrefixLimitFamily::Ipv6Flowspec, Some(100)),
         (PrefixLimitFamily::Rtc, Some(40)),
+        (PrefixLimitFamily::LinkState, Some(120)),
+        (PrefixLimitFamily::LinkStateVpn, Some(110)),
     ];
     for (family, bound) in expected {
         assert_eq!(limits.get(family), bound, "{family:?}");
@@ -892,9 +898,11 @@ fn family_max_prefix_edit_is_hot_applicable() {
     hot.max_prefixes_ipv4_flowspec = Some(6);
     hot.max_prefixes_ipv6_flowspec = Some(7);
     hot.max_prefixes_rtc = Some(8);
+    hot.max_prefixes_linkstate = Some(9);
+    hot.max_prefixes_linkstate_vpn = Some(10);
     assert!(super::neighbor_change_hot_applicable(&old, &hot));
     let changes = super::describe_neighbor_changes(&old, &hot);
-    assert_eq!(changes.len(), 8);
+    assert_eq!(changes.len(), 10);
     assert!(
         changes
             .iter()

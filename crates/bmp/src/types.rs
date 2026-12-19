@@ -217,8 +217,12 @@ pub enum BmpEvent {
         /// RFC 9972 type 19: exact pre-policy Adj-RIB-In routes per
         /// negotiated IPv4/IPv6 unicast family. `None` omits the statistic.
         rfc9972_adj_rib_in_pre: Option<Vec<(u16, u8, u64)>>,
-        /// RFC 9972 post-policy Adj-RIB-In counts for negotiated IPv4/IPv6
-        /// unicast families. `None` omits types 20, 21, and 23, including
+        /// RFC 9972 type 20: exact all-family post-policy Adj-RIB-In route
+        /// total. `None` omits type 20 when any negotiated family is outside
+        /// IPv4/IPv6 unicast or effective unicast Add-Path receive is active.
+        rfc9972_adj_rib_in_post_total: Option<u64>,
+        /// RFC 9972 types 21/23: post-policy Adj-RIB-In counts for negotiated
+        /// IPv4/IPv6 unicast families. `None` omits types 21 and 23, including
         /// when effective Add-Path receive makes unique-prefix gauges inexact.
         rfc9972_adj_rib_in_post: Option<Vec<(u16, u8, u64)>>,
         /// RFC 9972 type 22: current pre-policy Adj-RIB-In routes rejected by

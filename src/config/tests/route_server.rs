@@ -703,6 +703,43 @@ interpret_rfc1997 = true
 }
 
 #[test]
+fn accept_origin_validation_state_defaults_false_and_inherits_from_group() {
+    let toml_str = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = "0.0.0.0:9179"
+log_format = "json"
+
+[peer_groups.edge]
+accept_origin_validation_state = true
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+
+[[neighbors]]
+address = "10.0.0.3"
+remote_asn = 65003
+peer_group = "edge"
+
+[[neighbors]]
+address = "10.0.0.4"
+remote_asn = 65004
+peer_group = "edge"
+accept_origin_validation_state = false
+"#;
+    let config = parse(toml_str).unwrap();
+    let peers = config.to_peer_configs().unwrap();
+    assert!(!peers[0].0.accept_origin_validation_state);
+    assert!(peers[1].0.accept_origin_validation_state);
+    assert!(!peers[2].0.accept_origin_validation_state);
+}
+
+#[test]
 fn per_client_best_from_group_without_route_server_client_rejected() {
     let toml_str = r#"
 [global]

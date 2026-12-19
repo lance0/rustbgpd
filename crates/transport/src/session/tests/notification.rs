@@ -103,7 +103,9 @@ fn session_log_metadata(metadata: &tracing::Metadata<'_>) -> bool {
         || (*metadata.level() == tracing::Level::WARN
             && matches!(
                 metadata.target(),
-                "rustbgpd_transport::session::inbound" | "rustbgpd_transport::session::io"
+                "rustbgpd_transport::session"
+                    | "rustbgpd_transport::session::inbound"
+                    | "rustbgpd_transport::session::io"
             ))
         || (*metadata.level() == tracing::Level::WARN
             && ["peer", "family", "route_type", "discarded"]
@@ -2898,6 +2900,19 @@ fn assert_peer_warning_stream(case: PeerWarningCase) {
                 && (*count - 16.0).abs() < f64::EPSILON
         }));
     }
+    if matches!(case, PeerWarningCase::NextHopOwnership) {
+        let samples = counter_samples(
+            &fixture.session.metrics,
+            "bgp_next_hop_ownership_blocked_total",
+        );
+        assert!(
+            samples.iter().any(|(labels, count)| {
+                labels.get("reason").map(String::as_str) == Some("foreign_next_hop")
+                    && (*count - 16.0).abs() < f64::EPSILON
+            }),
+            "the counter must count every rejected route while WARNs are gated: {samples:?}"
+        );
+    }
     for tcp_failure in [false, true] {
         fixture.reconnect(tcp_failure);
         assert_eq!(peer_warning_count(&fixture.receive(&update), case), 1);
@@ -2924,6 +2939,45 @@ fn strict_next_hop_warnings_are_bounded_per_connection() {
 #[test]
 fn policy_otc_warnings_are_bounded_per_connection() {
     assert_peer_warning_stream(PeerWarningCase::OtcPolicy);
+}
+
+#[test]
+fn next_hop_ownership_counter_counts_each_rejected_prefix_in_one_update() {
+    let mut fixture = PeerWarningFixture::new();
+    let attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002])],
+        }),
+    ];
+    let mut reach =
+        empty_nonunicast_reach(Afi::Ipv6, Safi::Unicast, "2001:db8::9".parse().unwrap());
+    for index in 1..=3 {
+        reach.announced.push(NlriEntry {
+            path_id: 0,
+            prefix: Prefix::V6(Ipv6Prefix::new(
+                format!("2001:db8:{index}::").parse().unwrap(),
+                64,
+            )),
+        });
+    }
+    let update = nonunicast_update(attrs, reach, None, false);
+    let events = fixture.receive(&update);
+    assert_eq!(
+        peer_warning_count(&events, PeerWarningCase::NextHopOwnership),
+        1
+    );
+    let samples = counter_samples(
+        &fixture.session.metrics,
+        "bgp_next_hop_ownership_blocked_total",
+    );
+    assert!(
+        samples.iter().any(|(labels, count)| {
+            labels.get("reason").map(String::as_str) == Some("foreign_next_hop")
+                && (*count - 3.0).abs() < f64::EPSILON
+        }),
+        "one UPDATE with three rejected prefixes must count three routes: {samples:?}"
+    );
 }
 
 #[test]

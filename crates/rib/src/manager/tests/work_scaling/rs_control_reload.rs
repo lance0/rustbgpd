@@ -550,10 +550,20 @@ fn rs_control_reload_pages_the_rule_verdicts() {
             })
             .copied()
             .unwrap();
-        assert!(
-            work * 10 <= bar * 12,
-            "distinct sets: longest {phase} turn {work} against {bar} untagged"
-        );
+        if *phase == "probe" {
+            // Folding the maximum into each probe slice leaves the longest probe
+            // turn O(1) rather than O(ROWS); distinct adds only the O(1) cache
+            // entry retirement for its variant payload.
+            assert!(
+                bar <= 64 && work <= bar + 8,
+                "distinct sets: longest {phase} turn {work} against {bar} untagged"
+            );
+        } else {
+            assert!(
+                work * 10 <= bar * 12,
+                "distinct sets: longest {phase} turn {work} against {bar} untagged"
+            );
+        }
     }
     assert!(
         distinct.total.get("rs_rule_verdicts").copied().unwrap_or(0) >= ROWS,

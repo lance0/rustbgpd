@@ -140,6 +140,75 @@ pub(crate) fn rpki_cache_end_of_data_readiness(
     Some(readiness)
 }
 
+/// Parse the exact per-cache routed RPKI record-limit refusal counter family.
+/// Any malformed exact-name row invalidates the snapshot; similarly-prefixed
+/// metric families are unrelated and ignored.
+pub(crate) fn rpki_rtr_record_limit_refusals(
+    prometheus_text: &str,
+) -> Option<BTreeMap<SocketAddr, BTreeMap<&'static str, u64>>> {
+    const NAME: &str = "bgp_rpki_rtr_record_limit_refusals_total";
+    let mut refusals: BTreeMap<SocketAddr, BTreeMap<&'static str, u64>> = BTreeMap::new();
+
+    for line in prometheus_text.lines().map(str::trim) {
+        let Some(rest) = line.strip_prefix(NAME) else {
+            continue;
+        };
+        if !rest.starts_with('{') {
+            if rest.is_empty() || rest.as_bytes().first().is_some_and(u8::is_ascii_whitespace) {
+                return None;
+            }
+            continue;
+        }
+        let (labels_text, value_text) = rest.strip_prefix('{')?.split_once('}')?;
+        if !value_text
+            .as_bytes()
+            .first()
+            .is_some_and(u8::is_ascii_whitespace)
+        {
+            return None;
+        }
+        let mut cache = None;
+        let mut limit = None;
+        for field in labels_text.split(',') {
+            let (key, value) = field.split_once('=')?;
+            let value = value.strip_prefix('"')?.strip_suffix('"')?;
+            match key {
+                "cache" => {
+                    if cache.replace(value.parse::<SocketAddr>().ok()?).is_some() {
+                        return None;
+                    }
+                }
+                "limit" => {
+                    let scope = match value {
+                        "per_cache" => "per_cache",
+                        "total" => "total",
+                        _ => return None,
+                    };
+                    if limit.replace(scope).is_some() {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let (cache, limit) = (cache?, limit?);
+        let mut fields = value_text.split_ascii_whitespace();
+        let value = fields.next()?.parse::<u64>().ok()?;
+        if fields.next().is_some() {
+            return None;
+        }
+        if refusals
+            .entry(cache)
+            .or_default()
+            .insert(limit, value)
+            .is_some()
+        {
+            return None;
+        }
+    }
+    Some(refusals)
+}
+
 fn json_health(resp: &crate::proto::HealthResponse) -> JsonHealth {
     JsonHealth {
         healthy: resp.healthy,
@@ -371,6 +440,43 @@ unrelated_metric 7
             "bgp_rpki_vrps{afi=\"ipv4\"} 18446744073709551615\nbgp_rpki_vrps{afi=\"ipv6\"} 1",
         ] {
             assert_eq!(rpki_vrp_count_sum(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn rpki_record_limit_refusals_require_exact_labels_and_values() {
+        let parsed = rpki_rtr_record_limit_refusals(
+            "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"per_cache\"} 2\n\
+             bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"total\"} 0\n\
+             bgp_rpki_rtr_record_limit_refusals_total{cache=\"[2001:db8::1]:8282\",limit=\"total\"} 3\n\
+             bgp_rpki_rtr_record_limit_refusals_total_extra{cache=\"192.0.2.1:8282\",limit=\"total\"} 9",
+        )
+        .unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(
+            parsed[&"192.0.2.1:8282".parse().unwrap()].get("per_cache"),
+            Some(&2)
+        );
+        assert_eq!(
+            parsed[&"192.0.2.1:8282".parse().unwrap()].get("total"),
+            Some(&0)
+        );
+        assert_eq!(
+            parsed[&"[2001:db8::1]:8282".parse().unwrap()].get("total"),
+            Some(&3)
+        );
+        for invalid in [
+            "bgp_rpki_rtr_record_limit_refusals_total 1",
+            "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\"} 1",
+            "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"other\"} 1",
+            "bgp_rpki_rtr_record_limit_refusals_total{cache=\"not-an-address\",limit=\"total\"} 1",
+            "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"total\",extra=\"x\"} 1",
+            "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"total\"} -1",
+            "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"total\"} 1 extra",
+            "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"total\"} 1\n\
+             bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.1:8282\",limit=\"total\"} 2",
+        ] {
+            assert_eq!(rpki_rtr_record_limit_refusals(invalid), None, "{invalid}");
         }
     }
 

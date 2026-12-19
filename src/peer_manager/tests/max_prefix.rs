@@ -1380,7 +1380,7 @@ async fn a_rolled_back_transaction_keeps_a_dynamic_neighbors_restart_countdown()
         .send(InternalCommand::RestoreTransactionConfig { rollback, reply })
         .await
         .unwrap();
-    restored.await.unwrap();
+    restored.await.unwrap().unwrap();
 
     assert!(
         remaining().await.is_some(),
@@ -1579,7 +1579,7 @@ async fn a_dynamic_countdown_ending_while_staged_waits_for_the_transaction() {
                 .send(InternalCommand::RestoreTransactionConfig { rollback, reply })
                 .await
                 .unwrap();
-            restored.await.unwrap();
+            restored.await.unwrap().unwrap();
             pass(0).await;
         }
         assert_eq!(

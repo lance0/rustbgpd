@@ -679,6 +679,39 @@ fn write_coverage_text(
                 format!("evaluated {}x, matched {}x", term.evaluated, term.matched)
             };
             writeln!(out, "    term {:width$}  {facts}", term.name)?;
+            if !term.branches.is_empty() {
+                let branch_width = term
+                    .branches
+                    .iter()
+                    .map(|b| b.name.len())
+                    .max()
+                    .unwrap_or(0);
+                for branch in &term.branches {
+                    let branch_facts = if branch.evaluated == 0 {
+                        if term.evaluated == 0 {
+                            "never evaluated               <- earlier terms always decide"
+                                .to_string()
+                        } else {
+                            "never evaluated               <- not reached".to_string()
+                        }
+                    } else if branch.matched == 0 {
+                        format!(
+                            "evaluated {}x, never matched   <- no test route hits this",
+                            branch.evaluated
+                        )
+                    } else {
+                        format!(
+                            "evaluated {}x, matched {}x",
+                            branch.evaluated, branch.matched
+                        )
+                    };
+                    writeln!(
+                        out,
+                        "      branch {:branch_width$}  {branch_facts}",
+                        branch.name
+                    )?;
+                }
+            }
         }
     }
     for lint in &cov.lints {
@@ -710,10 +743,18 @@ fn print_check_json(
         message: &'a str,
     }
     #[derive(Serialize)]
+    struct JsonCoverageBranch<'a> {
+        name: &'a str,
+        evaluated: u64,
+        matched: u64,
+    }
+    #[derive(Serialize)]
     struct JsonCoverageTerm<'a> {
         name: &'a str,
         evaluated: u64,
         matched: u64,
+        #[serde(skip_serializing_if = "Vec::is_empty")]
+        branches: Vec<JsonCoverageBranch<'a>>,
     }
     #[derive(Serialize)]
     struct JsonCoveragePolicy<'a> {
@@ -775,6 +816,15 @@ fn print_check_json(
                         name: &term.name,
                         evaluated: term.evaluated,
                         matched: term.matched,
+                        branches: term
+                            .branches
+                            .iter()
+                            .map(|branch| JsonCoverageBranch {
+                                name: &branch.name,
+                                evaluated: branch.evaluated,
+                                matched: branch.matched,
+                            })
+                            .collect(),
                     })
                     .collect(),
             })

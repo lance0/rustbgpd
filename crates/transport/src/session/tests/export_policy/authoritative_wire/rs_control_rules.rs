@@ -65,7 +65,11 @@ fn rules_policy(tag: u32) -> PolicyChain {
     }])
 }
 
-async fn register(primary: &mpsc::Sender<RibUpdate>, index: usize) -> Member {
+async fn register(
+    primary: &mpsc::Sender<RibUpdate>,
+    index: usize,
+    per_client_best: bool,
+) -> Member {
     let (mut session, socket) = shared_group_member(RS).await;
     session.rib_tx = primary.clone();
     session.peer_ip = ADDRESSES[index].into();
@@ -103,7 +107,7 @@ async fn register(primary: &mpsc::Sender<RibUpdate>, index: usize) -> Member {
             is_ebgp: true,
             route_reflector_client: false,
             orr_vantage: None,
-            per_client_best: false,
+            per_client_best,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
             add_path_send_max: 0,
@@ -274,7 +278,7 @@ enum Reload {
     Batch,
 }
 
-async fn rules_wire(reload: Reload) -> Vec<Vec<Delta>> {
+async fn rules_wire(reload: Reload, per_client_best: bool) -> Vec<Vec<Delta>> {
     let (primary, rx) = mpsc::channel(64);
     let (query, queries) = mpsc::channel(8);
     let actor = tokio::spawn(
@@ -283,7 +287,7 @@ async fn rules_wire(reload: Reload) -> Vec<Vec<Delta>> {
     let peers = ADDRESSES.map(PeerId::from_ipv4);
     let mut members = Vec::new();
     for index in 0..ADDRESSES.len() {
-        members.push(register(&primary, index).await);
+        members.push(register(&primary, index, per_client_best).await);
     }
     let source = group(&primary, peers[0]).await.unwrap();
     for peer in peers {
@@ -338,20 +342,7 @@ async fn rules_wire(reload: Reload) -> Vec<Vec<Delta>> {
             "no member handed back"
         );
     } else {
-        drop(replacements);
-        for peer in peers {
-            let (reply, result) = oneshot::channel();
-            primary
-                .send(RibUpdate::ReplacePeerExportPolicy {
-                    expected_registration: None,
-                    peer,
-                    export_policy: Some(rules_policy(NEW)),
-                    reply,
-                })
-                .await
-                .unwrap();
-            assert_eq!(result.await.unwrap(), Ok(()));
-        }
+        replace_individually(&primary, replacements).await;
     }
     phases.push(capture(&mut members, NEW).await);
     drop((members, primary, query));
@@ -359,16 +350,135 @@ async fn rules_wire(reload: Reload) -> Vec<Vec<Delta>> {
     phases
 }
 
+async fn replace_individually(
+    primary: &mpsc::Sender<RibUpdate>,
+    replacements: Vec<PeerExportPolicyReplacement>,
+) {
+    for replacement in replacements {
+        let (reply, result) = oneshot::channel();
+        primary
+            .send(RibUpdate::ReplacePeerExportPolicy {
+                expected_registration: None,
+                peer: replacement.peer,
+                export_policy: replacement.export_policy,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.await.unwrap(), Ok(()));
+    }
+}
+
+// Member 0 supplies the winner but must receive the non-self lane.
+// Member 1 needs the same alternate because the winner suppresses it.
+// Member 2 should receive the winner with the control tag stripped.
+async fn ranked_wire(batch: bool) -> Vec<Delta> {
+    let (primary, rx) = mpsc::channel(64);
+    let (query, queries) = mpsc::channel(8);
+    let actor = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, queries, None, None, BgpMetrics::new()).run(),
+    );
+    let peers = [0, 1, 2].map(|i| PeerId::from_ipv4(ADDRESSES[i]));
+    let mut members = Vec::new();
+    for i in 0..peers.len() {
+        members.push(register(&primary, i, true).await);
+    }
+    register_test_source(&primary, PeerId::from_ipv4(SOURCE), 0).await;
+    let prefix = v4_prefix(FROM_MEMBER);
+    let mut winner = make_sourced_route(ADDRESSES[0], prefix, ASNS[0]);
+    AttrSet::edit(&mut winner.attributes, |attrs| {
+        attrs.push(PathAttribute::LocalPref(200));
+        attrs.push(PathAttribute::Communities(vec![ASNS[1]]));
+    });
+    let alternate = make_sourced_route(SOURCE, prefix, 65_009);
+    for (route, session_id) in [(winner, 1), (alternate, 0)] {
+        primary
+            .send(RibUpdate::RoutesReceived {
+                peer: route.peer,
+                session_id,
+                announced: vec![route],
+                withdrawn: vec![],
+                flowspec_announced: vec![],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            })
+            .await
+            .unwrap();
+    }
+    let source = group(&primary, peers[0]).await.unwrap();
+    for (member, peer) in members.iter_mut().zip(peers) {
+        assert_eq!(group(&primary, peer).await.unwrap(), source);
+        let before = member.read_delta().await;
+        assert!(before.announce[&prefix].contains(&PathAttribute::Communities(vec![OLD])));
+    }
+    let replacement = |peer| PeerExportPolicyReplacement {
+        original_registration: None,
+        peer,
+        export_policy: Some(rules_policy(NEW)),
+    };
+    let replacements = peers.map(replacement).into();
+    if batch {
+        let (reply, result) = oneshot::channel();
+        primary
+            .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.await.unwrap().unwrap(), [peers[1]]);
+        assert_eq!(group(&primary, peers[1]).await.unwrap(), source);
+        assert_eq!(members[1].read_delta().await, Delta::default());
+        let (reply, result) = oneshot::channel();
+        primary
+            .send(RibUpdate::ApplyPacedExportPolicies {
+                replacements: vec![replacement(peers[1])],
+                cost: None,
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.await.unwrap().unwrap().applied, 1);
+    } else {
+        replace_individually(&primary, replacements).await;
+    }
+    let mut deltas = Vec::new();
+    for (member, origin) in members.iter_mut().zip([65_009, 65_009, ASNS[0]]) {
+        let delta = member.read_delta().await;
+        assert!(delta.withdraw.is_empty());
+        assert_eq!(delta.announce.len(), 1);
+        let attrs = &delta.announce[&prefix];
+        assert!(attrs.contains(&PathAttribute::Communities(vec![NEW])));
+        assert!(attrs.contains(&PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![origin])],
+        })));
+        deltas.push(delta);
+    }
+    drop((members, primary, query));
+    actor.await.unwrap();
+    deltas
+}
+
+#[tokio::test]
+async fn ranked_batch_and_paced_target_match_individual_tcp_updates() {
+    let individual = Box::pin(ranked_wire(false)).await;
+    assert_eq!(Box::pin(ranked_wire(true)).await, individual);
+}
+
 #[tokio::test]
 async fn rs_control_rules_reload_matches_authoritative_receiver_wire() {
-    let authoritative = Box::pin(rules_wire(Reload::PerMember)).await;
-    let clean = Box::pin(rules_wire(Reload::Clean)).await;
+    let authoritative = Box::pin(rules_wire(Reload::PerMember, false)).await;
+    let clean = Box::pin(rules_wire(Reload::Clean, false)).await;
     assert_eq!(clean, authoritative, "every member's UPDATEs");
 }
 
 #[tokio::test]
 async fn rs_control_rules_batch_matches_authoritative_receiver_wire() {
-    let authoritative = Box::pin(rules_wire(Reload::PerMember)).await;
-    let batch = Box::pin(rules_wire(Reload::Batch)).await;
-    assert_eq!(batch, authoritative, "every member's UPDATEs");
+    for pcb in [false, true] {
+        let authoritative = Box::pin(rules_wire(Reload::PerMember, pcb)).await;
+        let batch = Box::pin(rules_wire(Reload::Batch, pcb)).await;
+        assert_eq!(batch, authoritative, "every member's UPDATEs, pcb={pcb}");
+    }
 }

@@ -107,7 +107,7 @@ fn query_keys(
 ) -> Result<RouteExportPage, RouteExportPageError> {
     let (reply, mut rx) = oneshot::channel();
     manager.handle_update(RibUpdate::QueryLocalRouteExport {
-        keys: keys.to_vec(),
+        keys: keys.iter().copied().map(Some).collect(),
         managed: named,
         resume,
         page_size,

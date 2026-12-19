@@ -1001,6 +1001,9 @@ message EffectiveNeighborPosture {
   NextHopOwnershipMode next_hop_ownership = 1;
   // Effective RFC 1997 NO_EXPORT / NO_EXPORT_SUBCONFED egress interpretation.
   bool interpret_rfc1997 = 2;
+  // Effective RFC 8097 origin-validation-state acceptance on ordinary eBGP.
+  // Absent on daemons that predate the setting.
+  optional bool accept_origin_validation_state = 5;
   // Effective RFC 7947 / RFC 8195 route-server control-community handling.
   bool rs_control_communities = 3;
   // Effective RFC 9107 vantage inherited by an ORR client.
@@ -1065,7 +1068,8 @@ message InboundPrefixLimitState {
   // "aggregate" for the neighbor-wide max_prefixes, or the bound's canonical
   // family label: "ipv4_unicast", "ipv6_unicast", "l3vpn_ipv4_unicast",
   // "l3vpn_ipv6_unicast", "ipv4_labeled_unicast", "ipv6_labeled_unicast",
-  // "l2vpn_evpn", "ipv4_flowspec", "ipv6_flowspec" or "rtc".
+  // "l2vpn_evpn", "ipv4_flowspec", "ipv6_flowspec", "rtc", "linkstate"
+  // or "linkstate_vpn".
   string family = 7;
   // "accepted" (counted after import policy) or "received" (counted before
   // it, the max_prefixes_received_* bounds); only the unicast families have a
@@ -4043,13 +4047,18 @@ service InjectionService {
   rpc ListPathExportDispositions(ListPathExportDispositionsRequest) returns (ListPathExportDispositionsResponse);
   // ListPathExportDispositions over a list of local route keys in one paged
   // walk, such as every key ListLeasedKeys lists for an owner. A walk names
-  // 1 to 1000 keys; an empty key list, more than 1000 keys or a key named
-  // twice returns INVALID_ARGUMENT. The 1000 bounds the keys per walk, not
-  // what one response holds: a response holds at most page_size entries,
-  // each peer row is one entry, and a key listed with no rows is one, so one
-  // key's rows can span several pages. A key whose rows continue on the
-  // next page is listed there again with the remaining peers. Keys are
-  // listed in request order, each with its peers as
+  // 1 to 1000 keys; an empty key list, more than 1000 keys or a parsed key
+  // named twice returns INVALID_ARGUMENT. A key that ListPathExportDispositions
+  // would refuse as malformed does not fail the call: it keeps its place in
+  // the walk as one entry with found false, no rows and error set. Two
+  // parsed keys are the same when ListPathExportDispositions would name the
+  // same route; a key named twice is INVALID_ARGUMENT, but malformed keys
+  // are never duplicates, even of each other. The 1000 bounds the keys per
+  // walk, not what one response holds: a response holds at most page_size
+  // entries, each peer row is one entry, and a key listed with no rows is
+  // one, so one key's rows can span several pages. A key whose rows
+  // continue on the next page is listed there again with the remaining
+  // peers. Keys are listed in request order, each with its peers as
   // ListPathExportDispositions lists them. A key with no local route on the
   // page that lists it is listed with found false and no rows; the call
   // itself does not return NOT_FOUND. A resumed page returns ABORTED on the
@@ -4073,18 +4082,19 @@ service InjectionService {
   // is outside v1.
   rpc ListFlowSpecExportDispositions(ListFlowSpecExportDispositionsRequest) returns (ListPathExportDispositionsResponse);
   // ListFlowSpecExportDispositions over a list of local FlowSpec rule keys
-  // in one paged walk, with the key bound, duplicate check, page entries,
-  // key order, found flag and ABORTED and INVALID_ARGUMENT contract of
-  // BatchListPathExportDispositions, except for malformed keys. Keys may mix
-  // global and VPN families and RDs. A key that ListFlowSpecExportDispositions
-  // would refuse as malformed does not fail the call: it keeps its place in
-  // the walk as one entry with found false, no rows and error set. A key
-  // with no local rule is listed with found false and no error. Two parsed
-  // keys are the same when ListFlowSpecExportDispositions would name the same
-  // rule; a key named twice is INVALID_ARGUMENT, but malformed keys are never
-  // duplicates, even of each other. An empty key list, more than 1000 keys,
-  // a duplicate key or a foreign page token is INVALID_ARGUMENT. Each page
-  // reads all its keys in one RIB turn. This diagnostic RPC is outside v1.
+  // in one paged walk, with the key bound, duplicate check, malformed-key
+  // per-entry error, page entries, key order, found flag and ABORTED and
+  // INVALID_ARGUMENT contract of BatchListPathExportDispositions. Keys may
+  // mix global and VPN families and RDs. A key that
+  // ListFlowSpecExportDispositions would refuse as malformed does not fail
+  // the call: it keeps its place in the walk as one entry with found false,
+  // no rows and error set. A key with no local rule is listed with found
+  // false and no error. Two parsed keys are the same when
+  // ListFlowSpecExportDispositions would name the same rule; a key named
+  // twice is INVALID_ARGUMENT, but malformed keys are never duplicates, even
+  // of each other. An empty key list, more than 1000 keys, a duplicate key
+  // or a foreign page token is INVALID_ARGUMENT. Each page reads all its
+  // keys in one RIB turn. This diagnostic RPC is outside v1.
   rpc BatchListFlowSpecExportDispositions(BatchListFlowSpecExportDispositionsRequest) returns (BatchListFlowSpecExportDispositionsResponse);
   // Inject or replace a locally originated FlowSpec rule. The rule is an upsert
   // keyed on (afi_safi, components): repeating an identical request is
@@ -4463,7 +4473,8 @@ message ListPathExportDispositionsResponse {
 
 message BatchListPathExportDispositionsRequest {
   // The local routes' AddPath keys, in walk order: 1 to 1000 keys per walk,
-  // none named twice.
+  // no parsed key named twice. A malformed key keeps its place and is
+  // reported per key.
   repeated LeasedPathKey keys = 1;
   // Entries per page: 0 selects 100, and larger values are capped at 1000.
   // A peer row is one entry, and so is a key listed with no rows, so a page
@@ -4496,11 +4507,24 @@ message PathExportDispositions {
   // Whether a local route had this key when this page read it. false lists
   // no peers. A resumed walk also had no route for the key on its first
   // page, but a route added and removed again between pages is not
-  // detected.
+  // detected. false for a key with error set.
   bool found = 2;
   // One row per peer, as ListPathExportDispositions lists them; the key's
-  // remaining peers continue on the next page when it ends mid-key.
+  // remaining peers continue on the next page when it ends mid-key. Empty
+  // for a key with error set.
   repeated PathExportDispositionEntry peers = 3;
+  // Set when the key is malformed; such a key lists no rows.
+  PathKeyError error = 4;
+}
+
+// Why one requested route key could not be read.
+message PathKeyError {
+  // Bounded code: invalid_key, a key ListPathExportDispositions would refuse
+  // (prefix address or prefix_length). New codes may be added.
+  string code = 1;
+  // Human-readable detail that starts with the key's index, as keys[i]:
+  // followed by the reason; not a stable string.
+  string message = 2;
 }
 
 message BatchListPathExportDispositionsResponse {

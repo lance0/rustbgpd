@@ -93,7 +93,7 @@ fn snapshot(manager: &mut RibManager, scope: RouteQueryScope) -> Vec<Route> {
 fn exports(manager: &mut RibManager, prefix: Prefix) -> Vec<PeerRouteExport> {
     let (reply, mut response) = oneshot::channel();
     manager.handle_update(RibUpdate::QueryLocalRouteExport {
-        keys: vec![(prefix, 17)],
+        keys: vec![Some((prefix, 17))],
         managed: None,
         resume: None,
         page_size: 16,

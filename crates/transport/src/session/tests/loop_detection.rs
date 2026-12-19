@@ -508,8 +508,9 @@ async fn safety_loop_bgpls_replacements_are_presence_gated_for_both_safis() {
         };
         assert!(announced.is_empty());
         assert_eq!(withdrawn, vec![key(&explicit), key(&accepted)]);
-        assert!(!session.known_bgpls.contains(&key(&novel)));
-        assert!(session.known_bgpls.contains(&key(&sibling)));
+        let keys = &session.known_bgpls[key(&sibling).family as usize];
+        assert!(!keys.contains(&key(&novel)));
+        assert!(keys.contains(&key(&sibling)));
         assert_eq!(session.known_prefix_count(), 1);
         assert_eq!(session.refresh_accounting_stale_count(family), Some(1));
 

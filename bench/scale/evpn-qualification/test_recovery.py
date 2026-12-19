@@ -53,6 +53,32 @@ def write_readiness(leg, times, **fields):
                                                  for at in times))
 
 
+def input_barrier_rows(generations=(1,), clients=3, session="same-session"):
+    return [{"peer": Q.COMMON.peer(peer), "session": session, "wall_us": generation * 100,
+             "pending_batches": 0, "window_open": False, "window_messages": 0,
+             "window_routes": 0, "pending_withdrawals": 0}
+            for generation in generations for peer in range(clients)]
+
+
+def malformed_input_barriers(rows, defect):
+    for row in rows:
+        if defect == "bool-counter":
+            row["pending_batches"] = False
+        elif defect == "negative-counter":
+            row["window_routes"] = -1
+        elif defect == "malformed-pending":
+            row.update(pending_batches=None, window_messages=4, window_open=True)
+        elif defect == "non-bool-window-open":
+            row["window_open"] = 0
+        elif defect == "empty-session":
+            row["session"] = ""
+        elif defect == "unknown-peer":
+            row["peer"] = "192.0.2.254"
+        else:
+            raise AssertionError(defect)
+    return rows
+
+
 def actor_text(maximum, buckets):
     """A scrape as the daemon renders it: unrelated stages and work units beside the two read series."""
     lines = ['# TYPE bgp_rib_actor_slice_max_microseconds gauge',
@@ -677,6 +703,44 @@ class RecoveryTests(unittest.TestCase):
         rows[2]["pending_batches"] = 1
         with self.assertRaisesRegex(Q.AcceptanceFailure, "before route work"):
             R.input_applied(rows, 3, 1)
+
+    def test_online_source_barrier_rejects_malformed_rows_before_bar(self):
+        for defect in ("bool-counter", "negative-counter", "malformed-pending",
+                       "non-bool-window-open", "empty-session", "unknown-peer"):
+            with self.subTest(defect=defect):
+                rows = malformed_input_barriers(input_barrier_rows(), defect)
+                controller = R.Controller.__new__(R.Controller)
+                controller.clients, controller.input_barriers = 3, rows
+                controller.command = Mock(return_value={"input_barrier_generation": 1})
+                controller.poll = Mock(return_value=None)
+                controller.event = Mock()
+                controller.last_event = {}
+                with self.assertRaises(ValueError) as caught:
+                    controller.source_barrier()
+                self.assertNotIsInstance(caught.exception, Q.AcceptanceFailure)
+
+    def test_analyze_rejects_malformed_input_barriers_before_bar(self):
+        defects = ("bool-counter", "negative-counter", "malformed-pending",
+                   "non-bool-window-open", "empty-session", "unknown-peer")
+        for arm in ("candidate", "private"):
+            for defect in defects:
+                with self.subTest(arm=arm, defect=defect), tempfile.TemporaryDirectory() as temporary:
+                    root = Path(temporary)
+                    report = self.analysis_fixture(root)
+                    leg = next(root.glob(f"recovery-*-{arm}"))
+                    lines = (leg / "observer.log").read_text().splitlines()
+                    barriers = [json.loads(line.removeprefix("evpn_input_barrier "))
+                                for line in lines if line.startswith("evpn_input_barrier ")]
+                    malformed_input_barriers(barriers, defect)
+                    rewritten = iter(barriers)
+                    lines = [("evpn_input_barrier " + json.dumps(next(rewritten)))
+                             if line.startswith("evpn_input_barrier ") else line for line in lines]
+                    (leg / "observer.log").write_text("\n".join(lines) + "\n")
+                    with patch.object(R, "check_wire", return_value=report):
+                        with self.assertRaises(ValueError) as caught:
+                            R.analyze(root)
+                    self.assertNotIsInstance(caught.exception, Q.AcceptanceFailure)
+                    self.assertEqual(json.loads((root / "recovery-summary.json").read_text())["status"], "INVALID")
 
     def test_window_edges_are_last_start_bounds(self):
         manifest = {"timing_window": Q.timing_window("2030-01-02T03:30:00Z", "2030-01-02T07:30:00Z")}

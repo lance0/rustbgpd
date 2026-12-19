@@ -9,6 +9,7 @@
 //! that merely stayed empty.
 
 mod candidate_rollback;
+mod dial_import;
 mod down_import_settle;
 mod established_import_claim;
 mod import_probe;
@@ -610,8 +611,17 @@ fn insert_dialing_source(
     mgr: &mut PeerManager,
     listener: &TcpListener,
 ) -> (mpsc::Sender<PeerCommand>, PeerId) {
+    insert_dialing_source_with_retry(mgr, listener, DEFAULT_CONNECT_RETRY_SECS)
+}
+
+fn insert_dialing_source_with_retry(
+    mgr: &mut PeerManager,
+    listener: &TcpListener,
+    retry: u32,
+) -> (mpsc::Sender<PeerCommand>, PeerId) {
     let peer = key(SOURCE);
     let mut transport = mgr.build_transport_config(&make_config(SOURCE, SOURCE_ASN));
+    transport.peer.connect_retry_secs = retry;
     transport.remote_addr = listener.local_addr().expect("bound listener");
     let rib_peer = PeerId::from_addr(SOURCE);
     transport.rib_peer = RibPeerSlot::assigned(rib_peer);
@@ -673,6 +683,17 @@ fn insert_dialing_source(
 /// Accept one of `listener`'s connections and finish the BGP handshake from
 /// the remote side.
 async fn dialed_handshake(listener: &TcpListener) -> TcpStream {
+    dialed_handshake_with(listener, graceful_open(SOURCE_ASN)).await
+}
+
+async fn dialed_handshake_with(listener: &TcpListener, open: OpenMessage) -> TcpStream {
+    let mut stream = accept_dialed_open(listener).await;
+    send_bgp_message(&mut stream, &Message::Open(open)).await;
+    send_bgp_message(&mut stream, &Message::Keepalive).await;
+    stream
+}
+
+async fn accept_dialed_open(listener: &TcpListener) -> TcpStream {
     let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
         .await
         .expect("the source actor dials its listener")
@@ -690,8 +711,6 @@ async fn dialed_handshake(listener: &TcpListener) -> TcpStream {
         ),
         "the dialed session opens with OPEN"
     );
-    send_bgp_message(&mut stream, &Message::Open(graceful_open(SOURCE_ASN))).await;
-    send_bgp_message(&mut stream, &Message::Keepalive).await;
     stream
 }
 

@@ -123,6 +123,40 @@ with per-rule unit tests in
 (`promtool test rules`). It assumes the scrape config above
 (`job_name: rustbgpd`).
 
+The pack ships these alert names:
+
+- **Daemon, runtime config, and readiness:** `RustbgpdDown`,
+  `RustbgpdRestarted`, `BgpRuntimeConfigSettlementSlow`,
+  `BgpRuntimeConfigSettlementHalfBudget`, `BgpSighupReloadRejected`,
+  `BgpSighupReloadKnownPartial`, `BgpSighupReloadTaskFailed`,
+  `BgpManagementServerCrashed`, `BgpReadinessRibStalled`,
+  `BgpSystemdWatchdogPingsSkipped`, `BgpFibPlanningStalled`.
+- **Sessions and peers:** `BgpSessionNotEstablished`, `BgpSessionFlapping`,
+  `BgpPeerSlow`, `BgpPeerOutboundUnregistered`, `BgpPeerAdjRibInEmpty`,
+  `BgpMaxPrefixLimitExceeded`, `BgpMaxPrefixLatched`, `BgpMaxPrefixBlocking`,
+  `BgpMaxPrefixNearLimit`, `BgpSessionCrashLatched`,
+  `BgpInboundNotificationBackoffDrops`, `BgpDynamicNeighborSlotsNearLimit`,
+  `BgpDynamicNeighborLimitRejected`, `BgpRfc8212MissingImportPolicy`,
+  `BgpRfc8212MissingExportPolicy`, `BgpOutboundPrefixBlocking`,
+  `BgpSendHoldExpired`.
+- **Update groups, policy, and selection:** `BgpUpdateGroupResidueGrowing`,
+  `BgpUpdateGroupRecoveryLimited`, `BgpOutboundResyncStalled`,
+  `BgpPolicyTransitionStalled`,
+  `BgpPolicyTransitionActorPollExceededReadinessBudget`,
+  `BgpPolicyTransitionFallback`, `BgpSelectionDeferralTimedOut`,
+  `BgpSelectionDeferralLedgerOverflow`, `BgpPolicyEvalErrors`,
+  `BgpExactExportRejected`, `BgpMalformedUpdate`.
+- **Outbound and streams:** `BgpOutboundRouteDrops`,
+  `BgpOutboundCommitRefused`, `BgpSessionEventSourceDrops`,
+  `BgpEventStreamLagged`, `BmpSourceDrops`, `BmpStreamDiverged`,
+  `BmpControlEventDrops`, `BmpLocRibSourceDrops`, `BmpCollectorDrops`.
+- **Dataplane, RPKI, MRT, and EVPN:** `BgpBlackholeDiscardInstallActivity`,
+  `BgpBlackholeDiscardAdmissionLimited`, `RpkiVrpTableEmpty`,
+  `RpkiCacheEndOfDataNotReady`, `RpkiCacheDisconnected`,
+  `RpkiCacheDataNearExpiry`, `RpkiTaskRestarted`, `RpkiCacheResyncPending`,
+  `MrtDumpStale`, `EvpnAutoLacpSegmentNotReady`, `EvpnCoreIsolationHold`,
+  `EvpnCoreIsolationFault`.
+
 `BgpPeerOutboundUnregistered` warns when an Established peer address has no
 update-group series for five continuous minutes. Values `0` and `-1` both mean
 registered. The hold is an investigation policy: queued imports can defer

@@ -618,6 +618,13 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
                 text,
             ),
             row(
+                "  Accept OV State from eBGP:",
+                posture
+                    .accept_origin_validation_state
+                    .map_or_else(|| "unknown".to_string(), |value| value.to_string()),
+                text,
+            ),
+            row(
                 "  RS Control Communities:",
                 posture.rs_control_communities.to_string(),
                 text,
@@ -632,6 +639,7 @@ fn draw_peer_detail(f: &mut Frame, app: &mut App, address: &str, theme: &Theme) 
         for label in [
             "  NEXT_HOP Ownership:",
             "  Interpret RFC 1997:",
+            "  Accept OV State from eBGP:",
             "  RS Control Communities:",
             "  ORR Vantage:",
         ] {
@@ -1597,6 +1605,7 @@ mod tests {
             effective_posture: Some(crate::proto::EffectiveNeighborPosture {
                 next_hop_ownership: crate::proto::NextHopOwnershipMode::StrictPeer as i32,
                 interpret_rfc1997: true,
+                accept_origin_validation_state: Some(false),
                 rs_control_communities: false,
                 orr_vantage: Some("pop-a".into()),
             }),
@@ -1713,6 +1722,7 @@ mod tests {
             ),
             ("NEXT_HOP Ownership:", "strict_peer"),
             ("Interpret RFC 1997:", "true"),
+            ("Accept OV State from eBGP:", "false"),
             ("RS Control Communities:", "false"),
             ("ORR Vantage:", "pop-a"),
             ("Import:", "present"),
@@ -1731,6 +1741,18 @@ mod tests {
         assert!(rendered.contains("Effective Posture:"));
         assert!(rendered.contains("RFC 8212 Policy:"));
         assert!(rendered.contains("Outbound Prefix Limits:"));
+
+        let mut missing_accept = safety_neighbor();
+        missing_accept
+            .effective_posture
+            .as_mut()
+            .unwrap()
+            .accept_origin_validation_state = None;
+        let mut older_posture = App::new();
+        older_posture.on_data(snapshot(vec![missing_accept], Freshness::Fresh));
+        older_posture.view = View::PeerDetail("192.0.2.2".into());
+        let rendered = rendered_detail(&mut older_posture, 130, 50);
+        assert_detail_row(&rendered, "Accept OV State from eBGP:", "unknown");
 
         let old_daemon = NeighborState {
             config: Some(NeighborConfig {
@@ -1769,6 +1791,7 @@ mod tests {
         for label in [
             "NEXT_HOP Ownership:",
             "Interpret RFC 1997:",
+            "Accept OV State from eBGP:",
             "RS Control Communities:",
             "ORR Vantage:",
         ] {
@@ -1851,6 +1874,7 @@ mod tests {
         for label in [
             "NEXT_HOP Ownership:",
             "Interpret RFC 1997:",
+            "Accept OV State from eBGP:",
             "RS Control Communities:",
             "ORR Vantage:",
         ] {

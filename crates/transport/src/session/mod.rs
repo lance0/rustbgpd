@@ -751,9 +751,9 @@ pub(crate) struct PeerSession {
     /// Peer-repeatable inbound warnings on this TCP connection; each class
     /// logs independently at its powers of two.
     inbound_warning_updates: [u64; inbound::InboundWarningClass::COUNT],
-    /// Accepted BGP-LS routes from this peer (RFC 9552 opaque keys). Counted
-    /// toward max-prefix enforcement for the same reason.
-    known_bgpls: HashSet<BgpLsRouteKey>,
+    /// Accepted RFC 9552 keys split by `BgpLsFamily` so each SAFI's
+    /// max-prefix usage is the size of its own set.
+    known_bgpls: [HashSet<BgpLsRouteKey>; 2],
     /// Accepted VPNv4/VPNv6 routes from this peer (RFC 4364 / RFC 4659 keys).
     /// Counted toward max-prefix enforcement for the same reason.
     known_vpn: HashSet<VpnRibRouteKey>,
@@ -796,6 +796,15 @@ pub(crate) struct PeerSession {
     teardown_cause: Option<String>,
     /// Root cause of an in-flight local Cease/8 teardown.
     pending_outbound_teardown_cause: Option<crate::handle::SessionFailureCause>,
+    #[cfg(test)]
+    tcp_ao_apply_selection_override: Option<
+        Box<
+            dyn FnOnce() -> Result<
+                    crate::socket_opts::TcpAoRnextApplied,
+                    crate::handle::PeerCommandError,
+                > + Send,
+        >,
+    >,
     /// Latest query-time TCP-AO inspection for the currently owned stream.
     tcp_ao_info: Option<crate::TcpAoInfoSnapshot>,
     /// Secret-free configured MKT identity/rollover metadata. This survives
@@ -1022,7 +1031,7 @@ pub(super) enum MaxPrefixScope {
 }
 
 impl MaxPrefixScope {
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 5 + PrefixLimitFamily::ALL.len()] = [
         Self::Aggregate,
         Self::Ipv4,
         Self::Ipv6,
@@ -1036,6 +1045,8 @@ impl MaxPrefixScope {
         Self::Family(PrefixLimitFamily::Ipv4Flowspec),
         Self::Family(PrefixLimitFamily::Ipv6Flowspec),
         Self::Family(PrefixLimitFamily::Rtc),
+        Self::Family(PrefixLimitFamily::LinkState),
+        Self::Family(PrefixLimitFamily::LinkStateVpn),
     ];
 
     /// `aggregate` or the canonical family label of the bound.
@@ -1363,7 +1374,9 @@ struct AcceptedTransport {
 /// A dropped session must not free a whole outbound inventory in that one
 /// turn, whether its task returned from `run()` or was cancelled at an await
 /// point (`abort_for_transport_safety`, a `shutdown_timeout` expiry): the remainder
-/// goes to the paced release task. A cancelled or panicked session must also
+/// goes to the paced release task. Any in-flight `connect_task` is also aborted
+/// on drop so an aborted session never leaves an old-inventory dial detached. A
+/// cancelled or panicked session must also
 /// still end in the RIB and at the BMP collectors: the RIB-bound messages it
 /// held, and the end of an Established epoch it never closed, are delivered
 /// by their own task (see [`PeerSession::hand_off_rib_backlog`]), and the
@@ -1379,6 +1392,9 @@ struct AcceptedTransport {
 /// were bound for.
 impl Drop for PeerSession {
     fn drop(&mut self) {
+        if let Some(connect_task) = self.connect_task.take() {
+            connect_task.abort();
+        }
         self.clear_bmp_stream_repair();
         self.abandon_bmp_peer_down();
         self.close_bmp_epoch();
@@ -1526,22 +1542,13 @@ impl PeerSession {
     /// Read at the disconnect decision only, from accounting that already
     /// exists: the unicast unique-prefix counters, the per-family accepted
     /// sets, their Add-Path-collapsed counts, and [`Self::rib_may_retain`].
-    /// It adds no mirrored count and never runs on the UPDATE path; the one
-    /// scan is BGP-LS, whose keys carry their family and have no separate
-    /// counter. A family neither side stores reports false; rejected-only
+    /// It adds no mirrored count and never runs on the UPDATE path.
+    /// A family neither side stores reports false; rejected-only
     /// identities are not accepted rows, so they do not count here.
     pub(super) fn has_routes_in_family(&self, afi: Afi, safi: Safi) -> bool {
         let accepted = match (afi, safi) {
             (Afi::Ipv4, Safi::Unicast) => self.known_unicast_v4 != 0,
             (Afi::Ipv6, Safi::Unicast) => self.known_unicast_v6 != 0,
-            (Afi::BgpLs, Safi::BgpLs) => self
-                .known_bgpls
-                .iter()
-                .any(|key| key.family == BgpLsFamily::LinkState),
-            (Afi::BgpLs, Safi::BgpLsVpn) => self
-                .known_bgpls
-                .iter()
-                .any(|key| key.family == BgpLsFamily::LinkStateVpn),
             _ => PrefixLimitFamily::ALL
                 .iter()
                 .copied()
@@ -1561,7 +1568,7 @@ impl PeerSession {
             + self.known_prefix_refcounts.len()
             + self.known_flowspec.len()
             + self.known_evpn.len()
-            + self.known_bgpls.len()
+            + self.known_bgpls.iter().map(HashSet::len).sum::<usize>()
             + self.known_vpn.len()
             + self.known_labeled.len()
             + self.known_rtc.len()
@@ -2446,7 +2453,9 @@ impl PeerSession {
         self.unicast_announcement_withheld = false;
         self.known_flowspec.clear();
         self.known_evpn.clear();
-        self.known_bgpls.clear();
+        for keys in &mut self.known_bgpls {
+            keys.clear();
+        }
         self.known_vpn.clear();
         self.known_labeled.clear();
         self.known_rtc.clear();
@@ -2887,7 +2896,7 @@ impl PeerSession {
             known_evpn: HashSet::new(),
             evpn_discard_warned: [false; 256],
             inbound_warning_updates: [0; inbound::InboundWarningClass::COUNT],
-            known_bgpls: HashSet::new(),
+            known_bgpls: Default::default(),
             known_vpn: HashSet::new(),
             known_labeled: HashSet::new(),
             known_rtc: HashSet::new(),
@@ -2903,6 +2912,8 @@ impl PeerSession {
             last_error_unix_ms: 0,
             teardown_cause: None,
             pending_outbound_teardown_cause: None,
+            #[cfg(test)]
+            tcp_ao_apply_selection_override: None,
             tcp_ao_info,
             tcp_ao_key_metadata,
             tcp_ao_protected,
@@ -3424,6 +3435,70 @@ impl PeerSession {
         &mut self,
         join_result: Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
     ) {
+        self.handle_writer_exit_inner(join_result, false).await;
+    }
+
+    /// Deliver a draining writer's exit after this task deliberately aborted it
+    /// (for example during TCP-AO connection discard): do not log the
+    /// cancellation as an unexpected writer failure, and always drive
+    /// `TcpConnectionFails` even if the writer happened to finish cleanly just
+    /// before the abort landed.
+    async fn handle_writer_exit_after_abort(
+        &mut self,
+        join_result: Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
+    ) {
+        self.handle_writer_exit_inner(join_result, true).await;
+    }
+
+    fn record_deliberate_writer_abort(
+        &mut self,
+        pending_outbound_cause: Option<crate::handle::SessionFailureCause>,
+    ) {
+        if pending_outbound_cause.is_none() {
+            self.record_transport_cause(
+                "TCP-AO key mutation failed; connection discarded".to_owned(),
+            );
+        }
+        self.session_telemetry_metric_lease
+            .latch_down_reason(SessionDownReason::TransportError);
+    }
+
+    fn discard_ended_connection_writer_exit(
+        &mut self,
+        join_result: &Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
+    ) {
+        if matches!(join_result, Err(error) if error.is_panic()) {
+            warn!(
+                peer = %self.peer_label,
+                "an ended connection's writer task panicked"
+            );
+        } else {
+            debug!(
+                peer = %self.peer_label,
+                "discarding an ended connection's writer exit"
+            );
+        }
+        if !self.writer_superseded
+            && !self.notification_ended_connection
+            && let Ok(Err(writer::WriterExit::Io(error))) = join_result
+        {
+            let cause = crate::handle::SessionFailureCause::WriterIo(error.kind());
+            self.set_last_error(cause.to_string());
+        }
+        // The expiry did happen; only its effect on the session is dropped.
+        if matches!(
+            join_result,
+            Ok(Err(writer::WriterExit::SendHoldExpired { .. }))
+        ) {
+            self.metrics.record_send_hold_expiration(&self.peer_label);
+        }
+    }
+
+    async fn handle_writer_exit_inner(
+        &mut self,
+        join_result: Result<Result<(), writer::WriterExit>, tokio::task::JoinError>,
+        deliberate_abort: bool,
+    ) {
         // In Connect or Active with no connection installed, an exiting
         // writer belongs to a connection that has already ended: a
         // replacement dial is in flight or has failed, or the reader already
@@ -3438,31 +3513,7 @@ impl PeerSession {
                 SessionState::Connect | SessionState::Active
             )
         {
-            if matches!(&join_result, Err(error) if error.is_panic()) {
-                warn!(
-                    peer = %self.peer_label,
-                    "an ended connection's writer task panicked"
-                );
-            } else {
-                debug!(
-                    peer = %self.peer_label,
-                    "discarding an ended connection's writer exit"
-                );
-            }
-            if !self.writer_superseded
-                && !self.notification_ended_connection
-                && let Ok(Err(writer::WriterExit::Io(error))) = &join_result
-            {
-                let cause = crate::handle::SessionFailureCause::WriterIo(error.kind());
-                self.set_last_error(cause.to_string());
-            }
-            // The expiry did happen; only its effect on the session is dropped.
-            if matches!(
-                join_result,
-                Ok(Err(writer::WriterExit::SendHoldExpired { .. }))
-            ) {
-                self.metrics.record_send_hold_expiration(&self.peer_label);
-            }
+            self.discard_ended_connection_writer_exit(&join_result);
             return;
         }
         // A local Cease/8 cause owns the diagnostic until the writer exit
@@ -3471,11 +3522,15 @@ impl PeerSession {
         // independent connection failure to become visible.
         let pending_outbound_cause = self.pending_outbound_teardown_cause.take();
         match join_result {
-            Ok(Ok(())) => {
-                debug!(peer = %self.peer_label, "writer task exited cleanly");
-                return;
+            Ok(Ok(()) | Err(writer::WriterExit::CloseWriteExpired)) => {
+                if matches!(join_result, Ok(Ok(()))) {
+                    debug!(peer = %self.peer_label, "writer task exited cleanly");
+                }
+                if !deliberate_abort {
+                    return;
+                }
+                self.record_deliberate_writer_abort(pending_outbound_cause);
             }
-            Ok(Err(writer::WriterExit::CloseWriteExpired)) => return,
             Ok(Err(writer::WriterExit::SendHoldExpired { limit })) => {
                 // The writer already logged the expiry at `warn`.
                 self.metrics.record_send_hold_expiration(&self.peer_label);
@@ -3525,6 +3580,13 @@ impl PeerSession {
                 }
                 self.session_telemetry_metric_lease
                     .latch_down_reason(SessionDownReason::TransportError);
+            }
+            Err(e) if deliberate_abort && e.is_cancelled() => {
+                debug!(
+                    peer = %self.peer_label,
+                    "aborted draining writer task during local connection discard"
+                );
+                self.record_deliberate_writer_abort(pending_outbound_cause);
             }
             Err(e) => {
                 let cause = if e.is_cancelled() {
@@ -3666,6 +3728,15 @@ impl PeerSession {
                 self.drive_fsm(Event::TcpConnectionFails).await;
             }
         }
+    }
+
+    pub(super) fn record_next_hop_ownership_blocked(
+        &self,
+        reason: rustbgpd_telemetry::reason_labels::NextHopOwnershipBlockReason,
+        count: u64,
+    ) {
+        self.metrics
+            .record_next_hop_ownership_blocked(&self.peer_label, reason, count);
     }
 
     pub(super) fn record_otc_routes_blocked(

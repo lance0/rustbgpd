@@ -7419,6 +7419,39 @@ mod tests {
     }
 
     #[test]
+    fn well_known_attributes_accept_partial_and_clear_on_reencode() {
+        let as_path = vec![2, 1, 0, 0, 0xfd, 0xe8];
+        let local_pref = 100_u32.to_be_bytes();
+        let rows = [
+            (attr_type::ORIGIN, vec![0_u8]),
+            (attr_type::AS_PATH, as_path),
+            (attr_type::NEXT_HOP, vec![10, 0, 0, 1]),
+            (attr_type::LOCAL_PREF, local_pref.to_vec()),
+            (attr_type::ATOMIC_AGGREGATE, Vec::new()),
+        ];
+        for (type_code, value) in rows {
+            let wire = framed_test_attribute(
+                attr_flags::TRANSITIVE | attr_flags::PARTIAL,
+                type_code,
+                &value,
+            );
+            let decoded = decode_path_attributes(&wire, true, &[])
+                .unwrap_or_else(|error| panic!("type {type_code}: {error}"));
+            assert_eq!(decoded.len(), 1, "type {type_code}");
+            let mut emitted = Vec::new();
+            encode_path_attributes(&decoded, &mut emitted, true, false).unwrap();
+            assert_eq!(
+                emitted[0],
+                attr_flags::TRANSITIVE,
+                "type {type_code}: Partial must be cleared on re-encode"
+            );
+            assert_eq!(emitted[1], type_code);
+            assert_eq!(usize::from(emitted[2]), value.len());
+            assert_eq!(&emitted[3..], value.as_slice());
+        }
+    }
+
+    #[test]
     fn recognized_optional_transitive_long_values_use_extended_framing() {
         let communities: Vec<u32> = (0..64).collect();
         let extended: Vec<ExtendedCommunity> = (0..32).map(ExtendedCommunity::new).collect();

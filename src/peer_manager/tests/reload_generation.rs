@@ -71,6 +71,7 @@ struct GenerationSessionCounters {
     stops: AtomicU32,
     starts: AtomicU32,
     bfd_downs: AtomicU32,
+    link_checks: AtomicU32,
 }
 
 #[expect(
@@ -227,6 +228,9 @@ fn generation_session(addr: IpAddr) -> (PeerHandle, Arc<GenerationSessionCounter
                 }
                 PeerCommand::BfdDown => {
                     in_task.bfd_downs.fetch_add(1, Ordering::SeqCst);
+                }
+                PeerCommand::CheckLinks => {
+                    in_task.link_checks.fetch_add(1, Ordering::SeqCst);
                 }
                 _ => {}
             }
@@ -3227,7 +3231,7 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
                 events.try_recv(),
                 Err(broadcast::error::TryRecvError::Empty)
             ));
-            ack.send(()).unwrap();
+            ack.send(Ok(())).unwrap();
             let adopted = bridge_rx.recv().await.unwrap().into_adoption_reply();
             assert!(
                 pm_rx.try_recv().is_err(),
@@ -5068,6 +5072,67 @@ async fn dataset_generation_awaits_export_completion_past_rib_reply_timeout() {
             .values()
             .all(|managed| !managed.pending_export_apply && !managed.pending_refresh),
         "completed export and import refreshes clear their debt"
+    );
+    harness.shutdown().await;
+    proxy.await.unwrap();
+}
+
+/// A link change is served while a dataset reload waits for the RIB's
+/// export re-evaluation, outside any policy walk: fast external failover
+/// does not wait for the RIB to answer.
+///
+/// LOAD-BEARING: with link changes served only inside a policy walk, the
+/// check is dispatched only after the reload has returned.
+#[tokio::test(start_paused = true)]
+async fn dataset_generation_serves_link_changes_while_the_rib_reevaluates() {
+    let fixture = dataset_generation_fixture();
+    let prior = fixture.load();
+    let mut harness = GenerationHarness::new(&prior);
+    let (links, link_rx) =
+        tokio::sync::watch::channel(Arc::new(rustbgpd_transport::LinkSnapshot::default()));
+    harness.mgr = harness.mgr.with_link_failover(link_rx);
+    for managed in harness.mgr.peers.values_mut() {
+        managed.transport_config.fast_external_failover = true;
+    }
+    let checks: Vec<_> = harness.counters.values().cloned().collect();
+    let (mut held_rx, proxy) = hold_first_dataset_export(&mut harness);
+    let (candidate, prepared) = prepare_dataset_candidate(&fixture, &prior);
+    let driver = async {
+        let reply = held_rx
+            .recv()
+            .await
+            .expect("export re-evaluation dispatched");
+        links
+            .send(Arc::new(rustbgpd_transport::LinkSnapshot::default()))
+            .unwrap();
+        let mut served = false;
+        for _ in 0..200 {
+            served = checks
+                .iter()
+                .all(|counters| counters.link_checks.load(Ordering::SeqCst) == 1);
+            if served {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        reply.send(Ok(())).unwrap();
+        served
+    };
+    let (outcome, served) = tokio::join!(
+        Box::pin(
+            harness
+                .mgr
+                .apply_reload_generation(candidate, Vec::new(), prepared)
+        ),
+        driver
+    );
+    assert!(
+        matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+        "{outcome:?}"
+    );
+    assert!(
+        served,
+        "every session was asked to check its link before the RIB answered"
     );
     harness.shutdown().await;
     proxy.await.unwrap();
@@ -9632,4 +9697,264 @@ async fn failed_generation_arms_the_restart_of_a_breach_reported_while_removing(
     harness.mgr.handle_due_max_prefix_restarts().await;
     assert!(harness.mgr.peers[&member].enabled);
     harness.shutdown().await;
+}
+
+fn sequential_definition_config(referenced: bool) -> String {
+    use std::fmt::Write as _;
+
+    let chain = if referenced {
+        "import_policy_chain = [\"d1\", \"d2\"]\n"
+    } else {
+        ""
+    };
+    let mut neighbors = String::new();
+    for last in 2..=9 {
+        let peer_chain = if last == 2 { chain } else { "" };
+        writeln!(
+            neighbors,
+            "[[neighbors]]\naddress = \"10.0.0.{last}\"\nremote_asn = 65002\nhold_time = 90\n{peer_chain}"
+        )
+        .unwrap();
+    }
+    format!(
+        r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.auth]
+md5_password = "old-secret"
+
+[[dynamic_neighbors]]
+prefix = "198.51.100.0/24"
+peer_group = "auth"
+remote_asn = 65100
+
+[policy.definitions.d1]
+default_action = "permit"
+
+[policy.definitions.d2]
+default_action = "permit"
+
+[policy.definitions.d3]
+default_action = "permit"
+
+[policy.definitions.d4]
+default_action = "permit"
+
+{neighbors}"#
+    )
+}
+
+async fn drive_sequential_reload_with(
+    prior_toml: &str,
+    candidate_toml: &str,
+) -> BTreeMap<IpAddr, (u32, u32)> {
+    use crate::config::AcceptedConfigSnapshot;
+    use crate::reload::{
+        HonorRedrive, SighupCompletion, SighupReloadOutcome, SighupReloadPlan,
+        reload_config_with_tcp_ao,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let config_path = dir.path().join("config.toml");
+    std::fs::write(&config_path, prior_toml).unwrap();
+    let prior_snapshot = AcceptedConfigSnapshot::load(&config_path, None).unwrap();
+    let prior = prior_snapshot.config().clone();
+    std::fs::write(&config_path, candidate_toml).unwrap();
+    let candidate = Arc::new(
+        AcceptedConfigSnapshot::load_for_reload(
+            &config_path,
+            &prior_snapshot,
+            &prior.policy.dataset_bindings,
+        )
+        .unwrap(),
+    );
+    let diff = crate::config::diff_config(&prior, candidate.config_ref());
+    assert!(
+        matches!(
+            diff.sighup_route,
+            crate::config::SighupReloadRoute::Sequential { .. }
+        ),
+        "listener auth plus policy definitions must stay sequential: {:?}",
+        diff.sighup_route
+    );
+
+    let GenerationHarness {
+        mut mgr,
+        counters,
+        rib,
+    } = GenerationHarness::new(&prior);
+    let (pm_tx, pm_rx) = mpsc::channel(16);
+    let (internal_tx, internal_rx) = mpsc::channel(16);
+    mgr.rx = pm_rx;
+    mgr.internal_rx = Some(internal_rx);
+    let manager_task = tokio::spawn(mgr.run());
+    let outcome = Box::pin(reload_config_with_tcp_ao(
+        SighupReloadPlan {
+            baseline_runtime: prior,
+            desired: candidate,
+            honor_redrive: HonorRedrive::default(),
+            running_cluster_id: None,
+        },
+        None,
+        None,
+        &pm_tx,
+        Some(&internal_tx),
+        None,
+        None,
+        None,
+        None,
+        None,
+    ))
+    .await;
+    manager_task.abort();
+    rib.abort();
+    let SighupReloadOutcome::Acknowledged(authority) = outcome else {
+        panic!("expected Acknowledged sequential reload, got {outcome:?}");
+    };
+    assert!(
+        matches!(authority.completion, SighupCompletion::Complete),
+        "sequential definition reload must complete: {:?}",
+        authority.completion
+    );
+    counters
+        .iter()
+        .map(|(addr, counters)| {
+            (
+                *addr,
+                (
+                    counters.state_queries.load(Ordering::SeqCst),
+                    counters.route_refreshes.load(Ordering::SeqCst),
+                ),
+            )
+        })
+        .collect()
+}
+
+async fn drive_sequential_definition_reload(referenced: bool) -> BTreeMap<IpAddr, (u32, u32)> {
+    let prior_toml = sequential_definition_config(referenced);
+    let candidate_toml = prior_toml
+        .replace(
+            "md5_password = \"old-secret\"",
+            "md5_password = \"new-secret\"",
+        )
+        .replace("default_action = \"permit\"", "default_action = \"deny\"");
+    drive_sequential_reload_with(&prior_toml, &candidate_toml).await
+}
+
+fn sequential_prepend_config(secret: &str, a_count: u8, b_count: u8) -> String {
+    use std::fmt::Write as _;
+
+    let mut chain = String::new();
+    for _ in 0..20 {
+        write!(chain, "\"a\", \"b\", ").unwrap();
+    }
+    chain.truncate(chain.trim_end_matches(", ").len());
+    format!(
+        r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.auth]
+md5_password = "{secret}"
+
+[[dynamic_neighbors]]
+prefix = "198.51.100.0/24"
+peer_group = "auth"
+remote_asn = 65100
+
+[policy.definitions.a]
+default_action = "permit"
+
+[[policy.definitions.a.statements]]
+action = "permit"
+prefix = "0.0.0.0/0"
+
+[policy.definitions.a.statements.set_as_path_prepend]
+asn = 65001
+count = {a_count}
+
+[policy.definitions.b]
+default_action = "permit"
+
+[[policy.definitions.b.statements]]
+action = "permit"
+prefix = "0.0.0.0/0"
+
+[policy.definitions.b.statements.set_as_path_prepend]
+asn = 65001
+count = {b_count}
+
+[[neighbors]]
+address = "10.0.0.2"
+remote_asn = 65002
+hold_time = 90
+import_policy_chain = [{chain}]"#
+    )
+}
+
+#[tokio::test]
+async fn sequential_batched_definition_reload_validates_the_final_chain_budget() {
+    let prior_toml = sequential_prepend_config("old-secret", 1, 10);
+    let candidate_toml = sequential_prepend_config("new-secret", 10, 1);
+    let per_peer = drive_sequential_reload_with(&prior_toml, &candidate_toml).await;
+    let target: IpAddr = "10.0.0.2".parse().unwrap();
+    let &(state_queries, route_refreshes) = per_peer.get(&target).expect("target peer session");
+    assert_eq!(route_refreshes, 1);
+    assert_eq!(
+        state_queries, 2,
+        "the target peer is qualified and applied once"
+    );
+}
+
+#[tokio::test]
+async fn sequential_definition_changes_query_no_unreferenced_peers() {
+    let per_peer = drive_sequential_definition_reload(false).await;
+    assert_eq!(per_peer.len(), 8, "the fixture establishes eight peers");
+    for (peer, (state_queries, route_refreshes)) in per_peer {
+        assert_eq!(
+            state_queries, 0,
+            "unreferenced definitions must not probe peer {peer}"
+        );
+        assert_eq!(
+            route_refreshes, 0,
+            "unreferenced definitions must not refresh peer {peer}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn sequential_definition_changes_refresh_a_referencing_peer_once() {
+    let per_peer = drive_sequential_definition_reload(true).await;
+    assert_eq!(per_peer.len(), 8, "the fixture establishes eight peers");
+    let target: IpAddr = "10.0.0.2".parse().unwrap();
+    for (peer, (state_queries, route_refreshes)) in per_peer {
+        if peer == target {
+            assert_eq!(
+                route_refreshes, 1,
+                "the peer referencing two changed definitions gets one refresh"
+            );
+            assert_eq!(
+                state_queries, 2,
+                "the refreshed peer is qualified and applied once"
+            );
+        } else {
+            assert_eq!(
+                route_refreshes, 0,
+                "a non-referencing peer {peer} must not be refreshed"
+            );
+            assert_eq!(
+                state_queries, 0,
+                "a non-referencing peer {peer} must not be probed"
+            );
+        }
+    }
 }

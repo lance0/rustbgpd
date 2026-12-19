@@ -41,7 +41,19 @@ fn authentication_label(tcp_ao_protected: bool, md5_configured: bool) -> &'stati
     }
 }
 
-pub(super) fn rfc9972_adj_rib_in_counts(state: &PeerSessionState) -> Option<Vec<(u16, u8, u64)>> {
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct Rfc9972AdjRibInPostCounts {
+    /// RFC 9972 type 20: exact all-family post-policy route total. It exists
+    /// only when every negotiated family is IPv4/IPv6 unicast and effective
+    /// unicast Add-Path receive is inactive.
+    pub(super) total: Option<u64>,
+    /// RFC 9972 types 21/23: exact negotiated IPv4/IPv6-unicast rows.
+    pub(super) per_family: Vec<(u16, u8, u64)>,
+}
+
+pub(super) fn rfc9972_adj_rib_in_counts(
+    state: &PeerSessionState,
+) -> Option<Rfc9972AdjRibInPostCounts> {
     let session = state.negotiated_session.as_ref()?;
     if session
         .add_path_receive_families
@@ -50,22 +62,30 @@ pub(super) fn rfc9972_adj_rib_in_counts(state: &PeerSessionState) -> Option<Vec<
     {
         return None;
     }
-    let mut counts = Vec::new();
+    let mut per_family = Vec::new();
     if session.families.contains(&(Afi::Ipv4, Safi::Unicast)) {
-        counts.push((
+        per_family.push((
             Afi::Ipv4 as u16,
             Safi::Unicast as u8,
             u64::try_from(state.max_prefix.prefix_count_ipv4).unwrap_or(u64::MAX),
         ));
     }
     if session.families.contains(&(Afi::Ipv6, Safi::Unicast)) {
-        counts.push((
+        per_family.push((
             Afi::Ipv6 as u16,
             Safi::Unicast as u8,
             u64::try_from(state.max_prefix.prefix_count_ipv6).unwrap_or(u64::MAX),
         ));
     }
-    (!counts.is_empty()).then_some(counts)
+    if per_family.is_empty() {
+        return None;
+    }
+    let unicast_only = session
+        .families
+        .iter()
+        .all(|family| matches!(family, (Afi::Ipv4 | Afi::Ipv6, Safi::Unicast)));
+    let total = unicast_only.then(|| per_family.iter().map(|&(_, _, count)| count).sum());
+    Some(Rfc9972AdjRibInPostCounts { total, per_family })
 }
 
 pub(super) fn rfc9972_policy_reject_counts(
@@ -272,6 +292,7 @@ fn manager_peer_info(
         per_client_best: managed.transport_config.per_client_best,
         next_hop_ownership_strict_peer: managed.transport_config.next_hop_ownership_strict_peer,
         interpret_rfc1997: managed.transport_config.interpret_rfc1997,
+        accept_origin_validation_state: managed.transport_config.accept_origin_validation_state,
         rs_control_communities: managed.transport_config.rs_control_communities,
         orr_vantage: managed.transport_config.orr_vantage,
         local_role: managed.transport_config.peer.local_role,
@@ -380,6 +401,7 @@ pub(super) fn unbound_interface_only_info(
         per_client_best: tc.per_client_best,
         next_hop_ownership_strict_peer: tc.next_hop_ownership_strict_peer,
         interpret_rfc1997: tc.interpret_rfc1997,
+        accept_origin_validation_state: tc.accept_origin_validation_state,
         rs_control_communities: tc.rs_control_communities,
         orr_vantage: tc.orr_vantage,
         local_role: tc.peer.local_role,
@@ -1219,7 +1241,10 @@ impl PeerManager {
         let peer_addr = peer.address;
         let rib_peer = self.rib_peer_of(peer);
         let (adj_rib_in_routes, rfc9972_adj_rib_in_pre) = bmp_pre_policy_counts(state);
-        let rfc9972_adj_rib_in_post = rfc9972_adj_rib_in_counts(state);
+        let (rfc9972_adj_rib_in_post_total, rfc9972_adj_rib_in_post) =
+            rfc9972_adj_rib_in_counts(state).map_or((None, None), |counts| {
+                (counts.total, Some(counts.per_family))
+            });
         let rfc9972_policy_rejects = rfc9972_policy_reject_counts(state);
         let rfc9972_rpki_adj_rib_in_post = rfc9972_rpki_validation_counts(
             rib_peer,
@@ -1269,6 +1294,7 @@ impl PeerManager {
             ),
             adj_rib_in_routes,
             rfc9972_adj_rib_in_pre,
+            rfc9972_adj_rib_in_post_total,
             rfc9972_adj_rib_in_post,
             rfc9972_policy_rejects,
             rfc9972_rpki_adj_rib_in_post,
