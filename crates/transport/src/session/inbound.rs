@@ -5020,7 +5020,9 @@ impl PeerSession {
                         flowspec_withdrawn,
                         evpn_announced,
                         evpn_withdrawn,
-                        validated_with: validation,
+                        validated_with: validation
+                            .as_ref()
+                            .map(rustbgpd_rib::update::ValidationProvenance::from),
                     },
                     original_unicast_withdrawals,
                     record_wire_history,
