@@ -723,6 +723,73 @@ impl<'a> Lowerer<'a> {
         result
     }
 
+    /// Lower one policy once with placeholder arguments to obtain the
+    /// static branch layout for coverage, even when no test instantiates
+    /// it. The resulting IR is never evaluated.
+    pub(super) fn skeleton_policy(
+        &mut self,
+        def: &PolicyDef,
+        store: &mut SetStore,
+    ) -> (CompiledPolicy, Vec<Option<Span>>) {
+        self.begin_chain(&DatasetBindings::new());
+        let mut args = Vec::with_capacity(def.params.len());
+        for ty in &def.param_types {
+            args.push(match *ty {
+                ParamType::U32 => PolicyArg::U32(0),
+                ParamType::Community => PolicyArg::Community(0),
+                ParamType::Ip => PolicyArg::Ip(std::net::IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+                ParamType::PrefixSet | ParamType::CommunitySet | ParamType::AsnSet => {
+                    self.placeholder_set(*ty)
+                }
+            });
+        }
+        self.lower_policy_with_branches(def, &args, store)
+    }
+
+    /// An empty set of the parameter's kind for skeleton lowering, reused
+    /// across policies so placeholder names stay bounded by parameter kinds.
+    fn placeholder_set(&mut self, ty: ParamType) -> PolicyArg {
+        let name = match ty {
+            ParamType::PrefixSet => {
+                let name = "__rpol_coverage_prefix_set";
+                if !self.prefix_set_ids.contains_key(name) {
+                    let id = SetId(u32::try_from(self.prefix_sets.len()).expect("fits u32"));
+                    self.prefix_sets
+                        .push(Arc::new(PrefixSet::new(std::iter::empty())));
+                    self.prefix_set_names.push(Some(name.to_string()));
+                    self.prefix_set_ids.insert(name.to_string(), id);
+                }
+                name
+            }
+            ParamType::CommunitySet => {
+                let name = "__rpol_coverage_community_set";
+                if !self.community_set_ids.contains_key(name) {
+                    let id = SetId(u32::try_from(self.community_sets.len()).expect("fits u32"));
+                    self.community_sets
+                        .push(Arc::new(CommunitySet::new(std::iter::empty())));
+                    self.community_set_names.push(Some(name.to_string()));
+                    self.community_set_ids.insert(name.to_string(), id);
+                }
+                name
+            }
+            ParamType::AsnSet => {
+                let name = "__rpol_coverage_asn_set";
+                if !self.asn_set_ids.contains_key(name) {
+                    let id = SetId(u32::try_from(self.asn_sets.len()).expect("fits u32"));
+                    self.asn_sets
+                        .push(Arc::new(AsnSet::new(std::iter::empty())));
+                    self.asn_set_names.push(Some(name.to_string()));
+                    self.asn_set_ids.insert(name.to_string(), id);
+                }
+                name
+            }
+            ParamType::U32 | ParamType::Community | ParamType::Ip => {
+                unreachable!("non-set parameter")
+            }
+        };
+        PolicyArg::Set(name.to_string())
+    }
+
     fn lower_policy_body(
         &mut self,
         def: &PolicyDef,

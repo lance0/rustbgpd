@@ -36,11 +36,13 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{CompiledPolicy, MatchExpr};
+use crate::sets::SetStore;
 
 use super::ast::{
     ActionStmt, CallArg, CmpOp, CommunityArg, Expr, ForSource, IfStmt, Rhs, SourceFile, Stmt,
     TermDef, ValueExprAst,
 };
+use super::lower::Lowerer;
 use super::typeck::{Field, fold_const, optional_field, resolve_field, value_field_of};
 use super::{Span, Spanned};
 
@@ -252,8 +254,38 @@ impl CoverageReport {
     }
 }
 
-type BranchKey = (u32, usize, usize);
+#[cfg(test)]
+thread_local! {
+    static CREDIT_TERM_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
+#[cfg(test)]
+pub(super) fn reset_credit_term_probes() {
+    CREDIT_TERM_PROBES.with(|probes| probes.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn credit_term_probes() -> usize {
+    CREDIT_TERM_PROBES.with(std::cell::Cell::get)
+}
+
+/// Resolve an inlined IR term's source term with one lookup. The test-only
+/// probe counts candidate source terms compared; call attribution must stay
+/// linear in the number of inlined terms, not quadratic in the callee's
+/// term count.
+fn credit_term_index(
+    terms: &[TermCoverage],
+    lookup: &HashMap<String, usize>,
+    ir_term: &str,
+) -> Option<usize> {
+    let base = ir_term.split('.').next().unwrap_or(ir_term);
+    #[cfg(test)]
+    CREDIT_TERM_PROBES.with(|probes| probes.set(probes.get() + 1));
+    let _ = terms;
+    lookup.get(base).copied()
+}
+
+type BranchKey = (u32, usize, usize);
 fn span_key(span: Span) -> BranchKey {
     (span.file, span.start, span.end)
 }
@@ -271,6 +303,9 @@ pub(super) struct CoverageAccum {
     /// Policy name → `policies` index.
     index: HashMap<String, usize>,
     policies: Vec<PolicyCoverage>,
+    /// One source-name → term-index lookup per policy, parallel to
+    /// `policies`, so call attribution resolves an inlined term in O(1).
+    term_lookup: Vec<HashMap<String, usize>>,
     /// `(policy_slot, term_idx) ->` source branch [`Span`] parallel to
     /// `policies[policy_slot].terms[term_idx].branches`, so differently shaped
     /// instantiations of the same policy aggregate by source branch identity
@@ -328,8 +363,10 @@ fn record_branch(
 }
 
 impl CoverageAccum {
-    /// A zeroed skeleton mirroring the unit's policies and terms.
-    pub(super) fn new(file: &SourceFile) -> Self {
+    /// A zeroed skeleton mirroring the unit's policies and terms, including
+    /// the static branch layout of every chain term so untested policies
+    /// still list their branches with zero counts.
+    pub(super) fn new(file: &SourceFile, tables: &super::lower::SetTables) -> Self {
         let policies: Vec<PolicyCoverage> = file
             .policies
             .iter()
@@ -354,11 +391,62 @@ impl CoverageAccum {
             .enumerate()
             .map(|(i, p)| (p.name.clone(), i))
             .collect();
-        Self {
+        let term_lookup = policies
+            .iter()
+            .map(|p| {
+                p.terms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, term)| (term.name.clone(), i))
+                    .collect()
+            })
+            .collect();
+        let mut accum = Self {
             index,
             policies,
+            term_lookup,
             branch_spans: HashMap::new(),
+        };
+        // Lower each policy once with placeholder arguments for the branch
+        // spans and names an unexecuted walk would have seen. A tested
+        // policy's later walks then update these zero entries by span.
+        let mut lowerer = Lowerer::from_tables(file, tables);
+        let mut store = SetStore::new();
+        for (slot, def) in file.policies.iter().enumerate() {
+            let (compiled, row_branches) = lowerer.skeleton_policy(def, &mut store);
+            let src_count = accum.policies[slot].terms.len();
+            let mut branches: Vec<Vec<(Span, String)>> =
+                (0..src_count).map(|_| Vec::new()).collect();
+            let mut src = 0usize;
+            let mut walk = CallWalk::default();
+            for (i, term) in compiled.terms.iter().enumerate() {
+                let Some(ir_name) = term.name.as_deref() else {
+                    continue;
+                };
+                while src < src_count && !belongs(ir_name, &accum.policies[slot].terms[src].name) {
+                    src += 1;
+                }
+                if src >= src_count {
+                    break;
+                }
+                let row_branch = row_branches.get(i).copied().flatten();
+                let own = walk.step(ir_name, &term.guard, false, false, row_branch);
+                if own && let Some(span) = row_branch {
+                    let name = ir_name.split('/').next().unwrap_or(ir_name);
+                    if !branches[src].iter().any(|(existing, _)| *existing == span) {
+                        branches[src].push((span, name.to_string()));
+                    }
+                }
+            }
+            let terms = &mut accum.policies[slot].terms;
+            for (src_idx, (term, list)) in terms.iter_mut().zip(branches).enumerate() {
+                let spans = accum.branch_spans.entry((slot, src_idx)).or_default();
+                for (span, name) in list {
+                    record_branch(&mut term.branches, spans, span, &name, false, false);
+                }
+            }
         }
+        accum
     }
 
     /// Fold one test walk's grids (both `0`/`1`-valued: the term list
@@ -485,11 +573,11 @@ impl CoverageAccum {
             let Some(&slot) = self.index.get(credit.policy) else {
                 continue;
             };
-            let Some(src) = self.policies[slot]
-                .terms
-                .iter()
-                .position(|term| belongs(credit.term, &term.name))
-            else {
+            let Some(src) = credit_term_index(
+                &self.policies[slot].terms,
+                &self.term_lookup[slot],
+                credit.term,
+            ) else {
                 continue;
             };
             per_call

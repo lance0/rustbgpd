@@ -333,4 +333,47 @@ fn else_if_chain_reports_per_branch_coverage_and_flat_if_is_unchanged() {
         String::from_utf8_lossy(&flat_json_out.stdout).as_ref(),
         expected_flat_json_bytes
     );
+
+    // A chain no test reaches still lists its branches with zero counts.
+    let untested_path = directory.path().join("untested-chain.rpol");
+    std::fs::write(
+        &untested_path,
+        "policy chain {
+            term t {
+                if route.med >= 100 { accept }
+                else if route.med >= 50 { accept }
+                else { reject }
+            }
+        }
+        policy hit { term t { accept } }
+        test one {
+            route { prefix 192.0.2.0/24 }
+            expect hit == accept
+        }
+        ",
+    )
+    .unwrap();
+    let untested_json_out = run(&untested_path, &["--coverage", "-j"]);
+    assert_eq!(
+        untested_json_out.status.code(),
+        Some(0),
+        "{untested_json_out:?}"
+    );
+    let untested_json: serde_json::Value =
+        serde_json::from_slice(&untested_json_out.stdout).unwrap();
+    let chain = untested_json["coverage"]["policies"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|policy| policy["name"] == "chain")
+        .unwrap();
+    assert_eq!(chain["status"], "untested");
+    assert_eq!(
+        chain["terms"][0]["branches"],
+        serde_json::json!([
+            { "name": "t.1", "evaluated": 0, "matched": 0 },
+            { "name": "t.2", "evaluated": 0, "matched": 0 },
+            { "name": "t", "evaluated": 0, "matched": 0 }
+        ])
+    );
 }
