@@ -1775,18 +1775,24 @@ impl RibManager {
         // the ranked multipath top-N — the single-best (path_id 0) diff
         // below would not describe it, so the diff is skipped with a
         // pointer at the per-candidate view.
-        if source.is_some() {
+        if let Some(source) = source {
             let existing = rib_out.and_then(|out| out.get(&prefix, explain.path_id));
-            let in_sync = existing.is_some_and(|existing| {
-                unicast_routes_equal_for_profile(
-                    existing,
-                    rib_out.and_then(|out| out.next_hop_override(&prefix, explain.path_id)),
-                    &post_policy_candidate,
-                    post_policy_action.as_ref(),
-                    target_is_ebgp,
-                    snapshot,
-                )
-            });
+            let source_matches = source.peer == LOCAL_PEER
+                || explain.path_id == 0
+                || rib_out.is_some_and(|out| {
+                    out.received_export_source(&prefix, explain.path_id) == source.path_id
+                });
+            let in_sync = source_matches
+                && existing.is_some_and(|existing| {
+                    unicast_routes_equal_for_profile(
+                        existing,
+                        rib_out.and_then(|out| out.next_hop_override(&prefix, explain.path_id)),
+                        &post_policy_candidate,
+                        post_policy_action.as_ref(),
+                        target_is_ebgp,
+                        snapshot,
+                    )
+                });
             explain.already_advertised = in_sync;
             if in_sync {
                 gate(
@@ -1912,6 +1918,36 @@ impl RibManager {
             snapshot,
             &mut explain.gates,
         ));
+        // An Add-Path rejection recorded under a prior wire key can be missed
+        // by key lookup once the wire empties and the candidate plans a fresh
+        // key; probe the post-policy wire form directly against the session
+        // encoder snapshot.
+        if source.is_some()
+            && explain.decision == ExplainDecision::Advertise
+            && !exact_exportable(
+                snapshot,
+                best,
+                &post_policy_candidate,
+                None,
+                post_policy_action.as_ref(),
+            )
+        {
+            let detail = "the active session's exact wire encoder rejected this post-policy route"
+                .to_string();
+            explain.decision = ExplainDecision::Deny;
+            explain.already_advertised = false;
+            explain.reasons = vec![ExplainReason {
+                code: "exact_export_rejected",
+                message: detail.clone(),
+            }];
+            gate(
+                &mut explain.gates,
+                "exact_export",
+                "exact_export_rejected",
+                Stop,
+                detail,
+            );
+        }
         explain
     }
 

@@ -2767,6 +2767,28 @@ fn same_peer_add_path_identical_content_replacement_one_pass_and_two_passes() {
     }
 }
 
+fn explain_received_source(
+    manager: &mut RibManager,
+    target: PeerId,
+    prefix: Ipv4Prefix,
+    source: PeerId,
+    path_id: u32,
+) -> crate::update::ExplainAdvertisedRoute {
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+        peer: target,
+        prefix: Prefix::V4(prefix),
+        rd: None,
+        labeled: false,
+        source: Some(crate::update::RouteSourceIdentity {
+            peer: source,
+            path_id,
+        }),
+        reply,
+    });
+    rx.try_recv().unwrap().expect("ExplainAdvertisedRoute")
+}
+
 #[test]
 fn received_add_path_source_id_commits_only_on_writer_success() {
     use crate::manager::tests::lifecycle::test_routes_received;
@@ -2800,12 +2822,7 @@ fn received_add_path_source_id_commits_only_on_writer_success() {
     });
     while out_rx.try_recv().is_ok() {}
 
-    let make = |path_id: u32| {
-        let mut r = make_multipath_route(prefix, source_ip, vec![65_001], 200);
-        r.path_id = path_id;
-        r.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
-        r
-    };
+    let make = |path_id: u32| make_key_stability_path(prefix, source_ip, path_id, 7, 200, &[]);
     manager.handle_update(test_routes_received(source, vec![make(7)]));
     drain_route_chunks(&mut manager);
     let _ = out_rx.try_recv().unwrap();
@@ -2827,6 +2844,20 @@ fn received_add_path_source_id_commits_only_on_writer_success() {
         7,
         "refused writer must leave recorded source path ID unchanged"
     );
+    let before = explain_received_source(&mut manager, target, prefix, source, 9);
+    assert_eq!(before.path_id, 1);
+    assert!(
+        !before.already_advertised,
+        "explain must not report already_advertised while key 1 still belongs to source 7"
+    );
+    assert_eq!(
+        before
+            .gates
+            .iter()
+            .find(|g| g.gate == "adj_rib_out")
+            .map(|g| g.code),
+        Some("staged_announce")
+    );
 
     // Free writer and retry dirty peer: commit succeeds and records 9.
     drop(permit);
@@ -2837,6 +2868,20 @@ fn received_add_path_source_id_commits_only_on_writer_success() {
     assert_eq!(
         manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 1),
         9
+    );
+    let after = explain_received_source(&mut manager, target, prefix, source, 9);
+    assert_eq!(after.path_id, 1);
+    assert!(
+        after.already_advertised,
+        "explain must report already_advertised once retry commits source 9"
+    );
+    assert_eq!(
+        after
+            .gates
+            .iter()
+            .find(|g| g.gate == "adj_rib_out")
+            .map(|g| g.code),
+        Some("already_advertised")
     );
 }
 

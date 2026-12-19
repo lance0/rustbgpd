@@ -3148,12 +3148,6 @@ mod tests {
     fn received_source_path_ids_clear_reuse_and_memory_bounds() {
         assert_eq!(std::mem::size_of::<Route>(), 104);
         assert_eq!(std::mem::size_of::<u32>(), 4);
-        // Peak extra bytes for a 1M-row full dump to an Add-Path peer:
-        // 4 MiB transient batch Vec<u32> + 4 MiB AdjRibOut Vec<u32> = 8 MiB.
-        assert_eq!(
-            1_000_000_usize.next_power_of_two() * std::mem::size_of::<u32>() * 2,
-            8 * 1024 * 1024
-        );
 
         let mut rib = AdjRibOut::new(PeerId::from_addr("192.0.2.1".parse().unwrap()));
         // Single-best, local, and inbound-ID-0 rows allocate nothing.
