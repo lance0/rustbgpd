@@ -1604,17 +1604,17 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Import changes and dynamic neighbors:** a committed import policy change now
   withdraws the routes that a dynamic neighbor that is down announced under the
   old policy, including routes the new policy would permit. Changed contents of
-  a dataset that the policy uses count as a change. If rustbgpd cannot confirm the withdrawal after
-  a configuration transaction has persisted, restart the daemon before the next
-  change. See [Import replay and graceful
+  a dataset that the policy uses count as a change. If rustbgpd cannot confirm
+  the withdrawal after a configuration transaction has persisted, restart the
+  daemon before the next change. See [Import replay and graceful
   restart](docs/reference/reload-matrix.md#import-replay-and-graceful-restart).
 - **Config behind a symlink:** after you point the launch config symlink at
   another file, send SIGHUP or restart the daemon first. API changes that save
   the config, and transaction applies, are refused until then.
-- **Policy directories behind a symlink:** pointing a configured policy root at
-  another directory no longer takes effect on an unchanged SIGHUP for callers
-  below `operator_only`. Change the configured path and reload, or restart the
-  daemon.
+- **Policy directories behind a symlink:** after you point one at another
+  directory, SIGHUP still loads the daemon's own policies from the new target.
+  API callers below `operator_only` can only name files under the old target
+  until you change the configured path and reload, or restart the daemon.
 - **Managed EVPN devices:** if the reply to a create request is lost, the new
   link can stay without an ownership stamp. rustbgpd reports it as
   `foreign-present` and neither adopts nor deletes it. Remove the link by hand.
