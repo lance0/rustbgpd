@@ -526,3 +526,257 @@ async fn configured_peer_registration_publishes_the_roster_once() {
     tx.send(PeerManagerCommand::Shutdown).await.unwrap();
     handle.await.unwrap();
 }
+
+fn roster_burst_peer(subnet: u8, index: usize) -> IpAddr {
+    let hi = u8::try_from(index / 254).expect("test peer index fits /16");
+    let lo = u8::try_from(index % 254).expect("remainder fits u8") + 1;
+    IpAddr::V4(Ipv4Addr::new(10, subnet, hi, lo))
+}
+
+#[tokio::test]
+async fn dynamic_back_to_idle_burst_publishes_roster_once() {
+    let mut results = Vec::new();
+    for count in [8usize, 32, 128] {
+        let mut mgr = test_peer_manager();
+        let roster = mgr.import_roster();
+        let rows = Arc::clone(&mgr.peers.published_rows);
+        let mut first = None;
+        for i in 0..count {
+            let address = roster_burst_peer(20, i);
+            let session_id = 30_000 + i as u64;
+            insert_test_dynamic_managed_peer(
+                &mut mgr,
+                address,
+                session_id,
+                fake_peer_handle(address, SessionState::Idle, None, Arc::default()),
+                true,
+                IpAddr::V4(Ipv4Addr::new(10, 20, 0, 0)),
+                16,
+                "dynamic",
+            );
+            let notice = SessionNotification::BackToIdle {
+                session_id,
+                role: rustbgpd_transport::SessionRole::Primary,
+                peer_addr: address,
+            };
+            if first.is_none() {
+                first = Some(notice);
+            } else {
+                mgr.session_notify_tx.send(notice).unwrap();
+            }
+        }
+        let version_before = roster.load().version();
+        let rows_before = rows.load(Ordering::Relaxed);
+        mgr.handle_session_notification(first.unwrap()).await;
+        mgr.assert_import_roster_projection();
+        assert!(roster.load().peers().is_empty());
+        let publishes = roster.load().version() - version_before;
+        let sorted_rows = rows.load(Ordering::Relaxed) - rows_before;
+        results.push((count, publishes, sorted_rows));
+    }
+    for (count, publishes, sorted_rows) in results {
+        assert_eq!(
+            publishes, 1,
+            "dropping {count} dynamic peers in one round should publish once (got {publishes}, rows={sorted_rows})"
+        );
+        assert_eq!(
+            sorted_rows, 0,
+            "dropping all {count} dynamic peers in one batch publishes an empty roster (got {sorted_rows} rows)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn collision_promotion_publishes_winning_handle_in_import_roster() {
+    let mut mgr = test_peer_manager();
+    let roster = mgr.import_roster();
+    let mut first = None;
+    let mut expected = Vec::with_capacity(8);
+    for i in 0..8usize {
+        let address = roster_burst_peer(21, i);
+        insert_test_managed_peer_with_asn(
+            &mut mgr,
+            address,
+            65002,
+            fake_peer_handle(
+                address,
+                SessionState::OpenConfirm,
+                Some(Ipv4Addr::new(10, 0, 0, 2)),
+                Arc::default(),
+            ),
+            false,
+        );
+        let candidate_id = 20_000 + i as u64;
+        attach_test_pending_inbound(
+            &mut mgr,
+            address,
+            fake_peer_handle(
+                address,
+                SessionState::OpenConfirm,
+                Some(Ipv4Addr::new(10, 0, 0, 2)),
+                Arc::default(),
+            ),
+            candidate_id,
+        );
+        expected.push((address, candidate_id));
+        let open = SessionNotification::OpenReceived {
+            session_id: candidate_id,
+            role: rustbgpd_transport::SessionRole::InboundCandidate,
+            peer_addr: address,
+            remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
+            peer_asn: 65002,
+            graceful_restart: false,
+        };
+        if first.is_none() {
+            first = Some(open);
+        } else {
+            mgr.session_notify_tx.send(open).unwrap();
+        }
+    }
+    mgr.handle_session_notification(first.unwrap()).await;
+    mgr.assert_import_roster_projection();
+    let published = roster.load();
+    for (address, candidate_id) in expected {
+        assert_eq!(
+            published.unique_peer(address).unwrap().session_id,
+            candidate_id
+        );
+    }
+}
+
+#[tokio::test]
+async fn queued_dynamic_inbound_accept_burst_batches_roster_publications() {
+    let mut results = Vec::new();
+    for count in [8usize, 32, 128] {
+        let (tx, rx) = mpsc::channel(count + 8);
+        let (_internal_tx, internal_rx) = mpsc::channel(1);
+        let (rib_tx, rib_rx) = mpsc::channel(256);
+        let rib_stub = spawn_rfc8212_rib_stub(rib_rx, 0);
+        let mut config = make_dynamic_manager_config();
+        config.global.dynamic_neighbor_limit = Some(512);
+        config.dynamic_neighbors[0].prefix = "10.30.0.0/16".to_string();
+        let mgr = PeerManager::new_with_config(
+            rx,
+            internal_rx,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            None,
+            None,
+            BgpMetrics::new(),
+            rib_tx,
+            None,
+            None,
+            config,
+        );
+        let roster = mgr.import_roster();
+        let rows = Arc::clone(&mgr.peers.published_rows);
+        let version_before = roster.load().version();
+        let rows_before = rows.load(Ordering::Relaxed);
+
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let listener_addr = listener.local_addr().unwrap();
+        let mut clients = Vec::with_capacity(count);
+        for i in 0..count {
+            let client =
+                tokio::spawn(async move { TcpStream::connect(listener_addr).await.unwrap() });
+            let (server_stream, _) = listener.accept().await.unwrap();
+            clients.push(client.await.unwrap());
+            let peer_ip = roster_burst_peer(30, i);
+            let port = 50_000 + u16::try_from(i).expect("index fits u16");
+            tx.send(PeerManagerCommand::AcceptInbound {
+                stream: server_stream,
+                peer_addr: SocketAddr::new(peer_ip, port),
+                tcp_ao_info: None,
+                tcp_ao_generation: None,
+            })
+            .await
+            .unwrap();
+        }
+        let (reply, reply_rx) = oneshot::channel();
+        tx.send(PeerManagerCommand::ListPeers { reply })
+            .await
+            .unwrap();
+        let handle = tokio::spawn(mgr.run());
+        let listed = reply_rx.await.unwrap();
+        assert_eq!(listed.len(), count);
+        let published = roster.load();
+        assert_eq!(published.peers().len(), count);
+        let publish_count = published.version() - version_before;
+        let sorted_rows = rows.load(Ordering::Relaxed) - rows_before;
+        tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+        handle.await.unwrap();
+        assert!(
+            roster.load().peers().is_empty(),
+            "shutdown after batched inbound accept must publish the empty roster"
+        );
+        rib_stub.abort();
+        drop(clients);
+        results.push((count, publish_count, sorted_rows));
+    }
+    for (count, publish_count, sorted_rows) in results {
+        let max_publishes = count.div_ceil(64) as u64;
+        let max_rows = if count <= 64 { count } else { 64 + count };
+        assert!(
+            publish_count <= max_publishes,
+            "accepting {count} queued dynamic peers should batch publishes <= {max_publishes} (got {publish_count}, rows={sorted_rows})"
+        );
+        assert!(
+            sorted_rows <= max_rows,
+            "accepting {count} queued dynamic peers should sort <= {max_rows} rows (got {sorted_rows})"
+        );
+    }
+}
+
+#[tokio::test]
+async fn shutdown_queued_behind_inbound_accept_burst_publishes_empty_roster() {
+    const COUNT: usize = 8;
+    let (tx, rx) = mpsc::channel(COUNT + 4);
+    let (_internal_tx, internal_rx) = mpsc::channel(1);
+    let (rib_tx, rib_rx) = mpsc::channel(64);
+    let rib_stub = spawn_rfc8212_rib_stub(rib_rx, 0);
+    let mut config = make_dynamic_manager_config();
+    config.global.dynamic_neighbor_limit = Some(64);
+    config.dynamic_neighbors[0].prefix = "10.31.0.0/16".to_string();
+    let mgr = PeerManager::new_with_config(
+        rx,
+        internal_rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+        None,
+        config,
+    );
+    let roster = mgr.import_roster();
+
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let listener_addr = listener.local_addr().unwrap();
+    let mut clients = Vec::with_capacity(COUNT);
+    for i in 0..COUNT {
+        let client = tokio::spawn(async move { TcpStream::connect(listener_addr).await.unwrap() });
+        let (server_stream, _) = listener.accept().await.unwrap();
+        clients.push(client.await.unwrap());
+        let peer_ip = roster_burst_peer(31, i);
+        let port = 51_000 + u16::try_from(i).expect("index fits u16");
+        tx.send(PeerManagerCommand::AcceptInbound {
+            stream: server_stream,
+            peer_addr: SocketAddr::new(peer_ip, port),
+            tcp_ao_info: None,
+            tcp_ao_generation: None,
+        })
+        .await
+        .unwrap();
+    }
+    tx.send(PeerManagerCommand::Shutdown).await.unwrap();
+    let handle = tokio::spawn(mgr.run());
+    handle.await.unwrap();
+    assert!(
+        roster.load().peers().is_empty(),
+        "shutdown queued immediately behind an AcceptInbound burst must exit and publish an empty roster"
+    );
+    rib_stub.abort();
+    drop(clients);
+}

@@ -2885,6 +2885,38 @@ impl PeerManager {
         self.session_index.get(&session_id).cloned()
     }
 
+    /// Batch consecutive queued `AcceptInbound` commands inside one
+    /// [`peer_table::RosterBatch`] (capped at the command mailbox depth of 64),
+    /// publishing before dispatching any other command or shutdown so readers
+    /// and subsequent commands observe the newly accepted peers immediately.
+    async fn dispatch_inbound_accept_burst(
+        &mut self,
+        first: PeerManagerCommand,
+    ) -> ControlFlow<()> {
+        const MAX_INBOUND_ACCEPT_BATCH: usize = 64;
+
+        let batch = self.peers.begin_batch();
+        let _ = boxed(|| self.dispatch_command(first)).await;
+        let mut next_other = None;
+        for _ in 1..MAX_INBOUND_ACCEPT_BATCH {
+            match self.rx.try_recv() {
+                Ok(next @ PeerManagerCommand::AcceptInbound { .. }) => {
+                    let _ = boxed(|| self.dispatch_command(next)).await;
+                }
+                Ok(other) => {
+                    next_other = Some(other);
+                    break;
+                }
+                Err(_) => break,
+            }
+        }
+        self.peers.end_batch(batch);
+        if let Some(other) = next_other {
+            return boxed(|| self.dispatch_command(other)).await;
+        }
+        ControlFlow::Continue(())
+    }
+
     /// Dispatch one accepted command without keeping its handler temporaries in
     /// every run-loop poll (including the independently selected reload path).
     /// This is awaited in place: command ownership and cancellation are unchanged.
@@ -3848,7 +3880,12 @@ impl PeerManager {
                         debug!("peer manager channel closed");
                         return;
                     };
-                    if boxed(|| self.dispatch_command(cmd)).await.is_break() {
+                    let flow = if matches!(cmd, PeerManagerCommand::AcceptInbound { .. }) {
+                        self.dispatch_inbound_accept_burst(cmd).await
+                    } else {
+                        boxed(|| self.dispatch_command(cmd)).await
+                    };
+                    if flow.is_break() {
                         return;
                     }
                 }

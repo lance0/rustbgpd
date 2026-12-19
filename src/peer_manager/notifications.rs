@@ -836,6 +836,12 @@ impl PeerManager {
             let mut ordered_after_collision = BTreeSet::new();
             let ready = self.deferred_session_notifications.len();
             let mut index = 0;
+            // Batch all peer-table removals across this ordinary cohort into one
+            // import-roster publication, and end the batch before
+            // `finish_notification_round` joins sessions or waits on RIB barriers
+            // so concurrent `GetPolicyStats` readers never observe an exited
+            // session in a stale published roster.
+            let batch = self.peers.begin_batch();
             for _ in 0..ready {
                 let Some((peer, notification)) = self.deferred_session_notifications.get(index)
                 else {
@@ -862,6 +868,7 @@ impl PeerManager {
                 })
                 .await;
             }
+            self.peers.end_batch(batch);
             self.finish_notification_round(retirements).await;
             // A newly deferred ordinary retirement belongs to the next
             // finite cohort; only collision selection runs on its own.
