@@ -6465,12 +6465,21 @@ impl RibManager {
                 );
                 self.retire_eor_grace_interface(interface);
             }
+            RibUpdate::CaptureRetainedRedial {
+                peer,
+                session_id,
+                boundary,
+            } => {
+                self.capture_retained_redial(peer, session_id, &boundary);
+            }
             RibUpdate::EndRetainedThrough {
                 peer,
                 through,
+                before_redial,
                 reply,
             } => {
-                let _ = reply.send(self.end_retained_through(peer, through));
+                let _ =
+                    reply.send(self.end_retained_through(peer, through, before_redial.as_ref()));
             }
             RibUpdate::ReleasePeer { peer } => self.handle_release_peer(peer),
             RibUpdate::RebindPeer { peer, endpoint } => self.handle_rebind_peer(peer, endpoint),
