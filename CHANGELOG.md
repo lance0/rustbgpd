@@ -212,10 +212,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Route-server clients using per-client best can share more export-policy
   reload work. Clients that may need a different fallback route still get
   an individual update when the alternatives change.
-- A sequential configuration reload now applies all added and changed named
-  policies in one step. A peer that uses several of them gets one Route
-  Refresh, peers that use none are not queried, and only the final set of
-  policies has to be valid.
+- A sequential configuration reload now applies all added and changed policy
+  definitions in one step. A peer that uses several of them is updated once
+  instead of once per definition, peers that use none are not queried, and only
+  the final set of definitions has to be valid.
 
 ### Removed
 
@@ -1237,7 +1237,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   retargeted to a different file that the daemon has not accepted, even if that
   file is byte-identical to the accepted config.
   **Operator-visible:** API config mutations and transaction applies now return
-  a stale-config refusal until SIGHUP adopts the new symlink target instead of
+  a stale-config refusal until SIGHUP or a restart adopts the new symlink target instead of
   overwriting the unaccepted target and invalidating subsequent external-source
   verification.
 - A session task that crashed while a reload turned a static neighbor's
@@ -1340,9 +1340,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   routes without an `ORIGINATOR_ID` of their own are sent again to members of
   a shared iBGP update group. Before, those members kept the old
   `ORIGINATOR_ID`.
-- With optimal route reflection, a burst of BGP-LS updates no longer delays a
-  graceful-restart expiry that comes due during the burst, and a peer that
-  registers during the burst still gets its initial table and End-of-RIB.
+- With optimal route reflection, BGP-LS updates that arrive after a
+  graceful-restart expiry comes due no longer delay that expiry. A peer that
+  registers during a burst of BGP-LS updates still gets its initial table and
+  End-of-RIB.
 
 ### Documentation
 
@@ -1601,15 +1602,15 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   on the neighbor or peer-group for an adjacent AS under common administration
   whose validation state is trusted.
 - **Import changes and dynamic neighbors:** a committed import policy change now
-  withdraws every route kept for a dynamic neighbor that is down, including
-  routes the new policy would permit. Changed contents of a dataset that the
-  policy uses count as a change. If rustbgpd cannot confirm the withdrawal after
+  withdraws the routes that a dynamic neighbor that is down announced under the
+  old policy, including routes the new policy would permit. Changed contents of
+  a dataset that the policy uses count as a change. If rustbgpd cannot confirm the withdrawal after
   a configuration transaction has persisted, restart the daemon before the next
   change. See [Import replay and graceful
   restart](docs/reference/reload-matrix.md#import-replay-and-graceful-restart).
 - **Config behind a symlink:** after you point the launch config symlink at
-  another file, send SIGHUP first. API changes that save the config, and
-  transaction applies, are refused until a reload accepts the new target.
+  another file, send SIGHUP or restart the daemon first. API changes that save
+  the config, and transaction applies, are refused until then.
 - **Policy directories behind a symlink:** pointing a configured policy root at
   another directory no longer takes effect on an unchanged SIGHUP for callers
   below `operator_only`. Change the configured path and reload, or restart the
