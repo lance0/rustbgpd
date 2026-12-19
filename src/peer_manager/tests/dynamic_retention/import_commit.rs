@@ -174,6 +174,350 @@ async fn failed_transaction_preserves_retention_and_deadline() {
     transaction(false).await;
 }
 
+async fn wait_for_retired_member_with_stale(
+    tx: &mpsc::Sender<rustbgpd_api::peer_types::PeerManagerCommand>,
+    rib_tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let (reply, listed) = oneshot::channel();
+            tx.send(rustbgpd_api::peer_types::PeerManagerCommand::ListPeers { reply })
+                .await
+                .unwrap();
+            let empty = listed.await.unwrap().is_empty();
+            if empty && retention(rib_tx, peer).await.stale_routes == 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the dynamic member retires with its route retained");
+}
+
+/// A dynamic member that accepts a route under the staged candidate and goes
+/// down during the transaction keeps that route retained. The publication
+/// then fails, the daemon restores the prior deny chain, and the route the
+/// discarded candidate allowed must not stay in use.
+#[tokio::test]
+async fn failed_publish_withdraws_a_route_the_discarded_policy_allowed() {
+    let (mut mgr, _, rib) = manager_with_rib();
+    mgr.replace_current_config(load_test_config(&tightened()));
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let mut client = accept(&mut mgr).await;
+    let mut open = restarting_open(MEMBER_ASN);
+    open.capabilities.push(Capability::RouteRefresh);
+    establish_with_open(&mut mgr, &mut client, MEMBER, open).await;
+    let peer = mgr.rib_peer_of(&key(MEMBER));
+    let rib_tx = mgr.rib_tx.clone();
+    let (tx, rx) = mpsc::channel(16);
+    let (internal, internal_rx) = mpsc::channel(2);
+    mgr.rx = rx;
+    mgr.internal_rx = Some(internal_rx);
+    let task = tokio::spawn(mgr.run());
+    let callback_tx = tx.clone();
+    let callback_rib = rib_tx.clone();
+    let failure =
+        crate::config_transaction_control::apply_live_policy_test_transaction_failing_publish(
+            tx.clone(),
+            internal,
+            tier_authorized_uds_test_config(CONFIG),
+            async move {
+                announce_burst(&mut client, 1, 1).await;
+                until_retention(&callback_rib, peer, |n, _| n == 1).await;
+                drop(client);
+                wait_for_retired_member_with_stale(&callback_tx, &callback_rib, peer).await;
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            failure,
+            rustbgpd_api::server::ConfigTransactionApplyError::FullyCompensated(_)
+        ),
+        "{failure:?}"
+    );
+    let after = retention(&rib_tx, peer).await;
+    assert_eq!(
+        after.stale_routes, 0,
+        "the restored deny chain must withdraw the discarded policy's route"
+    );
+    assert_eq!(loc_rib_count(&rib_tx).await, 0);
+    task.abort();
+    rib.abort();
+}
+
+#[tokio::test]
+async fn failed_publish_keeps_routes_of_a_member_already_down_before_the_change() {
+    let (mut mgr, peer, rib) = fixture().await;
+    let rib_tx = mgr.rib_tx.clone();
+    let before = retention(&rib_tx, peer).await;
+    let (tx, rx) = mpsc::channel(16);
+    let (internal, internal_rx) = mpsc::channel(2);
+    mgr.rx = rx;
+    mgr.internal_rx = Some(internal_rx);
+    let task = tokio::spawn(mgr.run());
+    let failure =
+        crate::config_transaction_control::apply_live_policy_test_transaction_failing_publish(
+            tx.clone(),
+            internal,
+            tier_authorized_uds_test_config(&tightened()),
+            async {},
+        )
+        .await;
+    assert!(
+        matches!(
+            failure,
+            rustbgpd_api::server::ConfigTransactionApplyError::FailedPrecondition(_)
+        ),
+        "{failure:?}"
+    );
+    let after = retention(&rib_tx, peer).await;
+    assert_eq!(after.stale_routes, 1);
+    assert_eq!(after.next_deadline, before.next_deadline);
+    assert_eq!(loc_rib_count(&rib_tx).await, 1);
+    task.abort();
+    rib.abort();
+}
+
+/// The candidate denies 10.1.0.0/24 and permits 10.2.0.0/24, while CONFIG
+/// permits both. The restored CONFIG allows a fresh route from the reconnect,
+/// and the candidate's deny chain covers the retained route it discards.
+fn old_prefix_policy() -> String {
+    CONFIG.replace(
+        "[policy.definitions.filter]\ndefault_action = \"permit\"",
+        "[policy.definitions.filter]\ndefault_action = \"deny\"\n\
+         [[policy.definitions.filter.statements]]\n\
+         action = \"permit\"\nprefix = \"10.2.0.0/24\"",
+    )
+}
+
+#[tokio::test]
+async fn failed_publish_rollback_keeps_a_reconnected_members_fresh_route() {
+    let (mut mgr, peer, rib) = fixture().await;
+    // Mark the retained member as exposed to the discarded candidate, as a
+    // session that ended during the change would be. It reconnects before
+    // staging and announces a fresh route the restored policy allows.
+    mgr.retained_dynamic
+        .get_mut(&key(MEMBER))
+        .unwrap()
+        .rollback_purge = true;
+    let mut client = accept(&mut mgr).await;
+    let mut open = restarting_open(MEMBER_ASN);
+    open.capabilities.push(Capability::RouteRefresh);
+    establish_with_open(&mut mgr, &mut client, MEMBER, open).await;
+    announce_burst(&mut client, 2, 1).await;
+    until_retention(&mgr.rib_tx, peer, |n, r| n == 2 && r.stale_routes == 1).await;
+    let rib_tx = mgr.rib_tx.clone();
+    let (tx, rx) = mpsc::channel(16);
+    let (internal, internal_rx) = mpsc::channel(2);
+    mgr.rx = rx;
+    mgr.internal_rx = Some(internal_rx);
+    let task = tokio::spawn(mgr.run());
+    let failure =
+        crate::config_transaction_control::apply_live_policy_test_transaction_failing_publish(
+            tx.clone(),
+            internal,
+            tier_authorized_uds_test_config(&old_prefix_policy()),
+            async {},
+        )
+        .await;
+    assert!(
+        matches!(
+            failure,
+            rustbgpd_api::server::ConfigTransactionApplyError::FullyCompensated(_)
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 0);
+    assert_eq!(loc_rib_count(&rib_tx).await, 1);
+    assert_only_relearned_prefix(&rib_tx).await;
+    drop(client);
+    task.abort();
+    rib.abort();
+}
+
+#[tokio::test]
+async fn failed_publish_keeps_routes_when_the_import_policy_did_not_change() {
+    let (mut mgr, _, rib) = manager_with_rib();
+    mgr.replace_current_config(load_test_config(CONFIG));
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let mut client = accept(&mut mgr).await;
+    let mut open = restarting_open(MEMBER_ASN);
+    open.capabilities.push(Capability::RouteRefresh);
+    establish_with_open(&mut mgr, &mut client, MEMBER, open).await;
+    let peer = mgr.rib_peer_of(&key(MEMBER));
+    let rib_tx = mgr.rib_tx.clone();
+    let (tx, rx) = mpsc::channel(16);
+    let (internal, internal_rx) = mpsc::channel(2);
+    mgr.rx = rx;
+    mgr.internal_rx = Some(internal_rx);
+    let task = tokio::spawn(mgr.run());
+    let callback_tx = tx.clone();
+    let callback_rib = rib_tx.clone();
+    let (deadline_tx, deadline_rx) = oneshot::channel();
+    let candidate = CONFIG.replace(
+        "import_policy_chain = [\"filter\"]",
+        "import_policy_chain = [\"filter\"]\nexport_policy_chain = [\"unrelated\"]",
+    );
+    let failure =
+        crate::config_transaction_control::apply_live_policy_test_transaction_failing_publish(
+            tx.clone(),
+            internal,
+            tier_authorized_uds_test_config(&candidate),
+            async move {
+                announce_burst(&mut client, 1, 1).await;
+                until_retention(&callback_rib, peer, |n, _| n == 1).await;
+                drop(client);
+                wait_for_retired_member_with_stale(&callback_tx, &callback_rib, peer).await;
+                deadline_tx
+                    .send(retention(&callback_rib, peer).await.next_deadline)
+                    .unwrap();
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            failure,
+            rustbgpd_api::server::ConfigTransactionApplyError::FullyCompensated(_)
+        ),
+        "{failure:?}"
+    );
+    let after = retention(&rib_tx, peer).await;
+    assert_eq!(after.stale_routes, 1);
+    assert_eq!(after.next_deadline, deadline_rx.await.unwrap());
+    assert_eq!(loc_rib_count(&rib_tx).await, 1);
+    task.abort();
+    rib.abort();
+}
+
+#[tokio::test]
+async fn failed_publish_keeps_an_older_committed_purge_owed() {
+    let (mut mgr, _, rib) = manager_with_rib();
+    mgr.replace_current_config(load_test_config(&tightened()));
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let other = Ipv4Addr::new(127, 0, 0, 10);
+    let other_addr = IpAddr::V4(other);
+    let other_peer = keep(&mut mgr, other_addr, 2).await;
+    let other_session = mgr.retained_dynamic[&key(other_addr)].last_session.unwrap();
+    mgr.retention.outstanding_imports.insert(
+        (
+            key(other_addr),
+            super::super::super::retained_dynamic::ImportRetry::Unconfirmed,
+        ),
+        (other_peer, other_session),
+    );
+    let other_before = retention(&mgr.rib_tx, other_peer).await;
+    let mut client = accept(&mut mgr).await;
+    let mut open = restarting_open(MEMBER_ASN);
+    open.capabilities.push(Capability::RouteRefresh);
+    establish_with_open(&mut mgr, &mut client, MEMBER, open).await;
+    let peer = mgr.rib_peer_of(&key(MEMBER));
+    let rib_tx = mgr.rib_tx.clone();
+    let (tx, rx) = mpsc::channel(16);
+    let (internal, internal_rx) = mpsc::channel(2);
+    mgr.rx = rx;
+    mgr.internal_rx = Some(internal_rx);
+    let task = tokio::spawn(mgr.run());
+    let callback_tx = tx.clone();
+    let callback_rib = rib_tx.clone();
+    let failure =
+        crate::config_transaction_control::apply_live_policy_test_transaction_failing_publish(
+            tx.clone(),
+            internal,
+            tier_authorized_uds_test_config(CONFIG),
+            async move {
+                announce_burst(&mut client, 1, 1).await;
+                until_retention(&callback_rib, peer, |n, _| n == 2).await;
+                drop(client);
+                wait_for_retired_member_with_stale(&callback_tx, &callback_rib, peer).await;
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            failure,
+            rustbgpd_api::server::ConfigTransactionApplyError::FullyCompensated(_)
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(retention(&rib_tx, peer).await.stale_routes, 0);
+    let other_after = retention(&rib_tx, other_peer).await;
+    assert_eq!(other_after.stale_routes, 1);
+    assert_eq!(other_after.next_deadline, other_before.next_deadline);
+    assert_eq!(loc_rib_count(&rib_tx).await, 1);
+    let (reply, committed) = oneshot::channel();
+    tx.send(PeerManagerCommand::CommitConfigSnapshotStage { reply })
+        .await
+        .unwrap();
+    committed.await.unwrap().unwrap();
+    assert_eq!(retention(&rib_tx, other_peer).await.stale_routes, 0);
+    assert_eq!(loc_rib_count(&rib_tx).await, 0);
+    task.abort();
+    rib.abort();
+}
+
+#[tokio::test]
+async fn unconfirmed_rollback_withdrawal_fences_like_other_rollback_debt() {
+    let (mut mgr, _, rib) = manager_with_rib();
+    mgr.replace_current_config(load_test_config(&tightened()));
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let mut client = accept(&mut mgr).await;
+    let mut open = restarting_open(MEMBER_ASN);
+    open.capabilities.push(Capability::RouteRefresh);
+    establish_with_open(&mut mgr, &mut client, MEMBER, open).await;
+    let peer = mgr.rib_peer_of(&key(MEMBER));
+    let query_rib = mgr.rib_tx.clone();
+    let relay_rib = query_rib.clone();
+    let mut held = hold_rib(&mut mgr);
+    let relay = tokio::spawn(async move {
+        while let Some(update) = held.recv().await {
+            if let RibUpdate::EndRetainedThrough { reply, .. } = update {
+                let _ = reply.send(rustbgpd_rib::RetainedEnd::Unproven);
+                continue;
+            }
+            if relay_rib.send(update).await.is_err() {
+                break;
+            }
+        }
+    });
+    let (tx, rx) = mpsc::channel(16);
+    let (internal, internal_rx) = mpsc::channel(2);
+    mgr.rx = rx;
+    mgr.internal_rx = Some(internal_rx);
+    let task = tokio::spawn(mgr.run());
+    let callback_tx = tx.clone();
+    let callback_rib = query_rib.clone();
+    let failure =
+        crate::config_transaction_control::apply_live_policy_test_transaction_failing_publish(
+            tx.clone(),
+            internal,
+            tier_authorized_uds_test_config(CONFIG),
+            async move {
+                announce_burst(&mut client, 1, 1).await;
+                until_retention(&callback_rib, peer, |n, _| n == 1).await;
+                drop(client);
+                wait_for_retired_member_with_stale(&callback_tx, &callback_rib, peer).await;
+            },
+        )
+        .await;
+    assert!(
+        matches!(
+            failure,
+            rustbgpd_api::server::ConfigTransactionApplyError::RecoveryRequired {
+                reason: rustbgpd_api::runtime_config_settlement::RuntimeConfigFenceReason::KnownDivergence,
+                ..
+            }
+        ),
+        "{failure:?}"
+    );
+    assert_eq!(retention(&query_rib, peer).await.stale_routes, 1);
+    task.abort();
+    relay.abort();
+    rib.abort();
+}
+
 #[tokio::test]
 async fn reconnect_before_open_still_purges_the_previous_registration() {
     let (mut mgr, peer, rib) = fixture().await;

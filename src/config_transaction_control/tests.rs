@@ -1997,7 +1997,7 @@ async fn fake_typed_transaction_manager_actor(
                 *snapshot_toml.lock().await =
                     crate::config::persisted_config_document(rollback.previous())
                         .expect("typed fake restored config must serialize");
-                if transaction_test_reply(reply, (), fault).await {
+                if transaction_test_reply(reply, Ok(()), fault).await {
                     control.faults.restored(TransactionTestActor::Typed);
                 }
             }
@@ -2323,6 +2323,55 @@ pub(crate) async fn apply_live_policy_test_transaction(
             "{error:?}"
         );
     }
+}
+
+/// Drive one live-policy transaction whose persistence stage is acknowledged
+/// and whose publication is refused after `after_apply` runs. The runtime
+/// policy apply has completed when the callback runs; the staged candidate is
+/// still live, so the transaction rolls both back on the refused publication.
+pub(crate) async fn apply_live_policy_test_transaction_failing_publish<F>(
+    peers: mpsc::Sender<PeerManagerCommand>,
+    internal: mpsc::Sender<InternalCommand>,
+    candidate_toml: String,
+    after_apply: F,
+) -> ConfigTransactionApplyError
+where
+    F: Future<Output = ()>,
+{
+    let plan = plan_candidate(&peers, candidate_toml.clone(), String::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(plan.status, RuntimeConfigTransactionStatus::Committable);
+    let (config_tx, mut config_rx) = mpsc::channel(1);
+    let apply = apply_config_transaction_with_internal(
+        deps(None, peers, Some(config_tx), Vec::new()),
+        proto::ApplyConfigTransactionRequest {
+            expected_runtime_snapshot_token: plan.runtime_snapshot_token,
+            candidate_toml,
+            ..Default::default()
+        },
+        internal,
+    );
+    let save = async {
+        let Some(ConfigEvent::ConfigTransactionCommitted { ack: Some(ack), .. }) =
+            config_rx.recv().await
+        else {
+            panic!("expected a persistence request");
+        };
+        let ConfigPersistAck::Staged { staged, commit } = ack else {
+            panic!("a live policy transaction stages before applying");
+        };
+        let _ = staged.send(Ok(()));
+        let reply = commit
+            .await
+            .expect("the live policy apply requests publication");
+        after_apply.await;
+        let _ = reply.send(ConfigPersistCommitOutcome::NotPublished(
+            "test refused persistence".to_string(),
+        ));
+    };
+    let (result, ()) = tokio::join!(apply, save);
+    result.unwrap_err()
 }
 
 fn dynamic_live_policy_toml(action: &str) -> String {
@@ -4479,7 +4528,7 @@ families = ["ipv4_unicast"]
                 }
                 InternalCommand::RestoreTransactionConfig { rollback, reply } => {
                     *current.lock().await = rollback.previous().clone();
-                    let _ = reply.send(());
+                    let _ = reply.send(Ok(()));
                 }
                 InternalCommand::ReplaceConfigSnapshot { .. }
                 | InternalCommand::PreflightReloadGeneration { .. }

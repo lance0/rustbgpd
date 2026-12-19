@@ -2401,8 +2401,18 @@ impl PeerManager {
         debug_assert!(self.import_retention_scope.is_some());
         self.import_retention_scope = None;
         if !committed {
-            self.discard_pending_import_retention();
-            return Ok(());
+            if self.config_snapshot_staged {
+                // The transaction owner restores the prior snapshot and
+                // settles its exposed retained members after that restore.
+                self.discard_pending_import_retention();
+                return Ok(());
+            }
+            return self.rollback_import_retention().await.map_err(|message| {
+                PolicySnapshotFailure::ambiguous_code(
+                    RuntimeConfigPolicyFailureCode::RollbackPendingDebt,
+                    message,
+                )
+            });
         }
         if self.config_snapshot_staged {
             // The config transaction owns the next persistence boundary; its
@@ -2775,6 +2785,53 @@ impl PeerManager {
             self.outstanding_import_retention.insert(peer_key.clone());
         }
         settled
+    }
+
+    /// After a transaction rollback restored the prior config, withdraw only
+    /// the retained dynamic routes whose session could have accepted the
+    /// discarded policy. Members that were already down before the change
+    /// drop their forward claim and keep their rows and deadline. Older
+    /// committed retries stay outstanding.
+    pub(super) async fn rollback_import_retention(&mut self) -> Result<(), String> {
+        for key in &self.pending_import_retention {
+            if !self.outstanding_import_retention.contains(key)
+                && let Some(peer) = self.peers.get(key)
+            {
+                peer.handle().retained_connection_state().settle_redial();
+            }
+        }
+        self.pending_import_retention.clear();
+        self.retention.claim_on_retirement.clear();
+        let mut forward = std::mem::take(&mut self.retention.pending_imports);
+        let mut exposed = std::collections::BTreeMap::new();
+        for (key, retained) in &self.retained_dynamic {
+            if !retained.rollback_purge || !retained.theirs {
+                continue;
+            }
+            let Some(claim) = forward
+                .remove(key)
+                .or_else(|| retained.slot.get().zip(retained.last_session))
+            else {
+                continue;
+            };
+            exposed.insert(key.clone(), claim);
+        }
+        self.retention.pending_imports = exposed;
+        if self.retention.pending_imports.is_empty() {
+            return Ok(());
+        }
+        let mut failures = Vec::new();
+        self.settle_retained_imports(&mut LazyRibBudget::default(), &mut failures)
+            .await;
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures
+                .into_iter()
+                .map(|(peer, reason)| format!("{peer}: {reason}"))
+                .collect::<Vec<_>>()
+                .join("; "))
+        }
     }
 
     /// The transaction never committed. Drop its forward claims here; the

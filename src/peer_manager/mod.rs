@@ -779,7 +779,7 @@ pub(crate) enum InternalCommand {
     /// [`InternalCommand::StageTransactionConfig`].
     RestoreTransactionConfig {
         rollback: TransactionConfigRollbackToken,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
@@ -4056,11 +4056,12 @@ impl PeerManager {
                             );
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
-                            // Discard only the uncommitted forward claims.
-                            // A restored session may still owe a replay.
-                            self.discard_pending_import_retention();
+                            // Withdraw only retained routes the ended
+                            // session could have accepted under the
+                            // discarded policy; other forward claims drop.
+                            let result = boxed(|| self.rollback_import_retention()).await;
                             self.metrics.record_policy_generation_loaded();
-                            let _ = reply.send(());
+                            let _ = reply.send(result);
                         }
                         None => {}
                     }

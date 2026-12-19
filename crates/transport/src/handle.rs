@@ -2036,6 +2036,20 @@ impl RetainedConnectionState {
         current.redial.is_some() || matches!(current.claim, ImportClaim::Bound { .. })
     }
 
+    /// Whether this connection retained rows it may have accepted under an
+    /// uncommitted changed import chain. A rollback must withdraw those rows
+    /// rather than keep the retention; continuous downtime does not.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn import_change_exposed(&self) -> bool {
+        matches!(
+            self.lock_ref().claim,
+            ImportClaim::Bound {
+                predates_change: false
+            }
+        )
+    }
+
     /// Any live claim: a retention already bound to the change, or an
     /// Established install still owing its replay.
     pub(crate) fn import_retention_claim(&self) -> bool {
@@ -3186,6 +3200,15 @@ impl PeerHandle {
     #[must_use]
     pub fn capture_import_retention_purge(&self) -> bool {
         self.gr_retained_connection.import_purge()
+    }
+
+    /// Whether this session may hold routes accepted under an uncommitted
+    /// changed import chain. A rollback must withdraw them; continuous
+    /// downtime does not qualify.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn import_change_exposed(&self) -> bool {
+        self.gr_retained_connection.import_change_exposed()
     }
 
     /// Whether an import change still owes this session something: a

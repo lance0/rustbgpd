@@ -357,9 +357,11 @@ counts as an import change. A down static neighbor with stale routes
 blocks that dataset reload before publication. A retained dynamic neighbor
 does not: rustbgpd withdraws its old routes only if the generation commits.
 A rollback, unchanged contents or an export-only reference leaves them alone.
-While the session's disconnect notice is still queued, the member is
-still on the active roster. If the dataset preflight refuses the reload,
-nothing changes. Retry after the member leaves that roster.
+A dynamic member that was connected during the change and could have accepted
+routes under the discarded policy is different: rollback withdraws those
+retained routes. While the session's disconnect notice is still queued, the
+member is still on the active roster. If the dataset preflight refuses the
+reload, nothing changes. Retry after the member leaves that roster.
 
 For an accept-any range (`remote_asn = 0`), the import policy at acceptance
 includes the external `honor_blackhole` and `honor_graceful_shutdown` rules
@@ -403,7 +405,9 @@ change staged after that second drop, the next commit can prematurely
 withdraw routes learned between the two drops. If retained unicast routes
 share the restart with VPN or other families whose supplier cannot be
 verified, rustbgpd reports the selective withdrawal as unconfirmed. An
-unconfirmed withdrawal after persistence requires a restart.
+unconfirmed withdrawal after persistence requires a restart. An unconfirmed
+withdrawal on a configuration transaction rollback fences configuration
+changes for recovery.
 
 Rollback changes the import policy again. If the peer could have sent routes
 under the discarded policy, rustbgpd withdraws its retained routes or, on
