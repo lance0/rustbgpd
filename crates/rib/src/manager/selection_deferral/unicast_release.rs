@@ -20,7 +20,7 @@ use crate::outbound_credit::CHUNK_ROWS;
 
 const INVENTORY_STEPS: usize = 256;
 const SELECTION_STEPS: usize = 1024;
-const PEERS_PER_STEP: usize = 32;
+pub(in crate::manager) const PEERS_PER_STEP: usize = 32;
 
 #[derive(Default)]
 pub(in crate::manager) struct UnicastReleases {
@@ -410,12 +410,19 @@ impl RibManager {
 
     /// A marker visit can release the member's proof of its actual admitted rows.
     pub(in crate::manager) fn marker_waits_for_distribution(&self) -> bool {
-        self.unicast_distribution_pending()
-            && self
-                .unicast_release
-                .jobs
-                .front()
-                .is_some_and(|job| matches!(job.phase, Phase::Markers))
+        if !self.unicast_distribution_pending() {
+            return false;
+        }
+        debug_assert!(
+            !self.pending_route_batches.is_empty()
+                || self.pending_evpn_fanout.is_some()
+                || self.distribution_window_open(),
+            "marker wait requires a pending route batch, EVPN fanout, or open window"
+        );
+        self.unicast_release
+            .jobs
+            .front()
+            .is_some_and(|job| matches!(job.phase, Phase::Markers))
     }
 
     pub(in crate::manager) fn release_delivery_pending(&self) -> bool {

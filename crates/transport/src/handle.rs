@@ -13,7 +13,8 @@ use bytes::Bytes;
 use rustbgpd_bmp::BmpEvent;
 use rustbgpd_fsm::SessionState;
 use rustbgpd_policy::PolicyChain;
-use rustbgpd_rib::{PeerId, RibUpdate};
+use rustbgpd_rib::update::RetainedRedial;
+use rustbgpd_rib::{PeerId, RetainedEnd, RibUpdate};
 use rustbgpd_telemetry::BgpMetrics;
 use rustbgpd_wire::{Afi, BgpRole, Prefix, Safi};
 use tokio::net::TcpStream;
@@ -838,11 +839,10 @@ pub enum PeerCommand {
     /// policy transaction committed, through this session's ordered queue:
     /// the session's own earlier RIB messages, including a
     /// `PeerGracefulRestart` still held in its backlog, reach the RIB ahead
-    /// of the end. Another connection's retention, a new Established, a
-    /// restore or a stop clears the claim and the command does nothing.
+    /// of the end. A redial requires the RIB's selective end receipt.
     PurgeImportRetention {
-        /// Reply channel for success/failure.
-        reply: oneshot::Sender<Result<(), PeerCommandError>>,
+        /// An owner-checked down end needs only ordered admission.
+        reply: oneshot::Sender<Result<Option<oneshot::Receiver<RetainedEnd>>, PeerCommandError>>,
     },
     /// A dynamic member ended before the manager processed its idle notice.
     /// Order the committed withdrawal behind that end. Only the RIB can
@@ -1655,7 +1655,7 @@ enum ImportClaim {
     /// it for the enclosing operation's commit.
     Replay(ReplayClaim),
     /// Commit ends this retention. Rollback can spare it only if the install
-    /// found it already down: a new Established epoch clears the whole claim.
+    /// found it already down. A redial saves the cutoff before clearing it.
     Bound { predates_change: bool },
 }
 
@@ -1665,6 +1665,10 @@ struct RetainedConnectionValue {
     /// Even clearing retention is actor progress that inheritance must preserve.
     session_written: bool,
     claim: ImportClaim,
+    /// Kept across subsequent connections until commit is confirmed or discarded.
+    /// A different actor already has a distinct supplier ID; only a reused
+    /// ID needs a generation boundary stamped before the next `PeerUp`.
+    redial: Option<(u64, Option<Arc<RetainedRedial>>)>,
 }
 
 /// One basic ROUTE-REFRESH request's completion receipt.
@@ -1734,11 +1738,43 @@ impl RetainedConnectionState {
             .retained
     }
 
+    /// A new connection clears link provenance and replay state, not a
+    /// staged withdrawal. Publish its cutoff atomically with that transition.
+    pub(crate) fn establish(&self, id: u64) -> Option<Arc<RetainedRedial>> {
+        let mut current = self.lock_ref();
+        let retained = current.retained.take();
+        let bound = matches!(current.claim, ImportClaim::Bound { .. });
+        current.claim = ImportClaim::None;
+        current.session_written = true;
+        if bound && let Some(retained) = retained {
+            let through = retained.session_id;
+            let boundary = (through == id).then(Arc::default);
+            current.redial = Some((through, boundary.clone()));
+            return boundary;
+        }
+        None
+    }
+
+    pub(crate) fn redial(&self) -> Option<(u64, Option<Arc<RetainedRedial>>)> {
+        self.lock_ref().redial.clone()
+    }
+
+    /// Release the transaction's cutoff. A superseded stage must not
+    /// recreate it on a subsequent redial. Keep any committed replay.
+    #[doc(hidden)]
+    pub fn settle_redial(&self) {
+        let mut current = self.lock_ref();
+        current.redial = None;
+        match &mut current.claim {
+            ImportClaim::Replay(claim) if !claim.committed.is_empty() => claim.provisional = None,
+            _ => current.claim = ImportClaim::None,
+        }
+    }
+
     /// Write the retention value generically: a carrier refresh updates the
     /// stamp of the retention already named, and existing callers seed one.
-    /// A retention-less write is always an actor transition (a new
-    /// Established epoch, an administrative purge, this actor's own late
-    /// end), so it invalidates any claim even when the cell was already
+    /// A retention-less write is an administrative purge or this actor's
+    /// own late end. It invalidates the link claim even when the cell was already
     /// empty. Only a changed install while down or a retaining end can bind
     /// a claim; this generic provenance write cannot.
     pub(crate) fn set(&self, retained: Option<crate::session::RetainedConnection>) {
@@ -1991,16 +2027,34 @@ impl RetainedConnectionState {
         }
     }
 
+    pub(crate) fn bound_import_purge(&self) -> bool {
+        matches!(self.lock_ref().claim, ImportClaim::Bound { .. })
+    }
+
     pub(crate) fn import_purge(&self) -> bool {
-        let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        matches!(&current.claim, ImportClaim::Bound { .. })
+        let current = self.lock_ref();
+        current.redial.is_some() || matches!(current.claim, ImportClaim::Bound { .. })
+    }
+
+    /// Whether this connection was already down before the uncommitted
+    /// import change and never became Established since. A retirement in
+    /// that state keeps its pre-change retained rows on rollback.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn import_claim_predates_change(&self) -> bool {
+        matches!(
+            self.lock_ref().claim,
+            ImportClaim::Bound {
+                predates_change: true
+            }
+        )
     }
 
     /// Any live claim: a retention already bound to the change, or an
     /// Established install still owing its replay.
     pub(crate) fn import_retention_claim(&self) -> bool {
         let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        !matches!(&current.claim, ImportClaim::None)
+        current.redial.is_some() || !matches!(&current.claim, ImportClaim::None)
     }
 
     /// Test-support: whether the committed chain still owes a replay,
@@ -2041,6 +2095,7 @@ impl RetainedConnectionState {
             }
             ImportClaim::None => None,
         }
+        .or_else(|| current.redial.as_ref().map(|(through, _)| *through))
     }
 
     #[cfg(test)]
@@ -2061,18 +2116,19 @@ impl RetainedConnectionState {
     /// that acknowledged the install can owe its replay. A retention or an
     /// end this successor creates clears the inherited claim on its own.
     pub(crate) fn inherit(&self, previous: &Self) {
-        let (retained, claim) = {
+        let (retained, claim, redial) = {
             let value = previous.0.lock().unwrap_or_else(PoisonError::into_inner);
             let claim = match value.claim {
                 ImportClaim::Bound { predates_change } => ImportClaim::Bound { predates_change },
                 ImportClaim::None | ImportClaim::Replay(_) => ImportClaim::None,
             };
-            (value.retained, claim)
+            (value.retained, claim, value.redial.clone())
         };
         let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if !current.session_written {
             current.retained = retained;
             current.claim = claim;
+            current.redial = redial;
         }
     }
 }
@@ -3112,18 +3168,46 @@ impl PeerHandle {
         self.gr_retained_connection.inherit(previous);
     }
 
+    /// Move a retired supplier's claim to the manager's selective batch
+    /// at commit. Only the inherited registration fences its delivery.
+    /// This actor's own ends and marked redials need its session FIFO.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn take_inherited_import_supplier(&self) -> Option<u64> {
+        let predecessor = self.established.registration.supersedes()?;
+        let mut current = self.gr_retained_connection.lock_ref();
+        let through = match (&current.claim, &current.redial) {
+            (ImportClaim::Bound { .. }, _) if current.retained?.session_id == predecessor => {
+                predecessor
+            }
+            (ImportClaim::None, Some((through, None))) => *through,
+            _ => return None,
+        };
+        current.claim = ImportClaim::None;
+        current.redial = None;
+        Some(through)
+    }
+
     /// Whether an acknowledged forward import change still owes a retention's
     /// end, read from the actor's published cell. True only when a retention
     /// exists and is already bound to the change. False when no purge is owed:
     /// no retention predated the change, the Established install still owes
-    /// its Route Refresh, or a later retention, an Established transition, a
-    /// restore or a stop superseded it. The actor re-checks the flag when the
+    /// its Route Refresh, or a restore or a stop superseded it. Redial keeps
+    /// the preceding supplier's cutoff. The actor re-checks the flag when the
     /// ordered purge command arrives, so this read only decides whether to
     /// send it.
     #[doc(hidden)]
     #[must_use]
     pub fn capture_import_retention_purge(&self) -> bool {
         self.gr_retained_connection.import_purge()
+    }
+
+    /// Whether this session was already down before the uncommitted import
+    /// change and never reached Established since.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn import_claim_predates_change(&self) -> bool {
+        self.gr_retained_connection.import_claim_predates_change()
     }
 
     /// Whether an import change still owes this session something: a

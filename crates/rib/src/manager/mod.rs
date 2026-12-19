@@ -851,6 +851,8 @@ pub struct RibManager {
     /// The same lists for `VPNv4` and `VPNv6`, keyed by RD and prefix,
     /// boxed: they are idle unless a VPN receiver owes its family whole.
     owed_vpn_rows: Box<[outbound_owing::OwedRows<rustbgpd_wire::VpnRouteKey>; 2]>,
+    /// Global and VPN `FlowSpec`, one shared log per negotiated family.
+    owed_flowspec_rows: Box<[outbound_owing::OwedRows<outbound_owing::FlowRow>; 4]>,
     /// Receivers the owed-row cap evicted ([`Self::cap_owed_rows`]): dirty,
     /// except a group member, which the resync tick makes dirty one a tick
     /// and which keeps its debt (and a cursor no drain reads) until its
@@ -3144,7 +3146,7 @@ struct PendingRoutesReceived {
     flowspec_announced: std::vec::IntoIter<crate::route::FlowSpecRoute>,
     evpn_withdrawn: std::vec::IntoIter<rustbgpd_wire::EvpnRouteKey>,
     evpn_announced: std::vec::IntoIter<crate::route::EvpnRibRoute>,
-    validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+    validated_with: Option<crate::update::ValidationProvenance>,
     phase: PendingRoutePhase,
     /// A chunk of this batch parked its EVPN fanout; the batch continues,
     /// or finishes its message, once [`RibManager::pending_evpn_fanout`]
@@ -3168,7 +3170,7 @@ impl PendingRoutesReceived {
         flowspec_withdrawn: Vec<crate::route::FlowSpecKey>,
         evpn_announced: Vec<crate::route::EvpnRibRoute>,
         evpn_withdrawn: Vec<rustbgpd_wire::EvpnRouteKey>,
-        validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+        validated_with: Option<crate::update::ValidationProvenance>,
     ) -> Self {
         let route_capacity_hint = (announced.len() + withdrawn.len()).max(16);
         let flowspec_capacity_hint = (flowspec_announced.len() + flowspec_withdrawn.len()).max(4);
@@ -3555,6 +3557,7 @@ impl RibManager {
             owed_rows: Default::default(),
             owed_evpn_rows: outbound_owing::OwedRows::default(),
             owed_vpn_rows: Box::default(),
+            owed_flowspec_rows: Box::default(),
             owed_row_evicted: HashSet::new(),
             held_rebuilds: Default::default(),
             owing_theta_floor: None,
@@ -6480,12 +6483,21 @@ impl RibManager {
                 );
                 self.retire_eor_grace_interface(interface);
             }
+            RibUpdate::CaptureRetainedRedial {
+                peer,
+                session_id,
+                boundary,
+            } => {
+                self.capture_retained_redial(peer, session_id, &boundary);
+            }
             RibUpdate::EndRetainedThrough {
                 peer,
                 through,
+                before_redial,
                 reply,
             } => {
-                let _ = reply.send(self.end_retained_through(peer, through));
+                let _ =
+                    reply.send(self.end_retained_through(peer, through, before_redial.as_ref()));
             }
             RibUpdate::ReleasePeer { peer } => self.handle_release_peer(peer),
             RibUpdate::RebindPeer { peer, endpoint } => self.handle_rebind_peer(peer, endpoint),

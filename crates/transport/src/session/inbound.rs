@@ -2605,13 +2605,13 @@ impl PeerSession {
             |s, k| s.known_evpn.remove(k),
         );
         for key in &loop_bgpls_withdrawn {
-            self.known_bgpls.remove(key);
+            self.forget_bgpls(key);
         }
         self.withdraw_rejected(
             &mut loop_bgpls_withdrawn,
             loop_bgpls_rejected,
             |k| k.family.to_afi_safi(),
-            |s, k| s.known_bgpls.remove(k),
+            Self::forget_bgpls,
         );
         for key in &loop_l3vpn_withdrawn {
             self.forget_vpn(key);
@@ -4911,16 +4911,17 @@ impl PeerSession {
             self.known_evpn.insert(route.key());
         }
         for key in &bgpls_withdrawn {
-            self.known_bgpls.remove(key);
+            self.forget_bgpls(key);
         }
         self.withdraw_rejected(
             &mut bgpls_withdrawn,
             denied_bgpls,
             |k| k.family.to_afi_safi(),
-            |s, k| s.known_bgpls.remove(k),
+            Self::forget_bgpls,
         );
+        self.block_over_limit_bgpls(&mut bgpls_announced, &mut bgpls_withdrawn);
         for route in &bgpls_announced {
-            self.known_bgpls.insert(route.key());
+            self.known_bgpls[route.family as usize].insert(route.key());
         }
         for key in &vpn_withdrawn {
             self.forget_vpn(key);
@@ -5019,7 +5020,9 @@ impl PeerSession {
                         flowspec_withdrawn,
                         evpn_announced,
                         evpn_withdrawn,
-                        validated_with: validation,
+                        validated_with: validation
+                            .as_ref()
+                            .map(rustbgpd_rib::update::ValidationProvenance::from),
                     },
                     original_unicast_withdrawals,
                     record_wire_history,

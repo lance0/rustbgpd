@@ -275,6 +275,8 @@ fn build_transport_config_reflects_every_transport_field() {
             None,
             None,
             Some(18),
+            Some(19),
+            Some(20),
         ]),
         max_prefix_action: rustbgpd_transport::MaxPrefixAction::Shutdown,
         max_prefix_warning_percent: None,

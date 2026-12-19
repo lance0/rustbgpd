@@ -489,6 +489,11 @@ impl AcceptedConfigSnapshot {
                 Ok((bytes, mtime, target))
             })
             .map_err(|error| format!("error: failed to read {}: {error}", path.display()))?;
+        if let Some(prior_target) =
+            prior.and_then(|snapshot| snapshot.config.source_file_target.as_ref())
+        {
+            source_file_target.inherit_superseded_from(prior_target);
+        }
         let read_sha256 = Some(Sha256::digest(&bytes).into());
         let content = String::from_utf8(bytes)
             .map_err(|error| format!("error: failed to read {}: {error}", path.display()))?;

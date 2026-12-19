@@ -1089,8 +1089,14 @@ async fn session_verdicts_equal_rib_validation_for_the_same_tables() {
             );
         }
         let provenance = validated_with.expect("session sends its validation tables");
-        assert!(Arc::ptr_eq(provenance.vrp_table.as_ref().unwrap(), &vrps));
-        assert!(Arc::ptr_eq(provenance.aspa_table.as_ref().unwrap(), &aspa));
+        assert!(std::sync::Weak::ptr_eq(
+            provenance.vrp_table.as_ref().unwrap(),
+            &Arc::downgrade(&vrps)
+        ));
+        assert!(std::sync::Weak::ptr_eq(
+            provenance.aspa_table.as_ref().unwrap(),
+            &Arc::downgrade(&aspa)
+        ));
         let batch = |validated_with| RibUpdate::RoutesReceived {
             peer,
             session_id,
@@ -1121,6 +1127,81 @@ async fn session_verdicts_equal_rib_validation_for_the_same_tables() {
             "remote AS {remote_asn}"
         );
     }
+}
+
+/// A route batch parked in the session's RIB backlog names its validation
+/// tables weakly, so replacing them frees the old tables while it waits.
+#[tokio::test]
+async fn parked_rib_backlog_batch_does_not_keep_replaced_tables_alive() {
+    use rustbgpd_rpki::{AspaRecord, AspaTable, ValidationSnapshot, VrpEntry, VrpTable};
+
+    let valid_a = Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24);
+    let valid_b = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath {
+            segments: vec![AsPathSegment::AsSequence(vec![65002, 65003])],
+        }),
+        PathAttribute::NextHop(Ipv4Addr::new(10, 0, 0, 2)),
+    ];
+    let (mut session, _commands, _rib_rx) = make_test_session_with_channels(65001, 65002, 1);
+    let negotiated = negotiated_session(65002, false);
+    install_test_negotiated_session(&mut session, negotiated);
+    let mut statement = retention_statement(None, PolicyAction::Permit);
+    statement.modifications.as_path_prepend = vec![];
+    session.import_policy = Some(PolicyChain::new(vec![Policy {
+        entries: vec![statement],
+        default_action: PolicyAction::Deny,
+    }]));
+    let vrps = || {
+        Arc::new(VrpTable::new(vec![VrpEntry {
+            prefix: "192.0.2.0".parse().unwrap(),
+            prefix_len: 24,
+            max_len: 24,
+            origin_asn: 65003,
+        }]))
+    };
+    let aspa = || {
+        Arc::new(AspaTable::new(vec![AspaRecord {
+            customer_asn: 65003,
+            provider_asns: vec![65002],
+        }]))
+    };
+    let (vrps_a, aspa_a) = (vrps(), aspa());
+    let (snapshot_tx, snapshot_rx) = tokio::sync::watch::channel(ValidationSnapshot {
+        vrp_table: Some(Arc::clone(&vrps_a)),
+        aspa_table: Some(Arc::clone(&aspa_a)),
+    });
+    session.validation_rx = Some(snapshot_rx);
+    let update = |prefix| {
+        UpdateMessage::build(
+            &[Ipv4NlriEntry { path_id: 0, prefix }],
+            &[],
+            &attrs,
+            true,
+            false,
+            Ipv4UnicastMode::Body,
+        )
+    };
+    session.process_update(update(valid_a)).await;
+    assert!(session.rib_backlog.is_empty());
+    assert_eq!(session.rib_tx.capacity(), 0);
+    let (vrps_b, aspa_b) = (vrps(), aspa());
+    snapshot_tx.send_replace(ValidationSnapshot {
+        vrp_table: Some(Arc::clone(&vrps_b)),
+        aspa_table: Some(Arc::clone(&aspa_b)),
+    });
+    session.process_update(update(valid_b)).await;
+    assert_eq!(session.rib_backlog.len(), 1);
+    let vrps_alive = [Arc::downgrade(&vrps_a), Arc::downgrade(&vrps_b)];
+    let aspa_alive = [Arc::downgrade(&aspa_a), Arc::downgrade(&aspa_b)];
+    snapshot_tx.send_replace(ValidationSnapshot::default());
+    drop((vrps_a, aspa_a, vrps_b, aspa_b));
+    assert!(
+        vrps_alive.iter().all(|table| table.upgrade().is_none())
+            && aspa_alive.iter().all(|table| table.upgrade().is_none()),
+        "the parked batch kept a replaced validation table alive"
+    );
 }
 
 /// RFC 6811 §2: an empty `AS_PATH` validates against the speaker's own AS

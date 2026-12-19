@@ -8,11 +8,12 @@
 use std::net::IpAddr;
 
 use netlink_packet_route::link::{
-    AfSpecBridge, BridgeVlanInfoFlags, BridgeVlanTunnelInfo, InfoVxlan,
+    AfSpecBridge, BridgeVlanInfoFlags, BridgeVlanTunnelInfo, InfoVxlan, LinkAttribute, LinkMessage,
+    Prop,
 };
 use rtnetlink::{
-    Handle, LinkBridge, LinkBridgePort, LinkBridgeVlan, LinkMessageBuilder, LinkUnspec, LinkVlan,
-    LinkVrf, LinkVxlan,
+    LinkBridge, LinkBridgePort, LinkBridgeVlan, LinkMessageBuilder, LinkUnspec, LinkVlan, LinkVrf,
+    LinkVxlan,
 };
 use rustbgpd_evpn::{
     ManagedL3VxlanNetdevSpec, ManagedSvdVxlanBinding, ManagedSvdVxlanNetdevSpec,
@@ -24,6 +25,7 @@ use crate::dataplane::DataplaneOp;
 use crate::error::DataplaneError;
 
 use super::links::{self, BridgeLink};
+use super::request::{FdbRequest, LinkWrite};
 use crate::snapshot::{
     KernelVlanUpperLinkInfo, KernelVrfLinkInfo, KernelVxlanLinkInfo, svd_tunnel_bindings,
     svd_vlan_bindings_present, vlan_rows_contain,
@@ -37,92 +39,88 @@ pub(super) async fn apply_managed_netdev_op(
     dp: &mut super::LinuxDataplane,
     op: &DataplaneOp,
 ) -> Option<Result<(), DataplaneError>> {
-    let handle = &dp.handle;
+    let request = &mut dp.fdb_request;
     match op {
         DataplaneOp::CreateManagedBridge {
             name,
             vlan_filtering,
             ownership_stamp,
-        } => Some(create_bridge(handle, name, *vlan_filtering, ownership_stamp).await),
+        } => Some(create_bridge(request, name, *vlan_filtering, ownership_stamp).await),
         DataplaneOp::RemoveManagedBridge {
             name,
             ownership_stamp,
-        } => Some(remove_bridge(handle, &mut dp.fdb_request, name, ownership_stamp).await),
+        } => Some(remove_bridge(request, name, ownership_stamp).await),
         DataplaneOp::CreateManagedVxlan {
             name,
             spec,
             ownership_stamp,
-        } => Some(create_vxlan(handle, &dp.link_cache, name, spec, ownership_stamp).await),
+        } => Some(create_vxlan(request, &dp.link_cache, name, spec, ownership_stamp).await),
         DataplaneOp::RemoveManagedVxlan {
             name,
             ownership_stamp,
-        } => Some(remove_vxlan(handle, name, ownership_stamp).await),
+        } => Some(remove_vxlan(request, name, ownership_stamp).await),
         DataplaneOp::CreateManagedSvdVxlan {
             name,
             spec,
             ownership_stamp,
-        } => Some(create_svd_vxlan(handle, &dp.link_cache, name, spec, ownership_stamp).await),
+        } => Some(create_svd_vxlan(request, &dp.link_cache, name, spec, ownership_stamp).await),
         DataplaneOp::RemoveManagedSvdVxlan {
             name,
             ownership_stamp,
-        } => Some(remove_svd_vxlan(handle, name, ownership_stamp).await),
+        } => Some(remove_svd_vxlan(request, name, ownership_stamp).await),
         DataplaneOp::CreateManagedVrf {
             name,
             spec,
             ownership_stamp,
-        } => Some(create_vrf(handle, name, spec, ownership_stamp).await),
+        } => Some(create_vrf(request, name, spec, ownership_stamp).await),
         DataplaneOp::RemoveManagedVrf {
             name,
             ownership_stamp,
-        } => Some(remove_vrf(handle, name, ownership_stamp).await),
+        } => Some(remove_vrf(request, name, ownership_stamp).await),
         DataplaneOp::CreateManagedL3Vxlan {
             name,
             spec,
             ownership_stamp,
-        } => Some(create_l3vxlan(handle, &dp.link_cache, name, spec, ownership_stamp).await),
+        } => Some(create_l3vxlan(request, &dp.link_cache, name, spec, ownership_stamp).await),
         DataplaneOp::RemoveManagedL3Vxlan {
             name,
             ownership_stamp,
-        } => Some(remove_l3vxlan(handle, name, ownership_stamp).await),
+        } => Some(remove_l3vxlan(request, name, ownership_stamp).await),
         DataplaneOp::CreateManagedVlanUpper {
             name,
             spec,
             ownership_stamp,
-        } => Some(create_vlan_upper(handle, &dp.link_cache, name, spec, ownership_stamp).await),
+        } => Some(create_vlan_upper(request, &dp.link_cache, name, spec, ownership_stamp).await),
         DataplaneOp::RemoveManagedVlanUpper {
             name,
             ownership_stamp,
-        } => Some(remove_vlan_upper(handle, name, ownership_stamp).await),
+        } => Some(remove_vlan_upper(request, name, ownership_stamp).await),
         _ => None,
     }
 }
 
 async fn create_bridge(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     vlan_filtering: bool,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let mut fresh = fresh_bridge_state(handle, name).await?;
+    let mut fresh = fresh_bridge_state(request, name).await?;
     if let Some(bridge) = fresh.bridge.as_ref() {
-        return adopt_existing_bridge(handle, name, bridge, vlan_filtering, ownership_stamp).await;
+        return adopt_existing_bridge(request, name, bridge, vlan_filtering, ownership_stamp).await;
     }
     if fresh.name_exists {
         return Err(foreign_link_collision(name));
     }
 
-    let create_result = handle
-        .link()
-        .add(LinkBridge::new(name).vlan_filtering(vlan_filtering).build())
-        .execute()
-        .await;
-    let created = match create_result {
-        Ok(()) => true,
-        Err(err) if is_errno(&err, ERRNO_EEXIST) => false,
-        Err(err) => return Err(classify_link_apply_error(&err, "managed bridge create")),
-    };
+    let created = add_link(
+        request,
+        LinkBridge::new(name).vlan_filtering(vlan_filtering).build(),
+        "managed bridge create",
+    )
+    .await?;
 
-    fresh = fresh_bridge_state(handle, name).await?;
+    fresh = fresh_bridge_state(request, name).await?;
     let Some(bridge) = fresh.bridge.as_ref() else {
         return if fresh.name_exists {
             Err(foreign_link_collision(name))
@@ -134,28 +132,28 @@ async fn create_bridge(
     };
 
     if !created || bridge.altnames.iter().any(|alt| alt == ownership_stamp) {
-        return adopt_existing_bridge(handle, name, bridge, vlan_filtering, ownership_stamp).await;
+        return adopt_existing_bridge(request, name, bridge, vlan_filtering, ownership_stamp).await;
     }
 
     let stamped_ifindex = bridge.ifindex;
-    let stamp_result = handle
-        .link()
-        .property_add(bridge.ifindex)
-        .alt_ifname(&[ownership_stamp])
-        .execute()
-        .await;
-    match stamp_result {
-        Ok(()) => {}
-        Err(err) if is_errno(&err, ERRNO_EEXIST) => {}
-        Err(err) => {
-            let stamp_err = classify_link_apply_error(&err, "managed bridge altname stamp");
-            rollback_unstamped_create(handle, bridge.ifindex, name, "managed bridge").await;
-            return Err(stamp_err);
-        }
-    }
+    let stamp_unconfirmed = stamp_or_roll_back(
+        request,
+        stamped_ifindex,
+        name,
+        ownership_stamp,
+        "managed bridge",
+        "managed bridge altname stamp",
+    )
+    .await?;
 
-    let fresh = fresh_bridge_state(handle, name).await?;
+    let fresh = match fresh_bridge_state(request, name).await {
+        Ok(fresh) => fresh,
+        Err(err) => return Err(stamp_unconfirmed.unwrap_or(err)),
+    };
     let Some(bridge) = fresh.bridge else {
+        if let Some(unconfirmed) = stamp_unconfirmed {
+            return Err(unconfirmed);
+        }
         return if fresh.name_exists {
             Err(foreign_link_collision(name))
         } else {
@@ -165,16 +163,18 @@ async fn create_bridge(
         };
     };
     ensure_stamp_landed_or_roll_back(
-        handle,
+        request,
         stamped_ifindex,
         bridge.ifindex,
         &bridge.altnames,
+        fresh.interrupted,
+        stamp_unconfirmed,
         name,
         ownership_stamp,
         "managed bridge",
     )
     .await?;
-    adopt_existing_bridge(handle, name, &bridge, vlan_filtering, ownership_stamp).await
+    adopt_existing_bridge(request, name, &bridge, vlan_filtering, ownership_stamp).await
 }
 
 /// LAN-2894: adopt an exactly-ours bridge and raise it when it is
@@ -182,7 +182,7 @@ async fn create_bridge(
 /// (ADR-0091 Decision 3), so a down link whose stamp and attributes match
 /// is ours to bring up, like the VLAN upper (LAN-290).
 async fn adopt_existing_bridge(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     bridge: &BridgeLink,
     vlan_filtering: bool,
@@ -192,10 +192,10 @@ async fn adopt_existing_bridge(
     if bridge.up {
         return Ok(());
     }
-    set_link_up(handle, bridge.ifindex, "managed bridge set up")
+    set_link_up(request, bridge.ifindex, "managed bridge set up")
         .await
         .map_err(retryable_completion)?;
-    let fresh = fresh_bridge_state(handle, name).await?;
+    let fresh = fresh_bridge_state(request, name).await?;
     let Some(bridge) = fresh.bridge else {
         return Err(transient_link_race(format!(
             "managed bridge {name} vanished after set up"
@@ -205,8 +205,7 @@ async fn adopt_existing_bridge(
 }
 
 async fn remove_bridge(
-    handle: &Handle,
-    request: &mut super::request::FdbRequest,
+    request: &mut FdbRequest,
     name: &str,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
@@ -227,23 +226,19 @@ async fn remove_bridge(
         )));
     }
 
-    match handle.link().del(bridge.ifindex).execute().await {
-        Ok(()) => Ok(()),
-        Err(err) if is_errno(&err, ERRNO_ENODEV) || is_errno(&err, ERRNO_ENOENT) => Ok(()),
-        Err(err) => Err(classify_link_apply_error(&err, "managed bridge remove")),
-    }
+    del_link(request, bridge.ifindex, "managed bridge remove").await
 }
 
 async fn create_vxlan(
-    handle: &Handle,
+    request: &mut FdbRequest,
     planned: &super::SharedLinkCache,
     name: &str,
     spec: &ManagedVxlanNetdevSpec,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let mut fresh = fresh_vxlan_state(handle, name).await?;
+    let mut fresh = fresh_vxlan_state(request, name).await?;
     if let Some(vxlan) = fresh.vxlan.as_ref() {
-        return adopt_existing_vxlan(handle, name, vxlan, spec, ownership_stamp).await;
+        return adopt_existing_vxlan(request, name, vxlan, spec, ownership_stamp).await;
     }
     if fresh.name_exists {
         return Err(foreign_vxlan_collision(name));
@@ -271,14 +266,9 @@ async fn create_vxlan(
         IpAddr::V6(addr) => builder.local6(addr),
     };
 
-    let create_result = handle.link().add(builder.build()).execute().await;
-    let created = match create_result {
-        Ok(()) => true,
-        Err(err) if is_errno(&err, ERRNO_EEXIST) => false,
-        Err(err) => return Err(classify_link_apply_error(&err, "managed VXLAN create")),
-    };
+    let created = add_link(request, builder.build(), "managed VXLAN create").await?;
 
-    fresh = fresh_vxlan_state(handle, name).await?;
+    fresh = fresh_vxlan_state(request, name).await?;
     let Some(vxlan) = fresh.vxlan.as_ref() else {
         return if fresh.name_exists {
             Err(foreign_vxlan_collision(name))
@@ -290,28 +280,28 @@ async fn create_vxlan(
     };
 
     if !created || vxlan.altnames.iter().any(|alt| alt == ownership_stamp) {
-        return adopt_existing_vxlan(handle, name, vxlan, spec, ownership_stamp).await;
+        return adopt_existing_vxlan(request, name, vxlan, spec, ownership_stamp).await;
     }
 
     let stamped_ifindex = vxlan.ifindex;
-    let stamp_result = handle
-        .link()
-        .property_add(vxlan.ifindex)
-        .alt_ifname(&[ownership_stamp])
-        .execute()
-        .await;
-    match stamp_result {
-        Ok(()) => {}
-        Err(err) if is_errno(&err, ERRNO_EEXIST) => {}
-        Err(err) => {
-            let stamp_err = classify_link_apply_error(&err, "managed VXLAN altname stamp");
-            rollback_unstamped_create(handle, vxlan.ifindex, name, "managed VXLAN").await;
-            return Err(stamp_err);
-        }
-    }
+    let stamp_unconfirmed = stamp_or_roll_back(
+        request,
+        stamped_ifindex,
+        name,
+        ownership_stamp,
+        "managed VXLAN",
+        "managed VXLAN altname stamp",
+    )
+    .await?;
 
-    let fresh = fresh_vxlan_state(handle, name).await?;
+    let fresh = match fresh_vxlan_state(request, name).await {
+        Ok(fresh) => fresh,
+        Err(err) => return Err(stamp_unconfirmed.unwrap_or(err)),
+    };
     let Some(vxlan) = fresh.vxlan else {
+        if let Some(unconfirmed) = stamp_unconfirmed {
+            return Err(unconfirmed);
+        }
         return if fresh.name_exists {
             Err(foreign_vxlan_collision(name))
         } else {
@@ -321,22 +311,24 @@ async fn create_vxlan(
         };
     };
     ensure_stamp_landed_or_roll_back(
-        handle,
+        request,
         stamped_ifindex,
         vxlan.ifindex,
         &vxlan.altnames,
+        fresh.interrupted,
+        stamp_unconfirmed,
         name,
         ownership_stamp,
         "managed VXLAN",
     )
     .await?;
-    adopt_existing_vxlan(handle, name, &vxlan, spec, ownership_stamp).await
+    adopt_existing_vxlan(request, name, &vxlan, spec, ownership_stamp).await
 }
 
 /// LAN-2894: adopt an exactly-ours fixed-VNI VXLAN and raise it when it is
 /// administratively down; see [`adopt_existing_bridge`].
 async fn adopt_existing_vxlan(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     vxlan: &KernelVxlanLinkInfo,
     spec: &ManagedVxlanNetdevSpec,
@@ -346,10 +338,10 @@ async fn adopt_existing_vxlan(
     if vxlan.up {
         return Ok(());
     }
-    set_link_up(handle, vxlan.ifindex, "managed VXLAN set up")
+    set_link_up(request, vxlan.ifindex, "managed VXLAN set up")
         .await
         .map_err(retryable_completion)?;
-    let fresh = fresh_vxlan_state(handle, name).await?;
+    let fresh = fresh_vxlan_state(request, name).await?;
     let Some(vxlan) = fresh.vxlan else {
         return Err(transient_link_race(format!(
             "managed VXLAN {name} vanished after set up"
@@ -359,20 +351,22 @@ async fn adopt_existing_vxlan(
 }
 
 async fn remove_vxlan(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let Some(vxlan) = fresh_vxlan_state(handle, name).await?.vxlan else {
+    let fresh = fresh_vxlan_state(request, name).await?;
+    let Some(vxlan) = fresh.vxlan else {
+        if fresh.interrupted {
+            return Err(transient_link_race(format!(
+                "managed VXLAN {name} link dump was interrupted"
+            )));
+        }
         return Ok(());
     };
     ensure_exact_vxlan_stamp(name, &vxlan, ownership_stamp)?;
 
-    match handle.link().del(vxlan.ifindex).execute().await {
-        Ok(()) => Ok(()),
-        Err(err) if is_errno(&err, ERRNO_ENODEV) || is_errno(&err, ERRNO_ENOENT) => Ok(()),
-        Err(err) => Err(classify_link_apply_error(&err, "managed VXLAN remove")),
-    }
+    del_link(request, vxlan.ifindex, "managed VXLAN remove").await
 }
 
 #[expect(
@@ -380,16 +374,16 @@ async fn remove_vxlan(
     reason = "create, stamp, stamp confirmation and binding convergence stay in one ordered sequence"
 )]
 async fn create_svd_vxlan(
-    handle: &Handle,
+    request: &mut FdbRequest,
     planned: &super::SharedLinkCache,
     name: &str,
     spec: &ManagedSvdVxlanNetdevSpec,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let mut fresh = fresh_vxlan_state(handle, name).await?;
+    let mut fresh = fresh_vxlan_state(request, name).await?;
     if let Some(vxlan) = fresh.vxlan.as_ref() {
         return ensure_svd_vxlan_converged(
-            handle,
+            request,
             name,
             vxlan,
             spec,
@@ -427,16 +421,9 @@ async fn create_svd_vxlan(
         None => builder,
     };
 
-    let create_result = handle.link().add(builder.build()).execute().await;
-    let created = match create_result {
-        Ok(()) => true,
-        Err(err) if is_errno(&err, ERRNO_EEXIST) => false,
-        Err(err) => {
-            return Err(classify_link_apply_error(&err, "managed SVD VXLAN create"));
-        }
-    };
+    let created = add_link(request, builder.build(), "managed SVD VXLAN create").await?;
 
-    fresh = fresh_vxlan_state(handle, name).await?;
+    fresh = fresh_vxlan_state(request, name).await?;
     let Some(vxlan) = fresh.vxlan.as_ref() else {
         return if fresh.name_exists {
             Err(foreign_svd_vxlan_collision(name))
@@ -449,7 +436,7 @@ async fn create_svd_vxlan(
 
     if !created {
         return ensure_svd_vxlan_converged(
-            handle,
+            request,
             name,
             vxlan,
             spec,
@@ -459,26 +446,28 @@ async fn create_svd_vxlan(
         .await;
     }
     let stamped_ifindex = vxlan.ifindex;
-    if !vxlan.altnames.iter().any(|alt| alt == ownership_stamp) {
-        let stamp_result = handle
-            .link()
-            .property_add(vxlan.ifindex)
-            .alt_ifname(&[ownership_stamp])
-            .execute()
-            .await;
-        match stamp_result {
-            Ok(()) => {}
-            Err(err) if is_errno(&err, ERRNO_EEXIST) => {}
-            Err(err) => {
-                let stamp_err = classify_link_apply_error(&err, "managed SVD VXLAN altname stamp");
-                rollback_unstamped_create(handle, vxlan.ifindex, name, "managed SVD VXLAN").await;
-                return Err(stamp_err);
-            }
-        }
-    }
+    let stamp_unconfirmed = if vxlan.altnames.iter().any(|alt| alt == ownership_stamp) {
+        None
+    } else {
+        stamp_or_roll_back(
+            request,
+            stamped_ifindex,
+            name,
+            ownership_stamp,
+            "managed SVD VXLAN",
+            "managed SVD VXLAN altname stamp",
+        )
+        .await?
+    };
 
-    fresh = fresh_vxlan_state(handle, name).await?;
+    fresh = match fresh_vxlan_state(request, name).await {
+        Ok(fresh) => fresh,
+        Err(err) => return Err(stamp_unconfirmed.unwrap_or(err)),
+    };
     let Some(vxlan) = fresh.vxlan.as_ref() else {
+        if let Some(unconfirmed) = stamp_unconfirmed {
+            return Err(unconfirmed);
+        }
         return if fresh.name_exists {
             Err(foreign_svd_vxlan_collision(name))
         } else {
@@ -488,20 +477,22 @@ async fn create_svd_vxlan(
         };
     };
     ensure_stamp_landed_or_roll_back(
-        handle,
+        request,
         stamped_ifindex,
         vxlan.ifindex,
         &vxlan.altnames,
+        fresh.interrupted,
+        stamp_unconfirmed,
         name,
         ownership_stamp,
         "managed SVD VXLAN",
     )
     .await?;
-    ensure_svd_vxlan_converged(handle, name, vxlan, spec, ownership_stamp, &fresh.bridges).await
+    ensure_svd_vxlan_converged(request, name, vxlan, spec, ownership_stamp, &fresh.bridges).await
 }
 
 async fn ensure_svd_vxlan_converged(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     vxlan: &KernelVxlanLinkInfo,
     spec: &ManagedSvdVxlanNetdevSpec,
@@ -511,10 +502,10 @@ async fn ensure_svd_vxlan_converged(
     ensure_exact_owned_svd_vxlan(name, vxlan, spec, ownership_stamp, bridges)?;
     // Completion steps past this point run on a link that provably
     // carries our exact stamp; failures are retried, never suppressed.
-    ensure_svd_vlan_bindings(handle, name, vxlan.ifindex, spec, bridges)
+    ensure_svd_vlan_bindings(request, name, vxlan.ifindex, spec, bridges)
         .await
         .map_err(retryable_completion)?;
-    let fresh = fresh_vxlan_state(handle, name).await?;
+    let fresh = fresh_vxlan_state(request, name).await?;
     let Some(vxlan) = fresh.vxlan.as_ref() else {
         return Err(transient_link_race(format!(
             "managed SVD VXLAN {name} vanished after bridge VLAN ensure"
@@ -528,10 +519,10 @@ async fn ensure_svd_vxlan_converged(
     if vxlan.up {
         return Ok(());
     }
-    set_link_up(handle, vxlan.ifindex, "managed SVD VXLAN set up")
+    set_link_up(request, vxlan.ifindex, "managed SVD VXLAN set up")
         .await
         .map_err(retryable_completion)?;
-    let fresh = fresh_vxlan_state(handle, name).await?;
+    let fresh = fresh_vxlan_state(request, name).await?;
     let Some(vxlan) = fresh.vxlan.as_ref() else {
         return Err(transient_link_race(format!(
             "managed SVD VXLAN {name} vanished after set up"
@@ -541,7 +532,7 @@ async fn ensure_svd_vxlan_converged(
 }
 
 async fn ensure_svd_vlan_bindings(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     vxlan_ifindex: u32,
     spec: &ManagedSvdVxlanNetdevSpec,
@@ -553,12 +544,13 @@ async fn ensure_svd_vlan_bindings(
             spec.bridge
         ))
     })?;
-    handle
-        .link()
-        .set_port(LinkBridgePort::new(vxlan_ifindex).vlan_tunnel(true).build())
-        .execute()
-        .await
-        .map_err(|err| classify_link_apply_error(&err, "managed SVD VXLAN vlan_tunnel enable"))?;
+    request
+        .write_link_with(
+            LinkWrite::SetPort,
+            LinkBridgePort::new(vxlan_ifindex).vlan_tunnel(true).build(),
+            |err| classify_link_apply_error(err, "managed SVD VXLAN vlan_tunnel enable"),
+        )
+        .await?;
 
     if let Some(port) = bridge
         .port_vlan_inventory
@@ -589,11 +581,11 @@ async fn ensure_svd_vlan_bindings(
                     other.ifindex != vxlan_ifindex && vlan_rows_contain(&other.vlans, vid)
                 })
             {
-                delete_svd_vlan(handle, bridge.ifindex, vid, true).await?;
+                delete_svd_vlan(request, bridge.ifindex, vid, true).await?;
             }
-            handle
-                .link()
-                .del_with_message(
+            request
+                .write_link_with(
+                    LinkWrite::Delete,
                     LinkBridgeVlan::new(vxlan_ifindex)
                         .append_af_spec(AfSpecBridge::VlanTunnelInfo(vec![
                             BridgeVlanTunnelInfo::Id(vni),
@@ -601,12 +593,9 @@ async fn ensure_svd_vlan_bindings(
                             BridgeVlanTunnelInfo::Flags(BridgeVlanInfoFlags::empty()),
                         ]))
                         .build(),
+                    |err| classify_link_apply_error(err, "managed SVD VXLAN tunnel mapping delete"),
                 )
-                .execute()
-                .await
-                .map_err(|err| {
-                    classify_link_apply_error(&err, "managed SVD VXLAN tunnel mapping delete")
-                })?;
+                .await?;
         }
         // Membership on the exactly stamped SVD belongs to this manager, including
         // the kernel's initial default VLAN; leave unrelated bridge-self rows alone.
@@ -617,18 +606,18 @@ async fn ensure_svd_vlan_bindings(
                     .iter()
                     .any(|binding| binding.bridge_vlan == vid)
             {
-                delete_svd_vlan(handle, vxlan_ifindex, vid, false).await?;
+                delete_svd_vlan(request, vxlan_ifindex, vid, false).await?;
             }
         }
     }
     for binding in &spec.bindings {
-        ensure_svd_binding(handle, bridge.ifindex, vxlan_ifindex, *binding).await?;
+        ensure_svd_binding(request, bridge.ifindex, vxlan_ifindex, *binding).await?;
     }
     Ok(())
 }
 
 async fn delete_svd_vlan(
-    handle: &Handle,
+    request: &mut FdbRequest,
     ifindex: u32,
     vid: u16,
     bridge_self: bool,
@@ -637,7 +626,10 @@ async fn delete_svd_vlan(
     if bridge_self {
         vlan = vlan.bridge_self();
     }
-    match handle.link().del_with_message(vlan.build()).execute().await {
+    match request
+        .send_link_write(LinkWrite::Delete, vlan.build())
+        .await?
+    {
         Ok(()) => Ok(()),
         Err(err) if is_errno(&err, ERRNO_ENOENT) => Ok(()),
         Err(err) => Err(classify_link_apply_error(&err, "managed SVD VLAN delete")),
@@ -645,36 +637,34 @@ async fn delete_svd_vlan(
 }
 
 async fn ensure_svd_binding(
-    handle: &Handle,
+    request: &mut FdbRequest,
     bridge_ifindex: u32,
     vxlan_ifindex: u32,
     binding: ManagedSvdVxlanBinding,
 ) -> Result<(), DataplaneError> {
     let vlan_flags = BridgeVlanInfoFlags::empty();
-    handle
-        .link()
-        .set(
+    request
+        .write_link_with(
+            LinkWrite::SetLink,
             LinkBridgeVlan::new(bridge_ifindex)
                 .bridge_self()
                 .vlan(binding.bridge_vlan, vlan_flags)
                 .build(),
+            |err| classify_link_apply_error(err, "managed SVD bridge VLAN add"),
         )
-        .execute()
-        .await
-        .map_err(|err| classify_link_apply_error(&err, "managed SVD bridge VLAN add"))?;
-    handle
-        .link()
-        .set(
+        .await?;
+    request
+        .write_link_with(
+            LinkWrite::SetLink,
             LinkBridgeVlan::new(vxlan_ifindex)
                 .vlan(binding.bridge_vlan, vlan_flags)
                 .build(),
+            |err| classify_link_apply_error(err, "managed SVD VXLAN VLAN add"),
         )
-        .execute()
-        .await
-        .map_err(|err| classify_link_apply_error(&err, "managed SVD VXLAN VLAN add"))?;
-    let added = handle
-        .link()
-        .set(
+        .await?;
+    let added = request
+        .send_link_write(
+            LinkWrite::SetLink,
             LinkBridgeVlan::new(vxlan_ifindex)
                 .append_af_spec(AfSpecBridge::VlanTunnelInfo(vec![
                     BridgeVlanTunnelInfo::Id(binding.vni),
@@ -683,8 +673,7 @@ async fn ensure_svd_binding(
                 ]))
                 .build(),
         )
-        .execute()
-        .await;
+        .await?;
     settle_svd_tunnel_add(added, binding, || {
         super::vlan_tunnel::dump_port_vlans(vxlan_ifindex)
     })
@@ -693,7 +682,11 @@ async fn ensure_svd_binding(
 
 /// `EEXIST` on a tunnel-mapping add is success only when a fresh
 /// target-scoped dump shows the exact desired (vid, vni).
-async fn settle_svd_tunnel_add<Dump>(
+///
+/// This runs after earlier writes in `CreateManagedSvdVxlan`, so an
+/// unanswered VLAN db read reports [`DataplaneError::Unconfirmed`] to keep
+/// the pass stopped and mark the operation's outcome unknown.
+pub(crate) async fn settle_svd_tunnel_add<Dump>(
     added: Result<(), rtnetlink::Error>,
     binding: ManagedSvdVxlanBinding,
     dump: impl FnOnce() -> Dump,
@@ -704,7 +697,10 @@ where
     match added {
         Ok(()) => Ok(()),
         Err(err) if is_errno(&err, ERRNO_EEXIST) => {
-            let entries = dump().await?;
+            let entries = dump().await.map_err(|err| match err {
+                DataplaneError::Unanswered(detail) => DataplaneError::Unconfirmed(detail),
+                other => other,
+            })?;
             if super::vlan_tunnel::entries_map_vlan_to_tunnel(
                 &entries,
                 binding.bridge_vlan,
@@ -726,48 +722,46 @@ where
 }
 
 async fn remove_svd_vxlan(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let Some(vxlan) = fresh_vxlan_state(handle, name).await?.vxlan else {
+    let fresh = fresh_vxlan_state(request, name).await?;
+    let Some(vxlan) = fresh.vxlan else {
+        if fresh.interrupted {
+            return Err(transient_link_race(format!(
+                "managed SVD VXLAN {name} link dump was interrupted"
+            )));
+        }
         return Ok(());
     };
     ensure_exact_svd_vxlan_stamp(name, &vxlan, ownership_stamp)?;
 
-    match handle.link().del(vxlan.ifindex).execute().await {
-        Ok(()) => Ok(()),
-        Err(err) if is_errno(&err, ERRNO_ENODEV) || is_errno(&err, ERRNO_ENOENT) => Ok(()),
-        Err(err) => Err(classify_link_apply_error(&err, "managed SVD VXLAN remove")),
-    }
+    del_link(request, vxlan.ifindex, "managed SVD VXLAN remove").await
 }
 
 async fn create_vrf(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     spec: &ManagedVrfNetdevSpec,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let mut fresh = fresh_vrf_state(handle, name).await?;
+    let mut fresh = fresh_vrf_state(request, name).await?;
     if let Some(vrf) = fresh.vrf.as_ref() {
-        return adopt_existing_vrf(handle, name, vrf, spec, ownership_stamp).await;
+        return adopt_existing_vrf(request, name, vrf, spec, ownership_stamp).await;
     }
     if fresh.name_exists {
         return Err(foreign_vrf_collision(name));
     }
 
-    let create_result = handle
-        .link()
-        .add(LinkVrf::new(name, spec.table_id).up().build())
-        .execute()
-        .await;
-    let created = match create_result {
-        Ok(()) => true,
-        Err(err) if is_errno(&err, ERRNO_EEXIST) => false,
-        Err(err) => return Err(classify_link_apply_error(&err, "managed VRF create")),
-    };
+    let created = add_link(
+        request,
+        LinkVrf::new(name, spec.table_id).up().build(),
+        "managed VRF create",
+    )
+    .await?;
 
-    fresh = fresh_vrf_state(handle, name).await?;
+    fresh = fresh_vrf_state(request, name).await?;
     let Some(vrf) = fresh.vrf.as_ref() else {
         return if fresh.name_exists {
             Err(foreign_vrf_collision(name))
@@ -778,32 +772,29 @@ async fn create_vrf(
         };
     };
 
-    if !created {
-        return adopt_existing_vrf(handle, name, vrf, spec, ownership_stamp).await;
-    }
-    if vrf.altnames.iter().any(|alt| alt == ownership_stamp) {
-        return adopt_existing_vrf(handle, name, vrf, spec, ownership_stamp).await;
+    if !created || vrf.altnames.iter().any(|alt| alt == ownership_stamp) {
+        return adopt_existing_vrf(request, name, vrf, spec, ownership_stamp).await;
     }
 
     let stamped_ifindex = vrf.ifindex;
-    let stamp_result = handle
-        .link()
-        .property_add(vrf.ifindex)
-        .alt_ifname(&[ownership_stamp])
-        .execute()
-        .await;
-    match stamp_result {
-        Ok(()) => {}
-        Err(err) if is_errno(&err, ERRNO_EEXIST) => {}
-        Err(err) => {
-            let stamp_err = classify_link_apply_error(&err, "managed VRF altname stamp");
-            rollback_unstamped_create(handle, vrf.ifindex, name, "managed VRF").await;
-            return Err(stamp_err);
-        }
-    }
+    let stamp_unconfirmed = stamp_or_roll_back(
+        request,
+        stamped_ifindex,
+        name,
+        ownership_stamp,
+        "managed VRF",
+        "managed VRF altname stamp",
+    )
+    .await?;
 
-    let fresh = fresh_vrf_state(handle, name).await?;
+    let fresh = match fresh_vrf_state(request, name).await {
+        Ok(fresh) => fresh,
+        Err(err) => return Err(stamp_unconfirmed.unwrap_or(err)),
+    };
     let Some(vrf) = fresh.vrf else {
+        if let Some(unconfirmed) = stamp_unconfirmed {
+            return Err(unconfirmed);
+        }
         return if fresh.name_exists {
             Err(foreign_vrf_collision(name))
         } else {
@@ -813,10 +804,12 @@ async fn create_vrf(
         };
     };
     ensure_stamp_landed_or_roll_back(
-        handle,
+        request,
         stamped_ifindex,
         vrf.ifindex,
         &vrf.altnames,
+        fresh.interrupted,
+        stamp_unconfirmed,
         name,
         ownership_stamp,
         "managed VRF",
@@ -826,11 +819,16 @@ async fn create_vrf(
 }
 
 async fn remove_vrf(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let fresh = fresh_vrf_state(handle, name).await?;
+    let fresh = fresh_vrf_state(request, name).await?;
+    if fresh.interrupted {
+        return Err(transient_link_race(format!(
+            "managed VRF {name} link dump was interrupted; refusing removal"
+        )));
+    }
     let Some(vrf) = fresh.vrf else {
         return Ok(());
     };
@@ -842,18 +840,14 @@ async fn remove_vrf(
         )));
     }
 
-    match handle.link().del(vrf.ifindex).execute().await {
-        Ok(()) => Ok(()),
-        Err(err) if is_errno(&err, ERRNO_ENODEV) || is_errno(&err, ERRNO_ENOENT) => Ok(()),
-        Err(err) => Err(classify_link_apply_error(&err, "managed VRF remove")),
-    }
+    del_link(request, vrf.ifindex, "managed VRF remove").await
 }
 
 /// LAN-2951: adopt an exactly-ours VRF and raise it when it is
 /// administratively down; see [`adopt_existing_bridge`]. Every protected
 /// attribute is checked before the link is raised.
 async fn adopt_existing_vrf(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     vrf: &KernelVrfLinkInfo,
     spec: &ManagedVrfNetdevSpec,
@@ -865,10 +859,10 @@ async fn adopt_existing_vrf(
     let mut raised = vrf.clone();
     raised.up = true;
     ensure_exact_owned_vrf(name, &raised, spec, ownership_stamp)?;
-    set_link_up(handle, vrf.ifindex, "managed VRF set up")
+    set_link_up(request, vrf.ifindex, "managed VRF set up")
         .await
         .map_err(retryable_completion)?;
-    let Some(vrf) = fresh_vrf_state(handle, name).await?.vrf else {
+    let Some(vrf) = fresh_vrf_state(request, name).await?.vrf else {
         return Err(transient_link_race(format!(
             "managed VRF {name} vanished after set up"
         )));
@@ -877,15 +871,15 @@ async fn adopt_existing_vrf(
 }
 
 async fn create_l3vxlan(
-    handle: &Handle,
+    request: &mut FdbRequest,
     planned: &super::SharedLinkCache,
     name: &str,
     spec: &ManagedL3VxlanNetdevSpec,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let mut fresh = fresh_l3vxlan_state(handle, name).await?;
+    let mut fresh = fresh_l3vxlan_state(request, name).await?;
     if let Some(vxlan) = fresh.vxlan.as_ref() {
-        return adopt_existing_l3vxlan(handle, name, vxlan, spec, ownership_stamp).await;
+        return adopt_existing_l3vxlan(request, name, vxlan, spec, ownership_stamp).await;
     }
     if fresh.name_exists {
         return Err(foreign_l3vxlan_collision(name));
@@ -914,14 +908,9 @@ async fn create_l3vxlan(
         IpAddr::V6(addr) => builder.local6(addr),
     };
 
-    let create_result = handle.link().add(builder.build()).execute().await;
-    let created = match create_result {
-        Ok(()) => true,
-        Err(err) if is_errno(&err, ERRNO_EEXIST) => false,
-        Err(err) => return Err(classify_link_apply_error(&err, "managed L3VXLAN create")),
-    };
+    let created = add_link(request, builder.build(), "managed L3VXLAN create").await?;
 
-    fresh = fresh_l3vxlan_state(handle, name).await?;
+    fresh = fresh_l3vxlan_state(request, name).await?;
     let Some(vxlan) = fresh.vxlan.as_ref() else {
         return if fresh.name_exists {
             Err(foreign_l3vxlan_collision(name))
@@ -932,32 +921,29 @@ async fn create_l3vxlan(
         };
     };
 
-    if !created {
-        return adopt_existing_l3vxlan(handle, name, vxlan, spec, ownership_stamp).await;
-    }
-    if vxlan.altnames.iter().any(|alt| alt == ownership_stamp) {
-        return adopt_existing_l3vxlan(handle, name, vxlan, spec, ownership_stamp).await;
+    if !created || vxlan.altnames.iter().any(|alt| alt == ownership_stamp) {
+        return adopt_existing_l3vxlan(request, name, vxlan, spec, ownership_stamp).await;
     }
 
     let stamped_ifindex = vxlan.ifindex;
-    let stamp_result = handle
-        .link()
-        .property_add(vxlan.ifindex)
-        .alt_ifname(&[ownership_stamp])
-        .execute()
-        .await;
-    match stamp_result {
-        Ok(()) => {}
-        Err(err) if is_errno(&err, ERRNO_EEXIST) => {}
-        Err(err) => {
-            let stamp_err = classify_link_apply_error(&err, "managed L3VXLAN altname stamp");
-            rollback_unstamped_create(handle, vxlan.ifindex, name, "managed L3VXLAN").await;
-            return Err(stamp_err);
-        }
-    }
+    let stamp_unconfirmed = stamp_or_roll_back(
+        request,
+        stamped_ifindex,
+        name,
+        ownership_stamp,
+        "managed L3VXLAN",
+        "managed L3VXLAN altname stamp",
+    )
+    .await?;
 
-    let fresh = fresh_l3vxlan_state(handle, name).await?;
+    let fresh = match fresh_l3vxlan_state(request, name).await {
+        Ok(fresh) => fresh,
+        Err(err) => return Err(stamp_unconfirmed.unwrap_or(err)),
+    };
     let Some(vxlan) = fresh.vxlan else {
+        if let Some(unconfirmed) = stamp_unconfirmed {
+            return Err(unconfirmed);
+        }
         return if fresh.name_exists {
             Err(foreign_l3vxlan_collision(name))
         } else {
@@ -967,10 +953,12 @@ async fn create_l3vxlan(
         };
     };
     ensure_stamp_landed_or_roll_back(
-        handle,
+        request,
         stamped_ifindex,
         vxlan.ifindex,
         &vxlan.altnames,
+        fresh.interrupted,
+        stamp_unconfirmed,
         name,
         ownership_stamp,
         "managed L3VXLAN",
@@ -980,26 +968,28 @@ async fn create_l3vxlan(
 }
 
 async fn remove_l3vxlan(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let Some(vxlan) = fresh_l3vxlan_state(handle, name).await?.vxlan else {
+    let fresh = fresh_l3vxlan_state(request, name).await?;
+    let Some(vxlan) = fresh.vxlan else {
+        if fresh.interrupted {
+            return Err(transient_link_race(format!(
+                "managed L3VXLAN {name} link dump was interrupted"
+            )));
+        }
         return Ok(());
     };
     ensure_exact_vxlan_stamp(name, &vxlan, ownership_stamp)?;
 
-    match handle.link().del(vxlan.ifindex).execute().await {
-        Ok(()) => Ok(()),
-        Err(err) if is_errno(&err, ERRNO_ENODEV) || is_errno(&err, ERRNO_ENOENT) => Ok(()),
-        Err(err) => Err(classify_link_apply_error(&err, "managed L3VXLAN remove")),
-    }
+    del_link(request, vxlan.ifindex, "managed L3VXLAN remove").await
 }
 
 /// LAN-2951: adopt an exactly-ours L3VXLAN and raise it when it is
 /// administratively down; see [`adopt_existing_vrf`].
 async fn adopt_existing_l3vxlan(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     vxlan: &KernelVxlanLinkInfo,
     spec: &ManagedL3VxlanNetdevSpec,
@@ -1011,10 +1001,10 @@ async fn adopt_existing_l3vxlan(
     let mut raised = vxlan.clone();
     raised.up = true;
     ensure_exact_owned_l3vxlan(name, &raised, spec, ownership_stamp)?;
-    set_link_up(handle, vxlan.ifindex, "managed L3VXLAN set up")
+    set_link_up(request, vxlan.ifindex, "managed L3VXLAN set up")
         .await
         .map_err(retryable_completion)?;
-    let Some(vxlan) = fresh_l3vxlan_state(handle, name).await?.vxlan else {
+    let Some(vxlan) = fresh_l3vxlan_state(request, name).await?.vxlan else {
         return Err(transient_link_race(format!(
             "managed L3VXLAN {name} vanished after set up"
         )));
@@ -1023,15 +1013,15 @@ async fn adopt_existing_l3vxlan(
 }
 
 async fn create_vlan_upper(
-    handle: &Handle,
+    request: &mut FdbRequest,
     planned: &super::SharedLinkCache,
     name: &str,
     spec: &ManagedVlanUpperNetdevSpec,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let mut fresh = fresh_vlan_upper_state(handle, name).await?;
+    let mut fresh = fresh_vlan_upper_state(request, name).await?;
     if let Some(link) = fresh.vlan_upper.as_ref() {
-        return adopt_existing_vlan_upper(handle, name, link, spec, ownership_stamp).await;
+        return adopt_existing_vlan_upper(request, name, link, spec, ownership_stamp).await;
     }
     if fresh.name_exists {
         return Err(foreign_vlan_upper_collision(name));
@@ -1049,68 +1039,81 @@ async fn create_vlan_upper(
         .await);
     };
 
-    let create_result = handle
-        .link()
-        .add(LinkVlan::new(name, bridge_ifindex, spec.vlan).build())
-        .execute()
-        .await;
-    let created = match create_result {
-        Ok(()) => true,
-        Err(err) if is_errno(&err, ERRNO_EEXIST) => false,
-        Err(err) => {
-            return Err(classify_link_apply_error(&err, "managed VLAN upper create"));
-        }
-    };
+    let created = add_link(
+        request,
+        LinkVlan::new(name, bridge_ifindex, spec.vlan).build(),
+        "managed VLAN upper create",
+    )
+    .await?;
 
-    fresh = fresh_vlan_upper_state(handle, name).await?;
+    fresh = fresh_vlan_upper_state(request, name).await?;
     let Some(link) = fresh.vlan_upper.as_ref() else {
         return Err(missing_vlan_upper_after(name, &fresh, "create"));
     };
 
     if !created {
-        return adopt_existing_vlan_upper(handle, name, link, spec, ownership_stamp).await;
+        return adopt_existing_vlan_upper(request, name, link, spec, ownership_stamp).await;
     }
     if let Err(err) = ensure_vlan_upper_attrs(name, link, spec) {
-        rollback_unstamped_create(handle, link.ifindex, name, "managed VLAN upper").await;
+        if let Some(unconfirmed) =
+            rollback_unstamped_create(request, link.ifindex, name, "managed VLAN upper").await
+        {
+            return Err(unconfirmed);
+        }
         return Err(err);
     }
     let stamped_ifindex = link.ifindex;
-    if !link.altnames.iter().any(|alt| alt == ownership_stamp)
-        && let Err(err) = stamp_vlan_upper(handle, link.ifindex, ownership_stamp).await
-    {
-        rollback_unstamped_create(handle, link.ifindex, name, "managed VLAN upper").await;
-        return Err(err);
-    }
-    let fresh = fresh_vlan_upper_state(handle, name).await?;
+    let stamp_unconfirmed = if link.altnames.iter().any(|alt| alt == ownership_stamp) {
+        None
+    } else {
+        stamp_or_roll_back(
+            request,
+            stamped_ifindex,
+            name,
+            ownership_stamp,
+            "managed VLAN upper",
+            "managed VLAN upper altname stamp",
+        )
+        .await?
+    };
+    let fresh = match fresh_vlan_upper_state(request, name).await {
+        Ok(fresh) => fresh,
+        Err(err) => return Err(stamp_unconfirmed.unwrap_or(err)),
+    };
     let Some(link) = fresh.vlan_upper.as_ref() else {
+        if let Some(unconfirmed) = stamp_unconfirmed {
+            return Err(unconfirmed);
+        }
         return Err(missing_vlan_upper_after(name, &fresh, "stamp"));
     };
     ensure_stamp_landed_or_roll_back(
-        handle,
+        request,
         stamped_ifindex,
         link.ifindex,
         &link.altnames,
+        fresh.interrupted,
+        stamp_unconfirmed,
         name,
         ownership_stamp,
         "managed VLAN upper",
     )
     .await?;
-    adopt_existing_vlan_upper(handle, name, link, spec, ownership_stamp).await
+    adopt_existing_vlan_upper(request, name, link, spec, ownership_stamp).await
 }
 
 async fn adopt_existing_vlan_upper(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     link: &KernelVlanUpperLinkInfo,
     spec: &ManagedVlanUpperNetdevSpec,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
     ensure_vlan_upper_stamp_and_attrs(name, link, spec, ownership_stamp)?;
-    ensure_vlan_upper_up_and_owned(handle, name, link, spec, ownership_stamp).await
+    ensure_vlan_upper_up_and_owned(request, name, link, spec, ownership_stamp).await
 }
 
 async fn ensure_vlan_upper_up_and_owned(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     link: &KernelVlanUpperLinkInfo,
     spec: &ManagedVlanUpperNetdevSpec,
@@ -1121,38 +1124,14 @@ async fn ensure_vlan_upper_up_and_owned(
     }
     // Stamp + attrs were verified above; a set-up failure is our own
     // incomplete state — keep it retryable, never permanently suppressed.
-    set_link_up(handle, link.ifindex, "managed VLAN upper set up")
+    set_link_up(request, link.ifindex, "managed VLAN upper set up")
         .await
         .map_err(retryable_completion)?;
-    let fresh = fresh_vlan_upper_state(handle, name).await?;
+    let fresh = fresh_vlan_upper_state(request, name).await?;
     let Some(link) = fresh.vlan_upper.as_ref() else {
         return Err(missing_vlan_upper_after(name, &fresh, "set up"));
     };
     ensure_exact_owned_vlan_upper(name, link, spec, ownership_stamp)
-}
-
-async fn stamp_vlan_upper(
-    handle: &Handle,
-    ifindex: u32,
-    ownership_stamp: &str,
-) -> Result<(), DataplaneError> {
-    let stamp_result = handle
-        .link()
-        .property_add(ifindex)
-        .alt_ifname(&[ownership_stamp])
-        .execute()
-        .await;
-    match stamp_result {
-        Ok(()) => {}
-        Err(err) if is_errno(&err, ERRNO_EEXIST) => {}
-        Err(err) => {
-            return Err(classify_link_apply_error(
-                &err,
-                "managed VLAN upper altname stamp",
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn missing_vlan_upper_after(
@@ -1168,11 +1147,17 @@ fn missing_vlan_upper_after(
 }
 
 async fn remove_vlan_upper(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
     ownership_stamp: &str,
 ) -> Result<(), DataplaneError> {
-    let Some(link) = fresh_vlan_upper_state(handle, name).await?.vlan_upper else {
+    let fresh = fresh_vlan_upper_state(request, name).await?;
+    let Some(link) = fresh.vlan_upper else {
+        if fresh.interrupted {
+            return Err(transient_link_race(format!(
+                "managed VLAN upper {name} link dump was interrupted"
+            )));
+        }
         return Ok(());
     };
     ensure_exact_vlan_upper_stamp(name, &link, ownership_stamp)?;
@@ -1182,16 +1167,13 @@ async fn remove_vlan_upper(
         )));
     }
 
-    match handle.link().del(link.ifindex).execute().await {
-        Ok(()) => Ok(()),
-        Err(err) if is_errno(&err, ERRNO_ENODEV) || is_errno(&err, ERRNO_ENOENT) => Ok(()),
-        Err(err) => Err(classify_link_apply_error(&err, "managed VLAN upper remove")),
-    }
+    del_link(request, link.ifindex, "managed VLAN upper remove").await
 }
 
 struct FreshBridgeState {
     bridge: Option<BridgeLink>,
     name_exists: bool,
+    interrupted: bool,
 }
 
 struct FreshVxlanState {
@@ -1199,12 +1181,14 @@ struct FreshVxlanState {
     bridges: std::collections::HashMap<String, BridgeLink>,
     all_link_names: crate::snapshot::LinkInventory,
     name_exists: bool,
+    interrupted: bool,
 }
 
 struct FreshVrfState {
     vrf: Option<KernelVrfLinkInfo>,
     slave_names: Vec<String>,
     name_exists: bool,
+    interrupted: bool,
 }
 
 struct FreshL3VxlanState {
@@ -1212,6 +1196,7 @@ struct FreshL3VxlanState {
     vrfs: std::collections::HashMap<String, KernelVrfLinkInfo>,
     all_link_names: crate::snapshot::LinkInventory,
     name_exists: bool,
+    interrupted: bool,
 }
 
 struct FreshVlanUpperState {
@@ -1219,31 +1204,40 @@ struct FreshVlanUpperState {
     bridges: std::collections::HashMap<String, BridgeLink>,
     all_link_names: crate::snapshot::LinkInventory,
     name_exists: bool,
+    interrupted: bool,
 }
 
 async fn fresh_bridge_state(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
 ) -> Result<FreshBridgeState, DataplaneError> {
-    let cache = links::dump_links(handle).await?;
+    let cache = links::dump_pass_links(request).await?;
     Ok(FreshBridgeState {
         bridge: cache.bridges.get(name).cloned(),
         name_exists: cache.all_link_names.contains_key(name),
+        interrupted: cache.link_dump_interrupted,
     })
 }
 
-async fn fresh_vxlan_state(handle: &Handle, name: &str) -> Result<FreshVxlanState, DataplaneError> {
-    let cache = links::dump_links(handle).await?;
+async fn fresh_vxlan_state(
+    request: &mut FdbRequest,
+    name: &str,
+) -> Result<FreshVxlanState, DataplaneError> {
+    let cache = links::dump_pass_links(request).await?;
     Ok(FreshVxlanState {
         vxlan: cache.vxlan_links.get(name).cloned(),
         bridges: cache.bridges,
         all_link_names: cache.all_link_names.clone(),
         name_exists: cache.all_link_names.contains_key(name),
+        interrupted: cache.link_dump_interrupted,
     })
 }
 
-async fn fresh_vrf_state(handle: &Handle, name: &str) -> Result<FreshVrfState, DataplaneError> {
-    let cache = links::dump_links(handle).await?;
+async fn fresh_vrf_state(
+    request: &mut FdbRequest,
+    name: &str,
+) -> Result<FreshVrfState, DataplaneError> {
+    let cache = links::dump_pass_links(request).await?;
     Ok(FreshVrfState {
         vrf: cache.vrfs.get(name).cloned(),
         slave_names: cache
@@ -1252,32 +1246,35 @@ async fn fresh_vrf_state(handle: &Handle, name: &str) -> Result<FreshVrfState, D
             .cloned()
             .unwrap_or_default(),
         name_exists: cache.all_link_names.contains_key(name),
+        interrupted: cache.link_dump_interrupted,
     })
 }
 
 async fn fresh_l3vxlan_state(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
 ) -> Result<FreshL3VxlanState, DataplaneError> {
-    let cache = links::dump_links(handle).await?;
+    let cache = links::dump_pass_links(request).await?;
     Ok(FreshL3VxlanState {
         vxlan: cache.vxlan_links.get(name).cloned(),
         vrfs: cache.vrfs,
         all_link_names: cache.all_link_names.clone(),
         name_exists: cache.all_link_names.contains_key(name),
+        interrupted: cache.link_dump_interrupted,
     })
 }
 
 async fn fresh_vlan_upper_state(
-    handle: &Handle,
+    request: &mut FdbRequest,
     name: &str,
 ) -> Result<FreshVlanUpperState, DataplaneError> {
-    let cache = links::dump_links(handle).await?;
+    let cache = links::dump_pass_links(request).await?;
     Ok(FreshVlanUpperState {
         vlan_upper: cache.vlan_upper_link_infos.get(name).cloned(),
         bridges: cache.bridges,
         all_link_names: cache.all_link_names.clone(),
         name_exists: cache.all_link_names.contains_key(name),
+        interrupted: cache.link_dump_interrupted,
     })
 }
 
@@ -1691,13 +1688,20 @@ fn ensure_exact_vlan_upper_stamp(
 /// to stamp. An unstamped link would be classified foreign-present on
 /// every later pass — a self-inflicted permanent wedge — so the failed
 /// create rolls its own creation back and leaves the kernel as if the
-/// create never ran; the next pass retries from absent.
-async fn rollback_unstamped_create(handle: &Handle, ifindex: u32, name: &str, context: &str) {
-    match handle.link().del(ifindex).execute().await {
+/// create never ran; the next pass retries from absent. Returns
+/// `Some(Unconfirmed)` when the rollback delete itself went unanswered
+/// so callers stop further writes in the same pass.
+async fn rollback_unstamped_create(
+    request: &mut FdbRequest,
+    ifindex: u32,
+    name: &str,
+    context: &str,
+) -> Option<DataplaneError> {
+    match del_link(request, ifindex, "managed link rollback").await {
         Ok(()) => {
             tracing::debug!(name, context, "rolled back unstamped just-created link");
+            None
         }
-        Err(err) if is_errno(&err, ERRNO_ENODEV) || is_errno(&err, ERRNO_ENOENT) => {}
         Err(err) => {
             tracing::warn!(
                 name,
@@ -1706,6 +1710,7 @@ async fn rollback_unstamped_create(handle: &Handle, ifindex: u32, name: &str, co
                 "failed to roll back unstamped just-created link; \
                  it will be reported foreign-present until removed out of band"
             );
+            matches!(err, DataplaneError::Unconfirmed(_)).then_some(err)
         }
     }
 }
@@ -1747,33 +1752,54 @@ fn post_stamp_verdict(
 /// never reaped, so roll the create back. The failure is transient, so
 /// the create resumes on backoff once the conflicting altname is freed.
 ///
-/// Only the link we stamped (`stamped_ifindex`) is ever deleted. If the
-/// post-stamp lookup by name finds a different link, ours was replaced,
-/// so delete nothing and report a transient race.
+/// Only the link we stamped (`stamped_ifindex`) is ever deleted, and
+/// only after a complete (`!interrupted`) link dump confirms the stamp
+/// is absent. If the post-stamp lookup by name finds a different link
+/// or the dump was interrupted, delete nothing.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "post-stamp confirmation carries the exact ifindex, fresh dump completeness, and unconfirmed outcome"
+)]
 async fn ensure_stamp_landed_or_roll_back(
-    handle: &Handle,
+    request: &mut FdbRequest,
     stamped_ifindex: u32,
     live_ifindex: u32,
     altnames: &[String],
+    interrupted: bool,
+    stamp_unconfirmed: Option<DataplaneError>,
     name: &str,
     ownership_stamp: &str,
     context: &str,
 ) -> Result<(), DataplaneError> {
+    if interrupted {
+        return Err(stamp_unconfirmed.unwrap_or_else(|| {
+            transient_link_race(format!(
+                "{context} {name}: post-stamp link dump was interrupted; nothing deleted"
+            ))
+        }));
+    }
     match post_stamp_verdict(stamped_ifindex, live_ifindex, altnames, ownership_stamp) {
         PostStamp::Owned => Ok(()),
-        PostStamp::Replaced => Err(transient_link_race(format!(
-            "{context} {name} was replaced (ifindex {stamped_ifindex} -> {live_ifindex}) \
-             after the stamp; nothing deleted"
-        ))),
+        PostStamp::Replaced => Err(stamp_unconfirmed.unwrap_or_else(|| {
+            transient_link_race(format!(
+                "{context} {name} was replaced (ifindex {stamped_ifindex} -> {live_ifindex}) \
+                 after the stamp; nothing deleted"
+            ))
+        })),
         PostStamp::StampHeldElsewhere => {
-            rollback_unstamped_create(handle, stamped_ifindex, name, context).await;
+            let rollback_unconfirmed =
+                rollback_unstamped_create(request, stamped_ifindex, name, context).await;
             // Transient, not permanent: a permanent failure stays
             // suppressed while the name is desired, so freeing the
             // altname would never let the create resume.
-            Err(DataplaneError::Other(format!(
-                "{context} {name}: ownership stamp {ownership_stamp} is held by another link; \
-                 the unstamped create was rolled back and retries on backoff"
-            )))
+            Err(stamp_unconfirmed
+                .or(rollback_unconfirmed)
+                .unwrap_or_else(|| {
+                    DataplaneError::Other(format!(
+                        "{context} {name}: ownership stamp {ownership_stamp} is held by another link; \
+                         the unstamped create was rolled back and retries on backoff"
+                    ))
+                }))
         }
     }
 }
@@ -1791,16 +1817,89 @@ fn retryable_completion(err: DataplaneError) -> DataplaneError {
     }
 }
 
+async fn add_link(
+    request: &mut FdbRequest,
+    message: LinkMessage,
+    context: &'static str,
+) -> Result<bool, DataplaneError> {
+    match request.send_link_write(LinkWrite::Add, message).await? {
+        Ok(()) => Ok(true),
+        Err(err) if is_errno(&err, ERRNO_EEXIST) => Ok(false),
+        Err(err) => Err(classify_link_apply_error(&err, context)),
+    }
+}
+
+async fn stamp_link(
+    request: &mut FdbRequest,
+    ifindex: u32,
+    ownership_stamp: &str,
+    context: &'static str,
+) -> Result<Option<DataplaneError>, DataplaneError> {
+    let mut message = LinkMessage::default();
+    message.header.index = ifindex;
+    message
+        .attributes
+        .push(LinkAttribute::PropList(vec![Prop::AltIfName(
+            ownership_stamp.to_string(),
+        )]));
+    match request
+        .send_link_write(LinkWrite::PropertyAdd, message)
+        .await
+    {
+        Ok(Ok(())) => Ok(None),
+        Ok(Err(err)) if is_errno(&err, ERRNO_EEXIST) => Ok(None),
+        Ok(Err(err)) => Err(classify_link_apply_error(&err, context)),
+        Err(err) if matches!(err, DataplaneError::Unconfirmed(_)) => Ok(Some(err)),
+        Err(err) => Err(err),
+    }
+}
+
+async fn stamp_or_roll_back(
+    request: &mut FdbRequest,
+    ifindex: u32,
+    name: &str,
+    ownership_stamp: &str,
+    context: &'static str,
+    stamp_context: &'static str,
+) -> Result<Option<DataplaneError>, DataplaneError> {
+    match stamp_link(request, ifindex, ownership_stamp, stamp_context).await {
+        Ok(unconfirmed) => Ok(unconfirmed),
+        Err(err) => {
+            if let Some(unconfirmed) =
+                rollback_unstamped_create(request, ifindex, name, context).await
+            {
+                return Err(unconfirmed);
+            }
+            Err(err)
+        }
+    }
+}
+
+async fn del_link(
+    request: &mut FdbRequest,
+    ifindex: u32,
+    context: &'static str,
+) -> Result<(), DataplaneError> {
+    let mut message = LinkMessage::default();
+    message.header.index = ifindex;
+    match request.send_link_write(LinkWrite::Delete, message).await? {
+        Ok(()) => Ok(()),
+        Err(err) if is_errno(&err, ERRNO_ENODEV) || is_errno(&err, ERRNO_ENOENT) => Ok(()),
+        Err(err) => Err(classify_link_apply_error(&err, context)),
+    }
+}
+
 async fn set_link_up(
-    handle: &Handle,
+    request: &mut FdbRequest,
     ifindex: u32,
     context: &'static str,
 ) -> Result<(), DataplaneError> {
     let message = LinkUnspec::new_with_index(ifindex).up().build();
-    match handle.link().change(message).execute().await {
-        Ok(()) => Ok(()),
-        Err(err) => Err(classify_link_apply_error(&err, context)),
-    }
+    request
+        .write_link_with(LinkWrite::SetPort, message, |err| {
+            classify_link_apply_error(err, context)
+        })
+        .await
 }
 
 fn is_errno(err: &rtnetlink::Error, errno: i32) -> bool {
@@ -2000,5 +2099,785 @@ mod tests {
             super::post_stamp_verdict(7, 9, &stamped, stamp),
             super::PostStamp::Replaced
         );
+    }
+
+    mod scripted_deadlines {
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Mutex};
+
+        use netlink_packet_core::{ErrorMessage, NetlinkPayload};
+        use netlink_packet_route::link::{
+            InfoBridge, InfoData, InfoKind, InfoVlan, InfoVrf, LinkAttribute, LinkFlags, LinkInfo,
+            LinkMessage, Prop,
+        };
+        use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
+        use rtnetlink::LinkBridge;
+
+        use super::super::super::links::BridgeLink;
+        use super::super::super::request::{FdbRequest, WRITE_TIMEOUT};
+        use super::super::super::scripted_socket;
+        use super::super::*;
+
+        fn ack_reply() -> Vec<scripted_socket::Reply> {
+            vec![(NetlinkPayload::Error(ErrorMessage::default()), 0)]
+        }
+
+        fn errno_reply(errno: i32) -> Vec<scripted_socket::Reply> {
+            let mut err = ErrorMessage::default();
+            err.code = std::num::NonZeroI32::new(-errno);
+            vec![(NetlinkPayload::Error(err), 0)]
+        }
+
+        fn bridge_msg(ifindex: u32, name: &str, up: bool, stamp: Option<&str>) -> LinkMessage {
+            let mut msg = LinkMessage::default();
+            msg.header.index = ifindex;
+            if up {
+                msg.header.flags.insert(LinkFlags::Up);
+            }
+            msg.attributes.push(LinkAttribute::IfName(name.to_string()));
+            msg.attributes.push(LinkAttribute::LinkInfo(vec![
+                LinkInfo::Kind(InfoKind::Bridge),
+                LinkInfo::Data(InfoData::Bridge(vec![InfoBridge::VlanFiltering(false)])),
+            ]));
+            if let Some(stamp) = stamp {
+                msg.attributes
+                    .push(LinkAttribute::PropList(vec![Prop::AltIfName(
+                        stamp.to_string(),
+                    )]));
+            }
+            msg
+        }
+
+        fn dummy_msg(ifindex: u32, name: &str) -> LinkMessage {
+            let mut msg = LinkMessage::default();
+            msg.header.index = ifindex;
+            msg.attributes.push(LinkAttribute::IfName(name.to_string()));
+            msg.attributes
+                .push(LinkAttribute::LinkInfo(vec![LinkInfo::Kind(
+                    InfoKind::Dummy,
+                )]));
+            msg
+        }
+
+        fn vrf_msg(ifindex: u32, name: &str, stamp: &str) -> LinkMessage {
+            let mut msg = LinkMessage::default();
+            msg.header.index = ifindex;
+            msg.header.flags.insert(LinkFlags::Up);
+            msg.attributes.push(LinkAttribute::IfName(name.to_string()));
+            msg.attributes
+                .push(LinkAttribute::PropList(vec![Prop::AltIfName(
+                    stamp.to_string(),
+                )]));
+            msg.attributes.push(LinkAttribute::LinkInfo(vec![
+                LinkInfo::Kind(InfoKind::Vrf),
+                LinkInfo::Data(InfoData::Vrf(vec![InfoVrf::TableId(100)])),
+            ]));
+            msg
+        }
+
+        fn dump_links_reply(
+            links: &[LinkMessage],
+            interrupted: bool,
+        ) -> Vec<scripted_socket::Reply> {
+            let rows = links
+                .iter()
+                .cloned()
+                .map(RouteNetlinkMessage::NewLink)
+                .collect();
+            scripted_socket::dump((rows, interrupted))
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn unanswered_managed_netdev_writes_time_out_and_retire() {
+            let stamp = "rustbgpd:bridge:leaf-1:br-hang";
+
+            // 1. CreateManagedBridge unanswered on RTM_NEWLINK add.
+            let mut req =
+                FdbRequest::from_handle(scripted_socket::handle(|msg| match &msg.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_)) => {
+                        dump_links_reply(&[], false)
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => Vec::new(),
+                    other => panic!("unexpected create_bridge message: {other:?}"),
+                }));
+            let res = tokio::time::timeout(
+                WRITE_TIMEOUT * 2,
+                create_bridge(&mut req, "br-hang", false, stamp),
+            )
+            .await
+            .expect("create_bridge exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert!(req.is_retired());
+
+            // 2. RemoveManagedBridge unanswered on RTM_DELLINK.
+            let br = bridge_msg(7, "br-hang", true, Some(stamp));
+            let mut req =
+                FdbRequest::from_handle(scripted_socket::handle(move |msg| match &msg.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_)) => {
+                        dump_links_reply(std::slice::from_ref(&br), false)
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(_)) => Vec::new(),
+                    other => panic!("unexpected remove_bridge message: {other:?}"),
+                }));
+            let res =
+                tokio::time::timeout(WRITE_TIMEOUT * 2, remove_bridge(&mut req, "br-hang", stamp))
+                    .await
+                    .expect("remove_bridge exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert!(req.is_retired());
+
+            // 3. set_link_up unanswered on RTM_NEWLINK change.
+            let mut req = FdbRequest::from_handle(scripted_socket::handle(|_| Vec::new()));
+            let res = tokio::time::timeout(
+                WRITE_TIMEOUT * 2,
+                set_link_up(&mut req, 7, "managed bridge set up"),
+            )
+            .await
+            .expect("set_link_up exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert!(req.is_retired());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn unanswered_svd_writes_time_out_and_retire() {
+            let mut bridges = HashMap::new();
+            bridges.insert(
+                "br0".to_string(),
+                BridgeLink {
+                    ifindex: 5,
+                    up: true,
+                    mac: None,
+                    vlan_filtering: true,
+                    vxlan: None,
+                    vxlan_ports: Vec::new(),
+                    svd_vxlan_ports: Vec::new(),
+                    vxlan_attach_count: 0,
+                    ce_port_ifindexes: Vec::new(),
+                    vlans: Vec::new(),
+                    vlan_tunnels: Vec::new(),
+                    port_vlan_inventory: Vec::new(),
+                    altnames: Vec::new(),
+                },
+            );
+            let svd_spec = ManagedSvdVxlanNetdevSpec {
+                bridge: "br0".to_string(),
+                local_ip: None,
+                dstport: 4789,
+                bindings: vec![ManagedSvdVxlanBinding {
+                    bridge_vlan: 100,
+                    vni: 10100,
+                }],
+            };
+            let mut req = FdbRequest::from_handle(scripted_socket::handle(|_| Vec::new()));
+            let res = tokio::time::timeout(
+                WRITE_TIMEOUT * 2,
+                ensure_svd_vlan_bindings(&mut req, "vxlan0", 11, &svd_spec, &bridges),
+            )
+            .await
+            .expect("SVD set_port exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert!(req.is_retired());
+
+            let mut req = FdbRequest::from_handle(scripted_socket::handle(|_| Vec::new()));
+            let res = tokio::time::timeout(
+                WRITE_TIMEOUT * 2,
+                ensure_svd_binding(&mut req, 5, 11, svd_spec.bindings[0]),
+            )
+            .await
+            .expect("SVD set exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert!(req.is_retired());
+
+            let mut req = FdbRequest::from_handle(scripted_socket::handle(|_| Vec::new()));
+            let res =
+                tokio::time::timeout(WRITE_TIMEOUT * 2, delete_svd_vlan(&mut req, 11, 100, false))
+                    .await
+                    .expect("SVD del_with_message exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert!(req.is_retired());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn closed_reply_stream_on_managed_writes_is_unconfirmed_not_ok() {
+            // add_link
+            let mut req = FdbRequest::from_handle(scripted_socket::close_after_send(|_| {}));
+            let res = add_link(
+                &mut req,
+                LinkBridge::new("br-eof").vlan_filtering(false).build(),
+                "managed bridge create",
+            )
+            .await;
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert!(req.is_retired());
+
+            // stamp_link
+            let mut req = FdbRequest::from_handle(scripted_socket::close_after_send(|_| {}));
+            let res = stamp_link(
+                &mut req,
+                7,
+                "rustbgpd:bridge:leaf-1:br-eof",
+                "managed bridge altname stamp",
+            )
+            .await;
+            assert!(
+                matches!(res, Ok(Some(DataplaneError::Unconfirmed(_)))),
+                "closed reply stream on property_add must return Unconfirmed: {res:?}"
+            );
+            assert!(req.is_retired());
+
+            // del_link
+            let mut req = FdbRequest::from_handle(scripted_socket::close_after_send(|_| {}));
+            let res = del_link(&mut req, 7, "managed bridge remove").await;
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert!(req.is_retired());
+
+            // set_link_up
+            let mut req = FdbRequest::from_handle(scripted_socket::close_after_send(|_| {}));
+            let res = set_link_up(&mut req, 7, "managed bridge set up").await;
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert!(req.is_retired());
+        }
+
+        /// Drive `create_bridge` through a successful `Add` followed by an
+        /// unanswered `PropertyAdd` (times out & retires socket 1), then serve
+        /// `post_stamp_links` on the reconnected socket 2 and return `(result,
+        /// deleted_ifindexes)`.
+        async fn run_unanswered_stamp_case(
+            post_stamp_links: Vec<LinkMessage>,
+            post_stamp_interrupted: bool,
+            fail_confirm_dump: bool,
+            set_up_links: Option<Vec<LinkMessage>>,
+        ) -> (Result<(), DataplaneError>, Vec<u32>) {
+            let name = "br-stamp";
+            let stamp = "rustbgpd:bridge:leaf-1:br-stamp";
+            let created = Arc::new(AtomicUsize::new(0));
+            let created_flag = Arc::clone(&created);
+
+            let sock1 = scripted_socket::handle(move |msg| match &msg.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query)) => {
+                    if query.header.interface_family == AddressFamily::Bridge
+                        || created_flag.load(Ordering::Relaxed) == 0
+                    {
+                        dump_links_reply(&[], false)
+                    } else {
+                        dump_links_reply(&[bridge_msg(7, name, false, None)], false)
+                    }
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                    created_flag.store(1, Ordering::Relaxed);
+                    ack_reply()
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLinkProp(_)) => Vec::new(),
+                other => panic!("unexpected sock1 message: {other:?}"),
+            });
+
+            let deleted = Arc::new(Mutex::new(Vec::new()));
+            let deleted_log = Arc::clone(&deleted);
+            let raised = Arc::new(AtomicUsize::new(0));
+            let raised_flag = Arc::clone(&raised);
+            let sock2 = scripted_socket::handle(move |msg| match &msg.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query)) => {
+                    if fail_confirm_dump {
+                        return errno_reply(libc::EIO);
+                    }
+                    if query.header.interface_family == AddressFamily::Bridge {
+                        dump_links_reply(&[], post_stamp_interrupted)
+                    } else if raised_flag.load(Ordering::Relaxed) > 0
+                        && let Some(ref up_links) = set_up_links
+                    {
+                        dump_links_reply(up_links, false)
+                    } else {
+                        dump_links_reply(&post_stamp_links, post_stamp_interrupted)
+                    }
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                    raised_flag.fetch_add(1, Ordering::Relaxed);
+                    ack_reply()
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(del)) => {
+                    deleted_log.lock().unwrap().push(del.header.index);
+                    ack_reply()
+                }
+                other => panic!("unexpected sock2 message: {other:?}"),
+            });
+
+            let mut req = FdbRequest::from_handles([sock1, sock2]);
+            let result = create_bridge(&mut req, name, false, stamp).await;
+            let deleted_ids = deleted.lock().unwrap().clone();
+            (result, deleted_ids)
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn unanswered_stamp_outcomes_only_delete_missing_stamp_on_complete_dump() {
+            let name = "br-stamp";
+            let stamp = "rustbgpd:bridge:leaf-1:br-stamp";
+
+            // (a) Stamp landed on stamped_ifindex (7), complete dump: converges, no delete.
+            let (res, deleted) = run_unanswered_stamp_case(
+                vec![bridge_msg(7, name, false, Some(stamp))],
+                false,
+                false,
+                Some(vec![bridge_msg(7, name, true, Some(stamp))]),
+            )
+            .await;
+            assert!(res.is_ok(), "landed stamp must converge: {res:?}");
+            assert_eq!(deleted, Vec::<u32>::new());
+
+            // (b) Stamp missing on stamped_ifindex (7), complete dump: rolls back ONLY 7.
+            let (res, deleted) = run_unanswered_stamp_case(
+                vec![bridge_msg(7, name, false, None)],
+                false,
+                false,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "missing stamp after timeout must return Unconfirmed: {res:?}"
+            );
+            assert_eq!(deleted, vec![7]);
+
+            // (c) Device replaced at same name with different ifindex (9): NO delete.
+            let (res, deleted) = run_unanswered_stamp_case(
+                vec![bridge_msg(9, name, false, None)],
+                false,
+                false,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert_eq!(deleted, Vec::<u32>::new());
+
+            // (d) Device replaced under same ifindex (7) by non-bridge kind: NO delete.
+            let (res, deleted) =
+                run_unanswered_stamp_case(vec![dummy_msg(7, name)], false, false, None).await;
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert_eq!(deleted, Vec::<u32>::new());
+
+            // (e) Interrupted dump showing stamped_ifindex (7) without stamp: NO delete.
+            let (res, deleted) = run_unanswered_stamp_case(
+                vec![bridge_msg(7, name, false, None)],
+                true,
+                false,
+                None,
+            )
+            .await;
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert_eq!(deleted, Vec::<u32>::new());
+
+            // (f) Confirmation dump fails: NO delete, returns original Unconfirmed.
+            let (res, deleted) = run_unanswered_stamp_case(Vec::new(), false, true, None).await;
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "{res:?}"
+            );
+            assert_eq!(deleted, Vec::<u32>::new());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn interrupted_dump_in_remove_paths_retries_instead_of_reporting_removed() {
+            let deleted = Arc::new(AtomicUsize::new(0));
+            let deleted_flag = Arc::clone(&deleted);
+            let mut req =
+                FdbRequest::from_handle(scripted_socket::handle(move |msg| match &msg.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_)) => {
+                        dump_links_reply(&[], true)
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(_)) => {
+                        deleted_flag.fetch_add(1, Ordering::Relaxed);
+                        ack_reply()
+                    }
+                    other => panic!("unexpected message: {other:?}"),
+                }));
+
+            for (label, res) in [
+                (
+                    "vxlan",
+                    remove_vxlan(&mut req, "vxlan10", "rustbgpd:vxlan:leaf-1:vxlan10").await,
+                ),
+                (
+                    "svd",
+                    remove_svd_vxlan(&mut req, "vxlan-svd", "rustbgpd:svd-vxlan:leaf-1:vxlan-svd")
+                        .await,
+                ),
+                (
+                    "vrf",
+                    remove_vrf(&mut req, "vrf10", "rustbgpd:vrf:leaf-1:vrf10").await,
+                ),
+                (
+                    "l3vxlan",
+                    remove_l3vxlan(&mut req, "vxlan-l3", "rustbgpd:l3vxlan:leaf-1:vxlan-l3").await,
+                ),
+                (
+                    "vlan_upper",
+                    remove_vlan_upper(&mut req, "br0.10", "rustbgpd:vlan-upper:leaf-1:br0.10")
+                        .await,
+                ),
+            ] {
+                let err = res.expect_err(&format!(
+                    "{label}: absent device in interrupted dump must retry, not report removed"
+                ));
+                assert_eq!(err.class(), crate::error::FailureClass::Transient);
+            }
+            assert_eq!(deleted.load(Ordering::Relaxed), 0);
+
+            // Present stamped VRF in an interrupted dump must also refuse removal
+            // (a slave may have been omitted from the interrupted dump).
+            let vrf = vrf_msg(20, "vrf10", "rustbgpd:vrf:leaf-1:vrf10");
+            let deleted_vrf = Arc::new(AtomicUsize::new(0));
+            let deleted_vrf_flag = Arc::clone(&deleted_vrf);
+            let mut req =
+                FdbRequest::from_handle(scripted_socket::handle(move |msg| match &msg.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query)) => {
+                        if query.header.interface_family == AddressFamily::Bridge {
+                            dump_links_reply(&[], true)
+                        } else {
+                            dump_links_reply(std::slice::from_ref(&vrf), true)
+                        }
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(_)) => {
+                        deleted_vrf_flag.fetch_add(1, Ordering::Relaxed);
+                        ack_reply()
+                    }
+                    other => panic!("unexpected message: {other:?}"),
+                }));
+            let err = remove_vrf(&mut req, "vrf10", "rustbgpd:vrf:leaf-1:vrf10")
+                .await
+                .expect_err("interrupted dump must refuse VRF removal even when VRF is present");
+            assert_eq!(err.class(), crate::error::FailureClass::Transient);
+            assert_eq!(deleted_vrf.load(Ordering::Relaxed), 0);
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn nack_errnos_preserve_eexist_enoent_enodev_semantics() {
+            let nack_req = |errno: i32| {
+                FdbRequest::from_handle(scripted_socket::handle(move |_| errno_reply(errno)))
+            };
+
+            // add_link: EEXIST -> Ok(false); EPERM -> PermissionDenied
+            let mut req = nack_req(libc::EEXIST);
+            let created = add_link(
+                &mut req,
+                LinkBridge::new("br0").build(),
+                "managed bridge create",
+            )
+            .await
+            .unwrap();
+            assert!(!created);
+
+            let mut req = nack_req(libc::EPERM);
+            let err = add_link(
+                &mut req,
+                LinkBridge::new("br0").build(),
+                "managed bridge create",
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(err, DataplaneError::PermissionDenied(_)),
+                "{err:?}"
+            );
+
+            // stamp_link: EEXIST -> Ok(None); EINVAL -> InvalidArgument
+            let mut req = nack_req(libc::EEXIST);
+            assert!(
+                stamp_link(&mut req, 7, "rustbgpd:bridge:leaf-1:br0", "stamp")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+
+            let mut req = nack_req(libc::EINVAL);
+            let err = stamp_link(&mut req, 7, "rustbgpd:bridge:leaf-1:br0", "stamp")
+                .await
+                .unwrap_err();
+            assert!(matches!(err, DataplaneError::InvalidArgument(_)), "{err:?}");
+
+            // del_link: ENODEV / ENOENT -> Ok(()); EPERM -> PermissionDenied
+            let mut req = nack_req(libc::ENODEV);
+            del_link(&mut req, 7, "remove").await.unwrap();
+            let mut req = nack_req(libc::ENOENT);
+            del_link(&mut req, 7, "remove").await.unwrap();
+            let mut req = nack_req(libc::EPERM);
+            let err = del_link(&mut req, 7, "remove").await.unwrap_err();
+            assert!(
+                matches!(err, DataplaneError::PermissionDenied(_)),
+                "{err:?}"
+            );
+
+            // delete_svd_vlan: ENOENT -> Ok(()); EINVAL -> InvalidArgument
+            let mut req = nack_req(libc::ENOENT);
+            delete_svd_vlan(&mut req, 7, 100, false).await.unwrap();
+            let mut req = nack_req(libc::EINVAL);
+            let err = delete_svd_vlan(&mut req, 7, 100, false).await.unwrap_err();
+            assert!(matches!(err, DataplaneError::InvalidArgument(_)), "{err:?}");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn unconfirmed_rollback_delete_returns_unconfirmed_to_stop_pass() {
+            let name = "br-rb";
+            let stamp = "rustbgpd:bridge:leaf-1:br-rb";
+
+            // (A) Rejected stamp (EPERM) followed by unanswered rollback DelLink
+            // must return Unconfirmed (not PermissionDenied) so the pass stops.
+            let created = Arc::new(AtomicUsize::new(0));
+            let created_flag = Arc::clone(&created);
+            let mut req =
+                FdbRequest::from_handle(scripted_socket::handle(move |msg| match &msg.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query)) => {
+                        if query.header.interface_family == AddressFamily::Bridge
+                            || created_flag.load(Ordering::Relaxed) == 0
+                        {
+                            dump_links_reply(&[], false)
+                        } else {
+                            dump_links_reply(&[bridge_msg(7, name, false, None)], false)
+                        }
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                        created_flag.store(1, Ordering::Relaxed);
+                        ack_reply()
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLinkProp(_)) => {
+                        errno_reply(libc::EPERM)
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(_)) => Vec::new(),
+                    other => panic!("unexpected message: {other:?}"),
+                }));
+            let res = tokio::time::timeout(
+                WRITE_TIMEOUT * 2,
+                create_bridge(&mut req, name, false, stamp),
+            )
+            .await
+            .expect("rejected stamp rollback exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "unconfirmed rollback after rejected stamp must return Unconfirmed: {res:?}"
+            );
+            assert!(req.is_retired());
+
+            // (B) StampHeldElsewhere (EEXIST stamp, complete dump shows unstamped
+            // stamped_ifindex) followed by unanswered rollback DelLink must return
+            // Unconfirmed (not Other) so the pass stops.
+            let created = Arc::new(AtomicUsize::new(0));
+            let created_flag = Arc::clone(&created);
+            let mut req =
+                FdbRequest::from_handle(scripted_socket::handle(move |msg| match &msg.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query)) => {
+                        if query.header.interface_family == AddressFamily::Bridge
+                            || created_flag.load(Ordering::Relaxed) == 0
+                        {
+                            dump_links_reply(&[], false)
+                        } else {
+                            dump_links_reply(&[bridge_msg(7, name, false, None)], false)
+                        }
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                        created_flag.store(1, Ordering::Relaxed);
+                        ack_reply()
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLinkProp(_)) => {
+                        errno_reply(libc::EEXIST)
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(_)) => Vec::new(),
+                    other => panic!("unexpected message: {other:?}"),
+                }));
+            let res = tokio::time::timeout(
+                WRITE_TIMEOUT * 2,
+                create_bridge(&mut req, name, false, stamp),
+            )
+            .await
+            .expect("StampHeldElsewhere rollback exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "unconfirmed rollback after StampHeldElsewhere must return Unconfirmed: {res:?}"
+            );
+            assert!(req.is_retired());
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn lost_create_reply_leaves_unstamped_link_that_next_pass_never_adopts_stamps_or_deletes()
+         {
+            let name = "br-lost";
+            let stamp = "rustbgpd:bridge:leaf-1:br-lost";
+
+            // Pass 1: create request reaches kernel (link created without stamp)
+            // but the reply never arrives -> Unconfirmed, socket retired, no delete.
+            let sock1_writes = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let sock1_log = Arc::clone(&sock1_writes);
+            let sock1 = scripted_socket::handle(move |msg| match &msg.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_)) => {
+                    dump_links_reply(&[], false)
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                    sock1_log.lock().unwrap().push("newlink");
+                    Vec::new()
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLinkProp(_)) => {
+                    sock1_log.lock().unwrap().push("prop");
+                    ack_reply()
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(_)) => {
+                    sock1_log.lock().unwrap().push("del");
+                    ack_reply()
+                }
+                other => panic!("unexpected sock1 message: {other:?}"),
+            });
+
+            // Pass 2: complete dump shows the unstamped link at ifindex 7.
+            let sock2_writes = Arc::new(Mutex::new(Vec::<&'static str>::new()));
+            let sock2_log = Arc::clone(&sock2_writes);
+            let sock2 = scripted_socket::handle(move |msg| match &msg.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query)) => {
+                    if query.header.interface_family == AddressFamily::Bridge {
+                        dump_links_reply(&[], false)
+                    } else {
+                        dump_links_reply(&[bridge_msg(7, name, false, None)], false)
+                    }
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                    sock2_log.lock().unwrap().push("newlink");
+                    ack_reply()
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLinkProp(_)) => {
+                    sock2_log.lock().unwrap().push("prop");
+                    ack_reply()
+                }
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(_)) => {
+                    sock2_log.lock().unwrap().push("del");
+                    ack_reply()
+                }
+                other => panic!("unexpected sock2 message: {other:?}"),
+            });
+
+            let mut req = FdbRequest::from_handles([sock1, sock2]);
+            let first = create_bridge(&mut req, name, false, stamp).await;
+            assert!(
+                matches!(first, Err(DataplaneError::Unconfirmed(_))),
+                "lost create reply must return Unconfirmed: {first:?}"
+            );
+            assert!(req.is_retired());
+            assert_eq!(*sock1_writes.lock().unwrap(), vec!["newlink"]);
+
+            // Next pass sees the unstamped bridge and refuses to adopt, stamp, or delete it.
+            let second = create_bridge(&mut req, name, false, stamp).await;
+            assert!(
+                matches!(second, Err(DataplaneError::InvalidArgument(_))),
+                "unstamped bridge must be refused on the next pass: {second:?}"
+            );
+            assert_eq!(
+                *sock2_writes.lock().unwrap(),
+                Vec::<&'static str>::new(),
+                "next pass must not adopt/raise, stamp, or delete an unstamped link"
+            );
+        }
+
+        fn vlan_upper_msg(ifindex: u32, name: &str, lower_ifindex: u32, vlan: u16) -> LinkMessage {
+            let mut msg = LinkMessage::default();
+            msg.header.index = ifindex;
+            msg.attributes.push(LinkAttribute::IfName(name.to_string()));
+            msg.attributes.push(LinkAttribute::Link(lower_ifindex));
+            msg.attributes.push(LinkAttribute::LinkInfo(vec![
+                LinkInfo::Kind(InfoKind::Vlan),
+                LinkInfo::Data(InfoData::Vlan(vec![InfoVlan::Id(vlan)])),
+            ]));
+            msg
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn unconfirmed_vlan_upper_attr_mismatch_rollback_returns_unconfirmed() {
+            let name = "br0.10";
+            let stamp = "rustbgpd:vlan-upper:leaf-1:br0.10";
+            let spec = ManagedVlanUpperNetdevSpec {
+                bridge: "br0".to_string(),
+                vlan: 10,
+            };
+            let planned: super::super::super::SharedLinkCache = Arc::new(tokio::sync::Mutex::new(
+                Arc::new(super::super::super::links::LinkCache::default()),
+            ));
+            let created = Arc::new(AtomicUsize::new(0));
+            let created_flag = Arc::clone(&created);
+            let deleted = Arc::new(Mutex::new(Vec::new()));
+            let deleted_log = Arc::clone(&deleted);
+
+            let mut req =
+                FdbRequest::from_handle(scripted_socket::handle(move |msg| match &msg.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query)) => {
+                        if query.header.interface_family == AddressFamily::Bridge {
+                            dump_links_reply(&[], false)
+                        } else if created_flag.load(Ordering::Relaxed) == 0 {
+                            dump_links_reply(&[bridge_msg(5, "br0", true, None)], false)
+                        } else {
+                            // Post-create dump reports a mismatched VLAN id (20 != 10),
+                            // triggering `ensure_vlan_upper_attrs` rollback.
+                            dump_links_reply(
+                                &[
+                                    bridge_msg(5, "br0", true, None),
+                                    vlan_upper_msg(12, name, 5, 20),
+                                ],
+                                false,
+                            )
+                        }
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                        created_flag.store(1, Ordering::Relaxed);
+                        ack_reply()
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(del)) => {
+                        deleted_log.lock().unwrap().push(del.header.index);
+                        Vec::new()
+                    }
+                    other => panic!("unexpected message: {other:?}"),
+                }));
+
+            let res = tokio::time::timeout(
+                WRITE_TIMEOUT * 2,
+                create_vlan_upper(&mut req, &planned, name, &spec, stamp),
+            )
+            .await
+            .expect("VLAN upper attr-mismatch rollback exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "lost rollback delete reply after VLAN upper attr mismatch must return Unconfirmed: {res:?}"
+            );
+            assert!(req.is_retired());
+            assert_eq!(*deleted.lock().unwrap(), vec![12]);
+        }
     }
 }

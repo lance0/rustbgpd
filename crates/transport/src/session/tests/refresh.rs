@@ -88,7 +88,8 @@ async fn enhanced_refresh_sweeps_every_counted_family_with_typed_identity() {
         originator_ip: IpAddr::V4(Ipv4Addr::new(10, 0, 0, 2)),
     };
     session.known_evpn.insert(evpn);
-    session.known_bgpls.insert(make_bgpls_route(1).key());
+    let bgpls = make_bgpls_route(1).key();
+    session.known_bgpls[bgpls.family as usize].insert(bgpls);
     session.known_vpn.insert(make_vpn_rib_route(100).key());
     session
         .known_labeled

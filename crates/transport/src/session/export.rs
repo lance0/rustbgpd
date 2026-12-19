@@ -386,12 +386,16 @@ impl SessionExportProfile {
         })
     }
 
-    /// Our own next hop for an IPv4 unicast route under Extended Next Hop
-    /// (eBGP rewrite or next-hop self): the configured or socket IPv6
-    /// address if usable, else `local_ipv4()`, which goes out as classic body
-    /// `NEXT_HOP`. A scoped link-local session has no IPv4 fallback: its
-    /// receivers ignore body NLRI.
+    /// RFC 8950 §5: match the transport family when advertising our own
+    /// address. A socketless profile's router ID is not an IPv4 socket.
+    pub(super) fn prefers_ipv4_self(&self) -> bool {
+        !self.scoped_link_local_peer && matches!(self.local_addr, Some(IpAddr::V4(_)))
+    }
+
     fn local_extended_nexthop_ipv4(&self, local_ipv4: Option<Ipv4Addr>) -> Option<IpAddr> {
+        if self.prefers_ipv4_self() {
+            return self.local_addr;
+        }
         self.usable_ipv4_extended_nexthop_ipv6(
             self.configured_local_ipv6_nexthop.or(self.local_ipv6()),
         )
@@ -4069,6 +4073,7 @@ mod tests {
         let peer = PeerConfig::new(65_001, 65_002, Ipv4Addr::new(10, 0, 0, 1));
         let mut config = TransportConfig::new(peer, "10.0.0.2:179".parse().unwrap());
         config.route_server_client = true;
+        config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
         let local: IpAddr = "10.0.0.10".parse().unwrap();
         let received: IpAddr = "2001:db8::2".parse().unwrap();
         let mut profile = SessionExportProfile::initial(&config, Some(local), false);
@@ -4327,8 +4332,59 @@ mod tests {
         after.prepared_unicast_attributes_cached(&mut cache, &route, None);
     }
 
-    /// Next-hop self and injected self routes under Extended Next Hop use
-    /// `local_ipv6_nexthop` before the socket address, like the eBGP rewrite.
+    #[test]
+    fn ipv4_transport_prefers_socket_for_self_but_preserves_policy_and_reflection() {
+        use rustbgpd_policy::NextHopAction::{Self_, Specific};
+
+        let local = Ipv4Addr::new(192, 0, 2, 10);
+        let explicit = Ipv4Addr::new(192, 0, 2, 99);
+        let received = "2001:db8::2".parse().unwrap();
+        let policy = "2001:db8::99".parse().unwrap();
+        let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
+        let mut learned = as4_projection_route(prefix, received);
+        learned.origin_type = rustbgpd_rib::RouteOrigin::Ibgp;
+        let injected = injected_self_route(prefix);
+        for remote_asn in [65_001, 65_002] {
+            let peer = PeerConfig::new(65_001, remote_asn, Ipv4Addr::new(10, 0, 0, 1));
+            let mut config = TransportConfig::new(peer, "192.0.2.2:179".parse().unwrap());
+            config.local_ipv6_nexthop = Some("2001:db8::1".parse().unwrap());
+            config.cluster_id = Some(Ipv4Addr::new(10, 0, 0, 1));
+            let mut profile =
+                SessionExportProfile::initial(&config, Some(IpAddr::V4(local)), false);
+            profile.four_octet_as = true;
+            profile.extended_nexthop_ipv4 = true;
+            assert_eq!(ipv4_body_next_hop(&profile, &injected, None), Ok(local));
+            assert_eq!(
+                ipv4_body_next_hop(&profile, &learned, Some(&Self_)),
+                Ok(local)
+            );
+            assert_eq!(
+                ipv4_body_next_hop(&profile, &learned, Some(&Specific(IpAddr::V4(explicit)))),
+                Ok(explicit)
+            );
+            for (action, expected) in [(Some(Specific(policy)), policy), (None, received)] {
+                if remote_asn != 65_001 && action.is_none() {
+                    assert_eq!(ipv4_body_next_hop(&profile, &learned, None), Ok(local));
+                    continue;
+                }
+                let probe = profile
+                    .probe_announcement(ExportCandidate::Unicast {
+                        route: &learned,
+                        next_hop_override: action.as_ref(),
+                    })
+                    .unwrap();
+                let parsed = probe.message.parse(true, false, &[]).unwrap();
+                assert_eq!(parsed.announced, Vec::<rustbgpd_wire::Ipv4NlriEntry>::new());
+                assert!(parsed.attributes.iter().any(|attr| matches!(
+                    attr, PathAttribute::MpReachNlri(mp) if mp.next_hop == expected
+                        && mp.announced == [NlriEntry { path_id: 0, prefix }]
+                )));
+            }
+        }
+    }
+
+    /// On IPv6 transport, next-hop self and injected self routes under Extended
+    /// Next Hop use `local_ipv6_nexthop` before the socket address.
     #[test]
     fn ipv4_extended_next_hop_self_prefers_configured_ipv6_next_hop() {
         let configured: Ipv6Addr = "2001:db8::1".parse().unwrap();

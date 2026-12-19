@@ -1608,6 +1608,28 @@ define_neighbor_and_peer_group_configs! {
                 /// the neighbor-level `max_prefixes_rtc`.
             }
         }
+        max_prefixes_linkstate: Option<u32> {
+            neighbor {
+                /// Maximum unique accepted BGP-LS objects (AFI 16388, SAFI 71)
+                /// before `max_prefix_action` applies. Independent of BGP-LS
+                /// VPN. Unset = unlimited.
+            }
+            peer_group {
+                /// Per-family limit inherited by neighbors in this group. See
+                /// the neighbor-level `max_prefixes_linkstate`.
+            }
+        }
+        max_prefixes_linkstate_vpn: Option<u32> {
+            neighbor {
+                /// Maximum unique accepted BGP-LS VPN objects (AFI 16388,
+                /// SAFI 72) before `max_prefix_action` applies. The route
+                /// distinguisher is part of the key. Unset = unlimited.
+            }
+            peer_group {
+                /// Per-family limit inherited by neighbors in this group. See
+                /// the neighbor-level `max_prefixes_linkstate_vpn`.
+            }
+        }
         max_prefix_action: Option<String> {
             neighbor {
                 /// What a crossed max-prefix bound does: `"shutdown"` (default;
@@ -2197,6 +2219,11 @@ impl fmt::Debug for Neighbor {
                 &self.max_prefixes_ipv6_flowspec,
             )
             .field("max_prefixes_rtc", &self.max_prefixes_rtc)
+            .field("max_prefixes_linkstate", &self.max_prefixes_linkstate)
+            .field(
+                "max_prefixes_linkstate_vpn",
+                &self.max_prefixes_linkstate_vpn,
+            )
             .field("max_prefix_action", &self.max_prefix_action)
             .field(
                 "max_prefix_warning_percent",
@@ -2444,6 +2471,11 @@ impl fmt::Debug for PeerGroupConfig {
                 &self.max_prefixes_ipv6_flowspec,
             )
             .field("max_prefixes_rtc", &self.max_prefixes_rtc)
+            .field("max_prefixes_linkstate", &self.max_prefixes_linkstate)
+            .field(
+                "max_prefixes_linkstate_vpn",
+                &self.max_prefixes_linkstate_vpn,
+            )
             .field("max_prefix_action", &self.max_prefix_action)
             .field(
                 "max_prefix_warning_percent",
