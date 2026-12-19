@@ -217,6 +217,10 @@ impl Corpus {
     /// only when the fallback ran, declarations/set members only when probed
     /// or matched, and test-block grammar only for the executed `test` +
     /// `expect` case.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one walk credits IR and AST constructs together from the same trace"
+    )]
     fn count(
         &mut self,
         chain: &CompiledChain,
@@ -288,6 +292,17 @@ impl Corpus {
             let slot = index.min(matched_source_terms.len() - 1);
             let source_terms = &matched_source_terms[slot];
             let term_loops = &loop_body_exec[slot];
+            let term_exec = chain
+                .policies
+                .get(index)
+                .map(|policy| {
+                    ast_term_execution(
+                        policy,
+                        matched.get(index).map_or(&[][..], Vec::as_slice),
+                        &trace.values,
+                    )
+                })
+                .unwrap_or_default();
             // Destructured without `..`: a new policy-level form does not
             // compile until it is named.
             let PolicyDef {
@@ -301,7 +316,19 @@ impl Corpus {
                 let TermDef { name, stmts } = term;
                 if source_terms.contains(name.node.as_str()) {
                     let loop_exec = term_loops.get(name.node.as_str());
-                    ast_stmts(stmts, &decls, &executed_fns, loop_exec, false, &mut seen);
+                    let exec = term_exec
+                        .get(name.node.as_str())
+                        .cloned()
+                        .unwrap_or_default();
+                    ast_stmts(
+                        stmts,
+                        &decls,
+                        &executed_fns,
+                        loop_exec,
+                        &exec,
+                        false,
+                        &mut seen,
+                    );
                 }
             }
             if default_action.is_some() && trace.default_actions.contains(&index) {
@@ -772,12 +799,9 @@ fn render(root: &Path) -> (String, Vec<&'static str>) {
     )
     .unwrap();
     out.push_str("\n## constructs (cases exercising each)\n");
-    let mut uncovered = Vec::new();
+    let uncovered = uncovered_constructs(&corpus.counts);
     for name in CONSTRUCTS {
         let count = corpus.counts.get(name).copied().unwrap_or(0);
-        if count == 0 {
-            uncovered.push(*name);
-        }
         writeln!(out, "{name} {count}").unwrap();
     }
     out.push_str("\n## programs and policies without cases\n");
@@ -799,6 +823,14 @@ fn render(root: &Path) -> (String, Vec<&'static str>) {
         writeln!(out, "{line}").unwrap();
     }
     (out, uncovered)
+}
+
+fn uncovered_constructs(counts: &BTreeMap<&'static str, usize>) -> Vec<&'static str> {
+    CONSTRUCTS
+        .iter()
+        .copied()
+        .filter(|name| counts.get(name).copied().unwrap_or(0) == 0)
+        .collect()
 }
 
 /// Every construct the counter knows: parser AST node kinds, the fields,
@@ -1359,11 +1391,86 @@ fn loop_action_executed(action: &ActionStmt, exec: &ExecutedLoopActions) -> bool
     }
 }
 
+/// The top-level actions and value expressions one source term actually
+/// reached in a walk: an evaluation error can stop before later `set`
+/// statements even though the term's guard matched.
+#[derive(Default, Clone)]
+struct AstTermExec {
+    local_pref: bool,
+    med: bool,
+    completed: bool,
+    lets: std::collections::BTreeSet<String>,
+}
+
+fn ast_term_execution(
+    policy: &crate::ir::CompiledPolicy,
+    matched: &[u64],
+    visited_values: &std::collections::HashSet<usize>,
+) -> std::collections::BTreeMap<String, AstTermExec> {
+    let mut out: std::collections::BTreeMap<String, AstTermExec> =
+        std::collections::BTreeMap::new();
+    for (term_index, term) in policy.terms.iter().enumerate() {
+        if matched.get(term_index).copied().unwrap_or(0) == 0 {
+            continue;
+        }
+        let Some(name) = term.name.as_deref() else {
+            continue;
+        };
+        let source_term = name.split(['.', '/']).next().unwrap_or(name);
+        let exec = out.entry(source_term.to_string()).or_default();
+        let mods = match &term.action {
+            TermAction::Permit(mods) | TermAction::Done(mods) | TermAction::Continue(mods) => {
+                Some(mods)
+            }
+            _ => None,
+        };
+        if let Some(mods) = mods {
+            let mut completed = true;
+            if let Some(expr) = &mods.set_local_pref_computed {
+                let ran = visited_values.contains(&std::ptr::from_ref(expr.as_ref()).addr());
+                exec.local_pref |= ran;
+                completed &= ran;
+            }
+            if let Some(expr) = &mods.set_med_computed {
+                let ran = visited_values.contains(&std::ptr::from_ref(expr.as_ref()).addr());
+                exec.med |= ran;
+                completed &= ran;
+            }
+            if completed {
+                exec.completed = true;
+                exec.local_pref |= mods.set_local_pref.is_some();
+                exec.med |= mods.set_med.is_some();
+            }
+        } else {
+            match &term.action {
+                TermAction::Bind { name, expr, .. } => {
+                    if visited_values.contains(&std::ptr::from_ref(expr).addr()) {
+                        exec.lets.insert(name.to_string());
+                    }
+                }
+                TermAction::ForEach(_) => {}
+                _ => exec.completed = true,
+            }
+        }
+    }
+    out
+}
+
+fn ast_action_executed(action: &ActionStmt, exec: &AstTermExec) -> bool {
+    match action {
+        ActionStmt::SetLocalPref(..) => exec.local_pref,
+        ActionStmt::SetMed(..) => exec.med,
+        ActionStmt::Let { name, .. } => exec.lets.contains(name.node.as_str()),
+        _ => exec.completed,
+    }
+}
+
 fn ast_stmts(
     stmts: &[Stmt],
     decls: &FileDecls<'_>,
     executed_fns: &std::collections::BTreeSet<&str>,
     loop_exec: Option<&ExecutedLoopActions>,
+    term_exec: &AstTermExec,
     in_loop: bool,
     seen: &mut Seen,
 ) {
@@ -1390,17 +1497,38 @@ fn ast_stmts(
                     if body.iter().any(|s| matches!(s, Stmt::If(_))) {
                         seen.insert("ast.stmt.nested-if");
                     }
-                    ast_stmts(body, decls, executed_fns, loop_exec, in_loop, seen);
+                    ast_stmts(
+                        body,
+                        decls,
+                        executed_fns,
+                        loop_exec,
+                        term_exec,
+                        in_loop,
+                        seen,
+                    );
                 }
                 if let Some(ElseBody { body, span: _ }) = else_body {
                     if body.iter().any(|s| matches!(s, Stmt::If(_))) {
                         seen.insert("ast.stmt.nested-if");
                     }
-                    ast_stmts(body, decls, executed_fns, loop_exec, in_loop, seen);
+                    ast_stmts(
+                        body,
+                        decls,
+                        executed_fns,
+                        loop_exec,
+                        term_exec,
+                        in_loop,
+                        seen,
+                    );
                 }
             }
             Stmt::Action(action) => {
-                if !in_loop || loop_exec.is_some_and(|exec| loop_action_executed(action, exec)) {
+                let executed = if in_loop {
+                    loop_exec.is_some_and(|exec| loop_action_executed(action, exec))
+                } else {
+                    ast_action_executed(action, term_exec)
+                };
+                if executed {
                     ast_action(action, decls, executed_fns, seen);
                 }
             }
@@ -1434,7 +1562,7 @@ fn ast_stmts(
                 };
                 seen.insert(source);
                 if loop_exec.is_some_and(|exec| exec.ran_any_guard) {
-                    ast_stmts(body, decls, executed_fns, loop_exec, true, seen);
+                    ast_stmts(body, decls, executed_fns, loop_exec, term_exec, true, seen);
                 }
             }
         }
@@ -2841,6 +2969,15 @@ fn value_nodes_skipped_after_error_are_not_credited() {
     assert_eq!(split_err.get("ir.mod.set-med-computed"), None);
     assert_eq!(split_err.get("ir.value.clamp"), None);
     assert_eq!(split_err.get("ir.value.const"), None);
+    assert_eq!(
+        split_err.get("ast.action.set-local-pref"),
+        Some(&1),
+        "{split_err:?}"
+    );
+    assert_eq!(split_err.get("ast.value.call"), None, "{split_err:?}");
+    assert_eq!(split_err.get("ast.value.literal"), None, "{split_err:?}");
+    assert_eq!(split_err.get("ast.action.set-med"), None, "{split_err:?}");
+    assert_eq!(split_err.get("ast.action.accept"), None, "{split_err:?}");
 
     let split_ok = count(&split_chain, 0, 1);
     assert_eq!(split_ok.get("ir.mod.set-med-computed"), Some(&1));
@@ -3242,6 +3379,146 @@ fn remove_in_set_credits_pattern_matched_against_staged_community_addition() {
         Some(&1),
         "remove-in-set probing staged addition 65000:1 must credit ast.set.pattern.standard"
     );
+}
+
+fn single_policy_counts(
+    source: &str,
+    policy: &str,
+    test_name: &str,
+) -> BTreeMap<&'static str, usize> {
+    let file = RpolFile::parse(source).expect("parses");
+    let mut store = SetStore::new();
+    let mut lowerer = lower::Lowerer::from_tables(&file.file, file.tables());
+    let chain = lowerer.instantiate_member(policy, &[], &mut store, &DatasetBindings::new());
+    let test_def = file
+        .file
+        .tests
+        .iter()
+        .find(|test| test.name.node == test_name)
+        .expect("test exists");
+    let fixture = Fixture::build(test_def);
+    let mut corpus = Corpus::default();
+    corpus.count(
+        &chain,
+        &[file.file.policy(policy).expect("policy exists")],
+        &file,
+        &fixture.context(),
+        Some((test_def, &test_def.expects[0])),
+    );
+    corpus.counts
+}
+
+/// Each fidelity item has a seeded case where its construct is present but
+/// never runs: the uncovered-construct check must reject it, while the
+/// control route that executes it must not leave it uncovered.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table enumerates the seeded and control fixture per construct"
+)]
+fn seeded_proofs_uncovered_construct_check_rejects_non_executed_constructs() {
+    let split = "policy split {
+        term t {
+            set local-pref route.as-path.unique-len
+            set med clamp(route.med, 0, 100)
+            accept
+        }
+    }
+    test seed { route { prefix 192.0.2.0/24; med 50 } expect split == reject }
+    test hit {
+        route { prefix 192.0.2.0/24; med 50; as-path \"64500 64501\" }
+        expect split == accept
+    }";
+    let split_cases: [(&str, &str, &str, &str, &str); 7] = [
+        (
+            "ast.policy.default-action",
+            "p",
+            "policy p {
+                default-action accept
+                term explicit { if route.med >= 1 { reject } }
+            }
+            test seed { route { prefix 192.0.2.0/24; med 5 } expect p == reject }
+            test hit { route { prefix 192.0.2.0/24 } expect p == accept }",
+            "seed",
+            "hit",
+        ),
+        ("ir.value.clamp", "split", split, "seed", "hit"),
+        ("ast.value.call", "split", split, "seed", "hit"),
+        (
+            "ir.action.break",
+            "looped",
+            "policy looped {
+                term t {
+                    for c in route.communities {
+                        if c == 65000:9 { break }
+                        remove community c
+                    }
+                    accept
+                }
+            }
+            test seed { route { prefix 192.0.2.0/24 } expect looped == accept }
+            test hit {
+                route { prefix 192.0.2.0/24; communities [65000:9] }
+                expect looped == accept
+            }",
+            "seed",
+            "hit",
+        ),
+        (
+            "ast.action.continue",
+            "p",
+            "policy p {
+                term t {
+                    for c in route.communities {
+                        if c == 65000:1 { continue }
+                        remove community c
+                    }
+                    accept
+                }
+            }
+            test seed { route { prefix 192.0.2.0/24 } expect p == accept }
+            test hit {
+                route { prefix 192.0.2.0/24; communities [65000:1] }
+                expect p == accept
+            }",
+            "seed",
+            "hit",
+        ),
+        (
+            "ast.decl.prefix-set.ge-le",
+            "p",
+            "prefix-set ps { 10.0.0.0/8 ge 16 le 24, 192.0.2.0/24 }
+            policy p { term t { if route.prefix in ps { accept } } }
+            test seed { route { prefix 192.0.2.0/24 } expect p == accept }
+            test hit { route { prefix 10.1.0.0/16 } expect p == accept }",
+            "seed",
+            "hit",
+        ),
+        (
+            "ast.test.route.evpn-route-type",
+            "p",
+            "policy p { term t { accept } }
+            test seed { route { prefix 192.0.2.0/24 } expect p == accept }
+            test hit {
+                route { prefix 192.0.2.0/24; family evpn; evpn-route-type 2 }
+                expect p == accept
+            }",
+            "seed",
+            "hit",
+        ),
+    ];
+    for (construct, policy, source, seed_test, hit_test) in split_cases {
+        let seeded = single_policy_counts(source, policy, seed_test);
+        assert!(
+            uncovered_constructs(&seeded).contains(&construct),
+            "{construct}: seeded non-executed case must fail uncovered check: {seeded:?}"
+        );
+        let hit = single_policy_counts(source, policy, hit_test);
+        assert!(
+            !uncovered_constructs(&hit).contains(&construct),
+            "{construct}: control case must credit it"
+        );
+    }
 }
 
 #[test]
