@@ -2101,7 +2101,7 @@ mod tests {
 
         use netlink_packet_core::{ErrorMessage, NetlinkPayload};
         use netlink_packet_route::link::{
-            InfoBridge, InfoData, InfoKind, InfoVrf, LinkAttribute, LinkFlags, LinkInfo,
+            InfoBridge, InfoData, InfoKind, InfoVlan, InfoVrf, LinkAttribute, LinkFlags, LinkInfo,
             LinkMessage, Prop,
         };
         use netlink_packet_route::{AddressFamily, RouteNetlinkMessage};
@@ -2799,6 +2799,78 @@ mod tests {
                 Vec::<&'static str>::new(),
                 "next pass must not adopt/raise, stamp, or delete an unstamped link"
             );
+        }
+
+        fn vlan_upper_msg(ifindex: u32, name: &str, lower_ifindex: u32, vlan: u16) -> LinkMessage {
+            let mut msg = LinkMessage::default();
+            msg.header.index = ifindex;
+            msg.attributes.push(LinkAttribute::IfName(name.to_string()));
+            msg.attributes.push(LinkAttribute::Link(lower_ifindex));
+            msg.attributes.push(LinkAttribute::LinkInfo(vec![
+                LinkInfo::Kind(InfoKind::Vlan),
+                LinkInfo::Data(InfoData::Vlan(vec![InfoVlan::Id(vlan)])),
+            ]));
+            msg
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn unconfirmed_vlan_upper_attr_mismatch_rollback_returns_unconfirmed() {
+            let name = "br0.10";
+            let stamp = "rustbgpd:vlan-upper:leaf-1:br0.10";
+            let spec = ManagedVlanUpperNetdevSpec {
+                bridge: "br0".to_string(),
+                vlan: 10,
+            };
+            let planned: super::super::super::SharedLinkCache = Arc::new(tokio::sync::Mutex::new(
+                Arc::new(super::super::super::links::LinkCache::default()),
+            ));
+            let created = Arc::new(AtomicUsize::new(0));
+            let created_flag = Arc::clone(&created);
+            let deleted = Arc::new(Mutex::new(Vec::new()));
+            let deleted_log = Arc::clone(&deleted);
+
+            let mut req =
+                FdbRequest::from_handle(scripted_socket::handle(move |msg| match &msg.payload {
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query)) => {
+                        if query.header.interface_family == AddressFamily::Bridge {
+                            dump_links_reply(&[], false)
+                        } else if created_flag.load(Ordering::Relaxed) == 0 {
+                            dump_links_reply(&[bridge_msg(5, "br0", true, None)], false)
+                        } else {
+                            // Post-create dump reports a mismatched VLAN id (20 != 10),
+                            // triggering `ensure_vlan_upper_attrs` rollback.
+                            dump_links_reply(
+                                &[
+                                    bridge_msg(5, "br0", true, None),
+                                    vlan_upper_msg(12, name, 5, 20),
+                                ],
+                                false,
+                            )
+                        }
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(_)) => {
+                        created_flag.store(1, Ordering::Relaxed);
+                        ack_reply()
+                    }
+                    NetlinkPayload::InnerMessage(RouteNetlinkMessage::DelLink(del)) => {
+                        deleted_log.lock().unwrap().push(del.header.index);
+                        Vec::new()
+                    }
+                    other => panic!("unexpected message: {other:?}"),
+                }));
+
+            let res = tokio::time::timeout(
+                WRITE_TIMEOUT * 2,
+                create_vlan_upper(&mut req, &planned, name, &spec, stamp),
+            )
+            .await
+            .expect("VLAN upper attr-mismatch rollback exceeded WRITE_TIMEOUT");
+            assert!(
+                matches!(res, Err(DataplaneError::Unconfirmed(_))),
+                "lost rollback delete reply after VLAN upper attr mismatch must return Unconfirmed: {res:?}"
+            );
+            assert!(req.is_retired());
+            assert_eq!(*deleted.lock().unwrap(), vec![12]);
         }
     }
 }
