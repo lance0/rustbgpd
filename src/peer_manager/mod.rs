@@ -1073,6 +1073,9 @@ pub struct PeerManager {
     /// they belong to a different peer, with the peer their session resolved
     /// to. Empty whenever the depth is zero.
     deferred_session_notifications: VecDeque<(Option<PeerKey>, SessionNotification)>,
+    /// Leading entries of `deferred_session_notifications` that belong to the
+    /// active non-collision cohort, adjusted when a nested drain removes one.
+    deferred_runnable_prefix: usize,
     /// Per-peer count of `deferred_session_notifications`, so a fence scans
     /// the queue only when its own peer has an entry there.
     deferred_session_notification_counts: HashMap<PeerKey, usize>,
@@ -1080,6 +1083,8 @@ pub struct PeerManager {
     /// family, stage), so a later warning for that scope merges without a
     /// queue scan. The warning carries the total when it is released.
     deferred_warning_crossings: HashMap<(u64, &'static str, &'static str), u64>,
+    #[cfg(test)]
+    pub(super) deferred_notification_scan_visits: usize,
     session_lifecycle_tx: mpsc::Sender<SessionLifecycleNotification>,
     session_lifecycle_rx: mpsc::Receiver<SessionLifecycleNotification>,
     session_notification_event_tx: mpsc::Sender<TransportNotificationEvent>,
@@ -2415,8 +2420,11 @@ impl PeerManager {
             session_notification_depth: 0,
             owned_walk: None,
             deferred_session_notifications: VecDeque::new(),
+            deferred_runnable_prefix: 0,
             deferred_session_notification_counts: HashMap::new(),
             deferred_warning_crossings: HashMap::new(),
+            #[cfg(test)]
+            deferred_notification_scan_visits: 0,
             session_lifecycle_tx,
             session_lifecycle_rx,
             session_notification_event_tx,
@@ -3796,6 +3804,7 @@ impl PeerManager {
             debug_assert!(
                 self.session_notification_depth == 0
                     && self.deferred_session_notifications.is_empty()
+                    && self.deferred_runnable_prefix == 0
                     && self.deferred_session_notification_counts.is_empty()
             );
             let links_handled = self.link_check.handled;
