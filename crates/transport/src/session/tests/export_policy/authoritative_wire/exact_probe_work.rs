@@ -400,3 +400,236 @@ async fn dirty_proof_repair_counts_one_retirement_at_the_production_slice() {
         }
     }
 }
+
+async fn probe_member_with_profile(
+    primary: &mpsc::Sender<RibUpdate>,
+    n: u8,
+    profile_id: usize,
+    expected_rows: u32,
+) -> (
+    PeerId,
+    Arc<export::SessionExportProfile>,
+    mpsc::Receiver<OutboundRouteUpdate>,
+) {
+    let (mut session, _) = make_test_session_with_rib(65001, 65002);
+    let peer = PeerId::from_ipv4(Ipv4Addr::new(10, 0, 0, n + 1));
+    session.rib_tx = primary.clone();
+    session.peer_ip = peer.addr();
+    session.config.route_server_client = true;
+    session.config.remove_private_as = match profile_id & 3 {
+        0 => crate::config::RemovePrivateAs::Disabled,
+        1 => crate::config::RemovePrivateAs::Remove,
+        2 => crate::config::RemovePrivateAs::All,
+        3 => crate::config::RemovePrivateAs::Replace,
+        _ => unreachable!(),
+    };
+    session.config.send_non_transitive_extended_communities = (profile_id & 4) != 0;
+    session.advertise_graceful_shutdown = (profile_id & 16) != 0;
+    let mut neg = negotiated_session(65002, false);
+    neg.four_octet_as = (profile_id & 8) != 0;
+    neg.link_local_next_hop = (profile_id & 32) != 0;
+    if (profile_id & 64) != 0 {
+        neg.extended_nexthop_families
+            .insert((Afi::Ipv4, Safi::MplsVpn), Afi::Ipv6);
+    }
+    if (profile_id & 128) != 0 {
+        neg.extended_nexthop_families
+            .insert((Afi::Ipv4, Safi::LabeledUnicast), Afi::Ipv6);
+    }
+    install_test_negotiated_session(&mut session, neg);
+    session.publish_export_profile();
+    let profile = session.export_encoder.snapshot();
+    primary
+        .send(RibUpdate::SetPeerRsControl {
+            peer,
+            session_id: 1,
+            rs_control_asn: Some(65_001),
+        })
+        .await
+        .unwrap();
+    let mut exports = register_export_session(&session, 1, Some(work_policy(OLD))).await;
+    let mut rows = 0;
+    loop {
+        let update = exports.recv().await.unwrap();
+        assert!(
+            update
+                .announce
+                .iter()
+                .all(|route| route.communities() == [OLD])
+        );
+        rows += update.announce.len();
+        if !update.end_of_rib.is_empty() {
+            assert_eq!(update.end_of_rib, [(Afi::Ipv4, Safi::Unicast)]);
+            break;
+        }
+    }
+    assert_eq!(rows, usize::try_from(expected_rows).unwrap());
+    (peer, profile, exports)
+}
+
+fn count_distinct_wire_profiles(profiles: &[Arc<export::SessionExportProfile>]) -> usize {
+    let mut representatives: Vec<&export::SessionExportProfile> = Vec::new();
+    for profile in profiles {
+        if !representatives
+            .iter()
+            .any(|seen| seen.has_same_wire_encoding(profile))
+        {
+            representatives.push(profile.as_ref());
+        }
+    }
+    representatives.len()
+}
+
+async fn run_clean_real_profile_cohort(
+    member_profiles: &[usize],
+    expected_distinct_profiles: usize,
+    rows_per_source: u32,
+) -> ([usize; 4], f64) {
+    use crate::session::tests::rib_park::counter;
+
+    let rows = u32::from(SOURCES) * rows_per_source;
+    let metrics = BgpMetrics::new();
+    let (primary, rx) = mpsc::channel(64);
+    let (query, queries) = mpsc::channel(8);
+    let actor =
+        tokio::spawn(rustbgpd_rib::RibManager::new(rx, queries, None, None, metrics.clone()).run());
+    seed_probe_routes(&primary, rows_per_source).await;
+
+    let mut members = Vec::with_capacity(member_profiles.len());
+    let mut captured_profiles = Vec::with_capacity(member_profiles.len());
+    for (idx, &profile_id) in member_profiles.iter().enumerate() {
+        let (peer, profile, exports) =
+            probe_member_with_profile(&primary, u8::try_from(idx).unwrap(), profile_id, rows).await;
+        captured_profiles.push(profile);
+        members.push((peer, exports));
+    }
+    assert_eq!(
+        count_distinct_wire_profiles(&captured_profiles),
+        expected_distinct_profiles,
+        "test fixture must construct genuinely distinct SessionExportProfile wire encodings"
+    );
+
+    let replacements = members
+        .iter()
+        .map(|(peer, _)| PeerExportPolicyReplacement {
+            original_registration: None,
+            peer: *peer,
+            export_policy: Some(work_policy(NEW)),
+        })
+        .collect();
+    let (reply, applied) = oneshot::channel();
+    take_probe_work();
+    primary
+        .send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
+            replacements,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        applied.await.unwrap().unwrap(),
+        rustbgpd_rib::ExportPolicyCohortOutcome::Committed
+    );
+    let work = take_probe_work();
+    let cap_fallbacks = counter(
+        &metrics,
+        "bgp_rib_paced_fallback_total",
+        &[("job", "clean_transition"), ("cause", "probe_cache_cap")],
+    );
+    assert_eq!(
+        counter(
+            &metrics,
+            "bgp_rib_policy_transition_total",
+            &[("outcome", "committed")]
+        ),
+        1.0
+    );
+
+    let expected_prefixes: BTreeSet<Prefix> = (0..rows)
+        .map(|index| Prefix::V4(work_prefix(index)))
+        .collect();
+    for (peer, mut exports) in members {
+        let update = exports.try_recv().unwrap();
+        assert_eq!(update.announce_source_exclusion, Some(peer));
+        assert_eq!(update.unicast_withdrawals().count(), 0);
+        let actual_prefixes: BTreeSet<Prefix> = update
+            .announce
+            .iter()
+            .map(|route| {
+                assert_eq!(route.communities(), [NEW]);
+                route.prefix
+            })
+            .collect();
+        assert_eq!(actual_prefixes, expected_prefixes);
+        assert!(exports.try_recv().is_err());
+    }
+
+    drop((primary, query));
+    actor.await.unwrap();
+    (work, cap_fallbacks)
+}
+
+#[tokio::test]
+async fn clean_transition_ninth_profile_rare_first_reuses_repeated_profiles() {
+    // 32 members in one staging group across 9 real SessionExportProfiles:
+    // 8 rare singleton profiles appear before 24 members sharing the 9th
+    // dominant profile. Under the old 8-entry cap, all 24 dominant members
+    // overflowed and re-probed (32 full checks, 0 reuses, 24 probe_cache_cap).
+    let mut member_profiles: Vec<usize> = (1..=8).collect();
+    member_profiles.extend(std::iter::repeat_n(0, 24));
+    assert_eq!(member_profiles.len(), 32);
+
+    for rows_per_source in [8_u32, 32] {
+        let rows = usize::try_from(u32::from(SOURCES) * rows_per_source).unwrap();
+        let ([_, _, exact_batch_rows, reused_exact_lengths], cap_fallbacks) = Box::pin(
+            run_clean_real_profile_cohort(&member_profiles, 9, rows_per_source),
+        )
+        .await;
+        assert_eq!(
+            exact_batch_rows,
+            9 * rows,
+            "rows={rows}: expected 9 full checks, not per-member re-probes"
+        );
+        assert_eq!(
+            reused_exact_lengths, 23,
+            "rows={rows}: expected all 23 repeated members to reuse the cached 9th profile"
+        );
+        assert_eq!(
+            cap_fallbacks, 0.0,
+            "rows={rows}: 9 real profiles must not overflow the clean-transition probe cache"
+        );
+    }
+}
+
+#[tokio::test]
+async fn clean_transition_129th_profile_refuses_cache_and_delivers_routes() {
+    // 131 members across 129 distinct real SessionExportProfiles:
+    // members 0..128 fill the 128-profile per-variant maximum-only cap,
+    // member 128 (the 129th profile) is refused storage and checked in full,
+    // member 129 repeats profile 0 and reuses the cache, and member 130
+    // repeats profile 128 and must check in full again.
+    let mut member_profiles: Vec<usize> = (0..129).collect();
+    member_profiles.push(0);
+    member_profiles.push(128);
+    let rows_per_source = 1_u32;
+    let rows = usize::try_from(u32::from(SOURCES) * rows_per_source).unwrap();
+
+    let ([_, _, exact_batch_rows, reused_exact_lengths], cap_fallbacks) = Box::pin(
+        run_clean_real_profile_cohort(&member_profiles, 129, rows_per_source),
+    )
+    .await;
+    assert_eq!(
+        exact_batch_rows,
+        130 * rows,
+        "profiles 0..128 check once each and the refused 129th profile checks in full for both of its members"
+    );
+    assert_eq!(
+        reused_exact_lengths, 1,
+        "member 129 repeating cached profile 0 must still reuse the cache"
+    );
+    assert_eq!(
+        cap_fallbacks, 2.0,
+        "both members in the 129th profile must count probe_cache_cap"
+    );
+}
