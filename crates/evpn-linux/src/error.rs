@@ -122,8 +122,11 @@ impl DataplaneError {
 
     /// `true` when the kernel stopped answering on the FDB socket (either
     /// an unanswered write [`Self::Unconfirmed`] or an unanswered pre-write
-    /// check [`Self::Unanswered`]), so the current pass should stop further
-    /// FDB writes rather than timing out once per MAC.
+    /// check [`Self::Unanswered`]), so the current pass stops its remaining
+    /// planned FDB, port, and managed-device writes rather than timing out
+    /// once per entry. An unanswered check does not stop the pass's drift
+    /// check or leftover cleanup: they have their own stop and per-VNI
+    /// rotation so one silent device cannot block cleanup on healthy devices.
     #[must_use]
     pub(crate) fn stops_fdb_pass(&self) -> bool {
         matches!(self, Self::Unconfirmed(_) | Self::Unanswered(_))
