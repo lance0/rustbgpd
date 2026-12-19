@@ -433,8 +433,10 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     keeps adding new prefixes grows the Loc-RIB shards and can rewind the
     active shard's cursor on resize, postponing the first client's table
     (and that of clients waiting for the same group) until the growth stops.
-    Every further doubling needs twice as many new prefixes, and a per-peer
-    maximum-prefix limit bounds it. A lone founder with nothing else waiting
+    Every further doubling needs twice as many new prefixes. A maximum-prefix
+    limit bounds it only when every contributing peer has one whose action
+    stops accepting routes: limits are off by default, and `warning` keeps
+    accepting. A lone founder with nothing else waiting
     leaves route input and timers flowing; once growth stops, the build
     finishes with exact routes and one End-of-RIB per family.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
