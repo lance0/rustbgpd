@@ -2483,6 +2483,50 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             crate::ac_gate::resolve_ac_gate_plan(&intent.bum_enforcement, &snapshot);
         self.settle_unconfirmed_ports(&snapshot, &new_bum_plan, &ac_resolution);
 
+        let port_names: BTreeMap<u32, &str> = snapshot
+            .bridge_ports
+            .iter()
+            .map(|(name, port)| (port.ifindex, name.as_str()))
+            .collect();
+        // On a complete dump, a port that replaced an earlier link under the
+        // same ifindex must not inherit the old port's confirmed flags,
+        // backoff, or permanent failure suppression.
+        if !snapshot.link_dump_incomplete {
+            for plan in &new_bum_plan {
+                let replaced = self
+                    .state
+                    .last_bum_port_names
+                    .get(&plan.ifindex)
+                    .and_then(|name| name.as_deref())
+                    .is_some_and(|recorded| port_names.get(&plan.ifindex) != Some(&recorded));
+                if replaced {
+                    self.state.last_bum_plan.remove(&plan.ifindex);
+                    self.state.bum_unconfirmed.remove(&plan.ifindex);
+                    self.state.bum_retry.record_success(plan.ifindex);
+                    self.state.bum_permanent_failures.remove(&plan.ifindex);
+                    self.state
+                        .current_apply_failures
+                        .remove(&CurrentFailureKey::Bum(plan.ifindex));
+                }
+            }
+            for (&ifindex, managed) in &ac_resolution.managed {
+                let replaced = self
+                    .state
+                    .last_ac_gate_managed
+                    .get(&ifindex)
+                    .is_some_and(|prior| prior.interface != managed.interface);
+                if replaced {
+                    self.state.last_ac_gate_managed.remove(&ifindex);
+                    self.state.ac_gate_unconfirmed.remove(&ifindex);
+                    self.state.ac_gate_retry.record_success(ifindex);
+                    self.state.ac_gate_permanent_failures.remove(&ifindex);
+                    self.state
+                        .current_apply_failures
+                        .remove(&CurrentFailureKey::AcGate(ifindex));
+                }
+            }
+        }
+
         let prior_bum_plan: Vec<crate::bum_filter::BumPortFlagPlan> = self
             .state
             .last_bum_plan
@@ -2512,11 +2556,6 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // vanished, or whose ifindex now belongs to another link, is
         // dropped from the baseline without a kernel write (never on a
         // partial/interrupted link dump).
-        let port_names: BTreeMap<u32, &str> = snapshot
-            .bridge_ports
-            .iter()
-            .map(|(name, port)| (port.ifindex, name.as_str()))
-            .collect();
         bum_changes.retain(|change| {
             let restore = !new_bum_plan.iter().any(|p| p.ifindex == change.ifindex);
             if snapshot.link_dump_incomplete
@@ -2542,7 +2581,25 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         if snapshot.link_dump_incomplete && !self.state.bum_unconfirmed.is_empty() {
             self.state.bum_retry.defer_due(self.state.now_ms());
         }
-        if !snapshot.link_dump_incomplete {
+        if snapshot.link_dump_incomplete {
+            // An incomplete dump must never replace or remove an already
+            // recorded port name, but a newly planned port observed in the
+            // dump still records its initial name so an immediate shutdown
+            // drain recognizes and restores it.
+            for plan in &new_bum_plan {
+                if let Some(&name) = port_names.get(&plan.ifindex)
+                    && self
+                        .state
+                        .last_bum_port_names
+                        .get(&plan.ifindex)
+                        .is_none_or(Option::is_none)
+                {
+                    self.state
+                        .last_bum_port_names
+                        .insert(plan.ifindex, Some(name.to_string()));
+                }
+            }
+        } else {
             for plan in &new_bum_plan {
                 self.state.last_bum_port_names.insert(
                     plan.ifindex,
@@ -9337,32 +9394,34 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     "shutdown left L3 cleanup unresolved; next startup adopts the marker rows"
                 );
             }
-            let bum_remaining = self
-                .state
-                .last_bum_plan
-                .values()
-                .filter(|&&flags| flags != crate::bum_filter::BumPortFlags::allow_all())
-                .count();
-            let ac_remaining = self
-                .state
-                .last_ac_gate_managed
-                .values()
-                .filter(|port| port.blocked)
-                .count();
-            if port_restore_incomplete
-                || bum_remaining > 0
-                || ac_remaining > 0
-                || !self.state.bum_unconfirmed.is_empty()
-                || !self.state.ac_gate_unconfirmed.is_empty()
-            {
-                self.state.last_drain_ports = PortDrainOutcome::Incomplete;
-                tracing::warn!(
-                    bum_remaining,
-                    bum_unconfirmed = self.state.bum_unconfirmed.len(),
-                    ac_remaining,
-                    ac_unconfirmed = self.state.ac_gate_unconfirmed.len(),
-                    "shutdown left bridge-port BUM or AC-gate restore incomplete or unconfirmed"
-                );
+            if self.config.apply_bum_enforcement {
+                let bum_remaining = self
+                    .state
+                    .last_bum_plan
+                    .values()
+                    .filter(|&&flags| flags != crate::bum_filter::BumPortFlags::allow_all())
+                    .count();
+                let ac_remaining = self
+                    .state
+                    .last_ac_gate_managed
+                    .values()
+                    .filter(|port| port.blocked)
+                    .count();
+                if port_restore_incomplete
+                    || bum_remaining > 0
+                    || ac_remaining > 0
+                    || !self.state.bum_unconfirmed.is_empty()
+                    || !self.state.ac_gate_unconfirmed.is_empty()
+                {
+                    self.state.last_drain_ports = PortDrainOutcome::Incomplete;
+                    tracing::warn!(
+                        bum_remaining,
+                        bum_unconfirmed = self.state.bum_unconfirmed.len(),
+                        ac_remaining,
+                        ac_unconfirmed = self.state.ac_gate_unconfirmed.len(),
+                        "shutdown left bridge-port BUM or AC-gate restore incomplete or unconfirmed"
+                    );
+                }
             }
         };
 
@@ -18095,9 +18154,60 @@ mod accepted_probe_tests {
         }
     }
 
+    struct WarnMessages {
+        messages: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl WarnMessages {
+        fn new() -> (Self, Arc<std::sync::Mutex<Vec<String>>>) {
+            let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+            (
+                Self {
+                    messages: Arc::clone(&messages),
+                },
+                messages,
+            )
+        }
+    }
+
+    struct MessageVisitor(String);
+
+    impl tracing::field::Visit for MessageVisitor {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0.push_str(value);
+            }
+        }
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                use std::fmt::Write as _;
+                let _ = write!(self.0, "{value:?}");
+            }
+        }
+    }
+
+    impl tracing::Subscriber for WarnMessages {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut visitor = MessageVisitor(String::new());
+                event.record(&mut visitor);
+                self.messages.lock().unwrap().push(visitor.0);
+            }
+        }
+        fn enter(&self, _span: &tracing::span::Id) {}
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
     #[tokio::test(start_paused = true)]
     async fn shutdown_never_reports_clean_on_dump_failure_or_interrupted_dump() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use tracing::instrument::WithSubscriber as _;
 
         // (a) Dump failure during drain while BUM port is unconfirmed.
@@ -18127,14 +18237,23 @@ mod accepted_probe_tests {
             actor.reconcile_once_for_test().await;
             handle.inject_snapshot_dump_failure();
 
-            let warns = Arc::new(AtomicUsize::new(0));
-            let dispatch = tracing::Dispatch::new(WarnCounter {
-                warns: Arc::clone(&warns),
-            });
-            actor.drain().with_subscriber(dispatch).await;
+            let (sub, warns) = WarnMessages::new();
+            actor.drain().with_subscriber(sub).await;
             assert!(!actor.last_drain_ports_clean());
             assert_eq!(actor.bum_unconfirmed_ifindexes(), vec![10]);
-            assert!(warns.load(Ordering::Relaxed) >= 2);
+            let warns = warns.lock().unwrap();
+            assert!(
+                warns
+                    .iter()
+                    .any(|m| m.contains("kernel dump failed during drain")),
+                "expected dump-failure WARN, got {warns:?}"
+            );
+            assert!(
+                warns.iter().any(|m| m.contains(
+                    "shutdown left bridge-port BUM or AC-gate restore incomplete or unconfirmed"
+                )),
+                "expected shutdown incomplete WARN, got {warns:?}"
+            );
         }
 
         // (b) Interrupted dump during drain while AC port is unconfirmed.
@@ -18156,11 +18275,8 @@ mod accepted_probe_tests {
             actor.reconcile_once_for_test().await;
             handle.set_link_dump_incomplete(true);
 
-            let warns = Arc::new(AtomicUsize::new(0));
-            let dispatch = tracing::Dispatch::new(WarnCounter {
-                warns: Arc::clone(&warns),
-            });
-            actor.drain().with_subscriber(dispatch).await;
+            let (sub, warns) = WarnMessages::new();
+            actor.drain().with_subscriber(sub).await;
             assert!(!actor.last_drain_ports_clean());
             assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), vec![10]);
             assert_eq!(
@@ -18168,13 +18284,24 @@ mod accepted_probe_tests {
                 1,
                 "interrupted dump must not emit restore writes to unverified ports"
             );
-            assert!(warns.load(Ordering::Relaxed) >= 2);
+            let warns = warns.lock().unwrap();
+            assert!(
+                warns
+                    .iter()
+                    .any(|m| m.contains("kernel link dump was interrupted during drain")),
+                "expected interrupted-dump WARN, got {warns:?}"
+            );
+            assert!(
+                warns.iter().any(|m| m.contains(
+                    "shutdown left bridge-port BUM or AC-gate restore incomplete or unconfirmed"
+                )),
+                "expected shutdown incomplete WARN, got {warns:?}"
+            );
         }
     }
 
     #[tokio::test(start_paused = true)]
     async fn shutdown_logs_warn_and_marks_unclean_on_failed_or_unconfirmed_port_restore() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use tracing::instrument::WithSubscriber as _;
 
         let dp = crate::in_memory::InMemoryDataplane::new();
@@ -18220,18 +18347,201 @@ mod accepted_probe_tests {
             false,
         );
 
-        let warns = Arc::new(AtomicUsize::new(0));
-        let dispatch = tracing::Dispatch::new(WarnCounter {
-            warns: Arc::clone(&warns),
-        });
-        actor.drain().with_subscriber(dispatch).await;
+        let (sub, warns) = WarnMessages::new();
+        actor.drain().with_subscriber(sub).await;
         assert!(!actor.last_drain_ports_clean());
         assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), vec![11]);
-        // 1 WARN for BUM restore failure + 1 WARN for AC restore failure + 1 WARN summary.
+        let warns = warns.lock().unwrap();
         assert!(
-            warns.load(Ordering::Relaxed) >= 3,
-            "expected WARN logs for both failed restores and shutdown summary, got {}",
-            warns.load(Ordering::Relaxed)
+            warns
+                .iter()
+                .any(|m| m.contains("BUM restore during drain failed")),
+            "expected BUM restore failure WARN, got {warns:?}"
+        );
+        assert!(
+            warns
+                .iter()
+                .any(|m| m.contains("AC-gate restore during drain failed")),
+            "expected AC-gate restore failure WARN, got {warns:?}"
+        );
+        assert!(
+            warns.iter().any(|m| m.contains(
+                "shutdown left bridge-port BUM or AC-gate restore incomplete or unconfirmed"
+            )),
+            "expected shutdown incomplete WARN, got {warns:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_dump_confirmed_bum_port_still_restores_on_immediate_shutdown() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_links(port_test_bridge_links("br100", vec![10]));
+        handle.set_bridge_port_with_flags(
+            "eth2",
+            10,
+            Some(crate::ac_gate::BR_STATE_FORWARDING),
+            crate::bum_filter::ObservedBumPortFlags::from_flags(
+                crate::bum_filter::BumPortFlags::allow_all(),
+            ),
+        );
+        // Pass 1 sees eth2 on an interrupted link dump and confirms the suppress write.
+        handle.set_link_dump_incomplete(true);
+        let (mut actor, _tx) = port_test_actor(
+            dp,
+            bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::NonDf),
+        );
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 1);
+        assert_eq!(
+            handle.bum_port_flags().get(&10),
+            Some(&crate::bum_filter::BumPortFlags::suppress_all())
+        );
+
+        // Immediate shutdown on a complete dump must recognize eth2 and restore it
+        // instead of dropping it as replaced and leaving it suppressed.
+        handle.set_link_dump_incomplete(false);
+        actor.drain().await;
+        assert!(actor.last_drain_ports_clean());
+        assert_eq!(handle.apply_count(), 2);
+        assert_eq!(
+            handle.bum_port_flags().get(&10),
+            Some(&crate::bum_filter::BumPortFlags::allow_all())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn replaced_port_same_ifindex_still_planned_is_written_as_new_port() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_links(port_test_bridge_links("br100", vec![10]));
+        handle.set_bridge_port_with_flags(
+            "eth2",
+            10,
+            Some(crate::ac_gate::BR_STATE_FORWARDING),
+            crate::bum_filter::ObservedBumPortFlags::from_flags(
+                crate::bum_filter::BumPortFlags::allow_all(),
+            ),
+        );
+        let (mut actor, _tx) = port_test_actor(
+            dp,
+            bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::NonDf),
+        );
+
+        // Pass 1: eth2 (ifindex 10) is confirmed suppressed.
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 1);
+
+        // Port eth2 is deleted and eth9 appears on br100 with the SAME ifindex 10
+        // and fresh allow_all flags; desired flags are still suppress_all.
+        handle.remove_bridge_port("eth2");
+        handle.set_bridge_port_with_flags(
+            "eth9",
+            10,
+            Some(crate::ac_gate::BR_STATE_FORWARDING),
+            crate::bum_filter::ObservedBumPortFlags::from_flags(
+                crate::bum_filter::BumPortFlags::allow_all(),
+            ),
+        );
+        actor.reconcile_once_for_test().await;
+        assert_eq!(
+            handle.apply_count(),
+            2,
+            "new port reusing the same ifindex must receive its own SetBumPortFlags write"
+        );
+        assert_eq!(
+            handle.bum_port_flags().get(&10),
+            Some(&crate::bum_filter::BumPortFlags::suppress_all())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn observe_only_shutdown_emits_no_port_restore_warning() {
+        use tracing::instrument::WithSubscriber as _;
+
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_links(port_test_bridge_links("br100", vec![10]));
+        handle.set_bridge_port_with_flags(
+            "eth2",
+            10,
+            Some(crate::ac_gate::BR_STATE_FORWARDING),
+            crate::bum_filter::ObservedBumPortFlags::from_flags(
+                crate::bum_filter::BumPortFlags::allow_all(),
+            ),
+        );
+        handle.set_bridge_port("eth3", 11, Some(crate::ac_gate::BR_STATE_FORWARDING));
+
+        let mut bum = rustbgpd_evpn::BumEnforcementTable::new();
+        bum.insert(
+            rustbgpd_evpn::EthernetSegmentIdentifier::new([1; 10]),
+            EvpnInstanceId::new(100).unwrap(),
+            rustbgpd_evpn::DfRole::NonDf,
+            "br100".to_string(),
+        );
+        bum.set_ac_gate(
+            rustbgpd_evpn::EthernetSegmentIdentifier::new([2; 10]),
+            "eth3".to_string(),
+            rustbgpd_evpn::AcGateState::Blocked,
+        );
+        let mut intent = DataplaneIntent::empty();
+        intent.bum_enforcement = Arc::new(bum);
+
+        let (_intent_tx, intent_rx) = tokio::sync::watch::channel(Arc::new(intent));
+        let (report_tx, _report_rx) = tokio::sync::mpsc::channel(16);
+        let mut config = ReconcileActorConfig::for_tests();
+        config.apply_bum_enforcement = false;
+        let mut actor = ReconcileActor::new(
+            config,
+            dp,
+            intent_rx,
+            report_tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        // Pass 1 populates observe-only `last_bum_plan` and `last_ac_gate_managed`
+        // without touching the kernel.
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 0);
+
+        // Give drain() an owned FDB entry so it does not short-circuit before the
+        // shutdown summary check.
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0x00, 0x00, 0x00, 0x00, 0x09]);
+        let dst: std::net::IpAddr = "10.0.0.2".parse().unwrap();
+        handle.pre_load_fdb(
+            vni,
+            crate::snapshot::KernelFdbEntry {
+                mac,
+                vlan: None,
+                dst: Some(dst),
+                nh_id: None,
+                protocol: None,
+                flags: crate::snapshot::KernelFdbFlags {
+                    extern_learn: true,
+                    master: true,
+                    ..Default::default()
+                },
+            },
+        );
+        actor.state.owned.record_applied(
+            vni,
+            mac,
+            OwnedEntry {
+                vlan: None,
+                kind: OwnedEntryKind::SingleDst {
+                    dst,
+                    mobility_seq: None,
+                },
+            },
+        );
+
+        let (sub, warns) = WarnMessages::new();
+        actor.drain().with_subscriber(sub).await;
+        assert!(actor.last_drain_ports_clean());
+        let warns = warns.lock().unwrap();
+        assert!(
+            !warns.iter().any(|m| m.contains("bridge-port")),
+            "observe-only shutdown must not warn about untouched ports, got {warns:?}"
         );
     }
 }
