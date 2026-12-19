@@ -14388,6 +14388,111 @@ async fn unanswered_install_fdb_nhg_never_records_pending_attempt_or_false_apply
     h.shutdown().await;
 }
 
+/// An `Unanswered` pre-write check in `apply_plan` stops the pass without
+/// recording `pending_fdb_attempt`. In that same stopped pass, a due drift
+/// check must be deferred and must not remove old tagged forwarding entries;
+/// the next pass with an answering kernel performs both the planned write and
+/// the skipped drift cleanup.
+#[tokio::test(start_paused = true)]
+async fn unanswered_pre_write_check_stops_drift_cleanup_until_next_pass() {
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(60),
+        ..ReconcileActorConfig::for_tests()
+    });
+    let v = vni(100);
+    h.handle.set_probe(v, InstanceProbe::Ready);
+    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+
+    // Pass 1: empty intent so startup adoption finishes and seeds `last_drift_check`.
+    h.intent_tx
+        .send(intent(1, instances.clone(), RemoteMacTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+
+    // Advance just short of `periodic_dump`, then stage a desired MAC whose
+    // first attempt fails transiently so its retry lands on the 60 s periodic tick.
+    tokio::time::advance(Duration::from_secs(59)).await;
+    let add_op = DataplaneOp::AddRemoteFdb {
+        vni: v,
+        mac: mac(1),
+        vlan: None,
+        dst: ipa("10.0.0.2"),
+    };
+    let mut desired = RemoteMacTable::builder();
+    desired.insert(v, mac(1), entry("10.0.0.2", None)).unwrap();
+    let desired = desired.build();
+
+    h.handle
+        .inject_failure_unanswered(Some(add_op.clone()), "pre-tick unanswered check");
+    h.intent_tx
+        .send(intent(2, instances.clone(), desired.clone()))
+        .unwrap();
+    let report2 = wait_for_generation(&mut h, 2).await;
+    assert_eq!(report2.failed.len(), 1);
+    assert!(!h.handle.kernel_has_fdb(v, mac(1)));
+
+    // Load a stale tagged FDB row from a prior daemon and arm Unanswered on
+    // the planned AddFdb retry that will execute in the due drift-check pass.
+    h.handle.pre_load_fdb(
+        v,
+        KernelFdbEntry {
+            dst: None,
+            nh_id: Some(0x4000_0BAE),
+            ..extern_learn_row(mac(8), "10.0.0.9")
+        },
+    );
+    h.handle
+        .inject_failure_unanswered(Some(add_op), "unanswered pre-write check on drift pass");
+
+    // Advance across the 60 s periodic tick: apply_plan hits Unanswered and
+    // stops the pass; drift cleanup must NOT delete the stale tagged row.
+    let _ = h.try_drain_reports().await;
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let mut saw_unanswered = false;
+    for _ in 0..20 {
+        for r in h.try_drain_reports().await {
+            if !r.failed.is_empty() {
+                saw_unanswered = true;
+            }
+        }
+        if saw_unanswered {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        saw_unanswered,
+        "periodic tick must have attempted AddFdb and observed Unanswered"
+    );
+    assert!(
+        !h.handle.kernel_has_fdb(v, mac(1)),
+        "AddFdb did not apply on Unanswered"
+    );
+    assert!(
+        h.handle.kernel_has_fdb(v, mac(8)),
+        "stale tagged FDB row must NOT be deleted in a pass stopped by an Unanswered check"
+    );
+
+    // Next pass with an answering kernel: both the planned write and the
+    // deferred drift cleanup must complete without waiting another 60 s.
+    tokio::time::advance(Duration::from_secs(5)).await;
+    let mut converged = false;
+    for _ in 0..40 {
+        if h.handle.kernel_has_fdb(v, mac(1)) && !h.handle.kernel_has_fdb(v, mac(8)) {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+    assert!(
+        converged,
+        "next pass with answering kernel must install mac(1) ({}) and delete stale mac(8) ({})",
+        h.handle.kernel_has_fdb(v, mac(1)),
+        h.handle.kernel_has_fdb(v, mac(8))
+    );
+    h.shutdown().await;
+}
+
 #[path = "reconcile_actor/skipped_rows.rs"]
 mod skipped_rows;
 

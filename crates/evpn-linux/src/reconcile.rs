@@ -122,6 +122,20 @@ enum L3Attempt {
     Fdb(AdoptedL3VxlanFdbTarget),
 }
 
+/// How the current pass's `apply_plan` outcome gates leftover FDB cleanup.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeftoverFdbGate {
+    /// No failures and the pass did not stop: stale rows and overdue adopted
+    /// entries may both be removed.
+    Clean,
+    /// An ordinary failure occurred without stopping the FDB pass: stale
+    /// tagged rows may be removed, while adopted reaps stay withheld.
+    Failed,
+    /// The pass stopped on an unanswered pre-write check or an unconfirmed
+    /// write: withhold all leftover FDB deletes for this pass.
+    Stopped,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 struct ManagedNetdevOpKey {
     kind: u8,
@@ -2722,7 +2736,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     | DataplaneOp::RemoveManagedVlanUpper { .. }
             )
         });
-        let (applied, failed) = self
+        let (applied, failed, fdb_pass_stopped) = self
             .apply_plan(
                 &plan,
                 intent.remote_macs.as_ref(),
@@ -2847,6 +2861,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                         intent.remote_macs.as_ref(),
                         !intent.ip_vrfs.is_empty() && self.state.l3_adoption_reap_after.is_some(),
                         &mut stale_rows,
+                        fdb_pass_stopped,
                     )
                     .await
             {
@@ -2861,12 +2876,19 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // ADR-0079 slice 2: drop claimed rows from the adopted set
         // and, once the deferral has elapsed and this pass converged
         // cleanly, reap adopted-but-unclaimed single-dst rows.
+        let leftover_gate = if fdb_pass_stopped {
+            LeftoverFdbGate::Stopped
+        } else if !failed.is_empty() {
+            LeftoverFdbGate::Failed
+        } else {
+            LeftoverFdbGate::Clean
+        };
         self.remove_leftover_fdb(
             stale_rows,
             &snapshot,
             intent.remote_macs.as_ref(),
             intent.instances.as_ref(),
-            !failed.is_empty(),
+            leftover_gate,
             &unconfirmed,
         )
         .await;
@@ -3953,7 +3975,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &KernelSnapshot,
         self_only: &SelfOnlyRows,
         self_legs: &FdbKeySet,
-    ) -> (Vec<AppliedOp>, Vec<FailedOp>) {
+    ) -> (Vec<AppliedOp>, Vec<FailedOp>, bool) {
         let mut applied = Vec::with_capacity(plan.len());
         let mut failed = Vec::new();
         let now_ms = self.state.now_ms();
@@ -4457,7 +4479,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             }
         }
 
-        (applied, failed)
+        (applied, failed, fdb_pass_stopped)
     }
 
     /// Drain retired nexthop IDs in `pending_deletes`.
@@ -5029,20 +5051,20 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         desired: &RemoteMacTable,
         allow_l3_unreferenced_cleanup: bool,
         stale_rows: &mut Vec<(FdbVlanKey, u32)>,
+        fdb_pass_stopped: bool,
     ) -> bool {
         use crate::dataplane::KernelNexthopKind;
         use crate::nh_id_alloc::NhIdAllocator;
 
-        // An FDB write whose outcome is unknown leaves both this
-        // pass's snapshot (dumped before `apply_plan`) and `owned`
-        // behind the kernel: a row the attempt retargeted can still
-        // look like a prior-daemon leftover, and an NHID it
-        // referenced is missing from the adoption retention set.
-        // Defer the cycle and latch nothing — returning `false`
-        // leaves `last_drift_check` untouched, so the next trigger
-        // (which settles the attempt before reaching here) sweeps.
-        if self.state.pending_fdb_attempt.is_some() {
-            tracing::debug!("drift: cycle deferred until the unconfirmed FDB write settles");
+        // Defer drift work when this pass already stopped because the kernel
+        // stopped answering (an unanswered pre-write check or an unconfirmed
+        // FDB/port/device write) or while a prior FDB write is still
+        // unsettled. Returning `false` leaves `last_drift_check` untouched so
+        // the next pass sweeps as soon as the kernel answers again.
+        if fdb_pass_stopped || self.state.pending_fdb_attempt.is_some() {
+            tracing::debug!(
+                "drift: cycle deferred until the unanswered or unconfirmed pass settles"
+            );
             return false;
         }
 
@@ -6966,7 +6988,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
-        pass_had_failures: bool,
+        gate: LeftoverFdbGate,
         unconfirmed: &BTreeSet<FdbVlanKey>,
     ) {
         let state = &mut self.state;
@@ -6977,15 +6999,18 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         state
             .adopted_fdb
             .retain(|&(vni, vlan, mac), _| owned.get(vni, mac).is_none_or(|o| o.vlan != vlan));
-        // Any FDB-family write whose reply was lost leaves the pass's
-        // view behind the kernel; no adopted-row delete may aim from it.
-        let unsettled = self.state.pending_fdb_attempt.is_some();
-        if unsettled {
-            tracing::debug!("adopted FDB reaps withheld until the unconfirmed FDB write settles");
+        // Stop all leftover FDB deletes (stale tagged rows and adopted reaps)
+        // when this pass already stopped on an unanswered or unconfirmed call,
+        // or while a prior FDB write is still unsettled.
+        if gate == LeftoverFdbGate::Stopped || self.state.pending_fdb_attempt.is_some() {
+            tracing::debug!(
+                "leftover FDB cleanup withheld until the unanswered or unconfirmed pass settles"
+            );
+            return;
         }
         let reap_after = self.state.fdb_adoption_reap_after;
         let reap =
-            !unsettled && !pass_had_failures && reap_after.is_some_and(|at| Instant::now() >= at);
+            gate == LeftoverFdbGate::Clean && reap_after.is_some_and(|at| Instant::now() >= at);
         let mut vnis: BTreeSet<_> = stale_rows.iter().map(|(key, _)| key.0).collect();
         if reap {
             vnis.extend(self.state.adopted_flood.iter().map(|key| key.0));
@@ -18711,7 +18736,7 @@ mod accepted_probe_tests {
             ],
             ..Default::default()
         };
-        let (applied, failed) = actor
+        let (applied, failed, fdb_pass_stopped) = actor
             .apply_plan(
                 &plan,
                 &RemoteMacTable::default(),
@@ -18722,6 +18747,7 @@ mod accepted_probe_tests {
             .await;
         assert_eq!(applied.len(), 0);
         assert_eq!(failed.len(), 1);
+        assert!(fdb_pass_stopped);
         assert_eq!(
             handle.apply_count(),
             1,
@@ -18855,7 +18881,7 @@ mod accepted_probe_tests {
             }],
             ..Default::default()
         };
-        let (applied, failed) = actor
+        let (applied, failed, fdb_pass_stopped) = actor
             .apply_plan(
                 &plan,
                 &RemoteMacTable::default(),
@@ -18866,6 +18892,7 @@ mod accepted_probe_tests {
             .await;
         assert_eq!(applied.len(), 0);
         assert_eq!(failed.len(), 0);
+        assert!(fdb_pass_stopped);
         assert_eq!(
             handle.apply_count(),
             0,
@@ -19045,7 +19072,7 @@ mod accepted_probe_tests {
             ],
             ..Default::default()
         };
-        let (applied, failed) = actor
+        let (applied, failed, fdb_pass_stopped) = actor
             .apply_plan(
                 &plan,
                 &RemoteMacTable::default(),
@@ -19056,6 +19083,7 @@ mod accepted_probe_tests {
             .await;
         assert_eq!(applied.len(), 0);
         assert_eq!(failed.len(), 1);
+        assert!(fdb_pass_stopped);
         assert_eq!(
             handle.apply_count(),
             1,
@@ -19161,5 +19189,64 @@ mod accepted_probe_tests {
                 "CreateManagedSvdVxlan (applied={applied}) did not converge"
             );
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn remove_leftover_fdb_withholds_stale_rows_when_pass_stopped_without_pending_attempt() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let mac = MacAddress::new([0x02, 0, 0, 0, 0, 0x08]);
+        let nh_id = 0x4000_0BAE;
+        handle.pre_load_fdb(
+            vni,
+            crate::snapshot::KernelFdbEntry {
+                mac,
+                vlan: None,
+                dst: None,
+                nh_id: Some(nh_id),
+                protocol: None,
+                flags: crate::snapshot::KernelFdbFlags {
+                    extern_learn: true,
+                    master: true,
+                    ..Default::default()
+                },
+            },
+        );
+        let (mut actor, _intent_tx) = port_test_actor(dp, DataplaneIntent::empty());
+        assert!(actor.state.pending_fdb_attempt.is_none());
+
+        // When `fdb_pass_stopped` is true (e.g. after `Unanswered`), stale
+        // tagged FDB rows must not be deleted even with no pending write attempt.
+        actor
+            .remove_leftover_fdb(
+                vec![((vni, None, mac), nh_id)],
+                &KernelSnapshot::new(),
+                &RemoteMacTable::default(),
+                &EvpnInstanceTable::default(),
+                LeftoverFdbGate::Stopped,
+                &BTreeSet::new(),
+            )
+            .await;
+        assert!(
+            handle.kernel_has_fdb(vni, mac),
+            "stale tagged FDB row must stay untouched when fdb_pass_stopped is true"
+        );
+
+        // Once the pass is not stopped, the stale tagged row is removed.
+        actor
+            .remove_leftover_fdb(
+                vec![((vni, None, mac), nh_id)],
+                &KernelSnapshot::new(),
+                &RemoteMacTable::default(),
+                &EvpnInstanceTable::default(),
+                LeftoverFdbGate::Clean,
+                &BTreeSet::new(),
+            )
+            .await;
+        assert!(
+            !handle.kernel_has_fdb(vni, mac),
+            "stale tagged FDB row must be removed once the pass is not stopped"
+        );
     }
 }
