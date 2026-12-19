@@ -1431,7 +1431,10 @@ impl PeerManager {
     ) -> Config {
         let (previous, bfd) = self.install_current_config(config);
         if self.import_retention_scope.is_some() {
-            self.claim_retained_dynamic_imports(&previous, false, changed_datasets);
+            self.claim_retained_dynamic_imports(
+                &previous,
+                retained_dynamic::ImportEdit::Policy { changed_datasets },
+            );
         }
         if let Err(error) = bfd {
             warn!(%error, "BFD membership not updated for the configuration change");
@@ -1447,7 +1450,7 @@ impl PeerManager {
         let previous = self.replace_current_config(config);
         // A range-only edit has no Apply step. Include primaries whose
         // end is published but whose idle notice is still queued.
-        self.claim_retained_dynamic_imports(&previous, true, &[]);
+        self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
         for deletion in deletions {
             self.publish_policy_config_event(
                 &deletion.kind.delete_event(deletion.name),
@@ -4025,7 +4028,7 @@ impl PeerManager {
                             }
                             .map(|staged| {
                                     let previous = self.replace_current_config(staged);
-                                    self.claim_retained_dynamic_imports(&previous, true, &[]);
+                                    self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
                                     self.dynamic_ranges =
                                         Self::parse_dynamic_ranges(&self.current_config);
                                     self.retention.admission_dirty = true;

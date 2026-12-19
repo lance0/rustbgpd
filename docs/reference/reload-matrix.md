@@ -688,6 +688,14 @@ earlier sessions, not routes refreshed by a reconnect. If the peer manager's
 own reply is lost, the reload stops for recovery instead of reporting
 `known_partial`. The receipt describes only the latest SIGHUP.
 
+An established neighbor without Route Refresh refuses a changed import
+policy and stays connected. If a dynamic neighbor then disconnects, the
+next unchanged SIGHUP withdraws routes it retained under the old policy.
+The reload stays `known_partial` until the RIB confirms the withdrawal.
+If both settings were refused, reverting only one still leaves the other
+change due. Restoring both settings to the values the neighbor ran before
+the retry keeps its routes and the original restart deadline.
+
 Nothing retries a left-behind peer on a timer. The next SIGHUP does, even with
 the file unchanged, so the operator action is to fix the cause and send
 SIGHUP again (or run `rbgp reload`). After a `known_partial` honor step, each

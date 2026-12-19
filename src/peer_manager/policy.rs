@@ -36,6 +36,7 @@ use crate::policy_admin::{
 
 use super::ManagedPeerState;
 use super::conditional::ConditionalRequestError;
+use super::retained_dynamic::{ImportEdit, ImportRetry};
 use super::{
     CLEAN_STATE_QUERY_WINDOW, OperatorReadAdmission, PEER_POLICY_UPDATE_TIMEOUT,
     PEER_QUERY_TIMEOUT, PeerManager, RIB_REPLY_TIMEOUT, lifecycle::PeerReshapeSnapshotOutcome,
@@ -2532,14 +2533,64 @@ impl PeerManager {
             .join("; "))
     }
 
+    /// Take only this step's claims. Reversing the knob cancels a refusal,
+    /// not an unconfirmed withdrawal. A still-live supplier goes through
+    /// the normal install again and renews its claim if it refuses again.
+    fn take_dynamic_import_retries(&mut self, step: ImportRetry) {
+        let due = self
+            .retention
+            .outstanding_imports
+            .extract_if(.., |(_, reason), _| {
+                std::mem::discriminant(reason) == std::mem::discriminant(&step)
+            });
+        for ((key, reason), (peer, through)) in due {
+            if reason != step {
+                continue;
+            }
+            if step != ImportRetry::Unconfirmed
+                && self.peers.get(&key).is_some_and(|managed| {
+                    managed.session_id() == through
+                        && !managed.handle().session_end_retention().theirs
+                })
+            {
+                continue;
+            }
+            // A later edit may already cover more suppliers. Never widen
+            // a claim to a reconnect just because it now owns the address.
+            let pending = self
+                .retention
+                .pending_imports
+                .entry(key)
+                .or_insert((peer, through));
+            if pending.0 == peer {
+                pending.1 = pending.1.max(through);
+            }
+        }
+    }
+
+    fn record_refused_honor(
+        &mut self,
+        key: &PeerKey,
+        step: ImportRetry,
+        error: &PolicyApplyFailure,
+    ) {
+        if error.refused_without_effect()
+            && let Some(managed) = self.peers.get(key).filter(|m| m.is_dynamic)
+            && step.applies_to(managed.import_policy.as_ref())
+            && let Some(peer) = managed.transport_config.rib_peer.get()
+        {
+            self.retention
+                .outstanding_imports
+                .insert((key.clone(), step), (peer, managed.session_id()));
+        }
+    }
+
     async fn retry_dynamic_imports(
         &mut self,
         budget: &mut LazyRibBudget,
         failures: &mut Vec<(PeerKey, String)>,
     ) -> usize {
-        let mut claims = std::mem::take(&mut self.retention.outstanding_imports);
-        claims.append(&mut self.retention.pending_imports);
-        self.retention.pending_imports = claims;
+        self.take_dynamic_import_retries(ImportRetry::Unconfirmed);
         self.settle_dynamic_imports(budget, failures).await
     }
 
@@ -2674,7 +2725,7 @@ impl PeerManager {
             if let Err(reason) = result {
                 self.retention
                     .outstanding_imports
-                    .insert(key.clone(), (peer, through));
+                    .insert((key.clone(), ImportRetry::Unconfirmed), (peer, through));
                 if let Some((_, detail)) = failures[..live_failures]
                     .iter_mut()
                     .find(|(failed, _)| failed == &key)
@@ -2684,6 +2735,8 @@ impl PeerManager {
                 } else {
                     failures.push((key, reason));
                 }
+            } else {
+                self.confirm_retained_end(&key, peer, through);
             }
         }
         additional
@@ -8612,6 +8665,7 @@ impl PeerManager {
     async fn commit_honor_dynamic_imports(
         &mut self,
         next: Config,
+        step: ImportRetry,
         redrive: bool,
         budget: &mut LazyRibBudget,
         failures: &mut Vec<(PeerKey, String)>,
@@ -8621,7 +8675,7 @@ impl PeerManager {
             if self.import_retention_scope.is_none() {
                 // Wildcard accepts that learned our ASN skip the live
                 // eBGP walk but may have ended with an external honor tail.
-                self.claim_retained_dynamic_imports(&previous, true, &[]);
+                self.claim_retained_dynamic_imports(&previous, ImportEdit::Honor(step));
             }
             self.reconcile_stale_dynamic_max_prefix_restarts();
         }
@@ -8650,6 +8704,8 @@ impl PeerManager {
             honor_work::command();
         }
         let redrive = self.current_config.global.honor_graceful_shutdown == enabled;
+        let step = ImportRetry::GracefulShutdown(enabled);
+        self.take_dynamic_import_retries(step);
 
         // Best-effort fan-out: precompute every EBGP peer's resolved chains
         // against the *new* snapshot, advance the snapshot unconditionally,
@@ -8763,6 +8819,7 @@ impl PeerManager {
                 .await;
             let apply_failed = apply_res.is_err();
             if let Err(e) = apply_res {
+                self.record_refused_honor(&peer_key, step, &e);
                 warn!(
                     peer = %address,
                     error = %e,
@@ -8802,7 +8859,13 @@ impl PeerManager {
         // snapshot, which is the worse drift.
         let targeted = targeted
             + self
-                .commit_honor_dynamic_imports(next_config, redrive, &mut rib_budget, &mut failures)
+                .commit_honor_dynamic_imports(
+                    next_config,
+                    step,
+                    redrive,
+                    &mut rib_budget,
+                    &mut failures,
+                )
                 .await;
 
         for peer_key in open_purges {
@@ -8837,6 +8900,8 @@ impl PeerManager {
             honor_work::command();
         }
         let redrive = self.current_config.global.honor_blackhole == enabled;
+        let step = ImportRetry::Blackhole(enabled);
+        self.take_dynamic_import_retries(step);
 
         let mut next_config = self.current_config.clone();
         next_config.global.honor_blackhole = enabled;
@@ -8933,6 +8998,7 @@ impl PeerManager {
                 .await;
             let apply_failed = apply_res.is_err();
             if let Err(e) = apply_res {
+                self.record_refused_honor(&peer_key, step, &e);
                 warn!(
                     peer = %address,
                     error = %e,
@@ -8967,7 +9033,13 @@ impl PeerManager {
 
         let targeted = targeted
             + self
-                .commit_honor_dynamic_imports(next_config, redrive, &mut rib_budget, &mut failures)
+                .commit_honor_dynamic_imports(
+                    next_config,
+                    step,
+                    redrive,
+                    &mut rib_budget,
+                    &mut failures,
+                )
                 .await;
 
         for peer_key in open_purges {

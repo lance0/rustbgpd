@@ -44,17 +44,17 @@ async fn range_only_sighup_settles_a_queued_end_but_leaves_a_live_session_alone(
         let primary = mgr.peers[&key(MEMBER)].session_id();
         let mut desired = mgr.current_config.clone();
         desired.dynamic_neighbors[0].remote_asn = 0;
-        let (_guard, replacement) =
+        let roster = mgr.import_roster();
+        let (forward, replacement) =
             rustbgpd_transport::session_notification_channel(mgr.metrics.clone());
         let mut notices = std::mem::replace(&mut mgr.session_notify_rx, replacement);
         let mut client = Some(client);
         if ended {
             drop(client.take());
-            assert!(matches!(
-                notices.recv().await,
-                Some(SessionNotification::BackToIdle { session_id, .. }) if session_id == primary
-            ));
-            until_retention(&real, peer, |_, r| r.stale_routes == 1).await;
+            until_retention(&real, peer, |_, r| {
+                r.stale_routes == 1 && notices.ready_count() > 0
+            })
+            .await;
         }
         let (_tx, rx) = mpsc::channel(1);
         let (internal, internal_rx) = mpsc::channel(1);
@@ -73,10 +73,22 @@ async fn range_only_sighup_settles_a_queued_end_but_leaves_a_live_session_alone(
         applied.await.unwrap().unwrap();
         assert_eq!(loc_rib_count(&real).await, usize::from(!ended));
         assert_eq!(retention(&real, peer).await.stale_routes, 0);
+        assert_eq!(roster.load().peers().len(), 1);
         if !ended {
             drop(client);
             until_retention(&real, peer, |_, r| r.stale_routes == 1).await;
         }
+        let idle = notices.recv().await.unwrap();
+        assert!(matches!(
+            &idle, SessionNotification::BackToIdle { session_id, .. } if *session_id == primary
+        ));
+        forward.send(idle).unwrap();
+        until_retention(&real, peer, |_, _| roster.load().peers().is_empty()).await;
+        assert_eq!(
+            retention(&real, peer).await.stale_routes,
+            usize::from(!ended)
+        );
+        assert_eq!(loc_rib_count(&real).await, usize::from(!ended));
         actor.abort();
         rib.abort();
     }
@@ -135,7 +147,11 @@ async fn queued_honor(local: bool, graceful: bool) {
             assert_eq!(partial.targeted, 1);
             assert_eq!(partial.failed.len(), 1);
             assert_eq!(partial.failed[0].0, key(MEMBER));
-            assert_eq!(mgr.retention.outstanding_imports[&key(MEMBER)], (peer, id));
+            assert_eq!(
+                mgr.retention.outstanding_imports
+                    [&(key(MEMBER), retained_dynamic::ImportRetry::Unconfirmed)],
+                (peer, id)
+            );
             assert_eq!(retention(&real, peer).await.stale_routes, 1);
         }
     }
@@ -213,7 +229,7 @@ async fn pre_stage_restart_candidate_cannot_take_over_after_apply() {
             Message::Open(_)
         ));
         let previous = mgr.replace_current_config(load_test_config(&tightened()));
-        mgr.claim_retained_dynamic_imports(&previous, true, &[]);
+        mgr.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
         mgr.config_snapshot_staged = true;
         let (reply, applied) = oneshot::channel();
         let _ = Box::pin(
@@ -400,7 +416,11 @@ async fn blocked_session(late_capacity: bool) {
         .expect("session admission must not outlive the shared deadline");
     assert!(started.elapsed() >= deadline);
     assert_eq!(committed.await.unwrap(), Err(rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode::SessionApplyRejected));
-    assert_eq!(mgr.retention.outstanding_imports[&key(MEMBER)], (peer, id));
+    assert_eq!(
+        mgr.retention.outstanding_imports
+            [&(key(MEMBER), retained_dynamic::ImportRetry::Unconfirmed)],
+        (peer, id)
+    );
     drop(held);
     mgr.handle_session_notification(idle).await;
     mgr.discard_pending_import_retention();
