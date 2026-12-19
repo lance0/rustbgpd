@@ -3960,6 +3960,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // Every later FDB write in this pass is withheld once an FDB write
         // outcome is unknown or a pre-write check stopped getting answers.
         let mut fdb_pass_stopped = self.state.pending_fdb_attempt.is_some();
+        let mut managed_pass_stopped = false;
 
         // A full plan is authoritative for L2 apply failures. A matching
         // entry survives permanent suppression and transient backoff; an
@@ -4056,12 +4057,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             {
                 continue;
             }
-            if fdb_pass_stopped
+            if (fdb_pass_stopped
                 && (is_fdb_write(op)
                     || matches!(
                         op,
                         DataplaneOp::SetBumPortFlags { .. } | DataplaneOp::SetAcPortState { .. }
-                    ))
+                    )))
+                || (managed_pass_stopped && managed_op_key(op).is_some())
             {
                 tracing::debug!(
                     ?op,
@@ -4292,6 +4294,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     }
                     if err.stops_fdb_pass() {
                         fdb_pass_stopped = true;
+                        managed_pass_stopped = true;
                     }
                     let class = err.class();
                     self.state.current_failure_sequence =
@@ -18636,5 +18639,298 @@ mod accepted_probe_tests {
             handle.bum_port_flags().get(&10),
             Some(&crate::bum_filter::BumPortFlags::allow_all())
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_managed_netdev_and_fdb_pass_stop_and_next_pass_recovery() {
+        // (A) Unconfirmed managed-netdev op withholds a second managed-netdev op in
+        // the same pass, never enters `pending_fdb_attempt`, and both complete next pass.
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        let mut intent = DataplaneIntent::empty();
+        intent.managed_netdevs = Arc::new(ManagedNetdevTable::from_maps(
+            "leaf-1".to_string(),
+            BTreeMap::from([("br-a".to_string(), false), ("br-b".to_string(), false)]),
+            BTreeMap::new(),
+        ));
+        let create_a = DataplaneOp::CreateManagedBridge {
+            name: "br-a".to_string(),
+            vlan_filtering: false,
+            ownership_stamp: "rustbgpd:bridge:leaf-1:br-a".to_string(),
+        };
+        handle.inject_lost_reply(create_a, false);
+        let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+
+        actor.reconcile_once_for_test().await;
+        assert_eq!(
+            handle.apply_count(),
+            1,
+            "second managed-netdev op must be withheld in the same pass after Unconfirmed"
+        );
+        assert!(
+            actor.state.pending_fdb_attempt.is_none(),
+            "a managed-netdev write must never enter pending_fdb_attempt"
+        );
+
+        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 3);
+        let snap = handle.kernel_snapshot();
+        assert!(snap.links.contains_key("br-a"));
+        assert!(snap.links.contains_key("br-b"));
+        assert!(actor.state.pending_fdb_attempt.is_none());
+
+        // (C) Unconfirmed device write holds back later FDB, flood and port writes in
+        // `apply_plan`, and never puts the device write in `pending_fdb_attempt`.
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        let vni100 = EvpnInstanceId::new(100).unwrap();
+        let create_c = DataplaneOp::CreateManagedBridge {
+            name: "br-c".to_string(),
+            vlan_filtering: false,
+            ownership_stamp: "rustbgpd:bridge:leaf-1:br-c".to_string(),
+        };
+        handle.inject_lost_reply(create_c.clone(), false);
+        let (mut actor, _intent_tx) = port_test_actor(dp, DataplaneIntent::empty());
+        let plan = Plan {
+            ops: vec![
+                create_c,
+                DataplaneOp::AddRemoteFdb {
+                    vni: vni100,
+                    mac: MacAddress::new([0x02, 0, 0, 0, 0, 9]),
+                    vlan: None,
+                    dst: "10.0.0.2".parse().unwrap(),
+                },
+                DataplaneOp::SetBumPortFlags {
+                    ifindex: 10,
+                    flags: crate::bum_filter::BumPortFlags::suppress_all(),
+                },
+                DataplaneOp::SetAcPortState {
+                    ifindex: 10,
+                    blocked: true,
+                },
+            ],
+            ..Default::default()
+        };
+        let (applied, failed) = actor
+            .apply_plan(
+                &plan,
+                &RemoteMacTable::default(),
+                &KernelSnapshot::new(),
+                &SelfOnlyRows::new(),
+                &FdbKeySet::new(),
+            )
+            .await;
+        assert_eq!(applied.len(), 0);
+        assert_eq!(failed.len(), 1);
+        assert_eq!(
+            handle.apply_count(),
+            1,
+            "FDB, flood and port writes after an unconfirmed device write must be withheld"
+        );
+        assert!(actor.state.pending_fdb_attempt.is_none());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unconfirmed_fdb_holds_back_managed_netdev_and_next_pass_runs_both() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_links(port_test_bridge_links("br100", Vec::new()));
+        let vni100 = EvpnInstanceId::new(100).unwrap();
+        handle.set_probe(vni100, InstanceProbe::Ready);
+        let mut instances = EvpnInstanceTable::new();
+        instances
+            .insert(
+                EvpnInstance::new(
+                    vni100,
+                    rustbgpd_evpn::RouteDistinguisher::new([0, 0, 0, 1, 0, 0, 0, 100]),
+                    vec![rustbgpd_evpn::RouteTarget::TwoOctetAs {
+                        asn: 65000,
+                        value: 100,
+                    }],
+                    "10.0.0.1".parse().unwrap(),
+                    Some("br100".to_string()),
+                    false,
+                )
+                .unwrap(),
+            )
+            .unwrap();
+        let instances = Arc::new(instances);
+        let single_homed = |ip: &str| rustbgpd_evpn::RemoteMacEntry {
+            remote_vtep_ip: ip.parse().unwrap(),
+            mobility_sequence: None,
+            alias_vtep_ips: Vec::new(),
+            alias_group_key: None,
+            single_active_backup_vtep_ip: None,
+            source: rustbgpd_evpn::RemoteMacSource::EvpnRibBestPath,
+        };
+        let mut macs1 = RemoteMacTable::builder();
+        macs1
+            .insert(
+                vni100,
+                MacAddress::new([0x02, 0, 0, 0, 0, 1]),
+                single_homed("10.0.0.2"),
+            )
+            .unwrap();
+        let mut intent1 = DataplaneIntent::empty();
+        intent1.instances = Arc::clone(&instances);
+        intent1.remote_macs = Arc::new(macs1.build());
+        intent1.managed_netdevs = Arc::new(ManagedNetdevTable::from_maps(
+            "leaf-1".to_string(),
+            BTreeMap::from([("br200".to_string(), false)]),
+            BTreeMap::new(),
+        ));
+        handle.inject_lost_reply(
+            DataplaneOp::AddRemoteFdb {
+                vni: vni100,
+                mac: MacAddress::new([0x02, 0, 0, 0, 0, 1]),
+                vlan: None,
+                dst: "10.0.0.2".parse().unwrap(),
+            },
+            true,
+        );
+        let (mut actor, intent_tx) = port_test_actor(dp, intent1);
+        actor.reconcile_once_for_test().await;
+        assert_eq!(
+            handle.apply_count(),
+            1,
+            "unconfirmed FDB write must hold back managed-netdev op in the same pass"
+        );
+        assert!(actor.state.pending_fdb_attempt.is_some());
+        assert!(!handle.kernel_snapshot().links.contains_key("br200"));
+
+        // Next pass: add a second MAC; FDB settles and BOTH the new MAC and br200 proceed.
+        let mut macs2 = RemoteMacTable::builder();
+        macs2
+            .insert(
+                vni100,
+                MacAddress::new([0x02, 0, 0, 0, 0, 1]),
+                single_homed("10.0.0.2"),
+            )
+            .unwrap();
+        macs2
+            .insert(
+                vni100,
+                MacAddress::new([0x02, 0, 0, 0, 0, 2]),
+                single_homed("10.0.0.2"),
+            )
+            .unwrap();
+        let mut intent2 = DataplaneIntent::empty();
+        intent2.generation = 1;
+        intent2.instances = instances;
+        intent2.remote_macs = Arc::new(macs2.build());
+        intent2.managed_netdevs = Arc::new(ManagedNetdevTable::from_maps(
+            "leaf-1".to_string(),
+            BTreeMap::from([("br200".to_string(), false)]),
+            BTreeMap::new(),
+        ));
+        intent_tx.send(Arc::new(intent2)).unwrap();
+        actor.reconcile_once_for_test().await;
+        assert!(actor.state.pending_fdb_attempt.is_none());
+        let snap = handle.kernel_snapshot();
+        assert!(snap.links.contains_key("br200"));
+        assert!(
+            snap.iter_fdb()
+                .any(|((_, m), _)| m == MacAddress::new([0x02, 0, 0, 0, 0, 2]))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn managed_netdev_lost_reply_converges_on_next_complete_dump() {
+        for applied in [true, false] {
+            let dp = crate::in_memory::InMemoryDataplane::new();
+            let handle = dp.handle();
+            let create_br = DataplaneOp::CreateManagedBridge {
+                name: "br-conv".to_string(),
+                vlan_filtering: true,
+                ownership_stamp: "rustbgpd:bridge:leaf-1:br-conv".to_string(),
+            };
+            let mut intent = DataplaneIntent::empty();
+            intent.managed_netdevs = Arc::new(ManagedNetdevTable::from_maps(
+                "leaf-1".to_string(),
+                BTreeMap::from([("br-conv".to_string(), true)]),
+                BTreeMap::new(),
+            ));
+            handle.inject_lost_reply(create_br, applied);
+            let (mut actor, intent_tx) = port_test_actor(dp, intent);
+
+            // Pass 1: create reply lost.
+            actor.reconcile_once_for_test().await;
+            assert!(actor.state.pending_fdb_attempt.is_none());
+            tokio::time::advance(std::time::Duration::from_secs(30)).await;
+            actor.reconcile_once_for_test().await;
+            assert!(
+                handle.kernel_snapshot().links.contains_key("br-conv"),
+                "CreateManagedBridge (applied={applied}) did not converge"
+            );
+
+            // Remove bridge with lost reply (applied and not applied).
+            let remove_br = DataplaneOp::RemoveManagedBridge {
+                name: "br-conv".to_string(),
+                ownership_stamp: "rustbgpd:bridge:leaf-1:br-conv".to_string(),
+            };
+            handle.inject_lost_reply(remove_br, applied);
+            let mut empty_intent = DataplaneIntent::empty();
+            empty_intent.generation = 1;
+            empty_intent.managed_netdevs = Arc::new(ManagedNetdevTable::from_maps(
+                "leaf-1".to_string(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            ));
+            intent_tx.send(Arc::new(empty_intent)).unwrap();
+            actor.reconcile_once_for_test().await;
+            assert!(actor.state.pending_fdb_attempt.is_none());
+            tokio::time::advance(std::time::Duration::from_secs(30)).await;
+            actor.reconcile_once_for_test().await;
+            assert!(
+                !handle.kernel_snapshot().links.contains_key("br-conv"),
+                "RemoveManagedBridge (applied={applied}) did not converge"
+            );
+        }
+
+        // SVD VXLAN create lost reply (applied and not applied) converges on next dump.
+        for applied in [true, false] {
+            let dp = crate::in_memory::InMemoryDataplane::new();
+            let handle = dp.handle();
+            let svd_spec = rustbgpd_evpn::ManagedSvdVxlanNetdevSpec {
+                bridge: "br-svd".to_string(),
+                local_ip: Some("10.0.0.1".parse().unwrap()),
+                dstport: 4789,
+                bindings: vec![rustbgpd_evpn::ManagedSvdVxlanBinding {
+                    bridge_vlan: 100,
+                    vni: 10100,
+                }],
+            };
+            let netdevs = ManagedNetdevTable::from_all_maps_with_svd(
+                "leaf-1".to_string(),
+                BTreeMap::from([("br-svd".to_string(), true)]),
+                BTreeMap::new(),
+                BTreeMap::from([("vxlan-svd".to_string(), svd_spec.clone())]),
+                BTreeMap::new(),
+                BTreeMap::new(),
+                BTreeMap::new(),
+            );
+            let mut intent = DataplaneIntent::empty();
+            intent.managed_netdevs = Arc::new(netdevs);
+            let (mut actor, _intent_tx) = port_test_actor(dp, intent);
+
+            // Pass 1 creates the parent bridge; inject lost reply on SVD create.
+            handle.inject_lost_reply(
+                DataplaneOp::CreateManagedSvdVxlan {
+                    name: "vxlan-svd".to_string(),
+                    spec: svd_spec,
+                    ownership_stamp: "rustbgpd:svd-vxlan:leaf-1:vxlan-svd".to_string(),
+                },
+                applied,
+            );
+            actor.reconcile_once_for_test().await;
+            assert!(actor.state.pending_fdb_attempt.is_none());
+            tokio::time::advance(std::time::Duration::from_secs(30)).await;
+            actor.reconcile_once_for_test().await;
+            assert!(
+                handle.kernel_snapshot().vxlans.contains_key("vxlan-svd"),
+                "CreateManagedSvdVxlan (applied={applied}) did not converge"
+            );
+        }
     }
 }

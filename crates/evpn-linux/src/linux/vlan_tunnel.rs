@@ -80,13 +80,42 @@ pub(crate) async fn dump_port_vlans(ifindex: u32) -> Result<Vec<VlanEntry>, Data
         .await
         .map_err(io)?;
 
-    let mut entries = Vec::new();
-    loop {
-        let (buf, _) = socket.recv_from_full().await.map_err(io)?;
-        if parse_dump_datagram(&buf, seq, ifindex, &mut entries)? {
-            return Ok(entries);
+    read_port_vlan_dump(super::request::LOOKUP_TIMEOUT, seq, ifindex, || async {
+        socket
+            .recv_from_full()
+            .await
+            .map(|(buf, _)| buf)
+            .map_err(io)
+    })
+    .await
+}
+
+async fn read_port_vlan_dump<F, Fut>(
+    timeout: std::time::Duration,
+    seq: u32,
+    ifindex: u32,
+    mut recv: F,
+) -> Result<Vec<VlanEntry>, DataplaneError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<Vec<u8>, DataplaneError>>,
+{
+    let Ok(result) = tokio::time::timeout(timeout, async {
+        let mut entries = Vec::new();
+        loop {
+            let buf = recv().await?;
+            if parse_dump_datagram(&buf, seq, ifindex, &mut entries)? {
+                return Ok(entries);
+            }
         }
-    }
+    })
+    .await
+    else {
+        return Err(DataplaneError::Unconfirmed(
+            "bridge VLAN db read timed out".into(),
+        ));
+    };
+    result
 }
 
 fn encode_dump_request(seq: u32, ifindex: u32) -> Vec<u8> {
@@ -367,5 +396,21 @@ mod tests {
         let err = parse_dump_datagram(&message(NLMSG_ERROR, 3, &body), 3, 42, &mut Vec::new())
             .unwrap_err();
         assert!(matches!(err, DataplaneError::Io(e) if e.raw_os_error() == Some(libc::EINVAL)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_port_vlan_dump_times_out_as_unconfirmed() {
+        let result = tokio::time::timeout(
+            super::super::request::LOOKUP_TIMEOUT * 2,
+            read_port_vlan_dump(super::super::request::LOOKUP_TIMEOUT, 3, 42, || {
+                std::future::pending()
+            }),
+        )
+        .await
+        .expect("port VLAN dump exceeded LOOKUP_TIMEOUT");
+        assert!(
+            matches!(result, Err(DataplaneError::Unconfirmed(_))),
+            "expected Unconfirmed on timeout, got {result:?}"
+        );
     }
 }
