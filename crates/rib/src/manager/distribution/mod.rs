@@ -172,6 +172,9 @@ pub(in crate::manager) struct UnicastDistributionResult<P = PolicyFilteredRouteK
         crate::fast_hash::FastMap<(Prefix, u32), LocalExportSource>,
     pub(in crate::manager) withdraw: Vec<(Prefix, u32)>,
     pub(in crate::manager) next_hop_override: Vec<Option<rustbgpd_policy::NextHopAction>>,
+    /// Inbound path IDs for received Add-Path rows, parallel to `announce`,
+    /// or empty when none were staged.
+    pub(in crate::manager) received_source_path_ids: Vec<u32>,
     pub(in crate::manager) policy_filtered: Vec<P>,
     /// First otherwise-permitted path skipped by private per-client best, per prefix.
     pub(in crate::manager) pcb_otc_blocked: Vec<crate::route::Route>,
@@ -188,6 +191,7 @@ impl<P> Default for UnicastDistributionResult<P> {
             local_sources: crate::fast_hash::FastMap::default(),
             withdraw: Vec::new(),
             next_hop_override: Vec::new(),
+            received_source_path_ids: Vec::new(),
             policy_filtered: Vec::new(),
             pcb_otc_blocked: Vec::new(),
             exact_export_snapshot: None,
@@ -207,11 +211,45 @@ impl<P> UnicastDistributionResult<P> {
         }
     }
 
+    #[inline]
+    pub(in crate::manager) fn push_unicast(
+        &mut self,
+        route: crate::route::Route,
+        next_hop: Option<rustbgpd_policy::NextHopAction>,
+        received_source_path_id: Option<u32>,
+    ) {
+        if let Some(source_path_id) = received_source_path_id {
+            if self.received_source_path_ids.is_empty() && !self.announce.is_empty() {
+                self.received_source_path_ids.resize(self.announce.len(), 0);
+            }
+            self.received_source_path_ids.push(source_path_id);
+        } else if !self.received_source_path_ids.is_empty() {
+            self.received_source_path_ids.push(0);
+        }
+        self.next_hop_override.push(next_hop);
+        self.announce.push(route);
+    }
+
+    pub(in crate::manager) fn retain_unicast(
+        &mut self,
+        mut keep: impl FnMut(&crate::route::Route) -> bool,
+    ) {
+        let announce = std::mem::take(&mut self.announce);
+        let actions = std::mem::take(&mut self.next_hop_override);
+        let sources = std::mem::take(&mut self.received_source_path_ids);
+        for (index, (route, action)) in announce.into_iter().zip(actions).enumerate() {
+            if keep(&route) {
+                self.push_unicast(route, action, sources.get(index).copied());
+            }
+        }
+    }
+
     pub(in crate::manager) fn retire_with(&mut self, checkpoint: &mut impl FnMut()) {
         super::retire_vec(&mut self.announce, checkpoint);
         crate::adj_rib_out::release_hash_map(&mut self.local_sources, checkpoint);
         super::retire_vec(&mut self.withdraw, checkpoint);
         super::retire_vec(&mut self.next_hop_override, checkpoint);
+        super::retire_vec(&mut self.received_source_path_ids, checkpoint);
         super::retire_vec(&mut self.policy_filtered, checkpoint);
         super::retire_vec(&mut self.pcb_otc_blocked, checkpoint);
     }
@@ -554,6 +592,54 @@ pub(in crate::manager) struct AlignedUnicastPayload {
     announce: Arc<Vec<crate::route::Route>>,
     /// Next-hop actions indexed exactly like `announce`.
     next_hop_override: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
+    /// Inbound path IDs for received Add-Path rows, parallel to `announce`,
+    /// or empty when the batch carries none.
+    received_source_path_ids: Vec<u32>,
+}
+
+impl AlignedUnicastPayload {
+    pub(super) fn retain_keep(&mut self, keep: &[bool], checkpoint: &mut impl FnMut()) {
+        retain_aligned_unicast(
+            &mut self.announce,
+            &mut self.next_hop_override,
+            &mut self.received_source_path_ids,
+            keep,
+            checkpoint,
+        );
+    }
+}
+
+fn retain_aligned_unicast(
+    announce: &mut Arc<Vec<crate::route::Route>>,
+    next_hop_override: &mut Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
+    received_source_path_ids: &mut Vec<u32>,
+    keep: &[bool],
+    checkpoint: &mut impl FnMut(),
+) {
+    let mut kept_routes = Vec::new();
+    let mut kept_next_hops = Vec::new();
+    let mut kept_sources = Vec::new();
+    for (index, ((route, next_hop), &keep)) in announce
+        .iter()
+        .zip(next_hop_override.iter())
+        .zip(keep)
+        .enumerate()
+    {
+        checkpoint();
+        if keep {
+            kept_routes.push(route.clone());
+            kept_next_hops.push(next_hop.clone());
+            if let Some(&source) = received_source_path_ids.get(index) {
+                kept_sources.push(source);
+            }
+        }
+    }
+    retire_arc_vec(std::mem::replace(announce, kept_routes.into()), checkpoint);
+    retire_arc_vec(
+        std::mem::replace(next_hop_override, kept_next_hops.into()),
+        checkpoint,
+    );
+    *received_source_path_ids = kept_sources;
 }
 
 /// Consume this owner without racing a concurrent final owner. Only the
@@ -640,6 +726,7 @@ impl OutboundCommitBatch<'_> {
             std::mem::take(&mut self.unicast.next_hop_override),
             checkpoint,
         );
+        super::retire_vec(&mut self.unicast.received_source_path_ids, checkpoint);
         checkpoint();
         crate::adj_rib_out::release_hash_map(&mut self.local_sources, checkpoint);
         super::retire_vec(&mut self.withdraw, checkpoint);
@@ -776,15 +863,29 @@ impl OutboundCommitBatch<'_> {
         announce: Arc<Vec<crate::route::Route>>,
         next_hop_override: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
     ) -> Self {
+        Self::with_unicast_and_sources(announce, next_hop_override, Vec::new())
+    }
+
+    #[track_caller]
+    pub(in crate::manager) fn with_unicast_and_sources(
+        announce: Arc<Vec<crate::route::Route>>,
+        next_hop_override: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
+        received_source_path_ids: Vec<u32>,
+    ) -> Self {
         assert_eq!(
             announce.len(),
             next_hop_override.len(),
             "outbound unicast announcements and next-hop overrides must stay aligned"
         );
+        assert!(
+            received_source_path_ids.is_empty() || received_source_path_ids.len() == announce.len(),
+            "outbound received source path IDs must stay aligned with unicast announcements"
+        );
         Self {
             unicast: AlignedUnicastPayload {
                 announce,
                 next_hop_override,
+                received_source_path_ids,
             },
             ..Self::default()
         }
@@ -4963,7 +5064,8 @@ impl RibManager {
             .announce
             .iter()
             .zip(batch.unicast.next_hop_override.iter())
-            .map(|(route, new_action)| {
+            .enumerate()
+            .map(|(index, (route, new_action))| {
                 self.replacement_checkpoint(false);
                 let key = (route.prefix, route.path_id);
                 if route.peer == LOCAL_PEER
@@ -4972,6 +5074,15 @@ impl RibManager {
                         .get(&peer)
                         .and_then(|rib| rib.local_export_source(&route.prefix, route.path_id))
                         != self.exported_local_source(peer, route, &batch.local_sources)
+                {
+                    return true;
+                }
+                if route.peer != LOCAL_PEER
+                    && route.path_id != 0
+                    && let Some(source) = batch.unicast.received_source_path_ids.get(index).copied()
+                    && private.is_some_and(|rib| {
+                        rib.received_export_source(&route.prefix, route.path_id) != source
+                    })
                 {
                     return true;
                 }
@@ -5023,26 +5134,9 @@ impl RibManager {
         if keep.iter().all(|keep| *keep) {
             return false;
         }
-        batch.unicast = AlignedUnicastPayload {
-            announce: batch
-                .unicast
-                .announce
-                .iter()
-                .zip(&keep)
-                .filter(|(_, keep)| **keep)
-                .map(|(route, _)| route.clone())
-                .collect::<Vec<_>>()
-                .into(),
-            next_hop_override: batch
-                .unicast
-                .next_hop_override
-                .iter()
-                .zip(&keep)
-                .filter(|(_, keep)| **keep)
-                .map(|(action, _)| action.clone())
-                .collect::<Vec<_>>()
-                .into(),
-        };
+        batch
+            .unicast
+            .retain_keep(&keep, &mut || self.replacement_checkpoint(false));
         batch.shared_group_encode = None;
         true
     }
@@ -5657,6 +5751,7 @@ impl RibManager {
                 let mut admitted_announce = Vec::new();
                 let mut admitted_actions = Vec::new();
                 let mut admitted_new_keys = crate::fast_hash::FastSet::default();
+                let mut admitted_sources = Vec::new();
                 let mut admitted_expected = crate::fast_hash::FastSet::default();
                 let mut candidate_refused = false;
                 if held_families[0] || held_families[1] || live_families.contains(&true) {
@@ -5665,11 +5760,12 @@ impl RibManager {
                             || !stage.lane_deltas.is_empty()
                             || !stage.rs_transitions.is_empty()
                     });
-                    for (route, action) in batch
+                    for (index, (route, action)) in batch
                         .unicast
                         .announce
                         .iter()
                         .zip(batch.unicast.next_hop_override.iter())
+                        .enumerate()
                     {
                         self.replacement_checkpoint(false);
                         if batch.announce_source_exclusion == Some(route.peer) {
@@ -5706,8 +5802,8 @@ impl RibManager {
                                         peer,
                                         route,
                                         action.as_ref(),
-                                        &batch.local_sources,
-                                        batch.force_unicast_replay,
+                                        &batch,
+                                        index,
                                         staged_change,
                                     )
                                 {
@@ -5729,6 +5825,9 @@ impl RibManager {
                             let bound = batch.unicast.announce.len();
                             admitted_announce.reserve_exact(bound);
                             admitted_actions.reserve_exact(bound);
+                            if !batch.unicast.received_source_path_ids.is_empty() {
+                                admitted_sources.reserve_exact(bound);
+                            }
                             admitted_expected.reserve(bound);
                         }
                         if !admitted_expected.insert((route.prefix, route.path_id)) {
@@ -5737,6 +5836,9 @@ impl RibManager {
                         }
                         admitted_announce.push(route.clone());
                         admitted_actions.push(action.clone());
+                        if let Some(&source) = batch.unicast.received_source_path_ids.get(index) {
+                            admitted_sources.push(source);
+                        }
                     }
                 } else if !batch.unicast.announce.is_empty()
                     || !batch.unicast_withdrawals().is_empty()
@@ -5856,6 +5958,7 @@ impl RibManager {
                         unicast: AlignedUnicastPayload {
                             announce: admitted_announce.into(),
                             next_hop_override: admitted_actions.into(),
+                            received_source_path_ids: admitted_sources,
                         },
                         local_sources,
                         announce_source_exclusion: None,
@@ -5919,6 +6022,7 @@ impl RibManager {
                 AlignedUnicastPayload {
                     mut announce,
                     mut next_hop_override,
+                    mut received_source_path_ids,
                 },
             local_sources,
             unicast_otc_prechecked,
@@ -6031,6 +6135,7 @@ impl RibManager {
             }
             let mut permitted = Vec::with_capacity(announce.len());
             let mut permitted_next_hops = Vec::with_capacity(next_hop_override.len());
+            let mut permitted_sources = Vec::with_capacity(received_source_path_ids.len());
             // Preserve the caller's withdrawal order while making duplicate
             // detection constant-time for large policy reload/resync batches.
             let mut withdrawn_keys: HashSet<(Prefix, u32)> = withdraw
@@ -6041,7 +6146,7 @@ impl RibManager {
             // `announce` is a shared slice, so the permitted subset has to be
             // copied into a fresh one; blocked routes are inspected in place
             // and never cloned.
-            for (route, next_hop) in announce
+            for (index, (route, next_hop)) in announce
                 .iter()
                 .inspect(|_| self.replacement_checkpoint(false))
                 .zip(
@@ -6049,6 +6154,7 @@ impl RibManager {
                         .iter()
                         .inspect(|_| self.replacement_checkpoint(false)),
                 )
+                .enumerate()
             {
                 self.replacement_checkpoint(false);
                 if announce_source_exclusion == Some(route.peer) {
@@ -6056,6 +6162,9 @@ impl RibManager {
                     // this route before encoding for this member.
                     permitted.push(route.clone());
                     permitted_next_hops.push(next_hop.clone());
+                    if let Some(&source) = received_source_path_ids.get(index) {
+                        permitted_sources.push(source);
+                    }
                 } else if otc_egress_blocked(route, local_role) {
                     // Complete proof excludes virgin blocked slots. An
                     // exhausted common-family recovery uses the conservative
@@ -6082,10 +6191,14 @@ impl RibManager {
                 } else {
                     permitted.push(route.clone());
                     permitted_next_hops.push(next_hop.clone());
+                    if let Some(&source) = received_source_path_ids.get(index) {
+                        permitted_sources.push(source);
+                    }
                 }
             }
             announce = permitted.into();
             next_hop_override = permitted_next_hops.into();
+            received_source_path_ids = permitted_sources;
             // The permitted subset is member-specific, so the group's
             // pre-encoded bytes no longer describe this envelope.
             shared_group_encode = None;
@@ -6572,36 +6685,11 @@ impl RibManager {
                     .inspect(|_| self.replacement_checkpoint(false))
                     .any(|keep| !keep)
                 {
-                    let permitted_routes = announce
-                        .iter()
-                        .inspect(|_| self.replacement_checkpoint(false))
-                        .cloned()
-                        .zip(
-                            unicast_keep
-                                .iter()
-                                .inspect(|_| self.replacement_checkpoint(false))
-                                .copied(),
-                        )
-                        .filter_map(|(route, keep)| keep.then_some(route))
-                        .collect::<Vec<_>>();
-                    let permitted_next_hops = next_hop_override
-                        .iter()
-                        .inspect(|_| self.replacement_checkpoint(false))
-                        .cloned()
-                        .zip(
-                            unicast_keep
-                                .iter()
-                                .inspect(|_| self.replacement_checkpoint(false))
-                                .copied(),
-                        )
-                        .filter_map(|(next_hop, keep)| keep.then_some(next_hop))
-                        .collect::<Vec<_>>();
-                    retire_arc_vec(
-                        std::mem::replace(&mut announce, permitted_routes.into()),
-                        &mut || self.replacement_checkpoint(false),
-                    );
-                    retire_arc_vec(
-                        std::mem::replace(&mut next_hop_override, permitted_next_hops.into()),
+                    retain_aligned_unicast(
+                        &mut announce,
+                        &mut next_hop_override,
+                        &mut received_source_path_ids,
+                        unicast_keep,
                         &mut || self.replacement_checkpoint(false),
                     );
                 }
@@ -7268,6 +7356,7 @@ impl RibManager {
             announce_source_exclusion,
             &mut announce,
             &mut next_hop_override,
+            &mut received_source_path_ids,
             &mut withdraw,
             proofless_freed.as_ref(),
         );
@@ -7594,12 +7683,25 @@ impl RibManager {
                     Vec::new()
                 };
                 if grouped_unicast_count.is_none() {
-                    for (route, action) in announce.iter().zip(next_hop_override.iter()) {
+                    debug_assert!(
+                        received_source_path_ids.is_empty()
+                            || received_source_path_ids.len() == announce.len()
+                    );
+                    for (index, (route, action)) in
+                        announce.iter().zip(next_hop_override.iter()).enumerate()
+                    {
                         checkpoint();
                         tick(Some("family_commit"), false);
-                        rib_out.insert_with_next_hop(
+                        debug_assert!(
+                            route.peer == LOCAL_PEER
+                                || route.path_id == 0
+                                || !received_source_path_ids.is_empty(),
+                            "received Add-Path row must carry its inbound source path ID"
+                        );
+                        rib_out.insert_with_next_hop_and_source(
                             route.clone(),
                             action.clone(),
+                            received_source_path_ids.get(index).copied().unwrap_or(0),
                             &mut checkpoint,
                         );
                     }
@@ -12503,21 +12605,33 @@ impl RibManager {
         peer: PeerId,
         route: &crate::route::Route,
         action: Option<&rustbgpd_policy::NextHopAction>,
-        sources: &crate::fast_hash::FastMap<(Prefix, u32), LocalExportSource>,
-        force_unicast_replay: bool,
+        batch: &OutboundCommitBatch<'_>,
+        index: usize,
         staged_change: bool,
     ) -> bool {
-        if force_unicast_replay || self.force_outbound_peers.contains(&peer) {
+        if batch.force_unicast_replay || self.force_outbound_peers.contains(&peer) {
             return true;
         }
         let stored = self
             .adj_ribs_out
             .get(&peer)
             .and_then(|rib| rib.local_export_source(&route.prefix, route.path_id));
-        if stored != self.exported_local_source(peer, route, sources)
+        if stored != self.exported_local_source(peer, route, &batch.local_sources)
             || stored.is_some_and(|source| {
                 self.selection_local_source_changed_for_key(&route.prefix, source)
             })
+            || (route.peer != LOCAL_PEER
+                && route.path_id != 0
+                && batch
+                    .unicast
+                    .received_source_path_ids
+                    .get(index)
+                    .copied()
+                    .is_some_and(|source| {
+                        self.adj_ribs_out.get(&peer).is_some_and(|rib| {
+                            rib.received_export_source(&route.prefix, route.path_id) != source
+                        })
+                    }))
         {
             // The selected local intent changed, disappeared or lost exemption.
             return true;
@@ -12730,32 +12844,9 @@ impl RibManager {
             .collect();
         let mut partial = keep.iter().any(|keep| !keep);
         if partial {
-            let mut announce = Vec::new();
-            let mut next_hops = Vec::new();
-            for ((route, next_hop), keep) in batch
+            batch
                 .unicast
-                .announce
-                .iter()
-                .zip(batch.unicast.next_hop_override.iter())
-                .zip(keep)
-            {
-                self.replacement_checkpoint(false);
-                if keep {
-                    announce.push(route.clone());
-                    next_hops.push(next_hop.clone());
-                }
-            }
-            let old = std::mem::replace(
-                &mut batch.unicast,
-                AlignedUnicastPayload {
-                    announce: announce.into(),
-                    next_hop_override: next_hops.into(),
-                },
-            );
-            retire_arc_vec(old.announce, &mut || self.replacement_checkpoint(false));
-            retire_arc_vec(old.next_hop_override, &mut || {
-                self.replacement_checkpoint(false);
-            });
+                .retain_keep(&keep, &mut || self.replacement_checkpoint(false));
             batch.shared_group_encode = None;
         }
         let mut retain_withdrawal = |(prefix, path_id): &(Prefix, u32)| {
@@ -16124,16 +16215,13 @@ impl RibManager {
                     if drain.as_deref().is_some_and(|drain| drain.close) {
                         let withdrawn: HashSet<Prefix> =
                             unicast.withdraw.iter().map(|(prefix, _)| *prefix).collect();
-                        let announce = std::mem::take(&mut unicast.announce);
-                        let actions = std::mem::take(&mut unicast.next_hop_override);
-                        for (route, action) in announce.into_iter().zip(actions) {
-                            if withdrawn.contains(&route.prefix) {
-                                unicast.announce.push(route);
-                                unicast.next_hop_override.push(action);
-                            } else {
+                        unicast.retain_unicast(|route| {
+                            let moved = withdrawn.contains(&route.prefix);
+                            if !moved {
                                 unstaged_prefixes.push(route.prefix);
                             }
-                        }
+                            moved
+                        });
                         unicast.pcb_otc_blocked.retain(|route| {
                             let moved = withdrawn.contains(&route.prefix);
                             if !moved {
@@ -16463,7 +16551,11 @@ impl RibManager {
                                                 crate::outbound_credit::OutboundOperation::slot,
                                             )
                                         }),
-                                    ..OutboundCommitBatch::with_unicast(announce, nh_override_flags)
+                                    ..OutboundCommitBatch::with_unicast_and_sources(
+                                        announce,
+                                        nh_override_flags,
+                                        unicast.received_source_path_ids,
+                                    )
                                 },
                                 group_prior,
                                 shared_unicast_cache_group.map(|group_id| SharedUnicastPrecommit {

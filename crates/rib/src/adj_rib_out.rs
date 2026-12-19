@@ -767,6 +767,10 @@ pub struct AdjRibOut {
     self_next_hop: Vec<bool>,
     /// Set entries in `self_next_hop`, keeping the empty check O(1).
     self_next_hop_count: usize,
+    /// Inbound path ID of received unicast Add-Path rows (`path_id != 0`),
+    /// indexed by route handle; `0` means inbound ID 0 or not recorded, and
+    /// the vector stays empty until a non-zero ID is stored.
+    received_source_path_ids: Vec<u32>,
     /// Primary index: prefix → its route handle or path list (see
     /// [`PathCell`]), backed by a family-split prefix trie.
     prefix_path_ids: FamilyPrefixMap<PathCell>,
@@ -1023,6 +1027,7 @@ impl AdjRibOut {
             next_hop_overrides: RouteRows::default(),
             self_next_hop: Vec::new(),
             self_next_hop_count: 0,
+            received_source_path_ids: Vec::new(),
             prefix_path_ids: FamilyPrefixMap::default(),
             path_lists: RouteSlab::default(),
             flowspec_routes: HashMap::default(),
@@ -1122,6 +1127,21 @@ impl AdjRibOut {
         action: Option<NextHopAction>,
         checkpoint: &mut impl FnMut(),
     ) -> Option<PeerId> {
+        self.insert_with_next_hop_and_source(route, action, 0, checkpoint)
+    }
+
+    pub(crate) fn insert_with_next_hop_and_source(
+        &mut self,
+        route: Route,
+        action: Option<NextHopAction>,
+        received_source_path_id: u32,
+        checkpoint: &mut impl FnMut(),
+    ) -> Option<PeerId> {
+        let received_source = if route.peer != PeerId::LOCAL && route.path_id != 0 {
+            received_source_path_id
+        } else {
+            0
+        };
         if let Some(scan) = &mut self.handoff {
             scan.record(route.prefix, None);
         }
@@ -1210,6 +1230,7 @@ impl AdjRibOut {
         }
         let is_self = matches!(action, Some(NextHopAction::Self_));
         self.set_self_next_hop(handle, is_self);
+        self.set_received_source_path_id(handle, received_source);
         if let Some(action) = action.filter(|_| !is_self) {
             checkpoint();
             self.next_hop_overrides.insert(key, action);
@@ -1403,6 +1424,26 @@ impl AdjRibOut {
         }
     }
 
+    fn set_received_source_path_id(&mut self, handle: u32, source: u32) {
+        let slot = handle as usize;
+        if source != 0 && self.received_source_path_ids.len() <= slot {
+            self.received_source_path_ids
+                .resize(self.routes.slot_count(), 0);
+        }
+        if let Some(entry) = self.received_source_path_ids.get_mut(slot) {
+            *entry = source;
+        }
+    }
+
+    pub(crate) fn received_export_source(&self, prefix: &Prefix, path_id: u32) -> u32 {
+        if self.received_source_path_ids.is_empty() {
+            return 0;
+        }
+        self.handle(prefix, path_id)
+            .and_then(|handle| self.received_source_path_ids.get(handle as usize).copied())
+            .unwrap_or(0)
+    }
+
     /// Routes carrying an explicit next-hop action, `Self_` included.
     pub(crate) fn next_hop_override_count(&self) -> usize {
         self.self_next_hop_count + self.next_hop_overrides.len()
@@ -1465,6 +1506,7 @@ impl AdjRibOut {
         self.set_local_export_source((prefix, path_id), None);
         self.next_hop_overrides.remove(&(prefix, path_id));
         self.set_self_next_hop(handle, false);
+        self.set_received_source_path_id(handle, 0);
         track(
             &mut self.second_family.unicast,
             matches!(prefix, Prefix::V6(_)),
@@ -1545,6 +1587,7 @@ impl AdjRibOut {
         self.next_hop_overrides.remove(&(*prefix, path_id));
         self.set_local_export_source((*prefix, path_id), None);
         self.set_self_next_hop(handle, false);
+        self.set_received_source_path_id(handle, 0);
         if let Some(scan) = &mut self.handoff {
             scan.record(*prefix, None);
         }
@@ -1743,6 +1786,25 @@ impl AdjRibOut {
             .filter_map(move |handle| routes.get(handle))
     }
 
+    /// Iterate over all routes for `prefix` alongside any recorded inbound
+    /// Add-Path source path ID (`0` when inbound ID is 0 or not recorded).
+    pub(crate) fn iter_prefix_with_received_source(
+        &self,
+        prefix: &Prefix,
+    ) -> impl Iterator<Item = (&Route, u32)> + use<'_> {
+        let routes = &self.routes;
+        let sources = &self.received_source_path_ids;
+        self.prefix_path_ids
+            .get(prefix)
+            .into_iter()
+            .flat_map(move |cell| self.handles(*cell))
+            .filter_map(move |handle| {
+                let route = routes.get(handle)?;
+                let source = sources.get(handle as usize).copied().unwrap_or(0);
+                Some((route, source))
+            })
+    }
+
     /// Return the number of DISTINCT unicast prefixes advertised in one
     /// address family, independent of how many Add-Path identities carry
     /// each prefix. [`Self::len`] counts route identities instead.
@@ -1813,6 +1875,7 @@ impl AdjRibOut {
         self.local_export_sources.clear();
         self.self_next_hop.clear();
         self.self_next_hop_count = 0;
+        self.received_source_path_ids.clear();
         self.prefix_path_ids.clear();
         self.path_lists.clear();
     }
@@ -1835,6 +1898,7 @@ impl AdjRibOut {
         self.local_export_sources = RouteRows::default();
         self.self_next_hop = Vec::new();
         self.self_next_hop_count = 0;
+        self.received_source_path_ids = Vec::new();
         self.prefix_path_ids = FamilyPrefixMap::default();
         self.path_lists = RouteSlab::default();
     }
@@ -1851,6 +1915,7 @@ impl AdjRibOut {
         self.next_hop_overrides.release_with(checkpoint);
         self.self_next_hop = Vec::new();
         self.self_next_hop_count = 0;
+        self.received_source_path_ids = Vec::new();
         self.prefix_path_ids.release_with(checkpoint);
         self.path_lists.release_with(checkpoint);
     }
@@ -1956,6 +2021,7 @@ impl AdjRibOut {
         self.local_export_sources.clear();
         self.self_next_hop.clear();
         self.self_next_hop_count = 0;
+        self.received_source_path_ids.clear();
         self.prefix_path_ids.clear();
         self.path_lists.clear();
         self.flowspec_routes.clear();
@@ -1981,6 +2047,7 @@ impl AdjRibOut {
         self.local_export_sources.retire_with(checkpoint);
         self.self_next_hop.clear();
         self.self_next_hop_count = 0;
+        self.received_source_path_ids.clear();
         self.prefix_path_ids.retire_with(checkpoint);
         self.path_lists.retire_with(checkpoint);
         retire_hash_map(&mut self.flowspec_routes, checkpoint);
@@ -3075,6 +3142,98 @@ mod tests {
             rib.next_hop_override(&prefix, 1023),
             Some(&NextHopAction::Self_)
         );
+    }
+
+    #[test]
+    fn received_source_path_ids_clear_reuse_and_memory_bounds() {
+        assert_eq!(std::mem::size_of::<Route>(), 104);
+        assert_eq!(std::mem::size_of::<u32>(), 4);
+        // Peak extra bytes for a 1M-row full dump to an Add-Path peer:
+        // 4 MiB transient batch Vec<u32> + 4 MiB AdjRibOut Vec<u32> = 8 MiB.
+        assert_eq!(
+            1_000_000_usize.next_power_of_two() * std::mem::size_of::<u32>() * 2,
+            8 * 1024 * 1024
+        );
+
+        let mut rib = AdjRibOut::new(PeerId::from_addr("192.0.2.1".parse().unwrap()));
+        // Single-best, local, and inbound-ID-0 rows allocate nothing.
+        for octet in 0..1024_u32 {
+            let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + octet), 32));
+            rib.insert_with_next_hop_and_source(make_route(prefix, 0), None, 77, &mut || {});
+        }
+        assert_eq!(rib.received_source_path_ids.capacity(), 0);
+        rib.clear_unicast();
+
+        let mut local = make_route(prefix_a(), 1);
+        local.peer = PeerId::LOCAL;
+        rib.insert_with_next_hop_and_source(local, None, 77, &mut || {});
+        assert_eq!(rib.received_source_path_ids.capacity(), 0);
+        assert_eq!(rib.received_export_source(&prefix_a(), 1), 0);
+        rib.clear_unicast();
+
+        // Non-zero received Add-Path IDs cost 4 bytes per slab slot.
+        for octet in 0..1024_u32 {
+            let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0x0a01_0000 + octet), 32));
+            rib.insert_with_next_hop_and_source(make_route(prefix, 1), None, octet + 1, &mut || {});
+        }
+        assert_eq!(rib.received_source_path_ids.len(), 1024);
+        assert_eq!(
+            rib.received_source_path_ids.capacity() * std::mem::size_of::<u32>(),
+            4096
+        );
+        rib.clear();
+        assert_eq!(rib.received_source_path_ids.len(), 0);
+
+        // Slab handle reuse after withdraw must never expose the old row's ID.
+        let mut reuse = AdjRibOut::new(PeerId::from_addr("192.0.2.1".parse().unwrap()));
+        reuse.insert_with_next_hop_and_source(make_route(prefix_a(), 1), None, 77, &mut || {});
+        assert_eq!(reuse.routes.slot_count(), 1);
+        assert_eq!(reuse.received_export_source(&prefix_a(), 1), 77);
+        assert!(reuse.withdraw(&prefix_a(), 1));
+        assert_eq!(reuse.received_source_path_ids[0], 0);
+        reuse.insert_with_next_hop(make_route(prefix_b(), 2), None, &mut || {});
+        assert_eq!(reuse.routes.slot_count(), 1, "handle 0 must be reused");
+        assert_eq!(reuse.received_export_source(&prefix_b(), 2), 0);
+        assert_eq!(
+            reuse
+                .iter_prefix_with_received_source(&prefix_b())
+                .map(|(r, src)| (r.path_id, src))
+                .collect::<Vec<_>>(),
+            vec![(2, 0)]
+        );
+
+        // Overwrite (replace) updates or clears the ID in place.
+        reuse.insert_with_next_hop_and_source(make_route(prefix_b(), 2), None, 88, &mut || {});
+        assert_eq!(reuse.received_export_source(&prefix_b(), 2), 88);
+        reuse.insert_with_next_hop_and_source(make_route(prefix_b(), 2), None, 99, &mut || {});
+        assert_eq!(reuse.received_export_source(&prefix_b(), 2), 99);
+        reuse.insert_with_next_hop(make_route(prefix_b(), 2), None, &mut || {});
+        assert_eq!(reuse.received_export_source(&prefix_b(), 2), 0);
+
+        // clear_unicast, release_unicast, release_unicast_with, clear, retire_with.
+        let resets: [fn(&mut AdjRibOut); 5] = [
+            AdjRibOut::clear_unicast,
+            AdjRibOut::release_unicast,
+            |r| r.release_unicast_with(&mut || {}),
+            AdjRibOut::clear,
+            |r| r.retire_with(&mut || {}),
+        ];
+        for reset in resets {
+            reuse.insert_with_next_hop_and_source(make_route(prefix_a(), 1), None, 55, &mut || {});
+            assert_eq!(reuse.received_export_source(&prefix_a(), 1), 55);
+            reset(&mut reuse);
+            assert_eq!(reuse.received_source_path_ids.len(), 0);
+            reuse.insert_with_next_hop(make_route(prefix_a(), 1), None, &mut || {});
+            assert_eq!(reuse.received_export_source(&prefix_a(), 1), 0);
+            reuse.clear();
+        }
+
+        // Detached retirement drains received_source_path_ids cleanly.
+        let mut retiring = AdjRibOut::new(PeerId::from_addr("192.0.2.1".parse().unwrap()));
+        retiring.insert_with_next_hop_and_source(make_route(prefix_a(), 1), None, 42, &mut || {});
+        let mut state = retirement::RetiringAdjRibOut::new(retiring);
+        let mut budget = 1024;
+        assert!(state.retire_page(&mut budget, &mut || {}));
     }
 
     #[test]
