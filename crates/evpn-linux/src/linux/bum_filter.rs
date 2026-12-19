@@ -38,16 +38,17 @@
 use netlink_packet_route::link::{
     InfoBridgePort, InfoPortData, InfoPortKind, LinkAttribute, LinkInfo, LinkMessage,
 };
-use rtnetlink::Handle;
 
+use super::request::{FdbRequest, LinkWrite};
 use crate::bum_filter::BumPortFlags;
 use crate::error::DataplaneError;
 
 /// Apply [`BumPortFlags`] to the bridge port at `ifindex` via a
 /// single `RTM_NEWLINK`. Returns `Ok(())` on `NLM_F_ACK`,
-/// classified [`DataplaneError`] otherwise.
+/// [`DataplaneError::Unconfirmed`] on timeout or closed reply stream,
+/// or a classified [`DataplaneError`] on kernel NACK.
 pub(crate) async fn apply_bum_port_flags(
-    handle: &Handle,
+    request: &mut FdbRequest,
     ifindex: u32,
     flags: BumPortFlags,
 ) -> Result<(), DataplaneError> {
@@ -68,12 +69,11 @@ pub(crate) async fn apply_bum_port_flags(
         ])),
     ]));
 
-    handle
-        .link()
-        .set_port(message)
-        .execute()
+    request
+        .write_link_with(LinkWrite::SetPort, message, |e| {
+            classify_set_port_error(e, ifindex)
+        })
         .await
-        .map_err(|e| classify_set_port_error(&e, ifindex))
 }
 
 fn classify_set_port_error(e: &rtnetlink::Error, ifindex: u32) -> DataplaneError {
@@ -155,5 +155,47 @@ mod tests {
     fn classifies_other_as_other() {
         let err = classify_set_port_error(&rtnetlink::Error::RequestFailed, 10);
         assert!(matches!(err, DataplaneError::Other(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_bum_write_returns_unconfirmed_and_retires_socket() {
+        let mut request =
+            FdbRequest::from_handle(super::super::scripted_socket::handle(|_| vec![]));
+        let result = tokio::time::timeout(
+            super::super::request::WRITE_TIMEOUT * 2,
+            apply_bum_port_flags(&mut request, 10, BumPortFlags::suppress_all()),
+        )
+        .await
+        .expect("BUM write must not outlive its deadline");
+        assert!(
+            matches!(result, Err(DataplaneError::Unconfirmed(_))),
+            "expected Unconfirmed on silent peer, got {result:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_connection_on_bum_write_returns_unconfirmed() {
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = FdbRequest::from_handle(handle);
+        let mut write = Box::pin(apply_bum_port_flags(
+            &mut request,
+            10,
+            BumPortFlags::suppress_all(),
+        ));
+        std::future::poll_fn(|cx| match write.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+            std::task::Poll::Ready(other) => {
+                panic!("write completed before connection closed: {other:?}")
+            }
+        })
+        .await;
+        drop(connection);
+        let err = write.await.expect_err("closed stream must not return Ok");
+        assert!(
+            matches!(err, DataplaneError::Unconfirmed(_)),
+            "expected Unconfirmed on closed stream, got {err:?}"
+        );
     }
 }

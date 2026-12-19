@@ -65,6 +65,35 @@ pub(super) fn handle(answer: impl FnMut(&Message) -> Vec<Reply> + Send + 'static
     slow(Duration::ZERO, answer)
 }
 
+/// A connection that invokes `on_send` for each request and immediately closes
+/// the reply stream without answering, simulating a lost connection after the
+/// kernel may or may not have applied the write.
+#[allow(
+    dead_code,
+    reason = "included by daemon unit tests that do not exercise closed-connection replies"
+)]
+pub(super) fn close_after_send(on_send: impl FnMut(&Message) + Send + 'static) -> Handle {
+    let mut on_send = on_send;
+    let (mut connection, handle, _messages) = rtnetlink::from_socket(ScriptedSocket {
+        unused: Socket::new(NETLINK_ROUTE).unwrap(),
+        delay: Duration::ZERO,
+        close_on_send: true,
+        wire: Arc::new(Mutex::new(Wire {
+            answer: Box::new(move |request| {
+                on_send(request);
+                Vec::new()
+            }),
+            replies: VecDeque::new(),
+            reader: None,
+            closed: false,
+        })),
+    });
+    connection.set_forward_ack(true);
+    connection.set_forward_done(true);
+    tokio::spawn(connection);
+    handle
+}
+
 /// Like [`handle`], but each answer takes `delay`.
 pub(super) fn slow(
     delay: Duration,
@@ -73,10 +102,12 @@ pub(super) fn slow(
     let (mut connection, handle, _messages) = rtnetlink::from_socket(ScriptedSocket {
         unused: Socket::new(NETLINK_ROUTE).unwrap(),
         delay,
+        close_on_send: false,
         wire: Arc::new(Mutex::new(Wire {
             answer: Box::new(answer),
             replies: VecDeque::new(),
             reader: None,
+            closed: false,
         })),
     });
     connection.set_forward_ack(true);
@@ -91,6 +122,7 @@ struct Wire {
     answer: Box<Answer>,
     replies: VecDeque<Vec<u8>>,
     reader: Option<Waker>,
+    closed: bool,
 }
 
 impl Wire {
@@ -105,6 +137,7 @@ impl Wire {
 struct ScriptedSocket {
     unused: Socket,
     delay: Duration,
+    close_on_send: bool,
     wire: Arc<Mutex<Wire>>,
 }
 
@@ -130,7 +163,12 @@ impl AsyncSocket for ScriptedSocket {
             reply.serialize(&mut bytes);
             replies.push(bytes);
         }
-        if self.delay.is_zero() {
+        if self.close_on_send {
+            wire.closed = true;
+            if let Some(reader) = wire.reader.take() {
+                reader.wake();
+            }
+        } else if self.delay.is_zero() {
             wire.deliver(replies);
         } else {
             let (wire, delay) = (Arc::clone(&self.wire), self.delay);
@@ -158,6 +196,9 @@ impl AsyncSocket for ScriptedSocket {
         if let Some(reply) = wire.replies.pop_front() {
             buf.put_slice(&reply);
             return Poll::Ready(Ok(()));
+        }
+        if wire.closed {
+            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
         }
         wire.reader = Some(cx.waker().clone());
         Poll::Pending

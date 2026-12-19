@@ -1178,6 +1178,12 @@ impl InMemoryDataplane {
             }
             DataplaneOp::SetBumPortFlags { ifindex, flags } => {
                 state.bum_port_flags.insert(*ifindex, *flags);
+                let observed = crate::bum_filter::ObservedBumPortFlags::from_flags(*flags);
+                for port in state.kernel.bridge_ports.values_mut() {
+                    if port.ifindex == *ifindex {
+                        port.flood_flags = observed;
+                    }
+                }
             }
             DataplaneOp::SetAcPortState { ifindex, blocked } => {
                 state.ac_port_states.insert(*ifindex, *blocked);
@@ -2930,6 +2936,22 @@ impl InMemoryHandle {
             .insert_bridge_port(name, ifindex, state);
     }
 
+    /// Stage (or overwrite) one named bridge port in the fake kernel's link
+    /// inventory with explicit observed BUM flood flags.
+    pub fn set_bridge_port_with_flags(
+        &self,
+        name: &str,
+        ifindex: u32,
+        state: Option<u8>,
+        flood_flags: crate::bum_filter::ObservedBumPortFlags,
+    ) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .kernel
+            .insert_bridge_port_with_flags(name, ifindex, state, flood_flags);
+    }
+
     /// Remove one named bridge port from the fake kernel's link
     /// inventory, as when the link is deleted.
     pub fn remove_bridge_port(&self, name: &str) {
@@ -2939,6 +2961,16 @@ impl InMemoryHandle {
             .kernel
             .bridge_ports
             .remove(name);
+    }
+
+    /// Mark subsequent snapshots as coming from an interrupted/partial kernel
+    /// link dump (`NLM_F_DUMP_INTR`).
+    pub fn set_link_dump_incomplete(&self, incomplete: bool) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .kernel
+            .link_dump_incomplete = incomplete;
     }
 
     /// Pre-load a kernel-side nexthop op so the actor's startup
