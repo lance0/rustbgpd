@@ -6,6 +6,8 @@ use crate::peer_manager::tests::collision::{read_bgp_message, send_bgp_message};
 use crate::reload::{self, HonorRedrive, SighupCompletion, SighupReloadOutcome, SighupReloadPlan};
 use bytes::BytesMut;
 
+mod combined;
+
 #[tokio::test]
 async fn sequential_honor_reload_ends_the_down_members_retention() {
     for graceful in [true, false] {
@@ -65,7 +67,7 @@ async fn sighup(
         runtime.global.telemetry.grpc_tcp.as_ref(),
         runtime.global.telemetry.grpc_uds.as_ref(),
         tx,
-        None,
+        Some(internal),
         None,
         None,
         None,
@@ -183,6 +185,28 @@ async fn configure_supplier(mgr: &mut PeerManager, is_static: bool) -> Config {
     runtime
 }
 
+async fn original_supplier(
+    tx: &mpsc::Sender<PeerManagerCommand>,
+    real: &mpsc::Sender<RibUpdate>,
+    roster: &rustbgpd_api::import_roster::ImportRosterReader,
+) -> (TcpStream, PeerId, u64) {
+    let client = connect(tx, 1).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while loc_rib_count(real).await != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the original session supplies a route");
+    let snapshot = roster.load();
+    let supplier = &snapshot.peers()[0];
+    (
+        client,
+        supplier.rib_peer.get().unwrap(),
+        supplier.session_id,
+    )
+}
+
 async fn refused_then_retired(graceful: bool, case: AfterRefusal) {
     let (mut mgr, real, rib) = manager_with_rib();
     let mut runtime = Box::pin(configure_supplier(&mut mgr, case == AfterRefusal::Static)).await;
@@ -197,19 +221,7 @@ async fn refused_then_retired(graceful: bool, case: AfterRefusal) {
     mgr.internal_rx = Some(internal_rx);
     let actor = tokio::spawn(mgr.run());
     let mut redrive = HonorRedrive::default();
-    let mut client = connect(&tx, 1).await;
-    tokio::time::timeout(Duration::from_secs(5), async {
-        while loc_rib_count(&real).await != 1 {
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("the original session supplies a route");
-    let (peer, through) = {
-        let snapshot = roster.load();
-        let supplier = &snapshot.peers()[0];
-        (supplier.rib_peer.get().unwrap(), supplier.session_id)
-    };
+    let (mut client, peer, through) = original_supplier(&tx, &real, &roster).await;
     // A second attempt while Established must refuse again, without
     // withdrawing the first prefix or resetting the original connection.
     for _ in 0..2 {

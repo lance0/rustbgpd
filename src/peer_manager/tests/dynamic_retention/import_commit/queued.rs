@@ -229,7 +229,7 @@ async fn pre_stage_restart_candidate_cannot_take_over_after_apply() {
             Message::Open(_)
         ));
         let previous = mgr.replace_current_config(load_test_config(&tightened()));
-        mgr.claim_retained_dynamic_imports(&previous, true, &[]);
+        mgr.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
         mgr.config_snapshot_staged = true;
         let (reply, applied) = oneshot::channel();
         let _ = Box::pin(

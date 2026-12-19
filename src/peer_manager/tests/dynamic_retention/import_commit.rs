@@ -294,7 +294,7 @@ async fn retirement_between_stage_and_apply_waits_for_publication() {
         until_retention(&mgr.rib_tx, peer, |n, _| n == 1).await;
 
         let previous = mgr.replace_current_config(load_test_config(&tightened()));
-        mgr.claim_retained_dynamic_imports(&previous, true, &[]);
+        mgr.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
         mgr.config_snapshot_staged = true;
         drop(client);
         wait_until_member_leaves(&mut mgr).await;

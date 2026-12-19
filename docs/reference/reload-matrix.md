@@ -692,8 +692,9 @@ An established neighbor without Route Refresh refuses a changed import
 policy and stays connected. If a dynamic neighbor then disconnects, the
 next unchanged SIGHUP withdraws routes it retained under the old policy.
 The reload stays `known_partial` until the RIB confirms the withdrawal.
-Changing the setting back before that retry leaves the original routes
-and their restart deadline alone.
+If both settings were refused, reverting only one still leaves the other
+change due. Restoring both settings to the values the neighbor ran before
+the retry keeps its routes and the original restart deadline.
 
 Nothing retries a left-behind peer on a timer. The next SIGHUP does, even with
 the file unchanged, so the operator action is to fix the cause and send

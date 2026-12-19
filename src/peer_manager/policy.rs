@@ -36,7 +36,7 @@ use crate::policy_admin::{
 
 use super::ManagedPeerState;
 use super::conditional::ConditionalRequestError;
-use super::retained_dynamic::ImportRetry;
+use super::retained_dynamic::{ImportEdit, ImportRetry};
 use super::{
     CLEAN_STATE_QUERY_WINDOW, OperatorReadAdmission, PEER_POLICY_UPDATE_TIMEOUT,
     PEER_QUERY_TIMEOUT, PeerManager, RIB_REPLY_TIMEOUT, lifecycle::PeerReshapeSnapshotOutcome,
@@ -2576,6 +2576,7 @@ impl PeerManager {
     ) {
         if error.refused_without_effect()
             && let Some(managed) = self.peers.get(key).filter(|m| m.is_dynamic)
+            && step.applies_to(managed.import_policy.as_ref())
             && let Some(peer) = managed.transport_config.rib_peer.get()
         {
             self.retention
@@ -2734,6 +2735,8 @@ impl PeerManager {
                 } else {
                     failures.push((key, reason));
                 }
+            } else {
+                self.confirm_retained_end(&key, peer, through);
             }
         }
         additional
@@ -8662,6 +8665,7 @@ impl PeerManager {
     async fn commit_honor_dynamic_imports(
         &mut self,
         next: Config,
+        step: ImportRetry,
         redrive: bool,
         budget: &mut LazyRibBudget,
         failures: &mut Vec<(PeerKey, String)>,
@@ -8671,7 +8675,7 @@ impl PeerManager {
             if self.import_retention_scope.is_none() {
                 // Wildcard accepts that learned our ASN skip the live
                 // eBGP walk but may have ended with an external honor tail.
-                self.claim_retained_dynamic_imports(&previous, true, &[]);
+                self.claim_retained_dynamic_imports(&previous, ImportEdit::Honor(step));
             }
             self.reconcile_stale_dynamic_max_prefix_restarts();
         }
@@ -8855,7 +8859,13 @@ impl PeerManager {
         // snapshot, which is the worse drift.
         let targeted = targeted
             + self
-                .commit_honor_dynamic_imports(next_config, redrive, &mut rib_budget, &mut failures)
+                .commit_honor_dynamic_imports(
+                    next_config,
+                    step,
+                    redrive,
+                    &mut rib_budget,
+                    &mut failures,
+                )
                 .await;
 
         for peer_key in open_purges {
@@ -9023,7 +9033,13 @@ impl PeerManager {
 
         let targeted = targeted
             + self
-                .commit_honor_dynamic_imports(next_config, redrive, &mut rib_budget, &mut failures)
+                .commit_honor_dynamic_imports(
+                    next_config,
+                    step,
+                    redrive,
+                    &mut rib_budget,
+                    &mut failures,
+                )
                 .await;
 
         for peer_key in open_purges {

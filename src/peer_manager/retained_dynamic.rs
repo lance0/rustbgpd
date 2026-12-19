@@ -96,6 +96,29 @@ pub(super) enum ImportRetry {
     Blackhole(bool),
 }
 
+impl ImportRetry {
+    /// Both commands install a combined chain, but a refusal can be due
+    /// solely to the other setting. Only the tail this step changes belongs
+    /// to its retry. Check at refusal, while the supplier is still known.
+    pub(super) fn applies_to(self, installed: Option<&PolicyChain>) -> bool {
+        let (marker, enabled) = match self {
+            Self::GracefulShutdown(enabled) => {
+                (rustbgpd_wire::COMMUNITY_GRACEFUL_SHUTDOWN, enabled)
+            }
+            Self::Blackhole(enabled) => (rustbgpd_wire::COMMUNITY_BLACKHOLE, enabled),
+            Self::Unconfirmed => return true,
+        };
+        installed.is_some_and(|chain| chain.honors_community(marker)) != enabled
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum ImportEdit<'a> {
+    Policy { changed_datasets: &'a [String] },
+    Snapshot,
+    Honor(ImportRetry),
+}
+
 /// The checks that end each retention.
 pub(super) struct RetentionChecks {
     /// Sessions still on the old policy between Stage and Apply, or ending
@@ -544,8 +567,7 @@ impl PeerManager {
     pub(super) fn claim_retained_dynamic_imports(
         &mut self,
         previous: &crate::config::Config,
-        include_primaries: bool,
-        changed_datasets: &[String],
+        edit: ImportEdit<'_>,
     ) {
         // Validation rejects duplicate effective prefixes in a snapshot.
         fn ranges(
@@ -560,6 +582,7 @@ impl PeerManager {
                 })
                 .collect()
         }
+        let include_primaries = !matches!(edit, ImportEdit::Policy { .. });
         if self.retained_dynamic.is_empty() && (!include_primaries || self.dynamic_peer_count == 0)
         {
             return;
@@ -595,8 +618,14 @@ impl PeerManager {
                 // A sequential rename can temporarily break the winning reference.
                 return true;
             };
+            // A sequential honor step changes only one tail. The other can
+            // still differ until the next command in this very reload.
+            if let ImportEdit::Honor(step) = edit {
+                return *edited && step.applies_to(installed);
+            }
             // Dataset slots compare by name and kind, not by contents.
-            if !changed_datasets.is_empty()
+            if let ImportEdit::Policy { changed_datasets } = edit
+                && !changed_datasets.is_empty()
                 && installed.is_some_and(|chain| {
                     changed_datasets
                         .iter()
@@ -639,6 +668,21 @@ impl PeerManager {
                         .insert(managed.session_id());
                 }
             }
+        }
+    }
+
+    /// An acknowledged end through the idle member's last registration
+    /// settles all its suppliers. A narrower cutoff or a live reconnect
+    /// still needs the usual retention check.
+    pub(super) fn confirm_retained_end(&mut self, key: &PeerKey, peer: PeerId, through: u64) {
+        if let Some(retained) = self.retained_dynamic.get_mut(key)
+            && retained.check_at.is_some()
+            && retained.slot.get() == Some(peer)
+            && retained.last_session == Some(through)
+        {
+            retained.theirs = false;
+            retained.theirs_until = None;
+            self.publish_retained_dynamic(key);
         }
     }
 
