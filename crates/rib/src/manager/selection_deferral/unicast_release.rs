@@ -20,7 +20,7 @@ use crate::outbound_credit::CHUNK_ROWS;
 
 const INVENTORY_STEPS: usize = 256;
 const SELECTION_STEPS: usize = 1024;
-const PEERS_PER_STEP: usize = 32;
+pub(in crate::manager) const PEERS_PER_STEP: usize = 32;
 
 #[derive(Default)]
 pub(in crate::manager) struct UnicastReleases {

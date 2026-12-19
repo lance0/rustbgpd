@@ -9,6 +9,7 @@ use std::task::{Context, Waker};
 use super::selection_deferral_dirty_rtbh::{connect, manager_with_dormant_waiter};
 use super::*;
 use crate::ingest_budget::IngestBudget;
+use crate::manager::selection_deferral::PEERS_PER_STEP;
 use crate::update::OutboundRouteUpdate;
 
 const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
@@ -296,7 +297,8 @@ async fn marker_visit_waits_for_older_metered_batch_before_admitting_successors(
     register_test_peer(&mut manager, peer_v4(SOURCE), 0);
     receive(&mut manager, &[(0, 100)], &[]);
     assert_eq!(manager.loc_rib.len(), 0, "selection is deferred");
-    let mut receivers: Receivers = (0..98)
+    let receiver_count = u8::try_from(3 * PEERS_PER_STEP + 2).unwrap();
+    let mut receivers: Receivers = (0..receiver_count)
         .map(|index| {
             let rx = connect(&mut manager, receiver(index), 64, false, false);
             let peer = peer_v4(receiver(index));
@@ -304,7 +306,11 @@ async fn marker_visit_waits_for_older_metered_batch_before_admitting_successors(
             (peer, rx)
         })
         .collect();
-    assert!(receivers.len() > 64, "several marker pages");
+    assert!(
+        receivers.len() > 2 * PEERS_PER_STEP,
+        "several marker pages: {} receivers",
+        receivers.len()
+    );
     for (_, rx) in &mut receivers {
         assert!(rx.try_recv().is_err(), "the hold withholds the table");
     }
@@ -322,7 +328,17 @@ async fn marker_visit_waits_for_older_metered_batch_before_admitting_successors(
     })
     .unwrap();
     let older = IngestBudget::new();
-    let older_rows = 16_000;
+    let older_rows = 16_000usize;
+    let successor_rows = 2usize;
+    let split_window_routes = crate::manager::distribution::SPLIT_WINDOW_ROUTES;
+    assert!(
+        older_rows + successor_rows <= split_window_routes,
+        "successors need room in the split window: {older_rows} + {successor_rows} > {split_window_routes}"
+    );
+    assert!(
+        older_rows > crate::manager::ROUTES_RECEIVED_CHUNK_SIZE,
+        "older batch must span chunks: {older_rows} rows"
+    );
     let withdrawn = vec![(Prefix::V4(row(0)), 0); older_rows];
     tx.try_send(RibUpdate::SessionRoutes {
         permit: older.charge(older_rows),
@@ -406,7 +422,6 @@ async fn marker_visit_waits_for_older_metered_batch_before_admitting_successors(
     manager.advance_unicast_release();
     assert!(manager.marker_waits_for_distribution());
     assert_eq!(drain_markers(&mut receivers), 0);
-    let blocked_marker_visits = 1;
 
     let mut actor = Box::pin(manager.run());
     let mut marked = BTreeSet::new();
@@ -438,7 +453,6 @@ async fn marker_visit_waits_for_older_metered_batch_before_admitting_successors(
         }
         if new_markers > 0 {
             break (
-                polls,
                 stalled_polls,
                 actor_chunks,
                 older.unfinished(),
@@ -448,8 +462,7 @@ async fn marker_visit_waits_for_older_metered_batch_before_admitting_successors(
             );
         }
     };
-    let (polls, stalled_polls, actor_chunks, old_done, a_done, b_done, marked_count) = first_marker;
-    let _ = polls;
+    let (stalled_polls, actor_chunks, old_done, a_done, b_done, marked_count) = first_marker;
     assert_eq!(
         old_done, 0,
         "older batch permit must return before the first late marker"
@@ -460,7 +473,6 @@ async fn marker_visit_waits_for_older_metered_batch_before_admitting_successors(
         stalled_polls, 0,
         "no blocked release turn between older chunks"
     );
-    assert_eq!(blocked_marker_visits + stalled_polls, 1);
     assert_eq!(manual_chunks + actor_chunks, expected_chunks);
     assert!(marked_count > 0 && marked_count < receivers.len());
     drop(tx);
