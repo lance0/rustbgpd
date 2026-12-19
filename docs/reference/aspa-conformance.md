@@ -3,16 +3,16 @@
 > **Document class: REFERENCE.** This maintained page defines a contract, specification, or reusable procedure; follow any stated version scope.
 
 Per-procedure conformance of rustbgpd's ASPA implementation against
-[draft-ietf-sidrops-aspa-verification-33](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-verification-33),
+[draft-ietf-sidrops-aspa-verification-34](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-verification-34),
 with the RTR transport rows against draft-ietf-sidrops-8210bis. Every
 row cites the code, test, or interop receipt that backs its status, and
 a "Partial" row says exactly what is and is not implemented.
 
 rustbgpd is listed in the Implementation Status section of
-[draft-ietf-sidrops-aspa-verification-33](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-verification-33#section-9)
+[draft-ietf-sidrops-aspa-verification-34](https://datatracker.ietf.org/doc/html/draft-ietf-sidrops-aspa-verification-34#section-9)
 (removed when the draft becomes an RFC).
 
-The one-line summary: rustbgpd implements the draft-33 validation
+The one-line summary: rustbgpd implements the draft-34 validation
 procedures with role-aware direction selection and detailed
 diagnostics, keeps AS 0 in a merged provider set where §5.3 now
 removes it (no received-route verdict differs), and is deliberately
@@ -24,18 +24,26 @@ lossless Adj-RIB-In retention.
 
 ## Implemented revisions
 
-- **draft-ietf-sidrops-aspa-verification-33** (6 December 2026) — the
-  implemented revision is the current revision. The -31→-33 delta renames
-  "Verification" to "Validation" throughout (and retitles §6 "Operational
-  Considerations"), clarifies AS Confederation registration in §4 using the
-  RFC 5065 AS Confederation Identifier, scopes §5.5 step 2 to routes not
+- **draft-ietf-sidrops-aspa-verification-34** (17 December 2026) — the
+  implemented revision is the current revision. The -33→-34 delta aligns
+  §5.1's closing summary sentence with §5.1 item 2 and §5.5 step 2 by stating
+  that a mismatched neighbor ASN evaluates as Invalid when the route "was not
+  received from an RS" (matching rustbgpd's local `route_server_client` role
+  exemption), expands Appendix C Properties 1–3 from customer or lateral-peer
+  interfaces to routes received from a Customer, Peer, RS, or RS-client,
+  updates the ASPA profile reference to `-34`, and makes editorial rewordings
+  in §5.3, §6.1, §6.2, §7.3, and Appendix A with no procedure changes. Earlier,
+  the -31→-33 delta renamed
+  "Verification" to "Validation" throughout (and retitled §6 "Operational
+  Considerations"), clarified AS Confederation registration in §4 using the
+  RFC 5065 AS Confederation Identifier, scoped §5.5 step 2 to routes not
   "received on an eBGP session where the receiving router acts as an
   RS-client" (matching rustbgpd's local `route_server_client` role exemption),
-  adds §5.8 Route Re-evaluation requiring re-evaluation, policy
+  added §5.8 Route Re-evaluation requiring re-evaluation, policy
   re-application, and decision-process execution on any U-SPAS change for a
-  CAS (covered by row 8 below), adds a §6.4 caveat that downstream fallback
+  CAS (covered by row 8 below), added a §6.4 caveat that downstream fallback
   on an unsegregated Complex session may miss leaks by a Customer or Peer,
-  and updates the ASPA profile reference to `-32`. Earlier, one procedure
+  and updated the ASPA profile reference to `-32`. Earlier, one procedure
   changed from -28 to -31, the construction of the Union SPAS in §5.3, which
   row 2 marks Partial; §5.4–§5.6 differ only in notation, and no
   received-route verdict changes. The -28→-29 delta retitles §5.1 "Interaction with
@@ -72,7 +80,7 @@ draft publishes a new revision. A delta that changes a normative
 requirement cited below reopens the affected row; each row's evidence
 column names the receipt to re-check against the new text.
 
-## Validation procedures (draft-ietf-sidrops-aspa-verification-33)
+## Validation procedures (draft-ietf-sidrops-aspa-verification-34)
 
 | # | Section | Requirement | Status | What exists | Evidence |
 |---|---------|-------------|--------|-------------|----------|

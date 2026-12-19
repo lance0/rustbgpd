@@ -4694,7 +4694,7 @@ neighbor ASN as unknown. Such a peer can claim any first ASN in AS4_PATH, and
 ASPA can still return `"valid"` for that path. Routes learned over iBGP
 always present `aspa = "unknown"` to import policy and keep that state across
 ASPA cache revalidation, following
-`draft-ietf-sidrops-aspa-verification-33` §6.2, which makes the procedures
+`draft-ietf-sidrops-aspa-verification-34` §6.2, which makes the procedures
 not applicable to internal sessions.
 
 ### Route modifications (set actions)
