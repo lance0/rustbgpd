@@ -625,7 +625,8 @@ count. The 2026-08-30 v0.68.0 campaign, on an earlier harness, also had
 rustbgpd lowest by median total time in all five shapes. A [2026-10-19 paired-read rerun](../benchmarks.md#2026-10-19-paired-read-rerun)
 measured unreleased rustbgpd `3e3fba0de` against BIRD 2.19.3, BIRD 3.3.3, and
 GoBGP v4.10.0 on three of the five shapes; rustbgpd had the lowest median total
-time in all three, at 10 peers × 1k within one sampling step of BIRD 2. BIRD
+time in all three, at 10 peers × 1k within one sampling step of BIRD 2, where
+the two traded places by repetition. BIRD
 2.20.0, BIRD 3.4.0 and FRR 10.7.1 are not yet measured. These fixed shapes top
 out at two peers × 100,000 prefixes; this is not a full-table campaign, and no
 CPU or memory ranking is claimed.

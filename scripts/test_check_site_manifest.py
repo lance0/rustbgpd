@@ -25,6 +25,21 @@ class SiteManifestTests(unittest.TestCase):
         self.write(entries)
         self.assertEqual(load_manifest(self.root), entries)
 
+    def test_source_with_content_before_h1_fails(self):
+        (self.root / "docs/page.md").write_text("| a | b |\n|---|---|\n\n# Page\n")
+        self.write({"page.md": "docs/page.md"})
+        with self.assertRaisesRegex(ValueError, "level-1 heading") as caught:
+            load_manifest(self.root)
+        self.assertIn("docs/page.md", str(caught.exception))
+        (self.root / "docs/page.md").write_text("## Second level\n")
+        with self.assertRaisesRegex(ValueError, "level-1 heading"):
+            load_manifest(self.root)
+        (self.root / "docs/page.md").write_text("")
+        with self.assertRaisesRegex(ValueError, "level-1 heading"):
+            load_manifest(self.root)
+        (self.root / "docs/page.md").write_text("\n\n# Page\n\nDescription.\n")
+        self.assertEqual(load_manifest(self.root), {"page.md": "docs/page.md"})
+
     def test_missing_source_fails(self):
         self.write({"page.md": "docs/moved.md", "other.md": "docs/also-moved.md"})
         with self.assertRaisesRegex(ValueError, "missing source") as caught:

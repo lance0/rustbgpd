@@ -320,20 +320,25 @@ async fn a_connection_refused_at_the_range_limit_registers_no_bfd_session() {
     assert_eq!(lab.published(), [(MEMBER, MEMBER.to_string(), true)]);
 }
 
-/// A dynamic peer reaped because no current range admits it (a rolled-back
-/// config transaction) removes its BFD session.
+/// A disabled dynamic peer released because no current range admits it
+/// removes its BFD session; while enabled, it stays until it goes Idle.
 #[tokio::test]
-async fn a_reaped_dynamic_peer_removes_its_bfd_session() {
+async fn a_released_idle_dynamic_peer_removes_its_bfd_session() {
     let mut lab = lab(range_bfd_config());
     lab.accept(MEMBER).await;
     assert!(lab.member(MEMBER).is_some(), "registered");
     lab.mgr.dynamic_ranges.clear();
     assert_eq!(
-        lab.mgr
-            .reap_dynamic_peers_not_allowed_by_current_ranges()
-            .await,
-        1
+        lab.mgr.release_unadmitted_idle_dynamic().await,
+        0,
+        "enabled member survives range removal"
     );
+    assert!(
+        lab.member(MEMBER).is_some(),
+        "still registered while enabled"
+    );
+    lab.mgr.peers.get_mut(&key(MEMBER)).unwrap().enabled = false;
+    assert_eq!(lab.mgr.release_unadmitted_idle_dynamic().await, 1);
     lab.assert_unregistered(MEMBER);
 }
 

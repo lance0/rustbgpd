@@ -10,6 +10,65 @@ fn assert_catalog_success(outcome: &OwnedCatalogMutationOutcome) {
     );
 }
 
+fn prepend_definition(count: u8) -> rustbgpd_api::peer_types::NamedPolicyDefinition {
+    use rustbgpd_api::peer_types::{
+        NamedPolicyDefinition, PolicyAsPathPrependConfig, PolicyStatementDefinition,
+    };
+    NamedPolicyDefinition {
+        default_action: "permit".to_string(),
+        statements: vec![PolicyStatementDefinition {
+            action: "permit".to_string(),
+            prefix: Some("0.0.0.0/0".to_string()),
+            ge: None,
+            le: None,
+            match_community: Vec::new(),
+            match_as_path: None,
+            match_neighbor_set: None,
+            match_route_type: None,
+            match_evpn_route_type: None,
+            match_as_path_length_ge: None,
+            match_as_path_length_le: None,
+            match_local_pref_ge: None,
+            match_local_pref_le: None,
+            match_med_ge: None,
+            match_med_le: None,
+            match_next_hop: None,
+            match_rpki_validation: None,
+            match_aspa_validation: None,
+            set_local_pref: None,
+            set_med: None,
+            set_next_hop: None,
+            set_community_add: Vec::new(),
+            set_community_remove: Vec::new(),
+            set_as_path_prepend: Some(PolicyAsPathPrependConfig { asn: 65001, count }),
+        }],
+    }
+}
+
+fn policy_batch_manager(config: Config) -> (PeerManager, tokio::task::JoinHandle<()>) {
+    let (_tx, rx) = mpsc::channel(16);
+    let (rib_tx, mut rib_rx) = mpsc::channel(64);
+    let drainer = tokio::spawn(async move {
+        while let Some(update) = rib_rx.recv().await {
+            if let RibUpdate::ReplacePeerExportPolicy { reply, .. } = update {
+                let _ = reply.send(Ok(()));
+            }
+        }
+    });
+    let mut mgr = PeerManager::new(
+        rx,
+        65001,
+        Ipv4Addr::new(10, 0, 0, 1),
+        None,
+        None,
+        BgpMetrics::new(),
+        rib_tx,
+        None,
+    );
+    mgr.replace_current_config(config);
+    (mgr, drainer)
+}
+
 #[tokio::test]
 async fn set_neighbor_set_refuses_link_local_before_catalog_publication() {
     use rustbgpd_api::peer_types::NeighborSetDefinition;
@@ -2323,6 +2382,205 @@ async fn chain_node_budget_rejects_api_and_reload_without_effect() {
     ));
     assert_eq!(counters.query_state.load(Ordering::SeqCst), 0);
     assert_eq!(counters.route_refresh.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn batch_policy_definitions_validate_only_the_final_chain_budget() {
+    use std::fmt::Write as _;
+
+    let mut chain = String::new();
+    for _ in 0..20 {
+        write!(chain, "\"a\", \"b\", ").unwrap();
+    }
+    chain.truncate(chain.trim_end_matches(", ").len());
+    let toml = format!(
+        r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[policy.definitions.a]
+default_action = "permit"
+
+[[policy.definitions.a.statements]]
+action = "permit"
+prefix = "0.0.0.0/0"
+
+[policy.definitions.a.statements.set_as_path_prepend]
+asn = 65001
+count = 1
+
+[policy.definitions.b]
+default_action = "permit"
+
+[[policy.definitions.b.statements]]
+action = "permit"
+prefix = "0.0.0.0/0"
+
+[policy.definitions.b.statements.set_as_path_prepend]
+asn = 65001
+count = 10
+
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+import_policy_chain = [{chain}]
+"#
+    );
+    let (mut mgr, drainer) = policy_batch_manager(load_test_config(&toml));
+    let addr: IpAddr = "192.0.2.1".parse().unwrap();
+    let counters = Arc::new(FakePeerCounters::default());
+    insert_test_managed_peer(
+        &mut mgr,
+        addr,
+        acking_counted_policy_handle(addr, counters),
+        false,
+    );
+    let mut events = mgr.policy_events_tx.subscribe();
+    let outcome = mgr
+        .apply_policy_changes_owned(vec![
+            ("a".to_string(), prepend_definition(10)),
+            ("b".to_string(), prepend_definition(1)),
+        ])
+        .await;
+    assert_catalog_success(&outcome);
+    let mut seen = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        seen.push((event.target.clone(), event.affected_peer_count));
+    }
+    assert_eq!(
+        seen,
+        vec![("a".to_string(), 1), ("b".to_string(), 1)],
+        "each changed definition reports the applied peer once"
+    );
+    drop(mgr);
+    drainer.await.unwrap();
+}
+
+async fn measure_policy_definition_work(
+    live_peers: usize,
+    configured_neighbors: usize,
+    changed_definitions: usize,
+) -> usize {
+    use std::fmt::Write as _;
+
+    let mut neighbors = String::new();
+    for index in 1..=configured_neighbors {
+        writeln!(
+            neighbors,
+            "[[neighbors]]\naddress = \"10.0.0.{index}\"\nremote_asn = 65002"
+        )
+        .unwrap();
+    }
+    let toml = format!(
+        r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[policy]
+import_chain = ["stable"]
+
+[policy.definitions.stable]
+default_action = "permit"
+
+{neighbors}"#
+    );
+    let (mut mgr, drainer) = policy_batch_manager(load_test_config(&toml));
+    for index in 1..=live_peers {
+        let addr: IpAddr = format!("10.0.0.{index}").parse().unwrap();
+        insert_test_managed_peer(
+            &mut mgr,
+            addr,
+            acking_counted_policy_handle(addr, Arc::new(FakePeerCounters::default())),
+            false,
+        );
+    }
+    let definitions = (0..changed_definitions)
+        .map(|index| (format!("extra-{index}"), prepend_definition(1)))
+        .collect();
+    crate::peer_manager::policy::definition_work::begin();
+    let outcome = mgr.apply_policy_changes_owned(definitions).await;
+    let work = crate::peer_manager::policy::definition_work::take();
+    assert_catalog_success(&outcome);
+    drop(mgr);
+    drainer.await.unwrap();
+    work
+}
+
+#[tokio::test]
+async fn policy_definition_dependency_work_is_flat_in_definitions_and_configured_neighbors() {
+    let base = measure_policy_definition_work(4, 8, 1).await;
+    assert_eq!(
+        base,
+        8 + 2 * 4,
+        "one indexed pass over eight configured neighbors and four live peers"
+    );
+    assert_eq!(
+        measure_policy_definition_work(4, 8, 8).await,
+        base,
+        "unreferenced changed definitions must not rescan the roster"
+    );
+    assert_eq!(
+        measure_policy_definition_work(8, 8, 1).await,
+        8 + 2 * 8,
+        "live peers add only their own lookup and chain scan"
+    );
+    assert_eq!(
+        measure_policy_definition_work(4, 32, 1).await,
+        32 + 2 * 4,
+        "configured neighbors are indexed once, not scanned per peer"
+    );
+}
+
+#[tokio::test]
+async fn batch_policy_counts_ignore_a_retained_dynamic_peer_without_its_group() {
+    let toml = r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[policy]
+import_chain = ["d1"]
+
+[policy.definitions.d1]
+default_action = "permit"
+"#;
+    let (mut mgr, drainer) = policy_batch_manager(load_test_config(toml));
+    let addr: IpAddr = "192.0.2.5".parse().unwrap();
+    let counters = Arc::new(FakePeerCounters::default());
+    insert_test_managed_peer(
+        &mut mgr,
+        addr,
+        acking_counted_policy_handle(addr, counters),
+        false,
+    );
+    let managed = mgr.peers.get_mut(&key(addr)).unwrap();
+    managed.is_dynamic = true;
+    managed.peer_group = Some("deleted-group".to_string());
+    let mut events = mgr.policy_events_tx.subscribe();
+    let outcome = mgr
+        .apply_policy_changes_owned(vec![("d1".to_string(), prepend_definition(2))])
+        .await;
+    assert_catalog_success(&outcome);
+    let event = events.try_recv().expect("one policy event");
+    assert_eq!(event.target, "d1");
+    assert_eq!(
+        event.affected_peer_count, 0,
+        "a retained dynamic peer whose chains cannot resolve keeps its prior chains"
+    );
+    assert!(mgr.peers[&key(addr)].import_policy.is_none());
+    drop(mgr);
+    drainer.await.unwrap();
 }
 
 #[tokio::test]

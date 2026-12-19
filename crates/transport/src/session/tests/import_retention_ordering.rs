@@ -87,7 +87,7 @@ async fn an_import_purge_joins_the_sessions_rib_queue_behind_its_graceful_restar
         .handle_command(PeerCommand::PurgeImportRetention { reply })
         .await;
     assert!(flow.is_continue());
-    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+    assert!(matches!(reply_rx.await, Ok(Ok(None))));
     assert!(
         matches!(
             session.rib_backlog.back().map(|(update, _)| update),
@@ -117,7 +117,38 @@ async fn an_import_purge_joins_the_sessions_rib_queue_behind_its_graceful_restar
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_newer_retention_supersedes_an_earlier_import_purge_claim() {
+async fn selective_end_waits_behind_gr_for_the_ribs_reply() {
+    let mut rib = GatedRib::spawn();
+    let (mut session, _commands, _peer) = established(&rib, 1).await;
+    negotiate_retention(&mut session);
+    receive(&mut session, first());
+    session.process_read_buffer().await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 1);
+    rib.hold_full();
+    tcp_fails(&mut session).await;
+    let (reply, mut answer) = oneshot::channel();
+    assert!(
+        session
+            .handle_command(PeerCommand::EndRetainedThrough {
+                peer: session.rib_peer(),
+                through: 1,
+                reply,
+            })
+            .await
+            .is_continue()
+    );
+    assert_eq!(answer.try_recv(), Err(oneshot::error::TryRecvError::Empty));
+    tokio::join!(session.flush_rib_backlog(), rib.release());
+    assert_eq!(
+        answer.await.unwrap(),
+        rustbgpd_rib::RetainedEnd::Ended { routes: 1 }
+    );
+    assert_eq!(rib.loc_rib_count().await, 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_purged_retention_cannot_end_a_later_connections_routes() {
     let mut rib = GatedRib::spawn();
     let (mut session, _commands, _peer) = established(&rib, 1).await;
     negotiate_retention(&mut session);
@@ -140,10 +171,12 @@ async fn a_newer_retention_supersedes_an_earlier_import_purge_claim() {
     assert!(matches!(reply_rx.await, Ok(Ok(()))));
     assert!(session.gr_retained_connection.import_purge());
 
-    // The session reaches Established again, which always clears the cell,
-    // then the next close retains a new connection's routes. The old claim
-    // cannot survive that Established transition.
-    session.gr_retained_connection.set(None);
+    // An administrative purge ends this retention before a later connection.
+    let _ = session
+        .handle_command(PeerCommand::Stop { reason: None })
+        .await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 0);
     let session_id = session.session_identity.id;
     session
         .gr_retained_connection
@@ -158,14 +191,14 @@ async fn a_newer_retention_supersedes_an_earlier_import_purge_claim() {
         }));
     assert!(
         !session.gr_retained_connection.import_purge(),
-        "an Established transition and a newer retention clear the claim"
+        "the administrative purge cancelled the old claim"
     );
 
     let (reply, reply_rx) = oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::PurgeImportRetention { reply })
         .await;
-    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+    assert!(matches!(reply_rx.await, Ok(Ok(None))));
     assert!(
         session.gr_retained_connection.get().is_some(),
         "the stale claim never ends the newer retention"
@@ -204,7 +237,7 @@ async fn an_equal_import_install_binds_no_purge_claim() {
     let _ = session
         .handle_command(PeerCommand::PurgeImportRetention { reply })
         .await;
-    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+    assert!(matches!(reply_rx.await, Ok(Ok(None))));
     assert!(
         session.gr_retained_connection.get().is_some(),
         "nothing ends the retained rows"
@@ -313,7 +346,7 @@ fn replay_completion_and_commit_order_control_retention() {
     // the replay owed, so cancelling here would lose the drop rule.
     cell.arm_import_replay_debt(vec![unicast]);
     assert!(
-        !cell.commit_import_claim(),
+        cell.commit_import_claim().is_none(),
         "a replay claim has no retention to purge"
     );
     assert!(
@@ -343,10 +376,7 @@ fn replay_completion_and_commit_order_control_retention() {
         cell.import_purge(),
         "the end binds the retention to the enclosing commit"
     );
-    assert!(
-        cell.commit_import_claim(),
-        "the commit owes the ordered purge"
-    );
+    assert_eq!(cell.commit_import_claim(), Some(7));
     assert!(
         cell.import_retention_claim(),
         "the bound claim waits for the ordered purge"
@@ -410,7 +440,7 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
         "a non-retaining end keeps nothing"
     );
 
-    // A carrier write keeps a bound claim; a new epoch clears it.
+    // A carrier write keeps a bound claim; an administrative end clears it.
     cell.set(Some(retained()));
     cell.bind_import_purge();
     assert!(cell.import_purge());
@@ -419,7 +449,7 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
     cell.set(None);
     assert!(
         !cell.import_retention_claim(),
-        "a new Established epoch clears the bound claim"
+        "an administrative end clears the bound claim"
     );
 
     // Multiple provisional installs before one commit keep the committed
@@ -442,7 +472,7 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
         "the newest provisional roster is live"
     );
     cell.arm_import_replay_debt([unicast, v6]);
-    assert!(!cell.commit_import_claim());
+    assert!(cell.commit_import_claim().is_none());
     assert!(cell.import_retention_claim_committed());
     assert_eq!(cell.import_refresh_owed(), Some(vec![unicast, v6]));
 
@@ -463,6 +493,11 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
     );
     assert!(!successor.restore_requires_purge());
     assert_eq!(successor.get().unwrap().session_id, 7);
+    assert_eq!(
+        successor.commit_import_claim(),
+        None,
+        "restore cancelled the change"
+    );
 
     predecessor.set(None);
     predecessor.arm_import_replay_debt([unicast]);
@@ -470,6 +505,26 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
     predecessor.bind_import_purge();
     successor.inherit(&predecessor);
     assert!(successor.restore_requires_purge());
+    assert_eq!(successor.commit_import_claim(), Some(7));
+}
+
+#[test]
+fn discarding_a_stage_either_side_of_redial_leaves_no_end_for_the_next_commit() {
+    for before in [true, false] {
+        let cell = crate::handle::RetainedConnectionState::default();
+        cell.set(Some(retained()));
+        cell.bind_import_purge();
+        if before {
+            cell.settle_redial();
+        }
+        assert_eq!(cell.establish(7).is_some(), !before);
+        if !before {
+            cell.settle_redial();
+        }
+        cell.arm_import_replay_debt([(Afi::Ipv4, Safi::Unicast)]);
+        assert_eq!(cell.commit_import_claim(), None);
+        assert!(!cell.finish_connection(Some(retained()), "test", |_, _| true));
+    }
 }
 
 /// A failed purge must not acknowledge the restore or forget its owner.
@@ -883,7 +938,10 @@ async fn a_drop_after_refresh_admission_binds_the_purge_to_the_commit() {
 
     // The commit point ends what its install created.
     assert!(
-        session.gr_retained_connection.commit_import_claim(),
+        session
+            .gr_retained_connection
+            .commit_import_claim()
+            .is_some(),
         "the commit purges the provisional retention"
     );
     let (reply, reply_rx) = oneshot::channel();
@@ -891,7 +949,7 @@ async fn a_drop_after_refresh_admission_binds_the_purge_to_the_commit() {
         .handle_command(PeerCommand::PurgeImportRetention { reply })
         .await;
     assert!(flow.is_continue());
-    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+    assert!(matches!(reply_rx.await, Ok(Ok(None))));
     let peer = session.rib_peer();
     rib.release().await;
     assert_eq!(
@@ -919,7 +977,10 @@ async fn a_committed_edit_with_an_admitted_refresh_withdraws_on_a_drop() {
         .send_route_refresh(Afi::Ipv4, Safi::Unicast)
         .unwrap();
     assert!(
-        !session.gr_retained_connection.commit_import_claim(),
+        session
+            .gr_retained_connection
+            .commit_import_claim()
+            .is_none(),
         "no retention exists yet to end"
     );
     assert!(replay_owed(&session), "the commit point proves no replay");
@@ -949,7 +1010,7 @@ async fn a_completed_post_install_window_still_retains_on_a_drop() {
     session
         .send_route_refresh(Afi::Ipv4, Safi::Unicast)
         .unwrap();
-    session.gr_retained_connection.commit_import_claim();
+    let _ = session.gr_retained_connection.commit_import_claim();
     receive_marker(&mut session, RouteRefreshSubtype::BoRR).await;
     receive(&mut session, first());
     session.process_read_buffer().await;
@@ -1014,7 +1075,10 @@ async fn a_restore_keeps_an_older_committed_installs_debt() {
     let (mut session, _server, _rib_rx) = established_for_replay_debt(true).await;
     install_change(&mut session, Some(deny_chain())).await;
     assert!(
-        !session.gr_retained_connection.commit_import_claim(),
+        session
+            .gr_retained_connection
+            .commit_import_claim()
+            .is_none(),
         "the first edit's transaction commits with its replay still owed"
     );
     install_change(&mut session, Some(accept_chain())).await;
@@ -1062,7 +1126,10 @@ async fn a_withheld_replay_drop_releases_the_captured_rollback_read() {
     // Edit 1 is acknowledged and committed; its replay is still owed.
     install_change(&mut session, Some(deny_chain())).await;
     assert!(
-        !session.gr_retained_connection.commit_import_claim(),
+        session
+            .gr_retained_connection
+            .commit_import_claim()
+            .is_none(),
         "no retention exists yet to end"
     );
     assert!(

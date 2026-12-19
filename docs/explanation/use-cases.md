@@ -94,6 +94,11 @@ Edge routers (Juniper MX, Arista 7xxx, Cisco ASR)
 Traffic dropped at line rate
 ```
 
+**FastNetMon cut-over:** FastNetMon Community ≥ 1.2.10 has a native rustbgpd
+action; older FastNetMon releases use `rustbgpd-gobgp-bridge`. Either path uses
+the injection API; injected routes remain process-local and must be re-injected
+after a rustbgpd restart unless your controller reconciles them.
+
 **Why rustbgpd over GoBGP/ExaBGP:**
 - Config persistence for neighbor and policy mutations — injected FlowSpec and
   unicast routes are process-local; re-inject them after a restart (for example

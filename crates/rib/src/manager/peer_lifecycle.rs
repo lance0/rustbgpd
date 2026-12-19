@@ -764,6 +764,7 @@ impl RibManager {
     /// removes the routes.
     fn abort_retention(&mut self, peer: PeerId, successor: Option<PeerId>) {
         self.retention_owner.remove(&peer);
+        self.forget_stale_suppliers(peer);
         self.llgr_expired_before_sync.remove(&peer);
         if self.gr_peers.remove(&peer).is_some() {
             self.gr_stale_deadlines.remove(&peer);
@@ -1290,7 +1291,7 @@ impl RibManager {
 
     /// Whether `peer` holds Graceful Restart or LLGR retention, whose gauges
     /// it publishes itself.
-    fn in_graceful_restart(&self, peer: PeerId) -> bool {
+    pub(super) fn in_graceful_restart(&self, peer: PeerId) -> bool {
         self.gr_peers.contains_key(&peer)
             || self.llgr_peers.contains_key(&peer)
             || !self.llgr_stale_deadlines.for_peer(peer).is_empty()
@@ -1485,6 +1486,7 @@ impl RibManager {
     pub(super) fn handle_release_peer(&mut self, peer: PeerId) {
         self.forget_helper_stale_exempt(peer);
         self.retention_owner.remove(&peer);
+        self.forget_stale_suppliers(peer);
         self.llgr_expired_before_sync.remove(&peer);
         self.superseded_session.remove(&peer);
         if !peer.release() {
@@ -2669,14 +2671,17 @@ impl RibManager {
                         retained.push(family);
                     }
                 }
+                let inherit =
+                    supersedes.and_then(|retired| self.record_retiring_supplier(peer, retired));
                 let original_rows = self.with_selection_readiness(|manager| {
                     // PeerUp carries no terminal cause. N alone cannot establish a graceful end.
-                    manager.mark_gr_retention_with_readiness(peer, &retained, false)
+                    manager.mark_gr_retention_with_readiness(peer, &retained, false, inherit)
                 });
                 if let Some(llgr_config) = llgr_config {
                     self.enter_llgr_phase(peer, &llgr_only, &llgr_config, None);
                     self.llgr_peer_config.insert(peer, llgr_config);
                 }
+                self.prune_stale_suppliers(peer);
                 self.note_gr_departure_if_rows_removed(peer, original_rows);
             }
             // Transport recreates the outbound channel whenever a session
@@ -3395,6 +3400,12 @@ impl RibManager {
             self.peer_export_encoders.remove(&peer);
         }
         if let Some(vantage) = orr_vantage {
+            if self.orr_rebuild_owed_updates > 0 {
+                // Pay any pending BGP-LS burst rebuild before binding this peer
+                // so the owed resync reaches only already-bound peers and does
+                // not restage or credit-block this peer's initial dump below.
+                self.rebuild_orr_and_resync();
+            }
             self.peer_orr_vantage.insert(peer, vantage);
             // The vantage may register after the BGP-LS routes arrived
             // (no mutation seam would fire), so seed its SPF here. The

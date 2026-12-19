@@ -285,9 +285,15 @@ release:
 
 ## Manual smoke tests
 
-Run these from a clean build (`cargo build --workspace --release`) before
-tagging. The `--workspace` flag is required to build both `rustbgpd` and
-`rbgp`.
+Run these from a clean build of the shipped per-package set, matching
+`release.yml`, before tagging:
+
+```bash
+cargo build --locked -p rustbgpd -p rustbgpctl -p rs-config-render -p birdwatcher-adapter --release --features rustbgpd/jemalloc
+```
+
+Do not use `--workspace`: the scale harnesses are workspace members and
+feature unification would build the daemon with `rustbgpd-rib/bench-internals`.
 
 ### Slow config storage
 
@@ -348,8 +354,8 @@ the smoke against a copy of the config with an unprivileged
 `listen_port` (>= 1024).
 
 ```bash
-# Build both binaries
-cargo build --workspace --release
+# Build the shipped packages as release.yml does
+cargo build --locked -p rustbgpd -p rustbgpctl -p rs-config-render -p birdwatcher-adapter --release --features rustbgpd/jemalloc
 
 # Start daemon with minimal config
 ./target/release/rustbgpd examples/minimal/config.toml &

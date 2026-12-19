@@ -9,7 +9,7 @@ use rustbgpd_wire::{ExtendedCommunity, LargeCommunity, PathAttribute, Prefix, Vp
 
 use super::{GroupRibOut, PolicyLabel, RtcMembership};
 use crate::attr_set::AttrSet;
-use crate::fast_hash::{AddrMap, FastMap};
+use crate::fast_hash::{AddrMap, FastMap, FastSet};
 use crate::route::{Route, VpnRibRoute, VpnRibRouteKey};
 
 /// One entry of a shared group staging pass: the new staged route (or a
@@ -701,15 +701,15 @@ pub(in crate::manager) struct GroupStageOutput {
     /// the old source of a withdraw delta (withdraw → skip/lane
     /// withdraw), or a consumed lane transition's `emit_target`
     /// (member-scoped emission the shared payload does not carry).
-    pub(super) exceptions: HashSet<PeerId>,
+    pub(super) exceptions: FastSet<PeerId>,
     /// Exception members that cannot be expressed as the shared payload minus
     /// their own-sourced announcements and withdrawals, and therefore still
     /// need the full per-member matrix walk.
-    source_exclusion_unsafe: HashSet<PeerId>,
+    source_exclusion_unsafe: FastSet<PeerId>,
     /// Number of shared announcements sourced by each member. This makes the
     /// all-own-source no-op test O(1): emitting an otherwise empty envelope
     /// changes marker ordering even though transport would encode no UPDATE.
-    shared_source_counts: HashMap<PeerId, usize>,
+    shared_source_counts: FastMap<PeerId, usize>,
     /// RS ASNs for which some delta's prior source carried a control-form
     /// community. Recorded by [`Self::build_shared_emit`]; `None` before
     /// that, or when a delta keeps a per-member prior snapshot.
@@ -1145,6 +1145,8 @@ pub(in crate::manager) struct BatchedTransitionInventory {
     /// Each cohort RS ASN's rewritten rows, built once the inventory
     /// carries a rule.
     pub(in crate::manager) variants: super::RuleVariants,
+    /// A changed ranked alternative is not in the shared winner delta.
+    pub(in crate::manager) fallback_changed: bool,
     /// Keys the destination no longer stages (over-withdraw safe).
     pub(in crate::manager) withdraw: Vec<(Prefix, u32)>,
     /// Member-scoped corrections the shared exclusion cannot express:
@@ -2285,7 +2287,11 @@ impl EvpnGroupDelta {
             (Some(_), None) => Some(EvpnMemberDelta::Withdraw),
             (old, Some(new))
                 if old.is_none_or(|old| {
-                    !crate::manager::helpers::evpn_routes_equal(&old.route, &new.route)
+                    !crate::manager::helpers::evpn_routes_equal_for_target(
+                        &old.route,
+                        &new.route,
+                        group.is_ebgp,
+                    )
                 }) =>
             {
                 Some(EvpnMemberDelta::Announce(&new.route))
@@ -2295,11 +2301,20 @@ impl EvpnGroupDelta {
     }
 
     /// The canonical changed announcement before per-member eligibility.
-    pub(in crate::manager) fn changed_announce(&self) -> Option<&crate::route::EvpnRibRoute> {
+    pub(in crate::manager) fn changed_announce(
+        &self,
+        target_is_ebgp: bool,
+    ) -> Option<&crate::route::EvpnRibRoute> {
         let new = self.new.as_ref()?;
         self.old
             .as_ref()
-            .is_none_or(|old| !crate::manager::helpers::evpn_routes_equal(&old.route, &new.route))
+            .is_none_or(|old| {
+                !crate::manager::helpers::evpn_routes_equal_for_target(
+                    &old.route,
+                    &new.route,
+                    target_is_ebgp,
+                )
+            })
             .then_some(&new.route)
     }
 }

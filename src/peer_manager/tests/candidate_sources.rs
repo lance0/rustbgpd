@@ -1505,6 +1505,207 @@ fn nested_root_swapped_for_a_symlink_after_accept_is_refused() {
     }
 }
 
+/// A no-change SIGHUP keeps the previously resolved confinement identities for
+/// unchanged configured roots rather than following a nested root swapped for a
+/// symlink in between. Legitimate files under the original root stay admitted,
+/// and a reload whose config text actually changes the root adopts the new one.
+#[test]
+fn nested_root_swapped_for_a_symlink_is_not_adopted_by_no_change_sighup() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (etc, policy, lib, outside) = (
+        base.join("etc"),
+        base.join("policy"),
+        base.join("policy/lib"),
+        base.join("outside"),
+    );
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let edge = policy.join("edge.rpol");
+    std::fs::write(&edge, POLICY).unwrap();
+    std::fs::write(lib.join("inside.rpol"), POLICY).unwrap();
+    std::fs::write(outside.join("secret.rpol"), OUTSIDE_POLICY).unwrap();
+
+    let config_path = etc.join("config.toml");
+    let config_doc = |roots: &[&Path]| {
+        let roots: Vec<String> = roots.iter().map(|p| p.display().to_string()).collect();
+        candidate(&[&edge], &format!("rpol_roots = {roots:?}\n"))
+    };
+    std::fs::write(&config_path, config_doc(&[&lib])).unwrap();
+    let accepted =
+        Arc::new(crate::config::AcceptedConfigSnapshot::load(&config_path, None).unwrap());
+
+    // Swap the nested root for a symlink pointing outside, then run a no-change SIGHUP.
+    std::fs::rename(&lib, base.join("policy/lib.old")).unwrap();
+    std::os::unix::fs::symlink(&outside, &lib).unwrap();
+
+    let live_bindings = accepted.config_ref().policy.dataset_bindings.clone();
+    let reloaded = crate::config::AcceptedConfigSnapshot::load_for_reload(
+        &config_path,
+        &accepted,
+        &live_bindings,
+    )
+    .expect("no-change SIGHUP succeeds");
+    let reloaded_limits = reloaded.candidate_source_limits();
+
+    // A candidate below operator_only naming a file under the symlink target
+    // (either through the swapped path or directly) must be refused.
+    for (target, capture) in [
+        (lib.join("secret.rpol"), false),
+        (lib.join("secret.rpol"), true),
+        (outside.join("secret.rpol"), false),
+        (outside.join("secret.rpol"), true),
+    ] {
+        let loaded = Config::load_rpc_candidate(
+            &candidate(&[&target], ""),
+            "candidate",
+            capture,
+            Some(&reloaded_limits),
+        );
+        let error = match loaded {
+            Ok(config) => panic!(
+                "no-change SIGHUP adopted a swapped symlink root for {}: {:?}",
+                target.display(),
+                policy_names(&config)
+            ),
+            Err(error) => error,
+        };
+        assert!(!error.to_string().contains("outside-in"), "{error}");
+    }
+
+    // A legitimate file under the original root is still admitted.
+    for capture in [false, true] {
+        let config = Config::load_rpc_candidate(
+            &candidate(&[&edge], ""),
+            "candidate",
+            capture,
+            Some(&reloaded_limits),
+        )
+        .expect("legitimate file under original root stays admitted");
+        assert_eq!(policy_names(&config), ["edge-in"]);
+    }
+
+    // A reload whose config text really changes the root adopts it.
+    let new_root_link = policy.join("adopted");
+    std::os::unix::fs::symlink(&outside, &new_root_link).unwrap();
+    std::fs::write(&config_path, config_doc(&[&new_root_link])).unwrap();
+    let changed_reload = crate::config::AcceptedConfigSnapshot::load_for_reload(
+        &config_path,
+        &reloaded,
+        &live_bindings,
+    )
+    .expect("reload changing root text succeeds");
+    let changed_limits = changed_reload.candidate_source_limits();
+    for capture in [false, true] {
+        let config = Config::load_rpc_candidate(
+            &candidate(&[&outside.join("secret.rpol")], ""),
+            "candidate",
+            capture,
+            Some(&changed_limits),
+        )
+        .expect("reload with new root text adopts the new root");
+        assert_eq!(policy_names(&config), ["outside-in"]);
+    }
+}
+
+/// Relative dataset paths resolve against the config file's directory, and
+/// neither an intermediate API commit nor a no-change SIGHUP adopts a swapped
+/// nested dataset directory symlink or a file root replaced by a symlink.
+#[test]
+fn dataset_and_file_roots_keep_accepted_identities_across_commit_and_sighup() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (etc, policy, datasets, outside) = (
+        base.join("etc"),
+        base.join("policy"),
+        base.join("policy/datasets"),
+        base.join("outside"),
+    );
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::create_dir_all(&datasets).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let edge = policy.join("edge.rpol");
+    std::fs::write(
+        &edge,
+        "dataset asn-set peers\npolicy edge-in { term t { if route.origin-as in peers { accept } } }\n",
+    )
+    .unwrap();
+    let file_root = policy.join("single.rpol");
+    std::fs::write(&file_root, POLICY).unwrap();
+    std::fs::write(datasets.join("peers.txt"), "65001\n").unwrap();
+    std::fs::write(outside.join("peers.txt"), "65001\n").unwrap();
+    std::fs::write(outside.join("secret.rpol"), OUTSIDE_POLICY).unwrap();
+
+    let config_path = etc.join("config.toml");
+    // Relative dataset path resolves against `etc/` (the config file's directory),
+    // not the process working directory.
+    let doc = format!(
+        "{}\n[policy.datasets.peers]\npath = \"../policy/datasets/peers.txt\"\n",
+        candidate(
+            &[&edge],
+            &format!("rpol_roots = [{:?}]\n", file_root.display().to_string()),
+        )
+    );
+    std::fs::write(&config_path, &doc).unwrap();
+    let accepted =
+        Arc::new(crate::config::AcceptedConfigSnapshot::load(&config_path, None).unwrap());
+    assert_eq!(
+        accepted.config_ref().policy.datasets["peers"].path,
+        etc.join("../policy/datasets/peers.txt")
+            .display()
+            .to_string(),
+        "relative dataset paths must resolve against the config file's directory"
+    );
+
+    // An API commit carries the configured root map forward.
+    let committed = accepted.derive_config(accepted.config()).unwrap();
+
+    // Swap the nested dataset directory and the file root for symlinks to
+    // `outside`, then run a no-change SIGHUP.
+    std::fs::rename(&datasets, base.join("policy/datasets.old")).unwrap();
+    std::os::unix::fs::symlink(&outside, &datasets).unwrap();
+    std::fs::remove_file(&file_root).unwrap();
+    std::os::unix::fs::symlink(&outside, &file_root).unwrap();
+
+    let live_bindings = committed.config_ref().policy.dataset_bindings.clone();
+    let reloaded = crate::config::AcceptedConfigSnapshot::load_for_reload(
+        &config_path,
+        &committed,
+        &live_bindings,
+    )
+    .expect("no-change SIGHUP succeeds");
+    let limits = reloaded.candidate_source_limits();
+
+    for target in [
+        datasets.join("secret.rpol"),
+        file_root.join("secret.rpol"),
+        outside.join("secret.rpol"),
+    ] {
+        let loaded = Config::load_rpc_candidate(
+            &candidate(&[&target], ""),
+            "candidate",
+            false,
+            Some(&limits),
+        );
+        assert!(
+            loaded.is_err(),
+            "swapped dataset or file root must not admit {}",
+            target.display()
+        );
+    }
+    let legit_file = policy.join("legit.rpol");
+    std::fs::write(&legit_file, POLICY).unwrap();
+    let legit = Config::load_rpc_candidate(
+        &candidate(&[&legit_file], ""),
+        "candidate",
+        false,
+        Some(&limits),
+    )
+    .expect("legitimate file under original policy root stays admitted");
+    assert_eq!(policy_names(&legit), ["edge-in"]);
+}
+
 /// A configured root that is a regular file admits that file alone: it
 /// loads, but its imports do not resolve from the directory around it.
 #[test]

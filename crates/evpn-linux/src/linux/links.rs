@@ -233,6 +233,8 @@ pub(crate) struct LinkCache {
     /// stands in. It can prove that a VLAN is there, not that it is
     /// missing.
     pub older_vlan_rows: HashSet<u32>,
+    /// `true` when the final link dump still carried `NLM_F_DUMP_INTR`.
+    pub link_dump_interrupted: bool,
 }
 
 /// Kernel target for programming one remote-MAC FDB row.
@@ -1057,7 +1059,7 @@ pub(super) async fn dump_pass_links(
     let mut reads = 1;
     loop {
         let (mut rows, mut interrupted) = (Vec::new(), false);
-        let refused = request
+        let refused = match request
             .dump_links(
                 "bridge VLAN",
                 bridge_vlan_query(),
@@ -1066,7 +1068,11 @@ pub(super) async fn dump_pass_links(
                 &mut rows,
             )
             .await
-            .err();
+        {
+            Ok(()) => None,
+            Err(err @ DataplaneError::Unconfirmed(_)) => return Err(err),
+            Err(err) => Some(err),
+        };
         let mut vlans = BridgeVlanInventory::default();
         let mut listed = HashSet::new();
         if refused.is_none() {
@@ -1093,7 +1099,7 @@ pub(super) async fn dump_pass_links(
                 &mut links,
             )
             .await
-            .map_err(|error| DataplaneError::Other(error.to_string()))?;
+            .map_err(preserve_unconfirmed)?;
         let last = reads == LINK_READS;
         let known: HashSet<u32> = older_links.iter().map(|link| link.header.index).collect();
         let newest: HashSet<u32> = links.iter().map(|link| link.header.index).collect();
@@ -1137,6 +1143,7 @@ pub(super) async fn dump_pass_links(
             let older_vlan_rows = older.collect();
             return Ok(LinkCache {
                 older_vlan_rows,
+                link_dump_interrupted: interrupted,
                 ..finish_link_dump(state, vlan_gap)
             });
         }
@@ -1218,8 +1225,16 @@ pub(super) async fn bridge_reap_inventory(
             },
         )
         .await
-        .map_err(|err| DataplaneError::Other(err.to_string()))?;
+        .map_err(preserve_unconfirmed)?;
     Ok(finish_link_dump(state, None))
+}
+
+fn preserve_unconfirmed(err: DataplaneError) -> DataplaneError {
+    if matches!(err, DataplaneError::Unconfirmed(_)) {
+        err
+    } else {
+        DataplaneError::Other(err.to_string())
+    }
 }
 
 fn finish_link_dump(state: LinkDumpState, vlan_inventory_error: Option<String>) -> LinkCache {
@@ -1274,6 +1289,7 @@ fn finish_link_dump(state: LinkDumpState, vlan_inventory_error: Option<String>) 
         master_slaves_by_name: master_slaves_by_name.into(),
         vlan_inventory_error,
         older_vlan_rows: HashSet::new(),
+        link_dump_interrupted: false,
     };
     cache.rebuild_local_mac_vlan_attribution();
     cache
@@ -1310,6 +1326,7 @@ fn record_link_message(
             is_vxlan: matches!(&kind, Some(InfoKind::Vxlan)),
             name: name.clone(),
             brport_state: extract_bridge_port_state(msg),
+            brport_flood_flags: extract_bridge_port_flood_flags(msg),
             vlans: bridge_vlans.clone(),
             vlan_tunnels: vlan_tunnels.clone(),
         });
@@ -1541,6 +1558,7 @@ struct EnslavedLink {
     is_vxlan: bool,
     name: Option<String>,
     brport_state: Option<u8>,
+    brport_flood_flags: crate::bum_filter::ObservedBumPortFlags,
     vlans: Vec<KernelBridgeVlanInfo>,
     vlan_tunnels: Vec<KernelBridgeVlanTunnelInfo>,
 }
@@ -1585,6 +1603,7 @@ fn index_bridge_ports(
                 crate::snapshot::KernelBridgePortInfo {
                     ifindex: port.ifindex,
                     state: port.brport_state,
+                    flood_flags: port.brport_flood_flags,
                 },
             );
         }
@@ -1704,6 +1723,38 @@ fn extract_bridge_port_state(msg: &LinkMessage) -> Option<u8> {
         }
     }
     None
+}
+
+/// Extract the observed `IFLA_BRPORT_{UNICAST,MCAST,BCAST}_FLOOD` triplet
+/// from the link's `IFLA_INFO_PORT_DATA` slave info. Any flag the kernel did
+/// not report stays `None`.
+pub(super) fn extract_bridge_port_flood_flags(
+    msg: &LinkMessage,
+) -> crate::bum_filter::ObservedBumPortFlags {
+    let mut flags = crate::bum_filter::ObservedBumPortFlags::default();
+    for attr in &msg.attributes {
+        if let LinkAttribute::LinkInfo(infos) = attr {
+            for info in infos {
+                if let LinkInfo::PortData(InfoPortData::BridgePort(ports)) = info {
+                    for port in ports {
+                        match port {
+                            InfoBridgePort::UnicastFlood(value) => {
+                                flags.unicast_flood = Some(*value);
+                            }
+                            InfoBridgePort::MulticastFlood(value) => {
+                                flags.multicast_flood = Some(*value);
+                            }
+                            InfoBridgePort::BroadcastFlood(value) => {
+                                flags.broadcast_flood = Some(*value);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
+    }
+    flags
 }
 
 fn extract_bridge_vlan_inventory(
@@ -2081,6 +2132,49 @@ mod tests {
     }
 
     #[test]
+    fn extract_bridge_port_flood_flags_reads_full_and_partial_triplets() {
+        use netlink_packet_route::link::InfoPortKind;
+
+        let mut full = LinkMessage::default();
+        full.attributes.push(LinkAttribute::LinkInfo(vec![
+            LinkInfo::PortKind(InfoPortKind::Bridge),
+            LinkInfo::PortData(InfoPortData::BridgePort(vec![
+                InfoBridgePort::UnicastFlood(false),
+                InfoBridgePort::MulticastFlood(false),
+                InfoBridgePort::BroadcastFlood(false),
+            ])),
+        ]));
+        assert_eq!(
+            extract_bridge_port_flood_flags(&full),
+            crate::bum_filter::ObservedBumPortFlags::from_flags(
+                crate::bum_filter::BumPortFlags::suppress_all()
+            )
+        );
+
+        let mut partial = LinkMessage::default();
+        partial.attributes.push(LinkAttribute::LinkInfo(vec![
+            LinkInfo::PortKind(InfoPortKind::Bridge),
+            LinkInfo::PortData(InfoPortData::BridgePort(vec![
+                InfoBridgePort::UnicastFlood(true),
+                InfoBridgePort::MulticastFlood(false),
+            ])),
+        ]));
+        assert_eq!(
+            extract_bridge_port_flood_flags(&partial),
+            crate::bum_filter::ObservedBumPortFlags {
+                unicast_flood: Some(true),
+                multicast_flood: Some(false),
+                broadcast_flood: None,
+            }
+        );
+
+        assert_eq!(
+            extract_bridge_port_flood_flags(&LinkMessage::default()),
+            crate::bum_filter::ObservedBumPortFlags::default()
+        );
+    }
+
+    #[test]
     fn extract_bridge_vlan_inventory_reads_vlan_and_tunnel_rows() {
         let mut msg = LinkMessage::default();
         msg.attributes.push(LinkAttribute::AfSpecBridge(vec![
@@ -2412,6 +2506,7 @@ mod tests {
                     is_vxlan: true,
                     name: Some("vxlan100".to_string()),
                     brport_state: None,
+                    brport_flood_flags: crate::bum_filter::ObservedBumPortFlags::default(),
                     vlans: vec![KernelBridgeVlanInfo {
                         vid: 100,
                         flags: KernelBridgeVlanFlags {
@@ -2431,6 +2526,7 @@ mod tests {
                     is_vxlan: false,
                     name: Some("swp1".to_string()),
                     brport_state: Some(3),
+                    brport_flood_flags: crate::bum_filter::ObservedBumPortFlags::default(),
                     vlans: vec![KernelBridgeVlanInfo {
                         vid: 100,
                         flags: KernelBridgeVlanFlags {
@@ -3657,8 +3753,49 @@ mod pass_inventory_tests {
         let result = tokio::time::timeout(DUMP_TIMEOUT * 4, dump_pass_links(&mut request))
             .await
             .expect("the link reads waited without a limit");
-        assert!(result.is_err());
+        let err = result.expect_err("silent dump must fail");
+        assert!(
+            matches!(err, DataplaneError::Unconfirmed(_)),
+            "timed-out dump_pass_links must preserve Unconfirmed: {err:?}"
+        );
+        assert!(err.stops_fdb_pass());
         assert!(started.elapsed() <= DUMP_TIMEOUT + Duration::from_secs(1));
+        assert!(request.is_retired());
+
+        // Silence on the second (link) dump after a clean bridge VLAN dump
+        // also preserves Unconfirmed.
+        let mut request =
+            FdbRequest::from_handle(scripted_socket::handle(|msg| match &msg.payload {
+                NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(query))
+                    if query.header.interface_family == AddressFamily::Bridge =>
+                {
+                    scripted_socket::dump((Vec::new(), false))
+                }
+                _ => Vec::new(),
+            }));
+        let err = tokio::time::timeout(DUMP_TIMEOUT * 4, dump_pass_links(&mut request))
+            .await
+            .expect("link dump waited without a limit")
+            .expect_err("silent link dump must fail");
+        assert!(
+            matches!(err, DataplaneError::Unconfirmed(_)),
+            "timed-out link dump must preserve Unconfirmed: {err:?}"
+        );
+        assert!(err.stops_fdb_pass());
+        assert!(request.is_retired());
+
+        // bridge_reap_inventory preserves Unconfirmed too.
+        let mut request = FdbRequest::from_handle(scripted_socket::handle(|_| vec![]));
+        let err = tokio::time::timeout(DUMP_TIMEOUT * 4, bridge_reap_inventory(&mut request))
+            .await
+            .expect("bridge_reap_inventory waited without a limit")
+            .expect_err("silent bridge_reap_inventory must fail");
+        assert!(
+            matches!(err, DataplaneError::Unconfirmed(_)),
+            "timed-out bridge_reap_inventory must preserve Unconfirmed: {err:?}"
+        );
+        assert!(err.stops_fdb_pass());
+        assert!(request.is_retired());
     }
 }
 

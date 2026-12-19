@@ -322,11 +322,15 @@ pub enum PrefixLimitFamily {
     Ipv6Flowspec,
     /// RT-Constrain (AFI 1, SAFI 132).
     Rtc,
+    /// BGP-LS (AFI 16388, SAFI 71).
+    LinkState,
+    /// BGP-LS VPN (AFI 16388, SAFI 72).
+    LinkStateVpn,
 }
 
 impl PrefixLimitFamily {
     /// Every family, in enforcement and index order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::L3vpnIpv4,
         Self::L3vpnIpv6,
         Self::Ipv4LabeledUnicast,
@@ -335,6 +339,8 @@ impl PrefixLimitFamily {
         Self::Ipv4Flowspec,
         Self::Ipv6Flowspec,
         Self::Rtc,
+        Self::LinkState,
+        Self::LinkStateVpn,
     ];
 
     /// Wire AFI/SAFI, carried in the RFC 4486 Cease/1 data.
@@ -349,6 +355,8 @@ impl PrefixLimitFamily {
             Self::Ipv4Flowspec => (Afi::Ipv4, Safi::FlowSpec),
             Self::Ipv6Flowspec => (Afi::Ipv6, Safi::FlowSpec),
             Self::Rtc => (Afi::Ipv4, Safi::RtConstrain),
+            Self::LinkState => (Afi::BgpLs, Safi::BgpLs),
+            Self::LinkStateVpn => (Afi::BgpLs, Safi::BgpLsVpn),
         }
     }
 
@@ -365,6 +373,8 @@ impl PrefixLimitFamily {
             Self::Ipv4Flowspec => "ipv4_flowspec",
             Self::Ipv6Flowspec => "ipv6_flowspec",
             Self::Rtc => "rtc",
+            Self::LinkState => "linkstate",
+            Self::LinkStateVpn => "linkstate_vpn",
         }
     }
 }
@@ -955,6 +965,11 @@ pub struct TransportConfig {
     /// config with default `!route_server_client` (plain eBGP/iBGP
     /// peers honor RFC 1997; route-server clients are transparent).
     pub interpret_rfc1997: bool,
+    /// Accept RFC 8097 origin-validation-state extended communities
+    /// (`0x43/0x00`) from an external BGP peer. Default: `false`; ordinary
+    /// eBGP sessions drop every such value before import policy.
+    /// Route-server clients always preserve them (RFC 7947 §2.2.4).
+    pub accept_origin_validation_state: bool,
     /// RFC 7947 §2.3.2 route-server control communities: when `true`,
     /// the RIB interprets member-set control communities
     /// (`0:PEER`/`RS:PEER`/`0:RS` and the RFC 8195 large forms
@@ -1162,6 +1177,7 @@ impl TransportConfig {
             per_client_best: false,
             next_hop_ownership_strict_peer: false,
             interpret_rfc1997: true,
+            accept_origin_validation_state: false,
             rs_control_communities: false,
             remove_private_as: RemovePrivateAs::Disabled,
             discard_path_attributes: std::sync::Arc::from([]),

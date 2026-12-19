@@ -75,6 +75,61 @@ impl BumPortFlags {
     }
 }
 
+/// Per-port bridge flood flags observed from a kernel `RTM_GETLINK` dump.
+///
+/// Each field is `None` when the kernel did not report that attribute (for
+/// example `IFLA_BRPORT_BCAST_FLOOD` on kernels older than 4.12, or a driver
+/// or synthetic snapshot without bridge-port slave data).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ObservedBumPortFlags {
+    /// Observed `IFLA_BRPORT_UNICAST_FLOOD`.
+    pub unicast_flood: Option<bool>,
+    /// Observed `IFLA_BRPORT_MCAST_FLOOD`.
+    pub multicast_flood: Option<bool>,
+    /// Observed `IFLA_BRPORT_BCAST_FLOOD`.
+    pub broadcast_flood: Option<bool>,
+}
+
+impl ObservedBumPortFlags {
+    /// All three flood flags explicitly observed at `flags`.
+    #[must_use]
+    pub const fn from_flags(flags: BumPortFlags) -> Self {
+        Self {
+            unicast_flood: Some(flags.unicast_flood),
+            multicast_flood: Some(flags.multicast_flood),
+            broadcast_flood: Some(flags.broadcast_flood),
+        }
+    }
+
+    /// `true` when the kernel reported all three flood attributes.
+    #[must_use]
+    pub const fn is_complete(self) -> bool {
+        self.unicast_flood.is_some()
+            && self.multicast_flood.is_some()
+            && self.broadcast_flood.is_some()
+    }
+
+    /// `true` when all three flood attributes were reported and equal `desired`.
+    #[must_use]
+    pub const fn matches(self, desired: BumPortFlags) -> bool {
+        matches!(
+            (self.unicast_flood, self.multicast_flood, self.broadcast_flood),
+            (Some(u), Some(m), Some(b))
+                if u == desired.unicast_flood
+                    && m == desired.multicast_flood
+                    && b == desired.broadcast_flood
+        )
+    }
+
+    /// `true` when any reported flood attribute differs from `desired`.
+    #[must_use]
+    pub const fn contradicts(self, desired: BumPortFlags) -> bool {
+        matches!(self.unicast_flood, Some(u) if u != desired.unicast_flood)
+            || matches!(self.multicast_flood, Some(m) if m != desired.multicast_flood)
+            || matches!(self.broadcast_flood, Some(b) if b != desired.broadcast_flood)
+    }
+}
+
 /// One row of the kernel-primitive plan: a CE-facing bridge port
 /// ifindex plus the desired flag triplet to apply to it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

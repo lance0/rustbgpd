@@ -84,8 +84,14 @@ mod scripted_socket;
 mod vlan_tunnel;
 
 pub use links::{read_addresses, read_links};
+#[cfg(test)]
+pub(crate) use managed_netdev::settle_svd_tunnel_add;
 #[cfg(debug_assertions)]
 pub use request::FdbRequestCounts;
+#[cfg(test)]
+pub(crate) use request::LOOKUP_TIMEOUT;
+#[cfg(test)]
+pub(crate) use vlan_tunnel::run_port_vlan_dump;
 
 type ObservationDropHook = Arc<dyn Fn(&'static str) + Send + Sync + 'static>;
 
@@ -582,6 +588,7 @@ impl Dataplane for LinuxDataplane {
         // The typed subsets alone omit collisions and unmodelled CE ports.
         snap.link_names = Arc::clone(&cache.all_link_names);
         snap.master_slaves = Arc::clone(&cache.master_slaves_by_name);
+        snap.link_dump_incomplete = cache.link_dump_interrupted;
         snap.vxlans = cache
             .vxlan_links
             .iter()
@@ -625,7 +632,7 @@ impl Dataplane for LinuxDataplane {
             );
         }
         for (name, port) in &cache.bridge_ports_by_name {
-            snap.insert_bridge_port(name, port.ifindex, port.state);
+            snap.insert_bridge_port_with_flags(name, port.ifindex, port.state, port.flood_flags);
         }
         Ok(snap)
     }
@@ -788,10 +795,10 @@ impl Dataplane for LinuxDataplane {
         }
         match op {
             DataplaneOp::SetBumPortFlags { ifindex, flags } => {
-                bum_filter::apply_bum_port_flags(&self.handle, *ifindex, *flags).await
+                bum_filter::apply_bum_port_flags(&mut self.fdb_request, *ifindex, *flags).await
             }
             DataplaneOp::SetAcPortState { ifindex, blocked } => {
-                ac_gate::apply_ac_port_state(&self.handle, *ifindex, *blocked).await
+                ac_gate::apply_ac_port_state(&mut self.fdb_request, *ifindex, *blocked).await
             }
             DataplaneOp::AddPeerSyncFdb { .. } | DataplaneOp::RemovePeerSyncFdb { .. } => {
                 let cache = link_cache_snapshot(&self.link_cache).await;
@@ -1762,5 +1769,755 @@ mod tests {
         assert!(
             matches!(err, DataplaneError::InvalidArgument(message) if message.contains("nexthop encode"))
         );
+    }
+}
+
+#[cfg(test)]
+mod port_write_deadline_tests {
+    use std::sync::{Arc, Mutex as StdMutex};
+    use std::time::Duration;
+
+    use netlink_packet_core::{ErrorMessage, NetlinkPayload, Nla};
+    use netlink_packet_route::RouteNetlinkMessage;
+    use netlink_packet_route::link::{
+        InfoBridgePort, InfoData, InfoKind, InfoPortData, InfoPortKind, InfoVxlan, LinkAttribute,
+        LinkFlags, LinkInfo, LinkMessage, LinkProtoInfoBridge, State,
+    };
+    use rustbgpd_evpn::ip_vrf::IpVrfId;
+    use rustbgpd_evpn::{
+        AcGateState, BumEnforcementTable, DataplaneIntent, DfRole, EthernetSegmentIdentifier,
+        EvpnInstanceId, EvpnInstanceTable, EvpnIpPrefixValue, MacAddress,
+    };
+
+    use super::{ac_gate, bum_filter, links, probe, request, scripted_socket};
+    use crate::ac_gate::{BR_STATE_DISABLED, BR_STATE_FORWARDING};
+    use crate::bum_filter::{BumPortFlags, ObservedBumPortFlags};
+    use crate::dataplane::{
+        Dataplane, DataplaneOp, FdbApplyOutcome, FdbNexthopReferences, KernelEvent, KernelNexthop,
+        L3VxlanFdbLookup, NexthopOps, ReapOutcome, RoutePresence, SelfTarget,
+    };
+    use crate::error::{DataplaneError, ProbeError};
+    use crate::in_memory::InMemoryDataplane;
+    use crate::l3_adoption::{L3AdoptionDump, L3RowKey};
+    use crate::reconcile::{ReconcileActor, ReconcileActorConfig};
+    use crate::snapshot::{InstanceProbes, KernelFdbEntry, KernelLinkInfo, KernelSnapshot};
+
+    const BRIDGE_IFINDEX: u32 = 5;
+    const VXLAN_IFINDEX: u32 = 6;
+    const PORT_IFINDEX: u32 = 10;
+    const BRIDGE_NAME: &str = "br100";
+    const VXLAN_NAME: &str = "vxlan100";
+    const PORT_NAME: &str = "eth2";
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum WriteReplyMode {
+        Ack,
+        NoReply { apply_in_kernel: bool },
+        CloseConnection { apply_in_kernel: bool },
+    }
+
+    struct MockPortKernel {
+        flood_flags: ObservedBumPortFlags,
+        port_state: Option<u8>,
+        next_write_mode: WriteReplyMode,
+        bum_writes: Vec<(u32, BumPortFlags)>,
+        ac_writes: Vec<(u32, bool)>,
+        link_dumps: usize,
+        link_dump_interrupted: bool,
+    }
+
+    impl MockPortKernel {
+        fn new() -> Self {
+            Self {
+                flood_flags: ObservedBumPortFlags::from_flags(BumPortFlags::allow_all()),
+                port_state: Some(BR_STATE_FORWARDING),
+                next_write_mode: WriteReplyMode::Ack,
+                bum_writes: Vec::new(),
+                ac_writes: Vec::new(),
+                link_dumps: 0,
+                link_dump_interrupted: false,
+            }
+        }
+
+        fn link_rows(&self) -> Vec<RouteNetlinkMessage> {
+            let mut br = LinkMessage::default();
+            br.header.index = BRIDGE_IFINDEX;
+            br.header.flags = LinkFlags::Up;
+            br.attributes = vec![
+                LinkAttribute::IfName(BRIDGE_NAME.to_string()),
+                LinkAttribute::LinkInfo(vec![LinkInfo::Kind(InfoKind::Bridge)]),
+            ];
+
+            let mut vxlan = LinkMessage::default();
+            vxlan.header.index = VXLAN_IFINDEX;
+            vxlan.header.flags = LinkFlags::Up;
+            vxlan.attributes = vec![
+                LinkAttribute::IfName(VXLAN_NAME.to_string()),
+                LinkAttribute::Controller(BRIDGE_IFINDEX),
+                LinkAttribute::LinkInfo(vec![
+                    LinkInfo::Kind(InfoKind::Vxlan),
+                    LinkInfo::Data(InfoData::Vxlan(vec![
+                        InfoVxlan::Id(100),
+                        InfoVxlan::Local("10.0.0.1".parse().unwrap()),
+                        InfoVxlan::Learning(false),
+                    ])),
+                ]),
+            ];
+
+            let mut brport_attrs = Vec::new();
+            if let Some(u) = self.flood_flags.unicast_flood {
+                brport_attrs.push(InfoBridgePort::UnicastFlood(u));
+            }
+            if let Some(m) = self.flood_flags.multicast_flood {
+                brport_attrs.push(InfoBridgePort::MulticastFlood(m));
+            }
+            if let Some(b) = self.flood_flags.broadcast_flood {
+                brport_attrs.push(InfoBridgePort::BroadcastFlood(b));
+            }
+            if let Some(state) = self.port_state {
+                brport_attrs.push(InfoBridgePort::State(state.into()));
+            }
+            let mut ce = LinkMessage::default();
+            ce.header.index = PORT_IFINDEX;
+            ce.header.flags = LinkFlags::Up;
+            ce.attributes = vec![
+                LinkAttribute::IfName(PORT_NAME.to_string()),
+                LinkAttribute::Controller(BRIDGE_IFINDEX),
+                LinkAttribute::OperState(State::Up),
+                LinkAttribute::LinkInfo(vec![
+                    LinkInfo::PortKind(InfoPortKind::Bridge),
+                    LinkInfo::PortData(InfoPortData::BridgePort(brport_attrs)),
+                ]),
+            ];
+
+            vec![
+                RouteNetlinkMessage::NewLink(br),
+                RouteNetlinkMessage::NewLink(vxlan),
+                RouteNetlinkMessage::NewLink(ce),
+            ]
+        }
+
+        fn record_and_maybe_apply(&mut self, msg: &scripted_socket::Message, apply: bool) {
+            let NetlinkPayload::InnerMessage(inner) = &msg.payload else {
+                panic!("unexpected payload: {msg:?}");
+            };
+            match inner {
+                RouteNetlinkMessage::NewLink(link) => {
+                    let observed = links::extract_bridge_port_flood_flags(link);
+                    let flags = BumPortFlags {
+                        unicast_flood: observed.unicast_flood.expect("unicast_flood attr"),
+                        multicast_flood: observed.multicast_flood.expect("multicast_flood attr"),
+                        broadcast_flood: observed.broadcast_flood.expect("broadcast_flood attr"),
+                    };
+                    self.bum_writes.push((link.header.index, flags));
+                    if apply && link.header.index == PORT_IFINDEX {
+                        self.flood_flags = observed;
+                    }
+                }
+                RouteNetlinkMessage::SetLink(link) => {
+                    let state = link
+                        .attributes
+                        .iter()
+                        .find_map(|attr| match attr {
+                            LinkAttribute::ProtoInfoBridge(attrs) => {
+                                attrs.iter().find_map(|a| match a {
+                                    LinkProtoInfoBridge::Other(nla) if nla.kind() == 1 => {
+                                        let mut buf = vec![0u8; nla.value_len()];
+                                        nla.emit_value(&mut buf);
+                                        buf.first().copied()
+                                    }
+                                    _ => None,
+                                })
+                            }
+                            _ => None,
+                        })
+                        .expect("bridge-port state attr");
+                    let blocked = state == BR_STATE_DISABLED;
+                    self.ac_writes.push((link.header.index, blocked));
+                    if apply && link.header.index == PORT_IFINDEX {
+                        self.port_state = Some(state);
+                    }
+                }
+                other => panic!("unexpected write message: {other:?}"),
+            }
+        }
+    }
+
+    struct ScriptedPortDataplane {
+        kernel: Arc<StdMutex<MockPortKernel>>,
+        fdb_request: request::FdbRequest,
+        fallback: InMemoryDataplane,
+    }
+
+    impl ScriptedPortDataplane {
+        fn new(kernel: Arc<StdMutex<MockPortKernel>>) -> Self {
+            let fdb_request = Self::open_request(&kernel);
+            Self {
+                kernel,
+                fdb_request,
+                fallback: InMemoryDataplane::new(),
+            }
+        }
+
+        fn open_request(kernel: &Arc<StdMutex<MockPortKernel>>) -> request::FdbRequest {
+            let mode = kernel.lock().unwrap().next_write_mode;
+            let k = Arc::clone(kernel);
+            let handle = match mode {
+                WriteReplyMode::CloseConnection { apply_in_kernel } => {
+                    scripted_socket::close_after_send(move |req| {
+                        k.lock()
+                            .unwrap()
+                            .record_and_maybe_apply(req, apply_in_kernel);
+                    })
+                }
+                WriteReplyMode::Ack | WriteReplyMode::NoReply { .. } => {
+                    scripted_socket::handle(move |req| match &req.payload {
+                        NetlinkPayload::InnerMessage(RouteNetlinkMessage::GetLink(_)) => {
+                            let mut guard = k.lock().unwrap();
+                            guard.link_dumps += 1;
+                            let rows = guard.link_rows();
+                            let interrupted = guard.link_dump_interrupted;
+                            scripted_socket::dump((rows, interrupted))
+                        }
+                        NetlinkPayload::InnerMessage(
+                            RouteNetlinkMessage::NewLink(_) | RouteNetlinkMessage::SetLink(_),
+                        ) => {
+                            let mut guard = k.lock().unwrap();
+                            match guard.next_write_mode {
+                                WriteReplyMode::Ack => {
+                                    guard.record_and_maybe_apply(req, true);
+                                    vec![(NetlinkPayload::Error(ErrorMessage::default()), 0)]
+                                }
+                                WriteReplyMode::NoReply { apply_in_kernel } => {
+                                    guard.record_and_maybe_apply(req, apply_in_kernel);
+                                    Vec::new()
+                                }
+                                WriteReplyMode::CloseConnection { .. } => {
+                                    unreachable!("close mode uses close_after_send")
+                                }
+                            }
+                        }
+                        other => panic!("unexpected netlink request: {other:?}"),
+                    })
+                }
+            };
+            request::FdbRequest::from_handle(handle)
+        }
+
+        fn refresh_handle_for_mode(&mut self) {
+            self.fdb_request = Self::open_request(&self.kernel);
+        }
+    }
+
+    impl Dataplane for ScriptedPortDataplane {
+        async fn probe(
+            &mut self,
+            instances: &EvpnInstanceTable,
+        ) -> Result<InstanceProbes, ProbeError> {
+            // Dumps always use the normal request handle (non-closing).
+            let saved = self.kernel.lock().unwrap().next_write_mode;
+            if matches!(saved, WriteReplyMode::CloseConnection { .. }) {
+                self.kernel.lock().unwrap().next_write_mode = WriteReplyMode::Ack;
+                self.refresh_handle_for_mode();
+            }
+            let cache = links::dump_pass_links(&mut self.fdb_request)
+                .await
+                .map_err(ProbeError::LinkInventory)?;
+            self.kernel.lock().unwrap().next_write_mode = saved;
+            Ok(probe::probe_instances(instances, &cache))
+        }
+
+        async fn dump_snapshot(&mut self) -> Result<KernelSnapshot, DataplaneError> {
+            let saved = self.kernel.lock().unwrap().next_write_mode;
+            if matches!(saved, WriteReplyMode::CloseConnection { .. }) {
+                self.kernel.lock().unwrap().next_write_mode = WriteReplyMode::Ack;
+                self.refresh_handle_for_mode();
+            }
+            let cache = links::dump_pass_links(&mut self.fdb_request).await?;
+            self.kernel.lock().unwrap().next_write_mode = saved;
+
+            let mut snap = KernelSnapshot::new();
+            snap.link_names = Arc::clone(&cache.all_link_names);
+            snap.master_slaves = Arc::clone(&cache.master_slaves_by_name);
+            snap.link_dump_incomplete = cache.link_dump_interrupted;
+            for (name, link) in &cache.bridges {
+                let vxlan = if link.vxlan_attach_count == 1 {
+                    link.vxlan.clone()
+                } else {
+                    None
+                };
+                snap.links.insert(
+                    name.clone(),
+                    KernelLinkInfo {
+                        ifindex: link.ifindex,
+                        up: link.up,
+                        bridge_name: name.clone(),
+                        vlan_filtering: link.vlan_filtering,
+                        altnames: link.altnames.clone(),
+                        vxlan,
+                        svd_vxlan_ports: link.svd_vxlan_ports.clone(),
+                        ce_port_ifindexes: link.ce_port_ifindexes.clone(),
+                        vlans: link.vlans.clone(),
+                        vlan_tunnels: link.vlan_tunnels.clone(),
+                        port_vlan_inventory: link.port_vlan_inventory.clone(),
+                    },
+                );
+            }
+            for (name, port) in &cache.bridge_ports_by_name {
+                snap.insert_bridge_port_with_flags(
+                    name,
+                    port.ifindex,
+                    port.state,
+                    port.flood_flags,
+                );
+            }
+            Ok(snap)
+        }
+
+        async fn apply(&mut self, op: &DataplaneOp) -> Result<(), DataplaneError> {
+            if matches!(
+                self.kernel.lock().unwrap().next_write_mode,
+                WriteReplyMode::CloseConnection { .. }
+            ) {
+                self.refresh_handle_for_mode();
+            }
+            let result = match *op {
+                DataplaneOp::SetBumPortFlags { ifindex, flags } => {
+                    bum_filter::apply_bum_port_flags(&mut self.fdb_request, ifindex, flags).await
+                }
+                DataplaneOp::SetAcPortState { ifindex, blocked } => {
+                    ac_gate::apply_ac_port_state(&mut self.fdb_request, ifindex, blocked).await
+                }
+                ref other => panic!("unexpected dataplane op: {other:?}"),
+            };
+            if matches!(result, Err(DataplaneError::Unconfirmed(_))) {
+                assert!(
+                    self.fdb_request.is_retired(),
+                    "Unconfirmed write must retire the FdbRequest socket"
+                );
+                self.kernel.lock().unwrap().next_write_mode = WriteReplyMode::Ack;
+                self.refresh_handle_for_mode();
+            }
+            result
+        }
+
+        async fn lookup_ip_vrf_route(
+            &mut self,
+            vrf_ifindex: u32,
+            l3vxlan_ifindex: u32,
+            table_id: u32,
+            prefix: EvpnIpPrefixValue,
+        ) -> RoutePresence {
+            self.fallback
+                .lookup_ip_vrf_route(vrf_ifindex, l3vxlan_ifindex, table_id, prefix)
+                .await
+        }
+
+        async fn reap_remote_fdb(
+            &mut self,
+            vni: EvpnInstanceId,
+            vlan: Option<u16>,
+            mac: MacAddress,
+            dst: Option<std::net::IpAddr>,
+            current: impl FnOnce() -> bool + Send,
+        ) -> Result<ReapOutcome, DataplaneError> {
+            self.fallback
+                .reap_remote_fdb(vni, vlan, mac, dst, current)
+                .await
+        }
+
+        async fn apply_remote_self(
+            &mut self,
+            vni: EvpnInstanceId,
+            mac: MacAddress,
+            vlan: Option<u16>,
+            expected: Option<SelfTarget>,
+            desired: Option<SelfTarget>,
+        ) -> Result<(), DataplaneError> {
+            self.fallback
+                .apply_remote_self(vni, mac, vlan, expected, desired)
+                .await
+        }
+
+        async fn next_event(&mut self) -> Option<KernelEvent> {
+            self.fallback.next_event().await
+        }
+
+        async fn lookup_remote_fdb(
+            &mut self,
+            vni: EvpnInstanceId,
+            mac: MacAddress,
+            vlan: Option<u16>,
+        ) -> Result<Option<KernelFdbEntry>, DataplaneError> {
+            self.fallback.lookup_remote_fdb(vni, mac, vlan).await
+        }
+
+        async fn add_missing_ip_route(&mut self, op: &DataplaneOp) -> Result<bool, DataplaneError> {
+            self.fallback.add_missing_ip_route(op).await
+        }
+
+        async fn lookup_l3_row(
+            &mut self,
+            vrf_id: IpVrfId,
+            row: L3RowKey,
+            live: &mut L3AdoptionDump,
+        ) -> Result<bool, DataplaneError> {
+            self.fallback.lookup_l3_row(vrf_id, row, live).await
+        }
+
+        async fn lookup_l3_vxlan_fdb(
+            &mut self,
+            vrf_id: IpVrfId,
+            l3vxlan_ifindex: u32,
+            router_mac: MacAddress,
+        ) -> Result<L3VxlanFdbLookup, DataplaneError> {
+            self.fallback
+                .lookup_l3_vxlan_fdb(vrf_id, l3vxlan_ifindex, router_mac)
+                .await
+        }
+    }
+
+    impl NexthopOps for ScriptedPortDataplane {
+        async fn add_nexthop_member(
+            &mut self,
+            id: u32,
+            gateway: std::net::IpAddr,
+        ) -> Result<(), DataplaneError> {
+            self.fallback.add_nexthop_member(id, gateway).await
+        }
+
+        async fn add_nexthop_group(
+            &mut self,
+            id: u32,
+            member_ids: &[u32],
+        ) -> Result<(), DataplaneError> {
+            self.fallback.add_nexthop_group(id, member_ids).await
+        }
+
+        async fn del_nexthop(&mut self, id: u32) -> Result<(), DataplaneError> {
+            self.fallback.del_nexthop(id).await
+        }
+
+        async fn install_fdb_nhg_row(
+            &mut self,
+            vni: EvpnInstanceId,
+            mac: MacAddress,
+            vlan: Option<u16>,
+            nh_id: u32,
+        ) -> Result<(), DataplaneError> {
+            self.fallback
+                .install_fdb_nhg_row(vni, mac, vlan, nh_id)
+                .await
+        }
+
+        async fn remove_fdb_nhg_row(
+            &mut self,
+            vni: EvpnInstanceId,
+            mac: MacAddress,
+            vlan: Option<u16>,
+            nh_id: Option<u32>,
+        ) -> Result<FdbApplyOutcome, DataplaneError> {
+            self.fallback
+                .remove_fdb_nhg_row(vni, mac, vlan, nh_id)
+                .await
+        }
+
+        async fn install_l3_fdb_nhg_row(
+            &mut self,
+            l3vxlan_ifindex: u32,
+            router_mac: MacAddress,
+            nh_id: u32,
+        ) -> Result<(), DataplaneError> {
+            self.fallback
+                .install_l3_fdb_nhg_row(l3vxlan_ifindex, router_mac, nh_id)
+                .await
+        }
+
+        async fn remove_l3_fdb_nhg_row(
+            &mut self,
+            l3vxlan_ifindex: u32,
+            router_mac: MacAddress,
+        ) -> Result<(), DataplaneError> {
+            self.fallback
+                .remove_l3_fdb_nhg_row(l3vxlan_ifindex, router_mac)
+                .await
+        }
+
+        async fn dump_owned_nexthops(&mut self) -> Result<Vec<KernelNexthop>, DataplaneError> {
+            self.fallback.dump_owned_nexthops().await
+        }
+
+        async fn fdb_nexthop_references(&mut self) -> Result<FdbNexthopReferences, DataplaneError> {
+            self.fallback.fdb_nexthop_references().await
+        }
+    }
+
+    fn bum_suppress_intent() -> DataplaneIntent {
+        let mut bum = BumEnforcementTable::new();
+        bum.insert(
+            EthernetSegmentIdentifier::new([1; 10]),
+            EvpnInstanceId::new(100).unwrap(),
+            DfRole::NonDf,
+            BRIDGE_NAME.to_string(),
+        );
+        let mut intent = DataplaneIntent::empty();
+        intent.bum_enforcement = Arc::new(bum);
+        intent
+    }
+
+    fn ac_block_intent() -> DataplaneIntent {
+        let mut bum = BumEnforcementTable::new();
+        bum.set_ac_gate(
+            EthernetSegmentIdentifier::new([1; 10]),
+            PORT_NAME.to_string(),
+            AcGateState::Blocked,
+        );
+        let mut intent = DataplaneIntent::empty();
+        intent.bum_enforcement = Arc::new(bum);
+        intent
+    }
+
+    fn test_actor(
+        kernel: Arc<StdMutex<MockPortKernel>>,
+        intent: DataplaneIntent,
+    ) -> (
+        ReconcileActor<ScriptedPortDataplane>,
+        tokio::sync::watch::Sender<Arc<DataplaneIntent>>,
+    ) {
+        let (intent_tx, intent_rx) = tokio::sync::watch::channel(Arc::new(intent));
+        let (report_tx, _report_rx) = tokio::sync::mpsc::channel(16);
+        let mut config = ReconcileActorConfig::for_tests();
+        config.apply_bum_enforcement = true;
+        let actor = ReconcileActor::new(
+            config,
+            ScriptedPortDataplane::new(kernel),
+            intent_rx,
+            report_tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        (actor, intent_tx)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bum_write_no_reply_applied_settles_on_next_fresh_dump_and_restores_on_drain() {
+        let kernel = Arc::new(StdMutex::new(MockPortKernel::new()));
+        kernel.lock().unwrap().next_write_mode = WriteReplyMode::NoReply {
+            apply_in_kernel: true,
+        };
+        let (mut actor, _intent_tx) = test_actor(Arc::clone(&kernel), bum_suppress_intent());
+
+        // Pass 1: unanswered SetBumPortFlags hits WRITE_TIMEOUT, retires socket,
+        // and records PORT_IFINDEX as unconfirmed (Pass 1's snapshot cannot settle it).
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.bum_unconfirmed_ifindexes(), vec![PORT_IFINDEX]);
+        assert_eq!(kernel.lock().unwrap().bum_writes.len(), 1);
+        assert_eq!(
+            kernel.lock().unwrap().flood_flags,
+            ObservedBumPortFlags::from_flags(BumPortFlags::suppress_all())
+        );
+
+        // Pass 2: fresh complete link dump observes suppressed flags -> settles
+        // without issuing any second write.
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.bum_unconfirmed_ifindexes(), Vec::<u32>::new());
+        assert_eq!(kernel.lock().unwrap().bum_writes.len(), 1);
+
+        // Shutdown drain restores the port back to allow_all cleanly.
+        actor.drain_for_test().await;
+        assert!(actor.last_drain_ports_clean());
+        assert_eq!(
+            kernel.lock().unwrap().flood_flags,
+            ObservedBumPortFlags::from_flags(BumPortFlags::allow_all())
+        );
+        assert_eq!(
+            kernel.lock().unwrap().bum_writes.last().copied(),
+            Some((PORT_IFINDEX, BumPortFlags::allow_all()))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bum_write_no_reply_not_applied_retries_after_backoff() {
+        let kernel = Arc::new(StdMutex::new(MockPortKernel::new()));
+        kernel.lock().unwrap().next_write_mode = WriteReplyMode::NoReply {
+            apply_in_kernel: false,
+        };
+        let (mut actor, _intent_tx) = test_actor(Arc::clone(&kernel), bum_suppress_intent());
+
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.bum_unconfirmed_ifindexes(), vec![PORT_IFINDEX]);
+        assert_eq!(kernel.lock().unwrap().bum_writes.len(), 1);
+        assert_eq!(
+            kernel.lock().unwrap().flood_flags,
+            ObservedBumPortFlags::from_flags(BumPortFlags::allow_all())
+        );
+
+        // Before backoff elapses, fresh dump settles unconfirmed to allow_all
+        // and defers the retry (0 writes).
+        tokio::time::advance(Duration::from_millis(10)).await;
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.bum_unconfirmed_ifindexes(), Vec::<u32>::new());
+        assert_eq!(kernel.lock().unwrap().bum_writes.len(), 1);
+
+        // After backoff elapses, retry runs and converges.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.bum_unconfirmed_ifindexes(), Vec::<u32>::new());
+        assert_eq!(kernel.lock().unwrap().bum_writes.len(), 2);
+        assert_eq!(
+            kernel.lock().unwrap().flood_flags,
+            ObservedBumPortFlags::from_flags(BumPortFlags::suppress_all())
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bum_write_closed_connection_applied_restores_on_immediate_drain() {
+        let kernel = Arc::new(StdMutex::new(MockPortKernel::new()));
+        kernel.lock().unwrap().next_write_mode = WriteReplyMode::CloseConnection {
+            apply_in_kernel: true,
+        };
+        let (mut actor, _intent_tx) = test_actor(Arc::clone(&kernel), bum_suppress_intent());
+
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.bum_unconfirmed_ifindexes(), vec![PORT_IFINDEX]);
+        assert_eq!(
+            kernel.lock().unwrap().flood_flags,
+            ObservedBumPortFlags::from_flags(BumPortFlags::suppress_all())
+        );
+
+        // Immediate shutdown before any follow-up reconcile pass must restore the
+        // unconfirmed port because the kernel applied the suppress write.
+        actor.drain_for_test().await;
+        assert!(actor.last_drain_ports_clean());
+        assert_eq!(actor.bum_unconfirmed_ifindexes(), Vec::<u32>::new());
+        assert_eq!(
+            kernel.lock().unwrap().flood_flags,
+            ObservedBumPortFlags::from_flags(BumPortFlags::allow_all())
+        );
+        assert_eq!(kernel.lock().unwrap().bum_writes.len(), 2);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn bum_write_closed_connection_not_applied_retries_and_settles_on_intent_withdraw() {
+        let kernel = Arc::new(StdMutex::new(MockPortKernel::new()));
+        kernel.lock().unwrap().next_write_mode = WriteReplyMode::CloseConnection {
+            apply_in_kernel: false,
+        };
+        let (mut actor, intent_tx) = test_actor(Arc::clone(&kernel), bum_suppress_intent());
+
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.bum_unconfirmed_ifindexes(), vec![PORT_IFINDEX]);
+        assert_eq!(kernel.lock().unwrap().bum_writes.len(), 1);
+
+        // Withdraw intent: fresh dump observes allow_all, settling with 0 writes.
+        intent_tx.send(Arc::new(DataplaneIntent::empty())).unwrap();
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.bum_unconfirmed_ifindexes(), Vec::<u32>::new());
+        assert_eq!(kernel.lock().unwrap().bum_writes.len(), 1);
+
+        // Drain also emits 0 writes and reports clean.
+        actor.drain_for_test().await;
+        assert!(actor.last_drain_ports_clean());
+        assert_eq!(kernel.lock().unwrap().bum_writes.len(), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ac_gate_write_no_reply_applied_settles_on_next_fresh_dump_and_restores_on_drain() {
+        let kernel = Arc::new(StdMutex::new(MockPortKernel::new()));
+        kernel.lock().unwrap().next_write_mode = WriteReplyMode::NoReply {
+            apply_in_kernel: true,
+        };
+        let (mut actor, _intent_tx) = test_actor(Arc::clone(&kernel), ac_block_intent());
+
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), vec![PORT_IFINDEX]);
+        assert_eq!(kernel.lock().unwrap().ac_writes, vec![(PORT_IFINDEX, true)]);
+        assert_eq!(kernel.lock().unwrap().port_state, Some(BR_STATE_DISABLED));
+
+        // Fresh complete dump observes BR_STATE_DISABLED -> settles with 0 writes.
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), Vec::<u32>::new());
+        assert_eq!(kernel.lock().unwrap().ac_writes.len(), 1);
+
+        // Shutdown drain restores the port back to BR_STATE_FORWARDING cleanly.
+        actor.drain_for_test().await;
+        assert!(actor.last_drain_ports_clean());
+        assert_eq!(kernel.lock().unwrap().port_state, Some(BR_STATE_FORWARDING));
+        assert_eq!(
+            kernel.lock().unwrap().ac_writes.last().copied(),
+            Some((PORT_IFINDEX, false))
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ac_gate_write_no_reply_not_applied_retries_after_backoff() {
+        let kernel = Arc::new(StdMutex::new(MockPortKernel::new()));
+        kernel.lock().unwrap().next_write_mode = WriteReplyMode::NoReply {
+            apply_in_kernel: false,
+        };
+        let (mut actor, _intent_tx) = test_actor(Arc::clone(&kernel), ac_block_intent());
+
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), vec![PORT_IFINDEX]);
+        assert_eq!(kernel.lock().unwrap().ac_writes, vec![(PORT_IFINDEX, true)]);
+        assert_eq!(kernel.lock().unwrap().port_state, Some(BR_STATE_FORWARDING));
+
+        // Before backoff elapses, fresh dump settles unconfirmed and defers retry.
+        tokio::time::advance(Duration::from_millis(10)).await;
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), Vec::<u32>::new());
+        assert_eq!(kernel.lock().unwrap().ac_writes.len(), 1);
+
+        // After backoff elapses, retry succeeds and blocks the port.
+        tokio::time::advance(Duration::from_secs(2)).await;
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), Vec::<u32>::new());
+        assert_eq!(
+            kernel.lock().unwrap().ac_writes,
+            vec![(PORT_IFINDEX, true), (PORT_IFINDEX, true)]
+        );
+        assert_eq!(kernel.lock().unwrap().port_state, Some(BR_STATE_DISABLED));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ac_gate_write_closed_connection_applied_restores_on_immediate_drain() {
+        let kernel = Arc::new(StdMutex::new(MockPortKernel::new()));
+        kernel.lock().unwrap().next_write_mode = WriteReplyMode::CloseConnection {
+            apply_in_kernel: true,
+        };
+        let (mut actor, _intent_tx) = test_actor(Arc::clone(&kernel), ac_block_intent());
+
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), vec![PORT_IFINDEX]);
+        assert_eq!(kernel.lock().unwrap().port_state, Some(BR_STATE_DISABLED));
+
+        // Immediate shutdown before Pass 2 must restore the unconfirmed port.
+        actor.drain_for_test().await;
+        assert!(actor.last_drain_ports_clean());
+        assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), Vec::<u32>::new());
+        assert_eq!(kernel.lock().unwrap().port_state, Some(BR_STATE_FORWARDING));
+        assert_eq!(
+            kernel.lock().unwrap().ac_writes,
+            vec![(PORT_IFINDEX, true), (PORT_IFINDEX, false)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ac_gate_write_closed_connection_not_applied_settles_without_write_on_drain() {
+        let kernel = Arc::new(StdMutex::new(MockPortKernel::new()));
+        kernel.lock().unwrap().next_write_mode = WriteReplyMode::CloseConnection {
+            apply_in_kernel: false,
+        };
+        let (mut actor, _intent_tx) = test_actor(Arc::clone(&kernel), ac_block_intent());
+
+        actor.reconcile_once_for_test().await;
+        assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), vec![PORT_IFINDEX]);
+        assert_eq!(kernel.lock().unwrap().port_state, Some(BR_STATE_FORWARDING));
+
+        // Immediate shutdown sees the port is already BR_STATE_FORWARDING in the
+        // fresh complete dump -> settles with 0 restore writes and reports clean.
+        actor.drain_for_test().await;
+        assert!(actor.last_drain_ports_clean());
+        assert_eq!(actor.ac_gate_unconfirmed_ifindexes(), Vec::<u32>::new());
+        assert_eq!(kernel.lock().unwrap().ac_writes, vec![(PORT_IFINDEX, true)]);
     }
 }

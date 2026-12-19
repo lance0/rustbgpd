@@ -806,7 +806,7 @@ fn checked_arith(op: ArithOp, lhs: u32, rhs: u32) -> Result<u32, EvalErrorKind> 
         )
         inline_test = (
             "        #[cfg(test)]\n"
-            "        VISITED_GUARDS.with(|visited| {\n"
+            "        CORPUS_TRACE.with(|trace| {\n"
         )
         self.assertEqual(source.count(inline_test), 1)
         fake = "            let _unused = EvalErrorKind::Overflow;\n"

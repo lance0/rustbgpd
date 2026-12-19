@@ -1178,6 +1178,8 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
             max_prefixes_ipv4_flowspec: None,
             max_prefixes_ipv6_flowspec: None,
             max_prefixes_rtc: None,
+            max_prefixes_linkstate: None,
+            max_prefixes_linkstate_vpn: None,
             max_prefix_action: None,
             max_prefix_warning_percent: None,
             max_prefixes_out_ipv4_unicast: None,
@@ -1203,6 +1205,7 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
             per_client_best: None,
             next_hop_ownership: None,
             interpret_rfc1997: None,
+            accept_origin_validation_state: None,
             rs_control_communities: None,
             role: None,
             strict_role: None,
@@ -1250,6 +1253,8 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
         max_prefixes_ipv4_flowspec: None,
         max_prefixes_ipv6_flowspec: None,
         max_prefixes_rtc: None,
+        max_prefixes_linkstate: None,
+        max_prefixes_linkstate_vpn: None,
         max_prefix_action: None,
         max_prefix_warning_percent: None,
         max_prefixes_out_ipv4_unicast: None,
@@ -1286,6 +1291,7 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
         per_client_best: None,
         next_hop_ownership: None,
         interpret_rfc1997: None,
+        accept_origin_validation_state: None,
         rs_control_communities: None,
         role: None,
         strict_role: None,
@@ -1332,6 +1338,8 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
         max_prefixes_ipv4_flowspec: None,
         max_prefixes_ipv6_flowspec: None,
         max_prefixes_rtc: None,
+        max_prefixes_linkstate: None,
+        max_prefixes_linkstate_vpn: None,
         max_prefix_action: None,
         max_prefix_warning_percent: None,
         max_prefixes_out_ipv4_unicast: None,
@@ -1358,6 +1366,7 @@ fn tcp_ao_pinning_keeps_new_unprotected_neighbor_peer_group_valid() {
         per_client_best: None,
         next_hop_ownership: None,
         interpret_rfc1997: None,
+        accept_origin_validation_state: None,
         rs_control_communities: None,
         role: None,
         strict_role: None,
@@ -1532,6 +1541,8 @@ fn diff_config_does_not_mark_tcp_ao_neighbor_add_as_reload_applied() {
         max_prefixes_ipv4_flowspec: None,
         max_prefixes_ipv6_flowspec: None,
         max_prefixes_rtc: None,
+        max_prefixes_linkstate: None,
+        max_prefixes_linkstate_vpn: None,
         max_prefix_action: None,
         max_prefix_warning_percent: None,
         max_prefixes_out_ipv4_unicast: None,
@@ -1568,6 +1579,7 @@ fn diff_config_does_not_mark_tcp_ao_neighbor_add_as_reload_applied() {
         per_client_best: None,
         next_hop_ownership: None,
         interpret_rfc1997: None,
+        accept_origin_validation_state: None,
         rs_control_communities: None,
         role: None,
         strict_role: None,
@@ -1670,6 +1682,7 @@ fn config_field_impact_surfaces_reload_matrix_classes() {
         class("send_non_transitive_extended_communities"),
         Some(SessionReset)
     );
+    assert_eq!(class("accept_origin_validation_state"), Some(SessionReset));
     // Hot-applied: a description edit never touches the session.
     assert_eq!(class("description"), Some(HotApplied));
     assert_eq!(class("gr_peer_restart_time_max"), Some(HotApplied));
@@ -1717,6 +1730,13 @@ fn config_field_impact_surfaces_reload_matrix_classes() {
         group_changes[0].field,
         "send_non_transitive_extended_communities"
     );
+    assert_eq!(group_changes[0].impact, Some(SessionReset));
+
+    let mut new_group = old_group.clone();
+    new_group.accept_origin_validation_state = Some(true);
+    let group_changes = super::describe_peer_group_changes(&old_group, &new_group);
+    assert_eq!(group_changes.len(), 1);
+    assert_eq!(group_changes[0].field, "accept_origin_validation_state");
     assert_eq!(group_changes[0].impact, Some(SessionReset));
 }
 

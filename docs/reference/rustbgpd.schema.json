@@ -2073,6 +2073,13 @@
     "Neighbor": {
       "type": "object",
       "properties": {
+        "accept_origin_validation_state": {
+          "description": "Accept RFC 8097 origin-validation-state extended communities\n(`0x43/0x00`) from an external BGP peer. Default: `false`; on\nordinary eBGP sessions every `OV_VALID`, `OV_NOT_FOUND` and\n`OV_INVALID` extended community is removed before import policy.\nRoute-server clients always preserve them (RFC 7947 §2.2.4).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "add_path": {
           "description": "Add-Path (RFC 7911) configuration for this neighbor.",
           "anyOf": [
@@ -2411,6 +2418,24 @@
           "format": "uint32",
           "minimum": 0
         },
+        "max_prefixes_linkstate": {
+          "description": "Maximum unique accepted BGP-LS objects (AFI 16388, SAFI 71)\nbefore `max_prefix_action` applies. Independent of BGP-LS\nVPN. Unset = unlimited.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_prefixes_linkstate_vpn": {
+          "description": "Maximum unique accepted BGP-LS VPN objects (AFI 16388,\nSAFI 72) before `max_prefix_action` applies. The route\ndistinguisher is part of the key. Unset = unlimited.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "max_prefixes_out_ipv4_unicast": {
           "description": "Maximum distinct IPv4-unicast prefixes advertised TO this peer\n(ADR-0113). Excess prefixes are withheld without resetting the\nsession. During recovery without a record of sent routes, a\nblocked replacement withdraws the old route. Unset = unlimited.",
           "type": [
@@ -2742,6 +2767,13 @@
     "PeerGroupConfig": {
       "type": "object",
       "properties": {
+        "accept_origin_validation_state": {
+          "description": "RFC 8097 origin-validation-state acceptance inherited by neighbors\nin this group. See the neighbor-level\n`accept_origin_validation_state`.",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "add_path": {
           "description": "Add-Path (RFC 7911) configuration inherited by neighbors in this\ngroup.",
           "anyOf": [
@@ -3055,6 +3087,24 @@
         },
         "max_prefixes_l3vpn_ipv6_unicast": {
           "description": "Per-family limit inherited by neighbors in this group. See\nthe neighbor-level `max_prefixes_l3vpn_ipv6_unicast`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_prefixes_linkstate": {
+          "description": "Per-family limit inherited by neighbors in this group. See\nthe neighbor-level `max_prefixes_linkstate`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_prefixes_linkstate_vpn": {
+          "description": "Per-family limit inherited by neighbors in this group. See\nthe neighbor-level `max_prefixes_linkstate_vpn`.",
           "type": [
             "integer",
             "null"

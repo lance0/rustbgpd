@@ -27,6 +27,8 @@ mod inventory;
 mod rejections;
 mod unicast_release;
 pub(super) use inventory::UnicastReleaseInventory;
+#[cfg(test)]
+pub(in crate::manager) use unicast_release::PEERS_PER_STEP;
 pub(super) use unicast_release::UnicastReleases;
 
 /// Process-wide ceiling across every typed identity retained while route
@@ -1491,6 +1493,14 @@ impl RibManager {
             identities,
             retained_key_bytes,
         };
+    }
+
+    #[cfg(feature = "bench-internals")]
+    pub(in crate::manager) fn set_bench_selection_deferral_identity_limit(
+        &mut self,
+        identities: usize,
+    ) {
+        self.deferred_selection_keys.limits.identities = identities;
     }
 
     #[cfg(test)]

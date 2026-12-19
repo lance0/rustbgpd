@@ -580,6 +580,8 @@ fn raw_neighbor(raw: &PresenceAwareNeighborCreate) -> Result<Neighbor, ConfigErr
         max_prefixes_ipv4_flowspec: None,
         max_prefixes_ipv6_flowspec: None,
         max_prefixes_rtc: None,
+        max_prefixes_linkstate: None,
+        max_prefixes_linkstate_vpn: None,
         max_prefix_action: None,
         max_prefix_warning_percent: None,
         max_prefixes_out_ipv4_unicast: None,
@@ -618,6 +620,7 @@ fn raw_neighbor(raw: &PresenceAwareNeighborCreate) -> Result<Neighbor, ConfigErr
         per_client_best: raw.per_client_best,
         next_hop_ownership: None,
         interpret_rfc1997: None,
+        accept_origin_validation_state: None,
         rs_control_communities: None,
         role: raw.local_role.and_then(wire_role_to_config),
         strict_role: raw.strict_role,
@@ -802,11 +805,33 @@ pub(crate) fn precheck_catalog_delete(
 }
 
 /// Apply a config event to a config snapshot and validate the result.
+pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<(), ConfigError> {
+    apply_config_event_unvalidated(config, event)?;
+    // These events preserve listener credentials; full transaction documents
+    // above still pass through the production loader before reaching this check.
+    config.validate_structure()
+}
+
+/// Apply a batch of config events before validating the final snapshot once.
+///
+/// Cross-event invariants (notably the policy-chain ASN budget) must be judged
+/// on the snapshot the batch produces, not on intermediate states while its
+/// members are still being replaced.
+pub fn apply_config_events(config: &mut Config, events: &[ConfigEvent]) -> Result<(), ConfigError> {
+    for event in events {
+        apply_config_event_unvalidated(config, event)?;
+    }
+    config.validate_structure()
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "config mutation application keeps all persisted policy/admin event mappings in one place"
 )]
-pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<(), ConfigError> {
+fn apply_config_event_unvalidated(
+    config: &mut Config,
+    event: &ConfigEvent,
+) -> Result<(), ConfigError> {
     match event {
         ConfigEvent::NeighborAdded { config: cfg, .. } => {
             if !config.neighbors.iter().any(|neighbor| {
@@ -857,6 +882,8 @@ pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<()
                     max_prefixes_ipv4_flowspec: None,
                     max_prefixes_ipv6_flowspec: None,
                     max_prefixes_rtc: None,
+                    max_prefixes_linkstate: None,
+                    max_prefixes_linkstate_vpn: None,
                     max_prefix_action: None,
                     max_prefix_warning_percent: None,
                     // Also absent from the runtime neighbor-add surface:
@@ -901,6 +928,7 @@ pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<()
                         .next_hop_ownership_strict_peer
                         .then_some(NextHopOwnershipConfig::StrictPeer),
                     interpret_rfc1997: None,
+                    accept_origin_validation_state: None,
                     rs_control_communities: None,
                     role: cfg.local_role.and_then(wire_role_to_config),
                     strict_role: Some(cfg.strict_role),
@@ -1116,9 +1144,7 @@ pub fn apply_config_event(config: &mut Config, event: &ConfigEvent) -> Result<()
                     .map_err(|reason| ConfigError::InvalidGrpcConfig { reason })?;
         }
     }
-    // These events preserve listener credentials; full transaction documents
-    // above still pass through the production loader before reaching this check.
-    config.validate_structure()
+    Ok(())
 }
 
 /// Convert all named policy definitions from config schema to API payloads.
@@ -2012,6 +2038,7 @@ peer_group = "fabric"
             slow_peer_isolation: false,
             fast_external_failover: true,
             interpret_rfc1997: true,
+            accept_origin_validation_state: false,
             rs_control_communities: false,
             remove_private_as: rustbgpd_transport::RemovePrivateAs::Disabled,
             discard_path_attributes: std::sync::Arc::from([]),
@@ -2137,8 +2164,7 @@ peer_group = "fabric"
         assert!(!tcp_ao.deprecated);
     }
 
-    #[test]
-    fn peer_group_event_preserves_every_config_file_only_field() {
+    fn config_with_peer_group_dependencies() -> crate::config::Config {
         let mut config = minimal_config();
         let attached = conditional_advertisement_config();
         config.policy.definitions = attached.policy.definitions;
@@ -2149,6 +2175,12 @@ peer_group = "fabric"
             min_rx_interval: 300,
             multiplier: 3,
         });
+        config
+    }
+
+    #[test]
+    fn peer_group_event_preserves_every_config_file_only_field() {
+        let mut config = config_with_peer_group_dependencies();
         let bfd = crate::config::BfdConfig {
             profile: "fast".into(),
             enabled: true,
@@ -2182,6 +2214,8 @@ peer_group = "fabric"
                 max_prefixes_ipv4_flowspec: Some(105),
                 max_prefixes_ipv6_flowspec: Some(106),
                 max_prefixes_rtc: Some(107),
+                max_prefixes_linkstate: Some(108),
+                max_prefixes_linkstate_vpn: Some(109),
                 max_prefix_action: Some("warning".into()),
                 max_prefix_warning_percent: Some(90),
                 max_prefixes_out_ipv4_unicast: std::num::NonZeroU32::new(100),
@@ -2189,6 +2223,7 @@ peer_group = "fabric"
                 send_non_transitive_extended_communities: Some(true),
                 next_hop_ownership: Some(NextHopOwnershipConfig::StrictPeer),
                 interpret_rfc1997: Some(false),
+                accept_origin_validation_state: Some(true),
                 rs_control_communities: Some(false),
                 role: Some(BgpRoleConfig::RouteServer),
                 strict_role: Some(true),

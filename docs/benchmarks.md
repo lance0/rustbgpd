@@ -1171,7 +1171,7 @@ counts. The summary repeats the mode and result beside the row table.
 | `PathAttribute` | 48 bytes |
 | `AsPath` | 24 bytes |
 | `AsPathSegment` | 32 bytes |
-| `AdjRibIn` | 1720 bytes |
+| `AdjRibIn` | 1736 bytes |
 | `LocRib` | 1128 bytes |
 
 `PathAttribute` grew from 112 to 208 bytes after the earlier figures in this
@@ -1249,8 +1249,11 @@ their slots when that index grows so MRT can resume a bounded slot walk.
 The version stamp of the source's last unicast write, which fences paged
 reads of that source's received view, adds 24 bytes, taking it to 1688 bytes.
 Four FlowSpec path counters (IPv4 and IPv6, global and VPN) add 32 bytes
-per peer, bringing the total to 1720 bytes. Publishing the prefix gauges
-no longer requires a scan of the peer's rules.
+per peer, bringing it to 1720 bytes. Publishing the prefix gauges
+no longer requires a scan of the peer's rules. A pointer to the unicast
+routes a reconnect left unrefreshed, allocated only while it holds one,
+brings the total to 1728 bytes. The mixed-source route counter that
+selects path-ID ordered paging adds 8 bytes, bringing the total to 1736 bytes.
 
 `Route.attributes` is `Arc<AttrSet>` — cloning a route between
 Adj-RIB-In, Loc-RIB, and Adj-RIB-Out shares the attribute allocation via
