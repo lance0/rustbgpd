@@ -194,6 +194,7 @@ impl PeerManager {
         last_session: Option<u64>,
         end: SessionEndRetention,
         retired: (RibRegistrationState, u64),
+        import_claim_predates_change: bool,
     ) -> bool {
         let Some(accepted) = managed.accepted_dynamic_range.clone() else {
             return false;
@@ -209,6 +210,7 @@ impl PeerManager {
             last_session,
             end,
             retired,
+            import_claim_predates_change,
             false,
         )
     }
@@ -228,6 +230,7 @@ impl PeerManager {
         new_session_id: u64,
         registration: &RibRegistrationState,
         end: SessionEndRetention,
+        import_claim_predates_change: bool,
     ) {
         let Some(managed) = self.peers.get(peer) else {
             return;
@@ -265,6 +268,7 @@ impl PeerManager {
             last_session,
             end,
             (registration.clone(), old_session_id),
+            import_claim_predates_change,
             true,
         );
     }
@@ -285,6 +289,7 @@ impl PeerManager {
         last_session: Option<u64>,
         end: SessionEndRetention,
         retired: (RibRegistrationState, u64),
+        import_claim_predates_change: bool,
         dormant: bool,
     ) -> bool {
         if !(end.theirs || end.ours_for.is_some()) || slot.get().is_none() {
@@ -318,7 +323,9 @@ impl PeerManager {
             retained_at: now,
             theirs: end.theirs,
             theirs_until: None,
-            rollback_purge: self.pending_import_retention.contains(peer) && end.theirs,
+            rollback_purge: self.pending_import_retention.contains(peer)
+                && end.theirs
+                && !import_claim_predates_change,
             ours_until,
             // Its routes need the RIB's answer; its hold of ours ends at a
             // known time. Dormant records wait for their live reconnect.

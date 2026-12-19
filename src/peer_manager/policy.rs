@@ -2809,10 +2809,9 @@ impl PeerManager {
             if !retained.rollback_purge || !retained.theirs {
                 continue;
             }
-            let Some(claim) = forward
-                .remove(key)
-                .or_else(|| retained.slot.get().zip(retained.last_session))
-            else {
+            let claim = retained.slot.get().zip(retained.last_session);
+            forward.remove(key);
+            let Some(claim) = claim else {
                 continue;
             };
             exposed.insert(key.clone(), claim);
