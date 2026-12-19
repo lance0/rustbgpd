@@ -1612,6 +1612,9 @@ pub struct RibManager {
     /// identities are still live.
     #[cfg(test)]
     test_exact_export_liveness_reads: u64,
+    /// Received family rows visited while checking unindexed rejections.
+    #[cfg(test)]
+    test_exact_export_liveness_row_visits: std::sync::atomic::AtomicU64,
     /// Test/benchmark-only evidence for the explicit clean policy transition.
     #[cfg(any(test, feature = "bench-internals"))]
     policy_transition_stats: PolicyTransitionStats,
@@ -3705,6 +3708,8 @@ impl RibManager {
             test_exact_export_full_prune_calls: 0,
             #[cfg(test)]
             test_exact_export_liveness_reads: 0,
+            #[cfg(test)]
+            test_exact_export_liveness_row_visits: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "bench-internals"))]
             policy_transition_stats: PolicyTransitionStats::default(),
             #[cfg(test)]
@@ -7773,6 +7778,12 @@ impl RibManager {
         live
     }
 
+    #[cfg(test)]
+    fn note_exact_export_row_visit(&self) {
+        self.test_exact_export_liveness_row_visits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Walk the requested families whose received NLRI cannot be looked up
     /// by identity independently of its input path ID.
     fn visit_unindexed_export_identities(
@@ -7783,16 +7794,22 @@ impl RibManager {
         for rib in self.ribs.values() {
             if walk[0] {
                 for route in rib.iter_flowspec() {
+                    #[cfg(test)]
+                    self.note_exact_export_row_visit();
                     visit(ExactExportKey::FlowSpec(route.selection_key()));
                 }
             }
             if walk[1] {
                 for route in rib.iter_bgpls() {
+                    #[cfg(test)]
+                    self.note_exact_export_row_visit();
                     visit(ExactExportKey::BgpLs(route.key()).nlri_identity());
                 }
             }
             if walk[2] {
                 for route in rib.iter_rtc() {
+                    #[cfg(test)]
+                    self.note_exact_export_row_visit();
                     visit(ExactExportKey::Rtc(route.key()).nlri_identity());
                 }
             }
@@ -7829,7 +7846,11 @@ impl RibManager {
                     || self.ribs.values().any(|rib| {
                         checkpoint();
                         rib.iter_flowspec()
-                            .inspect(|_| checkpoint())
+                            .inspect(|_| {
+                                checkpoint();
+                                #[cfg(test)]
+                                self.note_exact_export_row_visit();
+                            })
                             .any(|route| route.selection_key() == *flowspec)
                     })
             }
@@ -7848,9 +7869,15 @@ impl RibManager {
                     let identity = key.nlri_identity();
                     self.ribs.values().any(|rib| {
                         checkpoint();
-                        rib.iter_bgpls().inspect(|_| checkpoint()).any(|route| {
-                            ExactExportKey::BgpLs(route.key()).nlri_identity() == identity
-                        })
+                        rib.iter_bgpls()
+                            .inspect(|_| {
+                                checkpoint();
+                                #[cfg(test)]
+                                self.note_exact_export_row_visit();
+                            })
+                            .any(|route| {
+                                ExactExportKey::BgpLs(route.key()).nlri_identity() == identity
+                            })
                     })
                 }
             }
@@ -7875,9 +7902,15 @@ impl RibManager {
                     let identity = key.nlri_identity();
                     self.ribs.values().any(|rib| {
                         checkpoint();
-                        rib.iter_rtc().inspect(|_| checkpoint()).any(|route| {
-                            ExactExportKey::Rtc(route.key()).nlri_identity() == identity
-                        })
+                        rib.iter_rtc()
+                            .inspect(|_| {
+                                checkpoint();
+                                #[cfg(test)]
+                                self.note_exact_export_row_visit();
+                            })
+                            .any(|route| {
+                                ExactExportKey::Rtc(route.key()).nlri_identity() == identity
+                            })
                     })
                 }
             }
