@@ -928,26 +928,32 @@ fn peer_checks(
     admin_state: Option<&str>,
 ) -> Vec<Check> {
     let mut checks = Vec::new();
-    // The daemon's reported admin state owns every hold. History is only the
-    // fallback for an older daemon that sends UNSPECIFIED.
+    // The daemon's reported admin state owns every hold. Its manager-owned
+    // holds and countdowns are filled in even when the session query is stale,
+    // so they lead; a stale row's placeholder state is not printed as fact.
+    // With no reported state, keep the old order: stale first, then history.
     let reported = reported_admin_state(admin_state);
     let latch = held_latch(admin_state);
-    if stale {
-        checks.push(Check {
-            name: format!("peer.{address}.session"),
-            status: CheckStatus::Warn,
-            detail: format!("peer {address} state read timed out (stale) — session task busy"),
-        });
-    } else if let Some(remaining) = max_prefix_restart_remaining_millis
-        .filter(|_| matches!(reported, Some(ReportedAdminState::MaxPrefixLatched) | None))
+    let state_suffix = if stale {
+        String::new()
+    } else {
+        format!(" (state {state})")
+    };
+    let state_prefix = if stale {
+        format!("peer {address}")
+    } else {
+        format!("peer {address} in {state}")
+    };
+    let hold = if let Some(remaining) = max_prefix_restart_remaining_millis
+        .filter(|_| matches!(reported, Some(ReportedAdminState::MaxPrefixLatched)))
     {
-        checks.push(Check {
+        Some(Check {
             name: format!("peer.{address}.session"),
             status: CheckStatus::Warn,
             detail: format!(
-                "peer {address} is intentionally held down after max-prefix shutdown; automatic restart countdown has {remaining}ms remaining (state {state})"
+                "peer {address} is intentionally held down after max-prefix shutdown; automatic restart countdown has {remaining}ms remaining{state_suffix}"
             ),
-        });
+        })
     } else if let Some(latch) = latch {
         let (status, since) = session_evidence_age(session_evidence, now);
         let cause = if last_error.is_empty() {
@@ -955,24 +961,44 @@ fn peer_checks(
         } else {
             format!("; last error: {last_error}")
         };
-        checks.push(Check {
+        Some(Check {
             name: format!("peer.{address}.session"),
             status,
-            detail: format!("peer {address} in {state} ({latch}) {since}{cause}"),
-        });
-    } else if let Some(detail) = match reported {
-        Some(ReportedAdminState::OperatorDisabled) => Some(format!(
-            "peer {address} is administratively disabled by operator (state {state})"
-        )),
-        Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
-            "peer {address} is administratively disabled by config admin_down (state {state})"
-        )),
-        _ => None,
-    } {
-        checks.push(Check {
+            detail: format!("{state_prefix} ({latch}) {since}{cause}"),
+        })
+    } else {
+        match reported {
+            Some(ReportedAdminState::OperatorDisabled) => Some(format!(
+                "peer {address} is administratively disabled by operator{state_suffix}"
+            )),
+            Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
+                "peer {address} is administratively disabled by config admin_down{state_suffix}"
+            )),
+            _ => None,
+        }
+        .map(|detail| Check {
             name: format!("peer.{address}.session"),
             status: CheckStatus::Ok,
             detail,
+        })
+    };
+    if let Some(hold) = hold {
+        checks.push(hold);
+    } else if stale {
+        checks.push(Check {
+            name: format!("peer.{address}.session"),
+            status: CheckStatus::Warn,
+            detail: format!("peer {address} state read timed out (stale) — session task busy"),
+        });
+    } else if let Some(remaining) =
+        max_prefix_restart_remaining_millis.filter(|_| reported.is_none())
+    {
+        checks.push(Check {
+            name: format!("peer.{address}.session"),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "peer {address} is intentionally held down after max-prefix shutdown; automatic restart countdown has {remaining}ms remaining (state {state})"
+            ),
         });
     } else if state == "Established" {
         checks.push(Check {
@@ -1880,16 +1906,6 @@ fn interface_only_checks(
         unbound && matches!(reported, Some(ReportedAdminState::MaxPrefixLatched) | None)
     });
     let latch = held_latch(admin_state).filter(|_| unbound);
-    let held = unbound
-        && matches!(
-            reported,
-            Some(
-                ReportedAdminState::OperatorDisabled
-                    | ReportedAdminState::ConfigAdminDown
-                    | ReportedAdminState::MaxPrefixLatched
-                    | ReportedAdminState::SessionCrashLatched
-            )
-        );
     let disabled_detail = unbound
         .then(|| match reported {
             Some(ReportedAdminState::OperatorDisabled) => Some(format!(
@@ -1927,7 +1943,7 @@ fn interface_only_checks(
         let cause = if last_error.is_empty() {
             String::new()
         } else {
-            format!("; last error: {last_error}")
+            format!("; last error: {}", redact_text(last_error))
         };
         checks.push(Check {
             name: name("session"),
@@ -1984,13 +2000,13 @@ fn interface_only_checks(
         )),
         "link_down" => Some((
             CheckStatus::Warn,
-            if held || restart.is_some() {
+            if matches!(reported, Some(ReportedAdminState::Enabled)) {
                 format!(
-                    "interface-only neighbor on {interface}: the link is down (carrier or admin)"
+                    "interface-only neighbor on {interface}: the link is down (carrier or admin); the session starts when it comes up"
                 )
             } else {
                 format!(
-                    "interface-only neighbor on {interface}: the link is down (carrier or admin); the session starts when it comes up"
+                    "interface-only neighbor on {interface}: the link is down (carrier or admin)"
                 )
             },
         )),
@@ -6855,6 +6871,170 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
     }
 
     #[test]
+    fn reported_holds_outrank_a_stale_session_read() {
+        let now = 1_000_000;
+        let error = "session task crashed at unix time 1, 3 times in 10 minutes";
+        let diagnose = |admin_state, countdown, evidence| {
+            peer_checks(
+                "10.0.0.2",
+                "10.0.0.2",
+                "Idle",
+                true,
+                countdown,
+                false,
+                "",
+                0,
+                0,
+                evidence,
+                now,
+                error,
+                Some(admin_state),
+            )
+        };
+
+        let restart = diagnose(
+            "max_prefix_latched",
+            Some(30_000),
+            retained_session_evidence_with_admin(Some(now - 5), None, None),
+        );
+        assert_eq!(restart.len(), 1, "{restart:?}");
+        assert_eq!(restart[0].status, CheckStatus::Warn);
+        assert!(
+            restart[0].detail.contains("intentionally held down"),
+            "{}",
+            restart[0].detail
+        );
+        assert!(
+            restart[0].detail.contains("30000ms remaining"),
+            "{}",
+            restart[0].detail
+        );
+
+        let max_prefix = diagnose(
+            "max_prefix_latched",
+            None,
+            retained_session_evidence_with_admin(Some(now - 5), None, None),
+        );
+        assert_eq!(max_prefix.len(), 1, "{max_prefix:?}");
+        assert_eq!(max_prefix[0].status, CheckStatus::Warn);
+        assert!(
+            max_prefix[0]
+                .detail
+                .contains("latched down after max-prefix shutdown"),
+            "{}",
+            max_prefix[0].detail
+        );
+
+        let crash = diagnose(
+            "session_crash_latched",
+            None,
+            retained_session_evidence_with_admin(Some(1), None, None),
+        );
+        assert_eq!(crash.len(), 1, "{crash:?}");
+        assert_eq!(crash[0].status, CheckStatus::Fail);
+        assert!(
+            crash[0]
+                .detail
+                .contains("latched down after repeated session task crashes"),
+            "{}",
+            crash[0].detail
+        );
+        assert!(crash[0].detail.contains(error), "{}", crash[0].detail);
+
+        for (admin_state, want) in [
+            ("operator_disabled", "administratively disabled by operator"),
+            (
+                "config_admin_down",
+                "administratively disabled by config admin_down",
+            ),
+        ] {
+            let checks = diagnose(
+                admin_state,
+                None,
+                retained_session_evidence_with_admin(Some(1), None, None),
+            );
+            assert_eq!(checks.len(), 1, "{admin_state}: {checks:?}");
+            assert_eq!(checks[0].status, CheckStatus::Ok, "{admin_state}");
+            assert!(
+                checks[0].detail.contains(want),
+                "{admin_state}: {}",
+                checks[0].detail
+            );
+        }
+
+        for (admin_state, countdown) in [
+            ("max_prefix_latched", Some(30_000)),
+            ("max_prefix_latched", None),
+            ("session_crash_latched", None),
+            ("operator_disabled", None),
+            ("config_admin_down", None),
+        ] {
+            let checks = diagnose(
+                admin_state,
+                countdown,
+                retained_session_evidence_with_admin(Some(1), None, None),
+            );
+            assert_eq!(checks.len(), 1, "{admin_state}: {checks:?}");
+            assert!(
+                !checks[0].detail.contains(" state read timed out (stale)"),
+                "{admin_state}: {}",
+                checks[0].detail
+            );
+            assert!(
+                !checks[0].detail.contains("Idle"),
+                "{admin_state}: stale placeholder state printed: {}",
+                checks[0].detail
+            );
+        }
+
+        let enabled = diagnose(
+            "enabled",
+            None,
+            retained_session_evidence_with_admin(Some(1), None, None),
+        );
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].status, CheckStatus::Warn);
+        assert!(
+            enabled[0]
+                .detail
+                .contains("state read timed out (stale) — session task busy"),
+            "{}",
+            enabled[0].detail
+        );
+
+        for (admin_state, countdown) in [(None, None), (None, Some(30_000))] {
+            let checks = peer_checks(
+                "10.0.0.2",
+                "10.0.0.2",
+                "Idle",
+                true,
+                countdown,
+                false,
+                "",
+                0,
+                0,
+                retained_session_evidence_with_admin(
+                    Some(1),
+                    None,
+                    Some(RetainedAdminState::Disabled),
+                ),
+                now,
+                error,
+                admin_state,
+            );
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].status, CheckStatus::Warn);
+            assert!(
+                checks[0]
+                    .detail
+                    .contains("state read timed out (stale) — session task busy"),
+                "{admin_state:?} {countdown:?}: {}",
+                checks[0].detail
+            );
+        }
+    }
+
+    #[test]
     fn reported_admin_state_owns_every_hold_without_history() {
         let histories = [
             SessionHistoryEvidence::Unavailable,
@@ -7530,6 +7710,22 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         assert_eq!(waiting[0].name, "interface_only.swp1.session");
         assert_eq!(waiting[0].status, CheckStatus::Warn, "{waiting:?}");
         assert!(waiting[0].detail.contains("repeated session task crashes"));
+        let secret = interface_only_checks(
+            "swp1",
+            "awaiting_discovery",
+            "token=must-not-escape",
+            Some("session_crash_latched"),
+            None,
+            Some(1_000),
+            &quiet,
+            2_000,
+        );
+        let session = secret
+            .iter()
+            .find(|check| check.name == "interface_only.swp1.session")
+            .unwrap_or_else(|| panic!("no latch check: {secret:?}"));
+        assert!(session.detail.contains("[REDACTED]"), "{session:?}");
+        assert!(!session.detail.contains("must-not-escape"), "{session:?}");
         assert!(
             latched("bound", "max_prefix_latched", Some(1_000))
                 .iter()
@@ -7609,23 +7805,39 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
             }
         }
 
-        // An older daemon sends no admin_state; the link-down promise stays.
-        let unspecified = interface_only_checks(
-            "swp1",
-            "link_down",
-            "",
-            None,
-            None,
-            Some(1_000),
-            &quiet,
-            2_000,
-        );
-        assert!(
-            unspecified
+        // An older daemon or an unknown reported state does not promise a
+        // start on link-up; only reported `enabled` does.
+        for admin_state in [None, Some("some_future_state")] {
+            let unspecified = interface_only_checks(
+                "swp1",
+                "link_down",
+                "",
+                admin_state,
+                None,
+                Some(1_000),
+                &quiet,
+                2_000,
+            );
+            let discovery = unspecified
                 .iter()
-                .any(|check| check.detail.contains("the session starts when it comes up")),
-            "{unspecified:?}"
-        );
+                .find(|check| check.name == "interface_only.swp1.discovery")
+                .unwrap_or_else(|| panic!("{admin_state:?}: {unspecified:?}"));
+            assert_eq!(discovery.status, CheckStatus::Warn);
+            assert!(
+                discovery
+                    .detail
+                    .contains("the link is down (carrier or admin)"),
+                "{admin_state:?}: {}",
+                discovery.detail
+            );
+            assert!(
+                !discovery
+                    .detail
+                    .contains("the session starts when it comes up"),
+                "{admin_state:?}: {}",
+                discovery.detail
+            );
+        }
 
         // A bound interface-only neighbor is checked as a peer: the
         // interface-only session check must not duplicate that hold.
@@ -12393,12 +12605,17 @@ paths = ["x"]
             rustbgpd_api::proto::NeighborAdminState::OperatorDisabled as i32;
         let mut held_config = interface_only("swp5", "fe80::5", 1, D::Bound);
         held_config.admin_state = rustbgpd_api::proto::NeighborAdminState::ConfigAdminDown as i32;
+        let mut held_crash = interface_only("swp6", "", 1, D::AwaitingDiscovery);
+        held_crash.admin_state =
+            rustbgpd_api::proto::NeighborAdminState::SessionCrashLatched as i32;
+        held_crash.last_error = "token=must-not-escape".to_string();
         *server.state.list_neighbors_response.lock().await = vec![
             excluded,
             interface_only("swp2", "", 1, D::AwaitingDiscovery),
             refused,
             held_operator,
             held_config,
+            held_crash,
         ];
         let connection = connect(&server.addr, None).await;
         let dir = private_tempdir();
@@ -12467,6 +12684,17 @@ paths = ["x"]
                 "{interface}: {names:?}"
             );
         }
+        let crash = manifest["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "interface_only.swp6.session")
+            .unwrap_or_else(|| panic!("no crash latch check: {names:?}"));
+        let detail = crash["detail"].as_str().unwrap();
+        assert!(detail.contains("[REDACTED]"), "{detail}");
+        assert!(detail.contains("repeated session task crashes"), "{detail}");
+        assert!(!detail.contains("must-not-escape"), "{detail}");
+        assert!(!find(&files, "manifest.json").contains("must-not-escape"));
     }
 
     #[tokio::test]
