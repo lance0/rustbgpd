@@ -1,6 +1,7 @@
 //! A different policy destination competes with a private or prepared table.
 
 use super::*;
+use crate::manager::tests::lifecycle::test_routes_received;
 
 #[derive(Clone, Copy)]
 enum Command {
@@ -1015,5 +1016,160 @@ fn handed_off_table_is_compared_before_prepare_answers() {
         ] {
             assert_handed_off_table_is_compared(blocked, settle);
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ReloadRouteInput {
+    Evpn,
+    MixedEvpn,
+    FlowSpec,
+    MixedFlowSpec,
+    Labeled,
+    Vpn,
+    BgpLs,
+    Rtc,
+}
+
+fn reload_route_input(kind: ReloadRouteInput, source: Ipv4Addr) -> RibUpdate {
+    let peer = peer_v4(source);
+    let plain = |with_unicast: bool| {
+        let announced = if with_unicast {
+            vec![make_route(overlap_prefix(2050), source)]
+        } else {
+            vec![]
+        };
+        test_routes_received(peer, announced)
+    };
+    match kind {
+        ReloadRouteInput::Evpn => {
+            let mut update = plain(false);
+            let RibUpdate::RoutesReceived { evpn_announced, .. } = &mut update else {
+                unreachable!()
+            };
+            evpn_announced.push(make_evpn_imet(source, 1));
+            update
+        }
+        ReloadRouteInput::MixedEvpn => {
+            let mut update = plain(true);
+            let RibUpdate::RoutesReceived { evpn_withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            evpn_withdrawn.push(make_evpn_imet(source, 2).key());
+            update
+        }
+        ReloadRouteInput::FlowSpec => {
+            let mut update = plain(false);
+            let RibUpdate::RoutesReceived {
+                flowspec_announced, ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            flowspec_announced.push(make_flowspec_route(source));
+            update
+        }
+        ReloadRouteInput::MixedFlowSpec => {
+            let mut update = plain(true);
+            let RibUpdate::RoutesReceived {
+                flowspec_announced, ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            flowspec_announced.push(make_flowspec_route(source));
+            update
+        }
+        ReloadRouteInput::Labeled => RibUpdate::LabeledRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: vec![make_labeled_rib_route(source, 7, 100, 100)],
+            withdrawn: vec![],
+        },
+        ReloadRouteInput::Vpn => RibUpdate::VpnRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: vec![make_vpn_rib_route(source, 7, 100, 100)],
+            withdrawn: vec![],
+        },
+        ReloadRouteInput::BgpLs => RibUpdate::BgpLsRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: vec![make_bgpls_route(source, 1, 100)],
+            withdrawn: vec![],
+        },
+        ReloadRouteInput::Rtc => RibUpdate::RtcRoutesReceived {
+            peer,
+            session_id: 0,
+            announced: vec![make_rtc_rib_route(source, 1, 100)],
+            withdrawn: vec![],
+        },
+    }
+}
+
+// An accepted reload build admits only ordinary unicast route input. Every
+// non-unicast family holds at the FIFO head until the build and its retained
+// session end finish.
+#[tokio::test]
+async fn non_unicast_route_input_holds_behind_an_accepted_reload_build() {
+    let source = OVERLAP_SOURCE;
+    let source_peer = peer_v4(source);
+    for kind in [
+        ReloadRouteInput::Evpn,
+        ReloadRouteInput::MixedEvpn,
+        ReloadRouteInput::FlowSpec,
+        ReloadRouteInput::MixedFlowSpec,
+        ReloadRouteInput::Labeled,
+        ReloadRouteInput::Vpn,
+        ReloadRouteInput::BgpLs,
+        ReloadRouteInput::Rtc,
+    ] {
+        let (mut manager, members, mut receivers) = direct_clean_transition_manager(2, 0, None);
+        let (primary, rx) = mpsc::channel(8);
+        manager.rx = rx;
+        manager.outbound_row_credit_override = None;
+        distribute_direct_routes(&mut manager, source, (0..2050).map(overlap_prefix));
+        for receiver in &mut receivers {
+            while receiver.try_recv().is_ok() {}
+        }
+        manager.first_group_build_min_routes = 1;
+        let _founder = join_overlap_founder(&mut manager, 1);
+        let target = community_chain(0xfde8_2415);
+        let _applied = Command::Batch.submit(&mut manager, &members, &target);
+        primary
+            .try_send(RibUpdate::PeerDown {
+                peer: members[0],
+                session_id: 0,
+            })
+            .unwrap();
+        assert!(manager.drain_ready_updates().await);
+        while manager.first_group_build.is_some() {
+            manager.advance_first_group_build();
+        }
+        let accepted = manager.take_first_group_deferred_intent().unwrap();
+        assert!(matches!(
+            accepted,
+            RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }
+        ));
+        manager.handle_update(accepted);
+        manager.advance_first_group_build();
+        assert!(
+            manager.accepted_reload_build() && manager.session_end_retained(),
+            "{kind:?}"
+        );
+
+        primary.try_send(reload_route_input(kind, source)).unwrap();
+        while manager.drain_ready_updates().await {}
+        assert!(
+            manager.accepted_reload_build() && manager.session_end_retained(),
+            "{kind:?}"
+        );
+        assert!(
+            manager
+                .parked
+                .head()
+                .is_some_and(|head| head.session_peer() == Some(source_peer)),
+            "{kind:?}: non-unicast route input passed the reload build"
+        );
     }
 }

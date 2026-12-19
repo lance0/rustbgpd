@@ -455,9 +455,10 @@ refused (exit 2, nothing emitted), because `rbgp-ribsnap/2`'s counted
 trailer would otherwise present a truncated view as complete and the
 downstream diff could assert a false "in sync". Use `--neighbor`
 to emit a complete subset when an uninteresting peer never finished. RFC 8671
-stat types 15/17 arriving after End-of-RIB are cross-checked against
-the folded counts (a mismatch means a decode gap and refuses);
-completeness never requires them.
+stat types 15/17 arriving after End-of-RIB are cross-checked against the folded
+counts for selected peers (a mismatch means a decode gap and refuses);
+count mismatches from peers outside `--neighbor` are ignored; malformed
+messages are still refused. Completeness never requires them.
 
 Scope and bounds: BMP version 3 streams; global-instance peers
 (RD/local-instance peers are skipped with a note); IPv4/IPv6 unicast

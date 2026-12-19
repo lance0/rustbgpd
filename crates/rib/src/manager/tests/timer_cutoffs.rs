@@ -996,7 +996,7 @@ fn llgr_context(peer: PeerId, session_id: u64, peer_gr_families: Vec<(Afi, Safi)
 /// Registers a session that negotiated LLGR for IPv4 unicast (RFC 9494), so
 /// it is sent LLGR-stale routes and keeps its own LLGR-stale routes across
 /// a reconnect.
-fn connect_llgr_peer(
+pub(super) fn connect_llgr_peer(
     manager: &mut RibManager,
     address: Ipv4Addr,
     session_id: u64,
