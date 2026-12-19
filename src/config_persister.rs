@@ -2085,33 +2085,49 @@ log_format = "json"
         );
         let published_b_alias = base.join("old-b.rpol");
         std::fs::hard_link(&path, &published_b_alias).unwrap();
-
-        let mut changed_c = prior.config();
-        changed_c.global.asn = 65003;
-        let candidate_c = prior.derive_config(changed_c).unwrap();
-        let staged = base.join("config-next.toml");
-        std::fs::write(&staged, candidate_c.normalized_toml().as_bytes()).unwrap();
-        std::fs::rename(&staged, &path).unwrap();
         let live_bindings = published_b.config_ref().policy.dataset_bindings.clone();
-        let next = Arc::new(
-            AcceptedConfigSnapshot::load_for_reload(&path, &published_b, &live_bindings).unwrap(),
-        );
-        let next_protection = protection(&next).unwrap();
-        for alias in [&old_alias, &published_b_alias] {
+
+        let mut aliases = vec![old_alias, published_b_alias];
+        let mut running = published_b;
+        for (index, asn) in [65003_u32, 65004, 65005, 65006, 65007, 65008, 65009]
+            .into_iter()
+            .enumerate()
+        {
+            let mut changed = prior.config();
+            changed.global.asn = asn;
+            let generated = prior.derive_config(changed).unwrap();
+            let staged = base.join(format!("config-next-{index}.toml"));
+            std::fs::write(&staged, generated.normalized_toml().as_bytes()).unwrap();
+            std::fs::rename(&staged, &path).unwrap();
+            running = Arc::new(
+                AcceptedConfigSnapshot::load_for_reload(&path, &running, &live_bindings).unwrap(),
+            );
+            let alias = base.join(format!("old-{index}.rpol"));
+            std::fs::hard_link(&path, &alias).unwrap();
+            aliases.push(alias);
+        }
+
+        let full_protection = protection(&running).unwrap();
+        for alias in &aliases {
             assert!(
-                read_regular_file_bounded_protected(alias, 1024 * 1024, &next_protection).is_err(),
-                "{} must stay refused after SIGHUP",
+                read_regular_file_bounded_protected(alias, 1024 * 1024, &full_protection).is_err(),
+                "{} must stay refused with a full history",
                 alias.display()
             );
         }
 
-        std::fs::write(&path, b"not valid toml = [").unwrap();
-        assert!(AcceptedConfigSnapshot::load_for_reload(&path, &next, &live_bindings).is_err());
-        let after_rejection = protection(&next).unwrap();
-        for alias in [&old_alias, &published_b_alias] {
+        let restore = base.join("restore-current.rpol");
+        std::fs::hard_link(&path, &restore).unwrap();
+        let invalid = base.join("invalid.toml");
+        std::fs::write(&invalid, b"not valid toml = [").unwrap();
+        std::fs::rename(&invalid, &path).unwrap();
+        assert!(AcceptedConfigSnapshot::load_for_reload(&path, &running, &live_bindings).is_err());
+        std::fs::rename(&restore, &path).unwrap();
+        let after_rejection = protection(&running).unwrap();
+        for alias in &aliases[..8] {
             assert!(
                 read_regular_file_bounded_protected(alias, 1024 * 1024, &after_rejection).is_err(),
-                "{} must stay refused after a rejected reload",
+                "{} must survive a rejected reload",
                 alias.display()
             );
         }

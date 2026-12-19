@@ -612,11 +612,11 @@ fn same_open_file(left: &File, right: &File) -> bool {
 
 #[cfg(unix)]
 fn remember_superseded(history: &mut VecDeque<Arc<File>>, file: Arc<File>) {
-    if history
+    if let Some(index) = history
         .iter()
-        .any(|existing| same_open_file(existing, &file))
+        .position(|existing| same_open_file(existing, &file))
     {
-        return;
+        history.remove(index);
     }
     if history.len() == MAX_SUPERSEDED_PUBLISHED_FILES {
         history.pop_front();
@@ -904,6 +904,37 @@ mod tests {
                 .iter()
                 .any(|file| same_file(&file.metadata().unwrap(), &removed)),
             "the history must hold the open file after its path disappears"
+        );
+    }
+
+    #[test]
+    fn returned_file_moves_to_the_latest_history_position() {
+        let (dir, target, _config) = fixture();
+        let mut paths = Vec::new();
+        for index in 0..MAX_SUPERSEDED_PUBLISHED_FILES {
+            let path = dir.path().join(format!("published-{index}"));
+            std::fs::write(&path, "published").unwrap();
+            target.record_published_file(File::open(&path).unwrap());
+            paths.push(path);
+        }
+        let returned = std::fs::metadata(&paths[0]).unwrap();
+        target.record_published_file(File::open(&paths[0]).unwrap());
+        let next = dir.path().join("next");
+        std::fs::write(&next, "next").unwrap();
+        target.record_published_file(File::open(&next).unwrap());
+        let after_next = dir.path().join("after-next");
+        std::fs::write(&after_next, "after-next").unwrap();
+        target.record_published_file(File::open(&after_next).unwrap());
+        let held: Vec<_> = target
+            .superseded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|file| file.metadata().unwrap())
+            .collect();
+        assert!(
+            held.iter().any(|metadata| same_file(metadata, &returned)),
+            "a returning file must outlast entries replaced before its return"
         );
     }
 
