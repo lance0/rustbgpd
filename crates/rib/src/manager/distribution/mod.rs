@@ -14158,13 +14158,22 @@ impl RibManager {
                     }
                     // A drain never runs a peer's resync: its callers skip
                     // dirty and forced peers.
-                    // A parked member still has exact admission. Let ordinary
-                    // deltas (in particular withdrawals) through preflight
-                    // without treating them as payment of the dirty resync.
+                    // A parked member or a dirty ungrouped ORR peer waiting
+                    // for its resync tick still has exact Adj-RIB-Out
+                    // admission. Let ordinary deltas (in particular
+                    // withdrawals) through preflight without triggering a
+                    // whole-table resync for every dirty ORR client inside a
+                    // route-change turn or clearing the pending dirty resync.
                     let parked_delta = change_event
                         && !RELEASING
-                        && member_of.is_some()
-                        && self.held_policy_retry_parked(peer);
+                        && ((member_of.is_some() && self.held_policy_retry_parked(peer))
+                            || (member_of.is_none()
+                                && self.peer_orr_vantage.contains_key(&peer)
+                                && self.dirty_peers.contains(&peer)
+                                && !self.owed_row_evicted.contains(&peer)
+                                && !self.held_rebuild_due(peer)
+                                && !self.outbound_operation_live(peer)
+                                && !self.outbound_channel_full(peer)));
                     let is_dirty = !draining
                         && !parked_delta
                         && self.dirty_peers.contains(&peer)
