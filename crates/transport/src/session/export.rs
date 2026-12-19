@@ -2113,9 +2113,8 @@ struct MpAttrCacheKey {
     is_llgr_stale: bool,
 }
 
-/// One successful proof in this batch. Compare the inputs to MP attribute
-/// preparation and next-hop selection before doing any work on the NLRI.
-/// Distinct sources pay no per-row map allocation or second encode.
+/// One successful length proof in this batch, never the prepared attributes
+/// or message bytes. Distinct attribute sets need no map or second encode.
 #[derive(Default)]
 struct TypedProbe<'a> {
     last: Option<(ExactExportCandidate<'a>, ExactExportResult)>,
@@ -2151,23 +2150,28 @@ impl<'a> TypedProbe<'a> {
         Ok(result)
     }
 
+    // With a fixed profile, origin and attributes, apply_reflector_attributes
+    // uses the source router ID only as the four octets of a new ORIGINATOR_ID.
+    // Neither typed family rewrites the primary hop to self. EVPN writes its
+    // 4 or 16 octets directly. For VPN, keep every decision in
+    // prepare_vpn_candidate_with: AFI and hop family gate extended next hop,
+    // and an unspecified VPNv6 hop requires an on-link companion.
     fn same_inputs(left: ExactExportCandidate<'_>, right: ExactExportCandidate<'_>) -> bool {
         use ExactExportCandidate::{Evpn, Vpn};
         match (left, right) {
             (Evpn(a), Evpn(b)) => {
                 Arc::ptr_eq(&a.attributes, &b.attributes)
                     && a.origin_type == b.origin_type
-                    && a.peer_router_id == b.peer_router_id
                     && a.is_llgr_stale == b.is_llgr_stale
-                    && a.next_hop == b.next_hop
+                    && a.next_hop.is_ipv4() == b.next_hop.is_ipv4()
             }
             (Vpn(a), Vpn(b)) => {
                 Arc::ptr_eq(&a.attributes, &b.attributes)
                     && a.origin_type == b.origin_type
-                    && a.peer_router_id == b.peer_router_id
                     && a.is_llgr_stale == b.is_llgr_stale
                     && a.afi_safi() == b.afi_safi()
-                    && a.next_hop == b.next_hop
+                    && a.next_hop.is_ipv4() == b.next_hop.is_ipv4()
+                    && a.next_hop.is_unspecified() == b.next_hop.is_unspecified()
                     && a.link_local_next_hop == b.link_local_next_hop
                     && a.next_hop_scope == b.next_hop_scope
                     && a.nlri.labels.len() == b.nlri.labels.len()
