@@ -14160,10 +14160,12 @@ impl RibManager {
                     // dirty and forced peers.
                     // A parked member or a dirty ungrouped ORR peer waiting
                     // for its resync tick still has exact Adj-RIB-Out
-                    // admission. Let ordinary deltas (in particular
-                    // withdrawals) through preflight without triggering a
-                    // whole-table resync for every dirty ORR client inside a
-                    // route-change turn or clearing the pending dirty resync.
+                    // admission. For a dirty ORR peer in an ordinary change
+                    // pass, send the delta only when no whole-table operation
+                    // is live and at least two channel slots are free (so one
+                    // slot always remains for the resync tick); otherwise
+                    // defer to the tick below, never building a whole table
+                    // inside a route-change turn.
                     let parked_delta = change_event
                         && !RELEASING
                         && ((member_of.is_some() && self.held_policy_retry_parked(peer))
@@ -14173,7 +14175,10 @@ impl RibManager {
                                 && !self.owed_row_evicted.contains(&peer)
                                 && !self.held_rebuild_due(peer)
                                 && !self.outbound_operation_live(peer)
-                                && !self.outbound_channel_full(peer)));
+                                && self
+                                    .outbound_peers
+                                    .get(&peer)
+                                    .is_some_and(|tx| tx.capacity() >= 2)));
                     let is_dirty = !draining
                         && !parked_delta
                         && self.dirty_peers.contains(&peer)
@@ -14229,7 +14234,9 @@ impl RibManager {
                     // complete EVPN feed, a caller's heal) and still builds it.
                     if (is_dirty && self.owed_row_evicted.contains(&peer))
                         || ((is_dirty || is_force) && self.held_rebuild_due(peer))
-                        || (is_dirty && change_event && member_of.is_some())
+                        || (is_dirty
+                            && change_event
+                            && (member_of.is_some() || self.peer_orr_vantage.contains_key(&peer)))
                         || ((is_dirty || is_force) && self.source_departure.is_some())
                     {
                         self.defer_unsent_outbound_pass(
@@ -15114,6 +15121,16 @@ impl RibManager {
                             unicast_budget = budget;
                             owing_streamed = budget.is_some();
                         }
+                    } else if parked_delta
+                        && member_of.is_none()
+                        && !self.outbound_closing
+                        && !effective_prefixes.is_empty()
+                        && let Some(entry) = self.outbound_credit.get(&peer)
+                    {
+                        unicast_budget = Some(
+                            self.outbound_row_credit()
+                                .saturating_sub(entry.credit.units()),
+                        );
                     }
                     if owing_unicast && !effective_prefixes.is_empty() {
                         self.note_outbound_staging(peer);
@@ -16344,7 +16361,7 @@ impl RibManager {
                                 .map(super::outbound_owing::OwedKey::Unicast),
                         );
                         drain.unstaged.append(&mut drain_unstaged);
-                    } else if !unstaged_prefixes.is_empty() {
+                    } else if !unstaged_prefixes.is_empty() && !self.dirty_peers.contains(&peer) {
                         self.mark_owed(
                             peer,
                             unstaged_prefixes

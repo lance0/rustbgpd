@@ -5272,6 +5272,9 @@ impl RibManager {
     /// writer or live whole-table operation keeps the ordinary retry cadence
     /// instead of spinning at the backlog interval).
     fn orr_resync_runnable(&self) -> bool {
+        if self.peer_orr_vantage.is_empty() || self.dirty_peers.is_empty() {
+            return false;
+        }
         self.dirty_peers.iter().any(|&peer| {
             self.peer_orr_vantage.contains_key(&peer)
                 && self.dirty_unit_due(peer)

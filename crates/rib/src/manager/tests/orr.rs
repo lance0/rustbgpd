@@ -3411,7 +3411,7 @@ async fn expiry_cutoff_is_captured_mid_bgpls_burst_before_post_deadline_updates(
     // Advance paused time past the GrStale deadline while only UPDATE #3 is
     // queued; Poll 2 must capture cutoff=1 before draining UPDATE #3.
     tokio::time::advance(Duration::from_secs(2)).await;
-    let manager = actor.await;
+    let mut manager = actor.await;
     assert_eq!(seen.load(std::sync::atomic::Ordering::SeqCst), 4);
     assert!(!manager.gr_stale_deadlines.contains_key(&gr_peer));
 
@@ -3429,6 +3429,17 @@ async fn expiry_cutoff_is_captured_mid_bgpls_burst_before_post_deadline_updates(
         *events.lock().unwrap(),
         vec!["gr_expired".to_string()],
         "GR expiry must run and withdraw its route before post-deadline UPDATE #4"
+    );
+    while manager.resync_dirty_peers_bounded() {}
+    assert!(manager.dirty_peers.is_empty());
+    let client = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    assert_eq!(
+        orr_peer_exports(&manager, client)
+            .into_iter()
+            .map(|(prefix, next_hop, _)| (prefix, next_hop))
+            .collect::<Vec<_>>(),
+        vec![(Prefix::V4(orr_prefix()), orr_nh_x())],
+        "after the resync tick, the ORR client holds the route UPDATE #4 selects"
     );
 }
 
@@ -4404,10 +4415,11 @@ async fn orr_paced_resync_with_owed_eor_never_sends_eor_before_its_routes() {
         drain_route_chunks(&mut manager);
     }
 
-    // Register an ORR client with a 1-slot channel that is occupied at PeerUp
+    // Register an ORR client with a 2-slot channel that is occupied at PeerUp
     // so its initial dump fails and leaves End-of-RIB owed + client dirty.
     let client = peer_v4(Ipv4Addr::new(10, 50, 0, 1));
-    let (client_tx, mut out_rx) = mpsc::channel(1);
+    let (client_tx, mut out_rx) = mpsc::channel(2);
+    client_tx.try_send(OutboundRouteUpdate::default()).unwrap();
     client_tx.try_send(OutboundRouteUpdate::default()).unwrap();
     manager.handle_update(RibUpdate::PeerUp {
         supersedes: None,
@@ -4435,7 +4447,9 @@ async fn orr_paced_resync_with_owed_eor_never_sends_eor_before_its_routes() {
             .contains(&(Afi::Ipv4, Safi::Unicast))
     );
 
-    // Free the 1-slot channel and hand the manager to `run_actor`.
+    // Free both channel slots (capacity == 2 allows parked_delta while reserving
+    // one slot for the resync tick) and hand the manager to `run_actor`.
+    let _ = out_rx.try_recv().unwrap();
     let _ = out_rx.try_recv().unwrap();
     let handle = tokio::spawn(manager.run());
 
@@ -4574,4 +4588,286 @@ fn orr_paced_resync_second_topology_change_does_not_starve_unserved_clients() {
         served_order, expected,
         "repeated mid-resync topology changes must visit every ORR client in round-robin order without starving later clients"
     );
+}
+
+/// Through `run_actor`: when a slow ORR client's channel is full, a withdrawal
+/// fails, and the writer then frees one slot at a time while unrelated route
+/// changes keep arriving, the unrelated change must not steal that last slot
+/// from the pending resync tick; the tick runs at the 10 ms backlog cadence
+/// and repairs the withdrawn route within a bounded number of ticks.
+#[tokio::test(start_paused = true)]
+async fn orr_full_client_failed_withdrawal_repairs_under_continuous_unrelated_changes() {
+    let (tx, handle) = orr_rr_manager().await;
+    let client = peer_v4(Ipv4Addr::new(10, 70, 0, 1));
+    let (client_tx, mut out_rx) = mpsc::channel(2);
+    tx.send(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        session_id: 0,
+        peer: client,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx: client_tx,
+        export_policy: None,
+        sendable_families: ipv4_sendable(),
+        is_ebgp: false,
+        route_reflector_client: true,
+        orr_vantage: Some(vantage_at_node_a()),
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    })
+    .await
+    .unwrap();
+    let _ = query_orr_status(&tx).await;
+    // Drain initial EoR.
+    let _ = out_rx.try_recv().unwrap();
+
+    let p_withdraw = orr_prefix();
+    let p_fill1 = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 110, 0), 24);
+    let p_fill2 = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 111, 0), 24);
+    announce_unicast(
+        &tx,
+        ORR_SRC_X,
+        vec![ibgp_route(p_withdraw, ORR_SRC_X, orr_nh_x())],
+    )
+    .await;
+    let _ = query_best_routes(&tx).await;
+    // Client has admitted p_withdraw; drain so channel starts empty.
+    let _ = out_rx.try_recv().unwrap();
+
+    // Fill both slots of the 2-slot channel with unread updates (capacity == 0).
+    for p in [p_fill1, p_fill2] {
+        announce_unicast(&tx, ORR_SRC_X, vec![ibgp_route(p, ORR_SRC_X, orr_nh_x())]).await;
+        let _ = query_best_routes(&tx).await;
+    }
+
+    // Topology change marks the full ORR client dirty; then withdraw p_withdraw
+    // while the channel is full so the withdrawal fails and waits on resync.
+    tx.send(feed_update(vec![a_x_link(100)], vec![]))
+        .await
+        .unwrap();
+    tx.send(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: peer_v4(ORR_SRC_X),
+        announced: vec![],
+        withdrawn: vec![(Prefix::V4(p_withdraw), 0)],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    })
+    .await
+    .unwrap();
+    let _ = query_best_routes(&tx).await;
+    // Let the initial 1 s retry arm settle with channel still full.
+    tokio::time::advance(DIRTY_RESYNC_INTERVAL).await;
+    let _ = query_orr_status(&tx).await;
+
+    // Now free exactly ONE slot per step and immediately send a new unrelated
+    // route change before each 10 ms backlog tick. Without reserving one slot
+    // for the resync, each unrelated change steals the freed slot and the
+    // failed withdrawal is never repaired.
+    let start = tokio::time::Instant::now();
+    let mut saw_withdraw = false;
+    for step in 0..4u8 {
+        // Free 1 slot (capacity goes 0 -> 1).
+        let msg = out_rx.try_recv().expect("channel holds queued envelope");
+        if msg
+            .unicast_withdrawals()
+            .any(|&(prefix, _)| prefix == Prefix::V4(p_withdraw))
+        {
+            saw_withdraw = true;
+            break;
+        }
+        // Send an unrelated route change immediately while capacity == 1.
+        let p_other = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 114 + step, 0), 24);
+        announce_unicast(
+            &tx,
+            ORR_SRC_X,
+            vec![ibgp_route(p_other, ORR_SRC_X, orr_nh_x())],
+        )
+        .await;
+        let _ = query_orr_status(&tx).await;
+        // Advance only 10 ms (backlog cadence, NOT 1 s!).
+        tokio::time::advance(DIRTY_RESYNC_BACKLOG_INTERVAL).await;
+        let _ = query_orr_status(&tx).await;
+    }
+    while let Ok(msg) = out_rx.try_recv() {
+        if msg
+            .unicast_withdrawals()
+            .any(|&(prefix, _)| prefix == Prefix::V4(p_withdraw))
+        {
+            saw_withdraw = true;
+        }
+    }
+    assert!(
+        saw_withdraw,
+        "failed withdrawal must be repaired within bounded 10 ms ticks under continuous unrelated changes"
+    );
+    assert!(
+        tokio::time::Instant::now() - start < Duration::from_secs(1),
+        "repair must run at the 10 ms backlog cadence once a slot opens, not wait for the 1 s retry"
+    );
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+/// Across 32 dirty ORR clients with mixed channel states (free >= 2 slots,
+/// 1 slot free, full 0 slots, and a live whole-table operation), an ordinary
+/// route change or withdrawal must do zero whole-table builds in that turn.
+#[test]
+fn orr_32_dirty_clients_mixed_full_and_free_do_zero_whole_table_builds_on_route_change() {
+    let prefixes: Vec<Ipv4Prefix> = (0..16u8)
+        .map(|i| Ipv4Prefix::new(Ipv4Addr::new(198, 51, i, 0), 24))
+        .collect();
+    let clients: Vec<_> = (0..32u8)
+        .map(|i| {
+            (
+                peer_v4(Ipv4Addr::new(10, 80, 0, i + 1)),
+                Some(vantage_at_node_a()),
+            )
+        })
+        .collect();
+    // 2-slot channels so we can put each client into a distinct capacity state.
+    let (mut manager, _tx, mut receivers) = setup_orr_pacing_manager(&clients, &prefixes, 2);
+
+    // Put clients into 4 mixed states before the topology flip + route change:
+    //   i % 4 == 0: 2 free slots (takes parked_delta)
+    //   i % 4 == 1: 1 free slot (defers to tick, never builds whole table)
+    //   i % 4 == 2: 0 free slots / full (defers to tick, never builds whole table)
+    //   i % 4 == 3: live whole-table operation (defers to tick, never builds)
+    let mut live_ops = Vec::new();
+    for (idx, (peer, _)) in clients.iter().enumerate() {
+        let tx = manager.outbound_peers.get(peer).unwrap().clone();
+        match idx % 4 {
+            0 => assert_eq!(tx.capacity(), 2),
+            1 => {
+                tx.try_send(OutboundRouteUpdate::default()).unwrap();
+                assert_eq!(tx.capacity(), 1);
+            }
+            2 => {
+                tx.try_send(OutboundRouteUpdate::default()).unwrap();
+                tx.try_send(OutboundRouteUpdate::default()).unwrap();
+                assert_eq!(tx.capacity(), 0);
+            }
+            _ => {
+                let op = manager.begin_outbound_operation(*peer, 1).unwrap();
+                assert!(manager.outbound_operation_live(*peer));
+                live_ops.push(op);
+            }
+        }
+    }
+
+    // Topology flip marks all 32 clients dirty.
+    manager.handle_update(feed_update(vec![a_x_link(100)], vec![]));
+    assert_eq!(manager.dirty_peers.len(), 32);
+
+    // One ordinary route change + withdrawal turn must do ZERO whole-table builds.
+    let builds_before = manager.adj_rib_out_commit_stats.resync_builds;
+    let p_new = Ipv4Prefix::new(Ipv4Addr::new(203, 0, 115, 1), 24);
+    let ((), work) = grouped_move_work::measured(|| {
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer: peer_v4(ORR_SRC_X),
+            announced: vec![ibgp_route(p_new, ORR_SRC_X, orr_nh_x())],
+            withdrawn: vec![(Prefix::V4(prefixes[0]), 0)],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+    });
+    assert_eq!(
+        manager.adj_rib_out_commit_stats.resync_builds - builds_before,
+        0,
+        "route change with 32 mixed dirty ORR clients must trigger zero whole-table builds"
+    );
+    assert_eq!(
+        work.total("resync winner rows"),
+        0,
+        "route change with 32 mixed dirty ORR clients must walk zero resync winner rows"
+    );
+    assert_eq!(manager.dirty_peers.len(), 32);
+
+    // Clients with >= 2 free slots received the delta while keeping 1 slot free.
+    for (idx, (peer, _)) in clients.iter().enumerate() {
+        if idx % 4 == 0 {
+            let tx = manager.outbound_peers.get(peer).unwrap();
+            assert_eq!(
+                tx.capacity(),
+                1,
+                "parked_delta must leave at least 1 slot free for the resync tick"
+            );
+        }
+    }
+    drop(live_ops);
+    for (_, rx) in &mut receivers {
+        let _ = drain_final_unicast(rx);
+    }
+}
+
+/// A dirty ORR peer's `parked_delta` cuts staging at its remaining outbound
+/// row credit (no credit overrun even on a larger change batch), creates no
+/// spurious `PeerOwing` entries, and lets the next resync tick deliver the
+/// unstaged prefixes cleanly.
+#[test]
+fn orr_parked_delta_respects_remaining_outbound_row_credit() {
+    let prefixes = [orr_prefix()];
+    let client = peer_v4(Ipv4Addr::new(10, 90, 0, 1));
+    let clients = [(client, Some(vantage_at_node_a()))];
+    let (mut manager, _tx, mut receivers) = setup_orr_pacing_manager(&clients, &prefixes, 64);
+    manager.outbound_row_credit_override = Some(4);
+
+    // Topology flip marks the client dirty.
+    manager.handle_update(feed_update(vec![a_x_link(100)], vec![]));
+    assert!(manager.dirty_peers.contains(&client));
+
+    // Send a 16-prefix change batch while dirty: parked_delta must stage at
+    // most the remaining 4 rows of credit, with zero PeerOwing state created.
+    let batch: Vec<Route> = (0..16u8)
+        .map(|i| {
+            ibgp_route(
+                Ipv4Prefix::new(Ipv4Addr::new(203, 0, 116 + i, 0), 24),
+                ORR_SRC_Y,
+                orr_nh_y(),
+            )
+        })
+        .collect();
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: peer_v4(ORR_SRC_Y),
+        announced: batch,
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+
+    assert!(
+        !manager.owing_peers.contains(&client),
+        "dirty ORR peer must not accumulate spurious PeerOwing state from a cut parked_delta"
+    );
+    let mut delta_rows = 0usize;
+    while let Ok(u) = receivers[0].1.try_recv() {
+        delta_rows += u.announce.len() + u.unicast_withdrawals().count();
+    }
+    assert!(
+        (1..=4).contains(&delta_rows),
+        "parked_delta must respect remaining row credit (4), staged {delta_rows} rows"
+    );
+
+    // Next resync tick delivers all 17 prefixes cleanly (1 original + 16 new).
+    let _ = manager.resync_dirty_peers_bounded();
+    assert!(manager.dirty_peers.is_empty());
+    assert_eq!(orr_peer_exports(&manager, client).len(), 17);
 }
