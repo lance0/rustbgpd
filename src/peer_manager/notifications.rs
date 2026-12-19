@@ -836,11 +836,12 @@ impl PeerManager {
             let mut ordered_after_collision = BTreeSet::new();
             let ready = self.deferred_session_notifications.len();
             let mut index = 0;
-            // Batch all peer-table removals across this ordinary cohort into one
-            // import-roster publication, and end the batch before
-            // `finish_notification_round` joins sessions or waits on RIB barriers
-            // so concurrent `GetPolicyStats` readers never observe an exited
-            // session in a stale published roster.
+            // One roster publication per group of ordinary session notices,
+            // before their retirement waits (`finish_notification_round`). The
+            // only await inside this cohort that runs with the batch open is
+            // `replace_unstoppable_primary(..., false)` on `TaskExited`, which
+            // calls `join_exited()` on a task whose exit notice already fired
+            // (and aborts before joining), so that wait is short.
             let batch = self.peers.begin_batch();
             for _ in 0..ready {
                 let Some((peer, notification)) = self.deferred_session_notifications.get(index)
