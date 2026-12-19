@@ -3795,15 +3795,23 @@ fn lifecycle_rejection_prune_reads_follow_the_overlay_not_the_table() {
     );
 }
 
-#[test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "one end-to-end source/target setup and measured withdrawal per K value"
-)]
-fn targeted_unindexed_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
-    const SOURCES: u32 = 2;
-    const LIVE_ROWS: u32 = 64;
-    let rule = |source: Ipv4Addr, id: u32| {
+#[derive(Clone, Copy)]
+enum UnindexedRejectionFamily {
+    FlowSpec,
+    BgpLs,
+    Rtc,
+}
+
+impl UnindexedRejectionFamily {
+    fn afi_safi(self) -> (Afi, Safi) {
+        match self {
+            Self::FlowSpec => (Afi::Ipv4, Safi::FlowSpec),
+            Self::BgpLs => (Afi::BgpLs, Safi::BgpLs),
+            Self::Rtc => (Afi::Ipv4, Safi::RtConstrain),
+        }
+    }
+
+    fn flowspec_route(source: Ipv4Addr, id: u32) -> FlowSpecRoute {
         let mut route = make_flowspec_route(source);
         route.rule.components = vec![rustbgpd_wire::FlowSpecComponent::DestinationPrefix(
             rustbgpd_wire::FlowSpecPrefix::V4(Ipv4Prefix::new(
@@ -3817,64 +3825,135 @@ fn targeted_unindexed_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
             )),
         )];
         route
-    };
+    }
+
+    fn rejected_keys(self, source: Ipv4Addr, withdrawn: u32) -> HashSet<ExactExportKey> {
+        (0..withdrawn)
+            .map(|id| match self {
+                Self::FlowSpec => {
+                    ExactExportKey::FlowSpec(Self::flowspec_route(source, id).selection_key())
+                }
+                Self::BgpLs => ExactExportKey::BgpLs(
+                    make_bgpls_route(source, u8::try_from(id).unwrap(), 100).key(),
+                ),
+                Self::Rtc => ExactExportKey::Rtc(
+                    make_rtc_rib_route(source, u16::try_from(id + 1).unwrap(), 100).key(),
+                ),
+            })
+            .collect()
+    }
+
+    fn announce(
+        self,
+        manager: &mut RibManager,
+        peer: PeerId,
+        source: Ipv4Addr,
+        ids: impl Iterator<Item = u32>,
+    ) {
+        let update = match self {
+            Self::FlowSpec => RibUpdate::RoutesReceived {
+                session_id: 0,
+                peer,
+                announced: vec![],
+                withdrawn: vec![],
+                flowspec_announced: ids.map(|id| Self::flowspec_route(source, id)).collect(),
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            },
+            Self::BgpLs => RibUpdate::BgpLsRoutesReceived {
+                session_id: 0,
+                peer,
+                announced: ids
+                    .map(|id| make_bgpls_route(source, u8::try_from(id).unwrap(), 100))
+                    .collect(),
+                withdrawn: vec![],
+            },
+            Self::Rtc => RibUpdate::RtcRoutesReceived {
+                session_id: 0,
+                peer,
+                announced: ids
+                    .map(|id| make_rtc_rib_route(source, u16::try_from(id + 1).unwrap(), 100))
+                    .collect(),
+                withdrawn: vec![],
+            },
+        };
+        manager.handle_update(update);
+        drain_route_chunks(manager);
+    }
+
+    fn withdraw(self, manager: &mut RibManager, peer: PeerId, source: Ipv4Addr, withdrawn: u32) {
+        let update = match self {
+            Self::FlowSpec => RibUpdate::RoutesReceived {
+                session_id: 0,
+                peer,
+                announced: vec![],
+                withdrawn: vec![],
+                flowspec_announced: vec![],
+                flowspec_withdrawn: (0..withdrawn)
+                    .map(|id| Self::flowspec_route(source, id).selection_key())
+                    .collect(),
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            },
+            Self::BgpLs => RibUpdate::BgpLsRoutesReceived {
+                session_id: 0,
+                peer,
+                announced: vec![],
+                withdrawn: (0..withdrawn)
+                    .map(|id| make_bgpls_route(source, u8::try_from(id).unwrap(), 100).key())
+                    .collect(),
+            },
+            Self::Rtc => RibUpdate::RtcRoutesReceived {
+                session_id: 0,
+                peer,
+                announced: vec![],
+                withdrawn: (0..withdrawn)
+                    .map(|id| make_rtc_rib_route(source, u16::try_from(id + 1).unwrap(), 100).key())
+                    .collect(),
+            },
+        };
+        manager.handle_update(update);
+        drain_route_chunks(manager);
+    }
+    fn expected_visits(self) -> u64 {
+        match self {
+            Self::FlowSpec | Self::BgpLs => 128,
+            // 2 sources * 64 remaining rows plus the local default RTC row in `LOCAL_PEER`.
+            Self::Rtc => 129,
+        }
+    }
+}
+
+fn assert_targeted_unindexed_rejection_retirement_flat(family: UnindexedRejectionFamily) {
+    const SOURCES: u32 = 2;
+    const LIVE_ROWS: u32 = 64;
     let reads = |withdrawn: u32| -> (u64, u64) {
         let mut manager = test_manager();
         let target = peer_v4(Ipv4Addr::new(192, 0, 2, 20));
-        let source = |index: u32| {
-            peer_v4(Ipv4Addr::new(
-                198,
-                51,
-                100,
-                u8::try_from(index + 1).unwrap(),
-            ))
-        };
-        let rejected: Vec<_> = (0..withdrawn)
-            .map(|id| rule(Ipv4Addr::new(198, 51, 100, 1), id))
-            .collect();
-        let rejected_keys: HashSet<_> = rejected
-            .iter()
-            .map(|route| ExactExportKey::FlowSpec(route.selection_key()))
-            .collect();
+        let source_ip = |index: u32| Ipv4Addr::new(198, 51, 100, u8::try_from(index + 1).unwrap());
+        let rejected_keys = family.rejected_keys(source_ip(0), withdrawn);
         let encoder = MockExactExportEncoder::accepting(41);
         encoder.set_profile(41, rejected_keys.clone());
         let mut target_rx = sync_peer_up(
             &mut manager,
             target,
-            (Afi::Ipv4, Safi::FlowSpec),
+            family.afi_safi(),
             Some(encoder),
             false,
         );
         for index in 0..SOURCES {
-            let peer = source(index);
+            let ip = source_ip(index);
+            let peer = peer_v4(ip);
             register_test_peer(&mut manager, peer, 0);
             let base = withdrawn + index * LIVE_ROWS;
-            let mut announced: Vec<_> = (0..LIVE_ROWS)
-                .map(|offset| {
-                    rule(
-                        match peer.addr() {
-                            IpAddr::V4(addr) => addr,
-                            IpAddr::V6(_) => unreachable!(),
-                        },
-                        base + offset,
-                    )
-                })
-                .collect();
+            let mut ids: Vec<u32> = (0..LIVE_ROWS).map(|offset| base + offset).collect();
             if index == 0 {
-                announced.extend(rejected.iter().cloned());
+                ids.extend(0..withdrawn);
             }
-            manager.handle_update(RibUpdate::RoutesReceived {
-                session_id: 0,
-                peer,
-                announced: vec![],
-                withdrawn: vec![],
-                flowspec_announced: announced,
-                flowspec_withdrawn: vec![],
-                evpn_announced: vec![],
-                evpn_withdrawn: vec![],
-                validated_with: None,
-            });
-            drain_route_chunks(&mut manager);
+            family.announce(&mut manager, peer, ip, ids.into_iter());
         }
         while target_rx.try_recv().is_ok() {}
         assert_eq!(manager.peer_unexportable[&target], rejected_keys);
@@ -3882,18 +3961,7 @@ fn targeted_unindexed_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
         let visits_before = manager
             .test_exact_export_liveness_row_visits
             .load(std::sync::atomic::Ordering::Relaxed);
-        manager.handle_update(RibUpdate::RoutesReceived {
-            session_id: 0,
-            peer: source(0),
-            announced: vec![],
-            withdrawn: vec![],
-            flowspec_announced: vec![],
-            flowspec_withdrawn: rejected.iter().map(FlowSpecRoute::selection_key).collect(),
-            evpn_announced: vec![],
-            evpn_withdrawn: vec![],
-            validated_with: None,
-        });
-        drain_route_chunks(&mut manager);
+        family.withdraw(&mut manager, peer_v4(source_ip(0)), source_ip(0), withdrawn);
         assert!(!manager.peer_unexportable.contains_key(&target));
         (
             manager.test_exact_export_liveness_reads - before,
@@ -3905,18 +3973,38 @@ fn targeted_unindexed_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
     };
     let (reads8, visits8) = reads(8);
     let (reads32, visits32) = reads(32);
+    let expected = family.expected_visits();
     assert_eq!(
-        visits8, 128,
+        visits8, expected,
         "retiring 8 dead identities should visit every received row once"
     );
     assert_eq!(
-        visits32, 128,
+        visits32, expected,
         "retiring 32 dead identities should visit every received row once"
+    );
+    assert_eq!(
+        visits8, visits32,
+        "row visits must stay flat between 8 and 32 withdrawn identities"
     );
     assert!(
         reads8 < reads32,
         "the keyed probes stay counted separately from row visits ({reads8} -> {reads32})"
     );
+}
+
+#[test]
+fn targeted_unindexed_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
+    assert_targeted_unindexed_rejection_retirement_flat(UnindexedRejectionFamily::FlowSpec);
+}
+
+#[test]
+fn targeted_bgpls_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
+    assert_targeted_unindexed_rejection_retirement_flat(UnindexedRejectionFamily::BgpLs);
+}
+
+#[test]
+fn targeted_rtc_rejection_retirement_reads_rows_once_flat_in_withdrawn() {
+    assert_targeted_unindexed_rejection_retirement_flat(UnindexedRejectionFamily::Rtc);
 }
 
 /// Every whole-overlay lifecycle prune sweep removes a rejection whose route is

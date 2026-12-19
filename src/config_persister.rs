@@ -2024,6 +2024,10 @@ log_format = "json"
                 read_regular_file_bounded_protected(&published_alias, 1024 * 1024, &published)
                     .is_err()
             );
+            assert!(
+                read_regular_file_bounded_protected(&old_alias, 1024 * 1024, &published).is_err(),
+                "a hardlink to the superseded published inode must stay protected"
+            );
             let replacement = base.join("replacement");
             std::fs::write(&replacement, "benign replacement").unwrap();
             std::fs::rename(&replacement, &path).unwrap();
@@ -2036,6 +2040,95 @@ log_format = "json"
             assert!(
                 read_regular_file_bounded_protected(&published_alias, 1024 * 1024, &published)
                     .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn sighup_carries_superseded_files_and_rejected_reload_keeps_protection() {
+        use rustbgpd_policy::datasets::{
+            SourceFileProtection, read_regular_file_bounded_protected,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let path = base.join("config.toml");
+        let raw = crate::test_support::tier_authorized_uds_test_config(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n[global.telemetry]\nprometheus_addr = \"0.0.0.0:9179\"\nlog_format = \"json\"\n",
+        );
+        std::fs::write(&path, raw).unwrap();
+        let prior = Arc::new(AcceptedConfigSnapshot::load(&path, None).unwrap());
+        let protection = |snapshot: &Arc<AcceptedConfigSnapshot>| {
+            SourceFileProtection::new(vec![path.clone()], Some(path.clone()))
+                .snapshot(snapshot.config_ref().source_file_target.as_ref())
+        };
+        let old_alias = base.join("old-a.rpol");
+        std::fs::hard_link(&path, &old_alias).unwrap();
+        assert!(
+            read_regular_file_bounded_protected(
+                &old_alias,
+                1024 * 1024,
+                &protection(&prior).unwrap()
+            )
+            .is_err()
+        );
+
+        let mut changed = prior.config();
+        changed.global.asn = 65002;
+        let candidate = prior.derive_config(changed).unwrap();
+        let published_b = Arc::clone(&candidate);
+        let (_tx, rx) = mpsc::channel(1);
+        let mut persister =
+            ConfigPersister::new_accepted(rx, path.clone(), Arc::clone(&prior), None);
+        assert_eq!(
+            persister.replace_ack(candidate),
+            ConfigPersistCommitOutcome::PublishedDurable
+        );
+        let published_b_alias = base.join("old-b.rpol");
+        std::fs::hard_link(&path, &published_b_alias).unwrap();
+        let live_bindings = published_b.config_ref().policy.dataset_bindings.clone();
+
+        let mut aliases = vec![old_alias, published_b_alias];
+        let mut running = published_b;
+        for (index, asn) in [65003_u32, 65004, 65005, 65006, 65007, 65008, 65009]
+            .into_iter()
+            .enumerate()
+        {
+            let mut changed = prior.config();
+            changed.global.asn = asn;
+            let generated = prior.derive_config(changed).unwrap();
+            let staged = base.join(format!("config-next-{index}.toml"));
+            std::fs::write(&staged, generated.normalized_toml().as_bytes()).unwrap();
+            std::fs::rename(&staged, &path).unwrap();
+            running = Arc::new(
+                AcceptedConfigSnapshot::load_for_reload(&path, &running, &live_bindings).unwrap(),
+            );
+            let alias = base.join(format!("old-{index}.rpol"));
+            std::fs::hard_link(&path, &alias).unwrap();
+            aliases.push(alias);
+        }
+
+        let full_protection = protection(&running).unwrap();
+        for alias in &aliases {
+            assert!(
+                read_regular_file_bounded_protected(alias, 1024 * 1024, &full_protection).is_err(),
+                "{} must stay refused with a full history",
+                alias.display()
+            );
+        }
+
+        let restore = base.join("restore-current.rpol");
+        std::fs::hard_link(&path, &restore).unwrap();
+        let invalid = base.join("invalid.toml");
+        std::fs::write(&invalid, b"not valid toml = [").unwrap();
+        std::fs::rename(&invalid, &path).unwrap();
+        assert!(AcceptedConfigSnapshot::load_for_reload(&path, &running, &live_bindings).is_err());
+        std::fs::rename(&restore, &path).unwrap();
+        let after_rejection = protection(&running).unwrap();
+        for alias in &aliases[..8] {
+            assert!(
+                read_regular_file_bounded_protected(alias, 1024 * 1024, &after_rejection).is_err(),
+                "{} must survive a rejected reload",
+                alias.display()
             );
         }
     }

@@ -8182,6 +8182,80 @@ test b3 { route { med 10 } expect chain == reject }
         );
     }
 
+    /// An unparameterized policy no test reaches still lists each chain
+    /// branch in IR order with zero counts, flat `if` terms keep an empty
+    /// branch list, and parameterized policies list none because their
+    /// branch layout depends on call arguments.
+    #[test]
+    fn untested_chains_list_zero_branch_skeleton() {
+        let cov = coverage_of(
+            "
+policy chain {
+    term t {
+        if route.med >= 100 { accept }
+        else if route.med >= 50 { accept }
+        else { reject }
+    }
+}
+policy flat { term one { if route.med >= 100 { accept } } }
+policy nested {
+    term n {
+        if route.med >= 100 {
+            if route.local-pref >= 200 { accept }
+            else { set local-pref 150 }
+        }
+    }
+}
+policy parameterized(s: prefix-set) {
+    term t {
+        if route.prefix in s { accept }
+        else if route.med >= 1 { reject }
+    }
+}
+",
+        );
+        assert_eq!(
+            term(&cov, "chain", "t").branches,
+            vec![
+                BranchCoverage {
+                    name: "t.1".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "t.2".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "t".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+            ]
+        );
+        assert_eq!(term(&cov, "flat", "one").branches, []);
+        assert_eq!(
+            term(&cov, "nested", "n").branches,
+            vec![
+                BranchCoverage {
+                    name: "n".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "n.2".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+            ]
+        );
+        assert!(
+            term(&cov, "parameterized", "t").branches.is_empty(),
+            "parameterized policies need call arguments for branch names"
+        );
+    }
+
     /// Non-deciding chains evaluate later branches' guards on fallthrough
     /// (recording `evaluated > 0, matched == 0`), and nested `if` / called
     /// policies with chains attribute each branch independently.
@@ -8392,6 +8466,11 @@ test via_apply {
 ",
         );
         let branches = &term(&cov, "p", "t").branches;
+        assert_eq!(
+            branches.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+            vec!["t.1", "t.3", "t"],
+            "branch names come from the real instantiations: {branches:?}"
+        );
         assert_eq!(
             branches.len(),
             3,
@@ -13565,6 +13644,49 @@ mod callable_policies_review_one {
         let policy = report.policies.iter().find(|p| p.name == policy).unwrap();
         let term = policy.terms.iter().find(|t| t.name == term).unwrap();
         (term.evaluated, term.matched)
+    }
+
+    /// A callee with 10,000 modify-only terms is attributed in linear
+    /// probes, not a fresh scan of the callee's terms per inlined term.
+    #[test]
+    fn call_attribution_lookups_stay_linear_in_callee_terms() {
+        use std::fmt::Write as _;
+        const TERMS: usize = 10_000;
+        let mut source = String::from("policy lib {\n");
+        for k in 0..TERMS {
+            writeln!(source, "term t{k} {{ set med {} }}", k % 100).unwrap();
+        }
+        source.push_str(
+            "}\npolicy caller { term t { apply lib; accept } }\n\
+             test one { route { prefix 192.0.2.0/24 } expect caller == accept }\n",
+        );
+        let file = RpolFile::parse(&source).expect("clean rpol");
+        super::super::coverage::reset_credit_term_probes();
+        let (report, cov) = file.run_tests_with_coverage();
+        assert!(report.all_passed(), "{:?}", report.failures);
+        let lib = cov
+            .policies
+            .iter()
+            .find(|policy| policy.name == "lib")
+            .unwrap();
+        assert_eq!(lib.status.label(), "tested");
+        assert_eq!(lib.terms.len(), TERMS);
+        assert!(
+            lib.terms
+                .iter()
+                .all(|term| term.evaluated == 1 && term.matched == 1),
+            "every callee term must be credited by the walk"
+        );
+        let probes = super::super::coverage::credit_term_probes();
+        assert!(
+            probes >= TERMS,
+            "every inlined term needs at least one name lookup ({probes})"
+        );
+        assert!(
+            probes <= 2 * cov.terms_total(),
+            "attribution probes {probes} for {} source terms",
+            cov.terms_total()
+        );
     }
 
     /// A call whose callee emits no term of its own still names the

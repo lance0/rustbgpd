@@ -36,11 +36,13 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ir::{CompiledPolicy, MatchExpr};
+use crate::sets::SetStore;
 
 use super::ast::{
     ActionStmt, CallArg, CmpOp, CommunityArg, Expr, ForSource, IfStmt, Rhs, SourceFile, Stmt,
     TermDef, ValueExprAst,
 };
+use super::lower::Lowerer;
 use super::typeck::{Field, fold_const, optional_field, resolve_field, value_field_of};
 use super::{Span, Spanned};
 
@@ -252,8 +254,36 @@ impl CoverageReport {
     }
 }
 
-type BranchKey = (u32, usize, usize);
+#[cfg(test)]
+thread_local! {
+    static CREDIT_TERM_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
 
+#[cfg(test)]
+pub(super) fn reset_credit_term_probes() {
+    CREDIT_TERM_PROBES.with(|probes| probes.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn credit_term_probes() -> usize {
+    CREDIT_TERM_PROBES.with(std::cell::Cell::get)
+}
+
+/// Resolve an inlined IR term's source term with one lookup. The test-only
+/// probe counts candidate source terms compared; call attribution must stay
+/// linear in the number of inlined terms, not quadratic in the callee's
+/// term count.
+fn credit_term_index(lookup: &HashMap<String, usize>, ir_term: &str) -> Option<usize> {
+    let base = ir_term.split('.').next().unwrap_or(ir_term);
+    let found = lookup.get(base).copied();
+    #[cfg(test)]
+    if found.is_some() {
+        CREDIT_TERM_PROBES.with(|probes| probes.set(probes.get() + 1));
+    }
+    found
+}
+
+type BranchKey = (u32, usize, usize);
 fn span_key(span: Span) -> BranchKey {
     (span.file, span.start, span.end)
 }
@@ -271,6 +301,9 @@ pub(super) struct CoverageAccum {
     /// Policy name → `policies` index.
     index: HashMap<String, usize>,
     policies: Vec<PolicyCoverage>,
+    /// One source-name → term-index lookup per policy, parallel to
+    /// `policies`, so call attribution resolves an inlined term in O(1).
+    term_lookup: Vec<HashMap<String, usize>>,
     /// `(policy_slot, term_idx) ->` source branch [`Span`] parallel to
     /// `policies[policy_slot].terms[term_idx].branches`, so differently shaped
     /// instantiations of the same policy aggregate by source branch identity
@@ -354,10 +387,78 @@ impl CoverageAccum {
             .enumerate()
             .map(|(i, p)| (p.name.clone(), i))
             .collect();
+        let term_lookup = policies
+            .iter()
+            .map(|p| {
+                p.terms
+                    .iter()
+                    .enumerate()
+                    .map(|(i, term)| (term.name.clone(), i))
+                    .collect()
+            })
+            .collect();
         Self {
             index,
             policies,
+            term_lookup,
             branch_spans: HashMap::new(),
+        }
+    }
+
+    /// Compile each untested unparameterized policy once, after the tests,
+    /// to list its chain branches with zero counts. Parameterized policies
+    /// are skipped because their branch layout depends on call arguments.
+    fn seed_unparameterized_branches(
+        &mut self,
+        file: &SourceFile,
+        tables: &super::lower::SetTables,
+    ) {
+        let mut lowerer = Lowerer::from_tables(file, tables);
+        let mut store = SetStore::new();
+        for (slot, def) in file.policies.iter().enumerate() {
+            if self.policies[slot].status != PolicyTestStatus::Untested || !def.params.is_empty() {
+                continue;
+            }
+            let (compiled, row_branches) = lowerer.compile_plain_with_branches(def, &mut store);
+            self.record_zero_branches(slot, &compiled, &row_branches);
+        }
+    }
+
+    fn record_zero_branches(
+        &mut self,
+        slot: usize,
+        compiled: &CompiledPolicy,
+        row_branches: &[Option<Span>],
+    ) {
+        let src_count = self.policies[slot].terms.len();
+        let mut branches: Vec<Vec<(Span, String)>> = (0..src_count).map(|_| Vec::new()).collect();
+        let mut src = 0usize;
+        let mut walk = CallWalk::default();
+        for (i, term) in compiled.terms.iter().enumerate() {
+            let Some(ir_name) = term.name.as_deref() else {
+                continue;
+            };
+            while src < src_count && !belongs(ir_name, &self.policies[slot].terms[src].name) {
+                src += 1;
+            }
+            if src >= src_count {
+                break;
+            }
+            let row_branch = row_branches.get(i).copied().flatten();
+            let own = walk.step(ir_name, &term.guard, false, false, row_branch);
+            if own && let Some(span) = row_branch {
+                let name = ir_name.split('/').next().unwrap_or(ir_name);
+                if !branches[src].iter().any(|(existing, _)| *existing == span) {
+                    branches[src].push((span, name.to_string()));
+                }
+            }
+        }
+        let terms = &mut self.policies[slot].terms;
+        for (src_idx, (term, list)) in terms.iter_mut().zip(branches).enumerate() {
+            let spans = self.branch_spans.entry((slot, src_idx)).or_default();
+            for (span, name) in list {
+                record_branch(&mut term.branches, spans, span, &name, false, false);
+            }
         }
     }
 
@@ -485,11 +586,7 @@ impl CoverageAccum {
             let Some(&slot) = self.index.get(credit.policy) else {
                 continue;
             };
-            let Some(src) = self.policies[slot]
-                .terms
-                .iter()
-                .position(|term| belongs(credit.term, &term.name))
-            else {
+            let Some(src) = credit_term_index(&self.term_lookup[slot], credit.term) else {
                 continue;
             };
             per_call
@@ -542,8 +639,13 @@ impl CoverageAccum {
         }
     }
 
-    /// Finalize: mark apply-only policies and attach the static lints.
-    pub(super) fn finish(mut self, file: &SourceFile) -> CoverageReport {
+    /// Finalize: mark apply-only policies, seed untested branch skeletons
+    /// and attach the static lints.
+    pub(super) fn finish(
+        mut self,
+        file: &SourceFile,
+        tables: &super::lower::SetTables,
+    ) -> CoverageReport {
         // `apply` edges: policy → targets (a static reference walk —
         // whether the guard containing the apply ever evaluates is
         // exactly the fact we cannot attribute; see module docs).
@@ -575,6 +677,7 @@ impl CoverageAccum {
                 }
             }
         }
+        self.seed_unparameterized_branches(file, tables);
         CoverageReport {
             policies: self.policies,
             lints: lints(file),
@@ -774,6 +877,8 @@ fn own_guard_is_true(guard: &MatchExpr) -> bool {
 /// itself, a statement-numbered `<src>.<n>` form, or a term inlined under a
 /// call, `<src>/<call>:...`.
 fn belongs(ir: &str, src: &str) -> bool {
+    #[cfg(test)]
+    CREDIT_TERM_PROBES.with(|probes| probes.set(probes.get() + 1));
     ir.strip_prefix(src)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '/']))
 }
