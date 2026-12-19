@@ -774,18 +774,7 @@ impl PeerManager {
         &mut self,
         index: usize,
     ) -> Option<SessionNotification> {
-        let (owner, notification) = self.deferred_session_notifications.remove(index)?;
-        if index < self.deferred_runnable_prefix {
-            self.deferred_runnable_prefix -= 1;
-        }
-        Some(self.finalize_released_notification(owner, notification))
-    }
-
-    fn finalize_released_notification(
-        &mut self,
-        owner: Option<PeerKey>,
-        mut notification: SessionNotification,
-    ) -> SessionNotification {
+        let (owner, mut notification) = self.deferred_session_notifications.remove(index)?;
         if let SessionNotification::MaxPrefixWarning {
             session_id,
             family,
@@ -807,7 +796,7 @@ impl PeerManager {
                 self.deferred_session_notification_counts.remove(&owner);
             }
         }
-        notification
+        Some(notification)
     }
 
     /// Capture one finite outer round. Nested drains keep one peer's notices
@@ -842,51 +831,52 @@ impl PeerManager {
                 self.defer_session_notification(owner, notification);
             }
         }
-        // Pass 1: partition the captured notifications in O(ready) so every
-        // ordinary (non-collision) notification not ordered behind an earlier
-        // collision of its own peer sits at the front, while keeping all
-        // remaining entries in `self.deferred_session_notifications` so nested
-        // same-peer drains still observe them in arrival order.
-        let mut ordered_after_collision = BTreeSet::new();
-        let ready = self.deferred_session_notifications.len();
-        let mut runnable = VecDeque::new();
-        let mut deferred = VecDeque::new();
-        for _ in 0..ready {
-            let Some((peer, notification)) = self.deferred_session_notifications.pop_front() else {
-                break;
-            };
-            #[cfg(test)]
-            {
-                self.deferred_notification_scan_visits += 1;
-            }
-            let collision = self.is_collision_notification(&notification);
-            if collision
-                || peer
-                    .as_ref()
-                    .is_some_and(|peer| ordered_after_collision.contains(peer))
-            {
-                if let Some(peer) = &peer {
-                    ordered_after_collision.insert(peer.clone());
-                }
-                deferred.push_back((peer, notification));
-            } else {
-                runnable.push_back((peer, notification));
-            }
-        }
-        self.deferred_runnable_prefix = runnable.len();
-        runnable.extend(deferred);
-        self.deferred_session_notifications = runnable;
-        self.drain_leading_non_collision_cohort(false).await;
-
-        // Pass 2: drain remaining deferred collisions and any notifications
-        // unblocked behind them (or appended by nested drains) from the front
-        // in O(1) per entry without rescanning the tail.
-        while let Some((_, front)) = self.deferred_session_notifications.front() {
-            if self.is_collision_notification(front) {
+        loop {
+            let mut retirements = Vec::new();
+            let mut ordered_after_collision = BTreeSet::new();
+            let ready = self.deferred_session_notifications.len();
+            let mut index = 0;
+            for _ in 0..ready {
+                let Some((peer, notification)) = self.deferred_session_notifications.get(index)
+                else {
+                    break;
+                };
                 #[cfg(test)]
                 {
                     self.deferred_notification_scan_visits += 1;
                 }
+                let collision = self.is_collision_notification(notification);
+                if collision
+                    || peer
+                        .as_ref()
+                        .is_some_and(|peer| ordered_after_collision.contains(peer))
+                {
+                    if let Some(peer) = peer {
+                        ordered_after_collision.insert(peer.clone());
+                    }
+                    index += 1;
+                    continue;
+                }
+                let notification = self
+                    .release_deferred_session_notification(index)
+                    .expect("the captured notification remains queued");
+                self.drain_ready_session_lifecycle_notifications();
+                super::boxed(|| {
+                    self.handle_one_session_notification(notification, &mut retirements)
+                })
+                .await;
+            }
+            self.finish_notification_round(retirements).await;
+            // A newly deferred ordinary retirement belongs to the next
+            // finite cohort; only collision selection runs on its own.
+            if self.deferred_session_notifications.is_empty() {
+                break;
+            }
+            if self
+                .deferred_session_notifications
+                .front()
+                .is_some_and(|(_, notification)| self.is_collision_notification(notification))
+            {
                 let notification = self
                     .release_deferred_session_notification(0)
                     .expect("the deferred collision remains queued");
@@ -896,46 +886,17 @@ impl PeerManager {
                 })
                 .await;
                 self.finish_notification_round(retirements).await;
-            } else {
-                self.deferred_runnable_prefix = self
-                    .deferred_session_notifications
-                    .iter()
-                    .take_while(|(_, notification)| !self.is_collision_notification(notification))
-                    .count();
-                self.drain_leading_non_collision_cohort(true).await;
             }
+            // Unrelated notices found by a nested drain form the next finite batch.
         }
-        self.deferred_runnable_prefix = 0;
         self.session_notification_depth -= 1;
     }
 
-    async fn drain_leading_non_collision_cohort(&mut self, count_visits: bool) {
-        let mut retirements = Vec::new();
-        while self.deferred_runnable_prefix > 0 {
-            let Some((_, front)) = self.deferred_session_notifications.front() else {
-                self.deferred_runnable_prefix = 0;
-                break;
-            };
-            if self.is_collision_notification(front) {
-                self.deferred_runnable_prefix = 0;
-                break;
-            }
-            #[cfg(test)]
-            if count_visits {
-                self.deferred_notification_scan_visits += 1;
-            }
-            #[cfg(not(test))]
-            let _ = count_visits;
-            let notification = self
-                .release_deferred_session_notification(0)
-                .expect("the leading non-collision notification remains queued");
-            self.drain_ready_session_lifecycle_notifications();
-            super::boxed(|| self.handle_one_session_notification(notification, &mut retirements))
-                .await;
-        }
-        self.finish_notification_round(retirements).await;
-    }
-
+    /// Only notifications that can resolve a live collision run outside the
+    /// ordinary cohort. Treating ordinary `OpenReceived` notices as non-colliding
+    /// lets peer B's ordinary OPEN run ahead of an earlier queued collision of
+    /// peer A, which is safe because A's collision is decided from A's live
+    /// state when A is handled (RFC 4271 §6.8).
     fn is_collision_notification(&self, notification: &SessionNotification) -> bool {
         match notification {
             SessionNotification::OpenReceived { session_id, .. } => {

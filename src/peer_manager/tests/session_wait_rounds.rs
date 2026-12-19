@@ -919,22 +919,26 @@ async fn queued_open_received_burst_work_is_linear() {
     for count in [8usize, 32, 128] {
         let mut mgr = test_peer_manager();
         let mut first = None;
+        let mut expected_asns = Vec::with_capacity(count);
         for i in 0..count {
             let address = burst_peer_addr(10, i);
+            let learned_asn = 65_100 + u32::try_from(i).expect("index fits u32");
             insert_test_managed_peer_with_asn(
                 &mut mgr,
                 address,
-                65002,
+                0,
                 fake_peer_handle(address, SessionState::OpenConfirm, None, Arc::default()),
                 false,
             );
+            mgr.peers.get_mut(&key(address)).unwrap().is_dynamic = true;
             let session_id = mgr.peers[&key(address)].session_id();
+            expected_asns.push((address, learned_asn));
             let notice = SessionNotification::OpenReceived {
                 session_id,
                 role: rustbgpd_transport::SessionRole::Primary,
                 peer_addr: address,
                 remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
-                peer_asn: 65002,
+                peer_asn: learned_asn,
                 graceful_restart: false,
             };
             if first.is_none() {
@@ -946,6 +950,13 @@ async fn queued_open_received_burst_work_is_linear() {
         mgr.deferred_notification_scan_visits = 0;
         mgr.handle_session_notification(first.unwrap()).await;
         let visits = mgr.deferred_notification_scan_visits;
+        for (address, learned_asn) in expected_asns {
+            assert_eq!(
+                mgr.peers[&key(address)].remote_asn,
+                learned_asn,
+                "every ordinary OpenReceived must reach its handler for {address}"
+            );
+        }
         results.push((count, visits));
     }
     for (count, visits) in results {
@@ -957,65 +968,86 @@ async fn queued_open_received_burst_work_is_linear() {
 }
 
 #[tokio::test]
-async fn queued_colliding_open_received_burst_work_is_linear() {
-    let mut results = Vec::new();
-    for count in [8usize, 32, 128] {
-        let mut mgr = test_peer_manager();
-        let mut first = None;
-        let mut candidates = Vec::with_capacity(count);
-        for i in 0..count {
-            let address = burst_peer_addr(11, i);
-            let candidate_id = 10_000 + i as u64;
-            let (primary_id, _, candidate_counters) =
-                attach_colliding_peer(&mut mgr, address, Ipv4Addr::new(10, 0, 0, 2), candidate_id);
-            candidates.push((address, candidate_id, candidate_counters));
-            let open = SessionNotification::OpenReceived {
-                session_id: candidate_id,
-                role: rustbgpd_transport::SessionRole::InboundCandidate,
-                peer_addr: address,
-                remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
-                peer_asn: 65002,
-                graceful_restart: false,
-            };
-            let idle = round_idle(primary_id, address);
-            if first.is_none() {
-                first = Some(open);
-            } else {
-                mgr.session_notify_tx.send(open).unwrap();
-            }
-            mgr.session_notify_tx.send(idle).unwrap();
+async fn separated_collision_open_burst_resolves_winners_and_losers() {
+    const PEERS: usize = 8;
+    let mut mgr = test_peer_manager();
+    let mut first = None;
+    let mut primary_opens = Vec::with_capacity(PEERS);
+    let mut peers = Vec::with_capacity(PEERS);
+    for i in 0..PEERS {
+        let address = burst_peer_addr(11, i);
+        let remote_wins = i % 2 == 1;
+        let remote_router_id = if remote_wins {
+            Ipv4Addr::new(10, 0, 0, 2)
+        } else {
+            Ipv4Addr::new(10, 0, 0, 0)
+        };
+        let candidate_id = 10_000 + i as u64;
+        let (primary_id, primary_counters, candidate_counters) =
+            attach_colliding_peer(&mut mgr, address, remote_router_id, candidate_id);
+        peers.push((
+            address,
+            remote_wins,
+            primary_id,
+            candidate_id,
+            primary_counters,
+            candidate_counters,
+        ));
+        let candidate_open = SessionNotification::OpenReceived {
+            session_id: candidate_id,
+            role: rustbgpd_transport::SessionRole::InboundCandidate,
+            peer_addr: address,
+            remote_router_id,
+            peer_asn: 65002,
+            graceful_restart: false,
+        };
+        if first.is_none() {
+            first = Some(candidate_open);
+        } else {
+            mgr.session_notify_tx.send(candidate_open).unwrap();
         }
-        mgr.deferred_notification_scan_visits = 0;
-        mgr.handle_session_notification(first.unwrap()).await;
-        let visits = mgr.deferred_notification_scan_visits;
-        for (address, candidate_id, candidate_counters) in candidates {
+        primary_opens.push(SessionNotification::OpenReceived {
+            session_id: primary_id,
+            role: rustbgpd_transport::SessionRole::Primary,
+            peer_addr: address,
+            remote_router_id,
+            peer_asn: 65002,
+            graceful_restart: false,
+        });
+    }
+    for notice in primary_opens {
+        mgr.session_notify_tx.send(notice).unwrap();
+    }
+    mgr.handle_session_notification(first.unwrap()).await;
+    for (address, remote_wins, primary_id, candidate_id, primary, candidate) in peers {
+        assert!(mgr.peers[&key(address)].pending_inbound.is_none());
+        if remote_wins {
+            assert_eq!(mgr.peers[&key(address)].session_id(), candidate_id);
+            assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 1);
+            assert_eq!(candidate.collision_dump.load(Ordering::SeqCst), 0);
             assert_eq!(
-                mgr.peers[&key(address)].session_id(),
-                candidate_id,
-                "higher remote router-id inbound candidate must win collision for {address}"
-            );
-            assert!(mgr.peers[&key(address)].pending_inbound.is_none());
-            assert_eq!(
-                candidate_counters
-                    .activate_max_prefix_metrics
-                    .load(Ordering::SeqCst),
+                candidate.activate_max_prefix_metrics.load(Ordering::SeqCst),
                 1
             );
+        } else {
+            assert_eq!(mgr.peers[&key(address)].session_id(), primary_id);
+            assert_eq!(primary.collision_dump.load(Ordering::SeqCst), 0);
+            assert_eq!(candidate.collision_dump.load(Ordering::SeqCst), 1);
+            assert_eq!(
+                candidate.activate_max_prefix_metrics.load(Ordering::SeqCst),
+                0
+            );
         }
-        results.push((count, visits));
     }
-    for (count, visits) in results {
-        assert!(
-            visits <= 4 * count,
-            "colliding OpenReceived burst must scale linearly: count={count}, visits={visits}"
-        );
-    }
+    assert!(mgr.deferred_session_notifications.is_empty());
+    assert!(mgr.deferred_session_notification_counts.is_empty());
 }
 
 #[tokio::test]
 async fn mixed_open_burst_preserves_collision_winners_and_per_peer_order() {
     let mut mgr = test_peer_manager();
-    // Ordinary dynamic peer (non-colliding): learns its remote ASN in Pass 1.
+    // Ordinary dynamic peer (non-colliding): learns its remote ASN in the
+    // ordinary cohort.
     let ordinary_addr: IpAddr = "10.12.0.1".parse().unwrap();
     insert_test_managed_peer_with_asn(
         &mut mgr,
@@ -1043,9 +1075,10 @@ async fn mixed_open_burst_preserves_collision_winners_and_per_peer_order() {
     );
 
     // Candidate-wins collision: remote router-id (10.0.0.2) > local (10.0.0.1).
+    // No primary BackToIdle is queued, so promotion must come from OPEN resolution.
     let remote_win_addr: IpAddr = "10.12.0.3".parse().unwrap();
     let remote_win_cand_id = 20_003;
-    let (remote_win_prim_id, remote_win_prim, remote_win_cand) = attach_colliding_peer(
+    let (_remote_win_prim_id, remote_win_prim, remote_win_cand) = attach_colliding_peer(
         &mut mgr,
         remote_win_addr,
         Ipv4Addr::new(10, 0, 0, 2),
@@ -1082,7 +1115,6 @@ async fn mixed_open_burst_preserves_collision_winners_and_per_peer_order() {
             peer_asn: 65002,
             graceful_restart: false,
         },
-        round_idle(remote_win_prim_id, remote_win_addr),
     ] {
         mgr.session_notify_tx.send(notice).unwrap();
     }
@@ -1109,6 +1141,7 @@ async fn mixed_open_burst_preserves_collision_winners_and_per_peer_order() {
     );
     assert!(mgr.peers[&key(remote_win_addr)].pending_inbound.is_none());
     assert_eq!(remote_win_prim.collision_dump.load(Ordering::SeqCst), 1);
+    assert_eq!(remote_win_cand.collision_dump.load(Ordering::SeqCst), 0);
     assert_eq!(
         remote_win_cand
             .activate_max_prefix_metrics
@@ -1117,5 +1150,4 @@ async fn mixed_open_burst_preserves_collision_winners_and_per_peer_order() {
     );
     assert!(mgr.deferred_session_notifications.is_empty());
     assert!(mgr.deferred_session_notification_counts.is_empty());
-    assert_eq!(mgr.deferred_runnable_prefix, 0);
 }

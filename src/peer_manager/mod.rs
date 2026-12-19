@@ -1073,9 +1073,6 @@ pub struct PeerManager {
     /// they belong to a different peer, with the peer their session resolved
     /// to. Empty whenever the depth is zero.
     deferred_session_notifications: VecDeque<(Option<PeerKey>, SessionNotification)>,
-    /// Leading entries of `deferred_session_notifications` that belong to the
-    /// active non-collision cohort, adjusted when a nested drain removes one.
-    deferred_runnable_prefix: usize,
     /// Per-peer count of `deferred_session_notifications`, so a fence scans
     /// the queue only when its own peer has an entry there.
     deferred_session_notification_counts: HashMap<PeerKey, usize>,
@@ -2420,7 +2417,6 @@ impl PeerManager {
             session_notification_depth: 0,
             owned_walk: None,
             deferred_session_notifications: VecDeque::new(),
-            deferred_runnable_prefix: 0,
             deferred_session_notification_counts: HashMap::new(),
             deferred_warning_crossings: HashMap::new(),
             #[cfg(test)]
@@ -3804,7 +3800,6 @@ impl PeerManager {
             debug_assert!(
                 self.session_notification_depth == 0
                     && self.deferred_session_notifications.is_empty()
-                    && self.deferred_runnable_prefix == 0
                     && self.deferred_session_notification_counts.is_empty()
             );
             let links_handled = self.link_check.handled;
