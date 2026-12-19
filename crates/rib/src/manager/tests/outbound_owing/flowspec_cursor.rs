@@ -900,7 +900,7 @@ fn flowspec_marker_under_churn() {
     for family in FAMILIES {
         for width in [16, 17, 32] {
             let (mut manager, mut receiver) = start_owed(family, 32, 16);
-            for list in &mut manager.owed_flowspec_rows {
+            for list in manager.owed_flowspec_rows.as_mut() {
                 list.sort_starting_log();
             }
             let rows = super::super::churn_until_marker(all(32), 16, width, |batch| {
@@ -974,7 +974,7 @@ fn weighted_marker_under_churn() {
 /// visit the first sixteen keys even though every rule keeps moving.
 fn mid_sweep(family: (Afi, Safi)) -> (RibManager, Receiver) {
     let (mut manager, mut receiver) = start_owed(family, 40, 8);
-    for list in &mut manager.owed_flowspec_rows {
+    for list in manager.owed_flowspec_rows.as_mut() {
         list.sort_starting_log();
     }
     tick(&mut manager, &mut receiver);
