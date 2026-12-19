@@ -1110,16 +1110,18 @@ state lasts for the one step, a RIB batch and the step's refreshes, not for
 the whole change. If the change fails part-way, only the peers of the steps
 it reached were touched, and only those are restored.
 
-Elapsed time does not roll
-the change back. Neither the forward walk nor a rollback has a total deadline;
-each is bounded by a two-minute stall timeout, measured from the last piece of
-work it completed, inside the 30-minute settlement budget described in
+Elapsed time does not roll the change back, and no walk has a total deadline.
+After the first group of peers has moved, the forward walk and its rollback
+have a two-minute stall timeout, measured from the last piece of work it
+completed, inside the 30-minute settlement budget described in
 [the settlement watchdog guide](../how-to/settlement-watchdog.md). For the
 forward walk that is one peer's session policy change (or the whole change of
 a peer that is a step of its own), one RIB command, or the Route Refreshes of
-one step; for a rollback it is one RIB command. A change is rolled back when
-a peer refuses or fails its step, or when the walk completes nothing for two
-minutes; a rollback that stalls the same way fences. The log reports a walk
+one step; for a rollback it is one RIB command. The first group of peers has
+no two-minute stall check: if it stops making progress, only the settlement
+budget ends it. A later walk is rolled back when a peer refuses or fails its
+step, or when it completes nothing for two minutes; a rollback that stalls
+the same way fences. The log reports a walk
 over more than one peer with `authoritative policy walk started`, then a progress line about every ten seconds, as units
 complete (`authoritative policy walk in progress`, or `paced export-policy
 walk in progress` inside a batch), and the `reload generation phase timing`
