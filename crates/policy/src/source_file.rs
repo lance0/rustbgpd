@@ -608,6 +608,7 @@ impl SourceFileProtection {
                     Err(error)
                         if (error.kind() == io::ErrorKind::PermissionDenied
                             || error.raw_os_error() == Some(libc::ENOTDIR))
+                            && metadata.nlink() == 1
                             && self
                                 .protected_identities
                                 .iter()
@@ -993,6 +994,45 @@ mod tests {
                 .is_err(),
             "an unreadable config path without identity must fail closed"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_protected_path_refuses_a_hard_link_to_its_replacement() {
+        let (dir, target, config) = fixture();
+        let base = dir.path().canonicalize().unwrap();
+        let secrets = base.join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let admitted = base.join("admitted");
+        std::fs::create_dir(&admitted).unwrap();
+        let credential = secrets.join("credential.key");
+        std::fs::write(&credential, "old secret").unwrap();
+        let source = admitted.join("safe.rpol");
+        std::fs::write(&source, "safe").unwrap();
+        let identity = SourceFileIdentity::capture(&credential).expect("identity");
+        let protection = SourceFileProtection::new(vec![credential.clone()], Some(config))
+            .with_protected_identities(vec![(credential.clone(), identity)])
+            .snapshot(Some(&target))
+            .unwrap();
+        let replacement = secrets.join("replacement");
+        std::fs::write(&replacement, "replacement secret").unwrap();
+        std::fs::rename(&replacement, &credential).unwrap();
+        let alias = admitted.join("alias.rpol");
+        std::fs::hard_link(&credential, &alias).unwrap();
+        let _guard = set_mode(&secrets, 0o000);
+        if std::fs::metadata(&credential).is_ok() {
+            eprintln!("skipped: this process bypasses directory search permission");
+            return;
+        }
+        assert!(
+            protection
+                .check_opened(&alias, &std::fs::metadata(&alias).unwrap())
+                .is_err(),
+            "a hard link to the replacement credential must stay refused"
+        );
+        protection
+            .check_opened(&source, &std::fs::metadata(&source).unwrap())
+            .expect("a single-link unrelated source must stay readable");
     }
 
     #[cfg(unix)]

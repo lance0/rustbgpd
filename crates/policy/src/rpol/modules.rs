@@ -561,7 +561,7 @@ impl Resolver<'_> {
             };
             // An excluded file reads exactly like one outside the roots.
             let inside = if self.confined {
-                canon.parent().is_some_and(admitted)
+                canon.parent().is_some_and(admitted) && !self.excluded.protects_path(&canon)
             } else {
                 admitted(&canon)
             };
@@ -910,6 +910,81 @@ mod tests {
         )
         .expect("the confined loader accepts the admitted root copy");
         assert_eq!(file.modules().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn confined_import_skips_protected_first_hit_for_a_later_root_copy() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let main_dir = dir.path().canonicalize().expect("canonical tempdir");
+        let shared = main_dir.join("shared");
+        write(&shared, "lib.rpol", BOGONS);
+        let main = main_dir.join("main.rpol");
+        let main_text = "import \"lib.rpol\"\n\
+             policy p { term t { if route.prefix in bogons { reject } } }";
+        let protection_for = |protected: &Path| {
+            crate::datasets::SourceFileProtection::new(vec![protected.to_path_buf()], None)
+                .confined()
+        };
+        let outside = tempfile::tempdir().expect("tempdir");
+        write(outside.path(), "real.rpol", BOGONS);
+        write(&main_dir, "main.rpol", main_text);
+        for variant in ["missing", "outside", "protected"] {
+            let _ = std::fs::remove_file(main_dir.join("lib.rpol"));
+            let protected = if variant == "protected" {
+                write(&main_dir, "lib.rpol", BOGONS);
+                main_dir.join("lib.rpol")
+            } else if variant == "outside" {
+                std::os::unix::fs::symlink(
+                    outside.path().join("real.rpol"),
+                    main_dir.join("lib.rpol"),
+                )
+                .expect("symlink");
+                main_dir.join("not-protected")
+            } else {
+                main_dir.join("not-protected")
+            };
+            let file = RpolFile::load_canonical(
+                &main,
+                std::slice::from_ref(&shared),
+                true,
+                DEFAULT_MAX_GRAPH_BYTES,
+                &protection_for(&protected),
+            )
+            .expect("missing, outside and protected first hits resolve from the later root");
+            assert_eq!(file.modules().len(), 2, "{variant}");
+        }
+        // An outside first hit and a protected first hit behave alike without
+        // a later copy: both escape, neither reads as missing.
+        let _ = std::fs::remove_file(shared.join("lib.rpol"));
+        let _ = std::fs::remove_file(main_dir.join("lib.rpol"));
+        std::os::unix::fs::symlink(outside.path().join("real.rpol"), main_dir.join("lib.rpol"))
+            .expect("symlink");
+        let outside_err = RpolFile::load_canonical(
+            &main,
+            std::slice::from_ref(&shared),
+            true,
+            DEFAULT_MAX_GRAPH_BYTES,
+            &protection_for(&main_dir.join("not-protected")),
+        )
+        .expect_err("an outside first hit escapes");
+        let _ = std::fs::remove_file(main_dir.join("lib.rpol"));
+        write(&main_dir, "lib.rpol", BOGONS);
+        let protected_err = RpolFile::load_canonical(
+            &main,
+            std::slice::from_ref(&shared),
+            true,
+            DEFAULT_MAX_GRAPH_BYTES,
+            &protection_for(&main_dir.join("lib.rpol")),
+        )
+        .expect_err("a protected first hit escapes");
+        let _ = std::fs::remove_file(shared.join("lib.rpol"));
+        let outside_text = outside_err.render(false);
+        let protected_text = protected_err.render(false);
+        assert!(outside_text.contains("escapes the configured policy roots"));
+        assert!(protected_text.contains("escapes the configured policy roots"));
+        assert!(!outside_text.contains("cannot resolve import"));
+        assert!(!protected_text.contains("cannot resolve import"));
     }
 
     #[cfg(unix)]
