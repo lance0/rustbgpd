@@ -1377,6 +1377,33 @@ fn make_indexed_route(index: u32, next_hop: Ipv4Addr) -> Route {
     )
 }
 
+/// Rotate one page or more back to the tail after each admitted page.
+/// These fixtures only replace existing keys: cardinality at the marker
+/// proves coverage. Return the latest versions for the convergence check.
+fn churn_until_marker(
+    mut rows: Vec<(u32, u32)>,
+    step: usize,
+    width: usize,
+    mut page: impl FnMut(&[(u32, u32)]) -> (usize, usize, usize),
+) -> Vec<(u32, u32)> {
+    let n = rows.len();
+    let mut batch = Vec::with_capacity(width);
+    for round in 0..2 * n.div_ceil(step) {
+        let (markers, keys, later) = page(&batch);
+        if markers != 0 {
+            assert_eq!((markers, keys, later), (1, n, 0));
+            return rows;
+        }
+        batch.clear();
+        for offset in 0..width {
+            let row = &mut rows[(round * step + offset) % n];
+            row.1 += 1;
+            batch.push(*row);
+        }
+    }
+    panic!("no End-of-RIB within two passes: {n} keys, step {step}, churn {width}");
+}
+
 /// Drain every queued outbound update and fold to the final advertised
 /// VPN state: key → the last announced route.
 fn drain_final_vpn(
