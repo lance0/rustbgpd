@@ -394,11 +394,13 @@ for c in examples/*/config.toml; do
   ./target/release/rustbgpd --check --strict "$c"                 # expect: config OK
 done
 
-# The compose starter (examples/docker-compose/rustbgpd.toml) names a token
-# path that only exists inside the container; repoint it to check it here.
-sed "s#/run/rustbgpd/grpc-test-only-operator.token#$PWD/tests/fixtures/grpc-test-only-operator.token#" \
+# The compose starter copies the public token to a daemon-owned 0600 file
+# before starting; reproduce that copy so the strict check stays clean.
+install -D -m 600 tests/fixtures/grpc-test-only-operator.token /tmp/compose-check.token
+sed "s#/run/rustbgpd/grpc-test-only-operator.token#/tmp/compose-check.token#" \
   examples/docker-compose/rustbgpd.toml > /tmp/compose-check.toml
 ./target/release/rustbgpd --check --strict /tmp/compose-check.toml # expect: config OK
+rm -f /tmp/compose-check.token /tmp/compose-check.toml
 
 # Guards must exit non-zero:
 ./target/release/rustbgpd --stdout                              # --stdout without --init-config

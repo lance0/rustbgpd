@@ -3717,12 +3717,22 @@ fn detect_run_context() -> &'static str {
 /// mount namespace and effective user and group; without one (first deploy)
 /// host paths are judged on mode alone.
 fn credential_file_checks(document: &toml::Value, process: Option<LocalProcess>) -> Vec<Check> {
-    use crate::credential_file::{CredentialKind, Verdict, assess};
-
     let daemon = process.and_then(|process| {
         let status = process.read_file("status")?;
         parse_proc_status_identity(&status)
     });
+    credential_file_checks_resolved(document, daemon, |path| match process {
+        Some(process) => process_config_path(process.pid, path),
+        None => path.to_path_buf(),
+    })
+}
+
+fn credential_file_checks_resolved(
+    document: &toml::Value,
+    daemon: Option<crate::credential_file::DaemonIdentity>,
+    resolve: impl Fn(&Path) -> PathBuf,
+) -> Vec<Check> {
+    use crate::credential_file::{CredentialKind, Verdict, assess};
     let telemetry = document.get("global").and_then(|g| g.get("telemetry"));
     let mut checks = Vec::new();
     let mut sources = Vec::new();
@@ -3780,18 +3790,19 @@ fn credential_file_checks(document: &toml::Value, process: Option<LocalProcess>)
             let Some(configured) = table.get(field).and_then(toml::Value::as_str) else {
                 continue;
             };
-            let path = match process {
-                Some(process) => process_config_path(process.pid, Path::new(configured)),
-                None => PathBuf::from(configured),
-            };
+            let path = resolve(Path::new(configured));
             let name = format!("credentials.{listener}.{field}");
+            // Metadata and the ACL are both read from the daemon's resolved
+            // path, but a replacement between metadata and getxattr can still
+            // swap them: doctor is a diagnostic; the daemon judges its opened
+            // handle.
             let (status, detail) = match fs::metadata(&path) {
                 Err(error) => (
                     CheckStatus::Warn,
                     format!("{label} file {configured} could not be inspected: {error}"),
                 ),
                 Ok(metadata) => {
-                    match assess(Path::new(configured), label, kind, &metadata, daemon) {
+                    match assess(Path::new(configured), &path, label, kind, &metadata, daemon) {
                         Verdict::Accept => (
                             CheckStatus::Ok,
                             format!("{label} file {configured} passes the daemon's file checks"),
@@ -9895,6 +9906,73 @@ paths = ["x"]
         ))
         .unwrap();
         assert!(credential_file_checks(&disabled, None).is_empty());
+    }
+
+    /// The doctor's resolved path supplies the metadata and the ACL; the
+    /// configured path is only the message. Simulated ACL paths stand in for a
+    /// root-owned 0440 systemd credential the test user cannot create.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn credential_file_checks_read_the_service_acl_from_the_daemon_view() {
+        use crate::credential_file::{DaemonIdentity, set_service_credential_paths_for_test};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = private_tempdir();
+        let configured = dir.path().join("configured-token");
+        let resolved = dir.path().join("daemon-token");
+        for path in [&configured, &resolved] {
+            fs::write(path, b"x\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let configured_text = configured.display().to_string();
+        let document: toml::Value = toml::from_str(&format!(
+            "[global.telemetry.grpc_uds]\ntoken_file = {configured_text:?}\n"
+        ))
+        .unwrap();
+        let resolve = |path: &Path| {
+            if path == configured.as_path() {
+                resolved.clone()
+            } else {
+                path.to_path_buf()
+            }
+        };
+        let status = |checks: Vec<Check>| {
+            assert_eq!(checks.len(), 1);
+            checks.into_iter().next().unwrap()
+        };
+
+        // The daemon's view has the exact ACL; the doctor's own path does not.
+        set_service_credential_paths_for_test(vec![resolved.clone()]);
+        let daemon_view = status(credential_file_checks_resolved(
+            &document,
+            Some(DaemonIdentity::current()),
+            resolve,
+        ));
+        // Only the doctor's own path has it; the daemon's view must win.
+        set_service_credential_paths_for_test(vec![configured.clone()]);
+        let doctor_view = status(credential_file_checks_resolved(
+            &document,
+            Some(DaemonIdentity::current()),
+            resolve,
+        ));
+        set_service_credential_paths_for_test(Vec::new());
+        assert_eq!(
+            (daemon_view.status, doctor_view.status),
+            (CheckStatus::Ok, CheckStatus::Warn),
+            "daemon: {}; doctor: {}",
+            daemon_view.detail,
+            doctor_view.detail
+        );
+        assert!(
+            daemon_view.detail.contains(&configured_text),
+            "{}",
+            daemon_view.detail
+        );
+        assert!(
+            doctor_view.detail.contains(&configured_text),
+            "{}",
+            doctor_view.detail
+        );
     }
 
     #[test]

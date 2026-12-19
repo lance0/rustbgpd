@@ -3,9 +3,15 @@ services:
     build:
       context: ../..
       target: dev
+    command:
+      - /bin/sh
+      - -c
+      - install -D -m 600 /run/rustbgpd-fixture/grpc-test-only-operator.token
+        /run/rustbgpd/grpc-test-only-operator.token
+        && exec rustbgpd /etc/rustbgpd/config.toml
     volumes:
       - ./rustbgpd.toml:/etc/rustbgpd/config.toml:ro
-      - ../../tests/fixtures/grpc-test-only-operator.token:/run/rustbgpd/grpc-test-only-operator.token:ro
+      - ../../tests/fixtures/grpc-test-only-operator.token:/run/rustbgpd-fixture/grpc-test-only-operator.token:ro
     environment:
       RUSTBGPD_TOKEN_FILE: /run/rustbgpd/grpc-test-only-operator.token
       RUST_LOG: info,rustbgpd_bmp=debug

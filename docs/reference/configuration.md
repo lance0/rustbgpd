@@ -884,7 +884,18 @@ credential paths. Symlinks are followed and their target is judged.
 | Readable or writable by a group other than the daemon's | `token_file`; listener and dial-out `tls_key_file` | Accepted with a warning |
 
 Mode `0600` owned by the daemon user, or `0640` owned by `root:<daemon group>`
-(the packaged config pattern, `root:rustbgpd`), passes silently. A warning
+(the packaged config pattern, `root:rustbgpd`), passes silently. On Linux, the
+single ACL exception is a root-owned mode `0440` secret whose
+`system.posix_acl_access` contains exactly the read-only entry for the daemon's
+uid (the pattern systemd `LoadCredential=` uses under `DynamicUser=`); it
+passes silently as an exception to the mode and owner rules above. This is not
+a general ACL check: a file that already passes those rules is accepted without
+reading its ACL, and a file that fails them with any other ACL (including any
+extra user or group entry or write permission) still warns. Container secret
+defaults (Kubernetes secret volumes
+commonly mount files as 0644 root-owned, and Docker Swarm secrets as 0444) are
+readable by every user inside the container, so they warn but are accepted;
+prefer a daemon-owned 0600 copy or 0640 owned by `root:<daemon group>`. A warning
 names the file, its mode and owner, and the remedy. Listener warnings are
 logged once per load or reload as `grpc_credential_file_permissions`, never per
 request, and count toward `--check --strict`, which exits 1 on a warning.
@@ -893,9 +904,8 @@ checks `credentials.gnmi_dialout.targets[i].<field>`. Dial-out permission
 warnings are reported by doctor and connection reads; they do not count toward
 `--check --strict`. Certificates, CA bundles and CRLs are public and are
 checked for regular-file type, world-writable mode, and size.
-Warnings rather than refusals
-keep existing deployments that mount a shared token, such as the lab and
-Compose examples, running while they are tightened.
+Warnings rather than refusals keep existing deployments that mount a shared
+token, such as container secret defaults, running while they are tightened.
 
 **ADR-0064 principals:** `principal` gives `grpc_authz` records a stable
 operator-controlled identity, and it is

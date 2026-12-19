@@ -5,7 +5,8 @@
 #
 # Usage:
 #   docker compose up -d --build
-# The rustbgpd service sets RUSTBGPD_TOKEN_FILE for in-container rbgp calls.
+# The rustbgpd service copies the public test-only token to a daemon-owned
+# 0600 file and sets RUSTBGPD_TOKEN_FILE for in-container rbgp calls.
 #   docker compose exec rustbgpd rbgp -s http://127.0.0.1:50051 neighbor
 #   docker compose exec rustbgpd rbgp -s http://127.0.0.1:50051 top
 #
@@ -28,7 +29,9 @@ services:
     command:
       - /bin/sh
       - -c
-      - cp -n /etc/rustbgpd/config.template.toml /var/lib/rustbgpd/config.toml
+      - install -D -m 600 /run/rustbgpd-fixture/grpc-test-only-operator.token
+        /run/rustbgpd/grpc-test-only-operator.token
+        && cp -n /etc/rustbgpd/config.template.toml /var/lib/rustbgpd/config.toml
         && exec rustbgpd /var/lib/rustbgpd/config.toml
     volumes:
       - ./rustbgpd.toml:/etc/rustbgpd/config.template.toml:ro
@@ -36,8 +39,11 @@ services:
       # It inherits the image directory's rustbgpd ownership on first use.
       - rustbgpd-state:/var/lib/rustbgpd
       # Public test-only credential shared with the interop harness. It is a
-      # runnable example, never a production secret.
-      - ../../tests/fixtures/grpc-test-only-operator.token:/run/rustbgpd/grpc-test-only-operator.token:ro
+      # runnable example, never a production secret. The command above copies
+      # it to a daemon-owned 0600 file before the daemon starts.
+      - ../../tests/fixtures/grpc-test-only-operator.token:/run/rustbgpd-fixture/grpc-test-only-operator.token:ro
+    tmpfs:
+      - /run/rustbgpd:uid=999,gid=999,mode=0700
     environment:
       RUSTBGPD_TOKEN_FILE: /run/rustbgpd/grpc-test-only-operator.token
     networks:
