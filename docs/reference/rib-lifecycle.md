@@ -1167,6 +1167,13 @@ call may finish one prefix beyond that budget. The extra work depends on the
 paths and announcer entries for that prefix. Each new walk starts its own
 discard count. End-of-RIB still follows the family's outstanding delivery.
 
+Fresh prefixes that keep arriving in ascending order ahead of the release
+walk postpone the post-release End-of-RIB and late joiners, even at a
+constant route count, so a per-peer prefix limit does not bound it. Those
+new routes are still selected and sent, and the release finishes with exact
+routes and End-of-RIB once the input stops. Replaced, withdrawn and
+flapping routes do not postpone it.
+
 A per-client-best group releases the same way on main. Its prefixes are
 ranked in bounded steps, staged together as one group delta, and sent to
 16 members a step. A stage holds prefixes of one batch and closes at
