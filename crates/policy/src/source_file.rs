@@ -339,6 +339,8 @@ pub struct SourceFileProtection {
     pub files: Vec<PathBuf>,
     pub config_file: Option<PathBuf>,
     backups: Option<Arc<BackupSnapshot>>,
+    #[cfg(unix)]
+    protected_identities: Vec<FileIdentity>,
     confined: bool,
 }
 
@@ -350,6 +352,8 @@ impl SourceFileProtection {
             files,
             config_file,
             backups: None,
+            #[cfg(unix)]
+            protected_identities: Vec::new(),
             confined: false,
         }
     }
@@ -372,6 +376,13 @@ impl SourceFileProtection {
     pub fn snapshot(self, target: Option<&SourceFileTarget>) -> io::Result<Self> {
         #[cfg(unix)]
         let mut self_ = self;
+        #[cfg(unix)]
+        for path in &self_.files {
+            count!(fixed_stats);
+            if let Ok(metadata) = std::fs::metadata(path) {
+                self_.protected_identities.push(FileIdentity::of(&metadata));
+            }
+        }
         #[cfg(unix)]
         if let Some(target) = target {
             count!(directory_checks);
@@ -528,6 +539,12 @@ impl SourceFileProtection {
         }
         #[cfg(unix)]
         {
+            if self
+                .protected_identities
+                .contains(&FileIdentity::of(metadata))
+            {
+                return Err(denied());
+            }
             if let Some(backups) = &self.backups {
                 if backups.identities.contains(&FileIdentity::of(metadata)) {
                     return Err(denied());
@@ -550,7 +567,10 @@ impl SourceFileProtection {
                 match std::fs::metadata(protected) {
                     Ok(other) if same_file(metadata, &other) => return Err(denied()),
                     Ok(_) => {}
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error)
+                        if error.kind() == io::ErrorKind::NotFound
+                            || error.kind() == io::ErrorKind::PermissionDenied
+                            || error.raw_os_error() == Some(libc::ENOTDIR) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -832,6 +852,52 @@ mod tests {
         assert!(protection.inventory_changed());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn renamed_protected_file_is_still_refused_by_identity() {
+        let (dir, target, config) = fixture();
+        let base = dir.path().canonicalize().unwrap();
+        let secrets = base.join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let credential = secrets.join("credential.key");
+        std::fs::write(&credential, "secret").unwrap();
+        let protection = SourceFileProtection::new(vec![credential.clone()], Some(config))
+            .snapshot(Some(&target))
+            .unwrap();
+        let renamed = secrets.join("renamed.key");
+        std::fs::rename(&credential, &renamed).unwrap();
+        assert!(
+            protection
+                .check_opened(&renamed, &std::fs::metadata(&renamed).unwrap())
+                .is_err(),
+            "renaming a protected file must not expose it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_protected_path_does_not_block_unrelated_reads() {
+        let (dir, target, config) = fixture();
+        let base = dir.path().canonicalize().unwrap();
+        let secrets = base.join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let credential = secrets.join("credential.key");
+        std::fs::write(&credential, "secret").unwrap();
+        let source = base.join("safe.rpol");
+        std::fs::write(&source, "safe").unwrap();
+        let protection = SourceFileProtection::new(vec![credential.clone()], Some(config))
+            .snapshot(Some(&target))
+            .unwrap();
+        let _guard = set_mode(&secrets, 0o000);
+        if std::fs::metadata(&credential).is_ok() {
+            eprintln!("skipped: this process bypasses directory search permission");
+            return;
+        }
+        protection
+            .check_opened(&source, &std::fs::metadata(&source).unwrap())
+            .expect("an unrelated source must stay readable");
+    }
+
     #[test]
     fn backup_inventory_refuses_aliases_but_allows_unrelated_hardlinks() {
         let (dir, target, config) = fixture();
@@ -1085,7 +1151,9 @@ mod tests {
         );
         assert_eq!(work.source_opens, 0);
         assert_eq!(work.source_stats, 0);
-        assert_eq!(work.fixed_stats, 2);
+        // The fixed stats count target verification plus one protected-file
+        // identity capture.
+        assert_eq!(work.fixed_stats, 3);
         assert_eq!(work.directory_checks, 2);
         assert_eq!(work.reads, 0);
         drop(protection);
@@ -1104,7 +1172,9 @@ mod tests {
         assert_eq!(work.directory_opens, 1);
         assert_eq!(work.source_opens, 0);
         assert_eq!(work.source_stats, 0);
-        assert_eq!(work.fixed_stats, 0);
+        // The protected-file identity capture still precedes the refused
+        // inventory.
+        assert_eq!(work.fixed_stats, 1);
         assert_eq!(work.directory_checks, 1);
         assert_eq!(work.reads, 0);
     }

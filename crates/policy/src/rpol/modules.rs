@@ -553,25 +553,52 @@ impl Resolver<'_> {
             candidates.push(importer_dir);
         }
         candidates.extend(self.roots.iter().cloned());
-        let Some(canon) = candidates
-            .iter()
-            .find_map(|dir| dir.join(rel).canonicalize().ok())
-        else {
-            self.diags.push(Diagnostic::coded(
-                DiagnosticCode::Resolve,
-                import.span,
-                format!("cannot resolve import {:?}", import.node),
-                "not found relative to this file or any configured policy root",
-            ));
+        let mut outside = None;
+        let mut resolved = None;
+        for dir in &candidates {
+            let Ok(canon) = dir.join(rel).canonicalize() else {
+                continue;
+            };
+            // An excluded file reads exactly like one outside the roots.
+            let inside = if self.confined {
+                canon.parent().is_some_and(admitted)
+            } else {
+                admitted(&canon)
+            };
+            if inside {
+                resolved = Some(canon);
+                break;
+            }
+            outside.get_or_insert(canon);
+        }
+        let Some(canon) = resolved else {
+            if let Some(outside) = outside {
+                self.diags.push(
+                    Diagnostic::coded(
+                        DiagnosticCode::Resolve,
+                        import.span,
+                        format!(
+                            "import {:?} escapes the configured policy roots",
+                            import.node
+                        ),
+                        format!("resolves to {}", outside.display()),
+                    )
+                    .with_note(
+                        "imports (including symlink targets) must stay under the main file's \
+                         directory or a configured policy root",
+                    ),
+                );
+            } else {
+                self.diags.push(Diagnostic::coded(
+                    DiagnosticCode::Resolve,
+                    import.span,
+                    format!("cannot resolve import {:?}", import.node),
+                    "not found relative to this file or any configured policy root",
+                ));
+            }
             return None;
         };
-        // An excluded file reads exactly like one outside the roots.
-        let inside = if self.confined {
-            canon.parent().is_some_and(admitted)
-        } else {
-            admitted(&canon)
-        };
-        if !inside || self.excluded.protects_path(&canon) {
+        if self.excluded.protects_path(&canon) {
             self.diags.push(
                 Diagnostic::coded(
                     DiagnosticCode::Resolve,
@@ -841,6 +868,31 @@ mod tests {
         );
         let file = load(dir.path(), "main.rpol").expect("clean load");
         assert_eq!(file.modules().len(), 2, "symlink and target are one module");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn import_uses_an_admitted_root_copy_when_the_first_hit_escapes() {
+        let outside = tempfile::tempdir().expect("tempdir");
+        write(outside.path(), "lib.rpol", BOGONS);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let shared = dir.path().join("shared");
+        write(&shared, "lib.rpol", BOGONS);
+        std::os::unix::fs::symlink(outside.path().join("lib.rpol"), dir.path().join("lib.rpol"))
+            .expect("symlink");
+        write(
+            dir.path(),
+            "main.rpol",
+            "import \"lib.rpol\"\n\
+             policy p { term t { if route.prefix in bogons { reject } } }",
+        );
+        let file = RpolFile::load(
+            &dir.path().join("main.rpol"),
+            &[shared],
+            DEFAULT_MAX_GRAPH_BYTES,
+        )
+        .expect("the admitted root copy must resolve");
+        assert_eq!(file.modules().len(), 2);
     }
 
     #[cfg(unix)]

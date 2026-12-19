@@ -1045,13 +1045,18 @@ never relative to the file's own directory: with
 `/etc/x/main.rpol` and `/etc/x/lib` both listed in `rpol_roots`,
 `import "lib/common.rpol"` in `main.rpol` is refused, while
 `import "common.rpol"` resolves. Listing `/etc/x` in `rpol_roots` admits both.
+A candidate outside confinement is skipped when a later admitted root has the
+same relative import path. Parents derived from `.rpol` and dataset paths join
+the policy directories only when they resolve to a directory; a non-directory
+parent never becomes a file root.
 The candidate's gRPC TLS and token file paths must be ones the running config
 already uses. The file each of those paths resolved to when the config was
 accepted is not admitted as a policy source until the next accepted reload,
 across API commits, and neither is the file the path resolves to when a
 candidate is loaded; a credential symlink rotated in between therefore keeps
-both its old and its new target out. The check follows the configured path, so
-a credential file moved aside by rename is not covered under its new name.
+both its old and its new target out. A protected credential file moved aside
+by rename is still refused under its new name by the identity recorded when
+the config was accepted.
 Operator callers may stage candidate sources
 elsewhere, including on `ApplyEvpnRuntime`. For every API caller, compile and
 dataset errors for those files report path, line and column without quoting file text; `rbgp policy check`

@@ -1,6 +1,20 @@
 use super::*;
 
 #[test]
+fn non_directory_parent_of_rpol_file_is_not_recorded_as_a_file_root() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let plain = dir.path().join("plain");
+    fs::write(&plain, "not a directory").unwrap();
+    let mut config = parse(valid_toml()).expect("config");
+    config.policy.rpol_files = vec![plain.join("child.rpol").display().to_string()];
+    let limits = config.candidate_source_limits();
+    assert!(
+        !limits.root_files.contains(&plain.canonicalize().unwrap()),
+        "a derived parent that is not a directory must not become a file root"
+    );
+}
+
+#[test]
 fn rpol_default_action_survives_imported_parameterized_chain_splicing() {
     use rustbgpd_policy::{PolicyAction, RouteContext};
 

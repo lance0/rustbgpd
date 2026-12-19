@@ -1337,28 +1337,30 @@ impl Config {
                 })
         };
         let mut configured_roots: BTreeMap<PathBuf, Option<AcceptedSourceRoot>> = BTreeMap::new();
-        for raw in self
+        for (raw, directory_only) in self
             .policy
             .rpol_roots
             .iter()
-            .map(PathBuf::from)
+            .map(|root| (PathBuf::from(root), false))
             .chain(
                 self.policy
                     .rpol_files
                     .iter()
-                    .filter_map(|path| parent(path)),
+                    .filter_map(|path| parent(path))
+                    .map(|parent| (parent, true)),
             )
             .chain(
                 self.policy
                     .datasets
                     .values()
-                    .filter_map(|dataset| parent(&dataset.path)),
+                    .filter_map(|dataset| parent(&dataset.path))
+                    .map(|parent| (parent, true)),
             )
         {
             if configured_roots.contains_key(&raw) {
                 continue;
             }
-            let current = resolve_root(&raw);
+            let current = resolve_root(&raw).filter(|root| !directory_only || root.is_dir);
             let accepted = if let Some(prior_entry) =
                 prior.and_then(|limits| limits.configured_roots.get(&raw))
             {
@@ -1371,7 +1373,8 @@ impl Config {
                 prior_entry.clone()
             } else {
                 current
-            };
+            }
+            .filter(|root| !directory_only || root.is_dir);
             configured_roots.insert(raw, accepted);
         }
         let mut roots = Vec::new();
