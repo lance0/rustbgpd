@@ -741,13 +741,18 @@ mod tests {
             communities_add: vec![0xFDE8_03E7],
             ..Default::default()
         };
-        let mut slots = Vec::new();
-        for peers in [8, 32] {
+        let slots = |peers, render_path, attach_partition| {
             let mut memo = ExportMemo::default();
-            for source in &sources {
-                memo.aspath_str(source);
+            let mut partition = ExportIntern::default();
+            if attach_partition {
+                memo.attach(&mut partition);
             }
-            assert!(memo.entries.values().all(|e| e.modified.capacity() == 0));
+            if render_path {
+                for source in &sources {
+                    memo.aspath_str(source);
+                }
+                assert!(memo.entries.values().all(|e| e.modified.capacity() == 0));
+            }
             for source in &sources {
                 let (first, _) = memo.apply(source, &edit);
                 for _ in 1..peers {
@@ -756,12 +761,11 @@ mod tests {
                 }
             }
             assert_eq!(memo.outcomes(), sources.len());
-            slots.push(
-                memo.entries
-                    .values()
-                    .map(|e| e.modified.capacity())
-                    .sum::<usize>(),
-            );
+            let capacity = memo
+                .entries
+                .values()
+                .map(|e| e.modified.capacity())
+                .sum::<usize>();
             let other = RouteModifications {
                 set_med: Some(200),
                 ..Default::default()
@@ -769,8 +773,20 @@ mod tests {
             let (second, _) = memo.apply(&sources[0], &other);
             assert!(second.attributes.contains(&PathAttribute::Med(200)));
             assert_eq!(memo.outcomes(), sources.len() + 1);
+            capacity
+        };
+        for peers in [8, 32] {
+            assert_eq!(
+                [
+                    slots(peers, true, false),
+                    slots(peers, false, false),
+                    slots(peers, false, true),
+                    slots(peers, true, true),
+                ],
+                [sources.len(); 4],
+                "{peers} peers: rendered, fresh, attached fresh, attached rendered"
+            );
         }
-        assert_eq!(slots, [sources.len(); 2]);
     }
 
     #[test]
