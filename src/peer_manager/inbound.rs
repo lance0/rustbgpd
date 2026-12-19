@@ -1747,6 +1747,7 @@ impl PeerManager {
         primary_notification_failures: u32,
     ) {
         let retained_connection = old_handle.retained_connection_state();
+        let import_claim_predates_change = old_handle.import_claim_predates_change();
         let registration = old_handle.rib_registration_state();
         let end_retention = old_handle.session_end_retention_state();
         self.retiring_sessions
@@ -1768,6 +1769,7 @@ impl PeerManager {
                 new_session_id,
                 &registration,
                 end_retention,
+                import_claim_predates_change,
             );
         }
         if let Some(managed) = self.peers.get(peer_key)

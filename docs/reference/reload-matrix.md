@@ -359,9 +359,11 @@ counts as an import change. A down static neighbor with stale routes
 blocks that dataset reload before publication. A retained dynamic neighbor
 does not: rustbgpd withdraws its old routes only if the generation commits.
 A rollback, unchanged contents or an export-only reference leaves them alone.
-While the session's disconnect notice is still queued, the member is
-still on the active roster. If the dataset preflight refuses the reload,
-nothing changes. Retry after the member leaves that roster.
+A dynamic member that was connected during the change and could have accepted
+routes under the discarded policy is different: rollback withdraws those
+retained routes. While the session's disconnect notice is still queued, the
+member is still on the active roster. If the dataset preflight refuses the
+reload, nothing changes. Retry after the member leaves that roster.
 
 For an accept-any range (`remote_asn = 0`), the import policy at acceptance
 includes the external `honor_blackhole` and `honor_graceful_shutdown` rules
@@ -381,9 +383,10 @@ withdrawal at the next import commit. An [honor change](#honor-knob-partial-appl
 reports `known_partial` and retries on the next sequential SIGHUP if the
 peer manager answers but cannot confirm the withdrawal. Losing the peer
 manager's reply stops the daemon for recovery. So does an unconfirmed
-withdrawal at generation commit, during final SIGHUP snapshot adoption
-or after a configuration transaction has persisted. Restart the daemon
-before making another change in those cases.
+withdrawal at generation commit, during final SIGHUP snapshot adoption,
+after a configuration transaction has persisted, or on a configuration
+transaction rollback. Restart the daemon before making another change in
+those cases.
 
 After an import policy change, the peer must replay its routes under the new
 chain. This includes catalog and named-set edits that change the peer's

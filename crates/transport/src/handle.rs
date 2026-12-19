@@ -2036,6 +2036,20 @@ impl RetainedConnectionState {
         current.redial.is_some() || matches!(current.claim, ImportClaim::Bound { .. })
     }
 
+    /// Whether this connection was already down before the uncommitted
+    /// import change and never became Established since. A retirement in
+    /// that state keeps its pre-change retained rows on rollback.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn import_claim_predates_change(&self) -> bool {
+        matches!(
+            self.lock_ref().claim,
+            ImportClaim::Bound {
+                predates_change: true
+            }
+        )
+    }
+
     /// Any live claim: a retention already bound to the change, or an
     /// Established install still owing its replay.
     pub(crate) fn import_retention_claim(&self) -> bool {
@@ -3186,6 +3200,14 @@ impl PeerHandle {
     #[must_use]
     pub fn capture_import_retention_purge(&self) -> bool {
         self.gr_retained_connection.import_purge()
+    }
+
+    /// Whether this session was already down before the uncommitted import
+    /// change and never reached Established since.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn import_claim_predates_change(&self) -> bool {
+        self.gr_retained_connection.import_claim_predates_change()
     }
 
     /// Whether an import change still owes this session something: a
