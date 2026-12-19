@@ -472,15 +472,8 @@ impl CandidateSourceLimits {
                 self.protected_files.push(file.clone());
             }
         }
-        for (path, identity) in &accepted.protected_identities {
-            if !self
-                .protected_identities
-                .iter()
-                .any(|(recorded_path, recorded)| recorded_path == path && recorded == identity)
-            {
-                self.protected_identities.push((path.clone(), *identity));
-            }
-        }
+        self.protected_identities
+            .clone_from(&accepted.protected_identities);
     }
 
     /// Whether `dir` is, or lies under, a root accepted as a directory.
@@ -1339,18 +1332,11 @@ impl Config {
         self.candidate_source_limits_with_prior(None)
     }
 
-    /// Build candidate-source confinement limits for this config. When `prior`
-    /// is supplied (a SIGHUP reload over an accepted snapshot), any configured
-    /// root path that also appeared in `prior` keeps its previously resolved
-    /// canonical target and file/directory kind rather than following a
-    /// symlink or replacement swapped in between; a root whose configured path
-    /// is new or changed in the config text resolves fresh and is adopted.
-    pub(crate) fn candidate_source_limits_with_prior(
+    fn candidate_configured_roots(
         &self,
         prior: Option<&CandidateSourceLimits>,
-    ) -> CandidateSourceLimits {
+    ) -> BTreeMap<PathBuf, Option<AcceptedSourceRoot>> {
         let parent = |path: &str| std::path::Path::new(path).parent().map(PathBuf::from);
-        let canonical = |path: PathBuf| path.canonicalize().ok();
         let resolve_root = |path: &std::path::Path| {
             path.canonicalize()
                 .ok()
@@ -1387,28 +1373,48 @@ impl Config {
             let accepted = if let Some(prior_entry) =
                 prior.and_then(|limits| limits.configured_roots.get(&raw))
             {
-                let prior_root = prior_entry
-                    .clone()
-                    .filter(|root| !directory_only || root.is_dir);
-                if prior_root.is_some() {
-                    if current != prior_root {
-                        tracing::warn!(
-                            configured_root = %raw.display(),
-                            "reload: configured policy root changed on disk without a config change; keeping the previously accepted confinement root"
-                        );
+                match prior_entry {
+                    None => {
+                        if current.is_some() {
+                            tracing::warn!(
+                                configured_root = %raw.display(),
+                                "reload: configured policy root changed on disk without a config change; keeping the previously accepted confinement root"
+                            );
+                        }
+                        None
                     }
-                    prior_root
-                } else {
-                    // A prior file root cannot serve as a derived directory
-                    // parent; adopt the current directory resolution instead
-                    // of logging that a dropped root is being kept.
-                    current
+                    Some(root) if directory_only && !root.is_dir => None,
+                    Some(root) => {
+                        let prior_root = Some(root.clone());
+                        if current != prior_root {
+                            tracing::warn!(
+                                configured_root = %raw.display(),
+                                "reload: configured policy root changed on disk without a config change; keeping the previously accepted confinement root"
+                            );
+                        }
+                        prior_root
+                    }
                 }
             } else {
                 current
             };
             configured_roots.insert(raw, accepted);
         }
+        configured_roots
+    }
+
+    /// Build candidate-source confinement limits for this config. When `prior`
+    /// is supplied (a SIGHUP reload over an accepted snapshot), any configured
+    /// root path that also appeared in `prior` keeps its previously resolved
+    /// canonical target and file/directory kind rather than following a
+    /// symlink or replacement swapped in between; a root whose configured path
+    /// is new or changed in the config text resolves fresh and is adopted.
+    pub(crate) fn candidate_source_limits_with_prior(
+        &self,
+        prior: Option<&CandidateSourceLimits>,
+    ) -> CandidateSourceLimits {
+        let canonical = |path: PathBuf| path.canonicalize().ok();
+        let configured_roots = self.candidate_configured_roots(prior);
         let mut roots = Vec::new();
         let mut root_files = Vec::new();
         for entry in configured_roots.values().flatten() {
@@ -1433,8 +1439,20 @@ impl Config {
                     .map(|target| target.path().to_path_buf()),
             )
             .collect();
+        let config_files: Vec<PathBuf> = self
+            .file_path
+            .iter()
+            .cloned()
+            .filter_map(canonical)
+            .chain(
+                self.source_file_target
+                    .as_ref()
+                    .map(|target| target.path().to_path_buf()),
+            )
+            .collect();
         let protected_identities = protected_files
             .iter()
+            .filter(|path| !config_files.contains(path))
             .filter_map(|path| {
                 rustbgpd_policy::datasets::SourceFileIdentity::capture(path)
                     .map(|identity| (path.clone(), identity))

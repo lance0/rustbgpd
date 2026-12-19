@@ -80,8 +80,159 @@ fn derived_parent_drops_a_filtered_prior_file_root_without_claiming_to_keep_it()
         "{output}"
     );
     let canonical_dir = path.canonicalize().unwrap();
-    assert!(limits.roots.contains(&canonical_dir));
+    assert_eq!(limits.configured_roots.get(&path), Some(&None));
+    assert!(!limits.roots.contains(&canonical_dir));
     assert!(!limits.root_files.contains(&canonical_file));
+}
+
+#[test]
+fn unchanged_sighup_keeps_a_missing_root_unresolved_and_warns_when_it_appears() {
+    use std::io::Write;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct Sink(Arc<Mutex<Vec<u8>>>);
+    impl Write for Sink {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    for symlink_case in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let base = dir.path().canonicalize().unwrap();
+        let root = base.join("later");
+        let config_path = base.join("config.toml");
+        let toml = format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n\
+             [global.telemetry]\nlog_format = \"json\"\n\n\
+             [policy]\nrpol_roots = [{root:?}]\n",
+            root = root.display().to_string(),
+        );
+        fs::write(&config_path, tier_authorized_uds_test_config(&toml)).unwrap();
+        let accepted =
+            crate::config::AcceptedConfigSnapshot::load(&config_path, None).expect("accepted");
+        assert_eq!(
+            accepted
+                .candidate_source_limits()
+                .configured_roots
+                .get(&root),
+            Some(&None),
+            "missing root must be recorded unresolved at accept"
+        );
+
+        let leak_parent = if symlink_case {
+            let outside = base.join("outside");
+            fs::create_dir(&outside).unwrap();
+            std::os::unix::fs::symlink(&outside, &root).unwrap();
+            outside
+        } else {
+            fs::create_dir(&root).unwrap();
+            root.clone()
+        };
+        let leak = leak_parent.join("leak.rpol");
+        fs::write(&leak, "policy leak { term rest { accept } }\n").unwrap();
+
+        let sink = Sink(Arc::new(Mutex::new(Vec::new())));
+        let writer_sink = sink.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .with_writer(move || writer_sink.clone())
+            .finish();
+        let live_bindings = accepted.config_ref().policy.dataset_bindings.clone();
+        let reloaded = tracing::subscriber::with_default(subscriber, || {
+            drop(
+                crate::config::AcceptedConfigSnapshot::load_for_reload(
+                    &config_path,
+                    &accepted,
+                    &live_bindings,
+                )
+                .expect("warm reload"),
+            );
+            tracing::callsite::rebuild_interest_cache();
+            sink.0.lock().unwrap().clear();
+            crate::config::AcceptedConfigSnapshot::load_for_reload(
+                &config_path,
+                &accepted,
+                &live_bindings,
+            )
+            .expect("unchanged reload")
+        });
+        let output = String::from_utf8(sink.0.lock().unwrap().clone()).expect("utf8 log");
+        assert!(
+            output.contains("keeping the previously accepted confinement root"),
+            "symlink_case={symlink_case}: {output}"
+        );
+        let limits = reloaded.candidate_source_limits();
+        assert_eq!(limits.configured_roots.get(&root), Some(&None));
+        assert!(!limits.roots.contains(&leak_parent.canonicalize().unwrap()));
+
+        let candidate = format!(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\n\
+             [global.telemetry]\nlog_format = \"json\"\n\n\
+             [policy]\nrpol_files = [{leak:?}]\n",
+            leak = leak.display().to_string(),
+        );
+        let error = Config::load_rpc_candidate(
+            &tier_authorized_uds_test_config(&candidate),
+            "candidate",
+            false,
+            Some(&limits),
+        )
+        .expect_err("unchanged SIGHUP must not adopt a root that appeared later");
+        assert!(
+            error.to_string().contains("is not a file under"),
+            "symlink_case={symlink_case}: {error}"
+        );
+    }
+}
+
+#[test]
+fn api_commits_keep_protected_identities_bounded_by_credentials() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let base = dir.path().canonicalize().unwrap();
+    let token = base.join("token");
+    fs::write(&token, "secret\n").unwrap();
+    let config_path = base.join("config.toml");
+    fs::write(&config_path, "old").unwrap();
+    let mut config = parse(valid_toml()).expect("config");
+    config.file_path = Some(config_path.clone());
+    config
+        .global
+        .telemetry
+        .grpc_uds
+        .as_mut()
+        .expect("tier test config has grpc_uds")
+        .token_file = Some(token.display().to_string());
+    let canonical_token = token.canonicalize().unwrap();
+    let mut snapshot = crate::config::AcceptedConfigSnapshot::from_config_for_test(config);
+    let initial = snapshot
+        .candidate_source_limits()
+        .protected_identities
+        .len();
+    assert_eq!(initial, 1, "only the credential identity is recorded");
+    for commit in 0..40 {
+        let next = base.join(format!(".config-{commit}"));
+        fs::write(&next, "new").unwrap();
+        fs::rename(&next, &config_path).unwrap();
+        snapshot = snapshot.derive_config(snapshot.config()).expect("commit");
+        let limits = snapshot.candidate_source_limits();
+        assert_eq!(
+            limits.protected_identities.len(),
+            initial,
+            "commit {commit} grew identities"
+        );
+        assert!(
+            limits
+                .protected_identities
+                .iter()
+                .all(|(path, _)| path == &canonical_token)
+        );
+    }
 }
 
 #[test]

@@ -2071,6 +2071,36 @@ fn a_renamed_protected_credential_is_refused_after_accept_commit_and_rotations()
     check_refused(&manager.candidate_source_limits());
     let committed = accepted.derive_config(accepted.config()).unwrap();
     check_refused(&committed.candidate_source_limits());
+
+    let live_bindings = accepted.config_ref().policy.dataset_bindings.clone();
+    let reloaded = crate::config::AcceptedConfigSnapshot::load_for_reload(
+        &base.join("etc/config.toml"),
+        &accepted,
+        &live_bindings,
+    )
+    .expect("unchanged SIGHUP");
+    let reloaded_limits = reloaded.candidate_source_limits();
+    let old_after_reload = Config::load_rpc_candidate(
+        &with_token(candidate(&[&old], "")),
+        "candidate",
+        false,
+        Some(&reloaded_limits),
+    );
+    assert!(
+        old_after_reload.is_ok(),
+        "the earlier acceptance's identity ends at the next accepted reload: {:?}",
+        old_after_reload.err()
+    );
+    let current_refused = Config::load_rpc_candidate(
+        &with_token(candidate(&[&v4], "")),
+        "candidate",
+        false,
+        Some(&reloaded_limits),
+    );
+    assert!(
+        current_refused.is_err(),
+        "the credential target of the newly accepted config stays protected"
+    );
 }
 
 /// An unreadable protected credential with an accepted identity does not block

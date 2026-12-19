@@ -945,6 +945,58 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn renamed_superseded_config_is_refused_by_open_descriptor_without_identity() {
+        let (dir, target, config) = fixture();
+        let base = dir.path().canonicalize().unwrap();
+        let moved = base.join("moved.rpol");
+        std::fs::rename(&config, &moved).unwrap();
+        std::fs::write(&config, "replacement").unwrap();
+        let replacement = std::fs::File::open(&config).unwrap();
+        target.record_published_file(replacement);
+        let protection = SourceFileProtection::new(vec![config.clone()], Some(config))
+            .snapshot(Some(&target))
+            .unwrap();
+        assert!(
+            protection
+                .check_opened(&moved, &std::fs::metadata(&moved).unwrap())
+                .is_err(),
+            "the open superseded config descriptor must cover the renamed file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_config_path_without_recorded_identity_still_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let target_config = base.join("config.toml");
+        std::fs::write(&target_config, "accepted").unwrap();
+        let (_, target) = SourceFileTarget::open(&target_config).unwrap();
+        let secrets = base.join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let protected = secrets.join("config.toml");
+        std::fs::write(&protected, "protected").unwrap();
+        let source = base.join("safe.rpol");
+        std::fs::write(&source, "safe").unwrap();
+        let protection =
+            SourceFileProtection::new(vec![protected.clone()], Some(protected.clone()))
+                .snapshot(Some(&target))
+                .unwrap();
+        let _guard = set_mode(&secrets, 0o000);
+        if std::fs::metadata(&protected).is_ok() {
+            eprintln!("skipped: this process bypasses directory search permission");
+            return;
+        }
+        assert!(
+            protection
+                .check_opened(&source, &std::fs::metadata(&source).unwrap())
+                .is_err(),
+            "an unreadable config path without identity must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn unreadable_protected_path_without_a_recorded_identity_still_fails_closed() {
         let (dir, target, config) = fixture();
         let base = dir.path().canonicalize().unwrap();
