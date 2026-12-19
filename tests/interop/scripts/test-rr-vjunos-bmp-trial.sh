@@ -6,7 +6,7 @@
 #   VJUNOS_IMAGE=<local vrnetlab vJunos-router image> \
 #   RR_MAIN_IMAGE_ALIAS=rustbgpd:rr-<short-sha> \
 #   ARTIFACT_DIR=<new empty evidence directory> \
-#   bash tests/interop/scripts/test-rr-vjunos-bmp-trial.sh probe|full
+#   bash tests/interop/scripts/test-rr-vjunos-bmp-trial.sh probe|full|churn
 #
 # INCUMBENT=evo with EVO_IMAGE=<local cJunos Evolved image> replaces the
 # vJunos-router incumbent (INCUMBENT=vjunos, the default) with cJunos Evolved.
@@ -16,13 +16,16 @@
 # full:  three comparisons. Equal configuration must be InSync; changing only
 #        rustbgpd's cluster_id must change only CLUSTER_LIST on every route;
 #        an export community on rustbgpd must change only communities.
+# churn: settled comparisons after withdrawing/re-announcing a subset,
+#        flipping contested winners, resetting one originator's sessions, and
+#        one single-row negative control during churn.
 #
 # The driver deploys the topology and, with CLEANUP=1 (default), destroys it
 # on exit, retaining logs, exit codes and captures in ARTIFACT_DIR.
 set -euo pipefail
 
 MODE=${1:-}
-case "$MODE" in probe | full) ;; *) echo "usage: $0 probe|full" >&2; exit 2 ;; esac
+case "$MODE" in probe | full | churn) ;; *) echo "usage: $0 probe|full|churn" >&2; exit 2 ;; esac
 TOPO=rr-vjunos-bmp-trial
 SCRIPT_DIR=$(cd "$(dirname "$0")" && pwd)
 TOPO_FILE=$SCRIPT_DIR/../$TOPO.clab.yml
@@ -30,11 +33,16 @@ MAIN=clab-${TOPO}-main
 VJ=clab-${TOPO}-incumbent
 OBSERVER=clab-${TOPO}-observer
 SINK=clab-${TOPO}-bmpsink
-CLIENTS=("clab-${TOPO}-originator" "clab-${TOPO}-originator2" "$OBSERVER")
+ORIGINATOR="clab-${TOPO}-originator"
+ORIGINATOR2="clab-${TOPO}-originator2"
+CLIENTS=("$ORIGINATOR" "$ORIGINATOR2" "$OBSERVER")
 RUSTBGPD=$MAIN
 INTEROP_TEST_OPERATOR_AUTH=1
 CLEANUP=${CLEANUP:-1}
 CAPTURE_SECONDS=${CAPTURE_SECONDS:-120}
+SETTLE_TIMEOUT=${SETTLE_TIMEOUT:-120}
+SETTLE_POLL_SECONDS=${SETTLE_POLL_SECONDS:-1}
+SETTLE_QUIET_POLLS=${SETTLE_QUIET_POLLS:-3}
 export INTEROP_TEST_OPERATOR_AUTH
 
 readonly VJ_IP=10.97.0.10 MAIN_IP=10.97.0.11 OBSERVER_IP=10.97.0.30
@@ -142,6 +150,27 @@ sed "s/CLUSTER_ID/192.0.2.2/" tests/interop/configs/rustbgpd-rr-vjunos-bmp.toml 
             "${range%:*}" "${range##*:}"
     done
 } > "$ARTIFACT_DIR/main-community.toml"
+{
+    cat "$ARTIFACT_DIR/main-equal.toml"
+    cat <<'EOF'
+
+[[neighbors.export_policy]]
+prefix = "198.18.2.0/24"
+le = 24
+action = "permit"
+set_community_add = ["65000:9999"]
+
+[[neighbors.export_policy]]
+prefix = "0.0.0.0/0"
+le = 32
+action = "permit"
+
+[[neighbors.export_policy]]
+prefix = "::/0"
+le = 128
+action = "permit"
+EOF
+} > "$ARTIFACT_DIR/main-churn-mark.toml"
 for role in originator originator2 observer; do
     case $role in originator) identity=192.0.2.20 ;; originator2) identity=192.0.2.21 ;; *) identity=192.0.2.30 ;; esac
     sed -e "s/PEER_ID/$identity/g" -e "s/INCUMBENT_ADDR/$VJ_IP/g" -e "s/MAIN_ADDR/$MAIN_IP/g" \
@@ -160,9 +189,13 @@ for role in originator originator2 observer; do
     docker cp "$ARTIFACT_DIR/$role.toml" "clab-${TOPO}-$role:/tmp/config.toml"
 done
 for index in 1 2; do python3 "$CHECKER" routes "$index" > "$ARTIFACT_DIR/routes-$index.sh"; done
-docker cp "$ARTIFACT_DIR/routes-1.sh" "clab-${TOPO}-originator:/tmp/routes.sh"
-docker cp "$ARTIFACT_DIR/routes-2.sh" "clab-${TOPO}-originator2:/tmp/routes.sh"
-for name in equal cluster community; do
+docker cp "$ARTIFACT_DIR/routes-1.sh" "$ORIGINATOR:/tmp/routes.sh"
+docker cp "$ARTIFACT_DIR/routes-2.sh" "$ORIGINATOR2:/tmp/routes.sh"
+for action in withdraw reannounce flip; do
+    python3 "$CHECKER" churn "$action" > "$ARTIFACT_DIR/churn-$action.sh"
+    docker cp "$ARTIFACT_DIR/churn-$action.sh" "$ORIGINATOR:/tmp/churn-$action.sh"
+done
+for name in equal cluster community churn-mark; do
     docker cp "$ARTIFACT_DIR/main-$name.toml" "$MAIN:/tmp/config.toml"
     docker exec "$MAIN" rustbgpd --check --strict /tmp/config.toml > "$ARTIFACT_DIR/main-$name-config-check.log" 2>&1
 done
@@ -213,18 +246,19 @@ observer_ready() {
 # Both candidates of every contested prefix must be in each reflector's input:
 # each originator's Adj-RIB-Out toward the incumbent and rustbgpd's Adj-RIB-In.
 candidates_present() {
-    local prefix=$1 k node address family
+    local prefix=$1 state=${2:-baseline} k node address family
     for k in 1 2; do
-        node=clab-${TOPO}-originator; address=10.97.0.20
-        if [ "$k" = 2 ]; then node=${node}2; address=10.97.0.21; fi
+        if [ "$state" = session-down ] && [ "$k" = 1 ]; then continue; fi
+        node=$ORIGINATOR; address=10.97.0.20
+        if [ "$k" = 2 ]; then node=$ORIGINATOR2; address=10.97.0.21; fi
         for family in ipv4 ipv6; do
             docker exec "$node" gobgp neighbor "$VJ_IP" adj-out -a "$family" -j > "$prefix-incumbent-$k-$family.json" || return 1
             "$RBGP" -s "http://$GRPC_ADDR" --token-file "$INTEROP_TEST_OPERATOR_TOKEN_FILE" rib received "$address" \
                 -a "${family}_unicast" -j > "$prefix-main-$k-$family.json" || return 1
         done
-        python3 "$CHECKER" candidates "$k" "$prefix-incumbent-$k-ipv4.json" "$prefix-incumbent-$k-ipv6.json" \
+        python3 "$CHECKER" candidates-state "$state" "$k" "$prefix-incumbent-$k-ipv4.json" "$prefix-incumbent-$k-ipv6.json" \
             > "$prefix-incumbent-$k.check.json" || return 1
-        python3 "$CHECKER" candidates "$k" "$prefix-main-$k-ipv4.json" "$prefix-main-$k-ipv6.json" \
+        python3 "$CHECKER" candidates-state "$state" "$k" "$prefix-main-$k-ipv4.json" "$prefix-main-$k-ipv6.json" \
             > "$prefix-main-$k.check.json" || return 1
     done
 }
@@ -293,7 +327,7 @@ if [ "$MODE" = probe ]; then
 fi
 
 convert_phase() {
-    local phase=$1 connection=$2 cluster=$3 generation=$4 incumbent_conn
+    local phase=$1 connection=$2 cluster=$3 generation=$4 state=${5:-baseline} incumbent_conn
     docker cp "$SINK:/tmp/bmp-raw-11019.jsonl" "$ARTIFACT_DIR/$phase/incumbent.jsonl" &&
     docker cp "$SINK:/tmp/bmp-raw-11020.jsonl" "$ARTIFACT_DIR/$phase/main.jsonl" &&
     incumbent_conn=$(latest_connection "$ARTIFACT_DIR/$phase/incumbent.jsonl") &&
@@ -301,8 +335,8 @@ convert_phase() {
     python3 "$CAPTURE" capture "$ARTIFACT_DIR/$phase/main.jsonl" "$connection" "$OBSERVER_IP" "$ARTIFACT_DIR/$phase/main.bmp" > "$ARTIFACT_DIR/$phase/main-capture.json" &&
     "$RBGP" diff snapshot from-bmp "$ARTIFACT_DIR/$phase/incumbent.bmp" --neighbor "$OBSERVER_IP" --generation "$generation" > "$ARTIFACT_DIR/$phase/incumbent.ndjson" &&
     "$RBGP" diff snapshot from-bmp "$ARTIFACT_DIR/$phase/main.bmp" --neighbor "$OBSERVER_IP" --generation "$generation" > "$ARTIFACT_DIR/$phase/main.ndjson" &&
-    python3 "$CHECKER" snapshot "$ARTIFACT_DIR/$phase/incumbent.ndjson" "$OBSERVER_IP" "$CLUSTER" > "$ARTIFACT_DIR/$phase/incumbent-snapshot.json" &&
-    python3 "$CHECKER" snapshot "$ARTIFACT_DIR/$phase/main.ndjson" "$OBSERVER_IP" "$cluster" > "$ARTIFACT_DIR/$phase/main-snapshot.json"
+    python3 "$CHECKER" snapshot "$ARTIFACT_DIR/$phase/incumbent.ndjson" "$OBSERVER_IP" "$CLUSTER" "$state" > "$ARTIFACT_DIR/$phase/incumbent-snapshot.json" &&
+    python3 "$CHECKER" snapshot "$ARTIFACT_DIR/$phase/main.ndjson" "$OBSERVER_IP" "$cluster" "$state" > "$ARTIFACT_DIR/$phase/main-snapshot.json"
 }
 phase() {
     local name=$1 connection=$2 cluster=$3 generation=$4 expected=$5 status=0
@@ -333,6 +367,99 @@ restart_main() {
     for node in "${CLIENTS[@]}"; do wait_until 60 1 peer_ready "$node" "$MAIN_IP"; done
 }
 main_stopped() { ! docker exec "$MAIN" sh -c 'kill -0 "$(cat /tmp/daemon.pid)" 2>/dev/null'; }
+
+# A settled point needs both snapshots to match the expected churn state and
+# the BMP connection to emit no new route-monitoring message for a quiet
+# interval; the overall deadline fails loudly. Statistics messages do not
+# reset the quiet condition.
+settled_phase() {
+    local name=$1 state=$2 connection=$3 cluster=$4 generation=$5 expected=$6 kind=$7
+    local dir=$ARTIFACT_DIR/$name deadline=$((SECONDS + SETTLE_TIMEOUT))
+    local quiet=0 last="" attempts=0 status=0 incumbent_conn progress1 progress2
+    mkdir -p "$dir"
+    while [ "$SECONDS" -lt "$deadline" ]; do
+        attempts=$((attempts + 1))
+        if convert_phase "$name" "$connection" "$cluster" "$generation" "$state" > "$dir/settle-last.log" 2>&1; then
+            incumbent_conn=$(latest_connection "$dir/incumbent.jsonl")
+            progress1=$(python3 "$CHECKER" bmp-progress "$dir/incumbent.jsonl" "$incumbent_conn" | jq -c '{connection,route_monitoring}')
+            progress2=$(python3 "$CHECKER" bmp-progress "$dir/main.jsonl" "$connection" | jq -c '{connection,route_monitoring}')
+            if [ "$progress1 $progress2" = "$last" ]; then
+                quiet=$((quiet + 1))
+            else
+                last="$progress1 $progress2"
+                quiet=0
+            fi
+            if [ "$quiet" -ge "$SETTLE_QUIET_POLLS" ]; then
+                candidates_present "$dir/candidates" "$state" || return 1
+                "$RBGP" diff snapshots "$dir/incumbent.ndjson" "$dir/main.ndjson" --json > "$dir/diff.json" || status=$?
+                printf '%s\n' "$status" > "$dir/diff.exit"
+                test "$status" -eq "$expected"
+                python3 "$CHECKER" report "$dir/diff.json" "$kind" "$state" > "$dir/result.json"
+                printf '%s\n' "$attempts" > "$dir/settle-attempts"
+                printf '%s\n' "$quiet" > "$dir/settle-quiet-polls"
+                return 0
+            fi
+        else
+            quiet=0
+            last=""
+        fi
+        sleep "$SETTLE_POLL_SECONDS"
+    done
+    echo "FAIL: $name did not settle to state $state within ${SETTLE_TIMEOUT}s (attempts=$attempts)" >&2
+    tail -10 "$dir/settle-last.log" >&2 || true
+    return 1
+}
+
+churn_phase() {
+    local name=$1 previous=$2 state=$3 connection=$4 cluster=$5 generation=$6 expected=$7 kind=$8
+    mkdir -p "$ARTIFACT_DIR/$name"
+    if [ -n "$previous" ]; then
+        python3 "$CHECKER" state-change "$previous" "$state" > "$ARTIFACT_DIR/$name/state-change.json"
+    fi
+    settled_phase "$name" "$state" "$connection" "$cluster" "$generation" "$expected" "$kind"
+}
+
+if [ "$MODE" = churn ]; then
+    main_connection=0
+    churn_phase baseline "" baseline "$main_connection" "$CLUSTER" 1 0 equal
+
+    log "Churn: withdraw a subset from originator 1"
+    docker exec "$ORIGINATOR" sh /tmp/churn-withdraw.sh > "$ARTIFACT_DIR/churn-withdraw.log" 2>&1
+    churn_phase withdraw baseline withdrawn "$main_connection" "$CLUSTER" 2 0 equal
+
+    log "Churn negative control: one-row community mark on rustbgpd"
+    restart_main churn-mark 1
+    churn_phase churn-mark "" withdrawn 1 "$CLUSTER" 3 1 churn-mark
+    restart_main equal 2
+    main_connection=2
+
+    log "Churn: re-announce the withdrawn subset"
+    docker exec "$ORIGINATOR" sh /tmp/churn-reannounce.sh > "$ARTIFACT_DIR/churn-reannounce.log" 2>&1
+    churn_phase reannounce withdrawn baseline "$main_connection" "$CLUSTER" 4 0 equal
+
+    log "Churn: flip contested winners at originator 1"
+    docker exec "$ORIGINATOR" sh /tmp/churn-flip.sh > "$ARTIFACT_DIR/churn-flip.log" 2>&1
+    churn_phase flip baseline flipped "$main_connection" "$CLUSTER" 5 0 equal
+
+    log "Churn: reset originator 1 sessions to both reflectors"
+    for peer in "$VJ_IP" "$MAIN_IP"; do
+        docker exec "$ORIGINATOR" gobgp neighbor "$peer" disable
+    done
+    for peer in "$VJ_IP" "$MAIN_IP"; do
+        wait_until 30 1 peer_down "$ORIGINATOR" "$peer"
+    done
+    churn_phase reset-down flipped session-down "$main_connection" "$CLUSTER" 6 0 equal
+    for peer in "$VJ_IP" "$MAIN_IP"; do
+        docker exec "$ORIGINATOR" gobgp neighbor "$peer" enable
+    done
+    for peer in "$VJ_IP" "$MAIN_IP"; do
+        wait_until 60 1 peer_ready "$ORIGINATOR" "$peer"
+    done
+    churn_phase reset-up session-down flipped "$main_connection" "$CLUSTER" 7 0 equal
+
+    log "PASS: churn states settled InSync; one-row churn control reported exactly 198.18.2.0/24"
+    exit 0
+fi
 
 phase equal 0 "$CLUSTER" 1 0
 restart_main cluster 1

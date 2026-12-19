@@ -53,6 +53,29 @@ runs `rbgp diff snapshot from-bmp` on the incumbent capture.
 
 Any other difference fails the phase; the driver keeps the diff for analysis.
 
+`churn` starts from the equal configuration and compares the two BMP snapshots
+after each churn state:
+
+| Phase | Change | Required result |
+| --- | --- | --- |
+| `baseline` | none | Exit 0, 300 routes matched |
+| `withdraw` | originator 1 withdraws 12 prefixes (6 IPv4, 6 IPv6), including 4 contested winners | Exit 0, 296 routes matched; 4 contested winners move to originator 2 |
+| `churn-mark` | rustbgpd adds `65000:9999` to `198.18.2.0/24` only | Exit 1, exactly that one route attribute-changed |
+| `reannounce` | originator 1 re-announces the withdraw set | Exit 0, 300 routes matched with the original winners |
+| `flip` | originator 1 raises LOCAL_PREF to 300 on 8 contested prefixes (4 IPv4, 4 IPv6) | Exit 0, all 300 routes matched with the 8 winners flipped |
+| `reset-down` | originator 1 disables its sessions to both reflectors | Exit 0, 150 remaining routes matched, all won by originator 2 |
+| `reset-up` | originator 1 re-enables both sessions | Exit 0, the 300-route flipped table is restored |
+
+A phase is settled only when both converted BMP snapshots match the expected
+state and then the active connections emit no new route-monitoring message for
+`SETTLE_QUIET_POLLS` consecutive polls (`SETTLE_POLL_SECONDS`, default 3 at
+1 s) within the overall `SETTLE_TIMEOUT` (default 120 s). Statistics messages
+do not reset the quiet window. Before each comparison, the checker requires
+the expected route count or winner counts to have changed from the previous
+comparison state, so an in-sync result on an unchanged table fails. The
+reset-down candidate check covers originator 2; the snapshots prove
+originator 1's routes are gone from both reflectors.
+
 ## Prerequisites
 
 - Linux amd64 with KVM. vJunos-router also needs nested virtualization and
@@ -100,6 +123,7 @@ export VJUNOS_IMAGE=<vrnetlab vJunos-router tag>
 export RR_MAIN_IMAGE_ALIAS=rustbgpd:rr-<short-sha>
 ARTIFACT_DIR=<new empty directory> bash tests/interop/scripts/test-rr-vjunos-bmp-trial.sh probe
 ARTIFACT_DIR=<another new empty directory> bash tests/interop/scripts/test-rr-vjunos-bmp-trial.sh full
+ARTIFACT_DIR=<a third new empty directory> bash tests/interop/scripts/test-rr-vjunos-bmp-trial.sh churn
 ```
 
 For cJunos Evolved, also export `INCUMBENT=evo` and
@@ -128,7 +152,9 @@ A passing run shows that one Junos release and rustbgpd main, given the same
 settled iBGP input, advertise the same best path with the same attributes for
 this route set, and that the comparison detects a one-attribute change on
 every route. It does not cover other Junos releases or platforms, Add-Path,
-ORR, VPN or EVPN families, route churn, withdrawals, scale, or non-client
-peers. Two receipts record one passing run each:
+ORR, VPN or EVPN families, scale, graceful restart, or non-client peers. Two
+receipts record one passing steady-state run each:
 [vJunos-router 25.4R1.12](../../../docs/artifacts/interop/rr-vjunos-bmp-20261205T210759Z/README.md)
 and [cJunos Evolved 25.2R1.8-EVO](../../../docs/artifacts/interop/rr-evo-bmp-20261206T012938Z/README.md).
+The churn receipt records the three churn transitions and one single-row
+negative control on vJunos-router 25.4R1.12.

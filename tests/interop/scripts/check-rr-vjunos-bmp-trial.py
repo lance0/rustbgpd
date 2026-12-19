@@ -32,6 +32,15 @@ ORIGINATORS = {1: ("10.97.0.20", "2001:db8:97::20", "192.0.2.20"),
 INCUMBENT_CLUSTER, CHANGED_CLUSTER = "192.0.2.1", "192.0.2.2"
 MARK = "65000:9999"  # the negative control's added community
 MARK_VALUE = 65000 << 16 | 9999
+MARK_PREFIX = V4[2]  # one row in the single-row churn negative control
+WITHDRAW_CASES = {("ipv4", i) for i in (0, 1, 4, 5, 8, 12)} | {
+    ("ipv6", i) for i in (0, 1, 4, 5, 8, 12)
+}
+FLIP_CASES = {("ipv4", i) for i in (0, 8, 16, 24)} | {
+    ("ipv6", i) for i in (0, 8, 16, 24)
+}
+FLIPPED_LOCAL_PREF = 300
+STATES = ("baseline", "withdrawn", "flipped", "session-down")
 
 
 def require(condition, message):
@@ -39,13 +48,8 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def announcements():
-    """(family, prefix, originator, attrs, expected winner) for every announcement.
-
-    Contested prefixes share a base path and differ in one decision step:
-    higher LOCAL_PREF, shorter AS_PATH, lower MED (same neighbor AS), or a
-    full tie that falls to the lower BGP identifier.
-    """
+def _base_announcements():
+    """(family, prefix, index, originator, attrs, expected winner) baseline."""
     for family, prefixes in (("ipv4", V4), ("ipv6", V6)):
         for i, prefix in enumerate(prefixes):
             contested = i % 4 == 0
@@ -69,7 +73,59 @@ def announcements():
                         attrs["as_path"] = [65100, 65200, 65201]
                     if case == 2 and k == 1:
                         attrs["med"] = 20
-                yield family, prefix, k, attrs, winner
+                yield family, prefix, i, k, attrs, winner
+
+
+def announcements(state="baseline"):
+    """(family, prefix, originator, attrs, expected winner) for one churn state.
+
+    Contested prefixes share a base path and differ in one decision step:
+    higher LOCAL_PREF, shorter AS_PATH, lower MED (same neighbor AS), or a
+    full tie that falls to the lower BGP identifier.
+    """
+    require(state in STATES, f"unknown churn state {state!r}")
+    order, grouped, indexes, baseline_winners = [], {}, {}, {}
+    for family, prefix, i, k, attrs, winner in _base_announcements():
+        key = (family, prefix)
+        if key not in grouped:
+            order.append(key)
+            grouped[key] = []
+            indexes[key] = i
+            baseline_winners[key] = winner
+        if state == "withdrawn" and k == 1 and (family, i) in WITHDRAW_CASES:
+            continue
+        if state == "session-down" and k == 1:
+            continue
+        attrs = dict(attrs)
+        if state == "flipped" and k == 1 and (family, i) in FLIP_CASES:
+            attrs["local_pref"] = FLIPPED_LOCAL_PREF
+        grouped[key].append((k, attrs))
+    for key in order:
+        rows = grouped[key]
+        if not rows:
+            continue
+        family, prefix = key
+        i = indexes[key]
+        if state == "flipped" and (family, i) in FLIP_CASES:
+            winner = 1
+        else:
+            original = baseline_winners[key]
+            winner = original if any(k == original for k, _ in rows) else rows[0][0]
+        for k, attrs in rows:
+            yield family, prefix, k, attrs, winner
+
+
+def add_line(family, prefix, attrs, next_hop):
+    return " ".join([
+        "gobgp global rib -a", family, "add", prefix,
+        "origin", attrs["origin"],
+        "aspath", shlex.quote(" ".join(map(str, attrs["as_path"]))),
+        "nexthop", next_hop,
+        "med", str(attrs["med"]),
+        "local-pref", str(attrs["local_pref"]),
+        "community", ",".join(attrs["communities"]),
+        "large-community", ",".join(attrs["large_communities"]),
+    ])
 
 
 def routes(originator):
@@ -80,21 +136,35 @@ def routes(originator):
         if k != originator:
             continue
         next_hop = ORIGINATORS[k][0 if family == "ipv4" else 1]
-        lines.append(" ".join([
-            "gobgp global rib -a", family, "add", prefix,
-            "origin", attrs["origin"],
-            "aspath", shlex.quote(" ".join(map(str, attrs["as_path"]))),
-            "nexthop", next_hop,
-            "med", str(attrs["med"]),
-            "local-pref", str(attrs["local_pref"]),
-            "community", ",".join(attrs["communities"]),
-            "large-community", ",".join(attrs["large_communities"]),
-        ]))
+        lines.append(add_line(family, prefix, attrs, next_hop))
     return "set -e\n" + "\n".join(lines) + "\n"
 
 
-def winners():
-    return {prefix: winner for _, prefix, _, _, winner in announcements()}
+def churn(action):
+    """Shell commands for one churn action at originator 1."""
+    allow = {"withdraw", "reannounce", "flip"}
+    require(action in allow, f"churn action must be one of {sorted(allow)}")
+    indexes = {("ipv4", prefix): i for i, prefix in enumerate(V4)}
+    indexes.update({("ipv6", prefix): i for i, prefix in enumerate(V6)})
+    lines = ["set -e"]
+    for family, prefix, k, attrs, _ in announcements():
+        if k != 1:
+            continue
+        case = (family, indexes[(family, prefix)])
+        next_hop = ORIGINATORS[1][0 if family == "ipv4" else 1]
+        if action == "withdraw" and case in WITHDRAW_CASES:
+            lines.append(f"gobgp global rib -a {family} del {prefix}")
+        elif action == "reannounce" and case in WITHDRAW_CASES:
+            lines.append(add_line(family, prefix, attrs, next_hop))
+        elif action == "flip" and case in FLIP_CASES:
+            lines.append(f"gobgp global rib -a {family} del {prefix}")
+            flipped = dict(attrs, local_pref=FLIPPED_LOCAL_PREF)
+            lines.append(add_line(family, prefix, flipped, next_hop))
+    return "set -e\n" + "\n".join(lines[1:]) + "\n"
+
+
+def winners(state="baseline"):
+    return {prefix: winner for _, prefix, _, _, winner in announcements(state)}
 
 
 def observer(data, family, cluster):
@@ -110,7 +180,7 @@ def observer(data, family, cluster):
     return {"family": family, "prefixes": len(data), "cluster_list": [cluster]}
 
 
-def candidates(originator, *paths):
+def candidates(originator, *paths, state="baseline"):
     """One originator's paths as a reflector receives them: every announcement,
     once, with its modeled AS_PATH, MED and LOCAL_PREF.
 
@@ -120,7 +190,7 @@ def candidates(originator, *paths):
     the reflector's input when the snapshots are taken.
     """
     originator = int(originator)
-    expected = {prefix: attrs for _, prefix, k, attrs, _ in announcements() if k == originator}
+    expected = {prefix: attrs for _, prefix, k, attrs, _ in announcements(state) if k == originator}
     seen = {}
     for path in paths:
         data = json.loads(Path(path).read_text())
@@ -143,16 +213,16 @@ def candidates(originator, *paths):
         attrs = expected[prefix]
         require(rows == [(attrs["as_path"], attrs["med"], attrs["local_pref"])],
                 f"{prefix}: candidate differs from the announcement: {rows}")
-    contested = sum(1 for _, prefix, k, _, _ in announcements() if k != originator and prefix in seen)
+    contested = sum(1 for _, prefix, k, _, _ in announcements(state) if k != originator and prefix in seen)
     return {"originator": originator, "routes": len(seen), "contested": contested}
 
 
-def snapshot(path, peer, cluster):
+def snapshot(path, peer, cluster, state="baseline"):
     """A complete snapshot whose every route is the expected winner, reflected."""
     rows = [json.loads(line) for line in Path(path).read_text().splitlines()]
-    require(rows[0]["record"] == "header" and rows[-1] == {"record": "trailer", "routes": ROUTES},
-            f"snapshot is not {ROUTES} complete routes")
-    expected = winners()
+    expected = winners(state)
+    require(rows[0]["record"] == "header" and rows[-1] == {"record": "trailer", "routes": len(expected)},
+            f"snapshot is not {len(expected)} complete routes")
     seen = set()
     for route in rows[1:-1]:
         prefix = route["prefix"]
@@ -164,20 +234,42 @@ def snapshot(path, peer, cluster):
         reflection = [{"type_code": kind, "flags": 128, "value": ipaddress.IPv4Address(value).packed.hex()}
                       for kind, value in [(9, identity), (10, cluster)]]
         require(route["unknown_attrs"] == reflection, f"{prefix}: reflection attributes are not the winner's")
-    require(len(seen) == ROUTES, "snapshot route inventory differs")
-    return {"routes": len(seen), "cluster_list": [cluster]}
+    require(len(seen) == len(expected), "snapshot route inventory differs")
+    winner_counts = {str(k): sum(1 for winner in expected.values() if winner == k) for k in ORIGINATORS}
+    return {"routes": len(seen), "cluster_list": [cluster], "winners": winner_counts}
 
 
-def report(data, kind):
-    """Classify a diff: equal, cluster (CLUSTER_LIST only) or community (MARK only)."""
+def report(data, kind, state="baseline"):
+    """Classify a diff: equal, cluster, community, or one-row churn-mark."""
     require(data["schema"] == "rbgp-ribdiff/1", "unexpected comparison schema")
+    expected = winners(state)
+    count = len(expected)
     totals = {key: sum(row[key] for row in data["summaries"])
               for key in ("matched", "incumbent_only", "rustbgpd_only", "attribute_changed", "multiplicity_changed")}
     if kind == "equal":
         require(data["verdict"] == "in_sync" and not data["entries"], "equal trial contains differences")
-        require(totals["matched"] == ROUTES, f"expected {ROUTES} matched routes: {totals}")
+        require(totals["matched"] == count, f"expected {count} matched routes: {totals}")
         return {"verdict": data["verdict"], **totals}
     require(data["verdict"] == "divergent", "control did not diverge")
+    if kind == "churn-mark":
+        wanted = dict(totals, matched=count - 1, attribute_changed=1, incumbent_only=0,
+                      rustbgpd_only=0, multiplicity_changed=0)
+        require(totals == wanted and sum(totals.values()) == count,
+                f"expected only {MARK_PREFIX} attribute-changed out of {count}: {totals}")
+        require(len(data["entries"]) == 1, "single-row control listed other rows")
+        entry = data["entries"][0]
+        require(entry["class"] == "attribute_changed", "single-row control is not attribute-only")
+        nlri = entry["nlri"]
+        require(nlri.get("type") == "prefix", "single-row nlri is not a prefix")
+        prefix = str(ipaddress.ip_network(f"{nlri['addr']}/{nlri['len']}", strict=False))
+        require(prefix == MARK_PREFIX and prefix in expected, f"control changed {prefix}, not {MARK_PREFIX}")
+        deltas = entry["attribute_deltas"]
+        require(len(deltas) == 1 and deltas[0]["attribute"] == "communities", "delta is not communities-only")
+        incumbent, rustbgpd = deltas[0]["incumbent"], deltas[0]["rustbgpd"]
+        require(MARK_VALUE not in incumbent and sorted(rustbgpd) == sorted(incumbent + [MARK_VALUE]),
+                "communities change is not exactly the added mark")
+        return {"verdict": data["verdict"], **totals, "row": MARK_PREFIX}
+    require(state == "baseline", "legacy cluster/community controls only run at baseline")
     require(totals == dict(totals, matched=0, attribute_changed=ROUTES) and sum(totals.values()) == ROUTES,
             f"expected every route attribute-changed: {totals}")
     require(len(data["entries"]) == ROUTES, "report does not list every changed route")
@@ -212,6 +304,29 @@ def initiation(path):
     return info
 
 
+def state_summary(state="baseline"):
+    expected = winners(state)
+    counts = {str(k): sum(1 for winner in expected.values() if winner == k) for k in ORIGINATORS}
+    return {"state": state, "routes": len(expected), "winners": counts}
+
+
+def state_change(before, after):
+    old, new = state_summary(before), state_summary(after)
+    counts_changed = old["routes"] != new["routes"]
+    winners_changed = old["winners"] != new["winners"]
+    require(counts_changed or winners_changed,
+            f"{before} -> {after} left both route count and winners unchanged")
+    return {"before": old, "after": new, "counts_changed": counts_changed,
+            "winners_changed": winners_changed}
+
+
+def bmp_progress(path, connection):
+    rows = RR.M81.load(path)
+    selected = [row for row in rows if row["conn"] == int(connection)]
+    return {"connection": int(connection), "messages": len(selected),
+            "route_monitoring": sum(row["type"] == RR.M81.RM for row in selected)}
+
+
 def self_test():
     # Format-level controls for this checker only; no daemon qualification.
     model = list(announcements())
@@ -224,6 +339,35 @@ def self_test():
     script = routes(2)
     require(script.count("gobgp ") == sum(1 for m in model if m[2] == 2), "routes() lost an announcement")
     require("aspath '65100 65200' " in script and "nexthop 2001:db8:97::21" in script, "routes() malformed a command")
+
+    state_counts = {state: state_summary(state) for state in STATES}
+    require([state_counts[s]["routes"] for s in STATES] == [300, 296, 300, 150],
+            f"churn state route counts changed: {state_counts}")
+    for before, after in [("baseline", "withdrawn"), ("withdrawn", "baseline"),
+                          ("baseline", "flipped"), ("flipped", "session-down"),
+                          ("session-down", "flipped")]:
+        change = state_change(before, after)
+        require(change["counts_changed"] or change["winners_changed"], f"{before} -> {after} did not change")
+    require(state_change("baseline", "flipped")["winners_changed"], "flip did not change winners")
+    for broken in [("baseline", "baseline"), ("withdrawn", "withdrawn")]:
+        try:
+            state_change(*broken)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("unchanged churn state passed")
+    withdraw_script, reannounce_script, flip_script = (
+        churn("withdraw"), churn("reannounce"), churn("flip"))
+    require(withdraw_script.count(" del ") == len(WITHDRAW_CASES), "withdraw script lost a removal")
+    require(reannounce_script.count(" add ") == len(WITHDRAW_CASES), "reannounce script lost an announcement")
+    require(flip_script.count(" del ") == len(FLIP_CASES) and flip_script.count("local-pref 300") == len(FLIP_CASES),
+            "flip script lost a winner change")
+    try:
+        churn("unknown")
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("unknown churn action passed")
 
     paths = {p: [{"attrs": [{"type": 9, "value": "192.0.2.20"}, {"type": 10, "value": ["192.0.2.1"]}]}] for p in V6}
     observer(paths, "ipv6", "192.0.2.1")
@@ -262,6 +406,18 @@ def self_test():
                 pass
             else:
                 raise AssertionError("withdrawn, changed, duplicate or foreign candidate passed")
+        state_mine = [(prefix, attrs) for _, prefix, k, attrs, _ in announcements("withdrawn") if k == 1]
+        state_adj_out = {prefix: gobgp_path(attrs) for prefix, attrs in state_mine}
+        gobgp.write_text(json.dumps(state_adj_out))
+        require(candidates(1, gobgp, state="withdrawn")["routes"] == len(state_mine),
+                "state-aware candidates did not filter the withdrawn subset")
+        gobgp.write_text(json.dumps(adj_out))
+        try:
+            candidates(1, gobgp, state="withdrawn")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("baseline Adj-RIB-Out passed as the withdrawn state")
 
     def route(prefix, winner, cluster=INCUMBENT_CLUSTER):
         v4, v6, identity = ORIGINATORS[winner]
@@ -286,6 +442,21 @@ def self_test():
                 pass
             else:
                 raise AssertionError("short snapshot, losing path or wrong next hop passed")
+        withdrawn_good = [{"record": "header"}] + [
+            route(p, w) for p, w in winners("withdrawn").items()
+        ] + [{"record": "trailer", "routes": len(winners("withdrawn"))}]
+        temp.write_text("".join(json.dumps(row) + "\n" for row in withdrawn_good))
+        snapshot(temp, "10.97.0.30", INCUMBENT_CLUSTER, "withdrawn")
+        wrong_state = json.loads(json.dumps(withdrawn_good))
+        wrong_state[1] = route(MARK_PREFIX, 2)  # present in both, but route inventory differs for i=1
+        wrong_state[1]["prefix"] = V4[1]        # withdrawn in this state
+        temp.write_text("".join(json.dumps(row) + "\n" for row in wrong_state))
+        try:
+            snapshot(temp, "10.97.0.30", INCUMBENT_CLUSTER, "withdrawn")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("withdrawn prefix in a withdrawn snapshot passed")
 
     def summary(**counts):
         row = dict(matched=0, incumbent_only=0, rustbgpd_only=0, attribute_changed=0, multiplicity_changed=0)
@@ -318,6 +489,38 @@ def self_test():
             pass
         else:
             raise AssertionError(f"{kind} control passed an extra, partial or wrong delta")
+    row = {
+        "schema": "rbgp-ribdiff/1", "verdict": "divergent",
+        "summaries": summary(matched=295, attribute_changed=1),
+        "entries": [{
+            "class": "attribute_changed",
+            "nlri": {"type": "prefix", "addr": "198.18.2.0", "len": 24},
+            "attribute_deltas": [{"attribute": "communities", "incumbent": [1, 2],
+                                  "rustbgpd": [1, 2, MARK_VALUE]}],
+        }],
+    }
+    report(row, "churn-mark", "withdrawn")
+    wrong_prefix_mark = json.loads(json.dumps(row))
+    wrong_prefix_mark["entries"][0]["nlri"]["addr"] = "198.18.4.0"
+    wrong_count_mark = json.loads(json.dumps(row))
+    wrong_count_mark["summaries"] = summary(matched=296)
+    extra_row_mark = json.loads(json.dumps(row))
+    extra_row_mark["entries"].append(json.loads(json.dumps(row["entries"][0])))
+    for broken in [wrong_prefix_mark, wrong_count_mark, extra_row_mark]:
+        try:
+            report(broken, "churn-mark", "withdrawn")
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("churn-mark passed a wrong prefix, count or extra row")
+
+    with tempfile.TemporaryDirectory(prefix="rr-vjunos-progress-") as directory:
+        raw = Path(directory) / "raw.jsonl"
+        raw.write_text("".join(json.dumps({"conn": conn, "type": kind, "hex": "00"}) + "\n"
+                               for conn, kind in [(0, 4), (0, 0), (0, 0), (1, 0)]))
+        require(bmp_progress(raw, 0) == {"connection": 0, "messages": 3, "route_monitoring": 2},
+                "BMP progress counted the wrong connection")
+        require(bmp_progress(raw, 1)["route_monitoring"] == 1, "BMP progress lost the second connection")
     return {"checker_controls": "passed"}
 
 
@@ -327,20 +530,34 @@ if __name__ == "__main__":
         if command == "routes":
             sys.stdout.write(routes(*args))
             sys.exit(0)
+        if command == "churn":
+            sys.stdout.write(churn(*args))
+            sys.exit(0)
         if command == "observer":
             result = observer(json.loads(Path(args[0]).read_text()), *args[1:])
         elif command == "candidates":
             result = candidates(*args)
+        elif command == "candidates-state":
+            result = candidates(int(args[1]), *args[2:], state=args[0])
         elif command == "snapshot":
             result = snapshot(*args)
         elif command == "report":
-            result = report(json.loads(Path(args[0]).read_text()), args[1])
+            result = report(json.loads(Path(args[0]).read_text()), *args[1:])
+        elif command == "state-summary":
+            result = state_summary(*args)
+        elif command == "state-change":
+            result = state_change(*args)
+        elif command == "bmp-progress":
+            result = bmp_progress(*args)
         elif command == "initiation":
             result = initiation(*args)
         elif command == "--self-test":
             result = self_test()
         else:
-            raise ValueError("expected routes, observer, candidates, snapshot, report, initiation or --self-test")
+            raise ValueError(
+                "expected routes, churn, observer, candidates, candidates-state, snapshot, report, "
+                "state-summary, state-change, bmp-progress, initiation or --self-test"
+            )
         print(json.dumps(result, indent=2))
     except (ValueError, KeyError, IndexError, TypeError, OSError, StopIteration) as error:
         sys.exit(f"FAIL: {error}")
