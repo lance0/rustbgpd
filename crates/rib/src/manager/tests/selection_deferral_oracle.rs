@@ -41,8 +41,6 @@
 //!   current session's unicast and host rows exactly, even while the
 //!   manager does not offer it. An undercount could prove a row the
 //!   receiver holds absent, and a later hold can offer a stored receipt.
-//! - I9: only delivered rows can survive a flap at a GR helper. An unread
-//!   envelope retains its queue slot and credit until a drain or disconnect.
 //!
 //! Before the hold, a timer race restarts the source and a GR peer that
 //! never returns, then runs a segment through the real actor loop on a
@@ -2643,15 +2641,7 @@ fn run_counted(
                 harness.manager.peer_orf_pending.get(&peer_v4(OBSERVER))
             );
         }
-        let carry = harness.delivered_carry(op);
         harness.apply(op);
-        if let Some(delivered) = carry {
-            prop_assert_eq!(
-                &harness.wire,
-                &delivered,
-                "I9: unread updates changed GR carry"
-            );
-        }
         harness.observe()?;
         if let Some(key) = require.stale
             && harness.stale.contains(&key)
@@ -2669,6 +2659,11 @@ fn run_counted(
         }
         harness.check_hold(drained)?;
     }
+    // End-of-RIB purges the helper's stale rows. Check the last recovery
+    // with a free writer before that purge can hide a missed withdrawal.
+    harness.occupied.clear();
+    harness.drain()?;
+    harness.check_hold(true)?;
     harness.release()?;
     harness.check_converged()?;
     Ok(harness.late_races)
@@ -2772,11 +2767,7 @@ fn oracle_config() -> ProptestConfig {
 #[test]
 fn gr_hold_matches_a_fresh_session_model() {
     let mut runner = proptest::test_runner::TestRunner::new(oracle_config());
-    let strategy = (
-        config_strategy(),
-        pre_hold_strategy(),
-        proptest::collection::vec(hold_strategy(), 1..40),
-    );
+    let strategy = (config_strategy(), pre_hold_strategy(), lag::hold_sequence());
     let late_races = std::cell::Cell::new(0);
     let Err(error) = runner.run(&strategy, |(config, setup, hold)| {
         let count = run_counted(config, &setup, &hold, Require::default())?;

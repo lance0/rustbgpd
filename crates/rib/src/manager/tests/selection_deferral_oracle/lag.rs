@@ -5,6 +5,45 @@
 
 use super::*;
 
+/// Independent draws rarely delete the very path the helper received and
+/// then disconnect before it reads the withdrawal. Pair those operations at
+/// a random point without replacing any of the ordinary hold operations.
+pub(super) fn hold_sequence() -> impl Strategy<Value = Vec<Op>> {
+    let ops = proptest::collection::vec(hold_strategy(), 1..40);
+    let burst = prop::option::of((
+        0..2usize,
+        0..PATH_IDS.len(),
+        any::<bool>(),
+        any::<prop::sample::Index>(),
+    ));
+    (ops, burst).prop_map(|(mut ops, burst)| {
+        if let Some((prefix, path, blackhole, position)) = burst {
+            let at = position.index(ops.len() + 1);
+            ops.splice(
+                at..at,
+                [
+                    Op::Inject {
+                        prefix,
+                        path,
+                        preference: 0,
+                        blackhole,
+                    },
+                    Op::Lag(true),
+                    Op::Delete { prefix, path },
+                    Op::Reconnect {
+                        notification: false,
+                        helper: true,
+                        gr_families: true,
+                        writer_full: false,
+                    },
+                    Op::Drain,
+                ],
+            );
+        }
+        ops
+    })
+}
+
 pub(super) struct Batch {
     /// Cumulative envelope count from the start of this unread run.
     pub(super) end: usize,
@@ -69,24 +108,6 @@ impl Harness {
                     row.live && (row.exempt || self.tags.contains(&(index, row.preference)))
                 })
     }
-
-    /// I9: the helper can keep only rows it actually received on the dying
-    /// session. Old stale rows cannot survive a second restart (RFC 4724 §4.2).
-    pub(super) fn delivered_carry(&self, op: &Op) -> Option<HashMap<(Prefix, u32), usize>> {
-        let Op::Reconnect { notification, .. } = op else {
-            return None;
-        };
-        if self.rx.is_empty() {
-            return None;
-        }
-        Some(
-            self.wire
-                .iter()
-                .filter(|(key, _)| self.helper && !notification && !self.stale.contains(*key))
-                .map(|(&key, &id)| (key, id))
-                .collect(),
-        )
-    }
 }
 
 #[test]
@@ -112,7 +133,9 @@ fn a_flap_discards_the_unread_withdrawal_and_the_new_writer_reads_normally() {
         let key = (prefix(0), 0);
         assert!(h.stale.contains(&key));
         assert_eq!(h.wire.get(&key), Some(&0));
-        h.observe().unwrap();
+        h.drain().unwrap();
+        h.check_hold(true).unwrap();
+        assert!(!h.wire.contains_key(&key), "withdraw before End-of-RIB");
         h.apply(&injected(1, false));
         h.observe().unwrap();
         assert_eq!(h.wire.get(&(prefix(1), 0)), Some(&1));
