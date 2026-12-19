@@ -21,6 +21,7 @@ use crate::route::{
     BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, EvpnRibRoute, FlowSpecKey, FlowSpecRoute,
     LabeledRibRoute, Route, RtcRibRoute, RtcRibRouteKey, VpnRibRoute,
 };
+use crate::slab::RouteSlab;
 use crate::update::{RouteQueryKey, route_query_key};
 
 /// Floor for the ordered-index journal cap: below this table size, replaying
@@ -116,7 +117,7 @@ pub(crate) struct RegistrationScan {
 impl RegistrationScan {
     fn before_write(
         &mut self,
-        routes: &ShardedMap<Prefix, (Route, SystemTime)>,
+        routes: &ShardedMap<Prefix, u32>,
         prefix: Prefix,
         previous: Option<&Route>,
     ) {
@@ -124,11 +125,7 @@ impl RegistrationScan {
         self.record(prefix, previous);
     }
 
-    fn rewind_before_insert(
-        &mut self,
-        routes: &ShardedMap<Prefix, (Route, SystemTime)>,
-        prefix: Prefix,
-    ) {
+    fn rewind_before_insert(&mut self, routes: &ShardedMap<Prefix, u32>, prefix: Prefix) {
         if !self.discovery_finished
             && self.bucket != 0
             && routes.insert_may_move_buckets(&prefix, self.shard)
@@ -217,20 +214,12 @@ enum OrderedIndexMode {
 
 /// The local RIB storing the best route per prefix.
 pub struct LocRib {
-    /// Best route per prefix, paired with its wall-clock install time —
-    /// captured when the best last changed. The RFC 9069 BMP dump path
-    /// reads the stored stamp (not a reconstruction from the monotonic
-    /// clock), so an NTP step between install and dump cannot skew the
-    /// per-peer header timestamp (LAN-193).
-    ///
-    /// Deliberately NOT slab-backed (LAN-335): this map keeps its route
-    /// bodies inline. Both compact-storage candidates were measured and
-    /// rejected on this lookup-hot recompute path — the prefix trie
-    /// regressed it (see `prefix_map`), and a `u32` slab handle regressed
-    /// `loc_rib_recompute/1` by ~14% (extra indirection + a second probe
-    /// per hit) for only ~4 MiB of the ~19 MiB the Adj-RIB slab conversion
-    /// saved at the 2p×100k profile shape.
-    routes: ShardedMap<Prefix, (Route, SystemTime)>,
+    /// Registration scans walk these buckets by prefix. Handles never leave
+    /// the table: repairs retain the displaced route, not its reusable slot.
+    routes: ShardedMap<Prefix, u32>,
+    /// Best route and its wall-clock install time, captured together only
+    /// when the winner changes. BMP dumps use this stamp even after NTP steps.
+    winners: RouteSlab<(Route, SystemTime)>,
     registration_scans: Option<Box<RegistrationScans>>,
     /// Compact ordered prefix index for resumable listings and release walks.
     /// The lookup-hot best-path table stays hash-backed; this second index
@@ -338,6 +327,7 @@ impl LocRib {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             routes: ShardedMap::with_capacity(capacity),
+            winners: RouteSlab::with_capacity(capacity),
             registration_scans: None,
             ordered_prefixes: FamilyPrefixMap::default(),
             // Pre-reserve the journal floor so recompute's membership note
@@ -359,6 +349,11 @@ impl LocRib {
     /// Recompute the best route for `prefix` from the given candidates.
     ///
     /// Returns `true` if the best route changed (installed, updated, or removed).
+    ///
+    /// # Panics
+    ///
+    /// Panics if the prefix index references a vacant slot or the winner
+    /// slab exhausts its `u32` handle space.
     pub fn recompute<'a>(
         &mut self,
         prefix: Prefix,
@@ -382,8 +377,9 @@ impl LocRib {
             // would never be redistributed to single-best downstream
             // peers or FIB install candidates. Mirrors the
             // `recompute_evpn` payload comparison below.
-            let previous = self.routes.get(&prefix);
-            let changed = previous.is_none_or(|(old, _)| {
+            let handle = self.routes.get(&prefix).copied();
+            let previous = handle.map(|h| &self.winners.get(h).expect("live winner").0);
+            let changed = previous.is_none_or(|old| {
                 best_path_cmp(old, &new_best) != std::cmp::Ordering::Equal
                     || old.next_hop != new_best.next_hop
                     || old.link_local_next_hop != new_best.link_local_next_hop
@@ -403,13 +399,19 @@ impl LocRib {
                         build.rewind_before_insert(&self.routes, prefix);
                     }
                     for scan in scans.repair_scans_mut() {
-                        scan.before_write(&self.routes, prefix, previous.map(|(route, _)| route));
+                        scan.before_write(&self.routes, prefix, previous);
                     }
                 }
-                let was_absent = self
-                    .routes
-                    .insert(prefix, (new_best, SystemTime::now()))
-                    .is_none();
+                let winner = (new_best, SystemTime::now());
+                let slot = if let Some(h) = handle {
+                    self.winners.set(h, winner);
+                    h
+                } else {
+                    self.winners.insert(winner)
+                };
+                // Even replacement can grow a full shard. Keep the map write
+                // paired with the scan's pre-insert rewind above.
+                let was_absent = self.routes.insert(prefix, slot).is_none();
                 let v6 = matches!(prefix, Prefix::V6(_));
                 track(&mut self.second_family.unicast, v6, was_absent, false);
                 if was_absent {
@@ -418,15 +420,16 @@ impl LocRib {
             }
             changed
         } else {
-            let previous = self.routes.remove(&prefix);
-            let removed = previous.is_some();
+            let handle = self.routes.remove(&prefix);
+            let removed = handle.is_some();
             let v6 = matches!(prefix, Prefix::V6(_));
             track(&mut self.second_family.unicast, v6, false, removed);
-            if removed {
+            if let Some(h) = handle {
+                let (previous, _) = self.winners.remove(h).expect("live winner");
                 if let Some(scans) = &mut self.registration_scans {
                     // Removing a bucket leaves other entries in place.
                     for scan in scans.repair_scans_mut() {
-                        scan.record(prefix, previous.as_ref().map(|(route, _)| route));
+                        scan.record(prefix, Some(&previous));
                     }
                 }
                 self.note_membership_change(prefix);
@@ -812,7 +815,7 @@ impl LocRib {
     }
 
     fn take_scan_page(
-        routes: &ShardedMap<Prefix, (Route, SystemTime)>,
+        routes: &ShardedMap<Prefix, u32>,
         scan: &mut RegistrationScan,
         skip_queued: bool,
         discover: bool,
@@ -948,11 +951,15 @@ impl LocRib {
     }
 
     /// Iterate over all best routes.
+    ///
+    /// # Panics
+    ///
+    /// Iteration panics if the prefix index references a vacant slot.
     pub fn iter(&self) -> impl Iterator<Item = &Route> {
-        self.routes.values().map(|(route, _)| {
+        self.routes.values().map(|&h| {
             #[cfg(test)]
             crate::manager::grouped_move_work::count("best route iter visits", 1);
-            route
+            &self.winners.get(h).expect("live winner").0
         })
     }
 
@@ -965,8 +972,8 @@ impl LocRib {
 
     /// Iterate best routes in route-query identity order, excluding rows at
     /// or before `after`. There is one best per prefix, so the compact prefix
-    /// index supplies the full ordering and the hash map remains authoritative
-    /// for route bodies.
+    /// index supplies the full ordering. Resolve each prefix through the
+    /// current winner map, never a handle retained across mutations.
     ///
     /// Takes `&mut self` to fold journaled membership changes into the
     /// ordered index before walking it — the index is only guaranteed to
@@ -986,7 +993,7 @@ impl LocRib {
         self.sync_ordered_index();
         self.ordered_prefixes
             .iter_from(crate::update::route_query_start_prefix(after, family))
-            .filter_map(|(prefix, ())| self.routes.get(&prefix).map(|(route, _)| route))
+            .filter_map(|(prefix, ())| self.winner(&prefix).map(|(route, _)| route))
             .filter(move |route| after.is_none_or(|cursor| route_query_key(route) > cursor))
     }
 
@@ -1047,7 +1054,7 @@ impl LocRib {
         debug_assert!(self.dataplane_prefix_index_enabled());
         self.ordered_prefixes
             .iter_after(after)
-            .filter_map(|(prefix, ())| self.routes.get(&prefix).map(|(route, _)| route))
+            .filter_map(|(prefix, ())| self.winner(&prefix).map(|(route, _)| route))
     }
 
     /// Return the number of best routes.
@@ -1125,12 +1132,17 @@ impl LocRib {
         self.routes.is_empty()
     }
 
+    fn winner(&self, prefix: &Prefix) -> Option<&(Route, SystemTime)> {
+        let &h = self.routes.get(prefix)?;
+        Some(self.winners.get(h).expect("live winner"))
+    }
+
     /// Look up the best route for a prefix.
     #[must_use]
     pub fn get(&self, prefix: &Prefix) -> Option<&Route> {
         #[cfg(test)]
         crate::manager::grouped_move_work::count("best route lookups", 1);
-        self.routes.get(prefix).map(|(route, _)| route)
+        self.winner(prefix).map(|(route, _)| route)
     }
 
     /// Return the closest installed ancestor of `query` and its selected route.
@@ -1158,8 +1170,7 @@ impl LocRib {
     /// timestamp for the BMP dump path).
     #[must_use]
     pub fn get_with_install_time(&self, prefix: &Prefix) -> Option<(&Route, SystemTime)> {
-        self.routes
-            .get(prefix)
+        self.winner(prefix)
             .map(|(route, installed_at)| (route, *installed_at))
     }
 
@@ -1167,9 +1178,7 @@ impl LocRib {
     /// captured when the best last changed.
     #[must_use]
     pub fn install_time(&self, prefix: &Prefix) -> Option<SystemTime> {
-        self.routes
-            .get(prefix)
-            .map(|(_, installed_at)| *installed_at)
+        self.winner(prefix).map(|(_, installed_at)| *installed_at)
     }
 
     // --- FlowSpec methods ---
@@ -2579,6 +2588,49 @@ mod tests {
     }
 
     #[test]
+    fn reused_winner_slot_keeps_the_displaced_route_and_resets_install_time() {
+        let mut loc = LocRib::new();
+        let old = registration_route(1);
+        assert!(loc.recompute(old.prefix, [&old].into_iter()));
+        let slot = loc.routes[&old.prefix];
+        // No sleeps or assumptions about the clock's resolution.
+        loc.winners.get_mut(slot).unwrap().1 = SystemTime::UNIX_EPOCH;
+        assert!(!loc.recompute(old.prefix, [&old].into_iter()));
+        assert_eq!(loc.install_time(&old.prefix), Some(SystemTime::UNIX_EPOCH));
+
+        loc.start_registration_scan();
+        loc.track_displaced_registration_winners();
+        assert_eq!(loc.take_registration_page().keys, [old.prefix]);
+        assert!(loc.recompute(old.prefix, std::iter::empty()));
+        let mut fresh = registration_route(2);
+        fresh.prefix = Prefix::V6(Ipv6Prefix::new("2001:db8::".parse().unwrap(), 32));
+        assert!(loc.recompute(fresh.prefix, [&fresh].into_iter()));
+        assert_eq!(loc.routes[&fresh.prefix], slot);
+        assert!(loc.get_with_install_time(&old.prefix).is_none());
+        let (installed, stamp) = loc.get_with_install_time(&fresh.prefix).unwrap();
+        assert_eq!(installed.prefix, fresh.prefix);
+        assert_ne!(stamp, SystemTime::UNIX_EPOCH);
+
+        // Reinstall the withdrawn prefix while the first repair still owns
+        // its old payload. Neither live route may alias that preimage.
+        let mut replacement = old.clone();
+        replacement.path_id = 42;
+        assert!(loc.recompute(old.prefix, [&replacement].into_iter()));
+        let page = loc.take_registration_page();
+        assert_eq!(page.keys, [old.prefix, fresh.prefix]);
+        assert_eq!(page.displaced.len(), 1);
+        assert_eq!(page.displaced[0].prefix, old.prefix);
+        assert_eq!(page.displaced[0].path_id, old.path_id);
+        assert_eq!(loc.get(&old.prefix).unwrap().path_id, 42);
+        assert_eq!(loc.install_time(&fresh.prefix), Some(stamp));
+        assert_eq!(loc.winners.slot_count(), 2);
+        assert_eq!(
+            loc.registration_scan_status(),
+            RegistrationScanStatus::Ready
+        );
+    }
+
+    #[test]
     fn registration_repairs_fresh_insert_behind_cursor_replace_and_withdraw() {
         use std::hash::BuildHasher;
         let mut loc = LocRib::with_capacity(1500);
@@ -2668,6 +2720,7 @@ mod tests {
             } else {
                 loc.start_registration_scan();
             }
+            let (buckets_before, repairs_before) = REGISTRATION_VISITS.with(std::cell::Cell::get);
             let first = loc.take_registration_page();
             assert_eq!(first.bucket_visits, REGISTRATION_PAGE_SIZE);
             let mut route = registration_route(0);
@@ -2675,6 +2728,7 @@ mod tests {
             assert!(loc.recompute(route.prefix, [&route].into_iter()));
             assert!(loc.routes.shards()[0].num_buckets() > before);
             assert_eq!(loc.registration_scan_rewinds(), 1);
+            assert_eq!(loc.registration_rewound_pages(), 1);
             let mut repairs = 0;
             let mut rediscovered = FastSet::default();
             while loc.registration_scan_status() == RegistrationScanStatus::Scanning {
@@ -2690,6 +2744,13 @@ mod tests {
                 "rescan every relocated winner"
             );
             assert_eq!(repairs, usize::from(!published));
+            let (buckets_after, repairs_after) = REGISTRATION_VISITS.with(std::cell::Cell::get);
+            assert_eq!(
+                buckets_after - buckets_before,
+                REGISTRATION_PAGE_SIZE + loc.routes.shards()[0].num_buckets(),
+                "one discarded page, then exactly one physical pass"
+            );
+            assert_eq!(repairs_after - repairs_before, repairs);
         }
     }
 
