@@ -1014,8 +1014,8 @@ const UNICAST: u32 = 6;
 /// members until the list cap evicts them: the evicting pass walks no
 /// group table and builds nothing, and the members stay clean. The resync
 /// tick then takes one member a tick, one capture and one table each, and
-/// every receiver ends with the exact tables of both families and one
-/// End-of-RIB after its last labeled row. Red when the cap marks each
+/// every receiver ends with the exact tables of both families. Only the
+/// reader finishes its first table during churn. Red when the cap marks each
 /// evicted member dirty: one capture per member in the evicting turn.
 #[test]
 fn a_labeled_eviction_of_group_members_walks_no_group_table_in_its_turn() {
@@ -1100,7 +1100,11 @@ fn a_labeled_eviction_of_group_members_walks_no_group_table_in_its_turn() {
         let wire = &receiver.wire;
         assert_eq!(wire.table, expected);
         assert_eq!(wire.unicast_table, unicast_table);
-        assert_eq!((wire.markers[0], wire.rows_after_marker[0]), (1, 0));
+        assert_eq!(wire.markers[0], 1);
+        assert_eq!(
+            wire.rows_after_marker[0] > 0,
+            receiver.peer == receivers[0].peer
+        );
         assert!(!manager.owes(receiver.peer, L4));
         assert!(!manager.dirty_peers.contains(&receiver.peer));
     }
@@ -1215,6 +1219,41 @@ fn a_send_all_add_path_labeled_cursor_takes_one_prefix_a_step() {
         .collect();
     assert_settled(&manager, &receivers, &expected, "send-all");
     assert_eq!(receivers[0].wire.announced.len(), 2 * ROWS as usize);
+}
+
+#[test]
+fn labeled_marker_under_churn() {
+    for (i, family) in [L4, L6].into_iter().enumerate() {
+        for width in [STEP, STEP + 1, 24] {
+            let mut manager = manager(CREDIT);
+            sources_up(&mut manager);
+            let peer = receiver(0);
+            let mut receivers = [Receiver::up(&mut manager, peer, 4096, &[family], 0)];
+            manager.owe_eor(peer, family);
+            manager.owe_whole_family(peer, [F4, F6][i]);
+            let announce = |manager: &mut RibManager, batch: &[(u32, u32)]| {
+                let routes = batch
+                    .iter()
+                    .map(|&(id, label)| route_from(SOURCE, family, id, label, 200))
+                    .collect();
+                send(manager, SOURCE, routes, vec![]);
+            };
+            announce(&mut manager, &all(24));
+            manager.owed_rows[LISTS[i]].sort_starting_log();
+            let rows = churn_until_marker(all(24), STEP, width, |batch| {
+                if !batch.is_empty() {
+                    announce(&mut manager, batch);
+                }
+                tick(&mut manager, &mut receivers);
+                let wire = &receivers[0].wire;
+                (wire.markers[i], wire.table.len(), wire.rows_after_marker[i])
+            });
+            drain(&mut manager, &mut receivers);
+            assert_eq!(receivers[0].wire.table, table_of(family, &rows));
+            assert_eq!(receivers[0].wire.markers[i], 1);
+            assert!(!manager.owes(peer, family));
+        }
+    }
 }
 
 mod hold_states;

@@ -741,11 +741,19 @@ one list, shared by every receiver, of the keys passes
 carried since the oldest debt began, in the order they last changed. A
 receiver holds a position in it. A step sends the next keys after the
 position, at most 1,024 and no more than its free credit, as an ordinary
-update charged against the credit, and the family's End-of-RIB leaves
-after the step that catches up. A key changed behind a position is
-visited again; one changed ahead of it is visited once. Tests are named
-under [what backs each paced mark](#shape-by-stage); they count work and
-check wire content, and none is timed.
+update charged against the credit. A change behind the position puts
+the key back on the list for another visit.
+
+**End-of-RIB during catch-up.** A receiver need not wait for changes
+to stop. Once the other holds lift, it reads up to the end it saw on
+its first step. If changes have moved that end, it makes one more pass
+in key order so a route that keeps changing cannot escape the first
+table. The marker follows that table. Newer versions can arrive in
+ordinary updates after the marker. With a fixed set of keys this takes
+at most two passes, not counting waits for credit, writer space or
+another hold. A quiet table still takes one pass. Tests under
+[what backs each paced mark](#shape-by-stage) count work and check
+wire content, not elapsed time.
 
 **FlowSpec.** IPv4 and IPv6 each have separate global and VPN lists.
 A step stops at 1,024 rules or when the next complete rule brings it to
@@ -1438,8 +1446,9 @@ them bounds how long a turn takes.
   never left ready but unsent: test builds check that after every actor
   turn and resync tick, apart from the few tests of the tick's own
   fallback that turn the check off (`assert_eor_settled` in
-  [`eor_hold.rs`](../../crates/rib/src/manager/eor_hold.rs)), and every
-  cursor contract test ends with one End-of-RIB after the last row.
+  [`eor_hold.rs`](../../crates/rib/src/manager/eor_hold.rs)). The cursor
+  tests check first-table coverage at the marker and convergence after
+  later updates.
 - **A receiver never blocks the RIB.** A full channel or spent credit
   becomes owed keys, a cursor position or a dirty mark; delivery resumes
   from the resync tick

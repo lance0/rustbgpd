@@ -32,8 +32,8 @@
 //! - A refresh answer and a replay first absorb their family's owed keys
 //!   into their own operation, so none is left behind their markers. An
 //!   End-of-RIB a hold release freed waits for the drain, which reads the
-//!   peer's credit: a cursor family's marker leaves when its steps have
-//!   caught up, any other is absorbed with its family, one per step.
+//!   peer's credit: a cursor family's marker follows its first coverage
+//!   ([`MarkerWalk`]), any other is absorbed with its family, one per step.
 //! - A key no source still offers and the peer does not hold is cancelled
 //!   (the keep-set below mirrors the resync enumeration).
 //!
@@ -399,8 +399,8 @@ impl WalkSample {
 /// ahead of it is visited once, at its newest state.
 ///
 /// Each key has one entry, moved in O(log n) when the key is logged again,
-/// so the list has no dead entries to compact and a step reads only the
-/// keys it sends. Both indexes are ordered maps: they have no capacity to
+/// so the list has no dead entries to compact. A marker sweep also counts
+/// keys it skips. Both indexes are ordered maps: they have no capacity to
 /// rehash or relocate as the list grows or shrinks, and they free their
 /// nodes as entries leave. So no call does list work that grows with the
 /// table: a logged key moves one entry and drops at most two, and a trim
@@ -557,6 +557,39 @@ impl<K: Clone + Ord> OwedRows<K> {
             last = self.head;
         }
         (keys, last)
+    }
+
+    /// Unlike sequence order, key order cannot change under a rewrite.
+    /// Charge even entries pinned by another reader against the visit cap.
+    /// `add` reports when this page has spent its row or rule budget.
+    fn sweep(
+        &self,
+        from: u64,
+        bounds: Option<&(K, K)>,
+        mut add: impl FnMut(&K) -> bool,
+    ) -> (usize, Option<(K, K)>) {
+        use std::ops::Bound::{Excluded, Included, Unbounded};
+        // New, higher keys must not keep extending the sweep and pinning
+        // its sequence position until even a reading peer is evicted.
+        let (start, through) = match bounds {
+            Some((after, through)) => (Excluded(after), through),
+            None => (
+                Unbounded,
+                self.live.last_key_value().expect("debt past cursor").0,
+            ),
+        };
+        let mut entries = self.live.range((start, Included(through)));
+        let mut read = 0;
+        for (visit, (key, &sequence)) in entries.by_ref().enumerate() {
+            let full = sequence > from && {
+                read += 1;
+                add(key)
+            };
+            if full || visit + 1 == CHUNK_ROWS {
+                return (read, entries.next().map(|_| (key.clone(), through.clone())));
+            }
+        }
+        (read, None)
     }
 
     /// Drop entries no cursor still waits for, at most [`TRIM_ROWS`] a
@@ -867,6 +900,31 @@ impl OwedKey {
     }
 }
 
+/// One initial table, not a moving target. Keep normal sequence order
+/// through the first head (including its presize sample). If still behind,
+/// pin the sequence cursor and visit the remaining debt by key. At the end
+/// advance only to the sweep's starting head: a later rewrite behind `after`
+/// must still drain. Covered survives a refused marker, not a new obligation.
+#[derive(Default)]
+enum MarkerWalk {
+    #[default]
+    Idle,
+    Ordered(u64),
+    Sweep {
+        epoch: u64,
+        after: Option<Box<SweepRange>>,
+    },
+    Covered,
+}
+
+/// Allocated only for a sweep that spans pages. Flow rules share the list's Arc.
+enum SweepRange {
+    Prefix((Prefix, Prefix)),
+    Vpn((VpnRouteKey, VpnRouteKey)),
+    Evpn((EvpnRouteKey, EvpnRouteKey)),
+    Flow((FlowRow, FlowRow)),
+}
+
 /// Everything one peer owes, fenced to the session it was recorded for.
 pub(super) struct PeerOwing {
     session_id: u64,
@@ -884,6 +942,7 @@ pub(super) struct PeerOwing {
     /// Per cursor family ([`OwedFamily::CURSORS`]) owed whole: the
     /// [`OwedRows`] sequence drained up to.
     cursor: [u64; OwedFamily::CURSORS.len()],
+    marker: [MarkerWalk; OwedFamily::CURSORS.len()],
     /// Per cursor family: how far past `cursor` the current selection hold
     /// has read for the rows it exempts (unicast only: EVPN has none).
     /// `cursor` does not move in a hold, so the release reads the held rows
@@ -956,6 +1015,7 @@ impl PeerOwing {
             evpn: OwedKeys::default(),
             whole: 0,
             cursor: Default::default(),
+            marker: Default::default(),
             hold_cursor: Default::default(),
             walk_read: Default::default(),
             walk_rows: Default::default(),
@@ -1092,9 +1152,10 @@ impl PeerOwing {
 
     /// Forget everything owed for `family`, freeing its set.
     fn clear_family(&mut self, family: OwedFamily) {
-        self.whole &= !family.bit();
         if let Some(index) = family.cursor_index() {
-            (self.cursor[index], self.hold_cursor[index]) = (0, 0);
+            self.end_cursor(index);
+        } else {
+            self.whole &= !family.bit();
         }
         match family {
             OwedFamily::IPV4_UNICAST => {
@@ -1145,6 +1206,7 @@ impl PeerOwing {
     /// The cursor of `index` caught up with its list.
     fn end_cursor(&mut self, index: usize) {
         self.whole &= !OwedFamily::CURSORS[index].bit();
+        self.marker[index] = MarkerWalk::Idle;
         (self.cursor[index], self.hold_cursor[index]) = (0, 0);
     }
 
@@ -1583,6 +1645,98 @@ impl RibManager {
         let read = keys.len();
         drain.add_keys(keys);
         (read, position)
+    }
+
+    fn append_sweep(
+        &self,
+        drain: &mut OwingDrain,
+        list: RowCursor,
+        from: u64,
+        after: Option<&SweepRange>,
+    ) -> (usize, Option<SweepRange>) {
+        if let Some(i) = list.flow_index() {
+            let after = after.map(|key| match key {
+                SweepRange::Flow(k) => k,
+                _ => unreachable!(),
+            });
+            let mut units = 0;
+            let (read, resume) = self.owed_flowspec_rows[i].sweep(from, after, |(rd, rule)| {
+                units += 1 + crate::outbound_credit::flowspec_extra(rule);
+                drain.flowspec.insert(FlowSpecKey {
+                    afi: drain.family.afi_safis()[0].0,
+                    rd: *rd,
+                    rule: rule.as_ref().clone(),
+                });
+                units >= drain.budget
+            });
+            return (read, resume.map(SweepRange::Flow));
+        }
+        let count = self.owing_step_keys(drain.peer, drain.family, drain.budget);
+        match list {
+            RowCursor::Evpn => {
+                let after = after.map(|key| match key {
+                    SweepRange::Evpn(k) => k,
+                    _ => unreachable!(),
+                });
+                let (read, resume) = self.owed_evpn_rows.sweep(from, after, |key| {
+                    drain.evpn.insert(*key);
+                    drain.evpn.len() == count
+                });
+                (read, resume.map(SweepRange::Evpn))
+            }
+            RowCursor::Vpnv4 | RowCursor::Vpnv6 => {
+                let after = after.map(|key| match key {
+                    SweepRange::Vpn(k) => k,
+                    _ => unreachable!(),
+                });
+                let (read, resume) = self.owed_vpn_rows[vpn_list(list)].sweep(from, after, |key| {
+                    drain.vpn.insert(*key);
+                    drain.vpn.len() == count
+                });
+                (read, resume.map(SweepRange::Vpn))
+            }
+            _ => {
+                let after = after.map(|key| match key {
+                    SweepRange::Prefix(k) => k,
+                    _ => unreachable!(),
+                });
+                let (read, resume) = self.owed_rows[list as usize].sweep(from, after, |key| {
+                    if drain.family.is_unicast() {
+                        drain.unicast.insert(*key);
+                        drain.unicast.len() == count
+                    } else {
+                        drain.labeled.insert(*key);
+                        drain.labeled.len() == count
+                    }
+                });
+                (read, resume.map(SweepRange::Prefix))
+            }
+        }
+    }
+
+    pub(super) fn restart_marker_walk(&mut self, peer: PeerId, family: (Afi, Safi)) {
+        if let Some(i) = OwedFamily::of(family).and_then(OwedFamily::cursor_index)
+            && let Some(owing) = self
+                .outbound_credit
+                .get_mut(&peer)
+                .and_then(|p| p.owing.as_mut())
+        {
+            owing.marker[i] = MarkerWalk::Idle;
+        }
+    }
+
+    /// Only later logged changes may follow the marker. In particular the
+    /// kept set includes keys a page could not stage, even on its last step.
+    pub(super) fn owes_before_marker(&self, peer: PeerId, pair: (Afi, Safi)) -> bool {
+        if let Some(family) = OwedFamily::of(pair)
+            && let Some(i) = family.cursor_index()
+            && let Some(owing) = self.owing(peer)
+            && matches!(owing.marker[i], MarkerWalk::Covered)
+            && self.live_cursor(peer, owing, i).is_some()
+        {
+            return owing.keyed_len(family) != 0 || self.owed_release_open(pair);
+        }
+        self.owes(peer, pair)
     }
 
     /// `peer`'s position in cursor family `index`'s shared list, or `None`
@@ -2108,6 +2262,14 @@ impl RibManager {
             && owing.is_whole(family)
         {
             let at = self.live_cursor(peer, owing, index)?;
+            let pair = family.afi_safis()[0];
+            if matches!(owing.marker[index], MarkerWalk::Covered)
+                && self.eor.owes(peer, pair)
+                && self.eor_retry_ready(peer, pair)
+            {
+                // Leave the next writer slot for the refused marker.
+                return None;
+            }
             if family.is_unicast()
                 && self.owed_rows[index].release_open
                 && owing.keyed_len(family) == 0
@@ -2409,11 +2571,23 @@ impl RibManager {
         };
         let index = list as usize;
         let held = scope == DrainScope::Exempt;
-        let Some(from) = self.owing(peer).map(|owing| owing.cursor_from(index, held)) else {
+        let Some(owing) = self.owing(peer) else {
             return false;
         };
+        let from = owing.cursor_from(index, held);
         let mut drain = OwingDrain::new(peer, family, budget);
-        let (read, position) = self.append_cursor(&mut drain, list, from, scope);
+        let pair = family.afi_safis()[0];
+        let waiting = !held && self.eor_waits_only_on_cursor(peer, pair);
+        let log_end = self.owed_rows_head(list);
+        let mut next_range = None;
+        let (read, position) =
+            if waiting && let MarkerWalk::Sweep { epoch, after } = &owing.marker[index] {
+                let (read, resume) = self.append_sweep(&mut drain, list, from, after.as_deref());
+                next_range = resume;
+                (read, if next_range.is_some() { from } else { *epoch })
+            } else {
+                self.append_cursor(&mut drain, list, from, scope)
+            };
         let mut unstaged = Vec::new();
         let afi_rows = |manager: &Self| {
             manager
@@ -2446,6 +2620,29 @@ impl RibManager {
                 owing.hold_cursor[index] = position;
             } else {
                 (owing.cursor[index], owing.hold_cursor[index]) = (position, 0);
+                let walk = &mut owing.marker[index];
+                if !waiting {
+                    *walk = MarkerWalk::Idle;
+                } else if let MarkerWalk::Sweep { after, .. } = walk {
+                    match (after, next_range) {
+                        (_, None) => *walk = MarkerWalk::Covered,
+                        (Some(slot), Some(range)) => **slot = range,
+                        (slot, Some(range)) => *slot = Some(Box::new(range)),
+                    }
+                } else if position < log_end {
+                    let anchor = match *walk {
+                        MarkerWalk::Ordered(anchor) => anchor,
+                        _ => log_end,
+                    };
+                    *walk = if position >= anchor {
+                        MarkerWalk::Sweep {
+                            epoch: log_end,
+                            after: None,
+                        }
+                    } else {
+                        MarkerWalk::Ordered(anchor)
+                    };
+                }
                 owing.walk_read[index] = owing.walk_read[index].saturating_add(read);
                 owing.walk_rows[index] =
                     owing.walk_rows[index].saturating_add(committed.unwrap_or(0));
@@ -3240,9 +3437,8 @@ impl RibManager {
     /// clears its bit (a cursor family once its kept set is empty and its
     /// cursor has caught up with the list: until both hold, passes log
     /// their keys for the cursor and the set takes only unlogged marks). An open
-    /// release keeps its cursor between batches. The
-    /// End-of-RIB of a family that no longer owes anything, if one waits,
-    /// goes out now.
+    /// release keeps its cursor between batches. After a marker sweep,
+    /// later changes keep the cursor alive but no longer block the marker.
     fn owing_family_settled(&mut self, peer: PeerId, family: OwedFamily) {
         if let Some(mut owing) = self.take_owing(peer) {
             let cursor = family.row_cursor();
@@ -3264,13 +3460,12 @@ impl RibManager {
                 self.trim_owed_rows();
             }
         }
-        if !self.owing(peer).is_some_and(|owing| owing.owes(family))
-            && family
-                .afi_safis()
-                .iter()
-                .any(|&afi_safi| self.eor.owes(peer, afi_safi))
+        if family
+            .afi_safis()
+            .iter()
+            .any(|&pair| self.eor.owes(peer, pair) && !self.owes_before_marker(peer, pair))
         {
-            // Every owed row was admitted. A marker the channel refuses
+            // Every initial row was admitted. A marker the channel refuses
             // (the last envelope may have taken its last slot) waits for
             // the tick's marker retry: a resync would send the table again.
             self.settle_free_eor(peer);
@@ -3474,6 +3669,47 @@ impl RibManager {
             log.extend(owing.rendered());
         }
         log.into_iter().collect()
+    }
+
+    /// P3 compares only these still-pending keys against older versions.
+    /// Its generator drives unicast and EVPN, never the other cursors.
+    #[cfg(test)]
+    pub(super) fn post_marker_keys(&self, peer: PeerId) -> Vec<((u16, u8), String)> {
+        let mut keys = Vec::new();
+        let Some(owing) = self.owing(peer) else {
+            return keys;
+        };
+        for family in [
+            OwedFamily::IPV4_UNICAST,
+            OwedFamily::IPV6_UNICAST,
+            OwedFamily::EVPN,
+        ] {
+            let pair = family.afi_safis()[0];
+            let i = family.cursor_index().unwrap();
+            if !matches!(owing.marker[i], MarkerWalk::Covered)
+                || self.eor.owes(peer, pair)
+                || self.owes_before_marker(peer, pair)
+            {
+                continue;
+            }
+            let from = owing.cursor[i] + 1;
+            if family.is_unicast() {
+                keys.extend(
+                    self.owed_rows[i]
+                        .order
+                        .range(from..)
+                        .map(|(_, k)| (wire(pair), k.to_string())),
+                );
+            } else {
+                keys.extend(
+                    self.owed_evpn_rows
+                        .order
+                        .range(from..)
+                        .map(|(_, k)| (wire(pair), format!("{k:?}"))),
+                );
+            }
+        }
+        keys
     }
 
     /// Bytes `peer`'s owed state holds.

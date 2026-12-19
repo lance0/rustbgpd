@@ -2111,3 +2111,36 @@ their own operation, before their markers.
 
 This supersedes the whole-family FlowSpec recovery described above and
 in ADR-0145. BGP-LS and RT-Constrain still drain whole.
+
+## Amendment (2026-12-19): End-of-RIB under sustained changes
+
+A waiting End-of-RIB covers the first table, not every later change.
+This supersedes the requirement above that a cursor reach the current
+end of its list before sending the marker. With repeated updates to
+already sent keys, that end can move as fast as the receiver reads.
+
+After the other holds lift, each receiver remembers the list head on
+its first successful step. It reads in change order through that point.
+This keeps the ordinary page count and avoids scanning old keys pinned
+by slower readers when the table is quiet. If the receiver is still
+behind, it walks the existing key index once in key order. A change
+moves a key in sequence order but cannot move it past this walk.
+The first page fixes the upper key so fresh keys above it cannot
+extend the walk until the list cap evicts a receiver that still reads.
+
+The sequence position stays fixed during the second pass. That keeps
+every unsent key available to the walk and to a refresh or replay that
+takes over. Each page visits at most 1,024 keys, including skipped keys,
+and uses the same credit rules. A refusal advances nothing. The last
+page advances the sequence position only to the head seen at the start
+of the second pass. The marker still waits for any keys left unstaged.
+Changes after that head remain ordinary debt, including changes to
+keys the second pass already visited.
+
+For a fixed set of N keys in the shared index and pages of S keys,
+the two passes take at most `2 × ceil(N / S)` admitted cursor steps.
+With variable credit or rule weights, each admitted step advances
+past at least one entry, so the bound is `2 × N` steps. These are
+work bounds, not deadlines. New keys, held work and refused sends are
+separate. A new selection release starts coverage again. Eviction
+still requires recovery, and a session change drops the walk.
