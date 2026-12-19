@@ -723,6 +723,17 @@ impl<'a> Lowerer<'a> {
         result
     }
 
+    /// Lower one unparameterized policy with its row branch spans for
+    /// coverage of a policy no test reached.
+    pub(super) fn compile_plain_with_branches(
+        &mut self,
+        def: &PolicyDef,
+        store: &mut SetStore,
+    ) -> (CompiledPolicy, Vec<Option<Span>>) {
+        self.begin_chain(&DatasetBindings::new());
+        self.lower_policy_with_branches(def, &[], store)
+    }
+
     fn lower_policy_body(
         &mut self,
         def: &PolicyDef,
