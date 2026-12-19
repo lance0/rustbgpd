@@ -306,7 +306,7 @@ impl RpolFile {
             &mut store,
             Some(&mut accum),
         );
-        (report, accum.finish(&self.file))
+        (report, accum.finish(&self.file, self.tables()))
     }
 
     /// The static lints of the compilation unit (unused sets, datasets
