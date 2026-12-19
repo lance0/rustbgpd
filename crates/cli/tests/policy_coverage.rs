@@ -206,3 +206,131 @@ fn evaluated_threshold_preserves_valid_boundaries_and_number_formats() {
         assert_eq!(json["ok"], true);
     }
 }
+
+#[test]
+fn else_if_chain_reports_per_branch_coverage_and_flat_if_is_unchanged() {
+    let directory = tempfile::tempdir().unwrap();
+    let chain_path = directory.path().join("chain.rpol");
+    std::fs::write(
+        &chain_path,
+        "policy p {
+            term t {
+                if route.med >= 100 { set local-pref 10; accept }
+                else if route.med >= 50 { set local-pref 20; accept }
+                else { reject }
+            }
+        }
+        test branch1_only {
+            route { med 120 }
+            expect p == accept
+        }
+        ",
+    )
+    .unwrap();
+
+    let text = run(&chain_path, &["--coverage"]);
+    assert_eq!(text.status.code(), Some(0), "{text:?}");
+    let stdout = String::from_utf8_lossy(&text.stdout);
+    assert!(
+        stdout.contains("    term t  evaluated 1x, matched 1x\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("      branch t.1  evaluated 1x, matched 1x\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("      branch t.2  never evaluated               <- not reached\n"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains("      branch t    never evaluated               <- not reached\n"),
+        "{stdout}"
+    );
+
+    let json_out = run(&chain_path, &["--coverage", "-j"]);
+    assert_eq!(json_out.status.code(), Some(0), "{json_out:?}");
+    let json: serde_json::Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(json["format_version"], "2.0");
+    let term = &json["coverage"]["policies"][0]["terms"][0];
+    assert_eq!(term["name"], "t");
+    assert_eq!(term["evaluated"], 1);
+    assert_eq!(term["matched"], 1);
+    assert_eq!(
+        term["branches"],
+        serde_json::json!([
+            { "name": "t.1", "evaluated": 1, "matched": 1 },
+            { "name": "t.2", "evaluated": 0, "matched": 0 },
+            { "name": "t", "evaluated": 0, "matched": 0 }
+        ])
+    );
+
+    // A flat `if` (no chain) omits `branches` in JSON and emits no branch lines
+    // in text output — byte-for-byte unchanged.
+    let flat_path = directory.path().join("flat.rpol");
+    std::fs::write(
+        &flat_path,
+        "policy p {
+            term t { if route.med >= 100 { accept } }
+        }
+        test hits {
+            route { med 120 }
+            expect p == accept
+        }
+        ",
+    )
+    .unwrap();
+    let flat_text = run(&flat_path, &["--coverage"]);
+    assert_eq!(flat_text.status.code(), Some(0), "{flat_text:?}");
+    let flat_stdout = String::from_utf8_lossy(&flat_text.stdout);
+    let expected_flat_text = format!(
+        "{}: 1 passed, 0 failed\n\
+         coverage: 1/1 terms exercised by tests\n\
+         matched coverage: 1/1 terms matched by tests\n\
+         \x20\x20policy p\n\
+         \x20\x20\x20\x20term t  evaluated 1x, matched 1x\n",
+        flat_path.display()
+    );
+    assert_eq!(flat_stdout.as_ref(), expected_flat_text);
+    let flat_json_out = run(&flat_path, &["--coverage", "-j"]);
+    assert_eq!(flat_json_out.status.code(), Some(0), "{flat_json_out:?}");
+    let path_json = serde_json::to_string(&flat_path.display().to_string()).unwrap();
+    let expected_flat_json_bytes = format!(
+        "{{\n\
+         \x20\x20\"format\": \"rbgp-policy-check\",\n\
+         \x20\x20\"format_version\": \"2.0\",\n\
+         \x20\x20\"file\": {path_json},\n\
+         \x20\x20\"ok\": true,\n\
+         \x20\x20\"findings\": [],\n\
+         \x20\x20\"tests_total\": 1,\n\
+         \x20\x20\"tests_passed\": 1,\n\
+         \x20\x20\"failures\": [],\n\
+         \x20\x20\"coverage\": {{\n\
+         \x20\x20\x20\x20\"terms_total\": 1,\n\
+         \x20\x20\x20\x20\"terms_exercised\": 1,\n\
+         \x20\x20\x20\x20\"percent\": 100.0,\n\
+         \x20\x20\x20\x20\"terms_matched\": 1,\n\
+         \x20\x20\x20\x20\"matched_percent\": 100.0,\n\
+         \x20\x20\x20\x20\"policies\": [\n\
+         \x20\x20\x20\x20\x20\x20{{\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\"name\": \"p\",\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\"file\": {path_json},\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\"status\": \"tested\",\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\"terms\": [\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20{{\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\"name\": \"t\",\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\"evaluated\": 1,\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\"matched\": 1\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20}}\n\
+         \x20\x20\x20\x20\x20\x20\x20\x20]\n\
+         \x20\x20\x20\x20\x20\x20}}\n\
+         \x20\x20\x20\x20],\n\
+         \x20\x20\x20\x20\"lints\": []\n\
+         \x20\x20}}\n\
+         }}\n"
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&flat_json_out.stdout).as_ref(),
+        expected_flat_json_bytes
+    );
+}

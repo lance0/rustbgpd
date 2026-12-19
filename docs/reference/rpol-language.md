@@ -2212,7 +2212,13 @@ modifications alongside positive fixtures.
 (`terms_total`, `terms_exercised`, `percent`, `terms_matched`,
 `matched_percent`, per-policy `status` of
 `tested`/`apply-only`/`untested`, per-term `evaluated`/`matched`
-counts, and `lints` with machine-readable `kind` labels). `percent`
+counts, and `lints` with machine-readable `kind` labels). Terms
+containing an `else if` chain or nested `if` additionally include an
+additive `branches` array of `{name, evaluated, matched}` objects
+named consistently with explain traces (for example `t.1`, `t.2`, `t`),
+and text output prints indented `branch` lines beneath those terms;
+flat `if`, non-chain terms, and branches inside `for`-loop bodies
+(unnamed in IR and explain traces) omit `branches`. `percent`
 continues to mean evaluated-term coverage; `matched_percent` is the
 separate matched-term percentage. The existing top-level `ok` describes
 compilation and test success; use the process exit code to enforce a
