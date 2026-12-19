@@ -377,7 +377,7 @@ fn session(peer: PeerId, id: u64, policy: &PolicyChain, rs: Option<u32>) -> (Vec
     };
     *export_policy = Some(policy.clone());
     (*is_ebgp, *route_reflector_client) = (false, true);
-    let encoder = MockExactExportEncoder::accepting(1);
+    let encoder = super::super::super::permissive_test_exact_export_encoder();
     let mut messages = vec![
         RibUpdate::SetPeerExportEncoder {
             peer,
