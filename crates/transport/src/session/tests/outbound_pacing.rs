@@ -3711,34 +3711,29 @@ async fn rewritten_self_and_absent_next_hops_keep_exact_bytes() {
     let (v4, a6) = ("10.0.0.2", "2001:db8::1");
     let own = || Some(rustbgpd_policy::NextHopAction::Self_);
 
-    // eBGP, not a route-server client: AS_PATH gains the local AS and every
-    // MP_REACH next hop is the session's own IPv6 address.
+    // eBGP over IPv4: only IPv6 NLRI use the configured IPv6 address.
     let (mut session, _wire) = unicast_forms_session().await;
     session.config.route_server_client = false;
     let local6: Ipv6Addr = "2001:db8::ffff".parse().unwrap();
     session.config.local_ipv6_nexthop = Some(local6);
     let profile = session.publish_export_profile();
     let sent = |next_hop| unicast_form_attrs(&[65001, 65002], next_hop, None);
-    let (mp4, mp6) = (
-        Some((Afi::Ipv4, IpAddr::V6(local6))),
-        Some((Afi::Ipv6, IpAddr::V6(local6))),
-    );
+    let local4 = profile.local_ipv4();
+    let mp6 = Some((Afi::Ipv6, IpAddr::V6(local6)));
     let mut table: Vec<UnicastFormRow> = Vec::new();
     let mut row = |prefix, attributes, next_hop, action, mp, attrs| {
         let route = unicast_form_route(prefix, attributes, next_hop);
         table.push((route, action, mp, attrs));
     };
-    // NEXT_HOP rewritten to the local IPv4 address, then stripped.
-    row("20.1.0.0/32", w, v4, None, mp4, sent(None));
-    row("20.1.0.1/32", w, v4, None, mp4, sent(None));
-    row("20.1.0.2/32", e, v4, None, mp4, sent(None));
-    // Next-hop self prefers `local_ipv6_nexthop` too, like the rewrite.
-    row("20.1.0.3/32", w, v4, own(), mp4, sent(None));
+    row("20.1.0.0/32", w, v4, None, None, sent(local4));
+    row("20.1.0.1/32", w, v4, None, None, sent(local4));
+    row("20.1.0.2/32", e, v4, None, None, sent(local4));
+    row("20.1.0.3/32", w, v4, own(), None, sent(local4));
     row("2001:db8:1:4::/64", w, a6, None, mp6, sent(None));
     // Nothing to strip; equal to the stripped sets by value.
     row("2001:db8:1:5::/64", b, a6, None, mp6, sent(None));
-    // NEXT_HOP added for the IPv4 route, then stripped.
-    row("20.1.0.6/32", b, v4, None, mp4, sent(None));
+    // A route without a stored NEXT_HOP joins the same IPv4 body group.
+    row("20.1.0.6/32", b, v4, None, None, sent(local4));
     assert_eq!(
         send_unicast_forms(&mut session, &table).await,
         unicast_form_frames(&table, &[&[0, 1, 2, 3, 6], &[4, 5]])

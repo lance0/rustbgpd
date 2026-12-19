@@ -2343,12 +2343,13 @@ description = "ipv6-peer"
 `"ipv6_unicast"` are configured for a neighbor, rustbgpd automatically
 advertises the Extended Next Hop capability. If negotiated, IPv4 unicast
 routes may be exchanged via `MP_REACH_NLRI` / `MP_UNREACH_NLRI` using an
-IPv6 next hop. For eBGP exports, next-hop self and injected next-hop-self
-routes, `local_ipv6_nexthop` (if configured) is used as the IPv6 self
-next-hop; otherwise the local IPv6 socket address is used when available.
-With neither, IPv4 unicast routes are still sent, in the body NLRI with the
-local IPv4 address as `NEXT_HOP`, except on a scoped link-local session; a
-reload that sets `local_ipv6_nexthop` moves them to the IPv6 next hop.
+IPv6 next hop. When rustbgpd advertises its own address (ordinary eBGP,
+next-hop self or injected self routes), IPv4 transport uses the local IPv4
+socket address in classic `NEXT_HOP`, even if `local_ipv6_nexthop` is set.
+IPv6 transport, including unnumbered sessions, uses `local_ipv6_nexthop`
+when configured, otherwise the local IPv6 socket address. To advertise a
+specific IPv6 next hop for IPv4 routes over IPv4 transport, set it explicitly
+with `set_next_hop` in export policy.
 
 Without Extended Next Hop, an IPv6-transport session has no local IPv4
 address. An IPv4 unicast route that needs one (the eBGP rewrite, next-hop
@@ -2361,7 +2362,7 @@ sent. Other families are unaffected. `rustbgpd --check` warns about eBGP
 neighbors on IPv6 transport that carry `ipv4_unicast`, conditionally, since
 only the peer's OPEN shows whether Extended Next Hop is negotiated.
 
-An eBGP session with neither (for example IPv6 unicast
+An eBGP session without a usable IPv6 next hop (for example IPv6 unicast
 over IPv4 transport) withholds the IPv6 unicast family from export until a
 reload supplies `local_ipv6_nexthop`, which restores the family without a
 session reset. It logs one WARN and counts the session in
