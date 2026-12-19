@@ -49,8 +49,8 @@
 use netlink_packet_core::DefaultNla;
 use netlink_packet_route::AddressFamily;
 use netlink_packet_route::link::{LinkAttribute, LinkMessage, LinkProtoInfoBridge};
-use rtnetlink::Handle;
 
+use super::request::{FdbRequest, LinkWrite};
 use crate::ac_gate::{BR_STATE_DISABLED, BR_STATE_FORWARDING};
 use crate::error::DataplaneError;
 
@@ -92,9 +92,10 @@ fn build_ac_port_state_message(ifindex: u32, blocked: bool) -> LinkMessage {
 /// Set the bridge port at `ifindex` to `BR_STATE_DISABLED`
 /// (`blocked`) or `BR_STATE_FORWARDING` via a single
 /// `RTM_SETLINK`/`AF_BRIDGE`. Returns `Ok(())` on `NLM_F_ACK`,
-/// classified [`DataplaneError`] otherwise.
+/// [`DataplaneError::Unconfirmed`] on timeout or closed reply stream,
+/// or a classified [`DataplaneError`] on kernel NACK.
 pub(crate) async fn apply_ac_port_state(
-    handle: &Handle,
+    request: &mut FdbRequest,
     ifindex: u32,
     blocked: bool,
 ) -> Result<(), DataplaneError> {
@@ -104,12 +105,13 @@ pub(crate) async fn apply_ac_port_state(
         ));
     }
 
-    handle
-        .link()
-        .set(build_ac_port_state_message(ifindex, blocked))
-        .execute()
+    request
+        .write_link_with(
+            LinkWrite::SetLink,
+            build_ac_port_state_message(ifindex, blocked),
+            |e| classify_set_state_error(&e.to_string(), ifindex),
+        )
         .await
-        .map_err(|e| classify_set_state_error(&e.to_string(), ifindex))
 }
 
 /// Classify the stringified rtnetlink error — same
@@ -266,5 +268,43 @@ mod tests {
     fn classifies_other_as_other() {
         let err = classify_set_state_error("some unfamiliar error", 10);
         assert!(matches!(err, DataplaneError::Other(_)));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_ac_port_write_returns_unconfirmed_and_retires_socket() {
+        let mut request =
+            FdbRequest::from_handle(super::super::scripted_socket::handle(|_| vec![]));
+        let result = tokio::time::timeout(
+            super::super::request::WRITE_TIMEOUT * 2,
+            apply_ac_port_state(&mut request, 10, true),
+        )
+        .await
+        .expect("AC port write must not outlive its deadline");
+        assert!(
+            matches!(result, Err(DataplaneError::Unconfirmed(_))),
+            "expected Unconfirmed on silent peer, got {result:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn closed_connection_on_ac_port_write_returns_unconfirmed() {
+        let Ok((connection, handle, _messages)) = rtnetlink::new_connection() else {
+            return;
+        };
+        let mut request = FdbRequest::from_handle(handle);
+        let mut write = Box::pin(apply_ac_port_state(&mut request, 10, true));
+        std::future::poll_fn(|cx| match write.as_mut().poll(cx) {
+            std::task::Poll::Pending => std::task::Poll::Ready(()),
+            std::task::Poll::Ready(other) => {
+                panic!("write completed before connection closed: {other:?}")
+            }
+        })
+        .await;
+        drop(connection);
+        let err = write.await.expect_err("closed stream must not return Ok");
+        assert!(
+            matches!(err, DataplaneError::Unconfirmed(_)),
+            "expected Unconfirmed on closed stream, got {err:?}"
+        );
     }
 }
