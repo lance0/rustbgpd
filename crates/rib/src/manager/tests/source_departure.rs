@@ -2609,24 +2609,27 @@ fn observe_departure_input(manager: &RibManager) {
     if manager.source_departure.is_none() {
         return;
     }
-    DEPARTURE_INPUT_CHECKS.set(DEPARTURE_INPUT_CHECKS.get() + 1);
+    let check = DEPARTURE_INPUT_CHECKS.get() + 1;
+    DEPARTURE_INPUT_CHECKS.set(check);
     match expected {
         DepartureInputExpected::Held => {
             if manager.parked.len() != 1 {
                 DEPARTURE_INPUT_VIOLATION.set(true);
             }
         }
-        DepartureInputExpected::Announced => {
-            if manager
-                .loc_rib
-                .get(&prefix)
-                .is_some_and(|route| route.peer == peer_v4(OTHER))
-            {
-                DEPARTURE_INPUT_SAW_ACTIVE.set(true);
+        DepartureInputExpected::Announced | DepartureInputExpected::Withdrawn => {
+            let applied = match expected {
+                DepartureInputExpected::Announced => manager
+                    .loc_rib
+                    .get(&prefix)
+                    .is_some_and(|route| route.peer == peer_v4(OTHER)),
+                DepartureInputExpected::Withdrawn => manager.loc_rib.get(&prefix).is_none(),
+                DepartureInputExpected::Held => unreachable!(),
+            };
+            if check == 1 && applied {
+                DEPARTURE_INPUT_VIOLATION.set(true);
             }
-        }
-        DepartureInputExpected::Withdrawn => {
-            if manager.loc_rib.get(&prefix).is_none() {
+            if check > 1 && applied {
                 DEPARTURE_INPUT_SAW_ACTIVE.set(true);
             }
         }
@@ -2791,6 +2794,7 @@ async fn run_departure_input(
     let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
     manager.outbound_row_credit_override = None;
     super::distribution_window::untimed_window(&mut manager);
+    manager.parked.strict_fifo = true;
     for peer in [SOURCE, OTHER] {
         register_test_peer(&mut manager, peer_v4(peer), 0);
     }
@@ -2835,6 +2839,7 @@ async fn run_departure_input(
 
 #[tokio::test(start_paused = true)]
 async fn source_departure_keeps_non_unicast_and_same_session_input_until_it_commutes() {
+    let mut case_failures = Vec::new();
     for (shape, expected) in [
         (
             DepartureInputShape::Announce,
@@ -2888,28 +2893,45 @@ async fn source_departure_keeps_non_unicast_and_same_session_input_until_it_comm
         ),
     ] {
         let (manager, violation, saw_active, checks) = run_departure_input(shape, expected).await;
-        assert!(checks > 0, "{shape:?}: departure was never observed");
-        assert!(
-            !violation,
-            "{shape:?}: a fenced input left the head before the departure ended"
+        let positive = matches!(
+            expected,
+            DepartureInputExpected::Announced | DepartureInputExpected::Withdrawn
         );
-        assert_eq!(
-            saw_active,
-            matches!(
-                expected,
-                DepartureInputExpected::Announced | DepartureInputExpected::Withdrawn
-            ),
-            "{shape:?}: independent input did not apply while the departure was live"
-        );
-        assert!(manager.source_departure.is_none(), "{shape:?}");
-        assert_eq!(manager.parked.len(), 0, "{shape:?}");
-        if matches!(shape, DepartureInputShape::MixedPlain) {
-            assert!(
-                manager
-                    .loc_rib
-                    .get(&Prefix::V4(prefix(901)))
-                    .is_some_and(|route| route.peer == peer_v4(OTHER))
-            );
+        let mut failures = Vec::new();
+        if checks == 0 {
+            failures.push("departure was never observed");
+        }
+        if violation {
+            failures.push("input applied before the first live check or left the held head");
+        }
+        if saw_active != positive {
+            failures.push("independent input did not apply after the first live check");
+        }
+        let over = super::inbound_overtake::overtakes(&manager);
+        if !over.is_empty() {
+            failures.push("an inbound overtake was counted");
+        }
+        if manager.source_departure.is_some() {
+            failures.push("source departure did not finish");
+        }
+        if manager.parked.len() != 0 {
+            failures.push("primary input remained parked");
+        }
+        if matches!(shape, DepartureInputShape::MixedPlain)
+            && manager
+                .loc_rib
+                .get(&Prefix::V4(prefix(901)))
+                .is_none_or(|route| route.peer != peer_v4(OTHER))
+        {
+            failures.push("re-announced prefix did not apply");
+        }
+        if !failures.is_empty() {
+            case_failures.push(format!("{shape:?}: {}", failures.join("; ")));
         }
     }
+    assert!(
+        case_failures.is_empty(),
+        "departure input order failures:\n{}",
+        case_failures.join("\n")
+    );
 }
