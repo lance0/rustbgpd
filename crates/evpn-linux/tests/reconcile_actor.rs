@@ -14388,20 +14388,22 @@ async fn unanswered_install_fdb_nhg_never_records_pending_attempt_or_false_apply
     h.shutdown().await;
 }
 
-/// An `Unanswered` pre-write check in `apply_plan` stops the pass without
-/// recording `pending_fdb_attempt`. In that same stopped pass, a due drift
-/// check must be deferred and must not remove old tagged forwarding entries;
-/// the next pass with an answering kernel performs both the planned write and
-/// the skipped drift cleanup.
+/// Planned `Unanswered` checks on one silent device (with several planned MACs
+/// keeping retry passes busy) stop that pass's remaining planned writes, but
+/// must NOT starve drift cleanup of stale tagged entries on another, healthy
+/// device.
 #[tokio::test(start_paused = true)]
-async fn unanswered_pre_write_check_stops_drift_cleanup_until_next_pass() {
+async fn unanswered_checks_on_one_device_do_not_block_drift_cleanup_on_healthy_device() {
     let mut h = Harness::spawn(ReconcileActorConfig {
         periodic_dump: Duration::from_secs(60),
         ..ReconcileActorConfig::for_tests()
     });
-    let v = vni(100);
-    h.handle.set_probe(v, InstanceProbe::Ready);
-    let instances = one_instance_table(instance(100, Some("br100"), "10.0.0.1"));
+    let silent = vni(100);
+    let healthy = vni(200);
+    for v in [silent, healthy] {
+        h.handle.set_probe(v, InstanceProbe::Ready);
+    }
+    let instances = two_vni_instances();
 
     // Pass 1: empty intent so startup adoption finishes and seeds `last_drift_check`.
     h.intent_tx
@@ -14409,86 +14411,73 @@ async fn unanswered_pre_write_check_stops_drift_cleanup_until_next_pass() {
         .unwrap();
     wait_for_generation(&mut h, 1).await;
 
-    // Advance just short of `periodic_dump`, then stage a desired MAC whose
-    // first attempt fails transiently so its retry lands on the 60 s periodic tick.
-    tokio::time::advance(Duration::from_secs(59)).await;
-    let add_op = DataplaneOp::AddRemoteFdb {
-        vni: v,
-        mac: mac(1),
-        vlan: None,
-        dst: ipa("10.0.0.2"),
-    };
-    let mut desired = RemoteMacTable::builder();
-    desired.insert(v, mac(1), entry("10.0.0.2", None)).unwrap();
-    let desired = desired.build();
-
-    h.handle
-        .inject_failure_unanswered(Some(add_op.clone()), "pre-tick unanswered check");
-    h.intent_tx
-        .send(intent(2, instances.clone(), desired.clone()))
-        .unwrap();
-    let report2 = wait_for_generation(&mut h, 2).await;
-    assert_eq!(report2.failed.len(), 1);
-    assert!(!h.handle.kernel_has_fdb(v, mac(1)));
-
-    // Load a stale tagged FDB row from a prior daemon and arm Unanswered on
-    // the planned AddFdb retry that will execute in the due drift-check pass.
+    // Load a stale tagged FDB entry on the healthy device.
     h.handle.pre_load_fdb(
-        v,
+        healthy,
         KernelFdbEntry {
             dst: None,
             nh_id: Some(0x4000_0BAE),
             ..extern_learn_row(mac(8), "10.0.0.9")
         },
     );
-    h.handle
-        .inject_failure_unanswered(Some(add_op), "unanswered pre-write check on drift pass");
 
-    // Advance across the 60 s periodic tick: apply_plan hits Unanswered and
-    // stops the pass; drift cleanup must NOT delete the stale tagged row.
-    let _ = h.try_drain_reports().await;
-    tokio::time::advance(Duration::from_secs(2)).await;
-    let mut saw_unanswered = false;
-    for _ in 0..20 {
+    // Three planned MACs on the silent device whose pre-write checks stay
+    // Unanswered across many consecutive passes so every retry/periodic pass
+    // stops in `apply_plan`.
+    let mut desired = RemoteMacTable::builder();
+    for m in [1u8, 2, 3] {
+        desired
+            .insert(silent, mac(m), entry("10.0.0.2", None))
+            .unwrap();
+        let op = DataplaneOp::AddRemoteFdb {
+            vni: silent,
+            mac: mac(m),
+            vlan: None,
+            dst: ipa("10.0.0.2"),
+        };
+        for _ in 0..40 {
+            h.handle
+                .inject_failure_unanswered(Some(op.clone()), "silent device pre-write check");
+        }
+    }
+    let desired = desired.build();
+
+    h.intent_tx.send(intent(2, instances, desired)).unwrap();
+    let report2 = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        report2.failed.len(),
+        1,
+        "first pass must stop after the first Unanswered check"
+    );
+
+    // A 2 s per-pass wait mirrors `WRITE_TIMEOUT` so the 3 MACs outpace the
+    // 5 s max backoff and one is always due again on every pass.
+    h.handle.set_snapshot_delay(Duration::from_secs(2));
+
+    // Advance past `periodic_dump` so several retry passes and the due drift
+    // check run while the silent device keeps returning Unanswered.
+    let mut failed_passes = 1usize;
+    for _ in 0..70 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
         for r in h.try_drain_reports().await {
             if !r.failed.is_empty() {
-                saw_unanswered = true;
+                failed_passes += 1;
             }
         }
-        if saw_unanswered {
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(50)).await;
     }
     assert!(
-        saw_unanswered,
-        "periodic tick must have attempted AddFdb and observed Unanswered"
+        failed_passes >= 3,
+        "silent device must have failed across multiple passes (saw {failed_passes})"
     );
-    assert!(
-        !h.handle.kernel_has_fdb(v, mac(1)),
-        "AddFdb did not apply on Unanswered"
-    );
-    assert!(
-        h.handle.kernel_has_fdb(v, mac(8)),
-        "stale tagged FDB row must NOT be deleted in a pass stopped by an Unanswered check"
-    );
-
-    // Next pass with an answering kernel: both the planned write and the
-    // deferred drift cleanup must complete without waiting another 60 s.
-    tokio::time::advance(Duration::from_secs(5)).await;
-    let mut converged = false;
-    for _ in 0..40 {
-        if h.handle.kernel_has_fdb(v, mac(1)) && !h.handle.kernel_has_fdb(v, mac(8)) {
-            converged = true;
-            break;
-        }
-        tokio::time::sleep(Duration::from_millis(200)).await;
+    for m in [1u8, 2, 3] {
+        assert!(
+            !h.handle.kernel_has_fdb(silent, mac(m)),
+            "silent device MAC {m} must remain uninstalled while unanswered"
+        );
     }
     assert!(
-        converged,
-        "next pass with answering kernel must install mac(1) ({}) and delete stale mac(8) ({})",
-        h.handle.kernel_has_fdb(v, mac(1)),
-        h.handle.kernel_has_fdb(v, mac(8))
+        !h.handle.kernel_has_fdb(healthy, mac(8)),
+        "stale tagged FDB entry on healthy device must be removed even while another device stays unanswered"
     );
     h.shutdown().await;
 }
