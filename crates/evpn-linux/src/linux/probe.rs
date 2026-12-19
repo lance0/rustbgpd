@@ -439,6 +439,7 @@ mod tests {
             master_slaves_by_name: std::sync::Arc::default(),
             vlan_inventory_error: None,
             older_vlan_rows: HashSet::new(),
+            link_dump_interrupted: false,
         }
     }
 

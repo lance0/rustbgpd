@@ -85,6 +85,16 @@ pub(super) enum FdbWrite {
     Delete,
 }
 
+/// Bridge-port link mutation shape; the adapter owns the flags and deadlines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LinkWrite {
+    /// `RTM_NEWLINK` with `NLM_F_REQUEST | NLM_F_ACK` (matches `LinkHandle::set_port`).
+    SetPort,
+    /// `RTM_SETLINK` with `NLM_F_REQUEST | NLM_F_ACK | NLM_F_EXCL | NLM_F_CREATE`
+    /// (matches `LinkHandle::set`).
+    SetLink,
+}
+
 /// One dedicated `NETLINK_ROUTE` connection for FDB writes and dumps.
 pub(crate) struct FdbRequest {
     socket: Option<RequestSocket>,
@@ -139,6 +149,12 @@ impl FdbRequest {
             #[cfg(debug_assertions)]
             counters: RequestCounters::default(),
         }
+    }
+
+    /// Test-only: true after `retire()` dropped the active request socket.
+    #[cfg(test)]
+    pub(super) fn is_retired(&self) -> bool {
+        self.socket.is_none()
     }
 
     /// Close this connection and await its driver. The observer connection
@@ -208,6 +224,55 @@ impl FdbRequest {
         let Ok(outcome) = timeout_at(
             Instant::now() + WRITE_TIMEOUT,
             netlink_request::request_route_ack(&handle, message, action, delete),
+        )
+        .await
+        else {
+            self.retire().await;
+            return Err(DataplaneError::Unconfirmed(
+                "no ACK before the write deadline".to_owned(),
+            ));
+        };
+        if outcome.retires_socket() {
+            self.retire().await;
+        }
+        match outcome {
+            RequestOutcome::Confirmed => Ok(()),
+            RequestOutcome::Rejected(error) => Err(rejected(&error)),
+            RequestOutcome::Build(detail) | RequestOutcome::NotSent(detail) => {
+                Err(DataplaneError::Io(std::io::Error::other(detail)))
+            }
+            RequestOutcome::Unconfirmed(detail) => Err(DataplaneError::Unconfirmed(detail)),
+        }
+    }
+
+    /// Program one bridge-port link mutation (`SetBumPortFlags` or
+    /// `SetAcPortState`) under [`WRITE_TIMEOUT`]. A timeout or closed reply
+    /// stream retires the socket and returns [`DataplaneError::Unconfirmed`].
+    pub(super) async fn write_link_with(
+        &mut self,
+        mode: LinkWrite,
+        message: LinkMessage,
+        rejected: impl FnOnce(&rtnetlink::Error) -> DataplaneError,
+    ) -> Result<(), DataplaneError> {
+        let (inner, flags, action) = match mode {
+            LinkWrite::SetPort => (
+                RouteNetlinkMessage::NewLink(message),
+                NLM_F_REQUEST | NLM_F_ACK,
+                "link-set-port",
+            ),
+            LinkWrite::SetLink => (
+                RouteNetlinkMessage::SetLink(message),
+                NLM_F_REQUEST | NLM_F_ACK | NLM_F_EXCL | NLM_F_CREATE,
+                "link-set",
+            ),
+        };
+        let mut message = NetlinkMessage::from(inner);
+        message.header.flags = flags;
+
+        let handle = self.current()?;
+        let Ok(outcome) = timeout_at(
+            Instant::now() + WRITE_TIMEOUT,
+            netlink_request::request_route_ack(&handle, message, action, false),
         )
         .await
         else {
