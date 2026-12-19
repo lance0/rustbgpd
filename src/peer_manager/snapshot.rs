@@ -228,30 +228,13 @@ pub(super) fn build_peer_info(
 pub(super) type RemoteAsnModes =
     std::collections::HashMap<(String, Option<String>), rustbgpd_api::peer_types::RemoteAsnMode>;
 
-/// A capacity block holds a disabled peer until an explicit enable. The
-/// latches kept outside this state override it: a max-prefix latch in
-/// [`apply_max_prefix_latch`] and a session crash latch in
-/// [`apply_session_crash`], both before a config `admin_down` or an operator
-/// disable.
-fn dampening_capacity_failure(
-    managed: &ManagedPeerState,
-) -> Option<rustbgpd_rib::dampening::DampeningCapacityReason> {
-    if managed.enabled {
-        return None;
-    }
-    managed
-        .transport_config
-        .dampening_admission
-        .as_ref()
-        .and_then(rustbgpd_rib::dampening::DampeningAdmission::capacity_failure)
-        .map(|(_, reason)| reason)
-}
-
+/// The owner holding a disabled peer down. The latches, which the manager
+/// keeps outside this state, override it: a max-prefix latch in
+/// [`apply_max_prefix_latch`], then a session crash latch in
+/// [`apply_session_crash`].
 fn admin_down_reason(managed: &ManagedPeerState) -> Option<AdminDownReason> {
     if managed.enabled {
         None
-    } else if dampening_capacity_failure(managed).is_some() {
-        Some(AdminDownReason::DampeningCapacityLatched)
     } else if managed.admin_down.is_some() {
         Some(AdminDownReason::ConfigAdminDown)
     } else {
@@ -337,8 +320,7 @@ fn manager_peer_info(
         flap_count: totals.flaps(),
         uptime_secs: 0,
         reconnect_in_secs: 0,
-        last_error: dampening_capacity_failure(managed)
-            .map_or_else(String::new, |reason| reason.to_string()),
+        last_error: String::new(),
         last_error_unix_ms: 0,
         authentication: authentication_label(
             managed.tcp_ao_protected,
@@ -503,10 +485,8 @@ fn apply_session_state(info: &mut PeerInfo, md5_configured: bool, state: &PeerSe
     info.flap_count = state.flap_count;
     info.uptime_secs = state.uptime_secs;
     info.reconnect_in_secs = state.reconnect_in_secs;
-    if !state.last_error.is_empty() {
-        info.last_error.clone_from(&state.last_error);
-        info.last_error_unix_ms = state.last_error_unix_ms;
-    }
+    info.last_error.clone_from(&state.last_error);
+    info.last_error_unix_ms = state.last_error_unix_ms;
     info.authentication = authentication_label(state.tcp_ao_protected, md5_configured).to_string();
     info.tcp_ao_info = state.tcp_ao_info.as_deref().cloned();
     info.stale = false;

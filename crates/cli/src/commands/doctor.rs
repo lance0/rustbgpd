@@ -848,7 +848,6 @@ enum ReportedAdminState {
     ConfigAdminDown,
     MaxPrefixLatched,
     SessionCrashLatched,
-    DampeningCapacityLatched,
 }
 
 fn reported_admin_state(admin_state: Option<&str>) -> Option<ReportedAdminState> {
@@ -858,7 +857,6 @@ fn reported_admin_state(admin_state: Option<&str>) -> Option<ReportedAdminState>
         "config_admin_down" => Some(ReportedAdminState::ConfigAdminDown),
         "max_prefix_latched" => Some(ReportedAdminState::MaxPrefixLatched),
         "session_crash_latched" => Some(ReportedAdminState::SessionCrashLatched),
-        "dampening_capacity_latched" => Some(ReportedAdminState::DampeningCapacityLatched),
         _ => None,
     }
 }
@@ -872,9 +870,6 @@ fn held_latch(admin_state: Option<&str>) -> Option<&'static str> {
         }
         Some(ReportedAdminState::MaxPrefixLatched) => {
             Some("latched down after max-prefix shutdown")
-        }
-        Some(ReportedAdminState::DampeningCapacityLatched) => {
-            Some("latched down: route-flap dampening is out of capacity")
         }
         _ => None,
     }
@@ -1893,9 +1888,19 @@ fn interface_only_checks(
                     | ReportedAdminState::ConfigAdminDown
                     | ReportedAdminState::MaxPrefixLatched
                     | ReportedAdminState::SessionCrashLatched
-                    | ReportedAdminState::DampeningCapacityLatched
             )
         );
+    let disabled_detail = unbound
+        .then(|| match reported {
+            Some(ReportedAdminState::OperatorDisabled) => Some(format!(
+                "interface-only neighbor on {interface} is administratively disabled by operator"
+            )),
+            Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
+                "interface-only neighbor on {interface} is administratively disabled by config admin_down"
+            )),
+            _ => None,
+        })
+        .flatten();
     if let Some(remaining) = restart {
         checks.push(Check {
             name: name("session"),
@@ -1931,15 +1936,7 @@ fn interface_only_checks(
                 "interface-only neighbor on {interface} is {latch} {since}{cause}; it stays down, even once a peer is discovered. Once a peer address is bound on the link, `rbgp neighbor {interface} enable` clears it"
             ),
         });
-    } else if let Some(detail) = match reported {
-        Some(ReportedAdminState::OperatorDisabled) => Some(format!(
-            "interface-only neighbor on {interface} is administratively disabled by operator"
-        )),
-        Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
-            "interface-only neighbor on {interface} is administratively disabled by config admin_down"
-        )),
-        _ => None,
-    } {
+    } else if let Some(detail) = disabled_detail {
         checks.push(Check {
             name: name("session"),
             status: CheckStatus::Ok,
@@ -2275,6 +2272,17 @@ fn gtsm_advisory_check(
     inventory: Option<&GtsmInventory>,
     admin_enabled: Option<&AdminEnabledInventory>,
 ) -> Option<Check> {
+    let held = match reported_admin_state(record.support.admin_state) {
+        Some(ReportedAdminState::Enabled) => false,
+        Some(_) => true,
+        None => matches!(
+            session_evidence,
+            SessionHistoryEvidence::Retained {
+                latest_admin_state: Some(RetainedAdminState::Disabled),
+                ..
+            }
+        ),
+    };
     if record.support.stale
         || record.support.state == "Established"
         || record
@@ -2283,13 +2291,7 @@ fn gtsm_advisory_check(
             .is_some_and(|state| state != "bound")
         || record.support.flap_count != 0
         || record.max_prefix_restart_remaining_millis.is_some()
-        || matches!(
-            session_evidence,
-            SessionHistoryEvidence::Retained {
-                latest_admin_state: Some(RetainedAdminState::Disabled),
-                ..
-            }
-        )
+        || held
     {
         return None;
     }
@@ -6269,6 +6271,32 @@ address = "192.0.2.1"
     }
 
     #[test]
+    fn gtsm_advisory_trusts_reported_enabled_over_retained_disable() {
+        let metric = admin_metric("192.0.2.1", "", 1);
+        let inventory = gtsm_inventory(&toml::from_str(gtsm_config()).unwrap());
+        let admin_enabled = admin_enabled_inventory(&metric).unwrap();
+        let disabled =
+            retained_session_evidence_with_admin(None, None, Some(RetainedAdminState::Disabled));
+        let mut record = gtsm_record("192.0.2.1", "");
+        record.support.admin_state = Some("enabled");
+        let check = gtsm_advisory_check(&record, disabled, Some(&inventory), Some(&admin_enabled))
+            .expect("reported enabled must not be masked by an old peer_disabled event");
+        assert_eq!(check.name, "peer.192.0.2.1.ttl_security");
+
+        let mut unspecified = gtsm_record("192.0.2.1", "");
+        unspecified.support.admin_state = None;
+        assert!(
+            gtsm_advisory_check(
+                &unspecified,
+                disabled,
+                Some(&inventory),
+                Some(&admin_enabled),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn gtsm_advisory_requires_unique_authoritative_admin_metric() {
         let record = gtsm_record("192.0.2.1", "");
         let history = SessionHistoryEvidence::Unavailable;
@@ -6854,11 +6882,6 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                 None,
                 Some("latched down after repeated session task crashes"),
             ),
-            (
-                "dampening_capacity_latched",
-                None,
-                Some("latched down: route-flap dampening is out of capacity"),
-            ),
         ];
         for (admin_state, disabled_detail, latch_detail) in latch_details {
             for (index, evidence) in histories.into_iter().enumerate() {
@@ -6899,13 +6922,6 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                         "{admin_state} #{index}: {}",
                         session.detail
                     );
-                    if admin_state == "dampening_capacity_latched" {
-                        assert!(
-                            session.detail.contains("last error: last error"),
-                            "{admin_state} #{index}: {}",
-                            session.detail
-                        );
-                    }
                 }
             }
         }
@@ -7530,7 +7546,7 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
     }
 
     #[test]
-    fn interface_only_admin_and_capacity_holds_name_the_state_and_suppress_the_link_promise() {
+    fn interface_only_admin_holds_name_the_state_and_suppress_the_link_promise() {
         let quiet = unnumbered_evidence(None);
         for (admin_state, error, want_status, want_text) in [
             (
@@ -7556,12 +7572,6 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                 "session task crashed",
                 CheckStatus::Fail,
                 "latched down after repeated session task crashes",
-            ),
-            (
-                "dampening_capacity_latched",
-                "dampening retained-source capacity exhausted",
-                CheckStatus::Fail,
-                "latched down: route-flap dampening is out of capacity",
             ),
         ] {
             for discovery in ["link_down", "awaiting_discovery"] {
@@ -7590,13 +7600,6 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                     "{admin_state} {discovery}: {}",
                     session.detail
                 );
-                if admin_state == "dampening_capacity_latched" {
-                    assert!(
-                        session.detail.contains(error),
-                        "{admin_state} {discovery}: {}",
-                        session.detail
-                    );
-                }
                 assert!(
                     checks
                         .iter()
@@ -7623,6 +7626,27 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                 .any(|check| check.detail.contains("the session starts when it comes up")),
             "{unspecified:?}"
         );
+
+        // A bound interface-only neighbor is checked as a peer: the
+        // interface-only session check must not duplicate that hold.
+        for admin_state in ["operator_disabled", "config_admin_down"] {
+            let bound = interface_only_checks(
+                "swp1",
+                "bound",
+                "",
+                Some(admin_state),
+                None,
+                Some(1_000),
+                &quiet,
+                2_000,
+            );
+            assert!(
+                bound
+                    .iter()
+                    .all(|check| check.name != "interface_only.swp1.session"),
+                "{admin_state}: {bound:?}"
+            );
+        }
     }
 
     /// A max-prefix restart countdown is a timed hold, as for any peer: it
@@ -12364,10 +12388,17 @@ paths = ["x"]
         let mut refused = interface_only("swp3", "", 1, D::AwaitingDiscovery);
         refused.last_error =
             "bmp_identity_conflict: learned address fe80::2 refused, held by swp1".to_string();
+        let mut held_operator = interface_only("swp4", "fe80::4", 1, D::Bound);
+        held_operator.admin_state =
+            rustbgpd_api::proto::NeighborAdminState::OperatorDisabled as i32;
+        let mut held_config = interface_only("swp5", "fe80::5", 1, D::Bound);
+        held_config.admin_state = rustbgpd_api::proto::NeighborAdminState::ConfigAdminDown as i32;
         *server.state.list_neighbors_response.lock().await = vec![
             excluded,
             interface_only("swp2", "", 1, D::AwaitingDiscovery),
             refused,
+            held_operator,
+            held_config,
         ];
         let connection = connect(&server.addr, None).await;
         let dir = private_tempdir();
@@ -12422,6 +12453,20 @@ paths = ["x"]
             !names.contains(&"interface_only.swp3.discovery"),
             "{names:?}"
         );
+        // A bound interface-only neighbor held by the operator or config gets
+        // one session check: the per-peer one.
+        for (interface, peer) in [("swp4", "fe80::4%swp4"), ("swp5", "fe80::5%swp5")] {
+            let session = format!("peer.{peer}.session");
+            assert_eq!(
+                names.iter().filter(|&&name| name == session).count(),
+                1,
+                "{interface}: {names:?}"
+            );
+            assert!(
+                !names.contains(&format!("interface_only.{interface}.session").as_str()),
+                "{interface}: {names:?}"
+            );
+        }
     }
 
     #[tokio::test]

@@ -3082,8 +3082,8 @@ pub struct PeerInfo {
 }
 
 /// The owner holding a disabled neighbor down. When several hold it, the
-/// first of: session crash latch, max-prefix latch, dampening capacity latch,
-/// config `admin_down`, operator.
+/// first of: session crash latch, max-prefix latch, config `admin_down`,
+/// operator.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdminDownReason {
     /// A runtime operator disable.
@@ -3094,8 +3094,6 @@ pub enum AdminDownReason {
     MaxPrefixLatched,
     /// The latch after repeated session task crashes.
     SessionCrashLatched,
-    /// The latch after route-flap dampening exhausts its capacity.
-    DampeningCapacityLatched,
 }
 
 /// How a neighbor's `remote_asn` matches the ASN in the peer's OPEN.

@@ -716,11 +716,10 @@ message PathsLimitState {
 // Administrative state of a neighbor: whether the daemon is holding it down,
 // and which owner did. A held-down neighbor settles to SessionState IDLE and
 // is not trying to connect; last_error is then the failure from before the
-// hold, except for SESSION_CRASH_LATCHED, MAX_PREFIX_LATCHED and
-// DAMPENING_CAPACITY_LATCHED, where it is the latch message or reason. When
-// several owners hold one neighbor, the value names the first of:
-// SESSION_CRASH_LATCHED, MAX_PREFIX_LATCHED, DAMPENING_CAPACITY_LATCHED,
-// CONFIG_ADMIN_DOWN, OPERATOR_DISABLED.
+// hold, except for SESSION_CRASH_LATCHED and MAX_PREFIX_LATCHED, where it is
+// the latch message. When several owners hold one neighbor, the value names
+// the first of: SESSION_CRASH_LATCHED, MAX_PREFIX_LATCHED, CONFIG_ADMIN_DOWN,
+// OPERATOR_DISABLED.
 enum NeighborAdminState {
   // A daemon that does not report administrative state, or a retention-only
   // row with no neighbor behind it.
@@ -738,10 +737,6 @@ enum NeighborAdminState {
   // Latched down after its session task crashed repeatedly within the crash
   // window. EnableNeighbor clears it; last_error carries the latch message.
   NEIGHBOR_ADMIN_STATE_SESSION_CRASH_LATCHED = 5;
-  // Latched down because route-flap dampening ran out of source or history
-  // capacity. EnableNeighbor clears it after capacity recovery; last_error
-  // carries the capacity reason.
-  NEIGHBOR_ADMIN_STATE_DAMPENING_CAPACITY_LATCHED = 6;
 }
 
 message NeighborState {
@@ -963,9 +958,9 @@ message NeighborState {
   NeighborAdminState admin_state = 69;
   // Unix epoch milliseconds when last_error was recorded by the session; 0
   // when last_error is empty or its source records no time (a manager-owned
-  // latch, crash message or capacity reason). last_error is not cleared when
-  // the session reaches Established, so compare this with uptime_seconds: an
-  // error older than the current session's establishment is history, not the cause of
+  // latch or crash message). last_error is not cleared when the session
+  // reaches Established, so compare this with uptime_seconds: an error older
+  // than the current session's establishment is history, not the cause of
   // anything now.
   int64 last_error_unix_ms = 70;
   // Session staleness is independent of RIB availability. When missing,
