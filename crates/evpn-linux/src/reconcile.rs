@@ -5041,6 +5041,12 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // Defer the cycle and latch nothing — returning `false`
         // leaves `last_drift_check` untouched, so the next trigger
         // (which settles the attempt before reaching here) sweeps.
+        //
+        // An unanswered pre-write check (`DataplaneError::Unanswered`), by
+        // contrast, stops the pass's remaining planned writes without setting
+        // `pending_fdb_attempt`, so drift and leftover cleanup still run: they
+        // have their own stop and per-VNI rotation (`leftover_stopped`), and
+        // one silent device must not block cleanup on the others.
         if self.state.pending_fdb_attempt.is_some() {
             tracing::debug!("drift: cycle deferred until the unconfirmed FDB write settles");
             return false;
