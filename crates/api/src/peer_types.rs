@@ -428,7 +428,7 @@ pub enum OwnedDampeningControlOutcome {
 pub struct HonorKnobPartial {
     /// EBGP peers the fan-out targeted.
     pub targeted: usize,
-    /// Each peer whose effective chains were not updated, with the reason.
+    /// Each failed install or withdrawal, with the reason.
     pub failed: Vec<(PeerKey, String)>,
 }
 

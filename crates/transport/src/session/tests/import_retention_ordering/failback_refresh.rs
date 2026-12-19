@@ -6,7 +6,7 @@ async fn deferred(rib: &mut GatedRib) -> (PeerSession, TcpStream) {
     let (mut session, peer) = session_with_one_retained_route(rib).await;
     Arc::make_mut(session.negotiated.as_mut().unwrap()).peer_enhanced_route_refresh = false;
     install_change(&mut session, Some(accept_chain())).await;
-    session.gr_retained_connection.commit_import_claim();
+    let _ = session.gr_retained_connection.commit_import_claim();
     (session, peer)
 }
 

@@ -810,7 +810,7 @@ log_format = "json"
         })
         .await
         .unwrap();
-    receiver.await.unwrap();
+    receiver.await.unwrap().unwrap();
     drop(mutation);
     let (reply, receiver) = oneshot::channel();
     internal_tx

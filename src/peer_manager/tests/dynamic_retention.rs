@@ -910,7 +910,11 @@ async fn drop_until_idle(mgr: &mut PeerManager, client: TcpStream) {
 }
 
 async fn wait_until_member_leaves(mgr: &mut PeerManager) {
-    while mgr.peers.contains_key(&key(MEMBER)) {
+    wait_until_member_at_leaves(mgr, MEMBER).await;
+}
+
+async fn wait_until_member_at_leaves(mgr: &mut PeerManager, address: IpAddr) {
+    while mgr.peers.contains_key(&key(address)) {
         let notification =
             tokio::time::timeout(Duration::from_secs(5), mgr.session_notify_rx.recv())
                 .await
@@ -991,20 +995,33 @@ fn restarting_open(asn: u32) -> OpenMessage {
 
 /// Complete the member's handshake over `client` with [`restarting_open`].
 async fn establish_restarting(mgr: &mut PeerManager, client: &mut TcpStream) {
+    establish_restarting_at(mgr, client, MEMBER).await;
+}
+
+async fn establish_restarting_at(mgr: &mut PeerManager, client: &mut TcpStream, address: IpAddr) {
+    establish_with_open(mgr, client, address, restarting_open(MEMBER_ASN)).await;
+}
+
+async fn establish_with_open(
+    mgr: &mut PeerManager,
+    client: &mut TcpStream,
+    address: IpAddr,
+    open: OpenMessage,
+) {
     use super::collision::{read_bgp_message, send_bgp_message};
     let mut buf = BytesMut::new();
     assert!(matches!(
         read_bgp_message(client, &mut buf).await,
         Message::Open(_)
     ));
-    send_bgp_message(client, &Message::Open(restarting_open(MEMBER_ASN))).await;
+    send_bgp_message(client, &Message::Open(open)).await;
     assert!(matches!(
         read_bgp_message(client, &mut buf).await,
         Message::Keepalive
     ));
     send_bgp_message(client, &Message::Keepalive).await;
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !mgr.peers[&key(MEMBER)].handle().is_established() {
+        while !mgr.peers[&key(address)].handle().is_established() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -1428,7 +1445,25 @@ async fn other_as_collision_winner_releases_the_retained_identity() {
 }
 
 pub(super) mod ended_import;
+mod import_commit;
 mod preregistration;
+
+/// Park a committed import edit on the retained member's RIB acknowledgement
+/// without adding a third live session to the operator-read matrix.
+pub(super) async fn drive_retained_import_wait(manager: &mut PeerManager) {
+    let mut source = manager_on(manager.rib_tx.clone());
+    let _client = accept(&mut source).await;
+    let peer = open_validated(&mut source).await;
+    let through = source.peers[&key(MEMBER)].session_id();
+    idle(&mut source, THEIRS).await;
+    let retained = source.retained_dynamic.remove(&key(MEMBER)).unwrap();
+    manager.retained_dynamic.insert(key(MEMBER), retained);
+    manager
+        .retention
+        .pending_imports
+        .insert(key(MEMBER), (peer, through));
+    manager.commit_import_retention().await.unwrap();
+}
 
 /// A collision verdict for a retained member's candidate waits for the
 /// policy walk that owns the actor. The candidate's OPEN, from another AS,

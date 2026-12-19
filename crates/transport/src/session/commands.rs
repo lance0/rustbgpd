@@ -2155,7 +2155,7 @@ impl PeerSession {
                             // Restore is final, not another provisional edit.
                             // Start every family over, including any still owed
                             // by an older commit. A request is not a replay.
-                            self.gr_retained_connection.commit_import_claim();
+                            let _ = self.gr_retained_connection.commit_import_claim();
                         }
                     } else if install == ImportPolicyInstall::Change {
                         self.gr_retained_connection.bind_import_purge();
@@ -2169,6 +2169,23 @@ impl PeerSession {
                 }
                 self.install_import_policy(policy);
                 let _ = reply.send(Ok(()));
+                ControlFlow::Continue(())
+            }
+            PeerCommand::EndRetainedThrough {
+                peer,
+                through,
+                reply,
+            } => {
+                if self.session_identity.id == through
+                    && self.rib_peer() == peer
+                    && self.fsm.state() != SessionState::Established
+                {
+                    let _ = self.send_to_rib(RibUpdate::EndRetainedThrough {
+                        peer,
+                        through,
+                        reply,
+                    });
+                }
                 ControlFlow::Continue(())
             }
             PeerCommand::PurgeImportRetention { reply } => {
