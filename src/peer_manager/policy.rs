@@ -8538,6 +8538,8 @@ impl PeerManager {
             max_prefixes_ipv4_flowspec: None,
             max_prefixes_ipv6_flowspec: None,
             max_prefixes_rtc: None,
+            max_prefixes_linkstate: None,
+            max_prefixes_linkstate_vpn: None,
             max_prefix_action: None,
             max_prefix_warning_percent: None,
             max_prefixes_out_ipv4_unicast: None,

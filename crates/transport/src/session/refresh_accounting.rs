@@ -133,12 +133,11 @@ impl PeerSession {
                     .collect(),
             ),
             (Afi::L2Vpn, Safi::Evpn) => RefreshStaleIdentities::Evpn(self.known_evpn.clone()),
-            _ if BgpLsFamily::from_afi_safi(afi, safi).is_some() => RefreshStaleIdentities::BgpLs(
-                self.known_bgpls
-                    .iter()
-                    .filter(|key| key.family.to_afi_safi() == family)
-                    .cloned()
-                    .collect(),
+            (Afi::BgpLs, Safi::BgpLs) => RefreshStaleIdentities::BgpLs(
+                self.known_bgpls[BgpLsFamily::LinkState as usize].clone(),
+            ),
+            (Afi::BgpLs, Safi::BgpLsVpn) => RefreshStaleIdentities::BgpLs(
+                self.known_bgpls[BgpLsFamily::LinkStateVpn as usize].clone(),
             ),
             (_, Safi::MplsVpn) => RefreshStaleIdentities::Vpn(
                 self.known_vpn
@@ -484,7 +483,7 @@ impl PeerSession {
             }
             RefreshStaleIdentities::BgpLs(keys) => {
                 for key in keys {
-                    self.known_bgpls.remove(&key);
+                    self.forget_bgpls(&key);
                 }
             }
             RefreshStaleIdentities::Vpn(keys) => {

@@ -1506,7 +1506,7 @@ fn inbound_prefix_bound_check(
         return None;
     }
     let detail = format!(
-        "peer {identity} is Established eBGP with no effective inbound prefix bound for negotiated families {}; configure the listed key or the aggregate max_prefixes on the neighbor or its peer group",
+        "peer {identity} is Established eBGP with no effective inbound prefix bound for negotiated families {}; configure the listed keys on the neighbor or its peer group. The aggregate max_prefixes is an alternative only outside block mode",
         unbounded.join(", ")
     );
     Some(Check {
@@ -1547,10 +1547,11 @@ fn family_bound_keys(family: &str) -> String {
         | "l2vpn_evpn"
         | "ipv4_flowspec"
         | "ipv6_flowspec"
-        | "rtc" => {
+        | "rtc"
+        | "linkstate"
+        | "linkstate_vpn" => {
             format!("max_prefixes_{family}")
         }
-        // BGP-LS and unrecognised families have no per-family key.
         _ => "aggregate max_prefixes only".to_string(),
     }
 }
@@ -6715,8 +6716,8 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
             "peer fe80::1%eth0 is Established eBGP with no effective inbound prefix bound for \
              negotiated families ipv4_unicast (max_prefixes_ipv4_unicast or \
              max_prefixes_received_ipv4_unicast), ipv6_unicast (max_prefixes_ipv6_unicast or \
-             max_prefixes_received_ipv6_unicast); configure the listed key or the aggregate \
-             max_prefixes on the neighbor or its peer group"
+             max_prefixes_received_ipv6_unicast); configure the listed keys on the neighbor or \
+             its peer group. The aggregate max_prefixes is an alternative only outside block mode"
         );
         // An Established session always negotiates a family; a row with none
         // has no family to bound.
@@ -6894,16 +6895,25 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
     }
 
     #[test]
-    fn inbound_prefix_bound_warns_on_linkstate_without_aggregate() {
-        // BGP-LS has no per-family key; only the aggregate covers it.
-        let detail = bound_warning(&bound_peer(
-            &["ipv4_unicast", "linkstate"],
-            &[("ipv4_unicast", "accepted")],
-        ))
-        .expect("the negotiated BGP-LS family is unbounded");
-        assert!(
-            detail.contains("negotiated families linkstate (aggregate max_prefixes only);"),
-            "{detail}"
+    fn inbound_prefix_bound_names_the_unbounded_linkstate_safi() {
+        let families = ["linkstate", "linkstate_vpn"];
+        for (missing, bounded) in [(families[0], families[1]), (families[1], families[0])] {
+            let detail = bound_warning(&bound_peer(&families, &[(bounded, "accepted")]))
+                .expect("each SAFI needs its own bound in block mode");
+            assert!(
+                detail.contains(&format!(
+                    "negotiated families {missing} (max_prefixes_{missing});"
+                )),
+                "{detail}"
+            );
+            assert!(detail.contains("only outside block mode"), "{detail}");
+        }
+        assert_eq!(
+            bound_warning(&bound_peer(
+                &families,
+                &[("linkstate", "accepted"), ("linkstate_vpn", "accepted")]
+            )),
+            None
         );
     }
 

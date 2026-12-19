@@ -326,7 +326,7 @@ async fn denied_rtc_replacements_reconcile_exact_refresh_identity() {
 ///
 /// Break-to-red: deleting denied-key collection leaves the accepted topology
 /// object and stale refresh identity live; appending without
-/// `known_bgpls.remove` duplicates the overlap and emits first-seen state;
+/// `forget_bgpls` duplicates the overlap and emits first-seen state;
 /// omitting the synthetic withdrawal from refresh capture leaves stale count.
 #[tokio::test]
 #[expect(
@@ -502,7 +502,7 @@ async fn denied_bgpls_replacements_reconcile_exact_refresh_identity_for_both_saf
             rib_rx.try_recv().is_err(),
             "first-seen BGP-LS denial is silent"
         );
-        assert!(!session.known_bgpls.contains(&key(&first_seen)));
+        assert!(!session.known_bgpls[bgpls_family as usize].contains(&key(&first_seen)));
         assert_eq!(session.known_prefix_count(), 0);
         assert_eq!(session.refresh_accounting_stale_count(family), Some(0));
 
