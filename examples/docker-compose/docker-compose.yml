@@ -30,7 +30,7 @@ services:
       - /bin/sh
       - -c
       - install -D -m 600 /run/rustbgpd-fixture/grpc-test-only-operator.token
-        /var/lib/rustbgpd/grpc-test-only-operator.token
+        /run/rustbgpd/grpc-test-only-operator.token
         && cp -n /etc/rustbgpd/config.template.toml /var/lib/rustbgpd/config.toml
         && exec rustbgpd /var/lib/rustbgpd/config.toml
     volumes:
@@ -42,8 +42,10 @@ services:
       # runnable example, never a production secret. The command above copies
       # it to a daemon-owned 0600 file before the daemon starts.
       - ../../tests/fixtures/grpc-test-only-operator.token:/run/rustbgpd-fixture/grpc-test-only-operator.token:ro
+    tmpfs:
+      - /run/rustbgpd:uid=999,gid=999,mode=0700
     environment:
-      RUSTBGPD_TOKEN_FILE: /var/lib/rustbgpd/grpc-test-only-operator.token
+      RUSTBGPD_TOKEN_FILE: /run/rustbgpd/grpc-test-only-operator.token
     networks:
       bgp:
         ipv4_address: 10.99.0.10
