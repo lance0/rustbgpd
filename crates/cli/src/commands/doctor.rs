@@ -1547,12 +1547,21 @@ fn family_bound_keys(family: &str) -> String {
         | "l2vpn_evpn"
         | "ipv4_flowspec"
         | "ipv6_flowspec"
-        | "rtc"
-        | "linkstate"
-        | "linkstate_vpn" => {
+        | "rtc" => {
             format!("max_prefixes_{family}")
         }
-        _ => "aggregate max_prefixes only".to_string(),
+        _ => linkstate_bound_key(family)
+            .unwrap_or("aggregate max_prefixes only")
+            .to_string(),
+    }
+}
+
+/// BGP-LS and BGP-LS VPN have independent accepted-object limits.
+fn linkstate_bound_key(family: &str) -> Option<&'static str> {
+    match family {
+        "linkstate" => Some("max_prefixes_linkstate"),
+        "linkstate_vpn" => Some("max_prefixes_linkstate_vpn"),
+        _ => None,
     }
 }
 
