@@ -2558,8 +2558,20 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         // partial/interrupted link dump).
         bum_changes.retain(|change| {
             let restore = !new_bum_plan.iter().any(|p| p.ifindex == change.ifindex);
+            let name_mismatch = self
+                .state
+                .last_bum_port_names
+                .get(&change.ifindex)
+                .and_then(|name| name.as_deref())
+                .is_some_and(|recorded| {
+                    port_names
+                        .get(&change.ifindex)
+                        .is_some_and(|&observed| observed != recorded)
+                });
             if snapshot.link_dump_incomplete
-                && (restore || self.state.bum_unconfirmed.contains(&change.ifindex))
+                && (restore
+                    || self.state.bum_unconfirmed.contains(&change.ifindex)
+                    || name_mismatch)
             {
                 return false;
             }
@@ -18542,6 +18554,87 @@ mod accepted_probe_tests {
         assert!(
             !warns.iter().any(|m| m.contains("bridge-port")),
             "observe-only shutdown must not warn about untouched ports, got {warns:?}"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn interrupted_dump_skips_bum_write_when_observed_port_name_differs() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_links(port_test_bridge_links("br100", vec![10]));
+        handle.set_bridge_port_with_flags(
+            "eth2",
+            10,
+            Some(crate::ac_gate::BR_STATE_FORWARDING),
+            crate::bum_filter::ObservedBumPortFlags::from_flags(
+                crate::bum_filter::BumPortFlags::allow_all(),
+            ),
+        );
+        let (mut actor, intent_tx) = port_test_actor(
+            dp,
+            bum_intent_for_bridge("br100", rustbgpd_evpn::DfRole::NonDf),
+        );
+
+        // Pass 1 (NonDf) -> Pass 2 (Df): eth2 is recorded as allow_all with name "eth2".
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 1);
+        intent_tx
+            .send(Arc::new(bum_intent_for_bridge(
+                "br100",
+                rustbgpd_evpn::DfRole::Df,
+            )))
+            .unwrap();
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 2);
+        assert_eq!(
+            handle.bum_port_flags().get(&10),
+            Some(&crate::bum_filter::BumPortFlags::allow_all())
+        );
+
+        // eth2 is replaced by eth9 under the same ifindex 10 while role flips to NonDf,
+        // and Pass 3 arrives on an interrupted link dump. The mismatched port must NOT
+        // be written while the old name ("eth2") cannot be replaced.
+        handle.remove_bridge_port("eth2");
+        handle.set_bridge_port_with_flags(
+            "eth9",
+            10,
+            Some(crate::ac_gate::BR_STATE_FORWARDING),
+            crate::bum_filter::ObservedBumPortFlags::from_flags(
+                crate::bum_filter::BumPortFlags::allow_all(),
+            ),
+        );
+        intent_tx
+            .send(Arc::new(bum_intent_for_bridge(
+                "br100",
+                rustbgpd_evpn::DfRole::NonDf,
+            )))
+            .unwrap();
+        handle.set_link_dump_incomplete(true);
+        actor.reconcile_once_for_test().await;
+        assert_eq!(
+            handle.apply_count(),
+            2,
+            "interrupted dump must skip BUM write when observed port name differs from recorded name"
+        );
+        assert_eq!(
+            handle.bum_port_flags().get(&10),
+            Some(&crate::bum_filter::BumPortFlags::allow_all())
+        );
+
+        // Once a complete dump arrives, eth9 is adopted, suppressed, and cleanly restored on drain.
+        handle.set_link_dump_incomplete(false);
+        actor.reconcile_once_for_test().await;
+        assert_eq!(handle.apply_count(), 3);
+        assert_eq!(
+            handle.bum_port_flags().get(&10),
+            Some(&crate::bum_filter::BumPortFlags::suppress_all())
+        );
+        actor.drain().await;
+        assert!(actor.last_drain_ports_clean());
+        assert_eq!(handle.apply_count(), 4);
+        assert_eq!(
+            handle.bum_port_flags().get(&10),
+            Some(&crate::bum_filter::BumPortFlags::allow_all())
         );
     }
 }
