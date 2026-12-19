@@ -3473,14 +3473,73 @@ FlowSpec routes pass through the same policy engine as unicast routes:
 import/export policy, iBGP split-horizon, and route reflector rules all
 apply. See [ADR-0035](../adr/0035-flowspec.md).
 
+#### Limits and memory growth
+
 Received FlowSpec rules are unbounded unless the neighbor sets
-`max_prefixes_ipv4_flowspec` or `max_prefixes_ipv6_flowspec`; set them for a
-FlowSpec peer that is not fully trusted. The bounds count rules, not bytes.
-Each rule refers to at most one UPDATE's path attributes (under 64 KiB with
-Extended Messages, plus what import or export policy adds), and rules with
-equal attributes share one copy. The rule bound therefore also limits the
-attribute memory that peer's rules can hold in the Adj-RIB-In, the Loc-RIB and
-each neighbor's Adj-RIB-Out.
+`max_prefixes_ipv4_flowspec`, `max_prefixes_ipv6_flowspec`, or the aggregate
+`max_prefixes`; set them for a FlowSpec peer that is not fully trusted. The
+bounds count rules, not bytes. Each rule refers to at most one UPDATE's path
+attributes (under 64 KiB with Extended Messages, plus what import or export
+policy adds), and received rules with equal attributes share one interned copy
+across peers and families.
+
+Because a FlowSpec rule is a variable-length list of match components (with
+numeric and bitmask components each holding a list of operator terms, while
+prefix components are stored inline), FlowSpec memory does not scale only with
+rule count: rule match payloads are cloned by value into each table key and
+route value rather than reference-counted, whereas path attributes are
+reference-counted.
+
+- **Per rule (received or injected):**
+  - Every stored map entry (`Adj-RIB-In`, `Loc-RIB`, and `Adj-RIB-Out`) holds
+    the rule's components and operator terms in both its map key and its route
+    value.
+  - For each peer-received rule, memory grows with the number of advertising
+    sources (`peer`, `path_id`) times the rule's components and operator terms:
+    one accepted-rule key in the sending session's prefix-limit tracking set
+    (Add-Path IDs collapsed), one `Adj-RIB-In` entry per advertising
+    `(source, path_id)`, and one `Loc-RIB` entry per distinct selected rule
+    across all sources.
+  - Path attributes grow with the number of distinct received attribute sets
+    across the daemon (interned and shared across `Adj-RIB-In`, `Loc-RIB`, and
+    unmodified exports). If import policy rewrites `AS_PATH`, the route also
+    keeps a shared reference to the received `AS_PATH`. Locally API-injected
+    rules (global or VPN FlowSpec) occupy local `Adj-RIB-In` and `Loc-RIB` the
+    same way, add an ownership-index entry when leased, and keep one attribute
+    allocation per injected rule (shared across local `Adj-RIB-In`, `Loc-RIB`,
+    and unmodified exports for that rule).
+  - When `[flowspec] validation = "rfc9117"` is enabled, each distinct global
+    (SAFI 133) rule adds one candidate-index key, one candidate record per
+    advertising `(source, path_id)` referencing the shared attributes, and — if
+    the rule has a destination-prefix component — one rule copy in the
+    destination-prefix index. VPN FlowSpec (SAFI 134) rules do not enter this
+    index.
+  - Transient per-source sets also retain rule keys while active: locally added
+    `LLGR_STALE` tags during LLGR retention and stale-key sets during an
+    Enhanced Route Refresh.
+
+- **Per receiving peer:**
+  - FlowSpec does not use shared update-group outbound tables (update groups
+    cover unicast, VPN, and EVPN only); every receiving peer that negotiates a
+    FlowSpec family maintains its own `Adj-RIB-Out` map for FlowSpec.
+  - Advertised FlowSpec state therefore grows proportionally to **advertised
+    rules × receiving peers × rule complexity (components and operator
+    terms)**, with each receiving peer holding its own `Adj-RIB-Out` key and
+    value copies of every rule advertised to it.
+  - Unmodified exports share the `Loc-RIB` path-attribute allocation across all
+    receiving peers. When export policy modifies attributes, modified attribute
+    sets are memoized per `(source attribute set, export modification)` within
+    each distribution, refresh, or initial-dump pass (and reused across passes
+    on resyncs through the weak export intern table), so modifying export
+    policies add attribute memory per distinct `(source attribute set,
+    modification)` produced in a pass rather than per advertised rule or peer.
+  - In-flight announcements and withdrawals queued between the RIB and a
+    receiving session also hold owned copies of each rule until the session
+    writes and drops the envelope. Incremental updates are bounded per peer by
+    the weighted outbound row-credit budget (rules with more components or
+    operator terms consume extra credit units), and whole-table operations
+    (initial dumps, refreshes, and resyncs) are bounded to one live operation
+    per peer.
 
 ### Per-neighbor policy
 
