@@ -34,6 +34,8 @@
 //!   before its stale deadline, that deadline never expires
 //!   (`bgp_gr_timer_expired_total`), however long an earlier deadline's
 //!   drain runs past it.
+//!   Conversely, a refresh queued after the actor first saw both deadlines
+//!   due cannot save the later one, even while its backlog is draining.
 //! - I8, an honest receipt: after every operation, in the hold or outside
 //!   it, a valid admitted receipt in the session's record counts the
 //!   current session's unicast and host rows exactly, even while the
@@ -43,7 +45,7 @@
 //! Before the hold, a timer race restarts the source and a GR peer that
 //! never returns, then runs a segment through the real actor loop on a
 //! paused clock: queued input it does not drain (a bulk UPDATE of
-//! withdrawals, the source's refresh) and advances to the next GR deadline,
+//! withdrawals, the source's refresh) and advances to or past GR deadlines,
 //! each followed by one actor turn. The segment settles when its queue
 //! closes and the actor hands the manager back.
 //!
@@ -53,10 +55,12 @@
 //! starts the hold, runs the operations, then releases and drains. The
 //! receiver's session may flap before and during the hold. The source peer
 //! sends several Add-Path paths per prefix, on prefixes that also carry
-//! local paths. Not modelled: IPv6, LLGR, leases, export policy edits, a
-//! second hold, more than one receiver, and timer expiry other than GR
-//! stale deadlines (the ORF and RT-Constrain End-of-RIB caps and selection
-//! deferral are 60 s, beyond every advance). The one waiter always releases by
+//! local paths. The separate `deadlines` races use the same paused actor
+//! with two LLGR, ORF or RT-Constrain owners and check wire order. They do
+//! not run inside the random unicast hold: its receiver, lease-free routes
+//! and selection timer stay independent of these longer advances.
+//! Not modelled: IPv6, leases, export policy edits or a second hold.
+//! The one waiter always releases by
 //! End-of-RIB, which retires the receipt, so no case reaches a receipt that
 //! outlives a release; a direct test covers that and the second hold
 //! (`a_second_hold_never_reads_a_receipt_the_first_release_outran`).
@@ -105,6 +109,9 @@ use super::selection_deferral_dirty_rtbh::{
 };
 use super::*;
 use crate::update::OutboundRouteUpdate;
+
+#[path = "selection_deferral_oracle/deadlines.rs"]
+mod deadlines;
 
 #[path = "selection_deferral_oracle/fresh_writer.rs"]
 mod fresh_writer;
@@ -306,9 +313,13 @@ enum Op {
     /// backlog that takes several actor turns and changes no route.
     QueueBulk,
     /// Queue, without draining it, the restarted source's refresh: every
-    /// live received path again, then its End-of-RIB. Only before its GR
-    /// deadline; once that has passed, nothing.
+    /// live received path again, then its End-of-RIB, before its deadline.
     QueueRefresh,
+    /// Start a fresh drain, advance past both deadlines before the first
+    /// poll, then queue the source refresh behind the captured backlog.
+    /// The transport's `session/inbound.rs` sends `RoutesReceived` and `EndOfRib`
+    /// on the primary queue; neither knows about the RIB's timer cutoff.
+    AdvancePastDeadlinesAndRefresh,
     /// Move the paused clock to the earliest GR deadline still ahead, then
     /// give the actor one turn.
     AdvanceToDeadline,
@@ -500,14 +511,18 @@ fn timer_race_strategy() -> impl Strategy<Value = Vec<Op>> {
         )
 }
 
-/// The ops before the hold: single setup ops and whole timer races. A case
-/// keeps about as many setup ops as before races existed (mean 3.4 against
-/// 3.5) and adds about one race.
+/// Keep setup and early races in their original proportions. A late race
+/// starts with staggered deadlines and no preceding actor poll.
 fn pre_hold_strategy() -> impl Strategy<Value = Vec<Op>> {
     proptest::collection::vec(
         prop_oneof![
-            3 => setup_strategy().prop_map(|op| vec![op]),
-            1 => timer_race_strategy(),
+            6 => setup_strategy().prop_map(|op| vec![op]),
+            2 => timer_race_strategy(),
+            1 => (1u8..=2, 1u8..=3).prop_map(|(restart, gap)| vec![
+                Op::RestartPeer { source: false, restart, stale: 0 },
+                Op::RestartPeer { source: true, restart: 1, stale: restart + gap },
+                Op::AdvancePastDeadlinesAndRefresh,
+            ]),
         ],
         0..10,
     )
@@ -573,13 +588,18 @@ struct Absent {
     deadline: tokio::time::Instant,
 }
 
+#[derive(Clone, Copy)]
+enum Refresh {
+    BeforeDeadline,
+    AfterCapture,
+}
+
 /// The source's open GR window.
 struct SourceGr {
     deadline: tokio::time::Instant,
     /// Received paths still stale: held at the restart, not received again.
     stale: BTreeSet<(usize, usize)>,
-    /// Its refresh was queued before the deadline.
-    refreshed: bool,
+    refresh: Option<Refresh>,
     /// The source's `bgp_gr_timer_expired_total` at the restart.
     expired: f64,
 }
@@ -1177,7 +1197,8 @@ impl Harness {
                 ..
             } => self.restart_absent(restart),
             Op::QueueBulk => self.queue_bulk(),
-            Op::QueueRefresh => self.queue_refresh(),
+            Op::QueueRefresh => self.queue_refresh(Refresh::BeforeDeadline),
+            Op::AdvancePastDeadlinesAndRefresh => self.late_refresh(),
             Op::AdvanceToDeadline => self.advance_to_deadline(),
         }
     }
@@ -1253,7 +1274,7 @@ impl Harness {
         self.source_gr = Some(SourceGr {
             deadline: self.manager.gr_stale_deadlines[&peer_v4(SOURCE)],
             stale: self.received.keys().copied().collect(),
-            refreshed: false,
+            refresh: None,
             expired: self.source_expirations(),
         });
     }
@@ -1349,18 +1370,27 @@ impl Harness {
         });
     }
 
-    /// Every live received path again as a fresh injection, then the
-    /// source's End-of-RIB, queued before its deadline.
-    fn queue_refresh(&mut self) {
+    fn late_refresh(&mut self) {
+        // No earlier cutoff can be draining: this op starts its own segment.
+        let (Some(absent), Some(gr)) = (&self.absent, &self.source_gr) else {
+            return;
+        };
+        let past = absent.deadline.max(gr.deadline) + Duration::from_millis(1);
+        self.queue_bulk();
+        self.advance_and_poll(past);
+        self.queue_refresh(Refresh::AfterCapture);
+    }
+
+    /// Every live received path again as a fresh injection, then End-of-RIB.
+    fn queue_refresh(&mut self, timing: Refresh) {
         let now = {
             let _clock = self.rt.enter();
             tokio::time::Instant::now()
         };
-        if self
-            .source_gr
-            .as_ref()
-            .is_none_or(|gr| gr.refreshed || now >= gr.deadline)
-        {
+        if self.source_gr.as_ref().is_none_or(|gr| {
+            gr.refresh.is_some()
+                || (matches!(timing, Refresh::BeforeDeadline) && now >= gr.deadline)
+        }) {
             return;
         }
         let paths: Vec<_> = self
@@ -1368,6 +1398,16 @@ impl Harness {
             .iter()
             .map(|(&key, &old)| (key, old))
             .collect();
+        if matches!(timing, Refresh::AfterCapture) {
+            // The sweep precedes these announcements. Recompute intent in
+            // that gap: a stale received BLACKHOLE can legitimately leave
+            // the wire, but I1 still protects any surviving blackhole.
+            let gr = self.source_gr.as_ref().expect("open window");
+            self.received.retain(|key, _| !gr.stale.contains(key));
+            let continuous = self.wanted_blackholes();
+            self.blackholed
+                .retain(|index, _| continuous.contains(index));
+        }
         let mut announced = Vec::new();
         for ((index, path), old) in paths {
             let preference = self.injections[old].preference;
@@ -1399,15 +1439,14 @@ impl Harness {
             safi: FAMILY.1,
         });
         let gr = self.source_gr.as_mut().expect("checked above");
-        gr.refreshed = true;
+        gr.refresh = Some(timing);
         gr.stale.clear();
     }
 
     /// The earliest GR deadline still ahead, then one actor turn.
     fn advance_to_deadline(&mut self) {
-        let rt = Rc::clone(&self.rt);
         let now = {
-            let _clock = rt.enter();
+            let _clock = self.rt.enter();
             tokio::time::Instant::now()
         };
         let next = [
@@ -1418,11 +1457,17 @@ impl Harness {
         .flatten()
         .filter(|&deadline| deadline > now)
         .min();
-        if let Some(deadline) = next {
+        self.advance_and_poll(next.unwrap_or(now));
+    }
+
+    fn advance_and_poll(&mut self, deadline: tokio::time::Instant) {
+        let rt = Rc::clone(&self.rt);
+        let _clock = rt.enter();
+        let now = tokio::time::Instant::now();
+        if deadline > now {
             rt.block_on(tokio::time::advance(deadline - now));
         }
         self.start_actor();
-        let _clock = rt.enter();
         let actor = self.actor.as_mut().expect("just started");
         assert!(
             actor
@@ -1463,12 +1508,15 @@ impl Harness {
         let Some(gr) = &self.source_gr else {
             return;
         };
-        if gr.refreshed {
+        if let Some(timing) = gr.refresh {
             let expired = self.source_expirations();
-            if expired > gr.expired {
+            let expected = match timing {
+                Refresh::BeforeDeadline => 0.0,
+                Refresh::AfterCapture => 1.0,
+            };
+            if (expired - gr.expired - expected).abs() > f64::EPSILON {
                 self.timer_failure = Some(format!(
-                    "I7: the source's GR deadline expired although its refresh was queued before it; \
-                     expirations {} -> {expired}",
+                    "I7: expected {expected} GR expirations for the source; saw {} -> {expired}",
                     gr.expired
                 ));
             }
@@ -2570,17 +2618,20 @@ fn minimize(
     }
 }
 
-#[test]
-fn gr_hold_matches_a_fresh_session_model() {
-    let cases = std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|cases| cases.parse().ok())
-        .unwrap_or(128);
-    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
-        cases,
+fn oracle_config() -> ProptestConfig {
+    ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|cases| cases.parse().ok())
+            .unwrap_or(128),
         failure_persistence: None,
         ..ProptestConfig::default()
-    });
+    }
+}
+
+#[test]
+fn gr_hold_matches_a_fresh_session_model() {
+    let mut runner = proptest::test_runner::TestRunner::new(oracle_config());
     let strategy = (
         config_strategy(),
         pre_hold_strategy(),
@@ -4141,6 +4192,54 @@ fn queued_refresh_closes_its_window_behind_an_earlier_drain() {
     if let Some(reason) = failure(config, &setup, &[Op::Drain]) {
         panic!("{reason}");
     }
+}
+
+/// The received BLACKHOLE expires before the late refresh. Its withdrawal
+/// is legitimate, unlike a gap while a local blackhole is still selected.
+#[test]
+fn late_refresh_reannounces_an_expired_blackhole() {
+    let setup = [
+        Op::Receive {
+            prefix: 0,
+            path: 0,
+            preference: 0,
+            blackhole: true,
+        },
+        Op::RestartPeer {
+            source: false,
+            restart: 1,
+            stale: 0,
+        },
+        Op::RestartPeer {
+            source: true,
+            restart: 1,
+            stale: 2,
+        },
+        Op::AdvancePastDeadlinesAndRefresh,
+    ];
+    let mut harness = Harness::new(Config {
+        grouped: false,
+        add_path: false,
+        per_client_best: false,
+        orf: false,
+        limit: false,
+        late: false,
+    });
+    let rt = Rc::clone(&harness.rt);
+    let _clock = rt.enter();
+    for op in &setup {
+        harness.apply(op);
+        harness.observe().unwrap();
+    }
+    harness.settle();
+    harness.observe().unwrap();
+    assert_eq!(harness.wire.len(), 1);
+    assert_eq!(
+        harness.wire.get(&(prefix(0), 0)),
+        harness.received.get(&(0, 0))
+    );
+    assert!(harness.exempt_rows().contains_key(&0));
+    assert!((harness.source_expirations() - 1.0).abs() < f64::EPSILON);
 }
 
 /// A later race in the same case restarts the absent peer again once its
