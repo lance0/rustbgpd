@@ -355,7 +355,7 @@ impl RibManager {
             let rib_out = self
                 .adj_ribs_out
                 .entry(peer)
-                .or_insert_with(|| crate::adj_rib_out::AdjRibOut::with_capacity(peer, loc_rib_len));
+                .or_insert_with(|| crate::adj_rib_out::AdjRibOut::with_hint(peer, loc_rib_len));
             let mut export_tally = crate::update::NeighborPolicyStats::default();
             let policy_stats = &mut export_tally;
 

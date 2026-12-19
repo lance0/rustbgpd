@@ -725,14 +725,14 @@ impl RibManager {
                         let mut rib = self
                             .adj_ribs_out
                             .remove(&peer)
-                            .unwrap_or_else(|| AdjRibOut::with_capacity(peer, loc_rib_len));
+                            .unwrap_or_else(|| AdjRibOut::with_hint(peer, loc_rib_len));
                         seed(&mut rib, Some(self));
                         self.adj_ribs_out.insert(peer, rib);
                     } else {
                         seed(
                             self.adj_ribs_out
                                 .entry(peer)
-                                .or_insert_with(|| AdjRibOut::with_capacity(peer, loc_rib_len)),
+                                .or_insert_with(|| AdjRibOut::with_hint(peer, loc_rib_len)),
                             None,
                         );
                     }
@@ -1264,7 +1264,7 @@ impl RibManager {
                 self.update_groups
                     .group_key(gid)
                     .is_some_and(|key| key.per_client_best),
-                self.loc_rib.len(),
+                self.loc_rib.len().min(crate::slab::SEGMENT),
             );
             self.replacement_checkpoint(true);
             group.owns_evpn = self.planned_group_owns_evpn(gid);
