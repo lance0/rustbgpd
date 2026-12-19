@@ -404,7 +404,7 @@ settled_phase() {
                 last="$progress1 $progress2"
                 quiet=0
             fi
-            if [ "$quiet" -ge "$SETTLE_QUIET_POLLS" ]; then
+            if [ "$quiet" -ge "$SETTLE_QUIET_POLLS" ] && [ "$SECONDS" -lt "$deadline" ]; then
                 candidates_present "$dir/candidates" "$state" || return 1
                 "$RBGP" diff snapshots "$dir/incumbent.ndjson" "$dir/main.ndjson" --json > "$dir/diff.json" || status=$?
                 printf '%s\n' "$status" > "$dir/diff.exit"
