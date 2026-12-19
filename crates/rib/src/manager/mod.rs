@@ -9170,12 +9170,12 @@ impl RibManager {
         let registration_wait_sleep = tokio::time::sleep(std::time::Duration::from_hours(24));
         tokio::pin!(registration_wait_sleep);
 
-        self.service_deadline = self.next_service_deadline(tokio::time::Instant::now());
+        self.service_deadline = Some(tokio::time::Instant::now() + FLUSH_POLL_BUDGET);
         loop {
             if self.service_due() {
-                let next = self.next_service_deadline(tokio::time::Instant::now());
+                let next = tokio::time::Instant::now() + FLUSH_POLL_BUDGET;
                 if self.offer_paced_service() {
-                    self.service_deadline = next;
+                    self.service_deadline = Some(next);
                 }
             }
             if self.source_departure.is_none()
