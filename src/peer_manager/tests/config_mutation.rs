@@ -1440,7 +1440,7 @@ async fn apply_peer_reshape_snapshot_rolls_back_prior_peers_on_later_failure() {
 }
 
 #[tokio::test]
-async fn rollback_reap_preserves_dynamic_peer_accepted_by_wildcard_asn_range() {
+async fn idle_dynamic_release_preserves_dynamic_peer_accepted_by_wildcard_asn_range() {
     let mut mgr = dynamic_test_manager();
     let peer_addr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 42));
     let counters = Arc::new(FakePeerCounters::default());
@@ -1450,11 +1450,11 @@ async fn rollback_reap_preserves_dynamic_peer_accepted_by_wildcard_asn_range() {
         77,
         fake_peer_handle(
             peer_addr,
-            SessionState::Established,
+            SessionState::Idle,
             Some(Ipv4Addr::new(192, 0, 2, 42)),
             counters,
         ),
-        true,
+        false,
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
         8,
         "ix-members",
@@ -1467,23 +1467,23 @@ async fn rollback_reap_preserves_dynamic_peer_accepted_by_wildcard_asn_range() {
         "fixture simulates a wildcard-accepted peer after the real ASN is known"
     );
 
-    let removed = mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await;
+    let removed = mgr.release_unadmitted_idle_dynamic().await;
     assert_eq!(removed, 0);
     assert!(
         mgr.peers.contains_key(&key(peer_addr)),
-        "wildcard dynamic ranges must keep peers whose learned ASN is nonzero"
+        "wildcard dynamic ranges must keep disabled peers whose learned ASN is nonzero"
     );
     assert_eq!(mgr.dynamic_peer_count, 1);
 }
 
 #[tokio::test]
-async fn rollback_reap_keeps_dynamic_peer_for_host_bit_range_prefix() {
+async fn idle_dynamic_release_keeps_dynamic_peer_for_host_bit_range_prefix() {
     // Regression: a `[[dynamic_neighbors]]` prefix configured with host bits
     // set (`127.0.0.9/24`) parses into a RAW `DynamicRange`, but an accepted
     // peer's attribution is MASKED (`127.0.0.0/24`, via `accepted_attribution`).
-    // The reap predicate must normalize the range side through `effective_prefix`
-    // or it tears down a live dynamic session on every rollback whose restored
-    // snapshot still contains that unchanged range.
+    // The admission predicate must normalize the range side through
+    // `effective_prefix` or idle release removes a disabled dynamic peer whose
+    // unchanged range still matches it.
     let mut mgr = dynamic_test_manager();
     let mut config = make_dynamic_manager_config();
     config.dynamic_neighbors = vec![crate::config::DynamicNeighborConfig {
@@ -1510,11 +1510,11 @@ async fn rollback_reap_keeps_dynamic_peer_for_host_bit_range_prefix() {
         88,
         fake_peer_handle(
             peer_addr,
-            SessionState::Established,
+            SessionState::Idle,
             Some(Ipv4Addr::new(192, 0, 2, 42)),
             counters,
         ),
-        true,
+        false,
         // The masked attribution, exactly what `accepted_attribution()` stores
         // when this peer is accepted by the host-bit range above.
         IpAddr::V4(Ipv4Addr::new(127, 0, 0, 0)),
@@ -1522,25 +1522,25 @@ async fn rollback_reap_keeps_dynamic_peer_for_host_bit_range_prefix() {
         "ix-members",
     );
 
-    let removed = mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await;
+    let removed = mgr.release_unadmitted_idle_dynamic().await;
     assert_eq!(
         removed, 0,
-        "a host-bit range prefix must not reap the peer whose masked attribution still matches it"
+        "a host-bit range prefix must not release the peer whose masked attribution still matches it"
     );
     assert!(
         mgr.peers.contains_key(&key(peer_addr)),
-        "a live dynamic session must survive rollback to a snapshot that still contains its (host-bit) range"
+        "a disabled dynamic peer must survive when its (host-bit) range is still configured"
     );
     assert_eq!(mgr.dynamic_peer_count, 1);
 }
 
 /// Load-bearing dynamic lifecycle proof: removing the latch cleanup from the
-/// authoritative rollback reap leaves a stale error keyed to the address, so a
+/// idle dynamic release leaves a stale error keyed to the address, so a
 /// future dynamic accept at that address can inherit state from a dead peer.
-/// Removing the rollback capacity refresh leaves the process-global used gauge
-/// pinned at one after the same authoritative reap.
+/// Removing the capacity refresh leaves the process-global used gauge
+/// pinned at one after the same release.
 #[tokio::test]
-async fn rollback_reap_clears_dynamic_max_prefix_latch() {
+async fn idle_dynamic_release_clears_dynamic_max_prefix_latch() {
     let mut mgr = dynamic_test_manager();
     mgr.dynamic_ranges.clear();
     let peer_addr = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 43));
@@ -1567,14 +1567,11 @@ async fn rollback_reap_clears_dynamic_max_prefix_latch() {
     );
     assert_dynamic_neighbor_capacity(&mgr.metrics, 1.0, 100.0, 99.0, 0.0);
 
-    assert_eq!(
-        mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await,
-        1
-    );
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
     assert!(!mgr.peers.contains_key(&key(peer_addr)));
     assert!(
         !mgr.max_prefix_latches.contains_key(&key(peer_addr)),
-        "authoritative dynamic removal must reap its manager-owned latch"
+        "idle dynamic removal must reap its manager-owned latch"
     );
     assert_dynamic_neighbor_capacity(&mgr.metrics, 0.0, 100.0, 100.0, 0.0);
 }
