@@ -559,6 +559,8 @@ struct Injection {
     /// Originated on this receiver's peer rather than a local injection.
     /// Stable after a local withdrawal, unlike a lookup in `received`.
     local: bool,
+    /// Inbound path ID for received paths (`0` for local injections).
+    source_path_id: u32,
 }
 
 /// The real run loop while a timer segment is open.
@@ -961,6 +963,7 @@ impl Harness {
             live: true,
             deleted: false,
             local: false,
+            source_path_id: 0,
         });
         self.injections.len() - 1
     }
@@ -1046,6 +1049,7 @@ impl Harness {
                 // Odd, so a received path never ties a local one.
                 let preference = 101 + 2 * (u32::try_from(path).unwrap() + 3 * preference);
                 let injection = self.new_injection(index, preference, false, blackhole);
+                self.injections[injection].source_path_id = PATH_IDS[path];
                 let route = Self::received_route(index, path, preference, blackhole, injection);
                 self.receive(vec![route], vec![]);
                 let old = self.received.insert((index, path), injection);
@@ -1373,6 +1377,7 @@ impl Harness {
             let preference = self.injections[old].preference;
             let blackhole = self.injections[old].community;
             let injection = self.new_injection(index, preference, false, blackhole);
+            self.injections[injection].source_path_id = PATH_IDS[path];
             announced.push(Self::received_route(
                 index, path, preference, blackhole, injection,
             ));
@@ -1672,6 +1677,7 @@ impl Harness {
                     );
                 }
             }
+            let pre_received_keys = self.snapshot_received_add_path_keys();
             for key in update.unicast_withdrawals() {
                 self.wire.remove(key);
                 self.stale.remove(key);
@@ -1685,6 +1691,7 @@ impl Harness {
             // blackholing ones, the worst order, and check the peer's state
             // after the withdrawals and after every announcement.
             self.apply_announcements(&update)?;
+            self.check_received_add_path_stability(&pre_received_keys, &update)?;
             // Our End-of-RIB ends a GR helper's retention: it purges every
             // stale row this session did not re-announce.
             if update.end_of_rib.contains(&FAMILY) && !self.stale.is_empty() {
@@ -1697,7 +1704,79 @@ impl Harness {
             }
         }
         self.check_receipt()?;
+        self.check_received_add_path_provenance()?;
         Ok(updates)
+    }
+
+    fn snapshot_received_add_path_keys(&self) -> HashMap<(Prefix, u32, bool), u32> {
+        if !self.config.add_path {
+            return HashMap::new();
+        }
+        self.wire
+            .iter()
+            .filter(|&(key, &inj)| !self.stale.contains(key) && !self.injections[inj].local)
+            .map(|(&(pfx, out_key), &inj)| {
+                let bh = self.wire_tag.get(&(pfx, out_key)).copied().unwrap_or(false);
+                ((pfx, self.injections[inj].source_path_id, bh), out_key)
+            })
+            .collect()
+    }
+
+    fn check_received_add_path_stability(
+        &self,
+        pre_received_keys: &HashMap<(Prefix, u32, bool), u32>,
+        update: &OutboundRouteUpdate,
+    ) -> Checked {
+        if !self.config.add_path {
+            return Ok(());
+        }
+        for route in update.announce.iter() {
+            let inj = Self::identity(route);
+            if self.injections[inj].local {
+                continue;
+            }
+            let bh = route
+                .communities()
+                .contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE);
+            if let Some(&old_key) =
+                pre_received_keys.get(&(route.prefix, self.injections[inj].source_path_id, bh))
+            {
+                prop_assert_eq!(
+                    route.path_id,
+                    old_key,
+                    "I9: received Add-Path {} (source path_id {}) changed outbound key {} -> {} without leaving or changing class; wire {}",
+                    route.prefix,
+                    self.injections[inj].source_path_id,
+                    old_key,
+                    route.path_id,
+                    show(&self.wire)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_received_add_path_provenance(&self) -> Checked {
+        if self.config.add_path
+            && self.registered
+            && !self.config.grouped
+            && let Some(rib_out) = self.manager.adj_ribs_out.get(&peer_v4(OBSERVER))
+        {
+            for (&(pfx, out_key), &inj) in &self.wire {
+                if self.stale.contains(&(pfx, out_key)) || self.injections[inj].local {
+                    continue;
+                }
+                prop_assert_eq!(
+                    rib_out.received_export_source(&pfx, out_key),
+                    self.injections[inj].source_path_id,
+                    "I9: Adj-RIB-Out provenance mismatch for {}#{}; wire {}",
+                    pfx,
+                    out_key,
+                    show(&self.wire)
+                );
+            }
+        }
+        Ok(())
     }
 
     /// I4 for every announcement; I1 and I6 after the withdrawals and after

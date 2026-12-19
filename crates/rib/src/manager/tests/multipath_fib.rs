@@ -266,19 +266,20 @@ async fn same_peer_add_path_rank_is_stable_across_order_and_replacement() {
         .await
         .expect("rerank update must arrive")
         .expect("outbound channel must stay open");
-    assert_eq!(reranked.announce.len(), 1);
-    assert_eq!(reranked.announce[0].path_id, 1);
-    assert_eq!(reranked.announce[0].next_hop, path_9.next_hop);
+    assert!(
+        reranked.announce.is_empty(),
+        "surviving sibling keeps its existing outbound path ID without re-announcement"
+    );
     assert_eq!(
         reranked.unicast_withdrawals().copied().collect::<Vec<_>>(),
-        vec![(Prefix::V4(prefix), 2)]
+        vec![(Prefix::V4(prefix), 1)]
     );
     assert!(
         matches!(
             out_rx.try_recv().map(delivered),
             Err(mpsc::error::TryRecvError::Empty)
         ),
-        "withdrawal must produce one exact rerank update"
+        "withdrawal must produce one exact withdrawal update"
     );
 
     drop(tx);
@@ -2457,6 +2458,877 @@ async fn fib_install_candidates_excludes_non_equal_cost() {
 
     drop(tx);
     handle.await.unwrap();
+}
+
+struct ReproCommunityCeiling(usize);
+
+impl crate::update::ExactExportSnapshot for ReproCommunityCeiling {
+    fn owner_id(&self) -> u64 {
+        77
+    }
+
+    fn generation(&self) -> u64 {
+        0
+    }
+
+    fn probe_announcement(
+        &self,
+        candidate: crate::update::ExactExportCandidate<'_>,
+    ) -> Result<crate::update::ExactExportResult, crate::update::ExactExportError> {
+        let crate::update::ExactExportCandidate::Unicast { route, .. } = candidate else {
+            unreachable!("unicast only")
+        };
+        if route.communities().len() > self.0 {
+            return Err(crate::update::ExactExportError::new(
+                crate::update::ExactExportErrorCode::MessageTooLong,
+                "over the community ceiling",
+            ));
+        }
+        Ok(crate::update::ExactExportResult {
+            encoded_len: 64,
+            max_len: 4_096,
+            generation: 0,
+        })
+    }
+
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+}
+
+impl crate::update::ExactExportEncoder for ReproCommunityCeiling {
+    fn owner_id(&self) -> u64 {
+        77
+    }
+
+    fn snapshot(&self) -> Arc<dyn crate::update::ExactExportSnapshot> {
+        Arc::new(Self(self.0))
+    }
+}
+
+fn setup_repro_manager(
+    target: PeerId,
+    sources: &[PeerId],
+    encoder: Option<Arc<dyn crate::update::ExactExportEncoder>>,
+) -> (RibManager, mpsc::Receiver<OutboundRouteUpdate>) {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    for &src in sources {
+        manager.handle_update(registering_peer_up(src, 0));
+    }
+    let (out_tx, mut out_rx) = mpsc::channel(32);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: target,
+        session_id: 0,
+        peer_asn: 65_000,
+        peer_router_id: Ipv4Addr::new(10, 0, 1, 3),
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families: ipv4_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: add_path_limits(ipv4_sendable(), 2),
+        add_path_send_max: 2,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    if let Some(enc) = encoder {
+        manager.peer_export_encoders.insert(target, enc);
+    }
+    while out_rx.try_recv().is_ok() {}
+    (manager, out_rx)
+}
+
+fn make_key_stability_path(
+    prefix: Ipv4Prefix,
+    src_ip: Ipv4Addr,
+    path_id: u32,
+    nh_last: u8,
+    lp: u32,
+    comms: &[u32],
+) -> Route {
+    let mut r = make_multipath_route(prefix, src_ip, vec![65_001], lp);
+    r.path_id = path_id;
+    r.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, nh_last));
+    if !comms.is_empty() {
+        AttrSet::edit(&mut r.attributes, |attrs| {
+            attrs.push(PathAttribute::Communities(comms.to_vec()));
+        });
+    }
+    r
+}
+
+#[test]
+fn same_peer_add_path_survivors_keep_keys_across_withdrawal_and_rank_swap() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+
+    let source_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let source = peer_v4(source_ip);
+    let target = peer_v4(Ipv4Addr::new(10, 0, 1, 3));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+
+    // (a) One path leaves: survivor keeps key 2 (withdraw 1 only), even when
+    // the survivor's attributes change in the same update.
+    {
+        let (mut manager, mut out_rx) = setup_repro_manager(target, &[source], None);
+        let p7 = make_key_stability_path(prefix, source_ip, 7, 7, 200, &[]);
+        let p9 = make_key_stability_path(prefix, source_ip, 9, 9, 100, &[]);
+        manager.handle_update(test_routes_received(source, vec![p7, p9.clone()]));
+        drain_route_chunks(&mut manager);
+        let init = out_rx.try_recv().unwrap();
+        assert_eq!(init.announce.len(), 2);
+        assert_eq!(
+            init.announce
+                .iter()
+                .find(|r| r.next_hop == p9.next_hop)
+                .unwrap()
+                .path_id,
+            2
+        );
+        let p9_changed = make_key_stability_path(prefix, source_ip, 9, 9, 150, &[65_001]);
+        let mut wd = test_routes_received(source, vec![p9_changed]);
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut wd {
+            withdrawn.push((Prefix::V4(prefix), 7));
+        }
+        manager.handle_update(wd);
+        drain_route_chunks(&mut manager);
+        let upd = out_rx.try_recv().unwrap();
+        assert_eq!(
+            upd.unicast_withdrawals().copied().collect::<Vec<_>>(),
+            vec![(Prefix::V4(prefix), 1)]
+        );
+        assert_eq!(upd.announce.len(), 1);
+        assert_eq!(upd.announce[0].path_id, 2);
+        assert_eq!(upd.announce[0].next_hop, p9.next_hop);
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 2),
+            9
+        );
+    }
+
+    // (b) Two paths swap rank: both keep their keys (only changed path announces).
+    {
+        let (mut manager, mut out_rx) = setup_repro_manager(target, &[source], None);
+        let p7 = make_key_stability_path(prefix, source_ip, 7, 7, 200, &[]);
+        let p9 = make_key_stability_path(prefix, source_ip, 9, 9, 100, &[]);
+        manager.handle_update(test_routes_received(source, vec![p7, p9]));
+        drain_route_chunks(&mut manager);
+        let _ = out_rx.try_recv().unwrap();
+        let p9_higher = make_key_stability_path(prefix, source_ip, 9, 9, 300, &[]);
+        manager.handle_update(test_routes_received(source, vec![p9_higher.clone()]));
+        drain_route_chunks(&mut manager);
+        let upd = out_rx.try_recv().unwrap();
+        assert_eq!(upd.unicast_withdrawals().count(), 0);
+        assert_eq!(upd.announce.len(), 1, "only the changed path announces");
+        assert_eq!(upd.announce[0].path_id, 2);
+        assert_eq!(upd.announce[0].next_hop, p9_higher.next_hop);
+    }
+}
+
+#[test]
+fn same_peer_add_path_rejected_rank_one_stays_silent_on_later_passes() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+
+    let source_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let other_ip = Ipv4Addr::new(10, 0, 1, 2);
+    let source = peer_v4(source_ip);
+    let other = peer_v4(other_ip);
+    let target = peer_v4(Ipv4Addr::new(10, 0, 1, 3));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+
+    // (c) Exact-export probe rejects rank-1 path: after pass 1 admits sendable
+    // sibling O at key 2, later passes over the prefix send nothing at all.
+    let (mut manager, mut out_rx) = setup_repro_manager(
+        target,
+        &[source, other],
+        Some(Arc::new(ReproCommunityCeiling(2))),
+    );
+    let rejected = make_key_stability_path(prefix, source_ip, 7, 7, 200, &[1, 2, 3]);
+    let sendable = make_key_stability_path(prefix, source_ip, 9, 9, 100, &[]);
+    manager.handle_update(test_routes_received(
+        source,
+        vec![rejected, sendable.clone()],
+    ));
+    drain_route_chunks(&mut manager);
+    let init = out_rx.try_recv().unwrap();
+    assert_eq!(init.unicast_withdrawals().count(), 0);
+    assert_eq!(init.announce.len(), 1);
+    assert_eq!(init.announce[0].path_id, 2);
+    assert_eq!(init.announce[0].next_hop, sendable.next_hop);
+
+    let unrelated = make_key_stability_path(prefix, other_ip, 1, 50, 50, &[]);
+    manager.handle_update(test_routes_received(other, vec![unrelated]));
+    drain_route_chunks(&mut manager);
+    while let Ok(upd) = out_rx.try_recv() {
+        assert!(
+            upd.announce.is_empty() && upd.unicast_withdrawals().next().is_none(),
+            "pass 2 over the prefix must send no announcements or withdrawals"
+        );
+    }
+
+    let mut wd_other = test_routes_received(other, vec![]);
+    if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut wd_other {
+        withdrawn.push((Prefix::V4(prefix), 1));
+    }
+    manager.handle_update(wd_other);
+    drain_route_chunks(&mut manager);
+    while let Ok(upd) = out_rx.try_recv() {
+        assert!(
+            upd.announce.is_empty() && upd.unicast_withdrawals().next().is_none(),
+            "pass 3 over the prefix must send no announcements or withdrawals"
+        );
+    }
+}
+
+#[test]
+fn same_peer_add_path_identical_content_replacement_one_pass_and_two_passes() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+
+    let source_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let source = peer_v4(source_ip);
+    let target = peer_v4(Ipv4Addr::new(10, 0, 1, 3));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let make_same = |path_id: u32| {
+        let mut r = make_multipath_route(prefix, source_ip, vec![65_001], 200);
+        r.path_id = path_id;
+        r.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 7));
+        r
+    };
+
+    // (a) Source replaces path ID 7 by 9 with identical content in ONE pass:
+    // reuses outbound key 1, at most one repeated announcement, no withdrawal.
+    {
+        let (mut manager, mut out_rx) = setup_repro_manager(target, &[source], None);
+        manager.handle_update(test_routes_received(source, vec![make_same(7)]));
+        drain_route_chunks(&mut manager);
+        let init = out_rx.try_recv().unwrap();
+        assert_eq!(init.announce.len(), 1);
+        assert_eq!(init.announce[0].path_id, 1);
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 1),
+            7
+        );
+
+        let mut replace = test_routes_received(source, vec![make_same(9)]);
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut replace {
+            withdrawn.push((Prefix::V4(prefix), 7));
+        }
+        manager.handle_update(replace);
+        drain_route_chunks(&mut manager);
+        let upd = out_rx.try_recv().unwrap();
+        assert_eq!(upd.unicast_withdrawals().count(), 0);
+        assert!(upd.announce.len() <= 1);
+        assert_eq!(upd.announce[0].path_id, 1);
+        assert!(matches!(
+            out_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 1),
+            9
+        );
+    }
+
+    // (b) Two passes, new path first: 9 takes key 2, then withdrawing 7 keeps
+    // 9 at key 2 and withdraws only key 1.
+    {
+        let (mut manager, mut out_rx) = setup_repro_manager(target, &[source], None);
+        manager.handle_update(test_routes_received(source, vec![make_same(7)]));
+        drain_route_chunks(&mut manager);
+        let _ = out_rx.try_recv().unwrap();
+
+        manager.handle_update(test_routes_received(source, vec![make_same(9)]));
+        drain_route_chunks(&mut manager);
+        let add_9 = out_rx.try_recv().unwrap();
+        assert_eq!(add_9.unicast_withdrawals().count(), 0);
+        assert_eq!(add_9.announce.len(), 1);
+        assert_eq!(add_9.announce[0].path_id, 2);
+
+        let mut wd_7 = test_routes_received(source, vec![]);
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut wd_7 {
+            withdrawn.push((Prefix::V4(prefix), 7));
+        }
+        manager.handle_update(wd_7);
+        drain_route_chunks(&mut manager);
+        let upd = out_rx.try_recv().unwrap();
+        assert!(upd.announce.is_empty());
+        assert_eq!(
+            upd.unicast_withdrawals().copied().collect::<Vec<_>>(),
+            vec![(Prefix::V4(prefix), 1)]
+        );
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 2),
+            9
+        );
+    }
+}
+
+fn explain_received_source(
+    manager: &mut RibManager,
+    target: PeerId,
+    prefix: Ipv4Prefix,
+    source: PeerId,
+    path_id: u32,
+) -> crate::update::ExplainAdvertisedRoute {
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+        peer: target,
+        prefix: Prefix::V4(prefix),
+        rd: None,
+        labeled: false,
+        source: Some(crate::update::RouteSourceIdentity {
+            peer: source,
+            path_id,
+        }),
+        reply,
+    });
+    rx.try_recv().unwrap().expect("ExplainAdvertisedRoute")
+}
+
+#[test]
+fn received_add_path_source_id_commits_only_on_writer_success() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+
+    let source_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let source = peer_v4(source_ip);
+    let target = peer_v4(Ipv4Addr::new(10, 0, 1, 3));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.handle_update(registering_peer_up(source, 0));
+    let (out_tx, mut out_rx) = mpsc::channel(1);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: target,
+        session_id: 0,
+        peer_asn: 65_000,
+        peer_router_id: Ipv4Addr::new(10, 0, 1, 3),
+        outbound_tx: out_tx.clone(),
+        export_policy: None,
+        sendable_families: ipv4_sendable(),
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: add_path_limits(ipv4_sendable(), 2),
+        add_path_send_max: 2,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    while out_rx.try_recv().is_ok() {}
+
+    let make = |path_id: u32| make_key_stability_path(prefix, source_ip, path_id, 7, 200, &[]);
+    manager.handle_update(test_routes_received(source, vec![make(7)]));
+    drain_route_chunks(&mut manager);
+    let _ = out_rx.try_recv().unwrap();
+    assert_eq!(
+        manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 1),
+        7
+    );
+
+    // Fill the writer channel so the commit of path_id 7 -> 9 is refused.
+    let permit = out_tx.clone().try_reserve_owned().unwrap();
+    let mut replace = test_routes_received(source, vec![make(9)]);
+    if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut replace {
+        withdrawn.push((Prefix::V4(prefix), 7));
+    }
+    manager.handle_update(replace);
+    drain_route_chunks(&mut manager);
+    assert_eq!(
+        manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 1),
+        7,
+        "refused writer must leave recorded source path ID unchanged"
+    );
+    let before = explain_received_source(&mut manager, target, prefix, source, 9);
+    assert_eq!(before.path_id, 1);
+    assert!(
+        !before.already_advertised,
+        "explain must not report already_advertised while key 1 still belongs to source 7"
+    );
+    assert_eq!(
+        before
+            .gates
+            .iter()
+            .find(|g| g.gate == "adj_rib_out")
+            .map(|g| g.code),
+        Some("staged_announce")
+    );
+
+    // Free writer and retry dirty peer: commit succeeds and records 9.
+    drop(permit);
+    manager.resync_dirty_peers_bounded();
+    let upd = out_rx.try_recv().unwrap();
+    assert_eq!(upd.announce.len(), 1);
+    assert_eq!(upd.announce[0].path_id, 1);
+    assert_eq!(
+        manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 1),
+        9
+    );
+    let after = explain_received_source(&mut manager, target, prefix, source, 9);
+    assert_eq!(after.path_id, 1);
+    assert!(
+        after.already_advertised,
+        "explain must report already_advertised once retry commits source 9"
+    );
+    assert_eq!(
+        after
+            .gates
+            .iter()
+            .find(|g| g.gate == "adj_rib_out")
+            .map(|g| g.code),
+        Some("already_advertised")
+    );
+}
+
+#[test]
+fn received_add_path_equal_ids_reuse_and_zero_toggle() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+
+    let first_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let second_ip = Ipv4Addr::new(10, 0, 1, 2);
+    let first = peer_v4(first_ip);
+    let second = peer_v4(second_ip);
+    let target = peer_v4(Ipv4Addr::new(10, 0, 1, 3));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let make = |ip, id, nh, lp| make_key_stability_path(prefix, ip, id, nh, lp, &[]);
+
+    // 1. Two source peers with equal path IDs (7) stay independent.
+    {
+        let (mut manager, mut out_rx) = setup_repro_manager(target, &[first, second], None);
+        manager.handle_update(test_routes_received(first, vec![make(first_ip, 7, 1, 200)]));
+        drain_route_chunks(&mut manager);
+        let _ = out_rx.try_recv().unwrap();
+        manager.handle_update(test_routes_received(
+            second,
+            vec![make(second_ip, 7, 2, 100)],
+        ));
+        drain_route_chunks(&mut manager);
+        assert_eq!(out_rx.try_recv().unwrap().announce[0].path_id, 2);
+        let mut wd = test_routes_received(first, vec![]);
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut wd {
+            withdrawn.push((Prefix::V4(prefix), 7));
+        }
+        manager.handle_update(wd);
+        drain_route_chunks(&mut manager);
+        let upd = out_rx.try_recv().unwrap();
+        assert!(upd.announce.is_empty());
+        assert_eq!(
+            upd.unicast_withdrawals().copied().collect::<Vec<_>>(),
+            vec![(Prefix::V4(prefix), 1)]
+        );
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 2),
+            7
+        );
+    }
+
+    // 2. Path ID reused for a different route updates key 1 in place; sibling stays at key 2.
+    {
+        let (mut manager, mut out_rx) = setup_repro_manager(target, &[first], None);
+        manager.handle_update(test_routes_received(
+            first,
+            vec![make(first_ip, 7, 1, 200), make(first_ip, 9, 2, 150)],
+        ));
+        drain_route_chunks(&mut manager);
+        let _ = out_rx.try_recv().unwrap();
+        manager.handle_update(test_routes_received(first, vec![make(first_ip, 7, 77, 50)]));
+        drain_route_chunks(&mut manager);
+        let upd = out_rx.try_recv().unwrap();
+        assert_eq!(upd.unicast_withdrawals().count(), 0);
+        assert_eq!(upd.announce.len(), 1);
+        assert_eq!(upd.announce[0].path_id, 1);
+        assert_eq!(
+            upd.announce[0].next_hop,
+            IpAddr::V4(Ipv4Addr::new(192, 0, 2, 77))
+        );
+    }
+
+    // 3. Source peer starts and stops sending Add-Path (ID 0 <-> non-zero).
+    {
+        let (mut manager, mut out_rx) = setup_repro_manager(target, &[first], None);
+        manager.handle_update(test_routes_received(first, vec![make(first_ip, 0, 1, 200)]));
+        drain_route_chunks(&mut manager);
+        assert_eq!(out_rx.try_recv().unwrap().announce[0].path_id, 1);
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 1),
+            0
+        );
+        let mut to_add_path = test_routes_received(
+            first,
+            vec![make(first_ip, 7, 1, 200), make(first_ip, 9, 2, 100)],
+        );
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut to_add_path {
+            withdrawn.push((Prefix::V4(prefix), 0));
+        }
+        manager.handle_update(to_add_path);
+        drain_route_chunks(&mut manager);
+        assert_eq!(out_rx.try_recv().unwrap().unicast_withdrawals().count(), 0);
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 1),
+            7
+        );
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 2),
+            9
+        );
+        let mut to_single = test_routes_received(first, vec![make(first_ip, 0, 1, 200)]);
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut to_single {
+            withdrawn.push((Prefix::V4(prefix), 7));
+            withdrawn.push((Prefix::V4(prefix), 9));
+        }
+        manager.handle_update(to_single);
+        drain_route_chunks(&mut manager);
+        let back = out_rx.try_recv().unwrap();
+        assert_eq!(
+            back.unicast_withdrawals().copied().collect::<Vec<_>>(),
+            vec![(Prefix::V4(prefix), 2)]
+        );
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 1),
+            0
+        );
+    }
+}
+
+#[test]
+fn received_add_path_source_flap_and_gr_stale() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+
+    let source_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let source = peer_v4(source_ip);
+    let target = peer_v4(Ipv4Addr::new(10, 0, 1, 3));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let make = |id, nh, lp| make_key_stability_path(prefix, source_ip, id, nh, lp, &[]);
+
+    let (mut manager, mut out_rx) = setup_repro_manager(target, &[source], None);
+    manager.handle_update(test_routes_received(
+        source,
+        vec![make(7, 1, 200), make(9, 2, 100)],
+    ));
+    drain_route_chunks(&mut manager);
+    let _ = out_rx.try_recv().unwrap();
+
+    // GR restart keeps stale routes; source returns and refreshes only path 9,
+    // then End-of-RIB sweeps stale path 7 -> survivor 9 keeps key 2.
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer: source,
+        session_id: 0,
+        restart_time: 120,
+        stale_routes_time: 120,
+        gr_families: ipv4_sendable(),
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    manager.handle_update(registering_peer_up(source, 1));
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: source,
+        session_id: 1,
+        announced: vec![make(9, 2, 100)],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    while let Ok(upd) = out_rx.try_recv() {
+        assert_eq!(upd.unicast_withdrawals().count(), 0);
+        for r in upd.announce.iter() {
+            if r.next_hop == IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2)) {
+                assert_eq!(r.path_id, 2);
+            }
+        }
+    }
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: source,
+        session_id: 1,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    drain_route_chunks(&mut manager);
+    let sweep = out_rx.try_recv().unwrap();
+    assert!(sweep.announce.is_empty());
+    assert_eq!(
+        sweep.unicast_withdrawals().copied().collect::<Vec<_>>(),
+        vec![(Prefix::V4(prefix), 1)]
+    );
+    assert_eq!(
+        manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 2),
+        9
+    );
+
+    // Full source flap (PeerDown -> PeerUp -> returns with same path IDs 7 and 9).
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: source,
+        session_id: 1,
+    });
+    drain_route_chunks(&mut manager);
+    assert_eq!(
+        out_rx
+            .try_recv()
+            .unwrap()
+            .unicast_withdrawals()
+            .copied()
+            .collect::<Vec<_>>(),
+        vec![(Prefix::V4(prefix), 2)]
+    );
+    manager.handle_update(registering_peer_up(source, 2));
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: source,
+        session_id: 2,
+        announced: vec![make(7, 1, 200), make(9, 2, 100)],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    assert_eq!(out_rx.try_recv().unwrap().announce.len(), 2);
+    assert_eq!(
+        manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 1),
+        7
+    );
+    assert_eq!(
+        manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(prefix), 2),
+        9
+    );
+}
+
+#[test]
+fn received_add_path_filters_drop_matching_source_ids_for_exact_export_and_prefix_limit() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+
+    let source_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let source = peer_v4(source_ip);
+    let target = peer_v4(Ipv4Addr::new(10, 0, 1, 3));
+    let p1 = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let p2 = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 101, 0), 24);
+    let p3 = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 102, 0), 24);
+    let make = |pfx: Ipv4Prefix, path_id: u32, comms: &[u32]| {
+        let mut r = make_multipath_route(pfx, source_ip, vec![65_001], 200);
+        r.path_id = path_id;
+        r.next_hop = IpAddr::V4(Ipv4Addr::new(192, 0, 2, u8::try_from(path_id).unwrap()));
+        if !comms.is_empty() {
+            AttrSet::edit(&mut r.attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(comms.to_vec()));
+            });
+        }
+        r
+    };
+
+    // 1. Exact-export filter drops middle row P2 (source ID 22): P1 keeps 11 and P3 keeps 33.
+    {
+        let (mut manager, mut out_rx) =
+            setup_repro_manager(target, &[source], Some(Arc::new(ReproCommunityCeiling(2))));
+        manager.handle_update(test_routes_received(
+            source,
+            vec![
+                make(p1, 11, &[]),
+                make(p2, 22, &[1, 2, 3]), // rejected by ReproCommunityCeiling(2)
+                make(p3, 33, &[]),
+            ],
+        ));
+        drain_route_chunks(&mut manager);
+        let upd = out_rx.try_recv().unwrap();
+        assert_eq!(upd.announce.len(), 2);
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(p1), 1),
+            11
+        );
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(p3), 1),
+            33,
+            "dropping middle row P2 must drop its source ID 22 so P3 commits 33"
+        );
+    }
+
+    // 2. Outbound prefix limit drops middle row from a batch: surviving rows keep their own IDs.
+    {
+        let (mut manager, mut out_rx) = setup_repro_manager(target, &[source], None);
+        // Install an outbound IPv4 prefix limit of 2 on target.
+        let cfg = super::outbound_prefix_limits::limit_config(&[(target, Some(2), None)], &[]);
+        super::outbound_prefix_limits::prepare(&mut manager, 1, cfg).unwrap();
+        super::outbound_prefix_limits::apply(&mut manager, 1, true).unwrap();
+        // Pre-admit p1 (id=11) and p3 (id=33) so the limit of 2 is full, then send
+        // one batch updating [p1 (id=41), p2 (id=22, blocked new prefix!), p3 (id=43)].
+        manager.handle_update(test_routes_received(
+            source,
+            vec![make(p1, 11, &[]), make(p3, 33, &[])],
+        ));
+        drain_route_chunks(&mut manager);
+        let _ = out_rx.try_recv().unwrap();
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(p1), 1),
+            11
+        );
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(p3), 1),
+            33
+        );
+        // Replace p1's ID 11->41, attempt new middle prefix p2 (ID 22, blocked by limit 2),
+        // and replace p3's ID 33->43 in one batch.
+        let mut batch = test_routes_received(
+            source,
+            vec![make(p1, 41, &[]), make(p2, 22, &[]), make(p3, 43, &[])],
+        );
+        if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut batch {
+            withdrawn.push((Prefix::V4(p1), 11));
+            withdrawn.push((Prefix::V4(p3), 33));
+        }
+        manager.handle_update(batch);
+        drain_route_chunks(&mut manager);
+        let upd = out_rx.try_recv().unwrap();
+        assert_eq!(upd.announce.len(), 2, "p2 must be blocked by limit 2");
+        assert!(
+            manager.adj_ribs_out[&target]
+                .get(&Prefix::V4(p2), 1)
+                .is_none()
+        );
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(p1), 1),
+            41
+        );
+        assert_eq!(
+            manager.adj_ribs_out[&target].received_export_source(&Prefix::V4(p3), 1),
+            43,
+            "blocking middle prefix p2 must drop its source ID 22 so p3 commits 43"
+        );
+    }
+}
+
+fn assert_add_path_mirrors_agree(
+    manager: &mut RibManager,
+    source: PeerId,
+    target: PeerId,
+    prefix: Ipv4Prefix,
+    expected: &std::collections::BTreeMap<u32, u32>,
+) {
+    use std::collections::BTreeMap;
+
+    let live: BTreeMap<u32, u32> = manager.adj_ribs_out[&target]
+        .iter_prefix_with_received_source(&Prefix::V4(prefix))
+        .map(|(r, src)| (src, r.path_id))
+        .collect();
+    assert_eq!(&live, expected, "live Adj-RIB-Out keys");
+
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainBestPath {
+        prefix: Prefix::V4(prefix),
+        peer: Some(target),
+        reply,
+    });
+    let best = rx.try_recv().unwrap().expect("ExplainBestPath");
+    let best_keys: BTreeMap<u32, u32> = best
+        .candidates
+        .iter()
+        .filter(|c| c.advertised_path_id != 0)
+        .map(|c| (c.route.path_id, c.advertised_path_id))
+        .collect();
+    let mut expected_candidates = expected.clone();
+    if let Some(winner) = best.best.as_ref() {
+        expected_candidates.remove(&winner.path_id);
+    }
+    assert_eq!(
+        best_keys, expected_candidates,
+        "ExplainBestPath mirror disagrees"
+    );
+
+    for (&src_id, &out_key) in expected {
+        let (reply, mut rx) = oneshot::channel();
+        manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+            peer: target,
+            prefix: Prefix::V4(prefix),
+            rd: None,
+            labeled: false,
+            source: Some(crate::update::RouteSourceIdentity {
+                peer: source,
+                path_id: src_id,
+            }),
+            reply,
+        });
+        let adv = rx.try_recv().unwrap().expect("ExplainAdvertisedRoute");
+        assert_eq!(
+            adv.path_id, out_key,
+            "ExplainAdvertisedRoute mirror disagrees for source path_id {src_id}"
+        );
+    }
+}
+
+#[test]
+fn received_multipath_blackhole_stays_blackholed_and_agrees_with_both_explain_mirrors() {
+    use crate::manager::tests::lifecycle::test_routes_received;
+    use std::collections::BTreeMap;
+
+    let source_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let source = peer_v4(source_ip);
+    let target = peer_v4(Ipv4Addr::new(10, 0, 1, 3));
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let blackhole = rustbgpd_wire::COMMUNITY_BLACKHOLE;
+    let make =
+        |id, nh, lp, comms: &[u32]| make_key_stability_path(prefix, source_ip, id, nh, lp, comms);
+
+    let (mut manager, mut out_rx) =
+        setup_repro_manager(target, &[source], Some(Arc::new(ReproCommunityCeiling(2))));
+    // Initial: AddPathKeys plans blackholing rows first, so BLACKHOLE p9 gets
+    // key 1 and ordinary p7 gets key 2.
+    manager.handle_update(test_routes_received(
+        source,
+        vec![make(7, 7, 200, &[]), make(9, 9, 100, &[blackhole])],
+    ));
+    drain_route_chunks(&mut manager);
+    let _ = out_rx.try_recv().unwrap();
+    let both = BTreeMap::from([(9, 1), (7, 2)]);
+    assert_add_path_mirrors_agree(&mut manager, source, target, prefix, &both);
+
+    // Raise p9 above p7: BLACKHOLE p9 keeps key 1, never withdrawn.
+    manager.handle_update(test_routes_received(
+        source,
+        vec![make(9, 9, 300, &[blackhole])],
+    ));
+    drain_route_chunks(&mut manager);
+    let swap = out_rx.try_recv().unwrap();
+    assert_eq!(swap.unicast_withdrawals().count(), 0);
+    assert_eq!(swap.announce.len(), 1);
+    assert_eq!(swap.announce[0].path_id, 1);
+    assert_add_path_mirrors_agree(&mut manager, source, target, prefix, &both);
+
+    // Make p7 exact-export rejected: key 2 is withdrawn, BLACKHOLE p9 stays at key 1.
+    manager.handle_update(test_routes_received(
+        source,
+        vec![make(7, 7, 400, &[blackhole, 1, 2])],
+    ));
+    drain_route_chunks(&mut manager);
+    let rej = out_rx.try_recv().unwrap();
+    assert_eq!(
+        rej.unicast_withdrawals().copied().collect::<Vec<_>>(),
+        vec![(Prefix::V4(prefix), 2)]
+    );
+    assert!(rej.announce.is_empty());
+    let only_nine = BTreeMap::from([(9, 1)]);
+    assert_add_path_mirrors_agree(&mut manager, source, target, prefix, &only_nine);
+
+    // Withdraw rejected p7: BLACKHOLE p9 still stays at key 1 without withdrawal.
+    let mut wd = test_routes_received(source, vec![]);
+    if let RibUpdate::RoutesReceived { withdrawn, .. } = &mut wd {
+        withdrawn.push((Prefix::V4(prefix), 7));
+    }
+    manager.handle_update(wd);
+    drain_route_chunks(&mut manager);
+    assert!(matches!(
+        out_rx.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert_add_path_mirrors_agree(&mut manager, source, target, prefix, &only_nine);
 }
 
 // ── Outbound Route Filtering (ORF) — RFC 5291/5292 ──────────────────────
