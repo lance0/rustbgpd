@@ -101,7 +101,7 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   zero from startup for each configured cache and limit. The last accepted data
   is retained and the next connection asks for a full table. `rbgp doctor`
   flags a cache with refusals and names the offending limit.
-- `rbgp policy check --coverage` (text and `-j` JSON): terms with `else if` chains or nested `if` statements now report per-branch `evaluated` and `matched` counts named consistently with explain traces (`t.1`, `t.2`, …, `t`). JSON adds an optional `branches` array on chain terms and omits it for flat `if` and non-chain terms, keeping flat `if` output unchanged.
+- `rbgp policy check --coverage` (text and `-j` JSON): terms with `else if` chains or nested `if` statements now report per-branch `evaluated` and `matched` counts named consistently with explain traces (`t.1`, `t.2`, …, `t`). JSON adds an optional `branches` array on chain terms and omits it for flat `if` and non-chain terms, keeping flat `if` output unchanged. Branches inside `for` bodies are not reported.
 
 ### Changed
 
@@ -212,6 +212,10 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Route-server clients using per-client best can share more export-policy
   reload work. Clients that may need a different fallback route still get
   an individual update when the alternatives change.
+- A sequential configuration reload now applies all added and changed named
+  policies in one step. A peer that uses several of them gets one Route
+  Refresh, peers that use none are not queried, and only the final set of
+  policies has to be valid.
 
 ### Removed
 
@@ -1319,8 +1323,11 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A configuration transaction that changes a static neighbor's import
   policy now withdraws old routes still awaiting replay when a Graceful
   Restart reconnect takes over before commit. Routes announced by the
-  replacement keep their original deadlines.
-- Candidate-source protection keeps the eight most recent replaced config files
+  replacement keep their original deadlines, except in the overlapping-change
+  cases listed under [Import replay and graceful
+  restart](docs/reference/reload-matrix.md#import-replay-and-graceful-restart).
+- For callers below `operator_only`, candidate-source protection keeps the
+  eight most recent replaced config files
   open and refused as `.rpol` or dataset hardlinks across a replacement or
   SIGHUP; older ones and history from before a restart are not protected.
 - Failed TCP-AO key-mutation resets with an already-closed read half and a
@@ -1329,6 +1336,13 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   suppress the spurious `"writer task ended unexpectedly"` warning on deliberate
   writer aborts, and abort any in-flight `connect_task` when a `PeerSession`
   drops so an aborted session does not leave an old-inventory dial detached.
+- When an iBGP peer reconnects with a new BGP Identifier, reflected EVPN
+  routes without an `ORIGINATOR_ID` of their own are sent again to members of
+  a shared iBGP update group. Before, those members kept the old
+  `ORIGINATOR_ID`.
+- With optimal route reflection, a burst of BGP-LS updates no longer delays a
+  graceful-restart expiry that comes due during the burst, and a peer that
+  registers during the burst still gets its initial table and End-of-RIB.
 
 ### Documentation
 
@@ -1579,12 +1593,33 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `flowspec received`, and `flowspec advertised`. Stay on `--json-version 1`
   (or plain `-j`) to retain `components` until the next major version. See
   [FlowSpec read-back](docs/reference/api.md#flowspec-read-back).
-- Routes learned from eBGP no longer carry RFC 8097 Origin Validation State
+- Routes learned from eBGP peers that are not route-server clients no longer
+  carry RFC 8097 Origin Validation State
   Extended Communities into import policy or the RIB by default. Operators
   whose iBGP/route-reflector policy reads OV state relayed from an eBGP peer
   lose that state after upgrading; set `accept_origin_validation_state = true`
   on the neighbor or peer-group for an adjacent AS under common administration
   whose validation state is trusted.
+- **Import changes and dynamic neighbors:** a committed import policy change now
+  withdraws every route kept for a dynamic neighbor that is down, including
+  routes the new policy would permit. Changed contents of a dataset that the
+  policy uses count as a change. If rustbgpd cannot confirm the withdrawal after
+  a configuration transaction has persisted, restart the daemon before the next
+  change. See [Import replay and graceful
+  restart](docs/reference/reload-matrix.md#import-replay-and-graceful-restart).
+- **Config behind a symlink:** after you point the launch config symlink at
+  another file, send SIGHUP first. API changes that save the config, and
+  transaction applies, are refused until a reload accepts the new target.
+- **Policy directories behind a symlink:** pointing a configured policy root at
+  another directory no longer takes effect on an unchanged SIGHUP for callers
+  below `operator_only`. Change the configured path and reload, or restart the
+  daemon.
+- **Managed EVPN devices:** if the reply to a create request is lost, the new
+  link can stay without an ownership stamp. rustbgpd reports it as
+  `foreign-present` and neither adopts nor deletes it. Remove the link by hand.
+- **BMP collectors:** expect sessions without the type 20 total. It is sent only
+  when every negotiated family is IPv4 or IPv6 unicast without Add-Path receive.
+  Types 21 and 23 cover only the unicast families and do not replace it.
 
 ## [0.87.0] — 2026-12-11
 
