@@ -70,3 +70,16 @@ existing mode of operation. OpenBGPD 9.2 resets the session on an IPv4 unicast
 `MP_UNREACH_NLRI`. Scoped link-local (unnumbered) sessions keep the MP form for
 everything, because receivers there ignore IPv4 body NLRI. See
 [RFC notes](../reference/rfc-notes.md#rfc-8950--extended-next-hop).
+
+### 2026-12-18 — Match the transport family for IPv4 next-hop self
+
+RFC 8950 §5 recommends using the session's address family when advertising
+our own address. On IPv4 transport, the eBGP rewrite, next-hop self and
+injected self routes now use the local IPv4 socket address in `NEXT_HOP`.
+Negotiating Extended Next Hop and setting `local_ipv6_nexthop` no longer
+makes IPv4 forwarding depend on the peer resolving that IPv6 address.
+
+On IPv6 transport, including unnumbered sessions, the configured IPv6
+address still takes precedence over the socket's IPv6 address. Explicit
+policy addresses still win. Reflection and transparent route-server export
+preserve the received next hop and its encoding.

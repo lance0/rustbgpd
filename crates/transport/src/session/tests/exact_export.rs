@@ -447,9 +447,14 @@ async fn exact_export_probe_matches_real_writer_for_every_family_and_limit() {
 
             let rtc = make_rtc_rib_route(100);
 
+            // On IPv4 transport only an explicit IPv6 override selects MP
+            // for this eBGP export. Exercise the ordinary rewrite as well.
+            let explicit = extended_nexthop
+                .then(|| rustbgpd_policy::NextHopAction::Specific("2001:db8::7".parse().unwrap()));
             assert_eq!(
                 matches!(
-                    held.prepare_unicast_candidate(&v4, None).unwrap(),
+                    held.prepare_unicast_candidate(&v4, explicit.as_ref())
+                        .unwrap(),
                     super::export::PreparedUnicastCandidate::Mp { .. }
                 ),
                 extended_nexthop,
@@ -491,16 +496,19 @@ async fn exact_export_probe_matches_real_writer_for_every_family_and_limit() {
                 }};
             }
 
-            for route in [&v4, &v6] {
+            for (route, action) in [(&v4, None), (&v6, None)]
+                .into_iter()
+                .chain(explicit.map(|action| (&v4, Some(action))))
+            {
                 let probe = held
                     .probe_announcement(ExportCandidate::Unicast {
                         route,
-                        next_hop_override: None,
+                        next_hop_override: action.as_ref(),
                     })
                     .unwrap();
                 let mut update = empty_outbound_update();
                 update.announce = vec![route.clone()].into();
-                update.next_hop_override = vec![None].into();
+                update.next_hop_override = vec![action].into();
                 assert_frame(&mut session, &mut server, probe, update, held_generation).await;
             }
             announce!(ExportCandidate::FlowSpec(&fs_v4), flowspec_announce, fs_v4);

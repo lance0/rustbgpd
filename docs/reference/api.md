@@ -3855,7 +3855,7 @@ self.
 
 | Prefix | Next hop sent on each session |
 |---|---|
-| IPv4 | The session's local IPv4 address; with Extended Next Hop (RFC 8950) negotiated, the neighbor's `local_ipv6_nexthop` or the session's local IPv6 address in `MP_REACH_NLRI`. An IPv6-only session without Extended Next Hop has no local IPv4 address: the route is not sent to that peer (`exact_export_rejected:missing_ipv4_next_hop`), never with the router ID |
+| IPv4 | On IPv4 transport, the local IPv4 socket address, even with Extended Next Hop (RFC 8950). On IPv6 transport with Extended Next Hop, the neighbor's `local_ipv6_nexthop` or the local IPv6 socket address in `MP_REACH_NLRI`. On IPv6 transport without Extended Next Hop, the route is not sent to that peer (`exact_export_rejected:missing_ipv4_next_hop`); the router ID is never substituted |
 | IPv6 | The neighbor's `local_ipv6_nexthop`, else the session's local IPv6 address |
 
 An IPv6 route on a session with neither, for example IPv6 unicast over an

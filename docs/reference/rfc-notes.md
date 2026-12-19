@@ -1939,6 +1939,10 @@ or finite.
   OpenBGPD check rejects. A scoped link-local (unnumbered) session keeps the MP
   form for all IPv4 routes and withdrawals, because receivers there ignore
   IPv4 body NLRI.
+- When rustbgpd advertises its own address for IPv4 unicast (§5), it uses
+  the local IPv4 socket address on IPv4 transport. `local_ipv6_nexthop`
+  supplies that next hop only on IPv6 transport. An explicit export-policy
+  address still takes precedence.
 - IPv4-unicast reflection with an unchanged IPv6 next hop requires the
   recipient's Extended Next Hop receive capability (§5). Without it, export
   is suppressed rather than sending classic IPv4 NLRI without NEXT_HOP.
