@@ -11,6 +11,21 @@ resolved.
 
 ## Open issues
 
+- **Sustained churn can delay a waiting End-of-RIB on the shared row cursor.**
+  A receiver catching up through a family's shared change list gets its
+  End-of-RIB only once its cursor reaches the end of that list. Updating a
+  route the receiver has already been sent moves that key back to the end of
+  the list, so while already-sent routes keep changing at least as fast as
+  the receiver reads them, the marker waits. No route is lost. A Graceful
+  Restart helper waiting on that marker keeps stale routes until its own
+  stale-route timer expires. This affects unicast, labeled unicast, VPN,
+  EVPN and FlowSpec, and only markers that had to wait (for example after a
+  selection release or another hold while the family is owed), not an
+  ordinary initial table. The wait ends once route changes slow down below
+  the receiver's drain rate, the receiver sends a ROUTE-REFRESH for the
+  family, or the session restarts. See
+  [Receiver falls behind](rib-lifecycle.md#receiver-falls-behind).
+
 - **Some slow-peer isolation moves hold the RIB for a whole table.** With
   `slow_peer_isolation = true` and at least 10,000 routes in the Loc-RIB,
   a caught-up eBGP unicast peer in a single-best group with no locally
