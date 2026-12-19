@@ -26,9 +26,9 @@ macro_rules! count {
 pub const MAX_BACKUP_DIRECTORY_ENTRIES: usize = 4096;
 #[cfg(unix)]
 const MAX_PATH_COMPONENTS: usize = 4096;
-/// Keep a bounded history of superseded published config inodes protected.
+/// Keep the newest eight superseded published config files protected.
 #[cfg(unix)]
-const MAX_SUPERSEDED_PUBLISHED_IDENTITIES: usize = 8;
+const MAX_SUPERSEDED_PUBLISHED_FILES: usize = 8;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -54,7 +54,7 @@ pub struct SourceFileTarget {
     #[cfg(unix)]
     accepted_file: Arc<Mutex<Option<Arc<File>>>>,
     #[cfg(unix)]
-    superseded: Arc<Mutex<VecDeque<FileIdentity>>>,
+    superseded: Arc<Mutex<VecDeque<Arc<File>>>>,
     #[cfg(unix)]
     identity: FileIdentity,
 }
@@ -163,26 +163,64 @@ impl SourceFileTarget {
     pub fn record_published_file(&self, file: File) {
         #[cfg(unix)]
         {
-            let new_identity = file
-                .metadata()
-                .ok()
-                .map(|metadata| FileIdentity::of(&metadata));
             let mut accepted = self
                 .accepted_file
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if let Some(previous) = accepted.as_ref()
-                && let Ok(metadata) = previous.metadata()
+                && !same_open_file(previous, &file)
             {
-                let identity = FileIdentity::of(&metadata);
-                if Some(identity) != new_identity {
-                    remember_superseded(&self.superseded, identity);
-                }
+                let mut superseded = self
+                    .superseded
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                remember_superseded(&mut superseded, Arc::clone(previous));
             }
             *accepted = Some(Arc::new(file));
         }
         #[cfg(not(unix))]
         let _ = file;
+    }
+
+    /// Carry the prior generation's protected history into this accepted
+    /// target, adding its accepted file when the reload opened a different one.
+    pub fn inherit_superseded_from(&self, prior: &Self) {
+        #[cfg(unix)]
+        {
+            let prior_history: Vec<_> = prior
+                .superseded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect();
+            let prior_accepted = prior
+                .accepted_file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let current = self
+                .accepted_file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let mut superseded = self
+                .superseded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for file in prior_history {
+                remember_superseded(&mut superseded, file);
+            }
+            if let Some(file) = prior_accepted
+                && !current
+                    .as_ref()
+                    .is_some_and(|current| same_open_file(current, &file))
+            {
+                remember_superseded(&mut superseded, file);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = prior;
     }
 
     /// The accepted physical config target.
@@ -278,7 +316,7 @@ struct BackupSnapshot {
     #[cfg(unix)]
     identities: HashSet<FileIdentity>,
     #[cfg(unix)]
-    superseded_identities: Vec<FileIdentity>,
+    superseded_files: Vec<Arc<File>>,
 }
 impl BackupSnapshot {
     fn check(&self) -> io::Result<()> {
@@ -431,12 +469,12 @@ impl SourceFileProtection {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
             identities,
-            superseded_identities: target
+            superseded_files: target
                 .superseded
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .iter()
-                .copied()
+                .cloned()
                 .collect(),
         };
         snapshot.check()?;
@@ -491,11 +529,14 @@ impl SourceFileProtection {
         #[cfg(unix)]
         {
             if let Some(backups) = &self.backups {
-                let identity = FileIdentity::of(metadata);
-                if backups.identities.contains(&identity)
-                    || backups.superseded_identities.contains(&identity)
-                {
+                if backups.identities.contains(&FileIdentity::of(metadata)) {
                     return Err(denied());
+                }
+                for file in &backups.superseded_files {
+                    count!(fixed_stats);
+                    if same_file(metadata, &file.metadata()?) {
+                        return Err(denied());
+                    }
                 }
                 if let Some(file) = &backups.accepted_file {
                     count!(fixed_stats);
@@ -562,17 +603,25 @@ fn errno(error: nix::errno::Errno) -> io::Error {
 }
 
 #[cfg(unix)]
-fn remember_superseded(superseded: &Mutex<VecDeque<FileIdentity>>, identity: FileIdentity) {
-    let mut identities = superseded
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if identities.contains(&identity) {
+fn same_open_file(left: &File, right: &File) -> bool {
+    left.metadata()
+        .ok()
+        .zip(right.metadata().ok())
+        .is_some_and(|(left, right)| same_file(&left, &right))
+}
+
+#[cfg(unix)]
+fn remember_superseded(history: &mut VecDeque<Arc<File>>, file: Arc<File>) {
+    if history
+        .iter()
+        .any(|existing| same_open_file(existing, &file))
+    {
         return;
     }
-    if identities.len() == MAX_SUPERSEDED_PUBLISHED_IDENTITIES {
-        identities.pop_front();
+    if history.len() == MAX_SUPERSEDED_PUBLISHED_FILES {
+        history.pop_front();
     }
-    identities.push_back(identity);
+    history.push_back(file);
 }
 
 fn same_file(left: &Metadata, right: &Metadata) -> bool {
@@ -815,20 +864,47 @@ mod tests {
     }
 
     #[test]
-    fn published_identity_history_is_bounded() {
+    fn published_history_keeps_the_newest_eight_files_open() {
         let (dir, target, config) = fixture();
-        let initial = FileIdentity::of(&std::fs::metadata(&config).unwrap());
-        for index in 0..MAX_SUPERSEDED_PUBLISHED_IDENTITIES + 2 {
+        let initial = std::fs::metadata(&config).unwrap();
+        let mut paths = Vec::new();
+        for index in 0..MAX_SUPERSEDED_PUBLISHED_FILES + 2 {
             let path = dir.path().join(format!("published-{index}"));
             std::fs::write(&path, "published").unwrap();
             target.record_published_file(File::open(&path).unwrap());
+            paths.push(path);
         }
-        let identities = target
+        let held: Vec<_> = target
             .superseded
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        assert_eq!(identities.len(), MAX_SUPERSEDED_PUBLISHED_IDENTITIES);
-        assert!(!identities.contains(&initial));
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|file| file.metadata().unwrap())
+            .collect();
+        assert_eq!(held.len(), MAX_SUPERSEDED_PUBLISHED_FILES);
+        assert!(!held.iter().any(|metadata| same_file(metadata, &initial)));
+        let evicted = std::fs::metadata(&paths[0]).unwrap();
+        assert!(!held.iter().any(|metadata| same_file(metadata, &evicted)));
+        for path in &paths[1..=MAX_SUPERSEDED_PUBLISHED_FILES] {
+            let metadata = std::fs::metadata(path).unwrap();
+            assert!(
+                held.iter().any(|held| same_file(held, &metadata)),
+                "{} must stay held",
+                path.display()
+            );
+        }
+        let unlinked = paths[1].clone();
+        let removed = std::fs::metadata(&unlinked).unwrap();
+        std::fs::remove_file(&unlinked).unwrap();
+        assert!(
+            target
+                .superseded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|file| same_file(&file.metadata().unwrap(), &removed)),
+            "the history must hold the open file after its path disappears"
+        );
     }
 
     #[test]

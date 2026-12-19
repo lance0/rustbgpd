@@ -2044,6 +2044,79 @@ log_format = "json"
         }
     }
 
+    #[test]
+    fn sighup_carries_superseded_files_and_rejected_reload_keeps_protection() {
+        use rustbgpd_policy::datasets::{
+            SourceFileProtection, read_regular_file_bounded_protected,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let path = base.join("config.toml");
+        let raw = crate::test_support::tier_authorized_uds_test_config(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n[global.telemetry]\nprometheus_addr = \"0.0.0.0:9179\"\nlog_format = \"json\"\n",
+        );
+        std::fs::write(&path, raw).unwrap();
+        let prior = Arc::new(AcceptedConfigSnapshot::load(&path, None).unwrap());
+        let protection = |snapshot: &Arc<AcceptedConfigSnapshot>| {
+            SourceFileProtection::new(vec![path.clone()], Some(path.clone()))
+                .snapshot(snapshot.config_ref().source_file_target.as_ref())
+        };
+        let old_alias = base.join("old-a.rpol");
+        std::fs::hard_link(&path, &old_alias).unwrap();
+        assert!(
+            read_regular_file_bounded_protected(
+                &old_alias,
+                1024 * 1024,
+                &protection(&prior).unwrap()
+            )
+            .is_err()
+        );
+
+        let mut changed = prior.config();
+        changed.global.asn = 65002;
+        let candidate = prior.derive_config(changed).unwrap();
+        let published_b = Arc::clone(&candidate);
+        let (_tx, rx) = mpsc::channel(1);
+        let mut persister =
+            ConfigPersister::new_accepted(rx, path.clone(), Arc::clone(&prior), None);
+        assert_eq!(
+            persister.replace_ack(candidate),
+            ConfigPersistCommitOutcome::PublishedDurable
+        );
+        let published_b_alias = base.join("old-b.rpol");
+        std::fs::hard_link(&path, &published_b_alias).unwrap();
+
+        let mut changed_c = prior.config();
+        changed_c.global.asn = 65003;
+        let candidate_c = prior.derive_config(changed_c).unwrap();
+        let staged = base.join("config-next.toml");
+        std::fs::write(&staged, candidate_c.normalized_toml().as_bytes()).unwrap();
+        std::fs::rename(&staged, &path).unwrap();
+        let live_bindings = published_b.config_ref().policy.dataset_bindings.clone();
+        let next = Arc::new(
+            AcceptedConfigSnapshot::load_for_reload(&path, &published_b, &live_bindings).unwrap(),
+        );
+        let next_protection = protection(&next).unwrap();
+        for alias in [&old_alias, &published_b_alias] {
+            assert!(
+                read_regular_file_bounded_protected(alias, 1024 * 1024, &next_protection).is_err(),
+                "{} must stay refused after SIGHUP",
+                alias.display()
+            );
+        }
+
+        std::fs::write(&path, b"not valid toml = [").unwrap();
+        assert!(AcceptedConfigSnapshot::load_for_reload(&path, &next, &live_bindings).is_err());
+        let after_rejection = protection(&next).unwrap();
+        for alias in [&old_alias, &published_b_alias] {
+            assert!(
+                read_regular_file_bounded_protected(alias, 1024 * 1024, &after_rejection).is_err(),
+                "{} must stay refused after a rejected reload",
+                alias.display()
+            );
+        }
+    }
+
     /// Retargeting the launch config symlink to a byte-identical file the
     /// daemon never accepted must refuse persistence across both `replace_ack`
     /// and `stage`/`commit_staged` until SIGHUP adopts the new target.

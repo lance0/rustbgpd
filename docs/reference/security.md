@@ -522,9 +522,11 @@ retain their exemption. The accepted target remains authoritative if
 the launch symlink is retargeted or removed. A missing or replaced physical
 accepted target refuses confined source reads until a reload (SIGHUP) or another
 accepted generation re-accepts the file; a candidate that names no `.rpol` or
-dataset file reads no source and is not refused. Up to eight superseded
-published config inodes remain protected for the daemon's lifetime, so a
-hardlink to a replaced config stays refused after a publish.
+dataset file reads no source and is not refused. The eight most recent replaced
+config files stay open and protected for the daemon's lifetime, including
+across an accepted SIGHUP replacement; older replaced files are dropped from
+that bounded history, and a restart starts over. A hardlink to one of the
+protected replaced files stays refused after a publish.
 A confined candidate load that reads a source inventories the accepted target
 directory once, with a limit of 4096 total entries (including dot entries) and
 one overflow probe. The inventory needs read permission on that directory only;
