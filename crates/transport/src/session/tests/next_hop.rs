@@ -4519,8 +4519,14 @@ async fn vpnv6_add_path_set_next_hop_keeps_link_local_on_the_wire() {
 async fn action_only_profile_equivalence_matches_final_wire_bytes() {
     use rustbgpd_policy::NextHopAction;
     use rustbgpd_rib::ExactExportSnapshot;
+    let explicit_v6: IpAddr = "2001:db8::99".parse().unwrap();
     for (remote_asn, rs_client) in [(65001, false), (65002, true), (65002, false)] {
-        for (afi, enhe) in [(Afi::Ipv4, false), (Afi::Ipv4, true), (Afi::Ipv6, false)] {
+        for (afi, enhe, original) in [
+            (Afi::Ipv4, false, None),
+            (Afi::Ipv4, true, None),
+            (Afi::Ipv4, true, Some(NextHopAction::Specific(explicit_v6))),
+            (Afi::Ipv6, false, None),
+        ] {
             for already_self in [false, true] {
                 let (mut session, _rib_rx) = make_test_session_with_rib(65001, remote_asn);
                 session.config.route_server_client = rs_client;
@@ -4552,7 +4558,7 @@ async fn action_only_profile_equivalence_matches_final_wire_bytes() {
                 }
                 let equal = profile.unicast_next_hop_actions_equal(
                     &route,
-                    None,
+                    original.as_ref(),
                     Some(&NextHopAction::Self_),
                 );
                 assert_eq!(
@@ -4560,16 +4566,18 @@ async fn action_only_profile_equivalence_matches_final_wire_bytes() {
                     profile.unicast_next_hop_actions_equal(
                         &route,
                         Some(&NextHopAction::Self_),
-                        None
+                        original.as_ref()
                     )
                 );
                 // Both directions traverse the real transport writer. The final
                 // EoR must follow all three route events, never split their order.
                 let mut wire = Vec::new();
-                for (index, action) in [None, Some(NextHopAction::Self_), None]
-                    .into_iter()
-                    .enumerate()
-                {
+                let actions = [
+                    original.clone(),
+                    Some(NextHopAction::Self_),
+                    original.clone(),
+                ];
+                for (index, action) in actions.into_iter().enumerate() {
                     session.send_route_update(OutboundRouteUpdate {
                         exact_export_snapshot: Some(profile.clone()),
                         announce: vec![route.clone()].into(),
@@ -4597,6 +4605,30 @@ async fn action_only_profile_equivalence_matches_final_wire_bytes() {
                             .iter()
                             .any(|attr| matches!(attr, PathAttribute::MpUnreachNlri(_)))
                     );
+                    if original.is_some() {
+                        let mp = parsed.attributes.iter().find_map(|attr| match attr {
+                            PathAttribute::MpReachNlri(mp) => Some(mp),
+                            _ => None,
+                        });
+                        if index == 1 {
+                            assert!(mp.is_none());
+                            assert_eq!(parsed.announced.len(), 1);
+                            assert!(
+                                parsed.attributes.contains(&PathAttribute::NextHop(
+                                    profile.local_ipv4().unwrap()
+                                ))
+                            );
+                        } else {
+                            assert_eq!(
+                                parsed.announced,
+                                Vec::<rustbgpd_wire::Ipv4NlriEntry>::new()
+                            );
+                            let mp = mp.expect("explicit IPv6 next hop requires MP_REACH");
+                            assert_eq!((mp.afi, mp.safi), (Afi::Ipv4, Safi::Unicast));
+                            assert_eq!(mp.next_hop, explicit_v6);
+                            assert_eq!(mp.announced.len(), 1);
+                        }
+                    }
                     wire.push(raw);
                 }
                 assert_eq!(
@@ -4606,7 +4638,7 @@ async fn action_only_profile_equivalence_matches_final_wire_bytes() {
                 );
                 assert_eq!(
                     wire[0], wire[2],
-                    "returning to None restores exact original bytes"
+                    "restoring the original action restores exact original bytes"
                 );
                 if !enhe && afi == Afi::Ipv4 && (remote_asn == 65001 || rs_client) {
                     assert_eq!(

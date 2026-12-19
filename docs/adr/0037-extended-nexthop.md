@@ -82,4 +82,4 @@ makes IPv4 forwarding depend on the peer resolving that IPv6 address.
 On IPv6 transport, including unnumbered sessions, the configured IPv6
 address still takes precedence over the socket's IPv6 address. Explicit
 policy addresses still win. Reflection and transparent route-server export
-preserve the received next hop and its encoding.
+keep their existing next-hop selection and encoding rules.
