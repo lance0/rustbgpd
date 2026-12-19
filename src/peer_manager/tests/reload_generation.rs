@@ -3231,7 +3231,7 @@ async fn sighup_outer_failure_never_publishes_and_lost_publication_fences() {
                 events.try_recv(),
                 Err(broadcast::error::TryRecvError::Empty)
             ));
-            ack.send(()).unwrap();
+            ack.send(Ok(())).unwrap();
             let adopted = bridge_rx.recv().await.unwrap().into_adoption_reply();
             assert!(
                 pm_rx.try_recv().is_err(),

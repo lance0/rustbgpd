@@ -2278,6 +2278,53 @@ import_policy_chain = ["f"]
     ))
 }
 
+/// Exercise the actual planner, stage, apply and persistence boundary with a
+/// peer manager whose dynamic session has already gone idle.
+pub(crate) async fn apply_live_policy_test_transaction(
+    peers: mpsc::Sender<PeerManagerCommand>,
+    internal: mpsc::Sender<InternalCommand>,
+    candidate_toml: String,
+    persist: bool,
+) {
+    let plan = plan_candidate(&peers, candidate_toml.clone(), String::new(), true)
+        .await
+        .unwrap();
+    assert_eq!(plan.status, RuntimeConfigTransactionStatus::Committable);
+    let (config_tx, mut config_rx) = mpsc::channel(1);
+    let apply = apply_config_transaction_with_internal(
+        deps(None, peers, Some(config_tx), Vec::new()),
+        proto::ApplyConfigTransactionRequest {
+            expected_runtime_snapshot_token: plan.runtime_snapshot_token,
+            candidate_toml,
+            ..Default::default()
+        },
+        internal,
+    );
+    let save = async {
+        let Some(ConfigEvent::ConfigTransactionCommitted { ack: Some(ack), .. }) =
+            config_rx.recv().await
+        else {
+            panic!("expected a persistence request");
+        };
+        if persist {
+            ack.accept().await;
+        } else {
+            ack.fail_write("test refused persistence");
+        }
+    };
+    let (result, ()) = tokio::join!(apply, save);
+    if persist {
+        let response = result.unwrap();
+        assert!(response.human_text.contains("live policy-impact"));
+    } else {
+        let error = result.unwrap_err();
+        assert!(
+            matches!(&error, ConfigTransactionApplyError::FailedPrecondition(msg) if msg == "test refused persistence"),
+            "{error:?}"
+        );
+    }
+}
+
 fn dynamic_live_policy_toml(action: &str) -> String {
     tier_transaction_test_config(&format!(
         r#"
