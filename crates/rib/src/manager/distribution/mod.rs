@@ -1540,7 +1540,7 @@ enum CleanPolicyTransitionPhase {
         slot_limit: Option<usize>,
         cursor: usize,
         live_seen: usize,
-        rs_asns: Vec<u32>,
+        rs_asns: Option<Vec<u32>>,
         inventory: Box<super::update_groups::CleanPolicyTransitionInventoryBuilder>,
     },
     /// Take every rule's verdicts per cohort RS ASN, then rewrite the tagged
@@ -1610,7 +1610,9 @@ impl CleanPolicyTransitionPhase {
             Self::BuildInventory {
                 rs_asns, inventory, ..
             } => {
-                super::retire_vec(rs_asns, &mut || checkpoint(false));
+                if let Some(rs_asns) = rs_asns {
+                    super::retire_vec(rs_asns, &mut || checkpoint(false));
+                }
                 inventory.retire_with(checkpoint);
             }
             Self::BuildRuleVariants {
@@ -2104,9 +2106,7 @@ impl PendingCleanPolicyTransition {
         match self.phase.as_ref() {
             Some(
                 CleanPolicyTransitionPhase::StageDestination { prefixes: None, .. }
-                | CleanPolicyTransitionPhase::BuildInventory {
-                    slot_limit: None, ..
-                },
+                | CleanPolicyTransitionPhase::BuildInventory { rs_asns: None, .. },
             ) => CleanPolicyTransitionPollKind::PrefixSnapshot,
             Some(CleanPolicyTransitionPhase::Validate { .. }) => {
                 CleanPolicyTransitionPollKind::Finalize
@@ -2163,7 +2163,7 @@ impl PendingCleanPolicyTransition {
             drop(phase);
         }
         manager.replacement_checkpoint_at("retirement", true);
-        manager.retire_prestaged_transition_inventory();
+        manager.discard_transition_inventory(&mut self.created_destination);
         let result = if let Some(destination) = self.created_destination.take()
             && !manager.discard_uncommitted_policy_transition_group(destination)
         {
@@ -3693,7 +3693,7 @@ impl RibManager {
                                 slot_limit: None,
                                 cursor: 0,
                                 live_seen: 0,
-                                rs_asns: Vec::new(),
+                                rs_asns: None,
                                 inventory: Box::default(),
                             });
                         }
@@ -3744,7 +3744,7 @@ impl RibManager {
                     slot_limit: None,
                     cursor: 0,
                     live_seen: 0,
-                    rs_asns: Vec::new(),
+                    rs_asns: None,
                     inventory: Box::default(),
                 });
                 CleanPolicyTransitionAdvance::Continue(pending)
@@ -3758,31 +3758,42 @@ impl RibManager {
                 mut rs_asns,
                 mut inventory,
             } => {
-                if slot_limit.is_none() {
-                    // Compute the cohort's RS ASNs once on entry instead of
-                    // rescanning and sorting every mover on each slot page.
-                    rs_asns.clear();
-                    rs_asns.extend(
-                        pending
-                            .replacements
-                            .iter()
-                            .inspect(|_| checkpoint())
-                            .filter_map(|replacement| {
-                                manager.peer_rs_control.get(&replacement.peer).copied()
-                            }),
-                    );
-                    rs_asns.sort_unstable();
-                    rs_asns.dedup();
+                // Membership is frozen. Both dirty repair and a cold slot
+                // walk can span polls, even when the cohort has no RS ASN.
+                let servers = rs_asns.get_or_insert_with(|| {
+                    let mut servers = pending
+                        .replacements
+                        .iter()
+                        .inspect(|_| checkpoint())
+                        .filter_map(|replacement| {
+                            manager.peer_rs_control.get(&replacement.peer).copied()
+                        })
+                        .collect::<Vec<_>>();
+                    servers.sort_unstable();
+                    servers.dedup();
                     #[cfg(test)]
                     super::slice_timing::record_work(
                         "inventory_rs_asn_scans",
                         pending.replacements.len(),
                     );
-                    // A prestaged inventory re-checked against the churned
-                    // keys equals this fenced walk. Seal the reconciled
-                    // vectors once, then validate their aligned proof.
-                    match manager.take_prestaged_transition_inventory(source, destination, &rs_asns)
-                    {
+                    servers
+                });
+                if slot_limit.is_none() {
+                    let Some(outcome) =
+                        manager.poll_prestaged_transition_inventory(source, destination, servers)
+                    else {
+                        pending.phase = Some(CleanPolicyTransitionPhase::BuildInventory {
+                            source,
+                            destination,
+                            slot_limit,
+                            cursor,
+                            live_seen,
+                            rs_asns,
+                            inventory,
+                        });
+                        return CleanPolicyTransitionAdvance::Continue(pending);
+                    };
+                    match outcome {
                         super::update_groups::PrestagedInventoryOutcome::Ready(
                             prestaged,
                             probe,
@@ -3805,11 +3816,10 @@ impl RibManager {
                                 destination,
                                 inventory,
                                 probe_cache,
-                                &rs_asns,
+                                servers,
                                 pending.replacements.len(),
                                 &mut || checkpoint(),
                             ));
-                            super::retire_vec(&mut rs_asns, &mut || checkpoint());
                             return CleanPolicyTransitionAdvance::Continue(pending);
                         }
                         super::update_groups::PrestagedInventoryOutcome::Degraded(cause) => {
@@ -3887,7 +3897,7 @@ impl RibManager {
                         destination,
                         cursor..end,
                         limit,
-                        &rs_asns,
+                        servers,
                         &mut inventory,
                     ) {
                         Ok(seen) => {
@@ -3943,7 +3953,7 @@ impl RibManager {
                         );
                     }
                     manager.replacement_checkpoint(true);
-                    if !rs_asns.is_empty() {
+                    if !servers.is_empty() {
                         manager
                             .group_ribs
                             .get_mut(&destination)
@@ -3964,11 +3974,10 @@ impl RibManager {
                         destination,
                         inventory,
                         SharedUnicastProbeCache::default(),
-                        &rs_asns,
+                        servers,
                         pending.replacements.len(),
                         &mut || checkpoint(),
                     ));
-                    super::retire_vec(&mut rs_asns, &mut || checkpoint());
                 }
                 CleanPolicyTransitionAdvance::Continue(pending)
             }

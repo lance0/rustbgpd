@@ -1006,6 +1006,12 @@ changed sessions to the RIB, which moves them by one of three paths.
   inventory can be used (`begin_clean_policy_transition_inventory` in
   [`policy_transition.rs`](../../crates/rib/src/manager/update_groups/policy_transition.rs)).
   A new destination group reads the Loc-RIB in pages, one per poll.
+  When routes change after preparation, the RIB repairs the saved inventory
+  before admitting more route input. Each poll spends at most 1,024 units
+  on log buckets, removals, row moves and additions combined. A large net
+  increase beyond the reserved space adds about one fenced poll per
+  1,024 saved rows to move them into larger buffers.
+  Readers still see the old policy until commit.
   The last commit poll settles pending End-of-RIB markers and helper-stale
   withdrawals for the movers. The RIB
   answers readiness at every poll and a bounded number of reads between

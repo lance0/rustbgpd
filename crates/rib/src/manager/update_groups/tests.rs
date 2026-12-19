@@ -720,7 +720,7 @@ fn inventory_log_grows_one_shard_per_insert() {
 }
 
 #[test]
-fn prestaged_dirty_union_reserves_before_filling() {
+fn overlapping_prestage_logs_finish_without_leaving_a_writer_attached() {
     let mut manager = staging_manager();
     for gid in [1, 2] {
         manager.group_ribs.insert(gid, empty_group());
