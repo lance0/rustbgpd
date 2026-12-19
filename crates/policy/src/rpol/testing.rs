@@ -330,6 +330,25 @@ pub(super) fn run_tests(
     run_tests_recording(tests, lowerer, store, None)
 }
 
+fn record_chain_coverage(
+    accum: &mut super::coverage::CoverageAccum,
+    chain: &CompiledChain,
+    members: &[(Arc<CompiledChain>, Vec<Option<super::Span>>)],
+    ctx: &RouteContext<'_>,
+) {
+    let mut evaluated = chain.zero_term_hits();
+    let mut matched = chain.zero_term_hits();
+    let _ = chain.evaluate_recording_coverage(ctx, &mut evaluated, &mut matched);
+    for (index, (member, row_branches)) in members.iter().enumerate() {
+        accum.record_walk(
+            &member.policies[0],
+            &evaluated[index],
+            &matched[index],
+            row_branches,
+        );
+    }
+}
+
 /// [`run_tests`] optionally feeding a coverage accumulator (LAN-323):
 /// with `Some`, every `expect` walk is re-run through the
 /// coverage-recording evaluator (identical decision semantics) and its
@@ -365,13 +384,14 @@ pub(super) fn run_tests_recording(
         }
         for expect in &test.expects {
             let call = render_expect(expect);
-            let (mut chain, members) = match assemble_chain(expect, lowerer, store, &bindings) {
-                Ok(assembled) => assembled,
-                Err(problem) => {
-                    problems.push(problem);
-                    continue;
-                }
-            };
+            let (mut chain, members) =
+                match assemble_chain_with_branches(expect, lowerer, store, &bindings) {
+                    Ok(assembled) => assembled,
+                    Err(problem) => {
+                        problems.push(problem);
+                        continue;
+                    }
+                };
             // The fixture's `peer { local-as N }` plays the config
             // resolver's role for `prepend as self` (LAN-296).
             chain.local_asn = fixture.local_asn;
@@ -382,12 +402,7 @@ pub(super) fn run_tests_recording(
             // the member's own source policy (the spliced copy carries
             // the call name instead).
             if let Some(accum) = coverage.as_deref_mut() {
-                let mut evaluated = chain.zero_term_hits();
-                let mut matched = chain.zero_term_hits();
-                let _ = chain.evaluate_recording_coverage(&ctx, &mut evaluated, &mut matched);
-                for (index, member) in members.iter().enumerate() {
-                    accum.record_walk(&member.policies[0], &evaluated[index], &matched[index]);
-                }
+                record_chain_coverage(accum, &chain, &members, &ctx);
             }
             let (result, evaluation) = chain.evaluate_with_attribution(&ctx);
             // ADR-0103 Decision 4: an erroring evaluation is not a
@@ -462,12 +477,33 @@ pub(super) fn run_tests_recording(
 /// chain compiler, so tests run the same splice and cross-policy merge
 /// the daemon runs. Also returns each member's own compiled policy, for
 /// coverage attribution (the spliced copy carries the call name).
+#[cfg(test)]
 pub(super) fn assemble_chain(
     expect: &ExpectDef,
     lowerer: &mut Lowerer<'_>,
     store: &mut SetStore,
     bindings: &DatasetBindings,
 ) -> Result<(CompiledChain, Vec<Arc<CompiledChain>>), String> {
+    let (chain, members) = assemble_chain_with_branches(expect, lowerer, store, bindings)?;
+    Ok((chain, members.into_iter().map(|(m, _)| m).collect()))
+}
+
+#[allow(
+    clippy::type_complexity,
+    reason = "internal tuple pairing the assembled chain with per-member branch spans"
+)]
+fn assemble_chain_with_branches(
+    expect: &ExpectDef,
+    lowerer: &mut Lowerer<'_>,
+    store: &mut SetStore,
+    bindings: &DatasetBindings,
+) -> Result<
+    (
+        CompiledChain,
+        Vec<(Arc<CompiledChain>, Vec<Option<super::Span>>)>,
+    ),
+    String,
+> {
     let mut named = Vec::with_capacity(expect.calls.len());
     let mut members = Vec::with_capacity(expect.calls.len());
     // The daemon's chain-size cap (ADR-0103 Decision 3), charged per member
@@ -476,12 +512,13 @@ pub(super) fn assemble_chain(
     let mut budget = crate::compile::ChainNodeBudget::default();
     for member in &expect.calls {
         let args: Vec<CallArg> = member.args.iter().map(|arg| arg.node.clone()).collect();
-        let compiled = Arc::new(lowerer.instantiate_member(
+        let (compiled, row_branches) = lowerer.instantiate_member_with_branches(
             &member.policy.node,
             &policy_args(&args),
             store,
             bindings,
-        ));
+        );
+        let compiled = Arc::new(compiled);
         let missing = lowerer.take_missing_datasets();
         if !missing.is_empty() {
             return Err(format!(
@@ -497,7 +534,7 @@ pub(super) fn assemble_chain(
             .add_named(&member, store)
             .map_err(|reason| format!("chain member {call}: {reason}"))?;
         named.push(member);
-        members.push(compiled);
+        members.push((compiled, row_branches));
     }
     let chain = crate::compile::compile_chain(&PolicyChain::from_named(named), store);
     Ok((chain, members))

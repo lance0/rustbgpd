@@ -354,6 +354,15 @@ pub struct RtrClientConfig {
     pub max_expire_interval: Option<u64>,
 }
 
+/// Which configured RPKI record limit refused an RTR transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecordLimitKind {
+    /// The cache's `max_records_per_cache` cap.
+    PerCache,
+    /// The shared `max_records_total` budget.
+    Total,
+}
+
 /// Per-cache-server RTR client.
 ///
 /// Runs as a single tokio task: connects, exchanges RTR PDUs, sends VRP
@@ -402,6 +411,9 @@ pub struct RtrClient {
     /// Told each time the client restarts after a panic; see
     /// [`Self::with_restart_observer`].
     restart_observer: Option<Box<dyn Fn() + Send + Sync>>,
+    /// Told when a record limit refuses a transfer; see
+    /// [`Self::with_record_limit_observer`].
+    record_limit_observer: Option<Box<dyn Fn(RecordLimitKind) + Send + Sync>>,
     /// The manager's resync request count this client has answered; see
     /// [`Self::take_resync_request`].
     resync_seen: u64,
@@ -538,6 +550,7 @@ impl RtrClient {
             held_records: 0,
             expire_observer: None,
             restart_observer: None,
+            record_limit_observer: None,
             resync_seen: 0,
             dialer: None,
         }
@@ -592,6 +605,7 @@ impl RtrClient {
             .saturating_add(records)
             > self.max_records
         {
+            self.observe_record_limit(RecordLimitKind::PerCache);
             return Err(RtrError::RecordLimit(if is_reset {
                 "full table exceeds the per-cache record limit"
             } else {
@@ -599,6 +613,7 @@ impl RtrClient {
             }));
         }
         if !self.record_budget.reserve(records) {
+            self.observe_record_limit(RecordLimitKind::Total);
             return Err(RtrError::RecordLimit("total RPKI record limit reached"));
         }
         reservation.records += records;
@@ -610,6 +625,7 @@ impl RtrClient {
     /// it is applied.
     fn charge_withdrawal(&self, reservation: &mut Reservation) -> Result<(), RtrError> {
         if !self.record_budget.reserve(1) {
+            self.observe_record_limit(RecordLimitKind::Total);
             return Err(RtrError::RecordLimit("total RPKI record limit reached"));
         }
         reservation.records += 1;
@@ -645,9 +661,29 @@ impl RtrClient {
         self
     }
 
+    /// Call `observer` each time a transfer exceeds `max_records_per_cache`
+    /// ([`RecordLimitKind::PerCache`]) or the shared total record budget
+    /// ([`RecordLimitKind::Total`]). The cache's last accepted data is retained
+    /// and the next connection asks for a full table with a Reset Query. This
+    /// is the hook behind `bgp_rpki_rtr_record_limit_refusals_total`.
+    #[must_use]
+    pub fn with_record_limit_observer(
+        mut self,
+        observer: impl Fn(RecordLimitKind) + Send + Sync + 'static,
+    ) -> Self {
+        self.record_limit_observer = Some(Box::new(observer));
+        self
+    }
+
     fn observe_expire(&self) {
         if let Some(observer) = &self.expire_observer {
             observer(self.expire_interval.as_secs());
+        }
+    }
+
+    fn observe_record_limit(&self, kind: RecordLimitKind) {
+        if let Some(observer) = &self.record_limit_observer {
+            observer(kind);
         }
     }
 
@@ -4685,6 +4721,22 @@ mod tests {
         );
     }
 
+    #[test]
+    fn record_limit_observer_reports_per_cache_and_total() {
+        use std::sync::Mutex;
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&seen);
+        let client = zero_retry_client("127.0.0.1:1".parse().unwrap(), updates(1).0)
+            .with_record_limit_observer(move |kind| sink.lock().unwrap().push(kind));
+        client.observe_record_limit(RecordLimitKind::PerCache);
+        client.observe_record_limit(RecordLimitKind::Total);
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [RecordLimitKind::PerCache, RecordLimitKind::Total]
+        );
+    }
+
     /// A configured per-cache record cap above the default transaction
     /// cap raises the transaction cap with it
     /// (`max(MAX_TRANSACTION_RECORDS, max_records)`): without this, a
@@ -4716,12 +4768,20 @@ mod tests {
     /// Reset Query. An in-cap delta is applied unchanged, and withdrawing a
     /// record the cache never sent does not lower the charge.
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one session covers the refusal, retained data, Reset Query and accepted replacement"
+    )]
     async fn serial_update_over_the_cache_record_cap_is_refused_while_decoding() {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let (vrp_tx, mut vrp_rx) = updates(8);
         let budget = RecordBudget::new(100);
-        let client = zero_retry_client(addr, vrp_tx).with_record_limits(3, Arc::clone(&budget));
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_limits = std::sync::Arc::clone(&observed);
+        let client = zero_retry_client(addr, vrp_tx)
+            .with_record_limits(3, Arc::clone(&budget))
+            .with_record_limit_observer(move |kind| seen_limits.lock().unwrap().push(kind));
         let client_handle = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -4780,6 +4840,7 @@ mod tests {
             "an over-cap delta must not be published, and held data is not flushed: {published:?}"
         );
         assert_eq!(budget.used(), 2);
+        assert_eq!(*observed.lock().unwrap(), [RecordLimitKind::PerCache]);
 
         // A full table at exactly the cap is accepted and replaces the charge.
         write_pdus(
@@ -4829,14 +4890,17 @@ mod tests {
     #[tokio::test]
     async fn total_record_budget_is_shared_across_caches() {
         let budget = RecordBudget::new(3);
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let mut clients = Vec::new();
         let mut receivers = Vec::new();
         let mut listeners = Vec::new();
         for _ in 0..2 {
             let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let (vrp_tx, vrp_rx) = updates(8);
+            let seen_limits = std::sync::Arc::clone(&observed);
             let client = zero_retry_client(listener.local_addr().unwrap(), vrp_tx)
-                .with_record_limits(10, Arc::clone(&budget));
+                .with_record_limits(10, Arc::clone(&budget))
+                .with_record_limit_observer(move |kind| seen_limits.lock().unwrap().push(kind));
             clients.push(Some(client));
             receivers.push(vrp_rx);
             listeners.push(listener);
@@ -4886,6 +4950,7 @@ mod tests {
         assert_eq!(read_pdu(&mut stream).await, RtrPdu::ResetQuery);
         assert!(receivers[1].try_recv().is_err());
         assert_eq!(budget.used(), 2);
+        assert_eq!(*observed.lock().unwrap(), [RecordLimitKind::Total]);
 
         for handle in [first, second] {
             handle.abort();
@@ -5007,7 +5072,11 @@ mod tests {
         let addr = listener.local_addr().unwrap();
         let (attachment, handle, _queries) = CacheInventoryAttachment::new([addr]);
         let budget = RecordBudget::new(3);
-        let client = zero_retry_client(addr, handle).with_record_limits(10, Arc::clone(&budget));
+        let observed = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_limits = std::sync::Arc::clone(&observed);
+        let client = zero_retry_client(addr, handle)
+            .with_record_limits(10, Arc::clone(&budget))
+            .with_record_limit_observer(move |kind| seen_limits.lock().unwrap().push(kind));
         let client_handle = tokio::spawn(client.run());
 
         let (mut stream, _) = listener.accept().await.unwrap();
@@ -5059,6 +5128,7 @@ mod tests {
             .unwrap();
         assert_eq!(read_pdu(&mut again).await, RtrPdu::ResetQuery);
         assert_eq!(budget.used(), 3);
+        assert_eq!(*observed.lock().unwrap(), [RecordLimitKind::Total]);
 
         client_handle.abort();
         let _ = client_handle.await;

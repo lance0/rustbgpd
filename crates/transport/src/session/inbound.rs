@@ -684,6 +684,24 @@ fn external_neighbor_discard(is_ebgp: bool, type_code: u8) -> bool {
     use rustbgpd_wire::constants::attr_type::{CLUSTER_LIST, ORIGINATOR_ID};
     is_ebgp && matches!(type_code, ORIGINATOR_ID | CLUSTER_LIST)
 }
+
+pub(super) fn is_origin_validation_state(community: rustbgpd_wire::ExtendedCommunity) -> bool {
+    community.as_u64() >> 48 == 0x4300
+}
+
+fn strip_origin_validation_state(attr: PathAttribute) -> Option<PathAttribute> {
+    match attr {
+        PathAttribute::ExtendedCommunities(mut values) => {
+            values.retain(|community| !is_origin_validation_state(*community));
+            (!values.is_empty()).then_some(PathAttribute::ExtendedCommunities(values))
+        }
+        PathAttribute::ExtendedCommunitiesPartial(mut values) => {
+            values.retain(|community| !is_origin_validation_state(*community));
+            (!values.is_empty()).then_some(PathAttribute::ExtendedCommunitiesPartial(values))
+        }
+        attr => Some(attr),
+    }
+}
 #[cfg(test)]
 thread_local! {
     static ROUTE_ATTR_BUNDLE_CONSTRUCTIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -2587,13 +2605,13 @@ impl PeerSession {
             |s, k| s.known_evpn.remove(k),
         );
         for key in &loop_bgpls_withdrawn {
-            self.known_bgpls.remove(key);
+            self.forget_bgpls(key);
         }
         self.withdraw_rejected(
             &mut loop_bgpls_withdrawn,
             loop_bgpls_rejected,
             |k| k.family.to_afi_safi(),
-            |s, k| s.known_bgpls.remove(k),
+            Self::forget_bgpls,
         );
         for key in &loop_l3vpn_withdrawn {
             self.forget_vpn(key);
@@ -3355,6 +3373,12 @@ impl PeerSession {
             Vec::new()
         };
         if let Some((reason, next_hop, link_local)) = next_hop_ownership_rejection {
+            if !ownership_rejected_unicast.is_empty() {
+                self.record_next_hop_ownership_blocked(
+                    reason,
+                    ownership_rejected_unicast.len() as u64,
+                );
+            }
             let (warn, warning_updates) =
                 self.inbound_warning_due(InboundWarningClass::next_hop_ownership(reason));
             if warn {
@@ -3532,6 +3556,9 @@ impl PeerSession {
             .validation_retention
             .as_ref()
             .is_some_and(ValidationRetention::retains_input);
+        let drop_origin_validation_state = is_ebgp
+            && !self.config.route_server_client
+            && !self.config.accept_origin_validation_state;
         let mut discarded_type_codes = std::collections::BTreeMap::<u8, u64>::new();
         let mut route_attrs = Vec::with_capacity(parsed.attributes.len());
         let mut mp_attrs = Vec::new();
@@ -3556,7 +3583,12 @@ impl PeerSession {
                     *discarded_type_codes.entry(attr.type_code()).or_default() += 1;
                 }
                 if !(normalized_out || discarded) {
-                    route_attrs.push(attr.clone());
+                    let normalized = if drop_origin_validation_state {
+                        strip_origin_validation_state(attr.clone())
+                    } else {
+                        Some(attr.clone())
+                    };
+                    route_attrs.extend(normalized);
                 }
             }
             parsed.attributes
@@ -3581,7 +3613,11 @@ impl PeerSession {
                 if discarded || (is_ebgp && matches!(attr, PathAttribute::LocalPref(_))) {
                     continue;
                 }
-                route_attrs.push(attr);
+                if drop_origin_validation_state {
+                    route_attrs.extend(strip_origin_validation_state(attr));
+                } else {
+                    route_attrs.push(attr);
+                }
             }
             Vec::new()
         };
@@ -4875,16 +4911,17 @@ impl PeerSession {
             self.known_evpn.insert(route.key());
         }
         for key in &bgpls_withdrawn {
-            self.known_bgpls.remove(key);
+            self.forget_bgpls(key);
         }
         self.withdraw_rejected(
             &mut bgpls_withdrawn,
             denied_bgpls,
             |k| k.family.to_afi_safi(),
-            |s, k| s.known_bgpls.remove(k),
+            Self::forget_bgpls,
         );
+        self.block_over_limit_bgpls(&mut bgpls_announced, &mut bgpls_withdrawn);
         for route in &bgpls_announced {
-            self.known_bgpls.insert(route.key());
+            self.known_bgpls[route.family as usize].insert(route.key());
         }
         for key in &vpn_withdrawn {
             self.forget_vpn(key);

@@ -181,6 +181,13 @@ fn dense_churn_pages_fenced_repairs_before_publication() {
         );
         clear_feeds(&mut feeds);
         manager.flush_poll_budget = Duration::from_millis(25);
+        let asn_scans = || {
+            group_work()
+                .get("inventory_rs_asn_scans")
+                .copied()
+                .unwrap_or(0)
+        };
+        let before_scans = asn_scans();
         let mut reply = start_clean_transition(&mut manager, &peers, &new);
         let mut peak = 0;
         let mut total = 0;
@@ -222,6 +229,7 @@ fn dense_churn_pages_fenced_repairs_before_publication() {
             assert!(expected.is_empty());
         }
         eprintln!("members={members} peak={peak} total={total}");
+        assert_eq!(asn_scans() - before_scans, members, "one cohort scan");
         assert!(total >= 96, "the completed walk was repaired, not rebuilt");
         assert!(peak <= 3 * crate::manager::POLICY_TRANSITION_ROUTE_SLICE);
     }

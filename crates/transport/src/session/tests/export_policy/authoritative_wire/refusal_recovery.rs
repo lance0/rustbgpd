@@ -250,6 +250,203 @@ async fn exercise_receiver_history() {
     actor.await.unwrap();
 }
 
+async fn deny_and_retag(tx: &mpsc::Sender<RibUpdate>, peers: [PeerId; 2], tag: u32) {
+    let target = policy(tag);
+    let replacements = peers
+        .map(|peer| PeerExportPolicyReplacement {
+            original_registration: None,
+            peer,
+            export_policy: Some(target.clone()),
+        })
+        .into();
+    let (reply, result) = oneshot::channel();
+    tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
+        peer: peers[0],
+        export_policy: Some(target),
+        reply,
+    })
+    .await
+    .unwrap();
+    result.await.unwrap().unwrap();
+    if tag == NEW {
+        let (reply, result) = oneshot::channel();
+        tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply,
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.await.unwrap().unwrap(), []);
+    } else {
+        let (reply, result) = oneshot::channel();
+        tx.send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
+            replacements,
+            reply,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.await.unwrap().unwrap(),
+            rustbgpd_rib::ExportPolicyCohortOutcome::Committed
+        );
+    }
+}
+
+fn clean_fallbacks(metrics: &BgpMetrics, cause: &str) -> f64 {
+    crate::session::tests::rib_park::counter(
+        metrics,
+        "bgp_rib_paced_fallback_total",
+        &[("job", "clean_transition"), ("cause", cause)],
+    )
+}
+
+fn extended_route(asn: u32) -> Route {
+    let mut key = make_sourced_route(SOURCE, v4_prefix(1), asn);
+    key.next_hop = "2001:db8::9".parse().unwrap();
+    AttrSet::edit(&mut key.attributes, |attrs| {
+        attrs.retain(|a| !matches!(a, PathAttribute::NextHop(_)));
+    });
+    key
+}
+
+async fn re_permit_extended_route(
+    tx: &mpsc::Sender<RibUpdate>,
+    members: &mut [Member; 2],
+    peers: [PeerId; 2],
+    metrics: &BgpMetrics,
+    both_capable: bool,
+) {
+    let rejections = || {
+        crate::session::tests::rib_park::counter(
+            metrics,
+            "bgp_exact_export_rejections_total",
+            &[
+                ("peer", &peers[1].addr().to_string()),
+                ("reason", "ipv4_requires_extended_next_hop"),
+            ],
+        )
+    };
+    let before = rejections();
+    // Re-permitting changes the key set. The clean inventory must hand off
+    // before probing. The authoritative writer must make a fresh decision.
+    change_policy(tx, peers, true, true).await;
+    assert!(clean_fallbacks(metrics, "inventory_rejected") > 0.0);
+    for (i, member) in members.iter_mut().enumerate() {
+        let delta = member.read_delta().await;
+        let n = if i == 0 || both_capable { 2 } else { 1 };
+        assert_eq!(
+            delta.announce.keys().copied().collect::<Vec<_>>(),
+            [v4_prefix(0), v4_prefix(1)][..n]
+        );
+        assert!(delta.withdraw.is_empty());
+        let (reply, count) = oneshot::channel();
+        tx.send(RibUpdate::QueryAdvertisedCount {
+            peer: peers[i],
+            reply,
+        })
+        .await
+        .unwrap();
+        assert_eq!(count.await.unwrap(), n);
+    }
+    assert_eq!(rejections() > before, !both_capable);
+}
+
+// Prefix 1 stays live, but only the first receiver can encode its next hop
+// unless both negotiated extended next hops. The second reload keeps it denied.
+#[tokio::test]
+async fn stable_denial_after_native_refusal_can_reload_cleanly() {
+    for both_capable in [true, false] {
+        let (tx, rx) = mpsc::channel(16);
+        let (query, queries) = mpsc::channel(8);
+        let metrics = BgpMetrics::new();
+        let actor = tokio::spawn(
+            rustbgpd_rib::RibManager::new(rx, queries, None, None, metrics.clone()).run(),
+        );
+        let mut members = [
+            Member::with_profile(
+                &tx,
+                2,
+                true,
+                true,
+                connected_stream_pair().await,
+                policy(OLD),
+            )
+            .await,
+            Member::with_profile(
+                &tx,
+                3,
+                true,
+                both_capable,
+                connected_stream_pair().await,
+                policy(OLD),
+            )
+            .await,
+        ];
+        let peers = members
+            .each_ref()
+            .map(|m| PeerId::from_addr(m.session.peer_ip));
+        register_test_source(&tx, PeerId::from_ipv4(SOURCE), 0).await;
+        send_input(
+            &tx,
+            vec![
+                make_sourced_route(SOURCE, v4_prefix(0), 65009),
+                extended_route(65009),
+            ],
+            false,
+        )
+        .await;
+        dirty_prestage::settle(&tx, 2).await;
+        for (i, m) in members.iter_mut().enumerate() {
+            let delta = m.read_delta().await;
+            let n = if both_capable || i == 0 { 2 } else { 1 };
+            assert_eq!(
+                delta.announce.keys().copied().collect::<Vec<_>>(),
+                [v4_prefix(0), v4_prefix(1)][..n]
+            );
+            assert!(delta.withdraw.is_empty());
+        }
+        let counters = counter_samples(&metrics, "bgp_exact_export_rejections_total");
+        assert_eq!(
+            counters
+                .iter()
+                .any(|(labels, n)| labels["peer"] == peers[1].addr().to_string()
+                    && labels["reason"] == "ipv4_requires_extended_next_hop"
+                    && *n > 0.0),
+            !both_capable
+        );
+
+        for tag in [NEW, NEW + 1] {
+            deny_and_retag(&tx, peers, tag).await;
+            for (i, m) in members.iter_mut().enumerate() {
+                let delta = m.read_delta().await;
+                assert_eq!(
+                    delta.announce.keys().copied().collect::<Vec<_>>(),
+                    [v4_prefix(0)]
+                );
+                assert!(
+                    delta.announce[&v4_prefix(0)].contains(&PathAttribute::Communities(vec![tag]))
+                );
+                let withdrawn = (tag == NEW && (both_capable || i == 0)).then(|| v4_prefix(1));
+                assert_eq!(delta.withdraw, withdrawn.into_iter().collect());
+            }
+            if tag == NEW {
+                // A normal update changes the denied row, not its policy.
+                send_input(&tx, vec![extended_route(65010)], false).await;
+                dirty_prestage::settle(&tx, 2).await;
+                for member in &mut members {
+                    assert_eq!(member.read_delta().await, Delta::default());
+                }
+            }
+        }
+        assert!(clean_fallbacks(&metrics, "ineligible_shape") < f64::EPSILON);
+        re_permit_extended_route(&tx, &mut members, peers, &metrics, both_capable).await;
+        drop((members, tx, query));
+        actor.await.unwrap();
+    }
+}
+
 // The old chain supplies an IPv4 next hop on both rows. Removing the rewrite
 // on row 1 must withdraw it from just the last member, not close its writer.
 async fn member_refusal(rs: bool, clean: bool) {
@@ -293,6 +490,11 @@ async fn member_refusal(rs: bool, clean: bool) {
     dirty_prestage::settle(&tx, 2).await;
     capture(&mut members, OLD, None).await;
     change_policy(&tx, peers, false, clean).await;
+    if clean && rs {
+        // Unlike a re-permit, removing the rewrite preserves both keys,
+        // so this handoff must come from the actual encoder probe.
+        assert!(clean_fallbacks(&metrics, "exact_export") > 0.0);
+    }
     // The refused receiver may get its own repair after the batch reply.
     let repair = next_export(&mut members[1].exports).await;
     members[1].session.test_drain_outbound(repair).await;

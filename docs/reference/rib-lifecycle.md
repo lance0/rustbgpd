@@ -973,7 +973,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   groups, with no dirty member, Add-Path, per-client best, ORF,
   RT-Constrain, VPN or other private family, and no route blocked by a
   role's OTC check in either group. Both groups must filter the same routes
-  for the same reasons (`stable_denials`). The check scans the smaller of
+  for the same reasons (`stable_denials`). An outstanding encoding refusal
+  also prevents a clean move. Once a policy move or resync settles a denied
+  prefix for a client with no remaining route to advertise, the earlier
+  refusal no longer blocks that client's next reload.
+  The check scans the smaller of
   the two filtered-route tables, up to 16,384 allocated hash buckets
   (14,336 routes) or 16,384 ordered entries. If both tables retain larger
   allocations, even a few remaining denials can cause a handoff. Two empty
@@ -1070,6 +1074,18 @@ changed sessions to the RIB, which moves them by one of three paths.
   and skip per-member resync
   (`batched_authoritative_pcb_cohort_commits_in_one_shared_transition` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
+  With route-server controls, a changed fallback list sends clients that
+  could be suppressed under either policy to the remaining-members path.
+  A lagging client in that cohort keeps its old policy and pending
+  withdrawals until its own command, even below 10,000 winners.
+  Other clients can still share the winning routes when only the winners
+  carry control tags. An announce-to-none rule can send the whole group
+  back. So can a changed control-tagged or OTC-blocked runner-up. Before
+  building a new table for a controlled group, the RIB takes the individual
+  path if any runner-up carries received standard or large communities,
+  even unrelated ones. This avoids building the table twice on refusal.
+  The shared build is not paged and the clean transition still excludes
+  per-client best.
 - **Remaining members, paced by command.** Every other changed member
   (ungrouped, still in its initial replay or a paced reconcile, per-client
   best outside a shared cohort, with an outbound prefix limit, held by a

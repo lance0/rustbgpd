@@ -1276,13 +1276,7 @@ mod tests {
         let mut desired = RemoteMacTable::new();
         desired.set_peer_sync_fdb(v, m, "es0".into());
         let mut snapshot = KernelSnapshot::new();
-        snapshot.bridge_ports.insert(
-            "es0".into(),
-            crate::snapshot::KernelBridgePortInfo {
-                ifindex: 12,
-                state: Some(3),
-            },
-        );
+        snapshot.insert_bridge_port("es0", 12, Some(3));
         snapshot.insert_link(crate::snapshot::KernelLinkInfo {
             bridge_name: "br100".into(),
             ce_port_ifindexes: vec![12],

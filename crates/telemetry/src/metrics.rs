@@ -773,6 +773,14 @@ pub const RPKI_TASKS: [&str; 3] = [
     RPKI_TASK_VRP_FORWARDER,
     RPKI_TASK_ASPA_FORWARDER,
 ];
+/// `limit` label of `bgp_rpki_rtr_record_limit_refusals_total` for
+/// `[rpki] max_records_per_cache`.
+pub const RPKI_RECORD_LIMIT_PER_CACHE: &str = "per_cache";
+/// `limit` label of `bgp_rpki_rtr_record_limit_refusals_total` for
+/// `[rpki] max_records_total`.
+pub const RPKI_RECORD_LIMIT_TOTAL: &str = "total";
+/// Every `limit` label of `bgp_rpki_rtr_record_limit_refusals_total`.
+pub const RPKI_RECORD_LIMITS: [&str; 2] = [RPKI_RECORD_LIMIT_PER_CACHE, RPKI_RECORD_LIMIT_TOTAL];
 
 /// Closed `work_unit` vocabulary of
 /// `bgp_rib_actor_work_duration_seconds`. The RIB passes the enum, never a
@@ -1333,6 +1341,7 @@ struct BgpMetricsInner {
     update_malformed: PeerCounterVec,
     update_malformed_causes: PeerCounterVec,
     otc_routes_blocked: PeerCounterVec,
+    next_hop_ownership_blocked: PeerCounterVec,
     role_mismatch: PeerCounterVec,
 
     // ── Policy chain evaluation ────────────────────────────────
@@ -1355,6 +1364,7 @@ struct BgpMetricsInner {
     rpki_cache_end_of_data_ready: IntGaugeVec,
     rpki_cache_connected: IntGaugeVec,
     rpki_rtr_client_restarts: IntCounterVec,
+    rpki_rtr_record_limit_refusals: IntCounterVec,
     rpki_cache_resync_pending: IntGaugeVec,
     rpki_task_restarts: IntCounterVec,
     rpki_cache_end_of_data_accepted_at: Arc<Mutex<BTreeMap<String, Instant>>>,
@@ -3107,6 +3117,15 @@ impl BgpMetrics {
         )
         .expect("valid metric definition");
 
+        let next_hop_ownership_blocked = PeerCounterVec::new(
+            Opts::new(
+                "bgp_next_hop_ownership_blocked_total",
+                "Strict-peer next-hop ownership unicast announcements rejected before import policy (ADR-0107), by bounded peer and reason labels; counts every rejected route independently of WARN gating.",
+            ),
+            &["peer", "reason"],
+        )
+        .expect("valid metric definition");
+
         let role_mismatch = PeerCounterVec::new(
             Opts::new(
                 "bgp_role_mismatch_total",
@@ -3258,6 +3277,15 @@ impl BgpMetrics {
                 "Times the RTR client of this configured cache panicked and restarted its session; each restart is handled as an ordinary session loss: the contribution is retained until the effective expire and the client reconnects after the retry interval with a Reset Query",
             ),
             &["cache"],
+        )
+        .expect("valid metric definition");
+
+        let rpki_rtr_record_limit_refusals = IntCounterVec::new(
+            Opts::new(
+                "bgp_rpki_rtr_record_limit_refusals_total",
+                "Times this cache's RTR session was refused for exceeding a configured RPKI record limit; limit is per_cache (max_records_per_cache) or total (max_records_total); the cache keeps its last accepted data and the next connection asks for a full table with a Reset Query",
+            ),
+            &["cache", "limit"],
         )
         .expect("valid metric definition");
 
@@ -4454,6 +4482,9 @@ impl BgpMetrics {
             .register(Box::new(otc_routes_blocked.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(next_hop_ownership_blocked.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(role_mismatch.clone()))
             .expect("metric not already registered");
         registry
@@ -4500,6 +4531,9 @@ impl BgpMetrics {
             .expect("metric not already registered");
         registry
             .register(Box::new(rpki_rtr_client_restarts.clone()))
+            .expect("metric not already registered");
+        registry
+            .register(Box::new(rpki_rtr_record_limit_refusals.clone()))
             .expect("metric not already registered");
         registry
             .register(Box::new(rpki_cache_resync_pending.clone()))
@@ -4912,6 +4946,7 @@ impl BgpMetrics {
             update_malformed,
             update_malformed_causes,
             otc_routes_blocked,
+            next_hop_ownership_blocked,
             role_mismatch,
             policy_routes,
             gr_active_peers,
@@ -4928,6 +4963,7 @@ impl BgpMetrics {
             rpki_cache_end_of_data_ready,
             rpki_cache_connected,
             rpki_rtr_client_restarts,
+            rpki_rtr_record_limit_refusals,
             rpki_cache_resync_pending,
             rpki_task_restarts,
             rpki_cache_end_of_data_accepted_at,
@@ -5282,6 +5318,7 @@ impl BgpMetrics {
         self.0.update_malformed.reap_peer(peer);
         self.0.update_malformed_causes.reap_peer(peer);
         self.0.otc_routes_blocked.reap_peer(peer);
+        self.0.next_hop_ownership_blocked.reap_peer(peer);
         self.0.role_mismatch.reap_peer(peer);
         let policy_routes_removed =
             self.0
@@ -6385,7 +6422,9 @@ impl BgpMetrics {
                         | "l2vpn_evpn"
                         | "ipv4_flowspec"
                         | "ipv6_flowspec"
-                        | "rtc",
+                        | "rtc"
+                        | "linkstate"
+                        | "linkstate_vpn",
                     "accepted"
                 )
         ));
@@ -7428,6 +7467,22 @@ impl BgpMetrics {
             .inc_by(count);
     }
 
+    /// Record strict-peer next-hop ownership blocking. The `reason` label
+    /// value is the canonical
+    /// [`crate::reason_labels::NextHopOwnershipBlockReason`] string — typed
+    /// here so the vocabulary cannot drift between surfaces.
+    pub fn record_next_hop_ownership_blocked(
+        &self,
+        peer: &str,
+        reason: crate::reason_labels::NextHopOwnershipBlockReason,
+        count: u64,
+    ) {
+        self.0
+            .next_hop_ownership_blocked
+            .with_label_values(&[peer, reason.as_str()])
+            .inc_by(count);
+    }
+
     /// Record RFC 9234 OPEN-time Role-Mismatch rejection.
     ///
     /// `local_role` and `remote_role` are bounded strings — one of
@@ -7638,6 +7693,24 @@ impl BgpMetrics {
         self.0
             .rpki_rtr_client_restarts
             .with_label_values(&[cache])
+            .inc();
+    }
+
+    /// Seed one cache's record-limit refusal counter at zero for both limits.
+    pub fn seed_rpki_rtr_record_limit_refusals(&self, cache: &str) {
+        for limit in RPKI_RECORD_LIMITS {
+            let _ = self
+                .0
+                .rpki_rtr_record_limit_refusals
+                .with_label_values(&[cache, limit]);
+        }
+    }
+
+    /// Count one RTR session refusal for a configured record limit.
+    pub fn record_rpki_rtr_record_limit_refusal(&self, cache: &str, limit: &str) {
+        self.0
+            .rpki_rtr_record_limit_refusals
+            .with_label_values(&[cache, limit])
             .inc();
     }
 
@@ -9995,6 +10068,39 @@ mod tests {
     }
 
     #[test]
+    fn rpki_rtr_record_limit_refusals_are_seeded_and_counted_per_cache_and_limit() {
+        let m = BgpMetrics::new();
+        m.seed_rpki_rtr_record_limit_refusals("192.0.2.10:3323");
+        let seeded = gather_text(&m);
+        assert!(
+            seeded.contains(
+                "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.10:3323\",limit=\"per_cache\"} 0"
+            ),
+            "{seeded}"
+        );
+        assert!(
+            seeded.contains(
+                "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.10:3323\",limit=\"total\"} 0"
+            ),
+            "{seeded}"
+        );
+        m.record_rpki_rtr_record_limit_refusal("192.0.2.10:3323", RPKI_RECORD_LIMIT_PER_CACHE);
+        let text = gather_text(&m);
+        assert!(
+            text.contains(
+                "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.10:3323\",limit=\"per_cache\"} 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "bgp_rpki_rtr_record_limit_refusals_total{cache=\"192.0.2.10:3323\",limit=\"total\"} 0"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn rpki_rtr_client_restarts_are_seeded_at_zero_and_counted_per_cache() {
         let m = BgpMetrics::new();
         m.seed_rpki_rtr_client_restarts("192.0.2.10:3323");
@@ -10288,6 +10394,35 @@ mod tests {
         assert!(text.contains(r#"operation="confirm""#));
         assert!(text.contains(r#"outcome="failure""#));
         assert!(!text.contains("confirm_id"));
+    }
+
+    #[test]
+    fn next_hop_ownership_blocked_counter_uses_bounded_reason_label() {
+        use crate::reason_labels::NextHopOwnershipBlockReason;
+
+        let m = BgpMetrics::new();
+        for reason in NextHopOwnershipBlockReason::ALL {
+            m.record_next_hop_ownership_blocked("10.0.0.2", reason, 1);
+            assert_eq!(
+                m.0.next_hop_ownership_blocked
+                    .with_label_values(&["10.0.0.2", reason.as_str()])
+                    .get(),
+                1,
+                "canonical reason {} must be recorded on its own series",
+                reason.as_str()
+            );
+        }
+        m.record_next_hop_ownership_blocked(
+            "10.0.0.2",
+            NextHopOwnershipBlockReason::ForeignNextHop,
+            2,
+        );
+        assert_eq!(
+            m.0.next_hop_ownership_blocked
+                .with_label_values(&["10.0.0.2", "foreign_next_hop"])
+                .get(),
+            3
+        );
     }
 
     #[test]
@@ -12426,6 +12561,11 @@ mod tests {
             crate::reason_labels::OtcBlockReason::IngressPeerMismatch,
             2,
         );
+        m.record_next_hop_ownership_blocked(
+            peer,
+            crate::reason_labels::NextHopOwnershipBlockReason::ForeignNextHop,
+            2,
+        );
         m.record_role_mismatch(peer, "provider", "provider");
         m.record_policy_routes(peer, "ingress-filter", "import", "permit");
         m.set_gr_active(peer, true);
@@ -12581,10 +12721,10 @@ mod tests {
         let m = BgpMetrics::new();
         populate_all_peer_families(&m, "10.0.0.1");
         populate_all_peer_families(&m, "10.0.0.2");
-        // 92 peer-labeled series; state transitions, EVPN discard types
+        // 93 peer-labeled series; state transitions, EVPN discard types
         // and dynamic-neighbor retentions hold two each, while exact
         // state and down-reason vocabularies materialize six rows each.
-        assert_eq!(series_for_peer(&m, "10.0.0.1").len(), 92);
+        assert_eq!(series_for_peer(&m, "10.0.0.1").len(), 93);
 
         m.reap_peer_series("10.0.0.1");
 
@@ -12594,7 +12734,7 @@ mod tests {
             "peer-labeled families not reaped: {leftovers:?}"
         );
         // The other peer's series are untouched.
-        assert_eq!(series_for_peer(&m, "10.0.0.2").len(), 92);
+        assert_eq!(series_for_peer(&m, "10.0.0.2").len(), 93);
     }
 
     /// The sample lines of the families a [`RibPeerSeries`] writes.
@@ -13288,7 +13428,7 @@ mod tests {
     // left unpopulated; this list plus the struct doc comment is the
     // practical ceiling. The metric-consumer check refuses a raw vec
     // with a peer label.
-    const PEER_LABELED_FAMILIES: [&str; 79] = [
+    const PEER_LABELED_FAMILIES: [&str; 80] = [
         "bfd_session_flaps_total",
         "bfd_session_up",
         "bgp_add_path_receive_limit_attempts_total",
@@ -13317,6 +13457,7 @@ mod tests {
         "bgp_max_prefix_warning_total",
         "bgp_messages_received_total",
         "bgp_messages_sent_total",
+        "bgp_next_hop_ownership_blocked_total",
         "bgp_notifications_received_total",
         "bgp_notifications_sent_total",
         "bgp_orf_capacity_rejections_total",

@@ -462,6 +462,10 @@ pub struct KernelBridgePortInfo {
     /// 1 listening, 2 learning, 3 forwarding, 4 blocking). `None`
     /// when the kernel dump did not report port state.
     pub state: Option<u8>,
+    /// Observed `IFLA_BRPORT_{UNICAST,MCAST,BCAST}_FLOOD` triplet from the
+    /// same `IFLA_INFO_PORT_DATA` slave info. Any unreported attribute stays
+    /// `None` so older kernels do not trigger endless rewrites.
+    pub flood_flags: crate::bum_filter::ObservedBumPortFlags,
 }
 
 /// Properties of a VXLAN port that the probe verifies before treating
@@ -984,10 +988,14 @@ pub struct KernelSnapshot {
     /// VLAN upper orphans independently of local-MAC attribution readiness.
     pub vlan_uppers: BTreeMap<String, KernelVlanUpperLinkInfo>,
     /// Non-VXLAN bridge ports by link name, with observed
-    /// `IFLA_BRPORT_STATE`. Consumed by the single-active AC-gate
-    /// resolver (`crate::ac_gate`) to map an ADR-0085 `interface`
-    /// binding onto a concrete port.
+    /// `IFLA_BRPORT_STATE` and `IFLA_BRPORT_*_FLOOD`. Consumed by the
+    /// single-active AC-gate resolver (`crate::ac_gate`) and unconfirmed
+    /// BUM-flag settlement.
     pub bridge_ports: BTreeMap<String, KernelBridgePortInfo>,
+    /// `true` when the kernel flagged `NLM_F_DUMP_INTR` on the final link
+    /// inventory read. A partial link dump must never settle unconfirmed port
+    /// writes or drop missing ports as deleted.
+    pub link_dump_incomplete: bool,
 }
 
 impl KernelSnapshot {
@@ -1254,8 +1262,31 @@ impl KernelSnapshot {
     /// Add (or overwrite) one named bridge port. Used by the Linux
     /// dump and by tests staging AC-gate state.
     pub fn insert_bridge_port(&mut self, name: &str, ifindex: u32, state: Option<u8>) {
-        self.bridge_ports
-            .insert(name.to_string(), KernelBridgePortInfo { ifindex, state });
+        self.insert_bridge_port_with_flags(
+            name,
+            ifindex,
+            state,
+            crate::bum_filter::ObservedBumPortFlags::default(),
+        );
+    }
+
+    /// Record a non-VXLAN bridge port with its observed port state and BUM
+    /// flood flags.
+    pub fn insert_bridge_port_with_flags(
+        &mut self,
+        name: &str,
+        ifindex: u32,
+        state: Option<u8>,
+        flood_flags: crate::bum_filter::ObservedBumPortFlags,
+    ) {
+        self.bridge_ports.insert(
+            name.to_string(),
+            KernelBridgePortInfo {
+                ifindex,
+                state,
+                flood_flags,
+            },
+        );
     }
 }
 

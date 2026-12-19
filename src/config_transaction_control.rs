@@ -3290,13 +3290,20 @@ async fn restore_preloaded_config_snapshot(
                 "peer manager is unavailable during config transaction rollback".to_string(),
             )
         })?;
-    reply_rx
-        .await
-        .map_err(|_| ConfigTransactionApplyError::RecoveryRequired {
+    match reply_rx.await {
+        Ok(Ok(())) => Ok(()),
+        Ok(Err(message)) => Err(ConfigTransactionApplyError::RecoveryRequired {
+            reason: RuntimeConfigFenceReason::KnownDivergence,
+            message: format!(
+                "retained routes accepted under the discarded policy could not be withdrawn: {message}"
+            ),
+        }),
+        Err(_) => Err(ConfigTransactionApplyError::RecoveryRequired {
             reason: RuntimeConfigFenceReason::AcknowledgementLost,
             message: "peer manager accepted config snapshot rollback but dropped its reply"
                 .to_string(),
-        })
+        }),
+    }
 }
 
 async fn restore_preloaded_snapshot_after_error(
@@ -4758,3 +4765,8 @@ fn fib_error_to_apply_error(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub(crate) use tests::{
+    apply_live_policy_test_transaction, apply_live_policy_test_transaction_failing_publish,
+};

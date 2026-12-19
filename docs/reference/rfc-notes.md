@@ -630,9 +630,13 @@ in v1.
   without it — including one that export policy modified, since the mutating
   accessors keep the typed variant. Locally originated values are canonical
   and carry Partial clear.
-- **Everything else — Partial is never set.** Well-known attributes
-  (Optional=0) are never marked Partial. Optional non-transitive attributes
-  MUST carry Partial clear (RFC 4271 §4.3); rustbgpd enforces that on receipt
+- **Everything else — Partial is never set.** A received well-known attribute
+  (Optional=0) with Partial set is accepted and re-encoded with Partial clear;
+  RFC 7606 §3(c) names only the O/T flag class for the revised error rule, while
+  RFC 4271 §4.3 binds senders. The pinning test is
+  `well_known_attributes_accept_partial_and_clear_on_reencode`. Optional
+  non-transitive attributes MUST carry Partial clear (RFC 4271 §4.3); rustbgpd
+  enforces that on receipt
   for MP_REACH_NLRI, MP_UNREACH_NLRI, the BGP-LS Attribute, and the four
   assigned optional non-transitive types (Traffic Engineering 24, AIGP 26,
   BGPsec_PATH 33, Edge Metadata 42). Unrecognized optional non-transitive
@@ -1935,6 +1939,10 @@ or finite.
   OpenBGPD check rejects. A scoped link-local (unnumbered) session keeps the MP
   form for all IPv4 routes and withdrawals, because receivers there ignore
   IPv4 body NLRI.
+- When rustbgpd advertises its own address for IPv4 unicast (§5), it uses
+  the local IPv4 socket address on IPv4 transport. `local_ipv6_nexthop`
+  supplies that next hop only on IPv6 transport. An explicit export-policy
+  address still takes precedence.
 - IPv4-unicast reflection with an unchanged IPv6 next hop requires the
   recipient's Extended Next Hop receive capability (§5). Without it, export
   is suppressed rather than sending classic IPv4 NLRI without NEXT_HOP.
@@ -2084,6 +2092,16 @@ or finite.
   RPKI-derived validation states using BGP Path Attributes carried over
   EBGP sessions across administrative boundaries." rpol can still add
   `OV_*`.
+- **Ingress:** an external (eBGP) session removes every RFC 8097 Origin
+  Validation State Extended Community (type `0x43`, subtype `0x00`) from
+  received routes before import policy and before the route enters the RIB or
+  an iBGP export, as required by RFC 8097 §2. Other extended communities in
+  the same attribute remain; the Partial-flavored attribute gets the same
+  treatment, and an attribute emptied by the filter is omitted.
+  `accept_origin_validation_state = true` on the neighbor or peer-group keeps
+  the community when the external peer is an adjacent AS under common
+  administration. iBGP peers keep it regardless of the knob, and route-server
+  clients preserve it transparently for their members (RFC 7947 §2.2.4).
 - See ADR-0034.
 
 ---
@@ -2258,11 +2276,15 @@ or finite.
 
 - The periodic peer Stats Report emits the selected
   [RFC 9972 statistics types](https://www.rfc-editor.org/rfc/rfc9972.html#section-8):
-  pre-policy Adj-RIB-In types 18/19, post-policy Adj-RIB-In types 20/21/23,
-  inbound policy-rejection type 22, and RPKI Invalid/Valid/NotFound types
+  pre-policy Adj-RIB-In types 18/19, post-policy Adj-RIB-In family gauges
+  21/23 and the global type 20 where exact, inbound policy-rejection type 22,
+  and RPKI Invalid/Valid/NotFound types
   35/36/37.
-- The family-qualified rows cover negotiated IPv4/IPv6 unicast. Types
-  20/21/23 are omitted under effective Add-Path receive; type 22 requires
+- The family-qualified rows (types 21/23) cover negotiated IPv4/IPv6
+  unicast and are omitted under effective unicast Add-Path receive. Global
+  type 20 is emitted only when every negotiated family is IPv4/IPv6 unicast and
+  effective unicast Add-Path receive is inactive; otherwise it is omitted
+  rather than undercounting routes from other families. Type 22 requires
   authoritative reject retention; types 35/36/37 require an authoritative
   VRP table. Unavailable observations are omitted rather than reported as zero.
 - Pre-policy type 19 is accepted routes plus retained rejections other than

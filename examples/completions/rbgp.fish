@@ -30,7 +30,7 @@ complete -c rbgp -n "__fish_rbgp_needs_command" -l tls-ca -d 'PEM CA bundle used
 complete -c rbgp -n "__fish_rbgp_needs_command" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_needs_command" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_needs_command" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_needs_command" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''
+complete -c rbgp -n "__fish_rbgp_needs_command" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''
 2\t''"
 complete -c rbgp -n "__fish_rbgp_needs_command" -l pager -d 'Page complete human unicast RIB listings' -r -f -a "auto\t''
 always\t''
@@ -76,7 +76,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand global" -l tls-ca -d 'PEM CA b
 complete -c rbgp -n "__fish_rbgp_using_subcommand global" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand global" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand global" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand global" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand global" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand global" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand global" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand global" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -86,7 +86,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand config; and not __fish_seen_su
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and not __fish_seen_subcommand_from diff plan apply confirm abort status last-reload history rollback effective import help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and not __fish_seen_subcommand_from diff plan apply confirm abort status last-reload history rollback effective import help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and not __fish_seen_subcommand_from diff plan apply confirm abort status last-reload history rollback effective import help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand config; and not __fish_seen_subcommand_from diff plan apply confirm abort status last-reload history rollback effective import help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand config; and not __fish_seen_subcommand_from diff plan apply confirm abort status last-reload history rollback effective import help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and not __fish_seen_subcommand_from diff plan apply confirm abort status last-reload history rollback effective import help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and not __fish_seen_subcommand_from diff plan apply confirm abort status last-reload history rollback effective import help" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and not __fish_seen_subcommand_from diff plan apply confirm abort status last-reload history rollback effective import help" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -119,7 +119,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from plan" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from plan" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from plan" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from plan" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from plan" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from plan" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from plan" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from plan" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -135,7 +135,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from apply" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from apply" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from apply" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from apply" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from apply" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from apply" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from apply" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from apply" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -145,7 +145,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from confirm" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from confirm" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from confirm" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from confirm" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from confirm" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from confirm" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from confirm" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from confirm" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -155,7 +155,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from abort" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from abort" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from abort" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from abort" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from abort" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from abort" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from abort" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from abort" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -165,7 +165,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from status" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from status" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from status" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from status" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from status" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from status" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from status" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from status" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -175,7 +175,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from last-reload" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from last-reload" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from last-reload" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from last-reload" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from last-reload" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from last-reload" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from last-reload" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from last-reload" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -185,7 +185,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from history" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from history" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from history" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from history" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from history" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from history" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from history" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from history" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -200,7 +200,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from rollback" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from rollback" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from rollback" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from rollback" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from rollback" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from rollback" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from rollback" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from rollback" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -210,7 +210,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from effective" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from effective" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from effective" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from effective" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from effective" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from effective" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from effective" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand config; and __fish_seen_subcommand_from effective" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -246,7 +246,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand reload" -l tls-ca -d 'PEM CA b
 complete -c rbgp -n "__fish_rbgp_using_subcommand reload" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand reload" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand reload" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand reload" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand reload" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand reload" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand reload" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand reload" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -257,7 +257,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and not __fish_seen_
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l wide -d 'Append summary columns to the list: Source (static or dynamic), MsgRcvd, MsgSent, Flaps, RRC (route-reflector client), Slow (`!` marks a slow peer), and State/PfxRcd (prefix count when Established). Display-only; JSON is unaffected by --wide and may omit optional false healthy-state fields'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l no-color -d 'Disable colored output'
@@ -290,7 +290,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from add" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from add" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from add" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from add" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from add" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from add" -l route-server-client -d 'Enable transparent route-server client mode (eBGP only)'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from add" -l no-route-server-client -d 'Explicitly disable inherited transparent route-server client mode'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from add" -l per-client-best -d 'RFC 7947 per-client best-path (path-hiding mitigation); effective route-server-client mode is validated by the daemon'
@@ -309,7 +309,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from delete" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from delete" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from delete" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from delete" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from delete" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from delete" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -319,7 +319,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from enable" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from enable" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from enable" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from enable" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from enable" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from enable" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from enable" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from enable" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -330,7 +330,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from disable" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from disable" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from disable" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from disable" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from disable" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from disable" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from disable" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from disable" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -341,7 +341,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from reset" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from reset" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from reset" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from reset" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from reset" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from reset" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from reset" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from reset" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -352,7 +352,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-in" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-in" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-in" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-in" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-in" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-in" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-in" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-in" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -362,7 +362,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-out" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-out" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-out" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-out" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-out" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-out" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-out" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from refresh-out" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -372,7 +372,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from replay-out" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from replay-out" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from replay-out" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from replay-out" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from replay-out" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from replay-out" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from replay-out" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor; and __fish_seen_subcommand_from replay-out" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -392,7 +392,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and not __fish_seen_s
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l wide -d 'Append summary columns to the list: Source (static or dynamic), MsgRcvd, MsgSent, Flaps, RRC (route-reflector client), Slow (`!` marks a slow peer), and State/PfxRcd (prefix count when Established). Display-only; JSON is unaffected by --wide and may omit optional false healthy-state fields'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and not __fish_seen_subcommand_from add delete enable disable reset refresh-in refresh-out replay-out help" -l no-color -d 'Disable colored output'
@@ -425,7 +425,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subco
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from add" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from add" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from add" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from add" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from add" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from add" -l route-server-client -d 'Enable transparent route-server client mode (eBGP only)'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from add" -l no-route-server-client -d 'Explicitly disable inherited transparent route-server client mode'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from add" -l per-client-best -d 'RFC 7947 per-client best-path (path-hiding mitigation); effective route-server-client mode is validated by the daemon'
@@ -444,7 +444,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subco
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from delete" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from delete" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from delete" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from delete" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from delete" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from delete" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -454,7 +454,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subco
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from enable" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from enable" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from enable" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from enable" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from enable" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from enable" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from enable" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from enable" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -465,7 +465,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subco
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from disable" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from disable" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from disable" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from disable" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from disable" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from disable" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from disable" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from disable" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -476,7 +476,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subco
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from reset" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from reset" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from reset" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from reset" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from reset" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from reset" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from reset" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from reset" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -487,7 +487,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subco
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-in" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-in" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-in" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-in" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-in" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-in" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-in" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-in" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -497,7 +497,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subco
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-out" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-out" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-out" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-out" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-out" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-out" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-out" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from refresh-out" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -507,7 +507,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subco
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from replay-out" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from replay-out" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from replay-out" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from replay-out" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "2\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from replay-out" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from replay-out" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from replay-out" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand summary; and __fish_seen_subcommand_from replay-out" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -526,7 +526,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and not __fish_seen_subco
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and not __fish_seen_subcommand_from show help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and not __fish_seen_subcommand_from show help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and not __fish_seen_subcommand_from show help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and not __fish_seen_subcommand_from show help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and not __fish_seen_subcommand_from show help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and not __fish_seen_subcommand_from show help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and not __fish_seen_subcommand_from show help" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and not __fish_seen_subcommand_from show help" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -538,7 +538,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and __fish_seen_subcommand_from show" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and __fish_seen_subcommand_from show" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and __fish_seen_subcommand_from show" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and __fish_seen_subcommand_from show" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and __fish_seen_subcommand_from show" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and __fish_seen_subcommand_from show" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and __fish_seen_subcommand_from show" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand bfd; and __fish_seen_subcommand_from show" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -550,7 +550,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and not __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and not __fish_seen_subcommand_from aspa verify-path caches validate help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and not __fish_seen_subcommand_from aspa verify-path caches validate help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and not __fish_seen_subcommand_from aspa verify-path caches validate help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and not __fish_seen_subcommand_from aspa verify-path caches validate help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and not __fish_seen_subcommand_from aspa verify-path caches validate help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and not __fish_seen_subcommand_from aspa verify-path caches validate help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and not __fish_seen_subcommand_from aspa verify-path caches validate help" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and not __fish_seen_subcommand_from aspa verify-path caches validate help" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -565,7 +565,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from aspa" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from aspa" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from aspa" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from aspa" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from aspa" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from aspa" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from aspa" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from aspa" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -582,7 +582,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from verify-path" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from verify-path" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from verify-path" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from verify-path" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from verify-path" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from verify-path" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from verify-path" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from verify-path" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -592,7 +592,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from caches" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from caches" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from caches" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from caches" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from caches" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from caches" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from caches" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from caches" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -602,7 +602,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from validate" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from validate" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from validate" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from validate" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from validate" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from validate" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from validate" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rpki; and __fish_seen_subcommand_from validate" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -632,7 +632,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and not __fish_seen_subco
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and not __fish_seen_subcommand_from lookup received recv advertised sent blackholes fib bgpls bgp-ls vpn labeled rtc add delete help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and not __fish_seen_subcommand_from lookup received recv advertised sent blackholes fib bgpls bgp-ls vpn labeled rtc add delete help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and not __fish_seen_subcommand_from lookup received recv advertised sent blackholes fib bgpls bgp-ls vpn labeled rtc add delete help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and not __fish_seen_subcommand_from lookup received recv advertised sent blackholes fib bgpls bgp-ls vpn labeled rtc add delete help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and not __fish_seen_subcommand_from lookup received recv advertised sent blackholes fib bgpls bgp-ls vpn labeled rtc add delete help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and not __fish_seen_subcommand_from lookup received recv advertised sent blackholes fib bgpls bgp-ls vpn labeled rtc add delete help" -l pager -d 'Page complete human unicast RIB listings' -r -f -a "auto\t''
 always\t''
 never\t''"
@@ -665,7 +665,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from lookup" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from lookup" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from lookup" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from lookup" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from lookup" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from lookup" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from lookup" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from lookup" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -689,7 +689,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from received" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from received" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from received" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from received" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from received" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from received" -l pager -d 'Page complete human unicast RIB listings' -r -f -a "auto\t''
 always\t''
 never\t''"
@@ -721,7 +721,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from recv" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from recv" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from recv" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from recv" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from recv" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from recv" -l pager -d 'Page complete human unicast RIB listings' -r -f -a "auto\t''
 always\t''
 never\t''"
@@ -756,7 +756,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from advertised" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from advertised" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from advertised" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from advertised" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from advertised" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from advertised" -l pager -d 'Page complete human unicast RIB listings' -r -f -a "auto\t''
 always\t''
 never\t''"
@@ -792,7 +792,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from sent" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from sent" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from sent" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from sent" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from sent" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from sent" -l pager -d 'Page complete human unicast RIB listings' -r -f -a "auto\t''
 always\t''
 never\t''"
@@ -811,7 +811,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from blackholes" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from blackholes" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from blackholes" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from blackholes" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from blackholes" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from blackholes" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from blackholes" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from blackholes" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -828,7 +828,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from fib" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from fib" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from fib" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from fib" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from fib" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from fib" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from fib" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from fib" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -841,7 +841,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgpls" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgpls" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgpls" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgpls" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgpls" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgpls" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgpls" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgpls" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -854,7 +854,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgp-ls" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgp-ls" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgp-ls" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgp-ls" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgp-ls" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgp-ls" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgp-ls" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from bgp-ls" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -870,7 +870,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from vpn" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from vpn" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from vpn" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from vpn" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from vpn" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from vpn" -s l -l longer -d 'Include more specific prefixes matching --prefix'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from vpn" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from vpn" -l no-color -d 'Disable colored output'
@@ -889,7 +889,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from labeled" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from labeled" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from labeled" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from labeled" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from labeled" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from labeled" -s l -l longer -d 'Include more specific prefixes matching --prefix'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from labeled" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from labeled" -l no-color -d 'Disable colored output'
@@ -908,7 +908,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from rtc" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from rtc" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from rtc" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from rtc" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from rtc" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from rtc" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from rtc" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from rtc" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -929,7 +929,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from add" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from add" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from add" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from add" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from add" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from add" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from add" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from add" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -941,7 +941,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcomman
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from delete" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from delete" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from delete" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from delete" -l allow-missing -d 'Succeed and report "not present" when no injected route matches'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from delete" -l override-owner -d 'Delete the injected route whatever its lease owner, for example a stuck blackhole whose controller is gone'
 complete -c rbgp -n "__fish_rbgp_using_subcommand rib; and __fish_seen_subcommand_from delete" -s j -l json -d 'Output in JSON format'
@@ -965,7 +965,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and not __fish_seen_
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and not __fish_seen_subcommand_from nodes links help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and not __fish_seen_subcommand_from nodes links help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and not __fish_seen_subcommand_from nodes links help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and not __fish_seen_subcommand_from nodes links help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and not __fish_seen_subcommand_from nodes links help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and not __fish_seen_subcommand_from nodes links help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and not __fish_seen_subcommand_from nodes links help" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and not __fish_seen_subcommand_from nodes links help" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -978,7 +978,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from nodes" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from nodes" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from nodes" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from nodes" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from nodes" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from nodes" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from nodes" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from nodes" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -988,7 +988,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from links" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from links" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from links" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from links" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from links" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from links" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from links" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand topology; and __fish_seen_subcommand_from links" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1001,7 +1001,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand orr" -l tls-ca -d 'PEM CA bund
 complete -c rbgp -n "__fish_rbgp_using_subcommand orr" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand orr" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand orr" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand orr" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand orr" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand orr" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand orr" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand orr" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1070,7 +1070,8 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and not __fish_seen_
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and not __fish_seen_subcommand_from advertised received add delete help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and not __fish_seen_subcommand_from advertised received add delete help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and not __fish_seen_subcommand_from advertised received add delete help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and not __fish_seen_subcommand_from advertised received add delete help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and not __fish_seen_subcommand_from advertised received add delete help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''
+2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and not __fish_seen_subcommand_from advertised received add delete help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and not __fish_seen_subcommand_from advertised received add delete help" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and not __fish_seen_subcommand_from advertised received add delete help" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1086,7 +1087,8 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from advertised" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from advertised" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from advertised" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from advertised" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from advertised" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''
+2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from advertised" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from advertised" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from advertised" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1097,7 +1099,8 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from received" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from received" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from received" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from received" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from received" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''
+2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from received" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from received" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from received" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1112,7 +1115,8 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from add" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from add" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from add" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from add" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from add" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''
+2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from add" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from add" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from add" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1126,7 +1130,8 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from delete" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from delete" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from delete" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''
+2\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from delete" -l allow-missing -d 'Succeed and report "not present" when no injected rule matches'
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from delete" -l override-owner -d 'Delete the injected rule whatever its lease owner, for example a stuck filter whose controller is gone'
 complete -c rbgp -n "__fish_rbgp_using_subcommand flowspec; and __fish_seen_subcommand_from delete" -s j -l json -d 'Output in JSON format'
@@ -1146,7 +1151,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and not __fish_seen_subc
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and not __fish_seen_subcommand_from best received advertised explain add-mac-ip add-imet add-ip-prefix delete-mac-ip delete-imet delete-ip-prefix clear-duplicate-mac duplicate-mac-quarantines es runtime instances nexthops managed-netdevs vrfs diagnose help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and not __fish_seen_subcommand_from best received advertised explain add-mac-ip add-imet add-ip-prefix delete-mac-ip delete-imet delete-ip-prefix clear-duplicate-mac duplicate-mac-quarantines es runtime instances nexthops managed-netdevs vrfs diagnose help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and not __fish_seen_subcommand_from best received advertised explain add-mac-ip add-imet add-ip-prefix delete-mac-ip delete-imet delete-ip-prefix clear-duplicate-mac duplicate-mac-quarantines es runtime instances nexthops managed-netdevs vrfs diagnose help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and not __fish_seen_subcommand_from best received advertised explain add-mac-ip add-imet add-ip-prefix delete-mac-ip delete-imet delete-ip-prefix clear-duplicate-mac duplicate-mac-quarantines es runtime instances nexthops managed-netdevs vrfs diagnose help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and not __fish_seen_subcommand_from best received advertised explain add-mac-ip add-imet add-ip-prefix delete-mac-ip delete-imet delete-ip-prefix clear-duplicate-mac duplicate-mac-quarantines es runtime instances nexthops managed-netdevs vrfs diagnose help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and not __fish_seen_subcommand_from best received advertised explain add-mac-ip add-imet add-ip-prefix delete-mac-ip delete-imet delete-ip-prefix clear-duplicate-mac duplicate-mac-quarantines es runtime instances nexthops managed-netdevs vrfs diagnose help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and not __fish_seen_subcommand_from best received advertised explain add-mac-ip add-imet add-ip-prefix delete-mac-ip delete-imet delete-ip-prefix clear-duplicate-mac duplicate-mac-quarantines es runtime instances nexthops managed-netdevs vrfs diagnose help" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and not __fish_seen_subcommand_from best received advertised explain add-mac-ip add-imet add-ip-prefix delete-mac-ip delete-imet delete-ip-prefix clear-duplicate-mac duplicate-mac-quarantines es runtime instances nexthops managed-netdevs vrfs diagnose help" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1184,7 +1189,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from best" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from best" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from best" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from best" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from best" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from best" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from best" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from best" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1201,7 +1206,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from received" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from received" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from received" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from received" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from received" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from received" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from received" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from received" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1218,7 +1223,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from advertised" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from advertised" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from advertised" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from advertised" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from advertised" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from advertised" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from advertised" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from advertised" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1228,7 +1233,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from explain" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from explain" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from explain" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from explain" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from explain" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from explain" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from explain" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from explain" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1254,7 +1259,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-mac-ip" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-mac-ip" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-mac-ip" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-mac-ip" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-mac-ip" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-mac-ip" -l no-vxlan-encap -d 'Disable the RFC 8365 VXLAN encapsulation ext community'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-mac-ip" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-mac-ip" -l no-color -d 'Disable colored output'
@@ -1270,7 +1275,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-imet" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-imet" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-imet" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-imet" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-imet" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-imet" -l no-vxlan-encap -d 'Disable the RFC 8365 VXLAN encapsulation ext community'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-imet" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-imet" -l no-color -d 'Disable colored output'
@@ -1289,7 +1294,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-ip-prefix" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-ip-prefix" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-ip-prefix" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-ip-prefix" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-ip-prefix" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-ip-prefix" -l no-vxlan-encap -d 'Disable the RFC 8365 VXLAN encapsulation ext community'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-ip-prefix" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from add-ip-prefix" -l no-color -d 'Disable colored output'
@@ -1304,7 +1309,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-mac-ip" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-mac-ip" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-mac-ip" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-mac-ip" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-mac-ip" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-mac-ip" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-mac-ip" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-mac-ip" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1317,7 +1322,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-imet" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-imet" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-imet" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-imet" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-imet" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-imet" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-imet" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-imet" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1330,7 +1335,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-ip-prefix" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-ip-prefix" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-ip-prefix" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-ip-prefix" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-ip-prefix" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-ip-prefix" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-ip-prefix" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from delete-ip-prefix" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1342,7 +1347,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from clear-duplicate-mac" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from clear-duplicate-mac" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from clear-duplicate-mac" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from clear-duplicate-mac" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from clear-duplicate-mac" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from clear-duplicate-mac" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from clear-duplicate-mac" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from clear-duplicate-mac" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1352,7 +1357,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from duplicate-mac-quarantines" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from duplicate-mac-quarantines" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from duplicate-mac-quarantines" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from duplicate-mac-quarantines" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from duplicate-mac-quarantines" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from duplicate-mac-quarantines" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from duplicate-mac-quarantines" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from duplicate-mac-quarantines" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1362,7 +1367,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from es" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from es" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from es" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from es" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from es" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from es" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from es" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from es" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1376,7 +1381,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from runtime" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from runtime" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from runtime" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from runtime" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from runtime" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from runtime" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from runtime" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from runtime" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1386,7 +1391,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from instances" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from instances" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from instances" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from instances" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from instances" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from instances" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from instances" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from instances" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1396,7 +1401,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from nexthops" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from nexthops" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from nexthops" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from nexthops" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from nexthops" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from nexthops" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from nexthops" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from nexthops" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1406,7 +1411,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from managed-netdevs" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from managed-netdevs" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from managed-netdevs" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from managed-netdevs" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from managed-netdevs" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from managed-netdevs" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from managed-netdevs" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from managed-netdevs" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1416,7 +1421,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from vrfs" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from vrfs" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from vrfs" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from vrfs" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from vrfs" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from vrfs" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from vrfs" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from vrfs" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1426,7 +1431,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcomma
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from diagnose" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from diagnose" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from diagnose" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from diagnose" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from diagnose" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from diagnose" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from diagnose" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand evpn; and __fish_seen_subcommand_from diagnose" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1580,7 +1585,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand health" -l tls-ca -d 'PEM CA b
 complete -c rbgp -n "__fish_rbgp_using_subcommand health" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand health" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand health" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand health" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand health" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand health" -l liveness -d 'Check only authenticated gRPC responsiveness, without actor readiness or topology'
 complete -c rbgp -n "__fish_rbgp_using_subcommand health" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand health" -l no-color -d 'Disable colored output'
@@ -1613,7 +1618,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand shutdown" -l tls-ca -d 'PEM CA
 complete -c rbgp -n "__fish_rbgp_using_subcommand shutdown" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand shutdown" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand shutdown" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand shutdown" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand shutdown" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand shutdown" -s y -l yes -d 'Skip the confirmation prompt (asked only on a terminal)'
 complete -c rbgp -n "__fish_rbgp_using_subcommand shutdown" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand shutdown" -l no-color -d 'Disable colored output'
@@ -1634,7 +1639,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand gshut" -l tls-ca -d 'PEM CA bu
 complete -c rbgp -n "__fish_rbgp_using_subcommand gshut" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand gshut" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand gshut" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand gshut" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand gshut" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand gshut" -l all -d 'Toggle every currently-managed peer'
 complete -c rbgp -n "__fish_rbgp_using_subcommand gshut" -l clear -d 'Clear instead of enabling'
 complete -c rbgp -n "__fish_rbgp_using_subcommand gshut" -s y -l yes -d 'Skip the confirmation prompt for an all-peers change (asked only on a terminal)'
@@ -1657,7 +1662,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and not __fish_seen_su
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and not __fish_seen_subcommand_from list check fmt test compare get set delete chain stats counters explain conditional-advertisements conditional help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and not __fish_seen_subcommand_from list check fmt test compare get set delete chain stats counters explain conditional-advertisements conditional help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and not __fish_seen_subcommand_from list check fmt test compare get set delete chain stats counters explain conditional-advertisements conditional help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and not __fish_seen_subcommand_from list check fmt test compare get set delete chain stats counters explain conditional-advertisements conditional help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and not __fish_seen_subcommand_from list check fmt test compare get set delete chain stats counters explain conditional-advertisements conditional help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and not __fish_seen_subcommand_from list check fmt test compare get set delete chain stats counters explain conditional-advertisements conditional help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and not __fish_seen_subcommand_from list check fmt test compare get set delete chain stats counters explain conditional-advertisements conditional help" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and not __fish_seen_subcommand_from list check fmt test compare get set delete chain stats counters explain conditional-advertisements conditional help" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1682,7 +1687,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from list" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from list" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from list" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from list" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from list" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from list" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from list" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from list" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1733,7 +1738,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from test" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from test" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from test" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from test" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from test" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from test" -l all -d 'Evaluate every route in the snapshot (the default)'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from test" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from test" -l no-color -d 'Disable colored output'
@@ -1751,7 +1756,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from compare" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from compare" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from compare" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from compare" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from compare" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from compare" -l all -d 'Evaluate every route in the snapshot (the default)'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from compare" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from compare" -l no-color -d 'Disable colored output'
@@ -1762,7 +1767,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from get" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from get" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from get" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from get" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from get" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from get" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from get" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from get" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1773,7 +1778,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from set" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from set" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from set" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from set" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from set" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from set" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from set" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from set" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1783,7 +1788,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from delete" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from delete" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from delete" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from delete" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from delete" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from delete" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1793,7 +1798,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from chain" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from chain" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from chain" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from chain" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from chain" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from chain" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from chain" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from chain" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1813,7 +1818,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from stats" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from stats" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from stats" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from stats" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from stats" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from stats" -l allow-partial -d 'Return usable fleet import rows when selected sessions exit'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from stats" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from stats" -l no-color -d 'Disable colored output'
@@ -1828,7 +1833,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from counters" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from counters" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from counters" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from counters" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from counters" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from counters" -l allow-partial -d 'Return usable fleet import rows when selected sessions exit'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from counters" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from counters" -l no-color -d 'Disable colored output'
@@ -1844,7 +1849,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from explain" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from explain" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from explain" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from explain" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from explain" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from explain" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from explain" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from explain" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1854,7 +1859,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional-advertisements" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional-advertisements" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional-advertisements" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional-advertisements" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional-advertisements" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional-advertisements" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional-advertisements" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional-advertisements" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1864,7 +1869,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcom
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand policy; and __fish_seen_subcommand_from conditional" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1887,7 +1892,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and not __fish_s
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and not __fish_seen_subcommand_from list get set delete help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and not __fish_seen_subcommand_from list get set delete help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and not __fish_seen_subcommand_from list get set delete help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and not __fish_seen_subcommand_from list get set delete help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and not __fish_seen_subcommand_from list get set delete help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and not __fish_seen_subcommand_from list get set delete help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and not __fish_seen_subcommand_from list get set delete help" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and not __fish_seen_subcommand_from list get set delete help" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1902,7 +1907,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from list" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from list" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from list" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from list" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from list" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from list" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from list" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from list" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1912,7 +1917,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from get" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from get" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from get" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from get" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from get" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from get" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from get" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from get" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1923,7 +1928,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from set" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from set" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from set" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from set" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from set" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from set" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from set" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from set" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1933,7 +1938,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from delete" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from delete" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from delete" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from delete" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from delete" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand neighbor-set; and __fish_seen_subcommand_from delete" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1948,7 +1953,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and not __fish_see
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and not __fish_seen_subcommand_from list get set delete attach detach help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and not __fish_seen_subcommand_from list get set delete attach detach help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and not __fish_seen_subcommand_from list get set delete attach detach help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and not __fish_seen_subcommand_from list get set delete attach detach help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and not __fish_seen_subcommand_from list get set delete attach detach help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and not __fish_seen_subcommand_from list get set delete attach detach help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and not __fish_seen_subcommand_from list get set delete attach detach help" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and not __fish_seen_subcommand_from list get set delete attach detach help" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1965,7 +1970,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_su
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from list" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from list" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from list" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from list" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from list" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from list" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from list" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from list" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1975,7 +1980,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_su
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from get" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from get" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from get" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from get" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from get" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from get" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from get" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from get" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1986,7 +1991,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_su
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from set" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from set" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from set" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from set" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from set" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from set" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from set" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from set" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -1996,7 +2001,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_su
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from delete" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from delete" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from delete" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from delete" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from delete" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from delete" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -2007,7 +2012,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_su
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from attach" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from attach" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from attach" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from attach" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from attach" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from attach" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from attach" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from attach" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -2017,7 +2022,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_su
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from detach" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from detach" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from detach" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from detach" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from detach" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from detach" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from detach" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand peer-group; and __fish_seen_subcommand_from detach" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -2034,7 +2039,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and not __fi
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and not __fish_seen_subcommand_from list add delete help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and not __fish_seen_subcommand_from list add delete help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and not __fish_seen_subcommand_from list add delete help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and not __fish_seen_subcommand_from list add delete help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and not __fish_seen_subcommand_from list add delete help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and not __fish_seen_subcommand_from list add delete help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and not __fish_seen_subcommand_from list add delete help" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and not __fish_seen_subcommand_from list add delete help" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -2048,7 +2053,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_s
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from list" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from list" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from list" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from list" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from list" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from list" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from list" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from list" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -2061,7 +2066,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_s
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from add" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from add" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from add" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from add" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from add" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from add" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from add" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from add" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -2071,7 +2076,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_s
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from delete" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from delete" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from delete" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from delete" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from delete" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand dynamic-neighbor; and __fish_seen_subcommand_from delete" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -2085,7 +2090,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and not __fish_seen
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and not __fish_seen_subcommand_from list set delete help" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and not __fish_seen_subcommand_from list set delete help" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and not __fish_seen_subcommand_from list set delete help" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and not __fish_seen_subcommand_from list set delete help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and not __fish_seen_subcommand_from list set delete help" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and not __fish_seen_subcommand_from list set delete help" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and not __fish_seen_subcommand_from list set delete help" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and not __fish_seen_subcommand_from list set delete help" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -2099,7 +2104,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_sub
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from list" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -2118,7 +2123,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_sub
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from set" -s h -l help -d 'Print help (see more with \'--help\')'
@@ -2128,7 +2133,7 @@ complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_sub
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from delete" -l tls-cert -d 'PEM client certificate chain for mTLS (requires --tls-key)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from delete" -l tls-key -d 'PEM client private key for mTLS (requires --tls-cert)' -r -F
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from delete" -l tls-server-name -d 'Server certificate name to verify instead of the HTTPS address host' -r
-complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor and summary, 1 elsewhere)' -r -f -a "1\t''"
+complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from delete" -l json-version -d 'Wrap supported JSON documents in a versioned envelope (requires --json; major 2 for neighbor, summary, and flowspec; 1 elsewhere)' -r -f -a "1\t''"
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from delete" -s j -l json -d 'Output in JSON format'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from delete" -l no-color -d 'Disable colored output'
 complete -c rbgp -n "__fish_rbgp_using_subcommand fib-table; and __fish_seen_subcommand_from delete" -s h -l help -d 'Print help (see more with \'--help\')'

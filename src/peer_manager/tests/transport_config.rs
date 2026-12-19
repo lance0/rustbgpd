@@ -275,6 +275,8 @@ fn build_transport_config_reflects_every_transport_field() {
             None,
             None,
             Some(18),
+            Some(19),
+            Some(20),
         ]),
         max_prefix_action: rustbgpd_transport::MaxPrefixAction::Shutdown,
         max_prefix_warning_percent: None,
@@ -309,6 +311,7 @@ fn build_transport_config_reflects_every_transport_field() {
         per_client_best: true,
         next_hop_ownership_strict_peer: true,
         interpret_rfc1997: false,
+        accept_origin_validation_state: true,
         rs_control_communities: true,
         remove_private_as: rustbgpd_transport::RemovePrivateAs::All,
         discard_path_attributes: std::sync::Arc::from([4, 8]),
@@ -374,6 +377,7 @@ fn build_transport_config_reflects_every_transport_field() {
         slow_peer_isolation,
         fast_external_failover,
         interpret_rfc1997,
+        accept_origin_validation_state,
         rs_control_communities,
         remove_private_as,
         add_path_receive,
@@ -511,6 +515,10 @@ fn build_transport_config_reflects_every_transport_field() {
     // (false) differs from the TransportConfig::new default (true), so a
     // dropped assignment fails here rather than shipping silently.
     assert_eq!(t.interpret_rfc1997, *interpret_rfc1997, "interpret_rfc1997");
+    assert_eq!(
+        t.accept_origin_validation_state, *accept_origin_validation_state,
+        "accept_origin_validation_state"
+    );
     // RFC 7947 control communities: fixture value (true) differs from the
     // TransportConfig::new default (false) — a dropped assignment fails
     // here rather than shipping silently.

@@ -35,7 +35,7 @@ mod typeck;
 
 pub use ast::{CallArg, ParamType};
 pub use coverage::{
-    CoverageReport, Lint, LintKind, PolicyCoverage, PolicyTestStatus, TermCoverage,
+    BranchCoverage, CoverageReport, Lint, LintKind, PolicyCoverage, PolicyTestStatus, TermCoverage,
 };
 pub use diag::{Diagnostic, DiagnosticCode, Diagnostics, Span, Spanned, closest_matches};
 pub use fmt::{FmtError, format_rpol};
@@ -306,7 +306,7 @@ impl RpolFile {
             &mut store,
             Some(&mut accum),
         );
-        (report, accum.finish(&self.file))
+        (report, accum.finish(&self.file, self.tables()))
     }
 
     /// The static lints of the compilation unit (unused sets, datasets

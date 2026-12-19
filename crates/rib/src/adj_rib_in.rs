@@ -48,7 +48,8 @@ use crate::route::{
 };
 use crate::slab::RouteSlab;
 use crate::update::RpkiValidationCounts;
-use crate::update::{RouteQueryKey, route_query_key};
+use crate::update::{PageSource, RouteQueryKey, route_query_key};
+use std::cmp::Ordering;
 
 #[cfg(not(test))]
 type IndexedPathId = u32;
@@ -85,6 +86,34 @@ enum PathIndexIter<'a, V> {
     One(Option<(u32, V)>),
     Small(std::slice::Iter<'a, (IndexedPathId, V)>),
     Many(std::collections::btree_map::Range<'a, IndexedPathId, V>),
+}
+
+/// Pick the ordered Adj-RIB-In walk without boxing or collecting the page.
+enum OrderedPathsIter<A, B> {
+    Uniform(A),
+    Mixed(B),
+}
+
+impl<A, B> Iterator for OrderedPathsIter<A, B>
+where
+    A: Iterator,
+    B: Iterator<Item = A::Item>,
+{
+    type Item = A::Item;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Uniform(iter) => iter.next(),
+            Self::Mixed(iter) => iter.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Uniform(iter) => iter.size_hint(),
+            Self::Mixed(iter) => iter.size_hint(),
+        }
+    }
 }
 
 impl<V: Copy> Iterator for PathIndexIter<'_, V> {
@@ -822,6 +851,10 @@ impl<K: Eq + std::hash::Hash, R: RetainedRoute> PathSlab<K, R> {
 #[derive(Debug)]
 pub struct AdjRibIn {
     peer: PeerId,
+    /// Stored unicast routes whose source peer is not this table's owner.
+    /// Production writes keep this zero, so per-prefix path IDs are already
+    /// in query order; a synthesized mixed-source table falls back to sorting.
+    foreign_source_routes: usize,
     /// Unicast route bodies, stored densely behind `u32` handles (LAN-335).
     /// The `(prefix, path_id)` identity lives on the routes themselves and in
     /// `prefix_index`; there is no separate keyed route map — a hashbrown
@@ -837,6 +870,16 @@ pub struct AdjRibIn {
     prefix_index: FamilyPrefixMap<PathIndex<u32>>,
     /// Route keys where `LLGR_STALE` was injected locally by this daemon.
     llgr_stale_local_tags: ShardedMap<(Prefix, u32), ()>,
+    /// Unicast routes already stale when a later session's routes were
+    /// marked, each with the generation of the first such mark. A
+    /// replacement, withdrawal or removal drops the key as it happens, so
+    /// every entry is a route no later session has supplied. Absent until
+    /// a mark finds one and freed when the last entry goes.
+    #[expect(
+        clippy::box_collection,
+        reason = "one pointer per peer; the table header would add 40 bytes to every peer while the set is almost always absent"
+    )]
+    inherited: Option<Box<std::collections::HashMap<(Prefix, u32), u32>>>,
     /// Exact `(prefix, path_id)` counts by RPKI state for IPv4 unicast.
     rpki_counts_v4: RpkiValidationCounts,
     /// Exact `(prefix, path_id)` counts by RPKI state for IPv6 unicast.
@@ -974,6 +1017,9 @@ impl AdjRibIn {
             }
             visit();
             if let Some(route) = self.routes.pop_retiring_slot() {
+                if route.peer != self.peer {
+                    self.foreign_source_routes -= 1;
+                }
                 let ids = self
                     .prefix_index
                     .get_mut(&route.prefix)
@@ -1005,10 +1051,12 @@ impl AdjRibIn {
         let flowspec_capacity = flowspec_capacity.max(4);
         Self {
             peer,
+            foreign_source_routes: 0,
             routes: RouteSlab::with_capacity(route_capacity),
             unicast_stale: StaleCounters::default(),
             prefix_index: FamilyPrefixMap::default(),
             llgr_stale_local_tags: ShardedMap::default(),
+            inherited: None,
             rpki_counts_v4: RpkiValidationCounts::default(),
             rpki_counts_v6: RpkiValidationCounts::default(),
             flowspec_routes: StaleTracked::with_capacity(flowspec_capacity),
@@ -1133,15 +1181,20 @@ impl AdjRibIn {
             self.llgr_stale_local_tags
                 .remove(&(route.prefix, route.path_id));
         }
+        if self.inherited.is_some() {
+            self.forget_inherited(&(route.prefix, route.path_id));
+        }
 
         let prefix = route.prefix;
         let path_id = route.path_id;
+        let foreign_source = route.peer != self.peer;
         let ids = self.prefix_index.entry_or_default(prefix);
         if let Some(handle) = ids.get(path_id) {
             let previous = self
                 .routes
                 .get(handle)
                 .expect("Adj-RIB-In prefix index references a live route");
+            let previous_foreign_source = previous.peer != self.peer;
             let previous_state = previous.validation_state;
             let displaced = !std::sync::Arc::ptr_eq(&previous.attributes, &route.attributes);
             // A re-advertisement replaces a stale path with a fresh one.
@@ -1156,6 +1209,13 @@ impl AdjRibIn {
                 counts.increment(route.validation_state);
             }
             self.routes.set(handle, route);
+            if previous_foreign_source != foreign_source {
+                if foreign_source {
+                    self.foreign_source_routes += 1;
+                } else {
+                    self.foreign_source_routes -= 1;
+                }
+            }
             displaced
         } else {
             match prefix {
@@ -1163,6 +1223,9 @@ impl AdjRibIn {
                 Prefix::V6(_) => self.rpki_counts_v6.increment(route.validation_state),
             }
             self.unicast_stale.shift(None, route.retention());
+            if foreign_source {
+                self.foreign_source_routes += 1;
+            }
             let handle = self.routes.insert(route);
             ids.insert(path_id, handle);
             false
@@ -1211,6 +1274,12 @@ impl AdjRibIn {
             self.prefix_index.remove(prefix);
         }
         let route = self.routes.remove(handle)?;
+        if route.peer != self.peer {
+            self.foreign_source_routes -= 1;
+        }
+        if self.inherited.is_some() {
+            self.forget_inherited(&(route.prefix, route.path_id));
+        }
         self.unicast_stale.shift(route.retention(), None);
         match route.prefix {
             Prefix::V4(_) => self.rpki_counts_v4.decrement(route.validation_state),
@@ -1227,6 +1296,8 @@ impl AdjRibIn {
     /// attribute sets the dropped routes were the last users of.
     pub fn clear(&mut self) {
         self.routes.clear();
+        self.foreign_source_routes = 0;
+        self.inherited = None;
         self.unicast_stale = StaleCounters::default();
         self.prefix_index.clear();
         self.rpki_counts_v4 = RpkiValidationCounts::default();
@@ -1355,17 +1426,103 @@ impl AdjRibIn {
         family: Option<Afi>,
     ) -> impl Iterator<Item = &Route> {
         let routes = &self.routes;
-        self.prefix_index
-            .iter_from(crate::update::route_query_start_prefix(after, family))
-            .flat_map(move |(_, ids)| {
-                let mut ordered: SmallVec<[(u32, u32); 1]> = ids.iter().collect();
-                ordered
-                    .sort_unstable_by_key(|(_, handle)| routes.get(*handle).map(route_query_key));
-                ordered
+        let start = crate::update::route_query_start_prefix(after, family);
+        if self.foreign_source_routes == 0 {
+            let source = PageSource::of(self.peer);
+            OrderedPathsIter::Uniform(
+                self.prefix_index
+                    .iter_from(start)
+                    .flat_map(move |(prefix, ids)| {
+                        let after_id = after.and_then(|cursor| {
+                            if cursor.0 != prefix {
+                                return None;
+                            }
+                            match source.cmp(&cursor.1) {
+                                Ordering::Less => Some(u32::MAX),
+                                Ordering::Equal => Some(cursor.2),
+                                Ordering::Greater => None,
+                            }
+                        });
+                        ids.iter_after(after_id)
+                            .filter_map(move |(_, handle)| routes.get(handle))
+                    })
+                    .filter(move |route| {
+                        after.is_none_or(|cursor| route_query_key(route) > cursor)
+                    }),
+            )
+        } else {
+            OrderedPathsIter::Mixed(
+                self.prefix_index
+                    .iter_from(start)
+                    .flat_map(move |(_, ids)| {
+                        let mut ordered: SmallVec<[(u32, u32); 1]> = ids.iter().collect();
+                        ordered.sort_unstable_by_key(|(_, handle)| {
+                            routes.get(*handle).map(route_query_key)
+                        });
+                        ordered
+                            .into_iter()
+                            .filter_map(move |(_, handle)| routes.get(handle))
+                    })
+                    .filter(move |route| {
+                        after.is_none_or(|cursor| route_query_key(route) > cursor)
+                    }),
+            )
+        }
+    }
+
+    /// Ordered exact-prefix walk with the same path-ID seek as
+    /// [`Self::iter_ordered_family_from`].
+    pub(crate) fn iter_ordered_prefix_from(
+        &self,
+        prefix: Prefix,
+        after: Option<RouteQueryKey>,
+    ) -> impl Iterator<Item = &Route> {
+        let routes = &self.routes;
+        let paths = self
+            .prefix_index
+            .get(&prefix)
+            .filter(|_| after.is_none_or(|cursor| cursor.0 <= prefix));
+        if self.foreign_source_routes == 0 {
+            let source = PageSource::of(self.peer);
+            let after_id = after.and_then(|cursor| {
+                if cursor.0 != prefix {
+                    return None;
+                }
+                match source.cmp(&cursor.1) {
+                    Ordering::Less => Some(u32::MAX),
+                    Ordering::Equal => Some(cursor.2),
+                    Ordering::Greater => None,
+                }
+            });
+            OrderedPathsIter::Uniform(
+                paths
                     .into_iter()
-                    .filter_map(move |(_, handle)| routes.get(handle))
-            })
-            .filter(move |route| after.is_none_or(|cursor| route_query_key(route) > cursor))
+                    .flat_map(move |ids| {
+                        ids.iter_after(after_id)
+                            .filter_map(move |(_, handle)| routes.get(handle))
+                    })
+                    .filter(move |route| {
+                        after.is_none_or(|cursor| route_query_key(route) > cursor)
+                    }),
+            )
+        } else {
+            OrderedPathsIter::Mixed(
+                paths
+                    .into_iter()
+                    .flat_map(move |ids| {
+                        let mut ordered: SmallVec<[(u32, u32); 1]> = ids.iter().collect();
+                        ordered.sort_unstable_by_key(|(_, handle)| {
+                            routes.get(*handle).map(route_query_key)
+                        });
+                        ordered
+                            .into_iter()
+                            .filter_map(move |(_, handle)| routes.get(handle))
+                    })
+                    .filter(move |route| {
+                        after.is_none_or(|cursor| route_query_key(route) > cursor)
+                    }),
+            )
+        }
     }
 
     /// Resume a received-candidate scan inside one covering prefix, including
@@ -1567,6 +1724,11 @@ impl AdjRibIn {
             )
     }
 
+    /// Number of stored paths for one exact prefix.
+    pub(crate) fn prefix_path_count(&self, prefix: &Prefix) -> usize {
+        self.prefix_index.get(prefix).map_or(0, PathIndex::len)
+    }
+
     /// Iterate all paths of one exact prefix through its existing index.
     pub fn iter_prefix(&self, prefix: &Prefix) -> impl Iterator<Item = &Route> + use<'_> {
         self.iter_prefix_after(prefix, None)
@@ -1594,15 +1756,20 @@ impl AdjRibIn {
     /// Returns the prefixes of previously GR-stale routes removed at this
     /// reset. LLGR-stale routes keep their original per-family deadline.
     pub fn mark_stale(&mut self, family: (Afi, Safi)) -> Vec<Prefix> {
-        self.mark_stale_with_checkpoint(family, false, &mut || {})
+        self.mark_stale_with_checkpoint(family, false, None, &mut || {})
     }
 
     /// [`Self::mark_stale`] checkpointing every slot visited (vacancies
     /// included), removal and scratch retirement.
+    ///
+    /// With `inherit`, a route still stale after the consecutive-restart
+    /// deletion and not yet recorded is recorded as inherited under that
+    /// generation, in the same walk.
     pub(crate) fn mark_stale_with_checkpoint(
         &mut self,
         family: (Afi, Safi),
         retain_gr_stale: bool,
+        inherit: Option<u32>,
         checkpoint: &mut impl FnMut(),
     ) -> Vec<Prefix> {
         // Only unicast routes live in the slab (`route_matches_family`).
@@ -1619,13 +1786,71 @@ impl AdjRibIn {
             let Some(route) = route else {
                 continue;
             };
-            if route_matches_family(route, family) && !route.is_llgr_stale {
+            if !route_matches_family(route, family) {
+                continue;
+            }
+            if let Some(generation) = inherit
+                && (route.is_stale || route.is_llgr_stale)
+            {
+                self.inherited
+                    .get_or_insert_default()
+                    .entry((route.prefix, route.path_id))
+                    .or_insert(generation);
+            }
+            if !route.is_llgr_stale {
                 let before = route.retention();
                 route.is_stale = true;
                 self.unicast_stale.shift(before, route.retention());
             }
         }
         deleted
+    }
+
+    /// Drop one inherited key, freeing the record with its last entry.
+    fn forget_inherited(&mut self, key: &(Prefix, u32)) {
+        if let Some(inherited) = self.inherited.as_mut()
+            && inherited.remove(key).is_some()
+            && inherited.is_empty()
+        {
+            self.inherited = None;
+        }
+    }
+
+    /// Forget every inherited key.
+    pub(crate) fn clear_inherited(&mut self) {
+        self.inherited = None;
+    }
+
+    /// Inherited unicast keys whose generation `ends` accepts and whose
+    /// route is still stale, checkpointing each entry visited.
+    pub(crate) fn inherited_keys_with_checkpoint(
+        &self,
+        ends: impl Fn(u32) -> bool,
+        checkpoint: &mut impl FnMut(),
+    ) -> Vec<(Prefix, u32)> {
+        let Some(inherited) = self.inherited.as_deref() else {
+            return Vec::new();
+        };
+        let mut keys = Vec::new();
+        for (&(prefix, path_id), &generation) in inherited {
+            checkpoint();
+            if ends(generation)
+                && self
+                    .get(&prefix, path_id)
+                    .is_some_and(|route| route.is_stale || route.is_llgr_stale)
+            {
+                keys.push((prefix, path_id));
+            }
+        }
+        keys
+    }
+
+    /// Inherited keys held, for tests.
+    #[cfg(test)]
+    pub(crate) fn inherited_len(&self) -> usize {
+        self.inherited
+            .as_deref()
+            .map_or(0, std::collections::HashMap::len)
     }
 
     /// Clear the stale flag on routes matching the given address family.
@@ -4609,6 +4834,39 @@ mod tests {
         );
     }
 
+    #[test]
+    fn foreign_source_routes_track_replacement_withdrawal_and_clear() {
+        let (base, _, _) = crowded_path_routes(0);
+        let owner = base.peer;
+        let foreign = PeerId::from_ipv4(Ipv4Addr::new(10, 0, 0, 2));
+        let mut rib = AdjRibIn::new(owner);
+        let mut route = base.clone();
+        route.path_id = 7;
+        route.peer = foreign;
+        rib.insert(route);
+        assert_eq!(rib.foreign_source_routes, 1);
+
+        let mut replacement = base.clone();
+        replacement.path_id = 7;
+        rib.insert(replacement);
+        assert_eq!(rib.foreign_source_routes, 0);
+
+        let mut withdrawn = base.clone();
+        withdrawn.path_id = 9;
+        withdrawn.peer = foreign;
+        rib.insert(withdrawn.clone());
+        assert!(rib.withdraw(&withdrawn.prefix, withdrawn.path_id));
+        assert_eq!(rib.foreign_source_routes, 0);
+
+        let mut cleared = base.clone();
+        cleared.path_id = 11;
+        cleared.peer = foreign;
+        rib.insert(cleared);
+        assert_eq!(rib.foreign_source_routes, 1);
+        rib.clear();
+        assert_eq!(rib.foreign_source_routes, 0);
+    }
+
     fn insert_llgr_bound_routes(
         rib: &mut AdjRibIn,
         index: u32,
@@ -5554,7 +5812,7 @@ mod tests {
         // N retains both. Without N, GR-stale routes are deleted while
         // LLGR-stale routes keep their flags and community.
         assert_eq!(
-            rib.mark_stale_with_checkpoint((Afi::Ipv4, Safi::Unicast), true, &mut || {}),
+            rib.mark_stale_with_checkpoint((Afi::Ipv4, Safi::Unicast), true, None, &mut || {}),
             []
         );
         let deleted = rib.mark_stale((Afi::Ipv4, Safi::Unicast));

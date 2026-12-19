@@ -56,6 +56,76 @@ fn drain_wire(receiver: &mut mpsc::Receiver<OutboundRouteUpdate>) -> Wire {
     (withdrawn, announced)
 }
 
+#[test]
+fn small_controlled_pcb_handback_preserves_a_missed_withdrawal() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let old = community_chain(0xFDE8_2101);
+    let new = community_chain(0xFDE8_2102);
+    let peers = [1, 2].map(|i| peer_v4(Ipv4Addr::new(10, 42, 0, i)));
+    let mut receivers = peers.map(|peer| {
+        manager.handle_update(RibUpdate::SetPeerRsControl {
+            peer,
+            session_id: 0,
+            rs_control_asn: Some(64_500),
+        });
+        register_direct_pcb_peer_capacity(
+            &mut manager,
+            peer,
+            Some(old.clone()),
+            Arc::new(CohortExactEncoder {
+                owner: if peer == peers[0] { 1 } else { 2 },
+                profile: 23,
+                max_len: 4_096,
+                generation: AtomicUsize::new(0),
+                advance_generation: false,
+                probes: Arc::default(),
+                reuses: Arc::default(),
+            }),
+            8,
+        )
+    });
+    let missed = Prefix::V4(fixture_prefix(0));
+    let kept = Prefix::V4(fixture_prefix(1));
+    distribute_direct_routes(
+        &mut manager,
+        Ipv4Addr::new(192, 0, 2, 42),
+        [fixture_prefix(0), fixture_prefix(1)],
+    );
+    for receiver in &mut receivers {
+        assert!(drain_wire(receiver).1.iter().any(|(p, _)| *p == missed));
+    }
+
+    // The source tombstone is the only remaining proof of the withdrawal.
+    let mover = peers[0];
+    manager.pending_group_admitted.set_test_peer_limit(0);
+    owe_withdrawal(&mut manager, mover, &mut receivers[0], missed);
+    assert!(manager.admission_proof_refused(mover));
+    assert_eq!(drain_wire(&mut receivers[1]).0, [(missed, 0)]);
+    let source = manager.grouped_member_of(mover).unwrap();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&peers, &new),
+        reply,
+    });
+    let pending = response.try_recv().unwrap().unwrap();
+    assert_eq!(pending, [mover]);
+    assert_eq!(manager.grouped_member_of(mover), Some(source));
+    assert_eq!(manager.export_policy_for(mover), Some(&old));
+    assert_eq!(manager.export_policy_for(peers[1]), Some(&new));
+    assert!(receivers[0].try_recv().is_err());
+    finish_paced_replacements(&mut manager, pending, &new);
+    manager.resync_dirty_peers_bounded();
+    let (withdrawn, announced) = drain_wire(&mut receivers[0]);
+    assert_eq!(withdrawn, [(missed, 0)]);
+    assert!(
+        announced
+            .iter()
+            .any(|(p, c)| *p == kept && c.contains(&0xFDE8_2102))
+    );
+    assert!(!manager.dirty_peers.contains(&mover));
+}
+
 /// A clean cohort admits only clean members, so its commit can never meet a
 /// dirty mover. A member that owes a withdrawal sends the cohort to the
 /// authoritative path before anything is emitted. That path moves the member

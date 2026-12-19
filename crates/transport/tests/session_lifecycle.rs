@@ -119,6 +119,7 @@ fn transport_config(addr: SocketAddr) -> TransportConfig {
         per_client_best: false,
         next_hop_ownership_strict_peer: false,
         interpret_rfc1997: true,
+        accept_origin_validation_state: false,
         rs_control_communities: false,
         remove_private_as: rustbgpd_transport::RemovePrivateAs::Disabled,
         discard_path_attributes: std::sync::Arc::from([]),

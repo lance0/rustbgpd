@@ -11,7 +11,10 @@ use rustbgpd_rib::{
 };
 use rustbgpd_wire::{Afi, Prefix, VpnRouteKey};
 
-use super::{ExceededPath, MaxPrefixScope, PathCapKey, PeerSession};
+use super::{
+    BgpLsFamily, BgpLsRibRoute, BgpLsRouteKey, ExceededPath, MaxPrefixScope, PathCapKey,
+    PeerSession,
+};
 use crate::config::{MaxPrefixAction, PrefixLimitFamily};
 
 /// One VPN or labeled announcement under negotiated Add-Path receive, as the
@@ -122,6 +125,10 @@ impl PeerSession {
                 self.flowspec_counts[afi_index(afi)]
             }
             PrefixLimitFamily::Rtc => self.known_rtc.len(),
+            PrefixLimitFamily::LinkState => self.known_bgpls[BgpLsFamily::LinkState as usize].len(),
+            PrefixLimitFamily::LinkStateVpn => {
+                self.known_bgpls[BgpLsFamily::LinkStateVpn as usize].len()
+            }
         }
     }
 
@@ -217,6 +224,31 @@ impl PeerSession {
                     _ => PrefixLimitFamily::Ipv4Flowspec,
                 };
                 let accepted = session.known_flowspec.contains(&key);
+                (family, key, accepted)
+            },
+        );
+    }
+
+    pub(super) fn forget_bgpls(&mut self, key: &BgpLsRouteKey) -> bool {
+        self.known_bgpls[key.family as usize].remove(key)
+    }
+
+    pub(super) fn block_over_limit_bgpls(
+        &mut self,
+        announced: &mut Vec<BgpLsRibRoute>,
+        withdrawn: &mut Vec<BgpLsRouteKey>,
+    ) {
+        self.block_over_limit_family_routes(
+            announced,
+            withdrawn,
+            |key, _| key,
+            |session, route| {
+                let family = match route.family {
+                    BgpLsFamily::LinkState => PrefixLimitFamily::LinkState,
+                    BgpLsFamily::LinkStateVpn => PrefixLimitFamily::LinkStateVpn,
+                };
+                let key = route.key();
+                let accepted = session.known_bgpls[route.family as usize].contains(&key);
                 (family, key, accepted)
             },
         );

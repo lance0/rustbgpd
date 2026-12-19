@@ -204,8 +204,8 @@ async fn ordinary_commands_preserve_the_last_completed_policy_seam() {
         manager.finish_operator_seam();
         let actor = tokio::spawn(manager.run());
 
-        let (reply, marker) = oneshot::channel();
         if internal {
+            let (reply, marker) = oneshot::channel();
             internal_tx
                 .send(InternalCommand::ReplaceConfigSnapshot {
                     config,
@@ -214,13 +214,15 @@ async fn ordinary_commands_preserve_the_last_completed_policy_seam() {
                 })
                 .await
                 .unwrap();
+            marker.await.unwrap().unwrap();
         } else {
+            let (reply, marker) = oneshot::channel();
             command_tx
                 .send(PeerManagerCommand::Ping { reply })
                 .await
                 .unwrap();
+            marker.await.unwrap();
         }
-        marker.await.unwrap();
         operator_tx.send(queued).await.unwrap();
         assert!(response.await.unwrap().is_empty());
         assert_eq!(wait_series(&metrics, "rollback").0, 1);

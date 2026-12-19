@@ -7731,7 +7731,9 @@ policy scrub(target: u32) {
 // ─────────────────────────────────────────────────────────────────────
 
 mod coverage {
-    use super::super::{CoverageReport, LintKind, PolicyTestStatus, RpolFile, TermCoverage};
+    use super::super::{
+        BranchCoverage, CoverageReport, LintKind, PolicyTestStatus, RpolFile, TermCoverage,
+    };
 
     fn coverage_of(source: &str) -> CoverageReport {
         let file = RpolFile::parse(source).expect("clean rpol");
@@ -7879,6 +7881,83 @@ mod coverage {
         );
     }
 
+    /// User-defined functions are not automatically strict in their arguments:
+    /// a call whose return expression ignores a potentially missing argument
+    /// (directly, through a `let`, or through a nested call) is not flagged by
+    /// `optional-field-negation`, whereas one that depends on the argument and
+    /// strict builtins (`min`/`max`/`clamp`) still are.
+    #[test]
+    fn optional_field_negation_follows_user_fn_return_dependencies() {
+        let messages_for = |defs: &str, body: &str| -> Vec<String> {
+            let source = format!(
+                "{defs}\n\
+                 policy p {{ term t {{ {body} accept }} }}\n\
+                 test absent {{ route {{ med 0 }} expect p == accept }}"
+            );
+            coverage_of(&source)
+                .lints
+                .into_iter()
+                .filter(|lint| lint.kind == LintKind::OptionalFieldNegation)
+                .map(|lint| lint.message)
+                .collect()
+        };
+        let defs = "\
+            fn fixed(x: u32) -> u32 { 0 }\n\
+            fn fixed_with_unused_let(x: u32) -> u32 { let unused = x + 1; 0 }\n\
+            fn shadowed(x: u32) -> u32 { let x = 0; x }\n\
+            fn outer_fixed(x: u32) -> u32 { fixed(x) }\n\
+            fn keep_second(a: u32, b: u32) -> u32 { b }\n\
+            fn id(x: u32) -> u32 { x }\n\
+            fn via_let(x: u32) -> u32 { let y = x + 1; y }\n\
+            fn outer_id(x: u32) -> u32 { id(x) }";
+
+        // Functions whose return expression does not depend on the missing arg:
+        // neither direct calls nor `let`-bound calls should lint.
+        for body in [
+            "if !(fixed(route.as-path.unique-len) == 0) { reject }",
+            "let v = fixed(route.as-path.unique-len); if !(v == 0) { reject }",
+            "let u = route.as-path.unique-len; if !(fixed(u) == 0) { reject }",
+            "if !(fixed_with_unused_let(route.as-path.unique-len) == 0) { reject }",
+            "let v = fixed_with_unused_let(route.as-path.unique-len); if !(v == 0) { reject }",
+            "if !(shadowed(route.as-path.unique-len) == 0) { reject }",
+            "let v = shadowed(route.as-path.unique-len); if !(v == 0) { reject }",
+            "if !(outer_fixed(route.as-path.unique-len) == 0) { reject }",
+            "let v = outer_fixed(route.as-path.unique-len); if !(v == 0) { reject }",
+            "if !(keep_second(route.as-path.unique-len, 0) == 0) { reject }",
+        ] {
+            assert_eq!(
+                messages_for(defs, body),
+                Vec::<String>::new(),
+                "must not lint when return ignores missing arg: {body}"
+            );
+        }
+
+        // Functions whose return expression depends on the missing arg, plus
+        // strict builtins, must lint.
+        let expected = "negated equality matches when route.as-path.unique-len is absent; \
+                        use != to require its presence, or test `exists route.as-path.unique-len` explicitly";
+        for body in [
+            "if !(id(route.as-path.unique-len) == 0) { accept }",
+            "if !(id(id(route.as-path.unique-len)) == 0) { accept }",
+            "let v = id(route.as-path.unique-len); if !(v == 0) { accept }",
+            "let v = id(id(route.as-path.unique-len)); if !(v == 0) { accept }",
+            "let u = route.as-path.unique-len; if !(id(u) == 0) { accept }",
+            "if !(via_let(route.as-path.unique-len) == 0) { accept }",
+            "let v = via_let(route.as-path.unique-len); if !(v == 0) { accept }",
+            "if !(outer_id(route.as-path.unique-len) == 0) { accept }",
+            "let v = outer_id(route.as-path.unique-len); if !(v == 0) { accept }",
+            "if !(keep_second(0, route.as-path.unique-len) == 0) { accept }",
+            "if !(min(route.as-path.unique-len, 100) == 0) { accept }",
+            "let v = min(route.as-path.unique-len, 100); if !(v == 0) { accept }",
+        ] {
+            assert_eq!(
+                messages_for(defs, body),
+                [expected],
+                "must lint when return depends on missing field: {body}"
+            );
+        }
+    }
+
     /// An origin AS or peer ASN compared against a binding, with any
     /// operator, or against a parameter is false when the field is absent,
     /// so its negation is flagged. `route.med` and `route.local-pref` read
@@ -7981,7 +8060,8 @@ test falls-to-c {
             &TermCoverage {
                 name: "a".into(),
                 evaluated: 2,
-                matched: 0
+                matched: 0,
+                branches: vec![],
             }
         );
         assert_eq!(
@@ -7989,7 +8069,8 @@ test falls-to-c {
             &TermCoverage {
                 name: "b".into(),
                 evaluated: 2,
-                matched: 1
+                matched: 1,
+                branches: vec![],
             }
         );
         // Unconditional c matches whenever reached.
@@ -7998,7 +8079,8 @@ test falls-to-c {
             &TermCoverage {
                 name: "c".into(),
                 evaluated: 1,
-                matched: 1
+                matched: 1,
+                branches: vec![],
             }
         );
         assert_eq!(cov.terms_total(), 3);
@@ -8006,6 +8088,473 @@ test falls-to-c {
         assert!((cov.percent() - (100.0)).abs() < f64::EPSILON);
         assert_eq!(cov.terms_matched(), 2);
         assert!((cov.matched_percent() - (2.0 / 3.0 * 100.0)).abs() < f64::EPSILON);
+    }
+
+    /// Exercising only branch 1 of a three-branch deciding chain reports
+    /// branches 2 and 3 as unexercised (`evaluated: 0, matched: 0`), named
+    /// consistently with explain (`t.1`, `t.2`, `t`), while flat `if` and
+    /// `if`/`else` terms report no `branches`.
+    #[test]
+    fn else_if_chain_reports_per_branch_coverage_and_flat_if_omits_branches() {
+        let cov = coverage_of(
+            "
+policy chain {
+    term t {
+        if route.med >= 100 { set local-pref 10; accept }
+        else if route.med >= 50 { set local-pref 20; accept }
+        else { reject }
+    }
+}
+policy flat {
+    term one { if route.med >= 100 { accept } }
+    term two { if route.med >= 50 { accept } else { reject } }
+}
+test branch1_only {
+    route { med 120 }
+    expect chain == accept
+    expect flat == accept
+}
+",
+        );
+        assert_eq!(
+            term(&cov, "chain", "t"),
+            &TermCoverage {
+                name: "t".into(),
+                evaluated: 1,
+                matched: 1,
+                branches: vec![
+                    BranchCoverage {
+                        name: "t.1".into(),
+                        evaluated: 1,
+                        matched: 1,
+                    },
+                    BranchCoverage {
+                        name: "t.2".into(),
+                        evaluated: 0,
+                        matched: 0,
+                    },
+                    BranchCoverage {
+                        name: "t".into(),
+                        evaluated: 0,
+                        matched: 0,
+                    },
+                ],
+            }
+        );
+        assert_eq!(term(&cov, "flat", "one").branches, []);
+        assert_eq!(term(&cov, "flat", "two").branches, []);
+
+        // Adding tests that hit branches 2 and 3 updates each branch's counts
+        // independently in explain order.
+        let cov_all = coverage_of(
+            "
+policy chain {
+    term t {
+        if route.med >= 100 { set local-pref 10; accept }
+        else if route.med >= 50 { set local-pref 20; accept }
+        else { reject }
+    }
+}
+test b1 { route { med 120 } expect chain == accept }
+test b2 { route { med 60 } expect chain == accept }
+test b3 { route { med 10 } expect chain == reject }
+",
+        );
+        assert_eq!(
+            term(&cov_all, "chain", "t").branches,
+            vec![
+                BranchCoverage {
+                    name: "t.1".into(),
+                    evaluated: 3,
+                    matched: 1,
+                },
+                BranchCoverage {
+                    name: "t.2".into(),
+                    evaluated: 2,
+                    matched: 1,
+                },
+                BranchCoverage {
+                    name: "t".into(),
+                    evaluated: 1,
+                    matched: 1,
+                },
+            ]
+        );
+    }
+
+    /// An unparameterized policy no test reaches still lists each chain
+    /// branch in IR order with zero counts, flat `if` terms keep an empty
+    /// branch list, and parameterized policies list none because their
+    /// branch layout depends on call arguments.
+    #[test]
+    fn untested_chains_list_zero_branch_skeleton() {
+        let cov = coverage_of(
+            "
+policy chain {
+    term t {
+        if route.med >= 100 { accept }
+        else if route.med >= 50 { accept }
+        else { reject }
+    }
+}
+policy flat { term one { if route.med >= 100 { accept } } }
+policy nested {
+    term n {
+        if route.med >= 100 {
+            if route.local-pref >= 200 { accept }
+            else { set local-pref 150 }
+        }
+    }
+}
+policy parameterized(s: prefix-set) {
+    term t {
+        if route.prefix in s { accept }
+        else if route.med >= 1 { reject }
+    }
+}
+",
+        );
+        assert_eq!(
+            term(&cov, "chain", "t").branches,
+            vec![
+                BranchCoverage {
+                    name: "t.1".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "t.2".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "t".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+            ]
+        );
+        assert_eq!(term(&cov, "flat", "one").branches, []);
+        assert_eq!(
+            term(&cov, "nested", "n").branches,
+            vec![
+                BranchCoverage {
+                    name: "n".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "n.2".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+            ]
+        );
+        assert!(
+            term(&cov, "parameterized", "t").branches.is_empty(),
+            "parameterized policies need call arguments for branch names"
+        );
+    }
+
+    /// Non-deciding chains evaluate later branches' guards on fallthrough
+    /// (recording `evaluated > 0, matched == 0`), and nested `if` / called
+    /// policies with chains attribute each branch independently.
+    #[test]
+    fn modifying_chain_nested_if_and_called_policy_report_branch_counts() {
+        let cov = coverage_of(
+            "
+policy helper {
+    term classify {
+        if route.med >= 100 { set local-pref 10; accept }
+        else if route.med >= 50 { set local-pref 20; accept }
+        else { reject }
+    }
+}
+policy p {
+    term tag {
+        if route.med >= 100 { add community 65000:1 }
+        else if route.med >= 50 { add community 65000:2 }
+        else { add community 65000:3 }
+    }
+    term nested {
+        if route.med >= 100 {
+            if route.local-pref >= 200 { accept }
+            else { set local-pref 150 }
+        }
+    }
+    term call_helper { apply helper }
+}
+test first_only {
+    route { med 120; local-pref 100 }
+    expect p == accept
+}
+",
+        );
+        assert_eq!(
+            term(&cov, "p", "tag").branches,
+            vec![
+                BranchCoverage {
+                    name: "tag.1".into(),
+                    evaluated: 1,
+                    matched: 1,
+                },
+                BranchCoverage {
+                    name: "tag.2".into(),
+                    evaluated: 1,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "tag".into(),
+                    evaluated: 1,
+                    matched: 0,
+                },
+            ]
+        );
+        assert_eq!(
+            term(&cov, "p", "nested").branches,
+            vec![
+                BranchCoverage {
+                    name: "nested".into(),
+                    evaluated: 1,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "nested.2".into(),
+                    evaluated: 1,
+                    matched: 1,
+                },
+            ]
+        );
+        assert_eq!(
+            term(&cov, "helper", "classify").branches,
+            vec![
+                BranchCoverage {
+                    name: "classify.1".into(),
+                    evaluated: 1,
+                    matched: 1,
+                },
+                BranchCoverage {
+                    name: "classify.2".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+                BranchCoverage {
+                    name: "classify".into(),
+                    evaluated: 0,
+                    matched: 0,
+                },
+            ]
+        );
+    }
+
+    /// Guard function calls emit hoisted `Bind` rows, and chain terms can also
+    /// carry sibling statements or branch-local `let` bindings; none of those
+    /// auxiliary rows appear as phantom branches.
+    #[test]
+    fn guard_calls_sibling_statements_and_branch_lets_emit_no_phantom_branches() {
+        let cov = coverage_of(
+            "
+fn per(x: u32) -> u32 { 10 / max(x, 1) }
+policy p {
+    term guard_call {
+        if route.local-pref >= 500 { set med 1 }
+        else if per(route.med) == 5 { set med 2 }
+    }
+    term nested_call {
+        if route.local-pref >= 900 {
+            if per(route.med) == 5 { set med 3 }
+        }
+    }
+    term with_sibling {
+        set med 10
+        if route.local-pref >= 500 { accept }
+        else if route.local-pref >= 200 { set med 20; accept }
+        else { reject }
+    }
+}
+policy with_let {
+    term t {
+        if route.med >= 100 {
+            let bumped = route.med + 1
+            set local-pref bumped
+            accept
+        } else if route.med >= 50 {
+            accept
+        } else {
+            reject
+        }
+    }
+}
+test skipped_and_hit {
+    route { local-pref 600; med 0 }
+    expect p == accept
+}
+test let_hit {
+    route { med 120 }
+    expect with_let == accept
+}
+",
+        );
+        let br = |name: &str, evaluated, matched| BranchCoverage {
+            name: name.into(),
+            evaluated,
+            matched,
+        };
+        assert_eq!(
+            term(&cov, "p", "guard_call").branches,
+            vec![br("guard_call.1", 1, 1), br("guard_call", 1, 0)]
+        );
+        assert_eq!(
+            term(&cov, "p", "nested_call").branches,
+            vec![br("nested_call", 1, 0)]
+        );
+        assert_eq!(
+            term(&cov, "p", "with_sibling").branches,
+            vec![
+                br("with_sibling.2.1", 1, 1),
+                br("with_sibling.2.2", 0, 0),
+                br("with_sibling", 0, 0),
+            ]
+        );
+        assert_eq!(
+            term(&cov, "with_let", "t").branches,
+            vec![br("t.2", 1, 1), br("t.3", 0, 0), br("t", 0, 0)]
+        );
+    }
+
+    #[test]
+    fn differently_shaped_set_instantiations_do_not_falsely_credit_unhit_branch() {
+        // `std_only` lowers `remove any-community in s` to 1 row, so branch 2
+        // sits at `t.3`; `std_and_large` lowers it to 2 rows, placing branch 1's
+        // `accept` at `t.3` and shifting branch 2 to `t.4`. Hitting only branch 1
+        // across both instantiations (direct and via `apply`) must never credit
+        // branch 2.
+        let cov = coverage_of(
+            "
+community-set std_only { 65000:1 }
+community-set std_and_large { 65000:1, 65000:1:1 }
+policy p(s: community-set) {
+    term t {
+        if route.med == 1 {
+            remove any-community in s
+            accept
+        } else if route.med == 2 {
+            reject
+        } else {
+            reject
+        }
+    }
+}
+policy caller {
+    term c {
+        apply p(std_only)
+        apply p(std_and_large)
+    }
+}
+test direct_std {
+    route { med 1 }
+    expect p(std_only) == accept
+}
+test direct_both {
+    route { med 1 }
+    expect p(std_and_large) == accept
+}
+test via_apply {
+    route { med 1 }
+    expect caller == accept
+}
+",
+        );
+        let branches = &term(&cov, "p", "t").branches;
+        assert_eq!(
+            branches.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(),
+            vec!["t.1", "t.3", "t"],
+            "branch names come from the real instantiations: {branches:?}"
+        );
+        assert_eq!(
+            branches.len(),
+            3,
+            "only the three source branches: {branches:?}"
+        );
+        assert_eq!(
+            (branches[0].evaluated, branches[0].matched),
+            (3, 3),
+            "branch 1 hit in all three walks: {branches:?}"
+        );
+        assert_eq!(
+            (branches[1].evaluated, branches[1].matched),
+            (0, 0),
+            "branch 2 never evaluated or matched despite shifted row layout: {branches:?}"
+        );
+        assert_eq!(
+            (branches[2].evaluated, branches[2].matched),
+            (0, 0),
+            "else branch never evaluated or matched: {branches:?}"
+        );
+
+        // Hitting branch 2 under the shifted instantiation merges into the
+        // same second source branch rather than duplicating it.
+        let cov_hit = coverage_of(
+            "
+community-set std_only { 65000:1 }
+community-set std_and_large { 65000:1, 65000:1:1 }
+policy p(s: community-set) {
+    term t {
+        if route.med == 1 {
+            remove any-community in s
+            accept
+        } else if route.med == 2 {
+            reject
+        } else {
+            reject
+        }
+    }
+}
+test hit_b1 {
+    route { med 1 }
+    expect p(std_only) == accept
+}
+test hit_b2_shifted {
+    route { med 2 }
+    expect p(std_and_large) == reject
+}
+",
+        );
+        let branches = &term(&cov_hit, "p", "t").branches;
+        assert_eq!(
+            branches.len(),
+            3,
+            "merged by source branch identity: {branches:?}"
+        );
+        assert_eq!((branches[0].evaluated, branches[0].matched), (2, 1));
+        assert_eq!((branches[1].evaluated, branches[1].matched), (1, 1));
+        assert_eq!((branches[2].evaluated, branches[2].matched), (0, 0));
+    }
+
+    #[test]
+    fn for_loop_body_branches_are_not_reported() {
+        let cov = coverage_of(
+            "
+policy p {
+    term t {
+        for a in route.as-path {
+            if a == 1 { accept }
+            else if a == 2 { reject }
+        }
+    }
+}
+test hit {
+    route { as-path \"1\" }
+    expect p == accept
+}
+",
+        );
+        let t = term(&cov, "p", "t");
+        assert_eq!((t.evaluated, t.matched), (1, 1));
+        assert!(
+            t.branches.is_empty(),
+            "loop-body branches are unnamed in IR/explain and omitted from per-branch coverage"
+        );
     }
 
     /// A term earlier walks always decide past is never evaluated, and
@@ -9339,14 +9888,11 @@ fn inlined_bind_counts_reject_without_expanding_each_term() {
 }
 
 /// Long runs of own-line comments between a branch's `}` and its `else`
-/// keep every comment and the chain's indent, and format idempotently
-/// (3,000 comments in runs of 1,000; a debug-build lexer recurses once
-/// per skipped comment, so one much longer run overflows a test thread's
-/// stack before formatting starts).
+/// keep every comment and the chain's indent, and format idempotently.
 #[test]
 fn long_comment_runs_between_else_if_branches_format_stably() {
     use std::fmt::Write as _;
-    const RUN: usize = 1_000;
+    const RUN: usize = 10_000;
     let run = |indent: &str| {
         (0..RUN).fold(String::new(), |mut out, n| {
             writeln!(out, "{indent}# note {n}").unwrap();
@@ -13098,6 +13644,49 @@ mod callable_policies_review_one {
         let policy = report.policies.iter().find(|p| p.name == policy).unwrap();
         let term = policy.terms.iter().find(|t| t.name == term).unwrap();
         (term.evaluated, term.matched)
+    }
+
+    /// A callee with 10,000 modify-only terms is attributed in linear
+    /// probes, not a fresh scan of the callee's terms per inlined term.
+    #[test]
+    fn call_attribution_lookups_stay_linear_in_callee_terms() {
+        use std::fmt::Write as _;
+        const TERMS: usize = 10_000;
+        let mut source = String::from("policy lib {\n");
+        for k in 0..TERMS {
+            writeln!(source, "term t{k} {{ set med {} }}", k % 100).unwrap();
+        }
+        source.push_str(
+            "}\npolicy caller { term t { apply lib; accept } }\n\
+             test one { route { prefix 192.0.2.0/24 } expect caller == accept }\n",
+        );
+        let file = RpolFile::parse(&source).expect("clean rpol");
+        super::super::coverage::reset_credit_term_probes();
+        let (report, cov) = file.run_tests_with_coverage();
+        assert!(report.all_passed(), "{:?}", report.failures);
+        let lib = cov
+            .policies
+            .iter()
+            .find(|policy| policy.name == "lib")
+            .unwrap();
+        assert_eq!(lib.status.label(), "tested");
+        assert_eq!(lib.terms.len(), TERMS);
+        assert!(
+            lib.terms
+                .iter()
+                .all(|term| term.evaluated == 1 && term.matched == 1),
+            "every callee term must be credited by the walk"
+        );
+        let probes = super::super::coverage::credit_term_probes();
+        assert!(
+            probes >= TERMS,
+            "every inlined term needs at least one name lookup ({probes})"
+        );
+        assert!(
+            probes <= 2 * cov.terms_total(),
+            "attribution probes {probes} for {} source terms",
+            cov.terms_total()
+        );
     }
 
     /// A call whose callee emits no term of its own still names the

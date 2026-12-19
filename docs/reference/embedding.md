@@ -159,7 +159,7 @@ This is the "MRT reader / monitor / analyzer" consumer. Links only
 ```toml
 # Cargo.toml
 [dependencies]
-rustbgpd-wire = "0.29.0"
+rustbgpd-wire = "0.30.0"
 bytes = "1"
 ```
 
@@ -219,8 +219,8 @@ intentional split (ADR-0005: pure state machine, no I/O in the FSM).
 ```toml
 # Cargo.toml
 [dependencies]
-rustbgpd-wire = "0.29.0"
-rustbgpd-fsm = "0.16.0"
+rustbgpd-wire = "0.30.0"
+rustbgpd-fsm = "0.17.0"
 bytes = "1"
 tokio = { version = "1", features = ["net", "io-util", "time", "rt"] }
 ```
@@ -229,13 +229,12 @@ tokio = { version = "1", features = ["net", "io-util", "time", "rt"] }
 use std::net::Ipv4Addr;
 
 use rustbgpd_fsm::{Action, Event, PeerConfig, Session, SessionState};
-use rustbgpd_wire::{Afi, Message, Safi, encode_message};
+use rustbgpd_wire::{Message, encode_message};
 
 fn start_session() -> Result<Session, Box<dyn std::error::Error>> {
-    // 1. Configure the peer. `PeerConfig` is `#[non_exhaustive]`, so build it
-    //    with the constructor and set optional fields in place.
-    let mut cfg = PeerConfig::new(65000, 65001, Ipv4Addr::new(10, 0, 0, 1));
-    cfg.families = vec![(Afi::Ipv4, Safi::Unicast)];
+    // 1. PeerConfig::new enables IPv4 unicast. Replace cfg.families
+    //    before creating the session if you need a different set.
+    let cfg = PeerConfig::new(65000, 65001, Ipv4Addr::new(10, 0, 0, 1));
 
     // 2. Create the FSM. Starts in Idle.
     let mut sm = Session::new(cfg);
@@ -283,8 +282,8 @@ wire boundary. This example resolves entirely from crates.io.
 ```toml
 # Cargo.toml
 [dependencies]
-rustbgpd-rpki = "0.11.0"
-rustbgpd-wire = "0.29.0"
+rustbgpd-rpki = "0.12.0"
+rustbgpd-wire = "0.30.0"
 ```
 
 ```rust

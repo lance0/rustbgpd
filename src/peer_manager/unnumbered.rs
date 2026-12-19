@@ -264,6 +264,71 @@ pub(crate) enum LearnedGtsmOutcome {
     Unconfirmed,
 }
 
+/// Result of binding an interface-only port to a learned endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum BindPortOutcome {
+    /// Bound peer added to the peer table.
+    Bound,
+    /// RIB mailbox full on `RebindPeer`; caller defers behind the RIB.
+    RibFull,
+    /// Listener GTSM selector update is in flight off-actor; caller defers
+    /// without waiting, and its completion triggers reconciliation.
+    GtsmPending,
+}
+
+/// Identifies one serialized listener GTSM target so at most one update is in
+/// flight per interface (or for the one-shot IPv6 Hop Limit raise).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum GtsmSlot {
+    RaiseOutboundV6,
+    Selector(String),
+}
+
+/// Completed off-actor listener GTSM update delivered to the run loop.
+pub(super) struct GtsmCompletion {
+    request: ListenerGtsmRequest,
+    outcome: LearnedGtsmOutcome,
+}
+
+/// Ensures an off-actor listener GTSM task settles its slot into the normal
+/// retry path (`Unconfirmed`) if the inner future panics instead of leaving
+/// the slot stuck in `gtsm_in_flight`.
+struct GtsmCompletionGuard {
+    tx: Option<tokio::sync::mpsc::UnboundedSender<GtsmCompletion>>,
+    request: Option<ListenerGtsmRequest>,
+}
+
+impl GtsmCompletionGuard {
+    fn complete(&mut self, outcome: LearnedGtsmOutcome) {
+        if let (Some(tx), Some(request)) = (self.tx.take(), self.request.take()) {
+            let _ = tx.send(GtsmCompletion { request, outcome });
+        }
+    }
+}
+
+impl Drop for GtsmCompletionGuard {
+    fn drop(&mut self) {
+        if let (Some(tx), Some(request)) = (self.tx.take(), self.request.take()) {
+            let _ = tx.send(GtsmCompletion {
+                request,
+                outcome: LearnedGtsmOutcome::Unconfirmed,
+            });
+        }
+    }
+}
+
+enum GtsmDispatch {
+    Completed(LearnedGtsmOutcome),
+    Deferred,
+}
+
+fn gtsm_slot(request: &ListenerGtsmRequest) -> GtsmSlot {
+    match request {
+        ListenerGtsmRequest::RaiseOutboundV6 => GtsmSlot::RaiseOutboundV6,
+        ListenerGtsmRequest::Selector { interface, .. } => GtsmSlot::Selector(interface.clone()),
+    }
+}
+
 /// The owner's view of configured interface-only neighbors: whether the port
 /// set needs reconciling with `current_config`, and how Router Advertisement
 /// discovery opens when the first one arrives after startup. Tests replace
@@ -284,6 +349,22 @@ pub(crate) struct UnnumberedRuntime {
     /// Kept apart from the port, so a deleted neighbor's entry outlives it
     /// until the removal is confirmed.
     gtsm_selectors: BTreeSet<String>,
+    /// Exact selector last confirmed `Applied` at the listener per interface.
+    /// Cleared before any removal or replacement so a pending update never
+    /// masquerades as confirmed.
+    gtsm_confirmed: BTreeMap<String, rustbgpd_transport::LearnedTtlSecuritySelector>,
+    /// Off-actor listener GTSM updates currently in flight, keyed by target
+    /// slot (at most one per interface or outbound raise).
+    gtsm_in_flight: BTreeMap<GtsmSlot, tokio::task::JoinHandle<()>>,
+    /// Channel delivering completed off-actor listener GTSM updates to the
+    /// peer-manager run loop.
+    gtsm_completions_tx: tokio::sync::mpsc::UnboundedSender<GtsmCompletion>,
+    gtsm_completions_rx: tokio::sync::mpsc::UnboundedReceiver<GtsmCompletion>,
+    /// Test-only hook signaled inside `finish_gtsm_completion` once the actor
+    /// has settled a completed off-actor GTSM update.
+    #[cfg(test)]
+    gtsm_settled_tx:
+        Option<tokio::sync::mpsc::UnboundedSender<(ListenerGtsmRequest, LearnedGtsmOutcome)>>,
     /// Where the running interface-only set is published after each port
     /// reconcile (the host IPv6 prerequisite monitor reads it).
     running: Option<tokio::sync::watch::Sender<std::sync::Arc<Vec<crate::config::Neighbor>>>>,
@@ -306,14 +387,35 @@ pub(crate) struct UnnumberedRuntime {
     >,
 }
 
+impl UnnumberedRuntime {
+    pub(super) fn clear_gtsm_in_flight(&mut self) {
+        for (_, handle) in std::mem::take(&mut self.gtsm_in_flight) {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for UnnumberedRuntime {
+    fn drop(&mut self) {
+        self.clear_gtsm_in_flight();
+    }
+}
+
 impl Default for UnnumberedRuntime {
     fn default() -> Self {
+        let (gtsm_completions_tx, gtsm_completions_rx) = tokio::sync::mpsc::unbounded_channel();
         Self {
             config_due: false,
             spawn_retry_at: None,
             gtsm: None,
             gtsm_outbound_raised: false,
             gtsm_selectors: BTreeSet::new(),
+            gtsm_confirmed: BTreeMap::new(),
+            gtsm_in_flight: BTreeMap::new(),
+            gtsm_completions_tx,
+            gtsm_completions_rx,
+            #[cfg(test)]
+            gtsm_settled_tx: None,
             running: None,
             probe: || crate::ra_discovery::probe_raw_socket().map_err(|error| error.to_string()),
             generation_hold: None,
@@ -476,6 +578,16 @@ impl PeerManager {
     #[must_use]
     pub(crate) fn with_gtsm_update(mut self, update: LearnedGtsmUpdate) -> Self {
         self.unnumbered_runtime.gtsm = Some(update);
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub(super) fn with_gtsm_settled_notifier(
+        mut self,
+        tx: tokio::sync::mpsc::UnboundedSender<(ListenerGtsmRequest, LearnedGtsmOutcome)>,
+    ) -> Self {
+        self.unnumbered_runtime.gtsm_settled_tx = Some(tx);
         self
     }
 
@@ -1478,7 +1590,7 @@ impl PeerManager {
         // neighbor can bind. A neighbor learned from its RA installs a
         // selector, which raises it too.
         if crate::interface_only_gtsm(&self.current_config) {
-            self.raise_gtsm_outbound_v6().await;
+            self.raise_gtsm_outbound_v6();
         }
         let configured: BTreeMap<String, Option<BindTimeProjection>> = self
             .current_config
@@ -1514,7 +1626,7 @@ impl PeerManager {
                 }
             }
         }
-        self.remove_stale_gtsm_selectors().await;
+        self.remove_stale_gtsm_selectors();
         let added: Vec<&String> = configured
             .keys()
             .filter(|name| !existing.contains(name))
@@ -1760,36 +1872,55 @@ impl PeerManager {
         }
     }
 
-    /// Remove the selectors of deleted neighbors, whose peers are gone; a
-    /// failure is retried on the reconcile timer.
-    async fn remove_stale_gtsm_selectors(&mut self) {
-        let Some(update) = self.unnumbered_runtime.gtsm.clone() else {
+    /// Whether `name`'s configured interface-only neighbor currently enables GTSM.
+    fn port_wants_gtsm(&self, name: &str) -> bool {
+        self.current_config
+            .neighbors
+            .interface_only()
+            .iter()
+            .find(|neighbor| neighbor.interface.as_deref() == Some(name))
+            .is_some_and(|neighbor| {
+                self.current_config
+                    .bind_time_settings(neighbor)
+                    .is_some_and(|settings| settings.0.ttl_security_hops.is_some())
+            })
+    }
+
+    /// Remove the selectors of deleted neighbors (or unbound neighbors whose
+    /// GTSM was turned off), never waiting on the listener; an in-flight
+    /// removal settles on the run loop and a failure retries on the timer.
+    fn remove_stale_gtsm_selectors(&mut self) {
+        if self.unnumbered_runtime.gtsm.is_none() {
             return;
-        };
+        }
         let stale: Vec<String> = self
             .unnumbered_runtime
             .gtsm_selectors
             .iter()
             .filter(|name| {
-                self.unnumbered
-                    .as_ref()
-                    .is_none_or(|unnumbered| !unnumbered.ports.contains_key(*name))
+                let port = self.unnumbered.as_ref().and_then(|u| u.ports.get(*name));
+                match port {
+                    None => true,
+                    Some(port) => port.bound.is_none() && !self.port_wants_gtsm(name),
+                }
             })
             .cloned()
             .collect();
         for name in stale {
-            let outcome = update(ListenerGtsmRequest::Selector {
+            self.unnumbered_runtime.gtsm_confirmed.remove(&name);
+            let dispatch = self.dispatch_gtsm_request(ListenerGtsmRequest::Selector {
                 interface: name.clone(),
                 selector: None,
-            })
-            .await;
-            if outcome == LearnedGtsmOutcome::Applied {
-                self.unnumbered_runtime.gtsm_selectors.remove(&name);
-            } else {
-                warn!(interface = %name, ?outcome, "unnumbered: could not remove a deleted neighbor's GTSM selector; retrying");
-                self.unnumbered_runtime
-                    .spawn_retry_at
-                    .get_or_insert_with(|| tokio::time::Instant::now() + RECONCILE_RETRY);
+            });
+            match dispatch {
+                GtsmDispatch::Deferred => {}
+                GtsmDispatch::Completed(LearnedGtsmOutcome::Applied) => {
+                    self.unnumbered_runtime.gtsm_selectors.remove(&name);
+                }
+                GtsmDispatch::Completed(outcome) => {
+                    warn!(interface = %name, ?outcome, "unnumbered: could not remove a deleted neighbor's GTSM selector; retrying");
+                    self.arm_gtsm_spawn_retry();
+                }
             }
         }
     }
@@ -1872,9 +2003,18 @@ impl PeerManager {
             });
         }
         if link_down {
+            self.clear_unbound_gtsm_selector(name);
             return Ok(());
         }
         let Some(endpoint) = desired else {
+            let selector_matches_current_link = self
+                .unnumbered_runtime
+                .gtsm_confirmed
+                .get(name)
+                .is_some_and(|sel| current_ifindex.is_none_or(|ifindex| sel.ifindex == ifindex));
+            if !self.port_wants_gtsm(name) || !selector_matches_current_link {
+                self.clear_unbound_gtsm_selector(name);
+            }
             // A refusal with no binding behind it, such as an inbound
             // connection from a router that sends no RAs, stands while its
             // conflict does: a recheck or configuration change re-reads it.
@@ -1904,8 +2044,8 @@ impl PeerManager {
         port.refused = None;
         port.refusal = None;
         match self.bind_port(name, endpoint).await {
-            Ok(true) => {}
-            Ok(false) => self.defer_bind_behind_rib(name, endpoint.address),
+            Ok(BindPortOutcome::Bound | BindPortOutcome::GtsmPending) => {}
+            Ok(BindPortOutcome::RibFull) => self.defer_bind_behind_rib(name, endpoint.address),
             Err(error) => {
                 // Nothing else re-raises this binding (refreshed RAs and an
                 // unchanged link emit no event), so retry on the timer.
@@ -2304,7 +2444,7 @@ impl PeerManager {
             None,
         );
         // Only once the old peer is gone: until then its endpoint keeps GTSM.
-        if let Err(error) = self.set_learned_gtsm(name, None).await {
+        if let Err(error) = self.set_learned_gtsm(name, None) {
             warn!(interface = %name, %error, "unnumbered: could not remove the retired endpoint's GTSM selector; the next binding replaces it");
         }
         // The retired session's queued reports have been drained by
@@ -2501,10 +2641,14 @@ impl PeerManager {
         }
         let endpoint = Endpoint { address, ifindex };
         match self.bind_port(name, endpoint).await {
-            Ok(true) => {}
-            Ok(false) => {
+            Ok(BindPortOutcome::Bound) => {}
+            Ok(BindPortOutcome::RibFull) => {
                 self.record_rib_cleanup_pending_drop(name, address);
                 return None;
+            }
+            Ok(BindPortOutcome::GtsmPending) => {
+                debug!(interface = %name, %address, "unnumbered: listener GTSM selector update pending; dropping inbound connection so the remote retries");
+                return self.refuse_inbound();
             }
             Err(error) => {
                 warn!(interface = %name, %address, %error, "unnumbered: could not add the peer learned from an inbound connection");
@@ -2518,64 +2662,239 @@ impl PeerManager {
         port.bound.clone()
     }
 
-    /// Raise the IPv6 listener's outbound Hop Limit to 255 once; a failure
-    /// is retried on the reconcile timer.
-    async fn raise_gtsm_outbound_v6(&mut self) {
-        if self.unnumbered_runtime.gtsm_outbound_raised {
-            return;
-        }
-        let Some(update) = self.unnumbered_runtime.gtsm.clone() else {
-            return;
-        };
-        let error = match update(ListenerGtsmRequest::RaiseOutboundV6).await {
-            LearnedGtsmOutcome::Applied => {
-                self.unnumbered_runtime.gtsm_outbound_raised = true;
-                return;
-            }
-            LearnedGtsmOutcome::Failed(error) => error,
-            LearnedGtsmOutcome::Unconfirmed => "no answer".to_owned(),
-        };
-        warn!(%error, "unnumbered: could not raise the listener's IPv6 Hop Limit to 255 for GTSM; retrying");
+    fn arm_gtsm_spawn_retry(&mut self) {
         self.unnumbered_runtime
             .spawn_retry_at
             .get_or_insert_with(|| tokio::time::Instant::now() + RECONCILE_RETRY);
     }
 
+    fn clear_unbound_gtsm_selector(&mut self, name: &str) {
+        if self.unnumbered_runtime.gtsm_selectors.contains(name)
+            && let Err(error) = self.set_learned_gtsm(name, None)
+        {
+            warn!(interface = %name, %error, "unnumbered: could not remove an unbound port's GTSM selector; retrying");
+            self.arm_unnumbered_retry();
+        }
+    }
+
+    /// Dispatch a listener GTSM update without ever blocking the peer-manager
+    /// actor: an immediately ready future settles inline, while an async
+    /// listener round trip is spawned off-actor and delivered to the run loop
+    /// on completion. At most one update is in flight per target slot.
+    fn dispatch_gtsm_request(&mut self, request: ListenerGtsmRequest) -> GtsmDispatch {
+        let Some(update) = self.unnumbered_runtime.gtsm.clone() else {
+            return GtsmDispatch::Completed(LearnedGtsmOutcome::Applied);
+        };
+        let slot = gtsm_slot(&request);
+        if self.unnumbered_runtime.gtsm_in_flight.contains_key(&slot) {
+            return GtsmDispatch::Deferred;
+        }
+        let mut future = update(request.clone());
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        match future.as_mut().poll(&mut cx) {
+            std::task::Poll::Ready(outcome) => GtsmDispatch::Completed(outcome),
+            std::task::Poll::Pending => {
+                let tx = self.unnumbered_runtime.gtsm_completions_tx.clone();
+                let handle = tokio::spawn(async move {
+                    let mut guard = GtsmCompletionGuard {
+                        tx: Some(tx),
+                        request: Some(request),
+                    };
+                    let outcome = future.await;
+                    guard.complete(outcome);
+                });
+                self.unnumbered_runtime.gtsm_in_flight.insert(slot, handle);
+                GtsmDispatch::Deferred
+            }
+        }
+    }
+
+    /// Next completed off-actor listener GTSM update; pending forever while
+    /// none are in flight.
+    pub(super) async fn receive_gtsm_completion(runtime: &mut UnnumberedRuntime) -> GtsmCompletion {
+        match runtime.gtsm_completions_rx.recv().await {
+            Some(completion) => completion,
+            None => std::future::pending().await,
+        }
+    }
+
+    /// Apply one completed off-actor listener GTSM update and wake
+    /// reconciliation or retry as needed.
+    pub(super) fn finish_gtsm_completion(&mut self, completion: GtsmCompletion) {
+        #[cfg(test)]
+        let settled_event = (completion.request.clone(), completion.outcome.clone());
+        let slot = gtsm_slot(&completion.request);
+        self.unnumbered_runtime.gtsm_in_flight.remove(&slot);
+        match completion.request {
+            ListenerGtsmRequest::RaiseOutboundV6 => match completion.outcome {
+                LearnedGtsmOutcome::Applied => {
+                    self.unnumbered_runtime.gtsm_outbound_raised = true;
+                }
+                LearnedGtsmOutcome::Failed(error) => {
+                    warn!(%error, "unnumbered: could not raise the listener's IPv6 Hop Limit to 255 for GTSM; retrying");
+                    self.arm_gtsm_spawn_retry();
+                }
+                LearnedGtsmOutcome::Unconfirmed => {
+                    warn!(
+                        error = "no answer",
+                        "unnumbered: could not raise the listener's IPv6 Hop Limit to 255 for GTSM; retrying"
+                    );
+                    self.arm_gtsm_spawn_retry();
+                }
+            },
+            ListenerGtsmRequest::Selector {
+                interface,
+                selector,
+            } => {
+                let port_exists = self
+                    .unnumbered
+                    .as_ref()
+                    .is_some_and(|u| u.ports.contains_key(&interface));
+                match completion.outcome {
+                    LearnedGtsmOutcome::Applied => {
+                        if let Some(sel) = selector {
+                            self.unnumbered_runtime
+                                .gtsm_selectors
+                                .insert(interface.clone());
+                            self.unnumbered_runtime
+                                .gtsm_confirmed
+                                .insert(interface.clone(), sel);
+                            if !port_exists || !self.port_wants_gtsm(&interface) {
+                                // Neighbor was deleted or turned GTSM off
+                                // while the install was in flight.
+                                self.unnumbered_runtime.config_due = true;
+                            }
+                        } else {
+                            self.unnumbered_runtime.gtsm_selectors.remove(&interface);
+                            self.unnumbered_runtime.gtsm_confirmed.remove(&interface);
+                        }
+                        if port_exists && let Some(unnumbered) = self.unnumbered.as_mut() {
+                            unnumbered.reconcile_due = true;
+                        }
+                    }
+                    LearnedGtsmOutcome::Failed(error) => {
+                        self.unnumbered_runtime.gtsm_confirmed.remove(&interface);
+                        if port_exists {
+                            warn!(interface = %interface, %error, "unnumbered: listener did not update the GTSM selector; retrying");
+                            self.arm_unnumbered_retry();
+                        } else {
+                            warn!(interface = %interface, %error, "unnumbered: could not remove a deleted neighbor's GTSM selector; retrying");
+                            self.arm_gtsm_spawn_retry();
+                        }
+                    }
+                    LearnedGtsmOutcome::Unconfirmed => {
+                        self.unnumbered_runtime
+                            .gtsm_selectors
+                            .insert(interface.clone());
+                        self.unnumbered_runtime.gtsm_confirmed.remove(&interface);
+                        if port_exists {
+                            warn!(interface = %interface, "unnumbered: listener did not confirm the GTSM selector update; retrying");
+                            self.arm_unnumbered_retry();
+                        } else {
+                            warn!(interface = %interface, "unnumbered: could not confirm removal of a deleted neighbor's GTSM selector; retrying");
+                            self.arm_gtsm_spawn_retry();
+                        }
+                    }
+                }
+            }
+        }
+        #[cfg(test)]
+        if let Some(tx) = &self.unnumbered_runtime.gtsm_settled_tx {
+            let _ = tx.send(settled_event);
+        }
+    }
+
+    /// Raise the IPv6 listener's outbound Hop Limit to 255 once without
+    /// waiting on the actor; a failure is retried on the reconcile timer.
+    fn raise_gtsm_outbound_v6(&mut self) {
+        if self.unnumbered_runtime.gtsm_outbound_raised || self.unnumbered_runtime.gtsm.is_none() {
+            return;
+        }
+        let error = match self.dispatch_gtsm_request(ListenerGtsmRequest::RaiseOutboundV6) {
+            GtsmDispatch::Deferred => return,
+            GtsmDispatch::Completed(LearnedGtsmOutcome::Applied) => {
+                self.unnumbered_runtime.gtsm_outbound_raised = true;
+                return;
+            }
+            GtsmDispatch::Completed(LearnedGtsmOutcome::Failed(error)) => error,
+            GtsmDispatch::Completed(LearnedGtsmOutcome::Unconfirmed) => "no answer".to_owned(),
+        };
+        warn!(%error, "unnumbered: could not raise the listener's IPv6 Hop Limit to 255 for GTSM; retrying");
+        self.arm_gtsm_spawn_retry();
+    }
+
     /// Install, replace or (`None`) remove the listener's GTSM selector for
-    /// `name`'s interface-only neighbor. A neighbor without GTSM and no
-    /// selector skips the listener entirely.
-    async fn set_learned_gtsm(
+    /// `name`'s interface-only neighbor without waiting on the actor. Returns
+    /// `Ok(true)` when the desired state is confirmed at the listener,
+    /// `Ok(false)` when an async update is in flight off-actor, and `Err` on
+    /// immediate failure. A neighbor without GTSM and no selector skips the
+    /// listener entirely.
+    fn set_learned_gtsm(
         &mut self,
         name: &str,
         selector: Option<rustbgpd_transport::LearnedTtlSecuritySelector>,
-    ) -> Result<(), PeerLifecycleError> {
-        let Some(update) = self.unnumbered_runtime.gtsm.clone() else {
-            return Ok(());
-        };
-        let installed = &mut self.unnumbered_runtime.gtsm_selectors;
-        if selector.is_none() && !installed.contains(name) {
-            return Ok(());
+    ) -> Result<bool, PeerLifecycleError> {
+        if self.unnumbered_runtime.gtsm.is_none() {
+            return Ok(true);
         }
-        let outcome = update(ListenerGtsmRequest::Selector {
+        let in_flight = self
+            .unnumbered_runtime
+            .gtsm_in_flight
+            .contains_key(&GtsmSlot::Selector(name.to_owned()));
+        if let Some(sel) = selector {
+            if !in_flight && self.unnumbered_runtime.gtsm_confirmed.get(name) == Some(&sel) {
+                return Ok(true);
+            }
+        } else if !in_flight
+            && !self.unnumbered_runtime.gtsm_selectors.contains(name)
+            && !self.unnumbered_runtime.gtsm_confirmed.contains_key(name)
+        {
+            return Ok(true);
+        }
+        if in_flight {
+            return Ok(false);
+        }
+        // On an unbound port without an RA, two routers taking turns connecting
+        // each replace the other's selector and defer; an interface-only link
+        // is defined to have one router, and a second router is already refused
+        // once a session is opening or bound.
+        self.unnumbered_runtime.gtsm_confirmed.remove(name);
+        let dispatch = self.dispatch_gtsm_request(ListenerGtsmRequest::Selector {
             interface: name.to_owned(),
             selector,
-        })
-        .await;
-        let installed = &mut self.unnumbered_runtime.gtsm_selectors;
-        match outcome {
-            LearnedGtsmOutcome::Applied => {
-                if selector.is_some() {
-                    installed.insert(name.to_owned());
-                } else {
-                    installed.remove(name);
+        });
+        match dispatch {
+            GtsmDispatch::Deferred => {
+                if selector.is_none() {
+                    self.unnumbered_runtime
+                        .gtsm_selectors
+                        .insert(name.to_owned());
                 }
-                Ok(())
+                Ok(false)
             }
-            LearnedGtsmOutcome::Failed(error) => Err(PeerLifecycleError::Internal(format!(
-                "the listener did not update the GTSM selector: {error}"
-            ))),
-            LearnedGtsmOutcome::Unconfirmed => {
-                installed.insert(name.to_owned());
+            GtsmDispatch::Completed(LearnedGtsmOutcome::Applied) => {
+                if let Some(sel) = selector {
+                    self.unnumbered_runtime
+                        .gtsm_selectors
+                        .insert(name.to_owned());
+                    self.unnumbered_runtime
+                        .gtsm_confirmed
+                        .insert(name.to_owned(), sel);
+                } else {
+                    self.unnumbered_runtime.gtsm_selectors.remove(name);
+                    self.unnumbered_runtime.gtsm_confirmed.remove(name);
+                }
+                Ok(true)
+            }
+            GtsmDispatch::Completed(LearnedGtsmOutcome::Failed(error)) => {
+                Err(PeerLifecycleError::Internal(format!(
+                    "the listener did not update the GTSM selector: {error}"
+                )))
+            }
+            GtsmDispatch::Completed(LearnedGtsmOutcome::Unconfirmed) => {
+                self.unnumbered_runtime
+                    .gtsm_selectors
+                    .insert(name.to_owned());
                 Err(PeerLifecycleError::Internal(
                     "the listener did not confirm the GTSM selector update".into(),
                 ))
@@ -2723,7 +3042,7 @@ impl PeerManager {
         &mut self,
         name: &str,
         endpoint: Endpoint,
-    ) -> Result<bool, PeerLifecycleError> {
+    ) -> Result<BindPortOutcome, PeerLifecycleError> {
         // Only the actor-owned term: sessions change the mailbox's free
         // capacity concurrently, and `try_send` below handles a full one.
         debug_assert!(
@@ -2774,7 +3093,9 @@ impl PeerManager {
             });
             match sent {
                 Ok(()) => {}
-                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => return Ok(false),
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    return Ok(BindPortOutcome::RibFull);
+                }
                 Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => {
                     return Err(PeerLifecycleError::Internal(
                         "RIB channel closed while rebinding the neighbor".into(),
@@ -2785,7 +3106,9 @@ impl PeerManager {
         // GTSM is in force at the listener for this endpoint before the peer
         // can be matched inbound; a neighbor without it leaves no selector.
         let selector = learned_selector(endpoint, config.ttl_security_hops);
-        self.set_learned_gtsm(name, selector).await?;
+        if !self.set_learned_gtsm(name, selector)? {
+            return Ok(BindPortOutcome::GtsmPending);
+        }
         // The binding's BFD session exists before its peer, so a strict peer
         // is added withheld until BFD is Up on this endpoint (ADR-0142).
         let has_bfd = bfd.is_some();
@@ -2867,7 +3190,7 @@ impl PeerManager {
         port.bound = Some(key);
         port.settings = settings;
         self.publish_bound_address(name, endpoint.address);
-        Ok(true)
+        Ok(BindPortOutcome::Bound)
     }
 
     /// Why `name`'s endpoint is being added, for its presence event.

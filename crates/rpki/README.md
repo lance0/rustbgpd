@@ -69,8 +69,8 @@ published wire crate, so depend on the wire version this release pairs with:
 
 ```toml
 [dependencies]
-rustbgpd-rpki = "0.11.0"
-rustbgpd-wire = "0.29.0"
+rustbgpd-rpki = "0.12.0"
+rustbgpd-wire = "0.30.0"
 ```
 
 To build against a source checkout instead, take both crates from the same
@@ -122,7 +122,7 @@ runs inside the task the application supplies.
 | RFC 6811 | `Valid`, `Invalid`, and `NotFound` origin validation over every covering VRP. |
 | RFC 8210 | RTR version 1 client and PDU codec, including serial/reset synchronization and expiry. |
 | `draft-ietf-sidrops-8210bis` | Scoped RTR version 2 support for ASPA records, with v1 fallback. Router Key PDUs are decoded, framing-checked and ignored; BGPsec path validation is not implemented. |
-| `draft-ietf-sidrops-aspa-verification-33` | Role-aware upstream/downstream ASPA path validation for IPv4 and IPv6 unicast. |
+| `draft-ietf-sidrops-aspa-verification-34` | Role-aware upstream/downstream ASPA path validation for IPv4 and IPv6 unicast. |
 
 RTR cache connections use plain TCP by default; an embedding daemon can open them
 through its own dialer (`RtrClient::with_dialer`) to install TCP MD5 or TCP-AO
@@ -160,7 +160,7 @@ details.
 This is an alpha `0.x` crate. Backward-compatible fixes and additions use patch
 releases within a compatibility line. Breaking public API changes or an
 incompatible public wire-type dependency require the next `0.x` minor version.
-`rustbgpd-rpki` 0.11 pairs with `rustbgpd-wire` 0.29 and `rustbgpd-fsm` 0.16;
+`rustbgpd-rpki` 0.12 pairs with `rustbgpd-wire` 0.30 and `rustbgpd-fsm` 0.17;
 upgrade the three crates together when exchanging public wire types. Each
 release's changes, including the wire line of every earlier version, are in the
 [changelog](CHANGELOG.md).

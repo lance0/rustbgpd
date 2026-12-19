@@ -518,15 +518,6 @@ impl PeerManager {
         }
     }
 
-    /// Reap dynamic peers no range admits any more, as one operation: one
-    /// import-roster publication however many it removes.
-    pub(super) async fn reap_dynamic_peers_not_allowed_by_current_ranges(&mut self) -> usize {
-        let batch = self.peers.begin_batch();
-        let result = Box::pin(self.reap_dynamic_peers_unbatched(false)).await;
-        self.peers.end_batch(batch);
-        result
-    }
-
     /// A dynamic member disabled after its range left is idle like one
     /// disabled before: let the next idle-member pass release it. The range
     /// change's own pass ran while it was still enabled.
@@ -546,32 +537,27 @@ impl PeerManager {
     /// disabled one is already idle, and `BackToIdle` never reaps it.
     pub(super) async fn release_unadmitted_idle_dynamic(&mut self) -> usize {
         let batch = self.peers.begin_batch();
-        let result = Box::pin(self.reap_dynamic_peers_unbatched(true)).await;
+        let result = Box::pin(self.reap_dynamic_peers_unbatched()).await;
         self.peers.end_batch(batch);
         result
     }
 
-    /// Remove dynamic peers whose accepting range is absent from the current
-    /// runtime snapshot. Used after config-transaction rollback: the restored
-    /// snapshot is authoritative, so peers born from the abandoned candidate
-    /// must not survive until a later `BackToIdle`. With `disabled_only`,
-    /// only admin-disabled peers go; one held as a dampening recovery target
-    /// stays with its owner.
-    async fn reap_dynamic_peers_unbatched(&mut self, disabled_only: bool) -> usize {
+    /// Remove admin-disabled dynamic peers and retained dynamic neighbors
+    /// whose accepting range is absent from the current runtime snapshot.
+    /// A disabled peer held as a dampening recovery target stays with its
+    /// owner.
+    async fn reap_dynamic_peers_unbatched(&mut self) -> usize {
         let mut stale: Vec<PeerKey> = self
             .peers
             .iter()
             .filter(|(_, managed)| {
                 managed.is_dynamic
-                    && (!disabled_only
-                        || (!managed.enabled
-                            && !managed
-                                .transport_config
-                                .dampening_admission
-                                .as_ref()
-                                .is_some_and(
-                                    rustbgpd_rib::dampening::DampeningAdmission::is_blocked,
-                                )))
+                    && !managed.enabled
+                    && !managed
+                        .transport_config
+                        .dampening_admission
+                        .as_ref()
+                        .is_some_and(rustbgpd_rib::dampening::DampeningAdmission::is_blocked)
                     && !self.dynamic_peer_still_allowed_by_current_ranges(managed)
             })
             .map(|(key, _)| key.clone())
@@ -603,7 +589,7 @@ impl PeerManager {
                 if let Some(pending) = pending {
                     let _ = Self::shutdown_handle_bounded_owned(
                         address,
-                        "dynamic rollback pending inbound",
+                        "disabled dynamic release pending inbound",
                         pending,
                     )
                     .await;
@@ -612,7 +598,7 @@ impl PeerManager {
                 // so its session ends for good, as a deleted peer's does.
                 let _ = Self::stop_and_shutdown_handle_until(
                     address,
-                    "dynamic rollback primary",
+                    "disabled dynamic release primary",
                     handle,
                     Some(super::lifecycle::FinalStop(None)),
                     false,
@@ -631,17 +617,10 @@ impl PeerManager {
             self.release_dynamic_bfd(peer_key.address);
             self.dynamic_peer_count = self.dynamic_peer_count.saturating_sub(1);
             self.refresh_dynamic_neighbor_capacity_metrics();
-            if disabled_only {
-                info!(
-                    peer = %peer_key,
-                    "removed disabled dynamic peer whose accepting range is no longer present"
-                );
-            } else {
-                info!(
-                    peer = %peer_key,
-                    "config rollback: removed dynamic peer whose accepting range is no longer present"
-                );
-            }
+            info!(
+                peer = %peer_key,
+                "removed disabled dynamic peer whose accepting range is no longer present"
+            );
         }
         reaped.len() + self.release_unadmitted_retained_dynamic()
     }

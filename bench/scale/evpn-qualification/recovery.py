@@ -471,13 +471,21 @@ def check_readiness(leg, correctness):
 
 
 def input_applied(rows, clients, generation):
+    """Require typed, known-source input barriers, then apply the applied-input bar."""
     peers = {Q.COMMON.peer(index): [] for index in range(clients)}
     for row in rows:
-        Q.require(row["peer"] in peers, "input barrier names an unknown source")
+        Q.require(type(row) is dict, "malformed input barrier row")
+        peer, session = row.get("peer"), row.get("session")
+        Q.require(type(peer) is str and peer in peers, "input barrier names an unknown source")
+        Q.require(type(session) is str and session, "input barrier has no source session")
+        Q.require(all(type(row.get(key)) is int and row[key] >= 0
+                      for key in ("pending_batches", "window_messages", "window_routes",
+                                  "pending_withdrawals"))
+                  and type(row.get("window_open")) is bool, "malformed input barrier counters")
         Q.accept(row["pending_batches"] == row["window_messages"] == row["window_routes"]
                  == row["pending_withdrawals"] == 0 and row["window_open"] is False,
                  "input EoR observed before route work was applied")
-        peers[row["peer"]].append(row["session"])
+        peers[peer].append(session)
     Q.require(all(len(sessions) <= generation and len(set(sessions)) <= 1 for sessions in peers.values()),
               "duplicate input marker or source session changed")
     return all(len(sessions) == generation for sessions in peers.values())
