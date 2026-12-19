@@ -9857,7 +9857,9 @@ impl RibManager {
             }
 
             if self.validation_walk.is_none() && self.unicast_release_runnable() {
-                if release_primary_due && self.drain_ready_updates().await {
+                if (release_primary_due || self.marker_waits_for_distribution())
+                    && self.drain_ready_updates().await
+                {
                     primary_run.clear();
                     release_primary_due = false;
                     continue;

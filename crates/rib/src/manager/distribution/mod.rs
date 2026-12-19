@@ -12078,6 +12078,7 @@ impl RibManager {
         // The ingest-stall fault injection must see every message on its
         // own receive; coalescing would bypass the stall.
         if (window.passed_head && window.messages >= 2)
+            || self.marker_waits_for_distribution()
             || self.test_ingest_stall.is_some()
             || self.primary_read_ahead_cutoff_reached()
             || !self.pending_route_batches.is_empty()

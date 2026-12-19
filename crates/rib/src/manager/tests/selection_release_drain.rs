@@ -4,9 +4,11 @@
 //! then its End-of-RIB.
 
 use std::collections::BTreeSet;
+use std::task::{Context, Waker};
 
 use super::selection_deferral_dirty_rtbh::{connect, manager_with_dormant_waiter};
 use super::*;
+use crate::ingest_budget::IngestBudget;
 use crate::update::OutboundRouteUpdate;
 
 const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
@@ -246,6 +248,222 @@ fn finish_release(
         .into_iter()
         .find(|r| r.family == "ipv4_unicast")
         .unwrap()
+}
+
+fn route_chunk_count(metrics: &rustbgpd_telemetry::metrics::BgpMetrics) -> u64 {
+    metrics
+        .registry()
+        .gather()
+        .into_iter()
+        .find(|family| family.name() == "bgp_rib_actor_work_duration_seconds")
+        .unwrap()
+        .get_metric()
+        .iter()
+        .find(|series| {
+            series
+                .get_label()
+                .iter()
+                .any(|label| label.name() == "work_unit" && label.value() == "route_chunk")
+        })
+        .unwrap()
+        .get_histogram()
+        .get_sample_count()
+}
+
+fn drain_markers(receivers: &mut Receivers) -> usize {
+    let mut markers = 0;
+    for (_, rx) in receivers {
+        while let Ok(update) = rx.try_recv().map(delivered) {
+            markers += update
+                .end_of_rib
+                .iter()
+                .filter(|family| **family == FAMILY)
+                .count();
+        }
+    }
+    markers
+}
+
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one scenario stages the release walk, older metered batch and waiting successors in order"
+)]
+async fn marker_visit_waits_for_older_metered_batch_before_admitting_successors() {
+    let mut manager = manager_with_dormant_waiter();
+    std::mem::forget(connect(&mut manager, WAITER, 64, true, false));
+    assert!(manager.selection_deferred(FAMILY));
+    register_test_peer(&mut manager, peer_v4(SOURCE), 0);
+    receive(&mut manager, &[(0, 100)], &[]);
+    assert_eq!(manager.loc_rib.len(), 0, "selection is deferred");
+    let mut receivers: Receivers = (0..98)
+        .map(|index| {
+            let rx = connect(&mut manager, receiver(index), 64, false, false);
+            let peer = peer_v4(receiver(index));
+            assert!(manager.grouped_member_of(peer).is_some());
+            (peer, rx)
+        })
+        .collect();
+    assert!(receivers.len() > 64, "several marker pages");
+    for (_, rx) in &mut receivers {
+        assert!(rx.try_recv().is_err(), "the hold withholds the table");
+    }
+    super::distribution_window::untimed_window(&mut manager);
+    let (tx, rx) = mpsc::channel(64);
+    manager.rx = rx;
+    let metrics = manager.metrics.clone();
+    let initial_chunks = route_chunk_count(&metrics);
+
+    tx.try_send(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: u64::from(WAITER.octets()[3]),
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    })
+    .unwrap();
+    let older = IngestBudget::new();
+    let older_rows = 16_000;
+    let withdrawn = vec![(Prefix::V4(row(0)), 0); older_rows];
+    tx.try_send(RibUpdate::SessionRoutes {
+        permit: older.charge(older_rows),
+        routes: Box::new(RibUpdate::RoutesReceived {
+            peer: peer_v4(SOURCE),
+            session_id: 0,
+            announced: vec![],
+            withdrawn,
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        }),
+    })
+    .unwrap();
+    let successor_a = IngestBudget::new();
+    let mut permit_a = successor_a.charge(1);
+    permit_a.set_split_chunk();
+    tx.try_send(RibUpdate::SessionRoutes {
+        permit: permit_a,
+        routes: Box::new(RibUpdate::RoutesReceived {
+            peer: peer_v4(SOURCE),
+            session_id: 0,
+            announced: vec![make_route_with_lp(
+                Ipv4Prefix::new(Ipv4Addr::new(10, 21, 0, 1), 32),
+                SOURCE,
+                100,
+            )],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        }),
+    })
+    .unwrap();
+    let successor_b = IngestBudget::new();
+    let mut permit_b = successor_b.charge(1);
+    permit_b.set_split_chunk();
+    tx.try_send(RibUpdate::SessionRoutes {
+        permit: permit_b,
+        routes: Box::new(RibUpdate::RoutesReceived {
+            peer: peer_v4(SOURCE),
+            session_id: 0,
+            announced: vec![make_route_with_lp(
+                Ipv4Prefix::new(Ipv4Addr::new(10, 21, 0, 2), 32),
+                SOURCE,
+                100,
+            )],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        }),
+    })
+    .unwrap();
+
+    assert!(manager.drain_primary_unit(false));
+    assert!(manager.drain_primary_unit(false));
+    assert!(manager.drain_primary_unit(false));
+    let manual_chunks = route_chunk_count(&metrics) - initial_chunks;
+    let expected_chunks = older_rows.div_ceil(crate::manager::ROUTES_RECEIVED_CHUNK_SIZE) as u64;
+    assert!(
+        manual_chunks >= 1 && manual_chunks < expected_chunks,
+        "manual prefix drained {manual_chunks} of {expected_chunks} chunks"
+    );
+    assert_eq!(older.unfinished(), older_rows);
+
+    let mut release_steps = 0;
+    while !manager.marker_waits_for_distribution() {
+        manager.advance_unicast_release();
+        release_steps += 1;
+        assert!(release_steps < 1_000, "release walk reaches markers");
+    }
+    assert_eq!(drain_markers(&mut receivers), 0);
+
+    manager.advance_unicast_release();
+    assert!(manager.marker_waits_for_distribution());
+    assert_eq!(drain_markers(&mut receivers), 0);
+    let blocked_marker_visits = 1;
+
+    let mut actor = Box::pin(manager.run());
+    let mut marked = BTreeSet::new();
+    let mut polls = 0;
+    let mut stalled_polls = 0;
+    let mut actor_chunks = 0;
+    let first_marker = loop {
+        assert!(polls < 128, "marker walk did not reach a late marker");
+        let before = route_chunk_count(&metrics);
+        assert!(
+            actor
+                .as_mut()
+                .poll(&mut Context::from_waker(Waker::noop()))
+                .is_pending()
+        );
+        polls += 1;
+        let chunks = route_chunk_count(&metrics) - before;
+        actor_chunks += chunks;
+        let mut new_markers = 0;
+        for (peer, rx) in &mut receivers {
+            while let Ok(update) = rx.try_recv().map(delivered) {
+                if update.end_of_rib.contains(&FAMILY) && marked.insert(*peer) {
+                    new_markers += 1;
+                }
+            }
+        }
+        if chunks == 0 && new_markers == 0 {
+            stalled_polls += 1;
+        }
+        if new_markers > 0 {
+            break (
+                polls,
+                stalled_polls,
+                actor_chunks,
+                older.unfinished(),
+                successor_a.unfinished(),
+                successor_b.unfinished(),
+                marked.len(),
+            );
+        }
+    };
+    let (polls, stalled_polls, actor_chunks, old_done, a_done, b_done, marked_count) = first_marker;
+    let _ = polls;
+    assert_eq!(
+        old_done, 0,
+        "older batch permit must return before the first late marker"
+    );
+    assert_eq!(a_done, 1, "successor A stays charged");
+    assert_eq!(b_done, 1, "successor B stays charged");
+    assert_eq!(
+        stalled_polls, 0,
+        "no blocked release turn between older chunks"
+    );
+    assert_eq!(blocked_marker_visits + stalled_polls, 1);
+    assert_eq!(manual_chunks + actor_chunks, expected_chunks);
+    assert!(marked_count > 0 && marked_count < receivers.len());
+    drop(tx);
 }
 
 #[test]
