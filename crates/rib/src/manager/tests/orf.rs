@@ -4095,6 +4095,47 @@ enum DeferTrigger {
     ConcludingImmediateOrf,
 }
 
+fn add_community_export_chain(community: u32) -> rustbgpd_policy::PolicyChain {
+    rustbgpd_policy::PolicyChain::new(vec![rustbgpd_policy::Policy {
+        entries: vec![rustbgpd_policy::PolicyStatement {
+            prefix: None,
+            ge: None,
+            le: None,
+            action: rustbgpd_policy::PolicyAction::Permit,
+            match_community: vec![],
+            match_as_path: None,
+            match_neighbor_set: None,
+            match_route_type: None,
+            match_evpn_route_type: None,
+            match_rpki_validation: None,
+            match_aspa_validation: None,
+            match_as_path_length_ge: None,
+            match_as_path_length_le: None,
+            match_local_pref_ge: None,
+            match_local_pref_le: None,
+            match_med_ge: None,
+            match_med_le: None,
+            match_next_hop: None,
+            modifications: rustbgpd_policy::RouteModifications {
+                communities_add: vec![community],
+                ..rustbgpd_policy::RouteModifications::default()
+            },
+        }],
+        default_action: rustbgpd_policy::PolicyAction::Permit,
+    }])
+}
+
+fn route_communities(route: &Route) -> Vec<u32> {
+    route
+        .attributes
+        .iter()
+        .flat_map(|attr| match attr {
+            PathAttribute::Communities(values) => values.clone(),
+            _ => Vec::new(),
+        })
+        .collect()
+}
+
 fn defer_route(
     prefix: Ipv4Prefix,
     src: Ipv4Addr,
@@ -4125,6 +4166,7 @@ fn defer_route(
 struct DrainedOutbound {
     messages: usize,
     counts: std::collections::BTreeMap<Prefix, (usize, usize)>,
+    announced: Vec<(Prefix, u32, Vec<u32>)>,
     saw_v4_eor: bool,
 }
 
@@ -4144,6 +4186,8 @@ fn drain_outbound(rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> DrainedOutbou
         out.messages += 1;
         for route in update.announce.iter() {
             out.counts.entry(route.prefix).or_default().0 += 1;
+            out.announced
+                .push((route.prefix, route.path_id, route_communities(route)));
         }
         for (prefix, _) in update.unicast_withdrawals() {
             out.counts.entry(*prefix).or_default().1 += 1;
@@ -4722,6 +4766,201 @@ fn orf_defer_multi_entry_message_applies_on_update_then_refresh() {
     let after_refresh = drain_outbound(&mut out_rx);
     assert_eq!(after_refresh.count(p1_key), (0, 0));
     assert_eq!(after_refresh.count(p2_key), (1, 0));
+}
+
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers both defer directions for single-best and Add-Path receivers, channel and table"
+)]
+fn orf_defer_then_policy_change_uses_stored_filter_and_plain_refresh_uses_it() {
+    let p = Ipv4Prefix::new(Ipv4Addr::new(10, 53, 0, 0), 24);
+    let c = Ipv4Prefix::new(Ipv4Addr::new(10, 53, 1, 0), 24);
+    let (p_key, c_key) = (Prefix::V4(p), Prefix::V4(c));
+    let all_v4 = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0);
+    let source = Ipv4Addr::new(192, 0, 2, 1);
+    let target = peer_v4(Ipv4Addr::new(10, 10, 0, 1));
+    let new_community = 0xFDE8_00C8;
+    for kind in [DeferReceiverKind::SingleBest, DeferReceiverKind::AddPath] {
+        for dir in [DeferDirection::PermitToDeny, DeferDirection::DenyToPermit] {
+            let (mut manager, mut out_rx) = setup_defer_receiver_manager(
+                kind,
+                target,
+                &[
+                    (
+                        1,
+                        source,
+                        65000,
+                        defer_route(p, source, source, 200, false, 65000),
+                    ),
+                    (
+                        1,
+                        source,
+                        65000,
+                        defer_route(c, source, source, 200, false, 65000),
+                    ),
+                ],
+            );
+            let init_entries = match dir {
+                DeferDirection::PermitToDeny => vec![orf_permit(10, 0, 32, all_v4)],
+                DeferDirection::DenyToPermit => {
+                    vec![orf_deny(10, 24, 24, p), orf_permit(20, 0, 32, all_v4)]
+                }
+            };
+            push_session_orf(
+                &mut manager,
+                target,
+                10,
+                WhenToRefresh::Immediate,
+                vec![init_entries],
+            )
+            .unwrap();
+            let init = drain_outbound(&mut out_rx);
+            let expected_init_p = match dir {
+                DeferDirection::PermitToDeny => (1, 0),
+                DeferDirection::DenyToPermit => (0, 0),
+            };
+            assert_eq!(
+                init.count(p_key),
+                expected_init_p,
+                "{kind:?}/{dir:?}: initial P"
+            );
+            assert_eq!(init.count(c_key), (1, 0), "{kind:?}/{dir:?}: initial C");
+            let path_id = init
+                .announced
+                .iter()
+                .find(|(prefix, ..)| *prefix == c_key)
+                .expect("initial C announcement")
+                .1;
+
+            let defer_entries = match dir {
+                DeferDirection::PermitToDeny => vec![orf_deny(5, 24, 24, p)],
+                DeferDirection::DenyToPermit => vec![orf_remove_all()],
+            };
+            push_session_orf(
+                &mut manager,
+                target,
+                10,
+                WhenToRefresh::Defer,
+                vec![defer_entries],
+            )
+            .unwrap();
+            assert!(
+                drain_outbound(&mut out_rx).is_empty(),
+                "{kind:?}/{dir:?}: DEFER must not sweep"
+            );
+
+            manager
+                .replace_peer_export_policy_synchronously(
+                    target,
+                    Some(add_community_export_chain(new_community)),
+                )
+                .unwrap();
+            let changed = drain_outbound(&mut out_rx);
+            match dir {
+                DeferDirection::PermitToDeny => {
+                    assert_eq!(
+                        changed.count(p_key),
+                        (0, 1),
+                        "{kind:?}: stored deny must withdraw P on policy change"
+                    );
+                    assert_eq!(
+                        changed.count(c_key),
+                        (1, 0),
+                        "{kind:?}: C must be resent with the new attribute"
+                    );
+                    assert_eq!(
+                        changed.announced,
+                        vec![(c_key, path_id, vec![new_community])],
+                        "{kind:?}: exactly C with the new community"
+                    );
+                }
+                DeferDirection::DenyToPermit => {
+                    assert_eq!(
+                        changed.count(p_key),
+                        (1, 0),
+                        "{kind:?}: stored REMOVE-ALL must announce P on policy change"
+                    );
+                    assert_eq!(
+                        changed.count(c_key),
+                        (1, 0),
+                        "{kind:?}: C must be resent with the new attribute"
+                    );
+                    let mut announced = changed.announced.clone();
+                    announced.sort();
+                    let mut expected = vec![
+                        (p_key, path_id, vec![new_community]),
+                        (c_key, path_id, vec![new_community]),
+                    ];
+                    expected.sort();
+                    assert_eq!(announced, expected, "{kind:?}: exact changed routes");
+                }
+            }
+
+            let table: Vec<_> = manager.adj_ribs_out[&target]
+                .iter()
+                .map(|route| (route.prefix, route.path_id, route_communities(route)))
+                .collect();
+            let mut expected_table = match dir {
+                DeferDirection::PermitToDeny => {
+                    vec![(c_key, path_id, vec![new_community])]
+                }
+                DeferDirection::DenyToPermit => vec![
+                    (p_key, path_id, vec![new_community]),
+                    (c_key, path_id, vec![new_community]),
+                ],
+            };
+            expected_table.sort();
+            let mut table = table;
+            table.sort();
+            assert_eq!(
+                table, expected_table,
+                "{kind:?}/{dir:?}: advertised table after policy change"
+            );
+
+            manager.handle_update(RibUpdate::RouteRefreshRequest {
+                peer: target,
+                session_id: 10,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+            let refreshed = drain_outbound(&mut out_rx);
+            match dir {
+                DeferDirection::PermitToDeny => {
+                    assert_eq!(
+                        refreshed.count(p_key),
+                        (0, 0),
+                        "{kind:?}: plain refresh must never send denied P"
+                    );
+                    assert_eq!(
+                        refreshed.count(c_key),
+                        (1, 0),
+                        "{kind:?}: plain refresh must resend permitted C once"
+                    );
+                }
+                DeferDirection::DenyToPermit => {
+                    assert_eq!(
+                        refreshed.count(p_key),
+                        (1, 0),
+                        "{kind:?}: plain refresh must send permitted P once"
+                    );
+                    assert_eq!(
+                        refreshed.count(c_key),
+                        (1, 0),
+                        "{kind:?}: plain refresh must resend permitted C once"
+                    );
+                }
+            }
+            assert!(
+                refreshed
+                    .announced
+                    .iter()
+                    .all(|(_, _, communities)| communities == &vec![new_community]),
+                "{kind:?}/{dir:?}: plain refresh announcements must keep the new attribute"
+            );
+        }
+    }
 }
 
 #[test]
