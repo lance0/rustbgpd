@@ -677,6 +677,7 @@ impl RibManager {
                 .get(&peer)
                 .is_some_and(|held| held.contains(&family))
         {
+            self.restart_marker_walk(peer, family);
             self.owe_whole_family(peer, owed);
         }
     }
