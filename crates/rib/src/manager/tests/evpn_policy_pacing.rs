@@ -198,6 +198,7 @@ pub(super) fn evpn_fleet(members: usize, rows: u32, owned: bool) -> Fleet {
     );
     manager.flush_poll_budget = Duration::MAX;
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
+    manager.paced_recompute_for_test = Some(Duration::ZERO);
     let members: Vec<_> = (0..members).map(member).collect();
     let mut outputs: Vec<_> = members
         .iter()
