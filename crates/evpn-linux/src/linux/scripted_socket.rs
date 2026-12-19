@@ -94,6 +94,30 @@ pub(super) fn close_after_send(on_send: impl FnMut(&Message) + Send + 'static) -
     handle
 }
 
+/// Like [`handle`], without `set_forward_ack(true)`, matching `rtnetlink::new_connection()`
+/// so callers using `rtnetlink::Handle`'s own builders see standard ACK completion.
+#[allow(
+    dead_code,
+    reason = "used by evpn-linux wire-shape tests; not called by daemon unit tests"
+)]
+pub(super) fn handle_rtnetlink(
+    answer: impl FnMut(&Message) -> Vec<Reply> + Send + 'static,
+) -> Handle {
+    let (connection, handle, _messages) = rtnetlink::from_socket(ScriptedSocket {
+        unused: Socket::new(NETLINK_ROUTE).unwrap(),
+        delay: Duration::ZERO,
+        close_on_send: false,
+        wire: Arc::new(Mutex::new(Wire {
+            answer: Box::new(answer),
+            replies: VecDeque::new(),
+            reader: None,
+            closed: false,
+        })),
+    });
+    tokio::spawn(connection);
+    handle
+}
+
 /// Like [`handle`], but each answer takes `delay`.
 pub(super) fn slow(
     delay: Duration,
@@ -152,7 +176,7 @@ impl AsyncSocket for ScriptedSocket {
         unreachable!("the test builds the socket")
     }
     fn poll_send(&self, _cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
-        let request = Message::deserialize(buf).unwrap();
+        let request = deserialize_request(buf);
         let mut wire = self.wire.lock().unwrap();
         let mut replies = Vec::new();
         for (payload, flags) in (wire.answer)(&request) {
@@ -216,4 +240,24 @@ impl AsyncSocket for ScriptedSocket {
     ) -> Poll<io::Result<(Vec<u8>, SocketAddr)>> {
         unreachable!("netlink-proto reads with poll_recv_from")
     }
+}
+
+/// `netlink-packet-route` encodes `RouteNetlinkMessage::NewLinkProp`
+/// (`RTM_NEWLINKPROP = 108`) with the `LinkMessage` wire layout, but its
+/// decoder rejects type 108 as unknown; decode its body as `RTM_NEWLINK`
+/// and restore `NewLinkProp` + header type so scripted sockets inspect it.
+fn deserialize_request(buf: &[u8]) -> Message {
+    const RTM_NEWLINK: u16 = 16;
+    const RTM_NEWLINKPROP: u16 = 108;
+    if buf.len() >= 6 && u16::from_ne_bytes([buf[4], buf[5]]) == RTM_NEWLINKPROP {
+        let mut patched = buf.to_vec();
+        patched[4..6].copy_from_slice(&RTM_NEWLINK.to_ne_bytes());
+        let mut msg = Message::deserialize(&patched).unwrap();
+        msg.header.message_type = RTM_NEWLINKPROP;
+        if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLink(link)) = msg.payload {
+            msg.payload = NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewLinkProp(link));
+        }
+        return msg;
+    }
+    Message::deserialize(buf).unwrap()
 }
