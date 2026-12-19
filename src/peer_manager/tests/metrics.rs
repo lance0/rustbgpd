@@ -703,7 +703,7 @@ async fn reconcile_changed_peer_failed_replacement_preserves_scoped_sibling() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn peer_presence_rollback_reap_after_shutdown_preserves_scoped_sibling() {
+async fn peer_presence_idle_dynamic_release_after_shutdown_preserves_scoped_sibling() {
     let mut mgr = dynamic_test_manager();
     mgr.dynamic_ranges.clear();
     let metrics = mgr.metrics.clone();
@@ -716,7 +716,7 @@ async fn peer_presence_rollback_reap_after_shutdown_preserves_scoped_sibling() {
         address,
         89,
         stalled_shutdown_peer_handle(dropped.clone()).await,
-        true,
+        false,
         "2001:db8::".parse().unwrap(),
         64,
         "ix-members",
@@ -725,7 +725,7 @@ async fn peer_presence_rollback_reap_after_shutdown_preserves_scoped_sibling() {
     mgr.unregister_session(89);
     mgr.peers.insert(stale.clone(), managed);
     mgr.register_session(89, &stale);
-    mgr.seed_peer_truth_metrics(&stale, true);
+    mgr.seed_peer_truth_metrics(&stale, false);
 
     let mut sibling_config = make_config(address, 65002);
     sibling_config.interface = Some("eth1".to_string());
@@ -734,10 +734,7 @@ async fn peer_presence_rollback_reap_after_shutdown_preserves_scoped_sibling() {
         .await
         .unwrap();
 
-    assert_eq!(
-        mgr.reap_dynamic_peers_not_allowed_by_current_ranges().await,
-        1
-    );
+    assert_eq!(mgr.release_unadmitted_idle_dynamic().await, 1);
     assert_eq!(dropped.load(Ordering::SeqCst), 1);
     let removed = query_session_event_history(
         &mgr,

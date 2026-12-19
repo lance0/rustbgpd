@@ -130,6 +130,47 @@ fn build_maintained_pair_fixture_with_policies(
     dest_policy: &PolicyChain,
     extra_occupied_policy: Option<&PolicyChain>,
 ) -> MaintainedPairFixture {
+    build_maintained_pair_fixture_with_announce_chunk(
+        movers_count,
+        peak_rows,
+        live_rows,
+        source_policy,
+        dest_policy,
+        extra_occupied_policy,
+        512,
+    )
+}
+
+/// Build the fixture with one prefix announced per input so the destination
+/// slab slot order follows the prefix index instead of `HashSet` iteration.
+fn build_ordered_pair_fixture_with_policies(
+    movers_count: usize,
+    peak_rows: u32,
+    live_rows: u32,
+    source_policy: &PolicyChain,
+    dest_policy: &PolicyChain,
+    extra_occupied_policy: Option<&PolicyChain>,
+) -> MaintainedPairFixture {
+    build_maintained_pair_fixture_with_announce_chunk(
+        movers_count,
+        peak_rows,
+        live_rows,
+        source_policy,
+        dest_policy,
+        extra_occupied_policy,
+        1,
+    )
+}
+
+fn build_maintained_pair_fixture_with_announce_chunk(
+    movers_count: usize,
+    peak_rows: u32,
+    live_rows: u32,
+    source_policy: &PolicyChain,
+    dest_policy: &PolicyChain,
+    extra_occupied_policy: Option<&PolicyChain>,
+    announce_chunk: u32,
+) -> MaintainedPairFixture {
     assert!(live_rows <= peak_rows);
     let extra_incumbent = usize::from(extra_occupied_policy.is_some());
     let total_peers = movers_count + 1 + extra_incumbent;
@@ -161,8 +202,10 @@ fn build_maintained_pair_fixture_with_policies(
     let dst = manager.grouped_member_of(incumbent).unwrap();
     assert_ne!(src, dst);
 
-    for start in (0..peak_rows).step_by(512) {
-        let routes = (start..(start + 512).min(peak_rows))
+    let announce_step = usize::try_from(announce_chunk).unwrap();
+    for start in (0..peak_rows).step_by(announce_step) {
+        let end = start.saturating_add(announce_chunk).min(peak_rows);
+        let routes = (start..end)
             .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, 100))
             .collect();
         churn_fixture_source(&mut manager, routes, vec![]);
@@ -811,13 +854,14 @@ fn fenced_inventory_exact_forward_and_restore_with_seam_withdrawal() {
 fn fenced_inventory_late_rejection_cleans_up_and_authoritative_emits_withdrawals() {
     let tag_a = 0xFDE8_3615;
     let tag_b = 0xFDE8_3616;
-    let late_nh = overlap_prefix(19);
+    let late_index = 19;
+    let late_nh = overlap_prefix(late_index);
     let denied_prefix = overlap_prefix(5);
     let source_policy = community_chain_with_nh_diff_on_one(tag_a, late_nh, tag_a, false);
     let late_fail_policy = community_chain_with_nh_diff_on_one(tag_b, late_nh, tag_a, true);
     let deny_policy = community_chain_denying_one(tag_b, denied_prefix);
 
-    let mut fixture = build_maintained_pair_fixture_with_policies(
+    let mut fixture = build_ordered_pair_fixture_with_policies(
         8,
         128,
         32,
@@ -838,7 +882,12 @@ fn fenced_inventory_late_rejection_cleans_up_and_authoritative_emits_withdrawals
     let stats = drive_and_measure_polls(&mut fixture.manager, &fixture.movers, false);
     assert_eq!(stats.outcome, "fallback");
     assert!(stats.peak_slab_visits_any_poll <= POLICY_TRANSITION_ROUTE_SLICE);
-    assert!(stats.total_slab_visits > 1 && stats.total_slab_visits < 128);
+    // Ordered fixture insertion puts `late_nh` in slab slot `late_index`;
+    // the scan must stop there instead of visiting all 128 slots.
+    assert_eq!(
+        stats.total_slab_visits,
+        usize::try_from(late_index).unwrap() + 1
+    );
     assert!(fixture.manager.pending_clean_policy_transition.is_none());
     let _ = rx.try_recv();
     for (&peer, feed) in fixture.movers.iter().zip(fixture.feeds.iter_mut()) {

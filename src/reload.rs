@@ -2173,12 +2173,22 @@ pub(crate) async fn finalize_sighup_authority(
             RuntimeConfigFenceReason::KnownDivergence,
         );
     }
-    if ack_rx.await.is_err() {
-        return fenced(
-            "peer_mgr_snapshot",
-            ReloadStepError::AcknowledgementLost,
-            RuntimeConfigFenceReason::AcknowledgementLost,
-        );
+    match ack_rx.await {
+        Ok(Ok(())) => {}
+        Ok(Err(error)) => {
+            return fenced(
+                "peer_mgr_snapshot",
+                ReloadStepError::Rejected(error),
+                RuntimeConfigFenceReason::KnownDivergence,
+            );
+        }
+        Err(_) => {
+            return fenced(
+                "peer_mgr_snapshot",
+                ReloadStepError::AcknowledgementLost,
+                RuntimeConfigFenceReason::AcknowledgementLost,
+            );
+        }
     }
     operation.mark_sighup_accepted_effect();
     if let Some(trace) = trace {
@@ -5290,8 +5300,8 @@ async fn settle_honor_step(
             warn!(
                 bucket,
                 error = %partial,
-                "reload: [global] honor knob installed, but some EBGP peers kept their prior \
-                 chains; the next SIGHUP retargets them"
+                "reload: [global] honor knob installed, but some peer updates or retained-route \
+                 withdrawals are unconfirmed; the next SIGHUP retargets them"
             );
             progress.record_applied(bucket, "[global]");
             for (peer, reason) in partial.failed {
@@ -6084,15 +6094,15 @@ local_vtep_ip = "10.0.0.1"
         else {
             panic!("first internal command must retain its identity");
         };
-        ack.unwrap().send(()).unwrap();
+        ack.unwrap().send(Ok(())).unwrap();
         second.await.unwrap();
         let InternalCommand::ReplaceConfigSnapshot { ack, .. } = internal_rx.recv().await.unwrap()
         else {
             panic!("second internal command must retain its identity");
         };
-        ack.unwrap().send(()).unwrap();
-        first_ack_rx.await.unwrap();
-        second_ack_rx.await.unwrap();
+        ack.unwrap().send(Ok(())).unwrap();
+        first_ack_rx.await.unwrap().unwrap();
+        second_ack_rx.await.unwrap().unwrap();
 
         let snapshot = AcceptedConfigSnapshot::from_config_for_test(config);
         let (replace_tx, mut replace_rx) = mpsc::channel(1);

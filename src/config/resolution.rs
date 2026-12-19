@@ -458,7 +458,32 @@ impl Config {
         store: &mut SetStore,
     ) -> Result<EffectivePolicyChains, ConfigError> {
         let group = self.peer_group_for_neighbor(neighbor)?;
-        self.effective_policy_for_neighbor_with_store(neighbor, group, external_pinned, store)
+        self.effective_policy_for_neighbor_with_store(
+            neighbor,
+            group,
+            external_pinned,
+            store,
+            false,
+        )
+    }
+
+    /// A sequential rename can leave an export or a shadowed global import
+    /// unresolved. Neither affects the routes of an idle dynamic member.
+    pub(crate) fn retained_dynamic_import(
+        &self,
+        addr: IpAddr,
+        asn: u32,
+        name: &str,
+    ) -> Result<Option<PolicyChain>, ConfigError> {
+        let neighbor = Self::synthetic_dynamic_neighbor(addr, asn, "", name);
+        self.effective_policy_for_neighbor_with_store(
+            &neighbor,
+            self.peer_groups.get(name),
+            false,
+            &mut SetStore::new(),
+            true,
+        )
+        .map(|chains| chains.import)
     }
 
     /// Check only structural chain budgets for a candidate snapshot. Registry
@@ -645,11 +670,19 @@ impl Config {
         group: Option<&PeerGroupConfig>,
         external_pinned: bool,
         store: &mut SetStore,
+        import_only: bool,
     ) -> Result<EffectivePolicyChains, ConfigError> {
         #[cfg(test)]
         POLICY_RESOLUTIONS.with(|count| count.set(count.get() + 1));
-        let global_import = self.import_chain_with_store(store)?;
-        let global_export = self.export_chain_with_store(store)?;
+        // Live validation still resolves both global references up front.
+        let (global_import, global_export) = if import_only {
+            (None, None)
+        } else {
+            (
+                self.import_chain_with_store(store)?,
+                self.export_chain_with_store(store)?,
+            )
+        };
         let group_import = if let Some(group) = group {
             if group.import_policy_chain.is_empty() {
                 let policy = parse_policy(
@@ -675,7 +708,7 @@ impl Config {
         } else {
             None
         };
-        let group_export = if let Some(group) = group {
+        let group_export = if let Some(group) = group.filter(|_| !import_only) {
             if group.export_policy_chain.is_empty() {
                 parse_policy(
                     &group.export_policy,
@@ -723,8 +756,12 @@ impl Config {
                 self.global.asn,
                 store,
             )?
-        }
-        .or_else(|| global_import.clone());
+        };
+        let import = if import_only && import.is_none() {
+            self.import_chain_with_store(store)?
+        } else {
+            import.or(global_import)
+        };
         let export = if neighbor.export_policy_chain.is_empty() {
             if neighbor.export_policy.is_empty() {
                 group_export
@@ -749,7 +786,7 @@ impl Config {
                 store,
             )?
         }
-        .or_else(|| global_export.clone());
+        .or(global_export);
 
         // ADR-0112 explicit-policy provenance, decided HERE — before the
         // implicit tails below can manufacture a chain. Every source that
@@ -761,6 +798,7 @@ impl Config {
         // level never counts. A permit-all chain still counts — RFC 8212 wants
         // a deliberate policy, not a particular filtering strategy.
         let (import_explicit, export_explicit) = self.explicit_policy_in(neighbor, group);
+        let export_explicit = !import_only && export_explicit;
         debug_assert_eq!(
             (import_explicit, export_explicit),
             (import.is_some(), export.is_some()),
@@ -1403,6 +1441,7 @@ impl Config {
                 group,
                 external_pinned,
                 store,
+                false,
             )?,
             None => EffectivePolicyChains {
                 import: None,
