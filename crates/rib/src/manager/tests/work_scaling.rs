@@ -459,31 +459,35 @@ fn sparse_slab_manager() -> (RibManager, Vec<mpsc::Receiver<OutboundRouteUpdate>
     (manager, receivers)
 }
 
-/// Five readiness walks over a sparse table (4 live rows, 240 vacant slots)
+fn sparse_measure_walk(
+    manager: &mut RibManager,
+    run: impl FnOnce(&mut RibManager),
+) -> (usize, usize, usize) {
+    let total = || -> usize { checkpoints().values().sum() };
+    let before_slots = crate::test_support::VISITED_SLAB_SLOTS.get();
+    let before_checks = crate::test_support::WARM_SNAPSHOT_CHECKS.get();
+    let before_checkpoints = total();
+    run(manager);
+    let slots = crate::test_support::VISITED_SLAB_SLOTS.get() - before_slots;
+    let checks = crate::test_support::WARM_SNAPSHOT_CHECKS.get() - before_checks;
+    (total() - before_checkpoints, checks, slots)
+}
+
+/// Six readiness walks over a sparse table (4 live rows, 240 vacant slots)
 /// each visit every slot between checkpoints: private refresh, private dirty
-/// resync, regroup baseline, policy transition inventory and warm snapshot.
+/// resync, regroup baseline, grouped advertised view, policy transition
+/// inventory and warm snapshot.
 #[test]
 #[expect(
     clippy::too_many_lines,
-    reason = "one table drives five independently measurable sparse-slab walks and their slot comparisons"
+    reason = "one table drives six independently measurable sparse-slab walks and their slot comparisons"
 )]
 fn sparse_slab_walks_checkpoint_vacant_slots() {
-    let total_checkpoints = || -> usize { checkpoints().values().sum() };
-    let measure = |manager: &mut RibManager, run: &mut dyn FnMut(&mut RibManager)| {
-        let before_slots = crate::test_support::VISITED_SLAB_SLOTS.get();
-        let before_checks = crate::test_support::WARM_SNAPSHOT_CHECKS.get();
-        let before_checkpoints = total_checkpoints();
-        run(manager);
-        let slots = crate::test_support::VISITED_SLAB_SLOTS.get() - before_slots;
-        let checks = crate::test_support::WARM_SNAPSHOT_CHECKS.get() - before_checks;
-        (total_checkpoints() - before_checkpoints, checks, slots)
-    };
-
-    let mut results = Vec::new();
     for case in [
         "refresh",
         "resync",
         "regroup_baseline",
+        "advertised_view",
         "warm_snapshot",
         "policy_transition",
     ] {
@@ -491,7 +495,7 @@ fn sparse_slab_walks_checkpoint_vacant_slots() {
         let (checkpoints, warm_checks, slots) = match case {
             "refresh" => {
                 manager.dirty_peers.insert(member(2));
-                measure(&mut manager, &mut |manager| {
+                sparse_measure_walk(&mut manager, |manager| {
                     manager.send_route_refresh_response(member(2), Afi::Ipv4, Safi::Unicast);
                 })
             }
@@ -499,7 +503,7 @@ fn sparse_slab_walks_checkpoint_vacant_slots() {
                 assert_eq!(manager.adj_ribs_out[&member(2)].len(), SPARSE_LIVE);
                 manager.set_selection_partial_caught_up(member(2), false);
                 manager.force_outbound_peers.insert(member(2));
-                measure(&mut manager, &mut |manager| {
+                sparse_measure_walk(&mut manager, |manager| {
                     manager.distribute_scoped_resync([member(2)], HashMap::new(), false);
                 })
             }
@@ -518,6 +522,13 @@ fn sparse_slab_walks_checkpoint_vacant_slots() {
                 let slots = crate::test_support::VISITED_SLAB_SLOTS.get() - before_slots;
                 (baseline_checks, 0, slots)
             }
+            "advertised_view" => sparse_measure_walk(&mut manager, |manager| {
+                let routes: Vec<_> = manager
+                    .grouped_advertised_routes_for_prefix(member(0), None)
+                    .unwrap()
+                    .collect();
+                assert_eq!(routes.len(), SPARSE_LIVE);
+            }),
             "warm_snapshot" => {
                 let (reply, mut response) = oneshot::channel();
                 let budget = crate::update::WarmMrtSnapshotBudget {
@@ -534,15 +545,9 @@ fn sparse_slab_walks_checkpoint_vacant_slots() {
                     safi: Safi::Unicast,
                     add_path_receive: false,
                 };
-                let before_slots = crate::test_support::VISITED_SLAB_SLOTS.get();
-                let before_checks = crate::test_support::WARM_SNAPSHOT_CHECKS.get();
-                let before_checkpoints = total_checkpoints();
-                manager.handle_query_warm_mrt_snapshot(&[view], &budget, reply);
-                let measured = (
-                    total_checkpoints() - before_checkpoints,
-                    crate::test_support::WARM_SNAPSHOT_CHECKS.get() - before_checks,
-                    crate::test_support::VISITED_SLAB_SLOTS.get() - before_slots,
-                );
+                let measured = sparse_measure_walk(&mut manager, |manager| {
+                    manager.handle_query_warm_mrt_snapshot(&[view], &budget, reply);
+                });
                 assert!(
                     response.try_recv().unwrap().is_ok(),
                     "warm snapshot must succeed over a sparse table"
@@ -552,8 +557,16 @@ fn sparse_slab_walks_checkpoint_vacant_slots() {
             "policy_transition" => {
                 let source_gid = manager.grouped_member_of(member(1)).unwrap();
                 let destination_gid = manager.grouped_member_of(member(0)).unwrap();
+                manager
+                    .group_ribs
+                    .get_mut(&destination_gid)
+                    .unwrap()
+                    .table
+                    .withdraw(&Prefix::V4(prefix(1, 0)), 0);
                 let source = &manager.group_ribs[&source_gid];
                 let destination = &manager.group_ribs[&destination_gid];
+                assert_eq!(source.table.len(), SPARSE_LIVE);
+                assert_eq!(destination.table.len(), SPARSE_LIVE - 1);
                 let mut transition_checks = 0usize;
                 let before_slots = crate::test_support::VISITED_SLAB_SLOTS.get();
                 let inventory = RibManager::batched_transition_inventory(
@@ -575,22 +588,15 @@ fn sparse_slab_walks_checkpoint_vacant_slots() {
             "{case}: walk visited only {slots} slots with {SPARSE_VACATED} vacant"
         );
         let counted = if case == "warm_snapshot" {
-            assert!(
-                warm_checks >= slots,
-                "{case}: warm checks {warm_checks} below visited slots {slots}"
-            );
             warm_checks
         } else {
             checkpoints
         };
         assert!(
             counted >= slots,
-            "{case}: {counted} checkpoints below {slots} visited slots: {:?}",
-            crate::manager::slice_timing::checkpoints()
+            "{case}: {counted} checkpoints below {slots} visited slots"
         );
-        results.push((case, counted, slots));
     }
-    assert_eq!(results.len(), 5);
 }
 
 /// A new member's initial replay walks the group table slot by slot: 240
