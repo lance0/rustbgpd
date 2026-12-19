@@ -877,6 +877,8 @@ fn own_guard_is_true(guard: &MatchExpr) -> bool {
 /// itself, a statement-numbered `<src>.<n>` form, or a term inlined under a
 /// call, `<src>/<call>:...`.
 fn belongs(ir: &str, src: &str) -> bool {
+    #[cfg(test)]
+    CREDIT_TERM_PROBES.with(|probes| probes.set(probes.get() + 1));
     ir.strip_prefix(src)
         .is_some_and(|rest| rest.is_empty() || rest.starts_with(['.', '/']))
 }
