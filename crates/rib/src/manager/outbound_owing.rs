@@ -1140,10 +1140,21 @@ impl PeerOwing {
         }
     }
 
-    /// Bytes of every owed set plus the record itself.
+    /// The record, its owned sweep ranges and every owed set. The rule
+    /// behind a `FlowSpec` range's `Arc` is shared with the list.
     #[cfg(test)]
     pub(super) fn bytes(&self) -> usize {
         std::mem::size_of::<Self>()
+            + self
+                .marker
+                .iter()
+                .filter_map(|walk| match walk {
+                    MarkerWalk::Sweep {
+                        after: Some(range), ..
+                    } => Some(std::mem::size_of_val(&**range)),
+                    _ => None,
+                })
+                .sum::<usize>()
             + OwedFamily::ALL
                 .iter()
                 .map(|&family| self.set_bytes(family))
@@ -3669,6 +3680,53 @@ impl RibManager {
             log.extend(owing.rendered());
         }
         log.into_iter().collect()
+    }
+
+    /// Test-only snapshot of keys still ahead of the sweep. Compare typed
+    /// keys before rendering: printed addresses need not sort in wire order.
+    #[cfg(test)]
+    pub(super) fn sweep_unread(&self, peer: PeerId) -> OwingLog {
+        let mut unread = OwingLog::new();
+        let Some(owing) = self.owing(peer) else {
+            return unread;
+        };
+        for family in [
+            OwedFamily::IPV4_UNICAST,
+            OwedFamily::IPV6_UNICAST,
+            OwedFamily::EVPN,
+        ] {
+            let pair = wire(family.afi_safis()[0]);
+            let i = family.cursor_index().unwrap();
+            let bounds = match &owing.marker[i] {
+                MarkerWalk::Sweep { after, .. } => after.as_deref(),
+                MarkerWalk::Covered => {
+                    // The marker itself may have to retry.
+                    unread.insert((pair, None));
+                    continue;
+                }
+                _ => continue,
+            };
+            unread.insert((pair, None));
+            let from = owing.cursor[i] + 1;
+            if family.is_unicast() {
+                for (_, key) in self.owed_rows[i].order.range(from..) {
+                    if bounds.is_none_or(
+                        |b| matches!(b, SweepRange::Prefix((lo, hi)) if lo < key && key <= hi),
+                    ) {
+                        unread.insert((pair, Some(key.to_string())));
+                    }
+                }
+            } else {
+                for (_, key) in self.owed_evpn_rows.order.range(from..) {
+                    if bounds.is_none_or(
+                        |b| matches!(b, SweepRange::Evpn((lo, hi)) if lo < key && key <= hi),
+                    ) {
+                        unread.insert((pair, Some(format!("{key:?}"))));
+                    }
+                }
+            }
+        }
+        unread
     }
 
     /// P3 compares only these still-pending keys against older versions.

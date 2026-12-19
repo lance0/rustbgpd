@@ -751,7 +751,9 @@ in key order so a route that keeps changing cannot escape the first
 table. The marker follows that table. Newer versions can arrive in
 ordinary updates after the marker. With a fixed set of keys this takes
 at most two passes, not counting waits for credit, writer space or
-another hold. A quiet table still takes one pass. Tests under
+another hold. A client that keeps changing its route-target membership
+(RTC) can refill its private set of EVPN changes. Its EVPN marker still
+waits for that set to drain. A quiet table takes one pass. Tests under
 [what backs each paced mark](#shape-by-stage) count work and check
 wire content, not elapsed time.
 

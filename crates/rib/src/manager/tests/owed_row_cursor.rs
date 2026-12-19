@@ -405,11 +405,19 @@ fn marker_under_churn_survives_partial_credit_and_a_full_writer() {
         let batch: Vec<_> = (page * 8..page * 8 + 8).map(|i| (i, 1)).collect();
         received(&mut manager, &batch, &[]);
     }
+    let before = manager.owing_bytes(peer);
+    let pair = (V4.0 as u16, V4.1 as u8);
+    let first = (pair, Some(key(0).to_string()));
+    assert!(manager.sweep_unread(peer).contains(&first));
     let charge = crate::outbound_credit::OutboundCharge::new(
         &manager.outbound_credit_handle(peer),
         CREDIT - 4,
     );
     manager.resync_dirty_peers_bounded();
+    assert!(manager.owing_bytes(peer) > before, "owned sweep range");
+    let unread = manager.sweep_unread(peer);
+    assert!(!unread.contains(&first));
+    assert!(unread.contains(&(pair, Some(key(2).to_string()))));
     assert!(manager.outbound_channel_full(peer));
     drop(charge);
     assert!(!manager.owing_drain_step(peer, UNICAST, DrainScope::All, CREDIT));
@@ -425,6 +433,7 @@ fn marker_under_churn_survives_partial_credit_and_a_full_writer() {
         "the marker, not another walk"
     );
     assert!(manager.owes(peer, V4));
+    assert_eq!(manager.owing_bytes(peer), before, "sweep range freed");
     tick(&mut manager, &mut receivers);
     assert_eq!(receivers[0].wire.markers, 1);
     assert_eq!(

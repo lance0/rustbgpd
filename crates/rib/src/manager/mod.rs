@@ -7050,6 +7050,7 @@ impl RibManager {
                         .owing(peer)
                         .map_or_else(Vec::new, outbound_owing::PeerOwing::rendered),
                     owed: self.take_owing_log(peer),
+                    sweep_unread: self.sweep_unread(peer),
                     post_marker_keys: self.post_marker_keys(peer),
                 });
             }

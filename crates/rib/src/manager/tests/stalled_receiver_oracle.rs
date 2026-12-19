@@ -50,8 +50,8 @@
 //!   resync still owes a withdrawal may remain, as that withdrawal is an
 //!   ordinary later UPDATE.
 //!   Only at a subject initial `EoR` after a completed cursor sweep may a
-//!   key still logged behind it carry an earlier reference path set from
-//!   that walk. A continuously present key cannot be missing.
+//!   key still logged behind it carry the reference path set from when
+//!   the sweep crossed it, not an arbitrary version from the walk.
 //! - P4, per-key sequence: per (receiver, session, key), the collapsed value
 //!   sequence, each value stamped with the operation that produced it,
 //!   equals the reference's, or is a prefix of it for a key a flap discarded
@@ -430,19 +430,31 @@ fn path_sets(table: &Table, family: Option<(u16, u8)>) -> PathSets {
     sets
 }
 
-/// Every difference needs both a later logged change and a witness from
-/// the same walk. Absence is a version too, but only if actually observed.
+/// An earlier version needs a later logged change and the reference state
+/// at the step that crossed the key. If the key was never ahead of the
+/// sweep (e.g. inserted behind it), use the table at sweep entry.
 fn covered_versions(
     expected: &PathSets,
     actual: &PathSets,
     pending: &BTreeSet<Nlri>,
-    prior: &[Vec<(u64, Table)>],
+    snapshots: &[Vec<(u64, Table)>],
+    unread: &[[BTreeSet<Owed>; PEERS]],
     peer: usize,
 ) -> bool {
     expected.keys().chain(actual.keys()).all(|key| {
+        if expected.get(key) == actual.get(key) {
+            return true;
+        }
+        if !pending.contains(key) || unread.is_empty() {
+            return false;
+        }
+        let mark = (key.0, Some(key.1.clone()));
+        let cut = unread
+            .iter()
+            .rposition(|op| op[peer].contains(&mark))
+            .map_or(0, |op| op + 1);
         let held = actual.get(key).map_or(&[][..], Vec::as_slice);
-        expected.get(key) == actual.get(key)
-            || (pending.contains(key) && prior.iter().any(|op| paths(&op[peer].1, key) == held))
+        paths(&snapshots[cut][peer].1, key) == held
     })
 }
 
@@ -453,27 +465,40 @@ fn a_swept_marker_requires_a_real_version_of_every_continuous_key() {
         nlri: "192.0.2.0/24".into(),
         path_id: 0,
     };
-    let prior = [vec![(1, Table::from([(key.clone(), "old".into())]))]];
+    let present = vec![(1, Table::from([(key.clone(), "old".into())]))];
+    let absent = vec![(1, Table::new())];
     let expected = PathSets::from([(nlri(&key), vec!["new".into()])]);
     let pending = BTreeSet::from([nlri(&key)]);
-    let old = path_sets(&prior[0][0].1, None);
-    assert!(covered_versions(&expected, &old, &pending, &prior, 0));
-    assert!(!covered_versions(
-        &expected,
-        &old,
-        &BTreeSet::new(),
-        &prior,
-        0
-    ));
+    let old = path_sets(&present[0].1, None);
+    let invented = PathSets::from([(nlri(&key), vec!["other".into()])]);
+    let barrier = vec![(1, Table::from([(key.clone(), "new".into())]))];
+    let history = [present.clone(), absent, present, barrier];
+    let mut unread: [[BTreeSet<Owed>; PEERS]; 3] = Default::default();
+    let mark = (V4, Some(key.nlri));
+    unread[0][0].insert(mark.clone());
+    unread[1][0].insert(mark.clone());
+    let matches = |actual: &PathSets, pending: &BTreeSet<Nlri>, unread: &[_]| {
+        covered_versions(&expected, actual, pending, &history, unread, 0)
+    };
+    assert!(matches(&old, &pending, &unread));
+    assert!(!matches(&old, &BTreeSet::new(), &unread));
+    assert!(!matches(&invented, &pending, &unread));
+    // The route returned before the sweep crossed it. Skipping that
+    // reannouncement cannot be excused by the earlier withdrawal.
+    assert!(!matches(&PathSets::new(), &pending, &unread));
+    // Crossing it while absent really does leave the next update owed.
+    unread[1][0].remove(&mark);
+    assert!(matches(&PathSets::new(), &pending, &unread));
+    assert!(!matches(&old, &pending, &unread));
+    let continuous = [history[0].clone(), history[3].clone()];
     assert!(!covered_versions(
         &expected,
         &PathSets::new(),
         &pending,
-        &prior,
+        &continuous,
+        &unread[..1],
         0
     ));
-    let invented = PathSets::from([(nlri(&key), vec!["other".into()])]);
-    assert!(!covered_versions(&expected, &invented, &pending, &prior, 0));
 }
 
 /// One owed key, or a family owed whole (`None`), as the product's test hook
@@ -1055,6 +1080,7 @@ struct Harness {
     /// Owed keys still pending at the end of each operation, excluding
     /// marks already settled in that operation.
     owed_pending: Vec<[BTreeSet<Owed>; PEERS]>,
+    sweep_unread: Vec<[BTreeSet<Owed>; PEERS]>,
     post_marker_keys: Vec<[BTreeSet<Nlri>; PEERS]>,
     tolerated: BTreeSet<&'static str>,
     coverage: Coverage,
@@ -1084,6 +1110,7 @@ impl Harness {
             refresh_owed: Vec::new(),
             owed: Vec::new(),
             owed_pending: Vec::new(),
+            sweep_unread: Vec::new(),
             post_marker_keys: Vec::new(),
             tolerated: BTreeSet::new(),
             coverage: Coverage::default(),
@@ -1227,6 +1254,7 @@ impl Harness {
         let mut refresh_owed: [BTreeSet<(u16, u8)>; PEERS] = Default::default();
         let mut owed: [BTreeSet<Owed>; PEERS] = Default::default();
         let mut owed_pending: [BTreeSet<Owed>; PEERS] = Default::default();
+        let mut sweep_unread: [BTreeSet<Owed>; PEERS] = Default::default();
         let mut post_marker_keys: [BTreeSet<Nlri>; PEERS] = Default::default();
         let was_dirty = self.dirty.last().copied().unwrap_or_default();
         for peer in 0..PEERS {
@@ -1248,6 +1276,7 @@ impl Harness {
             refresh_owed[peer] = debt.refresh.into_iter().map(wire_family).collect();
             owed[peer] = debt.owed.into_iter().collect();
             owed_pending[peer] = debt.owed_pending.into_iter().collect();
+            sweep_unread[peer] = debt.sweep_unread;
             post_marker_keys[peer] = debt.post_marker_keys.into_iter().collect();
             if !owed[peer].is_empty() {
                 self.coverage.owing_ops += 1;
@@ -1263,6 +1292,7 @@ impl Harness {
         self.refresh_owed.push(refresh_owed);
         self.owed.push(owed);
         self.owed_pending.push(owed_pending);
+        self.sweep_unread.push(sweep_unread);
         self.post_marker_keys.push(post_marker_keys);
         Ok(())
     }
@@ -1591,7 +1621,7 @@ impl Harness {
             .rev()
             .take_while(|&op| {
                 self.snapshots[op][peer].0 == barrier.session
-                    && self.owed_pending[op][peer].contains(&(barrier.family, None))
+                    && self.sweep_unread[op][peer].contains(&(barrier.family, None))
             })
             .last()
             .unwrap_or(barrier.op);
@@ -1599,7 +1629,8 @@ impl Harness {
             expected,
             &barrier.state,
             pending,
-            &self.snapshots[start..barrier.op],
+            &self.snapshots[start..=barrier.op],
+            &self.sweep_unread[start..barrier.op],
             peer,
         )
     }
