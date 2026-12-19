@@ -735,9 +735,12 @@ the roadmap:
   implicit permissions-only path distinctly (`authn = "uds_owner"`). A UDS
   listener with `token_file` instead reports `authn = "bearer_token"`, while
   preserving the same principal and role ceiling.
-- Per-principal request-rate and stream-count budgets are not implemented in
-  the daemon. Use listener tier caps, role enforcement, management-network
-  controls, client deadlines, and the documented `grpc_authz` / stream metrics
+- The daemon limits `WatchEvents` to 64 concurrent calls across all listeners
+  and HTTP/2 to 128 concurrent streams per connection across all services.
+  These are not per-principal budgets: one client can occupy all 64 watches,
+  and the daemon does not limit requests per second. Use listener tier caps,
+  role enforcement, management-network controls, client deadlines, and the
+  documented `grpc_authz` / stream metrics
   to detect or constrain accepted-client abuse in v1.
 - TCP-AO supports ordered static-neighbor and direct dynamic-prefix keyrings,
   add-only non-preferred successor installation on SIGHUP, and a later

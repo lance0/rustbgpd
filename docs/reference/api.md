@@ -3715,6 +3715,13 @@ pages; malformed, pre-restart, or filter-mismatched tokens return
 `INVALID_ARGUMENT`. `rbgp events evpn --all` pages until `next_page_token` is
 empty and prints all retained events in chronological order.
 
+The daemon admits up to 64 concurrent `WatchEvents` calls across all listeners.
+A call counts once, regardless of the number of sources, from admission until
+it fails, ends or is canceled. At capacity, new calls return `RESOURCE_EXHAUSTED`.
+Close unused streams and back off before reconnecting. One client can use all
+64 slots. Each HTTP/2 connection also allows at most 128 concurrent RPCs across
+all services.
+
 Slow live-stream consumers do not block the daemon. If a `WatchEvents`
 subscriber falls behind the bounded broadcast channel, missed events are
 skipped and `bgp_event_stream_lagged_total{service,source}` records the missed

@@ -53,6 +53,16 @@ pub(crate) fn dataplane_event_broadcaster() -> DataplaneEventBroadcaster {
     Arc::new(Mutex::new(None))
 }
 
+/// One admission pool across all listeners and supervised server runs.
+#[derive(Clone)]
+pub struct WatchEventSlots(Arc<tokio::sync::Semaphore>);
+
+impl Default for WatchEventSlots {
+    fn default() -> Self {
+        Self(Arc::new(tokio::sync::Semaphore::new(64)))
+    }
+}
+
 /// gRPC service exposing a unified live daemon event stream.
 #[derive(Clone)]
 pub struct EventService {
@@ -64,6 +74,7 @@ pub struct EventService {
     dataplane_events: DataplaneEventBroadcaster,
     dataplane_route_events: DataplaneRouteEventBroadcaster,
     bfd_events: BfdEventBroadcaster,
+    watch_slots: WatchEventSlots,
     metrics: BgpMetrics,
     /// Published managed-peer roster for scoped neighbor selectors.
     roster: Option<crate::import_roster::ImportRosterReader>,
@@ -128,6 +139,7 @@ impl EventService {
             dataplane_events,
             None,
             None,
+            WatchEventSlots::default(),
             BgpMetrics::new(),
         )
     }
@@ -145,6 +157,7 @@ impl EventService {
         dataplane_events: DataplaneEventBroadcaster,
         dataplane_route_events: DataplaneRouteEventBroadcaster,
         bfd_events: BfdEventBroadcaster,
+        watch_slots: WatchEventSlots,
         metrics: BgpMetrics,
     ) -> Self {
         Self {
@@ -156,6 +169,7 @@ impl EventService {
             dataplane_events,
             dataplane_route_events,
             bfd_events,
+            watch_slots,
             metrics,
             roster: None,
         }
@@ -220,6 +234,14 @@ impl proto::event_service_server::EventService for EventService {
     ) -> Result<Response<Self::WatchEventsStream>, Status> {
         let req = request.into_inner();
         let filter = parse_watch_events_filter(&req, self.roster.as_ref())?;
+        // Reserve before subscribing to any source. Admission failure or
+        // cancellation drops the permit here; success moves it into the body.
+        let permit = self
+            .watch_slots
+            .0
+            .clone()
+            .try_acquire_owned()
+            .map_err(|_| Status::resource_exhausted("all 64 WatchEvents streams are in use"))?;
 
         let route_stream: Pin<Box<dyn Stream<Item = Result<proto::BgpEvent, Status>> + Send>> =
             if filter.wants_route_events() {
@@ -512,7 +534,11 @@ impl proto::event_service_server::EventService for EventService {
                 .merge(policy_stream)
                 .merge(dataplane_stream)
                 .merge(evpn_stream)
-                .merge(bfd_stream),
+                .merge(bfd_stream)
+                .map(move |event| {
+                    let _permit = &permit;
+                    event
+                }),
         )))
     }
 
@@ -720,8 +746,92 @@ mod tests {
             dataplane_event_broadcaster(),
             None,
             None,
+            WatchEventSlots::default(),
             metrics.clone(),
         )
+    }
+
+    #[tokio::test]
+    async fn watch_events_limit_is_shared_and_cancellation_returns_the_slot() {
+        let (rib_tx, events) = spawn_fake_rib();
+        let (peer_tx, mut peer_rx) = tokio::sync::mpsc::channel(1);
+        let listener = EventService::new(rib_tx, peer_tx);
+        let other = listener.clone();
+        let route = || Request::new(watch_event_request(WatchEventAdmission::Route));
+        let mut streams = Vec::new();
+        for _ in 0..63 {
+            streams.push(listener.watch_events(route()).await.unwrap());
+        }
+
+        // The last call has subscribed to routes but still awaits sessions.
+        let pending = other.watch_events(Request::new(proto::WatchEventsRequest::default()));
+        let mut pending = Box::pin(pending);
+        let held = tokio::select! {
+            command = peer_rx.recv() => command.unwrap(),
+            _ = &mut pending => panic!("session admission was not held"),
+        };
+        assert_eq!(events.receiver_count(), 64);
+        let Err(status) = listener.watch_events(route()).await else {
+            panic!("pending admission did not count against the limit");
+        };
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        drop(pending);
+        drop(held);
+        assert_eq!(events.receiver_count(), 63);
+        streams.push(other.watch_events(route()).await.unwrap());
+        let Err(status) = listener.watch_events(route()).await else {
+            panic!("admitted a 65th stream");
+        };
+        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
+        drop(streams.pop());
+        streams.push(listener.watch_events(route()).await.unwrap());
+        assert_eq!(events.receiver_count(), 64);
+    }
+
+    #[tokio::test]
+    async fn watch_events_disconnect_releases_the_slot_without_an_event() {
+        use crate::proto::event_service_client::EventServiceClient;
+        use crate::proto::event_service_server::EventServiceServer;
+        use tonic::transport::{Endpoint, Uri};
+
+        let (rib_tx, events) = spawn_fake_rib();
+        let (peer_tx, _, _) = spawn_fake_peer_manager();
+        let service = EventService::new(rib_tx, peer_tx);
+        let slots = service.watch_slots.clone();
+        let (client_io, mut upstream) = tokio::io::duplex(8192);
+        let (mut downstream, server_io) = tokio::io::duplex(8192);
+        let connection = tokio::spawn(async move {
+            tokio::io::copy_bidirectional(&mut upstream, &mut downstream).await
+        });
+        tokio::spawn(
+            crate::server::grpc_server()
+                .add_service(EventServiceServer::new(service))
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server_io))),
+        );
+        let mut io = Some(client_io);
+        let channel = Endpoint::from_static("http://watch.test")
+            .connect_with_connector(tower::service_fn(move |_: Uri| {
+                let stream = io.take();
+                async move {
+                    stream
+                        .map(hyper_util::rt::TokioIo::new)
+                        .ok_or_else(|| std::io::Error::other("disconnected"))
+                }
+            }))
+            .await
+            .unwrap();
+        let mut client = EventServiceClient::new(channel);
+        let _stream = client
+            .watch_events(watch_event_request(WatchEventAdmission::Route))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(slots.0.available_permits(), 63);
+        connection.abort();
+        let _all = within_test_deadline(slots.0.acquire_many(64))
+            .await
+            .unwrap();
+        assert_eq!(events.receiver_count(), 0);
     }
 
     async fn invoke_list_event_read(
@@ -889,6 +999,7 @@ mod tests {
         assert_eq!(error.code(), tonic::Code::Unavailable);
         assert_eq!(error.message(), "peer manager unavailable");
         assert_eq!(route_events_tx.receiver_count(), 0);
+        assert_eq!(service.watch_slots.0.available_permits(), 64);
         assert!(
             gather_text(&metrics).contains(
                 "bgp_event_stream_subscribers{service=\"watch_events\",source=\"route\"} 0"
@@ -1344,6 +1455,7 @@ mod tests {
             dataplane_event_broadcaster(),
             Some(route_tx.clone()),
             None,
+            WatchEventSlots::default(),
             BgpMetrics::new(),
         );
         let response = service
@@ -1441,6 +1553,7 @@ mod tests {
             dataplane_event_broadcaster(),
             None,
             Some(bfd_tx.clone()),
+            WatchEventSlots::default(),
             BgpMetrics::new(),
         );
         let response = service
@@ -1492,6 +1605,7 @@ mod tests {
             dataplane_event_broadcaster(),
             None,
             Some(bfd_tx.clone()),
+            WatchEventSlots::default(),
             BgpMetrics::new(),
         );
         // Default request (no categories) = route + session only; BFD opt-in.
@@ -1529,6 +1643,7 @@ mod tests {
             dataplane_event_broadcaster(),
             Some(fib_route_tx),
             Some(bfd_tx.clone()),
+            WatchEventSlots::default(),
             BgpMetrics::new(),
         );
         let response = service
@@ -2800,6 +2915,7 @@ mod tests {
             dataplane_event_broadcaster(),
             None,
             None,
+            WatchEventSlots::default(),
             metrics.clone(),
         );
         let response = service
@@ -2841,6 +2957,7 @@ mod tests {
             dataplane_event_broadcaster(),
             None,
             None,
+            WatchEventSlots::default(),
             metrics.clone(),
         );
         let response = service
