@@ -658,7 +658,7 @@ const WAIT_SITES: &[WaitSite] = &[
         completion: Completion::Finished,
     },
     WaitSite {
-        site: "policy.rs::settle_dynamic_imports",
+        site: "policy.rs::settle_retained_imports",
         awaits: "ordered EndRetainedThrough acknowledgement at policy commit",
         drive: Drive::RetainedImport,
         rib: RibHold::Reply(|update| matches!(update, RibUpdate::EndRetainedThrough { .. })),
@@ -3001,7 +3001,7 @@ const BARE_SESSION_WAIT_FNS: &[(&str, usize, &str)] = &[
          operator reads stay fenced during the session step",
     ),
     (
-        "policy.rs::settle_dynamic_imports",
+        "policy.rs::settle_retained_imports",
         1,
         "the live session send and retired registration's delivered wait are alternatives \
          in the same join_all under await_with_readiness; admission, teardown and RIB \

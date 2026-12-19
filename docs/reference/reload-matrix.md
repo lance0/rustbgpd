@@ -393,6 +393,13 @@ when the session was already ending and did not accept the refresh request. A
 missed state query alone does not defer the request: the daemon asks the
 session anyway.
 
+If a static neighbor reconnects by Graceful Restart before a configuration
+transaction commits, the new session can take over while the old one still
+owes a replay. At commit, rustbgpd waits for confirmation that it withdrew
+the old session's retained routes. Routes the replacement has announced keep
+their deadlines, even if it disconnects again. An unconfirmed withdrawal
+after persistence requires a restart.
+
 Rollback changes the import policy again. If the peer could have sent routes
 under the discarded policy, rustbgpd withdraws its retained routes or, on
 a live connection, requires a fresh replay under the restored policy. A

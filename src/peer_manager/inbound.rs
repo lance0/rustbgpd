@@ -1733,6 +1733,29 @@ impl PeerManager {
         true
     }
 
+    /// Move a staged static import change off the retired actor. Read its
+    /// final bound claim after joining it, before the successor can establish
+    /// and clear its inherited copy. Rollback discards the cutoff; commit
+    /// waits for the inherited RIB tail and ends only the old suppliers.
+    fn transfer_static_import_claim(
+        &mut self,
+        key: &PeerKey,
+        retained: &rustbgpd_transport::handle::RetainedConnectionState,
+    ) {
+        if !self.pending_import_retention.is_empty()
+            && let Some(through) = retained.bound_import_supplier()
+            && let Some(primary) = self.peers.get(key).filter(|p| !p.is_dynamic)
+            && let Some(key) = self.pending_import_retention.take(key)
+        {
+            let peer = primary
+                .transport_config
+                .rib_peer
+                .get()
+                .expect("a static peer has an assigned RIB identity");
+            self.retention.pending_imports.insert(key, (peer, through));
+        }
+    }
+
     /// Retire the old primary returned by [`Self::promote_pending_inbound_handle`]
     /// as `(old_handle, old_session_id, new_session_id)`, then activate the
     /// promoted session with the old primary's NOTIFICATION streak. The claim
@@ -1754,6 +1777,7 @@ impl PeerManager {
         let _ = self
             .shutdown_handle_bounded(peer_key.address, context, old_handle)
             .await;
+        self.transfer_static_import_claim(peer_key, &retained_connection);
         let end_retention = end_retention.get();
         // A primary that left Established by itself, before the promotion
         // could close it, reported its end too.
@@ -1924,6 +1948,7 @@ impl PeerManager {
             )
             .await;
 
+        self.transfer_static_import_claim(&peer_key, &retained_connection);
         // Start the new inbound session — trigger TcpConnectionConfirmed
         let Some(managed) = self.peers.get(&peer_key) else {
             return;

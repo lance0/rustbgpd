@@ -737,7 +737,7 @@ impl LazyRibBudget {
 }
 
 /// The producer whose FIFO must precede a selective withdrawal.
-enum DynamicImportOwner {
+enum RetainedImportOwner {
     Session(tokio::sync::mpsc::Sender<rustbgpd_transport::PeerCommand>),
     Retired(rustbgpd_transport::handle::RibRegistrationState),
 }
@@ -2466,7 +2466,7 @@ impl PeerManager {
         claims.extend(self.outstanding_import_retention.iter().cloned());
         claims.retain(|key| !self.collect_dynamic_import_claim(key));
         let mut failures = Vec::new();
-        self.retry_dynamic_imports(&mut LazyRibBudget::default(), &mut failures)
+        self.retry_retained_imports(&mut LazyRibBudget::default(), &mut failures)
             .await;
         let mut unconfirmed: Vec<_> = failures
             .into_iter()
@@ -2520,7 +2520,7 @@ impl PeerManager {
     /// retrying it here would turn a known partial into a restart.
     pub(super) async fn settle_snapshot_imports(&mut self) -> Result<(), String> {
         let mut failures = Vec::new();
-        self.settle_dynamic_imports(&mut LazyRibBudget::default(), &mut failures)
+        self.settle_retained_imports(&mut LazyRibBudget::default(), &mut failures)
             .await;
         if failures.is_empty() {
             return Ok(());
@@ -2532,7 +2532,7 @@ impl PeerManager {
             .join("; "))
     }
 
-    async fn retry_dynamic_imports(
+    async fn retry_retained_imports(
         &mut self,
         budget: &mut LazyRibBudget,
         failures: &mut Vec<(PeerKey, String)>,
@@ -2540,28 +2540,33 @@ impl PeerManager {
         let mut claims = std::mem::take(&mut self.retention.outstanding_imports);
         claims.append(&mut self.retention.pending_imports);
         self.retention.pending_imports = claims;
-        self.settle_dynamic_imports(budget, failures).await
+        self.settle_retained_imports(budget, failures).await
     }
 
     /// Also report whether the live external honor fan-out already
     /// counted this address, even if a reconnect now owns it.
-    fn dynamic_import_owner(
+    fn retained_import_owner(
         &mut self,
         key: &PeerKey,
         peer: PeerId,
         through: u64,
-    ) -> Option<(DynamicImportOwner, bool)> {
+    ) -> Option<(RetainedImportOwner, bool)> {
         let live = self.peers.get(key);
         let counted = live.is_some_and(|p| p.remote_asn != self.local_asn);
-        if let Some(primary) = live.filter(|m| {
-            m.is_dynamic
-                && m.session_id() == through
-                && m.transport_config.rib_peer.get() == Some(peer)
-        }) {
+        let matching = live.filter(|m| m.transport_config.rib_peer.get() == Some(peer));
+        if let Some(successor) = matching.filter(|m| !m.is_dynamic) {
+            // Static takeovers inherit the stopped supplier's delivery gate.
+            // The successor's own FIFO cannot acknowledge its predecessor's ID.
+            return Some((
+                RetainedImportOwner::Retired(successor.handle().rib_registration_state()),
+                counted,
+            ));
+        }
+        if let Some(primary) = matching.filter(|m| m.session_id() == through) {
             // delivered() only covers a tail handed off at task exit.
             // Before then, the actor's own FIFO can still hold the GR.
             return Some((
-                DynamicImportOwner::Session(primary.handle().commands_sender()),
+                RetainedImportOwner::Session(primary.handle().commands_sender()),
                 counted,
             ));
         }
@@ -2573,7 +2578,7 @@ impl PeerManager {
             retained.check_at = Some(tokio::time::Instant::now());
         }
         Some((
-            DynamicImportOwner::Retired(retained.retired.0.clone()),
+            RetainedImportOwner::Retired(retained.retired.0.clone()),
             counted,
         ))
     }
@@ -2581,7 +2586,7 @@ impl PeerManager {
     /// The address may now have a new speaker, and even the same speaker
     /// may have restarted again. Wait for its current teardown tail, but
     /// end only suppliers up to the registration captured by the edit.
-    async fn settle_dynamic_imports(
+    async fn settle_retained_imports(
         &mut self,
         budget: &mut LazyRibBudget,
         failures: &mut Vec<(PeerKey, String)>,
@@ -2598,7 +2603,7 @@ impl PeerManager {
         let mut additional = 0;
         let mut ends = Vec::with_capacity(claims.len());
         for (key, (peer, through)) in claims {
-            let Some((owner, counted)) = self.dynamic_import_owner(&key, peer, through) else {
+            let Some((owner, counted)) = self.retained_import_owner(&key, peer, through) else {
                 continue;
             };
             additional += usize::from(!counted);
@@ -2607,7 +2612,7 @@ impl PeerManager {
                 let end = async {
                     let (reply, answer) = oneshot::channel();
                     match owner {
-                        DynamicImportOwner::Session(commands) => {
+                        RetainedImportOwner::Session(commands) => {
                             // timeout_at polls ready work before its timer.
                             // A slot can also free while this batch is suspended.
                             if tokio::time::Instant::now() >= deadline {
@@ -2625,7 +2630,7 @@ impl PeerManager {
                                 reply,
                             });
                         }
-                        DynamicImportOwner::Retired(registration) => {
+                        RetainedImportOwner::Retired(registration) => {
                             registration.delivered().await;
                             admit_rib_command_before(
                                 rib_tx,
@@ -8628,7 +8633,7 @@ impl PeerManager {
         if self.import_retention_scope.is_some() || self.config_snapshot_staged {
             return 0;
         }
-        self.retry_dynamic_imports(budget, failures).await
+        self.retry_retained_imports(budget, failures).await
     }
 
     /// This fan-out and [`Self::set_honor_blackhole`] open no

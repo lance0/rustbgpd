@@ -9,6 +9,8 @@ use super::*;
 
 use tokio::io::AsyncReadExt;
 
+mod import_commit;
+
 /// [`graceful_open`] from a restarted peer: the Restart State bit is set.
 fn restarting_open() -> OpenMessage {
     let mut open = graceful_open(SOURCE_ASN);

@@ -1991,9 +1991,20 @@ impl RetainedConnectionState {
         }
     }
 
+    /// Read the stopped actor's bound supplier without committing the change.
+    /// A successor can clear its inherited claim before the transaction settles.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn bound_import_supplier(&self) -> Option<u64> {
+        let current = self.lock_ref();
+        match current.claim {
+            ImportClaim::Bound { .. } => current.retained.map(|retained| retained.session_id),
+            ImportClaim::None | ImportClaim::Replay(_) => None,
+        }
+    }
+
     pub(crate) fn import_purge(&self) -> bool {
-        let current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        matches!(&current.claim, ImportClaim::Bound { .. })
+        self.bound_import_supplier().is_some()
     }
 
     /// Any live claim: a retention already bound to the change, or an
