@@ -89,28 +89,31 @@ pub enum Verdict {
     Refuse(String),
 }
 
-/// Judge a credential file from the metadata of its final target. With no
-/// `daemon` identity (an offline doctor run) only the mode is judged.
+/// Judge a credential file from `metadata` taken from `inspect_path`, the
+/// daemon's view, while naming `path` in messages. With no `daemon` identity
+/// (an offline doctor run) only the mode is judged.
 #[must_use]
 pub fn assess(
     path: &Path,
+    inspect_path: &Path,
     label: &str,
     kind: CredentialKind,
     metadata: &Metadata,
     daemon: Option<DaemonIdentity>,
 ) -> Verdict {
-    assess_inner(path, label, kind, metadata, daemon, None)
+    assess_inner(path, inspect_path, label, kind, metadata, daemon, None)
 }
 
 fn assess_inner(
-    file_path: &Path,
+    display_path: &Path,
+    inspect_path: &Path,
     label: &str,
     kind: CredentialKind,
     metadata: &Metadata,
     daemon: Option<DaemonIdentity>,
     file: Option<&File>,
 ) -> Verdict {
-    let path = file_path.display();
+    let path = display_path.display();
     if !metadata.is_file() {
         return Verdict::Refuse(format!(
             "{label} file {path} is not a regular file (after following symlinks)"
@@ -152,7 +155,7 @@ fn assess_inner(
             return Verdict::Accept;
         }
         #[cfg(target_os = "linux")]
-        if is_service_credential(file, file_path, metadata, daemon) {
+        if is_service_credential(file, inspect_path, metadata, daemon) {
             return Verdict::Accept;
         }
     }
@@ -195,6 +198,19 @@ fn service_credential_permissions(
     owner == 0 && mode & 0o7777 == 0o440 && regular && acl == expected
 }
 
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static SERVICE_CREDENTIAL_PATHS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// TEST ONLY: a root-owned 0440 ACL cannot be created below root; tests
+/// nominate the resolved path whose service-credential ACL should be read.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_service_credential_paths_for_test(paths: Vec<PathBuf>) {
+    SERVICE_CREDENTIAL_PATHS.with(|slot| *slot.borrow_mut() = paths);
+}
+
 #[cfg(target_os = "linux")]
 fn is_service_credential(
     file: Option<&File>,
@@ -202,6 +218,11 @@ fn is_service_credential(
     metadata: &Metadata,
     daemon: DaemonIdentity,
 ) -> bool {
+    #[cfg(test)]
+    if SERVICE_CREDENTIAL_PATHS.with(|slot| slot.borrow().iter().any(|candidate| candidate == path))
+    {
+        return true;
+    }
     let mut acl = [0u8; 44];
     let read = match file {
         Some(file) => rustix::fs::fgetxattr(file, c"system.posix_acl_access", &mut acl),
@@ -241,7 +262,15 @@ pub fn open_credential(
     let metadata = file
         .metadata()
         .map_err(|e| format!("failed to inspect {label} file {}: {e}", path.display()))?;
-    match assess_inner(path, label, kind, &metadata, Some(daemon), Some(&file)) {
+    match assess_inner(
+        path,
+        path,
+        label,
+        kind,
+        &metadata,
+        Some(daemon),
+        Some(&file),
+    ) {
         Verdict::Accept => Ok((file, None)),
         Verdict::Warn(warning) => Ok((file, Some(warning))),
         Verdict::Refuse(reason) => Err(reason),
@@ -564,6 +593,40 @@ mod tests {
                 "owner {owner} mode {mode:04o} regular {regular} uid {uid}"
             );
         }
+    }
+
+    /// The service-credential ACL is read from the inspection path, while the
+    /// configured path is only named in the warning.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_acl_is_read_from_the_inspection_path() {
+        let configured = file_with_mode(0o644);
+        let inspect = file_with_mode(0o644);
+        let metadata = std::fs::metadata(inspect.path()).unwrap();
+        let daemon = me();
+        let judge = || {
+            assess(
+                configured.path(),
+                inspect.path(),
+                "token",
+                CredentialKind::Secret,
+                &metadata,
+                Some(daemon),
+            )
+        };
+
+        set_service_credential_paths_for_test(vec![inspect.path().to_path_buf()]);
+        assert_eq!(judge(), Verdict::Accept);
+
+        set_service_credential_paths_for_test(vec![configured.path().to_path_buf()]);
+        let Verdict::Warn(message) = judge() else {
+            panic!("configured path's ACL must not be read");
+        };
+        assert!(
+            message.contains(&configured.path().display().to_string()),
+            "{message}"
+        );
+        set_service_credential_paths_for_test(Vec::new());
     }
 
     /// Load-bearing: following the symlink judges its target, and a

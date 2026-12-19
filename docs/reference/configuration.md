@@ -884,11 +884,15 @@ credential paths. Symlinks are followed and their target is judged.
 | Readable or writable by a group other than the daemon's | `token_file`; listener and dial-out `tls_key_file` | Accepted with a warning |
 
 Mode `0600` owned by the daemon user, or `0640` owned by `root:<daemon group>`
-(the packaged config pattern, `root:rustbgpd`), passes silently. On Linux, a
-root-owned mode `0440` secret whose `system.posix_acl_access` entry grants read
-only to the daemon's uid (the pattern systemd `LoadCredential=` uses under
-`DynamicUser=`) also passes silently; any extra user or group entry, or write
-permission, still warns. Container secret defaults (Kubernetes secret volumes
+(the packaged config pattern, `root:rustbgpd`), passes silently. On Linux, the
+single ACL exception is a root-owned mode `0440` secret whose
+`system.posix_acl_access` contains exactly the read-only entry for the daemon's
+uid (the pattern systemd `LoadCredential=` uses under `DynamicUser=`); it
+passes silently as an exception to the mode and owner rules above. This is not
+a general ACL check: a file that already passes those rules is accepted without
+reading its ACL, and a file that fails them with any other ACL (including any
+extra user or group entry or write permission) still warns. Container secret
+defaults (Kubernetes secret volumes
 commonly mount files as 0644 root-owned, and Docker Swarm secrets as 0444) are
 readable by every user inside the container, so they warn but are accepted;
 prefer a daemon-owned 0600 copy or 0640 owned by `root:<daemon group>`. A warning

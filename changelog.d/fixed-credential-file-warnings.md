@@ -7,4 +7,6 @@
   the daemon's uid) without warning; a world-readable container secret default
   still warns but remains accepted.
   **Operator-visible:** `--check --strict` remains clean for the Compose starter
-  and for systemd credentials under `DynamicUser=`; any wider ACL still warns.
+  and for systemd credentials under `DynamicUser=`. The ACL exception is exact
+  and not a general ACL check; a file that fails the mode and owner rules with
+  any other ACL still warns.
