@@ -1,11 +1,15 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
+use std::net::IpAddr;
 
+use rustbgpd_api::peer_types::PeerKey;
 use rustbgpd_policy::PolicyChain;
 use rustbgpd_rib::{
     PeerEndpoint, PlannedGroupability, RibUpdate, UpdateGroupClassification,
     UpdateGroupClassifierInput, UpdateGroupFamilyImpact, UpdateGroupImpactPlan,
     UpdateGroupImpactRollup, UpdateGroupPeerSnapshot, UpdateGroupSnapshot, classify_update_group,
 };
+use rustbgpd_transport::TransportConfig;
 use tokio::sync::oneshot;
 
 use super::{OperatorReadAdmission, PeerManager, RIB_REPLY_TIMEOUT};
@@ -35,9 +39,9 @@ fn by_peer(config: &Config) -> Result<BTreeMap<PeerEndpoint, ResolvedNeighbor>, 
         })
 }
 
-fn preserves_negotiation(current: &ResolvedNeighbor, candidate: &ResolvedNeighbor) -> bool {
-    let left = &current.transport_config;
-    let right = &candidate.transport_config;
+fn preserves_negotiation(current: &TransportConfig, candidate: &TransportConfig) -> bool {
+    let left = current;
+    let right = candidate;
     left.peer.remote_asn == right.peer.remote_asn
         && same_families(&left.peer.families, &right.peer.families)
         && left.peer.add_path_send == right.peer.add_path_send
@@ -228,17 +232,67 @@ impl PeerManager {
             .await
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "keeps snapshot classification, canonical IDs, and rollup in one auditable pure planning pass"
-    )]
+    /// Current negotiation state for every configured addressed neighbor.
+    ///
+    /// A managed peer's resolved transport is already in the peer table;
+    /// resolving `self.current_config` again would compile every policy chain
+    /// a second time in the same actor turn. If any configured neighbor is
+    /// absent (for example before startup registration or in planning
+    /// fixtures), fall back to resolving the current config once.
+    fn current_comparison_transports(
+        &self,
+    ) -> Result<BTreeMap<PeerEndpoint, Cow<'_, TransportConfig>>, String> {
+        let mut current = BTreeMap::new();
+        for neighbor in &self.current_config.neighbors {
+            let Ok(address) = neighbor.address.parse::<IpAddr>() else {
+                return Self::resolved_current_transports(&self.current_config);
+            };
+            let key = PeerKey::new(address, neighbor.interface.clone());
+            let Some(managed) = self.peers.get(&key) else {
+                return Self::resolved_current_transports(&self.current_config);
+            };
+            let transport = &managed.transport_config;
+            let endpoint = PeerEndpoint::new(
+                transport.remote_addr.ip(),
+                transport.peer_interface.as_deref(),
+            );
+            current.insert(endpoint, Cow::Borrowed(transport));
+        }
+        Ok(current)
+    }
+
+    fn resolved_current_transports(
+        config: &Config,
+    ) -> Result<BTreeMap<PeerEndpoint, Cow<'_, TransportConfig>>, String> {
+        by_peer(config).map(|peers| {
+            peers
+                .into_iter()
+                .map(|(peer, resolved)| (peer, Cow::Owned(resolved.transport_config)))
+                .collect()
+        })
+    }
+
     pub(super) fn plan_update_group_impact(
         &self,
         candidate: &Config,
         snapshot: UpdateGroupSnapshot,
     ) -> Result<UpdateGroupImpactPlan, UpdateGroupImpactPlanError> {
-        let current =
-            by_peer(&self.current_config).map_err(UpdateGroupImpactPlanError::Internal)?;
+        let current = self
+            .current_comparison_transports()
+            .map_err(UpdateGroupImpactPlanError::Internal)?;
+        self.plan_update_group_impact_with_current(candidate, snapshot, &current)
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "keeps snapshot classification, canonical IDs, and rollup in one auditable pure planning pass"
+    )]
+    fn plan_update_group_impact_with_current(
+        &self,
+        candidate: &Config,
+        snapshot: UpdateGroupSnapshot,
+        current: &BTreeMap<PeerEndpoint, Cow<'_, TransportConfig>>,
+    ) -> Result<UpdateGroupImpactPlan, UpdateGroupImpactPlanError> {
         // ADR-0137: attached static neighbors take the per-peer path.
         let conditional_peers: BTreeSet<PeerEndpoint> = candidate
             .neighbors
@@ -286,7 +340,7 @@ impl PeerManager {
             let candidate_state = match (live, current_cfg, candidate_cfg) {
                 (_, _, None) => PlannedGroupability::Absent,
                 (Some(live), Some(current), Some(candidate))
-                    if preserves_negotiation(current, candidate) =>
+                    if preserves_negotiation(current.as_ref(), &candidate.transport_config) =>
                 {
                     let input = candidate_input(
                         live,
@@ -411,6 +465,142 @@ impl PeerManager {
 mod tests {
     use super::*;
     use rustbgpd_rib::PeerId;
+    use std::fmt::Write as _;
+
+    fn fleet_config(extra: &str) -> Config {
+        let mut toml = String::from(
+            "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
+             [global.telemetry]\nlog_format = \"json\"\n",
+        );
+        for last in 1..=8_u8 {
+            writeln!(
+                toml,
+                "[[neighbors]]\naddress = \"192.0.2.{last}\"\nremote_asn = 65002\n{extra}\n"
+            )
+            .unwrap();
+        }
+        toml::from_str(&toml).unwrap()
+    }
+
+    #[tokio::test]
+    async fn plan_resolves_only_the_candidate_from_the_peer_table() {
+        let current = fleet_config("");
+        let candidate = fleet_config("hold_time = 90");
+        let resolved = current.resolved_neighbors_for_comparison().unwrap();
+        assert_eq!(resolved.len(), 8);
+        let mut mgr = crate::peer_manager::tests::test_peer_manager();
+        mgr.current_config = current;
+        for (index, neighbor) in resolved.into_iter().enumerate() {
+            mgr.install_established_policy_test_peer(neighbor, index as u64 + 1);
+        }
+        let before = crate::config::POLICY_RESOLUTIONS.with(std::cell::Cell::get);
+        let plan = mgr
+            .plan_update_group_impact(&candidate, UpdateGroupSnapshot::default())
+            .unwrap();
+        let resolved_during_plan =
+            crate::config::POLICY_RESOLUTIONS.with(std::cell::Cell::get) - before;
+        assert_eq!(plan.entries.len(), 8);
+        assert_eq!(
+            resolved_during_plan, 8,
+            "current negotiation comes from the peer table; only candidate neighbors resolve"
+        );
+    }
+
+    fn negotiation_fixture(changed_group_gr: bool) -> Config {
+        let graceful_restart = if changed_group_gr { "false" } else { "true" };
+        toml::from_str(&format!(
+            r#"[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+
+[global.telemetry]
+log_format = "json"
+
+[peer_groups.changing]
+hold_time = 90
+graceful_restart = {graceful_restart}
+
+[peer_groups.stable]
+hold_time = 90
+graceful_restart = true
+
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+peer_group = "changing"
+
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65002
+peer_group = "stable"
+"#
+        ))
+        .unwrap()
+    }
+
+    /// A populated peer table must produce the same complete plan as resolving
+    /// the current config, including an inherited negotiation change and an
+    /// unchanged peer that exercises `preserves_negotiation` and candidate input.
+    #[tokio::test]
+    async fn populated_peer_table_plan_matches_current_resolution() {
+        let current = negotiation_fixture(false);
+        let candidate = negotiation_fixture(true);
+        let resolved = current.resolved_neighbors_for_comparison().unwrap();
+        let input = UpdateGroupClassifierInput {
+            policy_fingerprint: None,
+            policy_provenance: None,
+            policy_requires_peer_context: false,
+            target_is_ebgp: true,
+            target_is_rr_client: false,
+            target_local_role: None,
+            interpret_rfc1997: true,
+            sendable_families: vec![(1, 1)],
+            llgr_families: Vec::new(),
+            add_path_send: false,
+            per_client_best: false,
+            orr_vantage: None,
+            orf_installed: false,
+            conditional_advertisement: false,
+        };
+        let snapshot = UpdateGroupSnapshot {
+            peers: resolved
+                .iter()
+                .map(|resolved| UpdateGroupPeerSnapshot {
+                    peer: PeerId::from_addr(resolved.transport_config.remote_addr.ip()),
+                    input: input.clone(),
+                    classification: classify_update_group(input.clone()),
+                    runtime_membership: "group:0".to_string(),
+                })
+                .collect(),
+        };
+        let mut mgr = crate::peer_manager::tests::test_peer_manager();
+        mgr.current_config = current;
+        for (index, resolved) in resolved.into_iter().enumerate() {
+            mgr.install_established_policy_test_peer(resolved, index as u64 + 1);
+        }
+        let old_current = PeerManager::resolved_current_transports(&mgr.current_config).unwrap();
+        let old_plan = mgr
+            .plan_update_group_impact_with_current(&candidate, snapshot.clone(), &old_current)
+            .unwrap();
+        let table_plan = mgr.plan_update_group_impact(&candidate, snapshot).unwrap();
+        assert_eq!(table_plan, old_plan);
+        let transitions = table_plan
+            .entries
+            .iter()
+            .map(|row| (row.peer.to_string(), row.transition.as_str()))
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            transitions.get("192.0.2.1"),
+            Some(&"indeterminate"),
+            "an inherited peer-group negotiation change must not reuse current state"
+        );
+        assert_eq!(
+            transitions.get("192.0.2.2"),
+            Some(&"no_op"),
+            "an unchanged peer keeps its planned group through candidate input"
+        );
+    }
 
     fn snapshot_fixture() -> UpdateGroupSnapshot {
         let input = UpdateGroupClassifierInput {

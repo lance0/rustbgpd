@@ -872,6 +872,8 @@ pub struct RibManager {
     /// The same lists for `VPNv4` and `VPNv6`, keyed by RD and prefix,
     /// boxed: they are idle unless a VPN receiver owes its family whole.
     owed_vpn_rows: Box<[outbound_owing::OwedRows<rustbgpd_wire::VpnRouteKey>; 2]>,
+    /// Global and VPN `FlowSpec`, one shared log per negotiated family.
+    owed_flowspec_rows: Box<[outbound_owing::OwedRows<outbound_owing::FlowRow>; 4]>,
     /// Receivers the owed-row cap evicted ([`Self::cap_owed_rows`]): dirty,
     /// except a group member, which the resync tick makes dirty one a tick
     /// and which keeps its debt (and a cursor no drain reads) until its
@@ -1633,6 +1635,9 @@ pub struct RibManager {
     /// identities are still live.
     #[cfg(test)]
     test_exact_export_liveness_reads: u64,
+    /// Received family rows visited while checking unindexed rejections.
+    #[cfg(test)]
+    test_exact_export_liveness_row_visits: std::sync::atomic::AtomicU64,
     /// Test/benchmark-only evidence for the explicit clean policy transition.
     #[cfg(any(test, feature = "bench-internals"))]
     policy_transition_stats: PolicyTransitionStats,
@@ -3149,7 +3154,7 @@ struct PendingRoutesReceived {
     flowspec_announced: std::vec::IntoIter<crate::route::FlowSpecRoute>,
     evpn_withdrawn: std::vec::IntoIter<rustbgpd_wire::EvpnRouteKey>,
     evpn_announced: std::vec::IntoIter<crate::route::EvpnRibRoute>,
-    validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+    validated_with: Option<crate::update::ValidationProvenance>,
     phase: PendingRoutePhase,
     /// A chunk of this batch parked its EVPN fanout; the batch continues,
     /// or finishes its message, once [`RibManager::pending_evpn_fanout`]
@@ -3173,7 +3178,7 @@ impl PendingRoutesReceived {
         flowspec_withdrawn: Vec<crate::route::FlowSpecKey>,
         evpn_announced: Vec<crate::route::EvpnRibRoute>,
         evpn_withdrawn: Vec<rustbgpd_wire::EvpnRouteKey>,
-        validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+        validated_with: Option<crate::update::ValidationProvenance>,
     ) -> Self {
         let route_capacity_hint = (announced.len() + withdrawn.len()).max(16);
         let flowspec_capacity_hint = (flowspec_announced.len() + flowspec_withdrawn.len()).max(4);
@@ -3560,6 +3565,7 @@ impl RibManager {
             owed_rows: Default::default(),
             owed_evpn_rows: outbound_owing::OwedRows::default(),
             owed_vpn_rows: Box::default(),
+            owed_flowspec_rows: Box::default(),
             owed_row_evicted: HashSet::new(),
             held_rebuilds: Default::default(),
             owing_theta_floor: None,
@@ -3726,6 +3732,8 @@ impl RibManager {
             test_exact_export_full_prune_calls: 0,
             #[cfg(test)]
             test_exact_export_liveness_reads: 0,
+            #[cfg(test)]
+            test_exact_export_liveness_row_visits: std::sync::atomic::AtomicU64::new(0),
             #[cfg(any(test, feature = "bench-internals"))]
             policy_transition_stats: PolicyTransitionStats::default(),
             #[cfg(test)]
@@ -6481,12 +6489,21 @@ impl RibManager {
                 );
                 self.retire_eor_grace_interface(interface);
             }
+            RibUpdate::CaptureRetainedRedial {
+                peer,
+                session_id,
+                boundary,
+            } => {
+                self.capture_retained_redial(peer, session_id, &boundary);
+            }
             RibUpdate::EndRetainedThrough {
                 peer,
                 through,
+                before_redial,
                 reply,
             } => {
-                let _ = reply.send(self.end_retained_through(peer, through));
+                let _ =
+                    reply.send(self.end_retained_through(peer, through, before_redial.as_ref()));
             }
             RibUpdate::ReleasePeer { peer } => self.handle_release_peer(peer),
             RibUpdate::RebindPeer { peer, endpoint } => self.handle_rebind_peer(peer, endpoint),
@@ -7794,6 +7811,12 @@ impl RibManager {
         live
     }
 
+    #[cfg(test)]
+    fn note_exact_export_row_visit(&self) {
+        self.test_exact_export_liveness_row_visits
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     /// Walk the requested families whose received NLRI cannot be looked up
     /// by identity independently of its input path ID.
     fn visit_unindexed_export_identities(
@@ -7804,16 +7827,22 @@ impl RibManager {
         for rib in self.ribs.values() {
             if walk[0] {
                 for route in rib.iter_flowspec() {
+                    #[cfg(test)]
+                    self.note_exact_export_row_visit();
                     visit(ExactExportKey::FlowSpec(route.selection_key()));
                 }
             }
             if walk[1] {
                 for route in rib.iter_bgpls() {
+                    #[cfg(test)]
+                    self.note_exact_export_row_visit();
                     visit(ExactExportKey::BgpLs(route.key()).nlri_identity());
                 }
             }
             if walk[2] {
                 for route in rib.iter_rtc() {
+                    #[cfg(test)]
+                    self.note_exact_export_row_visit();
                     visit(ExactExportKey::Rtc(route.key()).nlri_identity());
                 }
             }
@@ -7850,7 +7879,11 @@ impl RibManager {
                     || self.ribs.values().any(|rib| {
                         checkpoint();
                         rib.iter_flowspec()
-                            .inspect(|_| checkpoint())
+                            .inspect(|_| {
+                                checkpoint();
+                                #[cfg(test)]
+                                self.note_exact_export_row_visit();
+                            })
                             .any(|route| route.selection_key() == *flowspec)
                     })
             }
@@ -7869,9 +7902,15 @@ impl RibManager {
                     let identity = key.nlri_identity();
                     self.ribs.values().any(|rib| {
                         checkpoint();
-                        rib.iter_bgpls().inspect(|_| checkpoint()).any(|route| {
-                            ExactExportKey::BgpLs(route.key()).nlri_identity() == identity
-                        })
+                        rib.iter_bgpls()
+                            .inspect(|_| {
+                                checkpoint();
+                                #[cfg(test)]
+                                self.note_exact_export_row_visit();
+                            })
+                            .any(|route| {
+                                ExactExportKey::BgpLs(route.key()).nlri_identity() == identity
+                            })
                     })
                 }
             }
@@ -7896,9 +7935,15 @@ impl RibManager {
                     let identity = key.nlri_identity();
                     self.ribs.values().any(|rib| {
                         checkpoint();
-                        rib.iter_rtc().inspect(|_| checkpoint()).any(|route| {
-                            ExactExportKey::Rtc(route.key()).nlri_identity() == identity
-                        })
+                        rib.iter_rtc()
+                            .inspect(|_| {
+                                checkpoint();
+                                #[cfg(test)]
+                                self.note_exact_export_row_visit();
+                            })
+                            .any(|route| {
+                                ExactExportKey::Rtc(route.key()).nlri_identity() == identity
+                            })
                     })
                 }
             }
@@ -9270,10 +9315,15 @@ impl RibManager {
                 return self;
             }
             // An owed ORR rebuild waits only on the BGP-LS UPDATEs queued
-            // behind it. Dispatch them before anything below (timers, the
-            // resync tick, a prestage slice, a deferred registration, a
-            // validation chunk) can stage from the older cache.
+            // behind it. Capture any expiry timer that first became due before
+            // the loop-top `continue` so post-deadline arrivals cannot enlarge
+            // its ADR-0137 cutoff, then dispatch the queued BGP-LS UPDATEs
+            // before anything below (timers, the resync tick, a prestage slice,
+            // a deferred registration, a validation chunk) can stage from the
+            // older cache.
             if self.orr_rebuild_owed_updates > 0 {
+                let deadlines = self.protocol_deadlines();
+                self.observe_page_cutoffs(deadlines, tokio::time::Instant::now());
                 if self.drain_ready_updates().await {
                     primary_run.clear();
                     continue;

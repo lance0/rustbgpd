@@ -1,7 +1,7 @@
 //! Descriptor-bound source reads and retained config-backup protection.
 
 #[cfg(unix)]
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{File, Metadata};
 use std::io;
 #[cfg(unix)]
@@ -26,6 +26,9 @@ macro_rules! count {
 pub const MAX_BACKUP_DIRECTORY_ENTRIES: usize = 4096;
 #[cfg(unix)]
 const MAX_PATH_COMPONENTS: usize = 4096;
+/// Keep the newest eight superseded published config files protected.
+#[cfg(unix)]
+const MAX_SUPERSEDED_PUBLISHED_FILES: usize = 8;
 
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -33,6 +36,40 @@ use std::os::unix::fs::MetadataExt;
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct FileIdentity(u64, u64);
+
+/// A recorded source file identity accepted by a candidate-source boundary.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SourceFileIdentity {
+    #[cfg(unix)]
+    inner: FileIdentity,
+}
+
+impl SourceFileIdentity {
+    /// Capture the current file identity at `path`, if it can be inspected.
+    #[must_use]
+    pub fn capture(path: &Path) -> Option<Self> {
+        #[cfg(unix)]
+        {
+            let metadata = std::fs::metadata(path).ok()?;
+            Some(Self {
+                inner: FileIdentity::of(&metadata),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            None
+        }
+    }
+
+    #[cfg(unix)]
+    fn of_metadata(metadata: &Metadata) -> Self {
+        Self {
+            inner: FileIdentity::of(metadata),
+        }
+    }
+}
 
 #[cfg(unix)]
 impl FileIdentity {
@@ -50,6 +87,8 @@ pub struct SourceFileTarget {
     parent: Arc<File>,
     #[cfg(unix)]
     accepted_file: Arc<Mutex<Option<Arc<File>>>>,
+    #[cfg(unix)]
+    superseded: Arc<Mutex<VecDeque<Arc<File>>>>,
     #[cfg(unix)]
     identity: FileIdentity,
 }
@@ -117,6 +156,8 @@ impl SourceFileTarget {
             #[cfg(unix)]
             accepted_file: Arc::new(Mutex::new(None)),
             #[cfg(unix)]
+            superseded: Arc::new(Mutex::new(VecDeque::new())),
+            #[cfg(unix)]
             identity: FileIdentity::of(&metadata),
         })
     }
@@ -146,6 +187,8 @@ impl SourceFileTarget {
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
                     .clone(),
             )),
+            #[cfg(unix)]
+            superseded: Arc::clone(&self.superseded),
         }
     }
 
@@ -154,13 +197,64 @@ impl SourceFileTarget {
     pub fn record_published_file(&self, file: File) {
         #[cfg(unix)]
         {
-            *self
+            let mut accepted = self
                 .accepted_file
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(Arc::new(file));
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(previous) = accepted.as_ref()
+                && !same_open_file(previous, &file)
+            {
+                let mut superseded = self
+                    .superseded
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                remember_superseded(&mut superseded, Arc::clone(previous));
+            }
+            *accepted = Some(Arc::new(file));
         }
         #[cfg(not(unix))]
         let _ = file;
+    }
+
+    /// Carry the prior generation's protected history into this accepted
+    /// target, adding its accepted file when the reload opened a different one.
+    pub fn inherit_superseded_from(&self, prior: &Self) {
+        #[cfg(unix)]
+        {
+            let prior_history: Vec<_> = prior
+                .superseded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect();
+            let prior_accepted = prior
+                .accepted_file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let current = self
+                .accepted_file
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            let mut superseded = self
+                .superseded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for file in prior_history {
+                remember_superseded(&mut superseded, file);
+            }
+            if let Some(file) = prior_accepted
+                && !current
+                    .as_ref()
+                    .is_some_and(|current| same_open_file(current, &file))
+            {
+                remember_superseded(&mut superseded, file);
+            }
+        }
+        #[cfg(not(unix))]
+        let _ = prior;
     }
 
     /// The accepted physical config target.
@@ -255,6 +349,8 @@ struct BackupSnapshot {
     accepted_file: Option<Arc<File>>,
     #[cfg(unix)]
     identities: HashSet<FileIdentity>,
+    #[cfg(unix)]
+    superseded_files: Vec<Arc<File>>,
 }
 impl BackupSnapshot {
     fn check(&self) -> io::Result<()> {
@@ -277,6 +373,7 @@ pub struct SourceFileProtection {
     pub files: Vec<PathBuf>,
     pub config_file: Option<PathBuf>,
     backups: Option<Arc<BackupSnapshot>>,
+    protected_identities: Vec<(PathBuf, SourceFileIdentity)>,
     confined: bool,
 }
 
@@ -288,8 +385,19 @@ impl SourceFileProtection {
             files,
             config_file,
             backups: None,
+            protected_identities: Vec::new(),
             confined: false,
         }
+    }
+
+    /// Attach identities recorded when protected paths were accepted.
+    #[must_use]
+    pub fn with_protected_identities(
+        mut self,
+        identities: Vec<(PathBuf, SourceFileIdentity)>,
+    ) -> Self {
+        self.protected_identities = identities;
+        self
     }
 
     /// Read every source through the `O_NOFOLLOW` descriptor walk, even with
@@ -407,6 +515,13 @@ impl SourceFileProtection {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
             identities,
+            superseded_files: target
+                .superseded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .cloned()
+                .collect(),
         };
         snapshot.check()?;
         Ok(snapshot)
@@ -459,9 +574,23 @@ impl SourceFileProtection {
         }
         #[cfg(unix)]
         {
+            let identity = SourceFileIdentity::of_metadata(metadata);
+            if self
+                .protected_identities
+                .iter()
+                .any(|(_, recorded)| *recorded == identity)
+            {
+                return Err(denied());
+            }
             if let Some(backups) = &self.backups {
                 if backups.identities.contains(&FileIdentity::of(metadata)) {
                     return Err(denied());
+                }
+                for file in &backups.superseded_files {
+                    count!(fixed_stats);
+                    if same_file(metadata, &file.metadata()?) {
+                        return Err(denied());
+                    }
                 }
                 if let Some(file) = &backups.accepted_file {
                     count!(fixed_stats);
@@ -476,6 +605,14 @@ impl SourceFileProtection {
                     Ok(other) if same_file(metadata, &other) => return Err(denied()),
                     Ok(_) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                    Err(error)
+                        if (error.kind() == io::ErrorKind::PermissionDenied
+                            || error.raw_os_error() == Some(libc::ENOTDIR))
+                            && metadata.nlink() == 1
+                            && self
+                                .protected_identities
+                                .iter()
+                                .any(|(path, _)| path == protected) => {}
                     Err(error) => return Err(error),
                 }
             }
@@ -525,6 +662,28 @@ fn denied() -> io::Error {
 #[cfg(unix)]
 fn errno(error: nix::errno::Errno) -> io::Error {
     io::Error::from_raw_os_error(error as i32)
+}
+
+#[cfg(unix)]
+fn same_open_file(left: &File, right: &File) -> bool {
+    left.metadata()
+        .ok()
+        .zip(right.metadata().ok())
+        .is_some_and(|(left, right)| same_file(&left, &right))
+}
+
+#[cfg(unix)]
+fn remember_superseded(history: &mut VecDeque<Arc<File>>, file: Arc<File>) {
+    if let Some(index) = history
+        .iter()
+        .position(|existing| same_open_file(existing, &file))
+    {
+        history.remove(index);
+    }
+    if history.len() == MAX_SUPERSEDED_PUBLISHED_FILES {
+        history.pop_front();
+    }
+    history.push_back(file);
 }
 
 fn same_file(left: &Metadata, right: &Metadata) -> bool {
@@ -735,6 +894,174 @@ mod tests {
         assert!(protection.inventory_changed());
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn renamed_protected_file_is_still_refused_by_identity() {
+        let (dir, target, config) = fixture();
+        let base = dir.path().canonicalize().unwrap();
+        let secrets = base.join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let credential = secrets.join("credential.key");
+        std::fs::write(&credential, "secret").unwrap();
+        let identity = SourceFileIdentity::capture(&credential).expect("identity");
+        let protection = SourceFileProtection::new(vec![credential.clone()], Some(config))
+            .with_protected_identities(vec![(credential.clone(), identity)])
+            .snapshot(Some(&target))
+            .unwrap();
+        let renamed = secrets.join("renamed.key");
+        std::fs::rename(&credential, &renamed).unwrap();
+        assert!(
+            protection
+                .check_opened(&renamed, &std::fs::metadata(&renamed).unwrap())
+                .is_err(),
+            "renaming a protected file must not expose it"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_protected_path_does_not_block_unrelated_reads() {
+        let (dir, target, config) = fixture();
+        let base = dir.path().canonicalize().unwrap();
+        let secrets = base.join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let credential = secrets.join("credential.key");
+        std::fs::write(&credential, "secret").unwrap();
+        let source = base.join("safe.rpol");
+        std::fs::write(&source, "safe").unwrap();
+        let identity = SourceFileIdentity::capture(&credential).expect("identity");
+        let protection = SourceFileProtection::new(vec![credential.clone()], Some(config))
+            .with_protected_identities(vec![(credential.clone(), identity)])
+            .snapshot(Some(&target))
+            .unwrap();
+        let _guard = set_mode(&secrets, 0o000);
+        if std::fs::metadata(&credential).is_ok() {
+            eprintln!("skipped: this process bypasses directory search permission");
+            return;
+        }
+        protection
+            .check_opened(&source, &std::fs::metadata(&source).unwrap())
+            .expect("an unrelated source must stay readable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn renamed_superseded_config_is_refused_by_open_descriptor_without_identity() {
+        let (dir, target, config) = fixture();
+        let base = dir.path().canonicalize().unwrap();
+        let moved = base.join("moved.rpol");
+        std::fs::rename(&config, &moved).unwrap();
+        std::fs::write(&config, "replacement").unwrap();
+        let replacement = std::fs::File::open(&config).unwrap();
+        target.record_published_file(replacement);
+        let protection = SourceFileProtection::new(vec![config.clone()], Some(config))
+            .snapshot(Some(&target))
+            .unwrap();
+        assert!(
+            protection
+                .check_opened(&moved, &std::fs::metadata(&moved).unwrap())
+                .is_err(),
+            "the open superseded config descriptor must cover the renamed file"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_config_path_without_recorded_identity_still_fails_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().canonicalize().unwrap();
+        let target_config = base.join("config.toml");
+        std::fs::write(&target_config, "accepted").unwrap();
+        let (_, target) = SourceFileTarget::open(&target_config).unwrap();
+        let secrets = base.join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let protected = secrets.join("config.toml");
+        std::fs::write(&protected, "protected").unwrap();
+        let source = base.join("safe.rpol");
+        std::fs::write(&source, "safe").unwrap();
+        let protection =
+            SourceFileProtection::new(vec![protected.clone()], Some(protected.clone()))
+                .snapshot(Some(&target))
+                .unwrap();
+        let _guard = set_mode(&secrets, 0o000);
+        if std::fs::metadata(&protected).is_ok() {
+            eprintln!("skipped: this process bypasses directory search permission");
+            return;
+        }
+        assert!(
+            protection
+                .check_opened(&source, &std::fs::metadata(&source).unwrap())
+                .is_err(),
+            "an unreadable config path without identity must fail closed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_protected_path_refuses_a_hard_link_to_its_replacement() {
+        let (dir, target, config) = fixture();
+        let base = dir.path().canonicalize().unwrap();
+        let secrets = base.join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let admitted = base.join("admitted");
+        std::fs::create_dir(&admitted).unwrap();
+        let credential = secrets.join("credential.key");
+        std::fs::write(&credential, "old secret").unwrap();
+        let source = admitted.join("safe.rpol");
+        std::fs::write(&source, "safe").unwrap();
+        let identity = SourceFileIdentity::capture(&credential).expect("identity");
+        let protection = SourceFileProtection::new(vec![credential.clone()], Some(config))
+            .with_protected_identities(vec![(credential.clone(), identity)])
+            .snapshot(Some(&target))
+            .unwrap();
+        let replacement = secrets.join("replacement");
+        std::fs::write(&replacement, "replacement secret").unwrap();
+        std::fs::rename(&replacement, &credential).unwrap();
+        let alias = admitted.join("alias.rpol");
+        std::fs::hard_link(&credential, &alias).unwrap();
+        let _guard = set_mode(&secrets, 0o000);
+        if std::fs::metadata(&credential).is_ok() {
+            eprintln!("skipped: this process bypasses directory search permission");
+            return;
+        }
+        assert!(
+            protection
+                .check_opened(&alias, &std::fs::metadata(&alias).unwrap())
+                .is_err(),
+            "a hard link to the replacement credential must stay refused"
+        );
+        protection
+            .check_opened(&source, &std::fs::metadata(&source).unwrap())
+            .expect("a single-link unrelated source must stay readable");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_protected_path_without_a_recorded_identity_still_fails_closed() {
+        let (dir, target, config) = fixture();
+        let base = dir.path().canonicalize().unwrap();
+        let secrets = base.join("secrets");
+        std::fs::create_dir(&secrets).unwrap();
+        let credential = secrets.join("credential.key");
+        std::fs::write(&credential, "secret").unwrap();
+        let alias = base.join("alias.rpol");
+        std::fs::hard_link(&credential, &alias).unwrap();
+        let protection = SourceFileProtection::new(vec![credential.clone()], Some(config))
+            .snapshot(Some(&target))
+            .unwrap();
+        let _guard = set_mode(&secrets, 0o000);
+        if std::fs::metadata(&credential).is_ok() {
+            eprintln!("skipped: this process bypasses directory search permission");
+            return;
+        }
+        assert!(
+            protection
+                .check_opened(&alias, &std::fs::metadata(&alias).unwrap())
+                .is_err(),
+            "without a recorded identity an unreadable protected path must fail closed"
+        );
+    }
+
     #[test]
     fn backup_inventory_refuses_aliases_but_allows_unrelated_hardlinks() {
         let (dir, target, config) = fixture();
@@ -763,6 +1090,81 @@ mod tests {
             SourceFileProtection::default()
                 .check_opened(&alias, &std::fs::metadata(&alias).unwrap())
                 .is_ok()
+        );
+    }
+
+    #[test]
+    fn published_history_keeps_the_newest_eight_files_open() {
+        let (dir, target, config) = fixture();
+        let initial = std::fs::metadata(&config).unwrap();
+        let mut paths = Vec::new();
+        for index in 0..MAX_SUPERSEDED_PUBLISHED_FILES + 2 {
+            let path = dir.path().join(format!("published-{index}"));
+            std::fs::write(&path, "published").unwrap();
+            target.record_published_file(File::open(&path).unwrap());
+            paths.push(path);
+        }
+        let held: Vec<_> = target
+            .superseded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|file| file.metadata().unwrap())
+            .collect();
+        assert_eq!(held.len(), MAX_SUPERSEDED_PUBLISHED_FILES);
+        assert!(!held.iter().any(|metadata| same_file(metadata, &initial)));
+        let evicted = std::fs::metadata(&paths[0]).unwrap();
+        assert!(!held.iter().any(|metadata| same_file(metadata, &evicted)));
+        for path in &paths[1..=MAX_SUPERSEDED_PUBLISHED_FILES] {
+            let metadata = std::fs::metadata(path).unwrap();
+            assert!(
+                held.iter().any(|held| same_file(held, &metadata)),
+                "{} must stay held",
+                path.display()
+            );
+        }
+        let unlinked = paths[1].clone();
+        let removed = std::fs::metadata(&unlinked).unwrap();
+        std::fs::remove_file(&unlinked).unwrap();
+        assert!(
+            target
+                .superseded
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .iter()
+                .any(|file| same_file(&file.metadata().unwrap(), &removed)),
+            "the history must hold the open file after its path disappears"
+        );
+    }
+
+    #[test]
+    fn returned_file_moves_to_the_latest_history_position() {
+        let (dir, target, _config) = fixture();
+        let mut paths = Vec::new();
+        for index in 0..MAX_SUPERSEDED_PUBLISHED_FILES {
+            let path = dir.path().join(format!("published-{index}"));
+            std::fs::write(&path, "published").unwrap();
+            target.record_published_file(File::open(&path).unwrap());
+            paths.push(path);
+        }
+        let returned = std::fs::metadata(&paths[0]).unwrap();
+        target.record_published_file(File::open(&paths[0]).unwrap());
+        let next = dir.path().join("next");
+        std::fs::write(&next, "next").unwrap();
+        target.record_published_file(File::open(&next).unwrap());
+        let after_next = dir.path().join("after-next");
+        std::fs::write(&after_next, "after-next").unwrap();
+        target.record_published_file(File::open(&after_next).unwrap());
+        let held: Vec<_> = target
+            .superseded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .map(|file| file.metadata().unwrap())
+            .collect();
+        assert!(
+            held.iter().any(|metadata| same_file(metadata, &returned)),
+            "a returning file must outlast entries replaced before its return"
         );
     }
 

@@ -2091,3 +2091,23 @@ index does not hold, and any member the shared pool cannot represent, takes
 its own capture in the same pass. ORF, ORR and Add-Path send peers are never
 grouped. A test oracle compares every shared proof with the member's own
 projection. No timing qualification has been run on this change.
+
+## Amendment (2026-12-18): charged FlowSpec recovery
+
+The first refused pass starts a cursor before that pass logs its keys.
+IPv4 and IPv6 global and VPN FlowSpec each have a separate shared list.
+The key includes the route distinguisher for VPN rules. There is no
+per-receiver rule set. A change moves the key to the tail. A receiver
+behind the list cap takes the existing dirty recovery path.
+
+A step reads at most 1,024 keys and stops after the rule that spends the
+remaining [weighted credit](0145-flowspec-outbound-credit.md). It diffs
+current selection against admitted rules and advances only on success.
+The last step frees the family's End-of-RIB. During selection deferral,
+local announcements and withdrawals use a separate position. Release
+logs the full inventory, including unchanged winners, and resumes from
+the ordinary position. Refresh and replay absorb the remainder inside
+their own operation, before their markers.
+
+This supersedes the whole-family FlowSpec recovery described above and
+in ADR-0145. BGP-LS and RT-Constrain still drain whole.

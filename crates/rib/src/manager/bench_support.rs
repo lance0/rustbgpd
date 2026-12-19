@@ -2002,6 +2002,12 @@ pub struct AdjRibOutFanoutBenchReceipt {
 }
 
 impl RibManager {
+    /// Override the selection-deferral ledger identity limit for one bench
+    /// fixture, so a small self-test shape can exercise the overflow path.
+    pub fn bench_set_selection_deferral_identity_limit(&mut self, identities: usize) {
+        self.set_bench_selection_deferral_identity_limit(identities);
+    }
+
     /// Stable checksum contribution shared by the selection-deferral fixture
     /// generator and the actor-owned inventory walk.
     #[must_use]

@@ -28,6 +28,8 @@ pub(super) fn session_end(message: &RibUpdate) -> bool {
 pub(super) struct Primary {
     pub(super) update: RibUpdate,
     pub(super) shape: Option<RouteInput>,
+    /// Sequence of the parked entry this envelope was taken from.
+    pub(super) seq: Option<u64>,
 }
 
 impl From<RibUpdate> for Primary {
@@ -35,6 +37,7 @@ impl From<RibUpdate> for Primary {
         Self {
             update,
             shape: None,
+            seq: None,
         }
     }
 }
@@ -60,30 +63,6 @@ impl<'a> Input<'a> {
         }
     }
 
-    /// Global inputs processed against the old policy while a founder has a writer.
-    pub(super) fn independent_global_mutation(&self) -> bool {
-        matches!(
-            self.op,
-            RibUpdate::InjectRoute { .. }
-                | RibUpdate::WithdrawInjected { .. }
-                | RibUpdate::InjectLeasedRoute { .. }
-                | RibUpdate::ExpireInjectionLeases { .. }
-                | RibUpdate::MarkReplayComplete { .. }
-                | RibUpdate::InjectFlowSpec { .. }
-                | RibUpdate::WithdrawFlowSpec { .. }
-                | RibUpdate::InjectLeasedFlowSpec { .. }
-                | RibUpdate::InjectGuardedFlowSpec { .. }
-                | RibUpdate::WithdrawGuardedFlowSpec { .. }
-                | RibUpdate::InjectEvpn { .. }
-                | RibUpdate::WithdrawEvpn { .. }
-                | RibUpdate::RpkiCacheUpdate { .. }
-                | RibUpdate::AspaTableUpdate { .. }
-                | RibUpdate::PublishDampeningOwners { .. }
-                | RibUpdate::PrepareDampeningEnable { .. }
-                | RibUpdate::CompleteDampeningEnable { .. }
-        )
-    }
-
     pub(super) fn cached(&self) -> Option<RouteInput> {
         self.shape.get().copied()
     }
@@ -97,23 +76,9 @@ impl<'a> Input<'a> {
 /// receipt still cannot take the departure's unicast conflict proof.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum RouteInput {
-    Batch {
-        unicast: bool,
-        flowspec: bool,
-        evpn: bool,
-    },
-    Labeled {
-        populated: bool,
-    },
-    Vpn {
-        populated: bool,
-    },
-    BgpLs {
-        populated: bool,
-    },
-    Rtc {
-        populated: bool,
-    },
+    Batch { flowspec: bool, evpn: bool },
+    Labeled,
+    Vpn,
     Other,
 }
 
@@ -128,8 +93,6 @@ impl RouteInput {
     pub(super) fn inspect(op: &RibUpdate) -> Self {
         match op {
             RibUpdate::RoutesReceived {
-                announced,
-                withdrawn,
                 flowspec_announced,
                 flowspec_withdrawn,
                 evpn_announced,
@@ -137,8 +100,6 @@ impl RouteInput {
                 ..
             }
             | RibUpdate::WireRoutesReceived(WireRoutesReceived {
-                announced,
-                withdrawn,
                 flowspec_announced,
                 flowspec_withdrawn,
                 evpn_announced,
@@ -148,39 +109,12 @@ impl RouteInput {
                 #[cfg(test)]
                 BATCH_INSPECTIONS.set(BATCH_INSPECTIONS.get() + 1);
                 Self::Batch {
-                    unicast: !announced.is_empty() || !withdrawn.is_empty(),
                     flowspec: !flowspec_announced.is_empty() || !flowspec_withdrawn.is_empty(),
                     evpn: !evpn_announced.is_empty() || !evpn_withdrawn.is_empty(),
                 }
             }
-            RibUpdate::LabeledRoutesReceived {
-                announced,
-                withdrawn,
-                ..
-            } => Self::Labeled {
-                populated: !announced.is_empty() || !withdrawn.is_empty(),
-            },
-            RibUpdate::VpnRoutesReceived {
-                announced,
-                withdrawn,
-                ..
-            } => Self::Vpn {
-                populated: !announced.is_empty() || !withdrawn.is_empty(),
-            },
-            RibUpdate::BgpLsRoutesReceived {
-                announced,
-                withdrawn,
-                ..
-            } => Self::BgpLs {
-                populated: !announced.is_empty() || !withdrawn.is_empty(),
-            },
-            RibUpdate::RtcRoutesReceived {
-                announced,
-                withdrawn,
-                ..
-            } => Self::Rtc {
-                populated: !announced.is_empty() || !withdrawn.is_empty(),
-            },
+            RibUpdate::LabeledRoutesReceived { .. } => Self::Labeled,
+            RibUpdate::VpnRoutesReceived { .. } => Self::Vpn,
             _ => Self::Other,
         }
     }
@@ -191,8 +125,8 @@ impl RouteInput {
             Self::Batch {
                 flowspec: false,
                 ..
-            } | Self::Labeled { .. }
-                | Self::Vpn { .. }
+            } | Self::Labeled
+                | Self::Vpn
         )
     }
 
@@ -202,7 +136,6 @@ impl RouteInput {
             Self::Batch {
                 flowspec: false,
                 evpn: false,
-                ..
             }
         )
     }

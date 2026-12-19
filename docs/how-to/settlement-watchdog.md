@@ -185,6 +185,38 @@ warnings never extend or reset the deadline. An owner still running at
 the first warning as the moment to start looking, not the 29-minute
 one.
 
+## Waiting on the RIB
+
+A change can wait because the RIB's inbound queue is full. While it waits,
+the readiness probe (`/readyz`) and link checks keep working, but other
+configuration changes queue behind it, and neighbor listings and other
+ordinary reads can time out. The wait itself has no time limit: it ends when
+the queue drains, when the RIB task exits, or when the watchdog around the
+whole operation ends it.
+
+A shorter pre-check (nominally 500 ms) refuses some export-policy edits
+before any effect when the queue is already full; it applies only to edits
+that owe an export change, not restores or every edit, and clock time can
+exceed 500 ms because probe and link-event service is not counted. After the
+first group of peers has moved, the rest of a policy walk has a two-minute
+stall check: no completed step for two minutes rolls the change back, or
+fences a rollback. The first group has no such check and ends only at the
+30-minute settlement limit. An API change for a neighbor, policy or peer-group
+has a ten-minute reply limit; a SIGHUP reload does not use that limit and ends
+at the 30-minute settlement limit. The ten- and 30-minute fences exit 70
+after five seconds.
+
+Ordinary reads can be refused rather than answered while a member's policy
+step runs; they stay queued and fail with a deadline error. A forward
+peer-group change serves them between members, so listings can still time
+out. A single-neighbor hot update can block them throughout its wait.
+
+Wait for the RIB to drain and do not repeat the change; check readiness and
+the logs. An accepted change has no manual cancel: if the watchdog fences it,
+the daemon exits 70 and the [runbook](#runbook-the-daemon-exited-70--what-now)
+decides recovery from durable state. Exit code 70 proves a fail-stop even if
+its ERROR line is missing; the fatal clock can exit before logging it.
+
 ## The owned phases
 
 Ownership moves through exactly three live phases, advancing
@@ -318,7 +350,8 @@ systemctl status rustbgpd
 journalctl -u rustbgpd -g 'settlement' --since -2h
 ```
 
-The authoritative signature is one ERROR line from the old process:
+Exit code 70 from the daemon is the authoritative signature: in daemon mode no
+other path exits 70. The old process normally also logs one ERROR line:
 
 ```
 runtime config settlement fail-stop armed
@@ -327,8 +360,10 @@ runtime config settlement fail-stop armed
 with fields `operation_id`, `kind`, `phase`, `elapsed_seconds`,
 `budget_seconds`, `response_attached`, `terminal="recovery_fenced"`,
 `fence_reason`, `reload_step`, `accepted_effect`, and `exit_status=70`.
-In daemon mode no other path
-exits 70, and no fail-stop happens without this line. Reading it:
+The settlement observer writes that line, while an independent fatal clock
+performs the exit; the clock can end the process before the line is written,
+so a missing line does not rule out a fail-stop. Reading the line when
+present:
 
 - `kind` names the owner family (`sighup`, `apply`, `confirm`,
   `neighbor_add`, `neighbor_enable`, `dampening_capacity_disable`, `policy_set`, …).

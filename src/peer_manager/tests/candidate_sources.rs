@@ -145,6 +145,74 @@ async fn diff_error(manager: PeerManager, candidate_toml: String) -> String {
     }
 }
 
+async fn plan_error(mut manager: PeerManager, candidate_toml: String) -> String {
+    let (rib_tx, mut rib_rx) = mpsc::channel(4);
+    manager.rib_tx = rib_tx;
+    let responder = tokio::spawn(async move {
+        if let Some(RibUpdate::QueryUpdateGroupSnapshot { reply }) = rib_rx.recv().await {
+            let _ = reply.send(rustbgpd_rib::UpdateGroupSnapshot::default());
+        }
+    });
+    let result = manager
+        .plan_config_transaction(&candidate_toml, None, true)
+        .await;
+    responder.await.unwrap();
+    match result.unwrap_err() {
+        rustbgpd_api::peer_types::RuntimeConfigTransactionPlanError::InvalidCandidate(message) => {
+            message
+        }
+        other => panic!("expected an invalid candidate, got {other:?}"),
+    }
+}
+
+/// Confined import failures for a missing, escaping or protected target must
+/// not be distinguishable from either API caller; both render locations only.
+#[tokio::test]
+async fn confined_import_refusals_match_missing_for_diff_and_plan() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (policy, outside) = (base.join("policy"), base.join("outside"));
+    std::fs::create_dir_all(&policy).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("escape.rpol"), OUTSIDE_POLICY).unwrap();
+    let running = policy.join("rustbgpd.toml");
+    std::fs::write(&running, "# running config\n").unwrap();
+    let main = policy.join("main.rpol");
+    let variants = [
+        ("missing", "import \"missing.rpol\"\n"),
+        ("outside", "import \"../outside/escape.rpol\"\n"),
+        ("protected", "import \"rustbgpd.toml\"\n"),
+    ];
+    let mut diff_errors = Vec::new();
+    let mut plan_errors = Vec::new();
+    for (name, text) in variants {
+        std::fs::write(&main, text).unwrap();
+        let mut manager = manager_with_policy_dir(&policy);
+        manager.current_config.file_path = Some(running.clone());
+        let diffed = diff_error(manager, candidate(&[&main], "")).await;
+        let mut manager = manager_with_policy_dir(&policy);
+        manager.current_config.file_path = Some(running.clone());
+        let planned = plan_error(manager, candidate(&[&main], "")).await;
+        for error in [&diffed, &planned] {
+            assert!(
+                error.contains("main.rpol:1:8: resolve-error"),
+                "{name}: {error}"
+            );
+        }
+        diff_errors.push((name, diffed));
+        plan_errors.push((name, planned));
+    }
+    for errors in [&diff_errors, &plan_errors] {
+        let first = &errors[0].1;
+        for (name, error) in errors {
+            assert_eq!(
+                error, first,
+                "{name} differs from missing for the API caller"
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn candidate_rpol_outside_policy_directories_is_refused_without_its_content() {
     let policy_dir = tempfile::tempdir().unwrap();
@@ -1505,6 +1573,207 @@ fn nested_root_swapped_for_a_symlink_after_accept_is_refused() {
     }
 }
 
+/// A no-change SIGHUP keeps the previously resolved confinement identities for
+/// unchanged configured roots rather than following a nested root swapped for a
+/// symlink in between. Legitimate files under the original root stay admitted,
+/// and a reload whose config text actually changes the root adopts the new one.
+#[test]
+fn nested_root_swapped_for_a_symlink_is_not_adopted_by_no_change_sighup() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (etc, policy, lib, outside) = (
+        base.join("etc"),
+        base.join("policy"),
+        base.join("policy/lib"),
+        base.join("outside"),
+    );
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::create_dir_all(&lib).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let edge = policy.join("edge.rpol");
+    std::fs::write(&edge, POLICY).unwrap();
+    std::fs::write(lib.join("inside.rpol"), POLICY).unwrap();
+    std::fs::write(outside.join("secret.rpol"), OUTSIDE_POLICY).unwrap();
+
+    let config_path = etc.join("config.toml");
+    let config_doc = |roots: &[&Path]| {
+        let roots: Vec<String> = roots.iter().map(|p| p.display().to_string()).collect();
+        candidate(&[&edge], &format!("rpol_roots = {roots:?}\n"))
+    };
+    std::fs::write(&config_path, config_doc(&[&lib])).unwrap();
+    let accepted =
+        Arc::new(crate::config::AcceptedConfigSnapshot::load(&config_path, None).unwrap());
+
+    // Swap the nested root for a symlink pointing outside, then run a no-change SIGHUP.
+    std::fs::rename(&lib, base.join("policy/lib.old")).unwrap();
+    std::os::unix::fs::symlink(&outside, &lib).unwrap();
+
+    let live_bindings = accepted.config_ref().policy.dataset_bindings.clone();
+    let reloaded = crate::config::AcceptedConfigSnapshot::load_for_reload(
+        &config_path,
+        &accepted,
+        &live_bindings,
+    )
+    .expect("no-change SIGHUP succeeds");
+    let reloaded_limits = reloaded.candidate_source_limits();
+
+    // A candidate below operator_only naming a file under the symlink target
+    // (either through the swapped path or directly) must be refused.
+    for (target, capture) in [
+        (lib.join("secret.rpol"), false),
+        (lib.join("secret.rpol"), true),
+        (outside.join("secret.rpol"), false),
+        (outside.join("secret.rpol"), true),
+    ] {
+        let loaded = Config::load_rpc_candidate(
+            &candidate(&[&target], ""),
+            "candidate",
+            capture,
+            Some(&reloaded_limits),
+        );
+        let error = match loaded {
+            Ok(config) => panic!(
+                "no-change SIGHUP adopted a swapped symlink root for {}: {:?}",
+                target.display(),
+                policy_names(&config)
+            ),
+            Err(error) => error,
+        };
+        assert!(!error.to_string().contains("outside-in"), "{error}");
+    }
+
+    // A legitimate file under the original root is still admitted.
+    for capture in [false, true] {
+        let config = Config::load_rpc_candidate(
+            &candidate(&[&edge], ""),
+            "candidate",
+            capture,
+            Some(&reloaded_limits),
+        )
+        .expect("legitimate file under original root stays admitted");
+        assert_eq!(policy_names(&config), ["edge-in"]);
+    }
+
+    // A reload whose config text really changes the root adopts it.
+    let new_root_link = policy.join("adopted");
+    std::os::unix::fs::symlink(&outside, &new_root_link).unwrap();
+    std::fs::write(&config_path, config_doc(&[&new_root_link])).unwrap();
+    let changed_reload = crate::config::AcceptedConfigSnapshot::load_for_reload(
+        &config_path,
+        &reloaded,
+        &live_bindings,
+    )
+    .expect("reload changing root text succeeds");
+    let changed_limits = changed_reload.candidate_source_limits();
+    for capture in [false, true] {
+        let config = Config::load_rpc_candidate(
+            &candidate(&[&outside.join("secret.rpol")], ""),
+            "candidate",
+            capture,
+            Some(&changed_limits),
+        )
+        .expect("reload with new root text adopts the new root");
+        assert_eq!(policy_names(&config), ["outside-in"]);
+    }
+}
+
+/// Relative dataset paths resolve against the config file's directory, and
+/// neither an intermediate API commit nor a no-change SIGHUP adopts a swapped
+/// nested dataset directory symlink or a file root replaced by a symlink.
+#[test]
+fn dataset_and_file_roots_keep_accepted_identities_across_commit_and_sighup() {
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let (etc, policy, datasets, outside) = (
+        base.join("etc"),
+        base.join("policy"),
+        base.join("policy/datasets"),
+        base.join("outside"),
+    );
+    std::fs::create_dir_all(&etc).unwrap();
+    std::fs::create_dir_all(&datasets).unwrap();
+    std::fs::create_dir(&outside).unwrap();
+    let edge = policy.join("edge.rpol");
+    std::fs::write(
+        &edge,
+        "dataset asn-set peers\npolicy edge-in { term t { if route.origin-as in peers { accept } } }\n",
+    )
+    .unwrap();
+    let file_root = policy.join("single.rpol");
+    std::fs::write(&file_root, POLICY).unwrap();
+    std::fs::write(datasets.join("peers.txt"), "65001\n").unwrap();
+    std::fs::write(outside.join("peers.txt"), "65001\n").unwrap();
+    std::fs::write(outside.join("secret.rpol"), OUTSIDE_POLICY).unwrap();
+
+    let config_path = etc.join("config.toml");
+    // Relative dataset path resolves against `etc/` (the config file's directory),
+    // not the process working directory.
+    let doc = format!(
+        "{}\n[policy.datasets.peers]\npath = \"../policy/datasets/peers.txt\"\n",
+        candidate(
+            &[&edge],
+            &format!("rpol_roots = [{:?}]\n", file_root.display().to_string()),
+        )
+    );
+    std::fs::write(&config_path, &doc).unwrap();
+    let accepted =
+        Arc::new(crate::config::AcceptedConfigSnapshot::load(&config_path, None).unwrap());
+    assert_eq!(
+        accepted.config_ref().policy.datasets["peers"].path,
+        etc.join("../policy/datasets/peers.txt")
+            .display()
+            .to_string(),
+        "relative dataset paths must resolve against the config file's directory"
+    );
+
+    // An API commit carries the configured root map forward.
+    let committed = accepted.derive_config(accepted.config()).unwrap();
+
+    // Swap the nested dataset directory and the file root for symlinks to
+    // `outside`, then run a no-change SIGHUP.
+    std::fs::rename(&datasets, base.join("policy/datasets.old")).unwrap();
+    std::os::unix::fs::symlink(&outside, &datasets).unwrap();
+    std::fs::remove_file(&file_root).unwrap();
+    std::os::unix::fs::symlink(&outside, &file_root).unwrap();
+
+    let live_bindings = committed.config_ref().policy.dataset_bindings.clone();
+    let reloaded = crate::config::AcceptedConfigSnapshot::load_for_reload(
+        &config_path,
+        &committed,
+        &live_bindings,
+    )
+    .expect("no-change SIGHUP succeeds");
+    let limits = reloaded.candidate_source_limits();
+
+    for target in [
+        datasets.join("secret.rpol"),
+        file_root.join("secret.rpol"),
+        outside.join("secret.rpol"),
+    ] {
+        let loaded = Config::load_rpc_candidate(
+            &candidate(&[&target], ""),
+            "candidate",
+            false,
+            Some(&limits),
+        );
+        assert!(
+            loaded.is_err(),
+            "swapped dataset or file root must not admit {}",
+            target.display()
+        );
+    }
+    let legit_file = policy.join("legit.rpol");
+    std::fs::write(&legit_file, POLICY).unwrap();
+    let legit = Config::load_rpc_candidate(
+        &candidate(&[&legit_file], ""),
+        "candidate",
+        false,
+        Some(&limits),
+    )
+    .expect("legitimate file under original policy root stays admitted");
+    assert_eq!(policy_names(&legit), ["edge-in"]);
+}
+
 /// A configured root that is a regular file admits that file alone: it
 /// loads, but its imports do not resolve from the directory around it.
 #[test]
@@ -1737,6 +2006,154 @@ fn a_credential_symlink_rotated_after_accept_protects_both_targets() {
             }
         }
     }
+}
+
+/// A protected credential renamed after accept stays refused by its accepted
+/// identity across API commits and symlink rotations.
+#[test]
+fn a_renamed_protected_credential_is_refused_after_accept_commit_and_rotations() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let policy = base.join("policy");
+    std::fs::create_dir(&policy).unwrap();
+    let write_token = |path: &Path| {
+        std::fs::write(path, POLICY).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    };
+    let (v2, v3, v4) = (
+        policy.join("token-v2"),
+        policy.join("token-v3"),
+        policy.join("token-v4"),
+    );
+    for path in [&v2, &v3, &v4] {
+        write_token(path);
+    }
+    let link = policy.join("token");
+    std::os::unix::fs::symlink("token-v2", &link).unwrap();
+    let with_token = |toml: String| {
+        toml.replace(
+            "[global.telemetry.grpc_uds]\n",
+            &format!(
+                "[global.telemetry.grpc_uds]\ntoken_file = {:?}\n",
+                link.display().to_string()
+            ),
+        )
+    };
+    let (manager, accepted) =
+        accepted_manager_with(&base, |edge| with_token(candidate(&[edge], "")));
+
+    let old = policy.join("token-v2.old");
+    std::fs::rename(&v2, &old).unwrap();
+    write_token(&v2);
+    let check_refused = |limits: &crate::config::CandidateSourceLimits| {
+        let loaded = Config::load_rpc_candidate(
+            &with_token(candidate(&[&old], "")),
+            "candidate",
+            false,
+            Some(limits),
+        );
+        assert!(
+            loaded.is_err(),
+            "renamed protected credential {} was accepted as a source",
+            old.display()
+        );
+    };
+    check_refused(&manager.candidate_source_limits());
+    let committed = accepted.derive_config(accepted.config()).unwrap();
+    check_refused(&committed.candidate_source_limits());
+
+    for name in ["token-v3", "token-v4"] {
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(name, &link).unwrap();
+    }
+    check_refused(&manager.candidate_source_limits());
+    let committed = accepted.derive_config(accepted.config()).unwrap();
+    check_refused(&committed.candidate_source_limits());
+
+    let live_bindings = accepted.config_ref().policy.dataset_bindings.clone();
+    let reloaded = crate::config::AcceptedConfigSnapshot::load_for_reload(
+        &base.join("etc/config.toml"),
+        &accepted,
+        &live_bindings,
+    )
+    .expect("unchanged SIGHUP");
+    let reloaded_limits = reloaded.candidate_source_limits();
+    let old_after_reload = Config::load_rpc_candidate(
+        &with_token(candidate(&[&old], "")),
+        "candidate",
+        false,
+        Some(&reloaded_limits),
+    );
+    assert!(
+        old_after_reload.is_ok(),
+        "the earlier acceptance's identity ends at the next accepted reload: {:?}",
+        old_after_reload.err()
+    );
+    let current_refused = Config::load_rpc_candidate(
+        &with_token(candidate(&[&v4], "")),
+        "candidate",
+        false,
+        Some(&reloaded_limits),
+    );
+    assert!(
+        current_refused.is_err(),
+        "the credential target of the newly accepted config stays protected"
+    );
+}
+
+/// An unreadable protected credential with an accepted identity does not block
+/// an unrelated candidate source read.
+#[test]
+fn unreadable_protected_credential_does_not_block_unrelated_candidate_source() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    struct Restore(std::path::PathBuf);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().canonicalize().unwrap();
+    let policy = base.join("policy");
+    let secrets = policy.join("secrets");
+    std::fs::create_dir_all(&secrets).unwrap();
+    let token = secrets.join("token");
+    std::fs::write(&token, format!("{SECRET}\n")).unwrap();
+    std::fs::set_permissions(&token, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let with_token = |toml: String| {
+        toml.replace(
+            "[global.telemetry.grpc_uds]\n",
+            &format!(
+                "[global.telemetry.grpc_uds]\ntoken_file = {:?}\n",
+                token.display().to_string()
+            ),
+        )
+    };
+    let (manager, _accepted) =
+        accepted_manager_with(&base, |edge| with_token(candidate(&[edge], "")));
+    std::fs::set_permissions(&secrets, std::fs::Permissions::from_mode(0o000)).unwrap();
+    let restore = secrets.clone();
+    let _restore = Restore(restore);
+    if std::fs::metadata(&token).is_ok() {
+        eprintln!("skipped: this process bypasses directory search permission");
+        return;
+    }
+    let edge = policy.join("edge.rpol");
+    let loaded = Config::load_rpc_candidate(
+        &candidate(&[&edge], ""),
+        "candidate",
+        false,
+        Some(&manager.candidate_source_limits()),
+    );
+    assert!(
+        loaded.is_ok(),
+        "unrelated source must stay readable: {:?}",
+        loaded.err()
+    );
 }
 
 /// Imports written in an entry admitted only as a file root are looked up

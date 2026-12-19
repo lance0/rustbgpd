@@ -361,7 +361,7 @@ struct Cli {
     json: bool,
 
     /// Wrap supported JSON documents in a versioned envelope (requires --json;
-    /// major 2 for neighbor and summary, 1 elsewhere)
+    /// major 2 for neighbor, summary, and flowspec; 1 elsewhere)
     #[arg(long, global = true, value_parser = ["1", "2"], value_name = "MAJOR")]
     json_version: Option<String>,
 
@@ -3496,6 +3496,8 @@ fn scope_globals(mut command: clap::Command, completions: bool) -> clap::Command
                         if arg.get_id() == "json_version" {
                             arg = arg.value_parser(if is_neighbor_command_path(&sub_path) {
                                 clap::builder::PossibleValuesParser::new(["2"])
+                            } else if is_flowspec_command_path(&sub_path) {
+                                clap::builder::PossibleValuesParser::new(["1", "2"])
                             } else {
                                 clap::builder::PossibleValuesParser::new(["1"])
                             });
@@ -4506,9 +4508,9 @@ fn confirm(
 }
 
 const JSON_VERSION_DEFAULT: &str = "1";
-const JSON_VERSION_NEIGHBOR: &str = "2";
+const JSON_VERSION_2: &str = "2";
 const JSON_FORMAT_VERSION_DEFAULT: &str = "1.6";
-const JSON_FORMAT_VERSION_NEIGHBOR: &str = "2.0";
+const JSON_FORMAT_VERSION_2: &str = "2.0";
 
 fn is_neighbor_command_path(path: &str) -> bool {
     matches!(path, "neighbor" | "summary")
@@ -4516,11 +4518,15 @@ fn is_neighbor_command_path(path: &str) -> bool {
         || path.starts_with("summary ")
 }
 
-fn json_format_version(command: &Command) -> &'static str {
-    if matches!(command, Command::Neighbor { .. }) {
-        JSON_FORMAT_VERSION_NEIGHBOR
-    } else {
-        JSON_FORMAT_VERSION_DEFAULT
+fn is_flowspec_command_path(path: &str) -> bool {
+    matches!(path, "flowspec") || path.starts_with("flowspec ")
+}
+
+fn json_format_version(command: &Command, version: Option<&str>) -> &'static str {
+    match command {
+        Command::Neighbor { .. } => JSON_FORMAT_VERSION_2,
+        Command::Flowspec { .. } if version == Some(JSON_VERSION_2) => JSON_FORMAT_VERSION_2,
+        _ => JSON_FORMAT_VERSION_DEFAULT,
     }
 }
 
@@ -4593,21 +4599,29 @@ fn validate_json_version(cli: &Cli) -> Result<(), CliError> {
         ));
     }
     if matches!(cli.command, Command::Neighbor { .. }) {
-        if version == JSON_VERSION_NEIGHBOR {
+        if version == JSON_VERSION_2 {
             Ok(())
         } else {
             Err(CliError::Argument(format!(
                 "--json-version {version} is not supported for `neighbor` or `summary`; use \
-                 --json-version {JSON_VERSION_NEIGHBOR} for versioned neighbor JSON, or omit \
+                 --json-version {JSON_VERSION_2} for versioned neighbor JSON, or omit \
                  --json-version for unversioned JSON"
+            )))
+        }
+    } else if matches!(cli.command, Command::Flowspec { .. }) {
+        if version == JSON_VERSION_DEFAULT || version == JSON_VERSION_2 {
+            Ok(())
+        } else {
+            Err(CliError::Argument(format!(
+                "--json-version {version} is not supported for `flowspec`; use 1 or 2"
             )))
         }
     } else if version == JSON_VERSION_DEFAULT {
         Ok(())
     } else {
         Err(CliError::Argument(format!(
-            "--json-version {version} is only supported for `neighbor` and `summary`; use \
-             --json-version {JSON_VERSION_DEFAULT} for this command"
+            "--json-version {version} is only supported for `neighbor`, `summary`, and \
+             `flowspec`; use --json-version {JSON_VERSION_DEFAULT} for this command"
         )))
     }
 }
@@ -4647,8 +4661,12 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         cli.json || cli.json_lines,
         pager_supported(&cli.command),
     )?;
+    let flowspec_v2 = cli.json_version.as_deref() == Some(JSON_VERSION_2);
     if cli.json_version.is_some() {
-        output::enable_versioned_json(json_format_version(&cli.command));
+        output::enable_versioned_json(json_format_version(
+            &cli.command,
+            cli.json_version.as_deref(),
+        ));
     }
     if cli.json
         && let Some(target) = json_no_effect(&cli.command)
@@ -6078,14 +6096,33 @@ async fn run(cli: Cli, binary_name: &'static str) -> Result<(), CliError> {
         Command::Flowspec { action, family } => {
             let family_val = resolve_family(&family)?;
             match action {
-                None => commands::flowspec::list(connection, family_val, None, None, json).await,
+                None => {
+                    commands::flowspec::list(connection, family_val, None, None, json, !flowspec_v2)
+                        .await
+                }
                 Some(FlowspecAction::Received { peer, family }) => {
                     let family = resolve_family(&family)?.or(family_val);
-                    commands::flowspec::list(connection, family, Some(peer), None, json).await
+                    commands::flowspec::list(
+                        connection,
+                        family,
+                        Some(peer),
+                        None,
+                        json,
+                        !flowspec_v2,
+                    )
+                    .await
                 }
                 Some(FlowspecAction::Advertised { peer, family }) => {
                     let family = resolve_family(&family)?.or(family_val);
-                    commands::flowspec::list(connection, family, None, Some(peer), json).await
+                    commands::flowspec::list(
+                        connection,
+                        family,
+                        None,
+                        Some(peer),
+                        json,
+                        !flowspec_v2,
+                    )
+                    .await
                 }
                 Some(FlowspecAction::Add {
                     family: fam,
@@ -6471,7 +6508,7 @@ mod tests {
     }
 
     #[test]
-    fn json_version_selects_major_2_for_neighbor_only() {
+    fn json_version_selects_major_2_for_neighbor_and_flowspec() {
         for (args, format_version) in [
             (
                 &["rbgp", "--json", "--json-version", "1", "global"][..],
@@ -6479,6 +6516,38 @@ mod tests {
             ),
             (&["rbgp", "--json", "--json-version", "1", "health"], "1.6"),
             (&["rbgp", "--json", "--json-version", "1", "rib"], "1.6"),
+            (
+                &["rbgp", "--json", "--json-version", "1", "flowspec"],
+                "1.6",
+            ),
+            (
+                &["rbgp", "--json", "--json-version", "2", "flowspec"],
+                "2.0",
+            ),
+            (
+                &[
+                    "rbgp",
+                    "--json",
+                    "--json-version",
+                    "1",
+                    "flowspec",
+                    "received",
+                    "192.0.2.1",
+                ],
+                "1.6",
+            ),
+            (
+                &[
+                    "rbgp",
+                    "--json",
+                    "--json-version",
+                    "2",
+                    "flowspec",
+                    "advertised",
+                    "192.0.2.1",
+                ],
+                "2.0",
+            ),
             (
                 &["rbgp", "--json", "--json-version", "2", "neighbor"],
                 "2.0",
@@ -6511,7 +6580,7 @@ mod tests {
             let cli = Cli::try_parse_from(args).unwrap();
             validate_json_version(&cli).unwrap_or_else(|error| panic!("{args:?}: {error}"));
             assert_eq!(
-                json_format_version(&cli.command),
+                json_format_version(&cli.command, cli.json_version.as_deref()),
                 format_version,
                 "{args:?}"
             );
@@ -6528,7 +6597,7 @@ mod tests {
             ),
             (
                 &["rbgp", "--json", "--json-version", "2", "global"],
-                "only supported for `neighbor` and `summary`",
+                "only supported for `neighbor`, `summary`, and `flowspec`",
             ),
             (
                 &["rbgp", "--json", "--json-version", "2", "health"],
@@ -6963,6 +7032,7 @@ mod tests {
             };
             checked += 1;
             let neighbor = is_neighbor_command_path(&path);
+            let flowspec = is_flowspec_command_path(&path);
             let json_version_shown = shown(&path, "json_version");
             assert_eq!(
                 validate_json_version(&cli).is_ok(),
@@ -6972,7 +7042,7 @@ mod tests {
             let (cli, _) = parse(&["--json", "--json-version", "2"]).unwrap();
             assert_eq!(
                 validate_json_version(&cli).is_ok(),
-                json_version_shown && neighbor,
+                json_version_shown && (neighbor || flowspec),
                 "--json-version 2 on rbgp {invocation}"
             );
             let (cli, _) = parse(&[]).unwrap();
@@ -7988,7 +8058,7 @@ printf '%s\n' "${COMPREPLY[@]}"
         }
 
         // Completion values follow the version each path accepts.
-        for (bash, expected) in [("neighbor", "2"), ("rib", "1")] {
+        for (bash, expected) in [("neighbor", "2"), ("flowspec", "1 2"), ("rib", "1")] {
             let bash_marker = format!("\n        rbgp__subcmd__{bash})\n");
             let branch = scripts[0]
                 .split_once(&bash_marker)

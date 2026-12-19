@@ -298,6 +298,8 @@ that rebuild sessions still require fresh scope resolution during planning.
 | `max_prefixes_ipv4_flowspec` | live | Same as `max_prefixes_l3vpn_ipv4_unicast`, for its own family. |
 | `max_prefixes_ipv6_flowspec` | live | Same as `max_prefixes_l3vpn_ipv4_unicast`, for its own family. |
 | `max_prefixes_rtc` | live | Same as `max_prefixes_l3vpn_ipv4_unicast`, for its own family. |
+| `max_prefixes_linkstate` | live | Same as `max_prefixes_l3vpn_ipv4_unicast`, for BGP-LS only. |
+| `max_prefixes_linkstate_vpn` | live | Same as `max_prefixes_l3vpn_ipv4_unicast`, for BGP-LS VPN only. |
 | `max_prefix_action` | live | Hot-applied; the new action governs the next evaluation. Leaving `block` clears its episodes and requests one route refresh per affected family; without that capability, peer reannouncement or reset is required. Switching to `shutdown` re-evaluates every per-family bound immediately (an over-limit family tears down at once). Switching to `block` never prunes: a family already above its bound simply withholds net-new prefixes until usage falls back under. |
 | `max_prefix_warning_percent` | live | Hot-applied; the threshold is re-evaluated immediately and each scope's once-per-crossing latch re-arms from the new value. |
 | `max_prefixes_out_ipv4_unicast` | live | RIB-owned outbound capacity (ADR-0113). Applies without touching the session. Adding or lowering is accepted only when the peer currently advertises at or below the candidate: an over-limit family rejects the whole edit (a generation-route SIGHUP abandons the reload; a config transaction fails its precondition) and leaves the running maxima, admission state, Adj-RIB-Out, and wire state untouched — lowering is not an implicit pruning policy. A session that establishes, or is still being sent its initial table, while the edit is being applied takes the new maximum too; if it was already sent more, the edit still succeeds, and the session keeps those prefixes while net-new ones are withheld. On the sequential route (the edit carried with TCP-AO rotation or a listener MD5/GTSM edit), the check runs after those steps: an over-limit family leaves the maxima untouched, reconciles the listener with the partial runtime's inventory (the pre-reload set here, since no earlier step moved it), and settles a known-partial receipt without claiming the listener change applied. A raise or removal sends nothing if the peer is up to date and the limit withheld nothing. Otherwise rustbgpd may resend that family. Pending recovery continues. Commit-confirmed transactions may only tighten, because their automatic undo only loosens. |
@@ -345,20 +347,46 @@ that rebuild sessions still require fresh scope resolution during planning.
 
 ### Import replay and graceful restart
 
-**Exception for dynamic neighbors that are already down.** Changing the
-import policy does not withdraw routes that Graceful Restart or Long-Lived
-Graceful Restart retained for an idle `[[dynamic_neighbors]]` member.
-Routes the new policy denies can stay in use until retention expires or
-the returning peer completes its replay.
+**Dynamic neighbors that are already down.** When a reload, peer-group
+edit or configuration transaction commits a change to a dynamic neighbor's
+effective import policy, rustbgpd withdraws the routes it kept from that
+neighbor under Graceful Restart or Long-Lived Graceful Restart. This
+includes routes the new policy would still permit. An unchanged import
+policy leaves the routes and their deadlines alone.
 
-If you cannot wait, identify the accepting range in `rbgp doctor` under
-`dynamic_neighbors.retained`. Check `rustbgpd --diff` first: if removing
-the range requires a restart (for example, a TCP-AO owner), a reload
-cannot clear it. Otherwise remove the range in a separate reload.
-This deletes every idle member retained under it and stops new connections
-through the range, but does not disconnect established members. Check that
-the affected routes have disappeared from the RIB before restoring the
-range with the intended policy.
+Changing the contents of a dataset used by the effective import policy
+counts as an import change. A down static neighbor with stale routes
+blocks that dataset reload before publication. A retained dynamic neighbor
+does not: rustbgpd withdraws its old routes only if the generation commits.
+A rollback, unchanged contents or an export-only reference leaves them alone.
+A dynamic member that was connected during the change and could have accepted
+routes under the discarded policy is different: rollback withdraws those
+retained routes. While the session's disconnect notice is still queued, the
+member is still on the active roster. If the dataset preflight refuses the
+reload, nothing changes. Retry after the member leaves that roster.
+
+For an accept-any range (`remote_asn = 0`), the import policy at acceptance
+includes the external `honor_blackhole` and `honor_graceful_shutdown` rules
+when enabled. Learning the local ASN in OPEN does not replace that policy.
+A later honor change skips live iBGP sessions. For retained routes,
+rustbgpd compares the new rules with the policy the session actually
+used. Changing the range for future connections does not by itself
+install those rules on a live session.
+
+If the neighbor reconnects during the change, routes it announces under
+the new policy survive the withdrawal, even if it disconnects again before
+commit. If rustbgpd cannot distinguish the old routes from the new ones
+or confirm their withdrawal, it reports the change as unconfirmed. Check
+the affected routes and `dynamic_neighbors.retained` in `rbgp doctor`.
+A policy edit that leaves the daemon running retries an unconfirmed
+withdrawal at the next import commit. An [honor change](#honor-knob-partial-apply)
+reports `known_partial` and retries on the next sequential SIGHUP if the
+peer manager answers but cannot confirm the withdrawal. Losing the peer
+manager's reply stops the daemon for recovery. So does an unconfirmed
+withdrawal at generation commit, during final SIGHUP snapshot adoption,
+after a configuration transaction has persisted, or on a configuration
+transaction rollback. Restart the daemon before making another change in
+those cases.
 
 After an import policy change, the peer must replay its routes under the new
 chain. This includes catalog and named-set edits that change the peer's
@@ -369,6 +397,18 @@ committed, or at commit if the connection dropped first. The same rule applies
 when the session was already ending and did not accept the refresh request. A
 missed state query alone does not defer the request: the daemon asks the
 session anyway.
+
+If a static neighbor reconnects by Graceful Restart before a configuration
+transaction commits, either side can open the new connection while the old
+one still owes a replay. At commit, rustbgpd waits for confirmation that it
+withdrew the old connection's retained routes. Routes announced on the new
+connection keep their deadlines, even if it drops again. If an earlier
+withdrawal is still unconfirmed and a new transaction supersedes an import
+change staged after that second drop, the next commit can prematurely
+withdraw routes learned between the two drops. If retained unicast routes
+share the restart with VPN or other families whose supplier cannot be
+verified, rustbgpd reports the selective withdrawal as unconfirmed. An
+unconfirmed withdrawal after persistence requires a restart.
 
 Rollback changes the import policy again. If the peer could have sent routes
 under the discarded policy, rustbgpd withdraws its retained routes or, on
@@ -510,6 +550,8 @@ static neighbors.
 | `max_prefixes_ipv4_flowspec` | live | Same as neighbor; inherited by group members. |
 | `max_prefixes_ipv6_flowspec` | live | Same as neighbor; inherited by group members. |
 | `max_prefixes_rtc` | live | Same as neighbor; inherited by group members. |
+| `max_prefixes_linkstate` | live | Same as neighbor; inherited by group members. |
+| `max_prefixes_linkstate_vpn` | live | Same as neighbor; inherited by group members. |
 | `max_prefix_action` | live | Same as neighbor; inherited by group members. |
 | `max_prefix_warning_percent` | live | Same as neighbor; inherited by group members. |
 | `max_prefixes_out_ipv4_unicast` | live | Same maxima semantics as neighbor, evaluated by effective value: one over-limit member — static or accepted dynamic — rejects a group-wide lowering before any sibling changes. An all-`live` group edit swaps the maximum in place on every inheriting member, static and dynamic, without touching a session; a change set that also moves a session-reset field reshapes static members as before. Down children inherit the committed value when they reconnect. |
@@ -645,9 +687,8 @@ is left behind when:
 - its chains could not be resolved;
 - its session did not acknowledge the new chains (a policy update timeout or
   a departed session task), so the daemon keeps recording its prior chains;
-- its session did not confirm that routes Graceful Restart still holds from an
-  earlier connection were dropped, so some the new chains reject may remain;
-  or
+- the peer manager could not confirm withdrawal of retained routes, so
+  some routes the new chains reject may remain; or
 - it took the new chains but still owes follow-up work: the RIB rejected its
   new export chain, or the Route Refresh that re-evaluates its `Adj-RIB-In`
   was rejected, was not answered, or is still owed because the session ended
@@ -660,8 +701,19 @@ target counts as applied. Each left-behind peer is a failure and an
 unapplied identity named by its peer key, under the bucket
 `honor_graceful_shutdown.apply` or `honor_blackhole.apply`. Unlike other
 sequential-route failures, the reload continues with its remaining steps.
-The receipt describes only the latest SIGHUP. The per-peer `WARN` log lines
-remain.
+Final snapshot adoption does not retry the honor step or clear its failure.
+For a dynamic neighbor, the retry targets only the original supplier and
+earlier sessions, not routes refreshed by a reconnect. If the peer manager's
+own reply is lost, the reload stops for recovery instead of reporting
+`known_partial`. The receipt describes only the latest SIGHUP.
+
+An established neighbor without Route Refresh refuses a changed import
+policy and stays connected. If a dynamic neighbor then disconnects, the
+next unchanged SIGHUP withdraws routes it retained under the old policy.
+The reload stays `known_partial` until the RIB confirms the withdrawal.
+If both settings were refused, reverting only one still leaves the other
+change due. Restoring both settings to the values the neighbor ran before
+the retry keeps its routes and the original restart deadline.
 
 Nothing retries a left-behind peer on a timer. The next SIGHUP does, even with
 the file unchanged, so the operator action is to fix the cause and send
@@ -977,10 +1029,13 @@ before sending the configuration to the daemon. Below `operator_only`, a
 candidate sent over the API (diff, plan, or EVPN apply) may name only `.rpol`
 files, `rpol_roots` and dataset files that resolve under the running config's
 policy directories: its `[policy] rpol_roots` and the directories of its
-`.rpol` and dataset files. The daemon resolves those directories when it
-accepts the config at boot or on SIGHUP and holds them until the next accepted
-reload, so a directory or symlink replaced in between does not move them; a
-config committed over the API keeps the directories already resolved. An
+`.rpol` and dataset files. The daemon resolves each configured policy directory
+when that path is first accepted at boot or on a SIGHUP that introduces or
+changes it in the config text, and keeps that resolved identity across API
+commits and across subsequent SIGHUPs whose config still names the same path
+(logging a warning if the on-disk target moved). A directory or symlink swapped
+in between is therefore not adopted by a no-change or timer-driven SIGHUP; edit
+the config to name the new path and reload to adopt a new confinement root. An
 `rpol_roots` entry that is a regular file admits only that file, as a path the
 candidate names; the directory around it is not a policy directory. Unless
 another policy directory covers that directory, this has two consequences below
@@ -990,13 +1045,38 @@ never relative to the file's own directory: with
 `/etc/x/main.rpol` and `/etc/x/lib` both listed in `rpol_roots`,
 `import "lib/common.rpol"` in `main.rpol` is refused, while
 `import "common.rpol"` resolves. Listing `/etc/x` in `rpol_roots` admits both.
+A candidate outside confinement is skipped when a later admitted root has the
+same relative import path. Parents derived from `.rpol` and dataset paths join
+the policy directories only when they resolve to a directory; a non-directory
+parent never becomes a file root.
 The candidate's gRPC TLS and token file paths must be ones the running config
-already uses. The file each of those paths resolved to when the config was
-accepted is not admitted as a policy source until the next accepted reload,
+already uses. These checks apply to candidates over the API only; on-disk
+imports resolve as before. A confined API import treats a protected first hit
+like a path outside the roots, so it continues to a later admitted root copy
+and reports escape only when no copy resolves. The file each of those paths
+resolved to when the config was accepted is not admitted as a policy source
 across API commits, and neither is the file the path resolves to when a
 candidate is loaded; a credential symlink rotated in between therefore keeps
-both its old and its new target out. The check follows the configured path, so
-a credential file moved aside by rename is not covered under its new name.
+both its old and its new target out of that load. Credential file identities
+recorded when the config was accepted are carried unchanged across API
+commits, so the identity set stays bounded by the credentials; they keep a
+protected credential file refused under a new name after a rename, and a
+candidate load also records the identity of the credential target it resolves
+for that load. The running config file is not kept in that identity set: its
+accepted and capped superseded open descriptors protect it, including a
+renamed superseded config file, without accumulating refusals across API
+commits when inodes are reused. The accepted credential identity remains until
+the next accepted reload, which records the identities in effect for that
+config; a target observed only by an earlier candidate load, or a rotation no
+load observed, is not retained by identity for later loads. If an inode number
+is reused for a new credential file after a protected file was deleted, the
+new file can be refused by recorded identity until the next accepted reload;
+this fails closed. An unreadable protected path is tolerated only when that
+path has a recorded credential identity and the opened source has one link;
+an unrecorded path, including the running config path, or a multi-link source
+still fails closed. An unchanged SIGHUP keeps a root that was unresolved at
+acceptance unresolved even if a directory or symlink appears there later, and
+an explicit `rpol_roots` file entry still wins over a derived parent.
 Operator callers may stage candidate sources
 elsewhere, including on `ApplyEvpnRuntime`. For every API caller, compile and
 dataset errors for those files report path, line and column without quoting file text; `rbgp policy check`

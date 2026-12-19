@@ -96,6 +96,9 @@ struct DynamicRetirement {
     managed: ManagedPeerState,
     end_retention: rustbgpd_transport::SessionEndRetention,
     primary_id: u64,
+    /// The session was already down before the uncommitted import change
+    /// and never reached Established since.
+    import_claim_predates_change: bool,
     /// The primary's RIB registration, final once its task is joined. A
     /// retained neighbor's reconnect inherits it.
     registration: rustbgpd_transport::handle::RibRegistrationState,
@@ -833,11 +836,22 @@ impl PeerManager {
             let mut ordered_after_collision = BTreeSet::new();
             let ready = self.deferred_session_notifications.len();
             let mut index = 0;
+            // One roster publication per group of ordinary session notices,
+            // before their retirement waits (`finish_notification_round`). The
+            // only await inside this cohort that runs with the batch open is
+            // `replace_unstoppable_primary(..., false)` on `TaskExited`, which
+            // calls `join_exited()` on a task whose exit notice already fired
+            // (and aborts before joining), so that wait is short.
+            let batch = self.peers.begin_batch();
             for _ in 0..ready {
                 let Some((peer, notification)) = self.deferred_session_notifications.get(index)
                 else {
                     break;
                 };
+                #[cfg(test)]
+                {
+                    self.deferred_notification_scan_visits += 1;
+                }
                 let collision = self.is_collision_notification(notification);
                 if collision
                     || peer
@@ -859,6 +873,7 @@ impl PeerManager {
                 })
                 .await;
             }
+            self.peers.end_batch(batch);
             self.finish_notification_round(retirements).await;
             // A newly deferred ordinary retirement belongs to the next
             // finite cohort; only collision selection runs on its own.
@@ -885,24 +900,36 @@ impl PeerManager {
         self.session_notification_depth -= 1;
     }
 
+    /// Only notifications that can resolve a live collision run outside the
+    /// ordinary cohort. Treating ordinary `OpenReceived` notices as non-colliding
+    /// lets peer B's ordinary OPEN run ahead of an earlier queued collision of
+    /// peer A, which is safe because A's collision is decided from A's live
+    /// state when A is handled (RFC 4271 §6.8).
     fn is_collision_notification(&self, notification: &SessionNotification) -> bool {
-        if matches!(notification, SessionNotification::OpenReceived { .. }) {
-            return true;
+        match notification {
+            SessionNotification::OpenReceived { session_id, .. } => {
+                self.peer_key_for_session(*session_id).is_some_and(|peer| {
+                    self.retained_dynamic_candidate_pending(&peer)
+                        || self
+                            .peers
+                            .get(&peer)
+                            .is_some_and(|managed| managed.pending_inbound.is_some())
+                })
+            }
+            SessionNotification::BackToIdle { session_id, .. } => {
+                self.peer_key_for_session(*session_id)
+                    .and_then(|peer| self.peers.get(&peer))
+                    .is_some_and(|managed| {
+                        managed.session_id() == *session_id
+                            && managed.pending_inbound.as_ref().is_some_and(|pending| {
+                                !managed.is_dynamic || pending.restart_reconnect
+                            })
+                            && managed.enabled
+                            && !self.bfd_withholding(&managed.transport_config.remote_addr.ip())
+                    })
+            }
+            _ => false,
         }
-        let SessionNotification::BackToIdle { session_id, .. } = notification else {
-            return false;
-        };
-        self.peer_key_for_session(*session_id)
-            .and_then(|peer| self.peers.get(&peer))
-            .is_some_and(|managed| {
-                managed.session_id() == *session_id
-                    && managed
-                        .pending_inbound
-                        .as_ref()
-                        .is_some_and(|pending| !managed.is_dynamic || pending.restart_reconnect)
-                    && managed.enabled
-                    && !self.bfd_withholding(&managed.transport_config.remote_addr.ip())
-            })
     }
 
     fn queue_notification_retirement(
@@ -1673,7 +1700,14 @@ impl PeerManager {
         let managed = self.peers.remove(peer)?;
         let (primary, primary_id, mut managed) = managed.into_parts();
         let end_retention = primary.session_end_retention();
+        let import_claim_predates_change = primary.import_claim_predates_change();
         let registration = primary.rib_registration_state();
+        // After Apply the actor knows whether replay finished before the drop.
+        // Transfer only a bound claim, never a newer reconnect's clean end.
+        if self.pending_import_retention.contains(peer) && primary.capture_import_retention_purge()
+        {
+            self.retention.claim_on_retirement.insert(primary_id);
+        }
         let mut sessions = Vec::new();
         if let Some(pending) = managed.pending_inbound.take() {
             sessions.push(RetiringNotificationSession {
@@ -1701,6 +1735,7 @@ impl PeerManager {
                 managed,
                 end_retention,
                 primary_id,
+                import_claim_predates_change,
                 registration,
             })),
         })
@@ -1717,6 +1752,7 @@ impl PeerManager {
             mut managed,
             end_retention,
             primary_id,
+            import_claim_predates_change,
             registration,
         } = retirement;
         let peer_addr = peer_key.address;
@@ -1768,10 +1804,11 @@ impl PeerManager {
             // retention it waited on stands, unchanged.
         } else if self.retain_dynamic_identity(
             peer_key,
-            &managed,
+            &mut managed,
             superseded,
             end_retention,
             (registration, primary_id),
+            import_claim_predates_change,
         ) {
             // Graceful restart may still hold routes on either
             // side: the RIB's for the peer, or the peer's of

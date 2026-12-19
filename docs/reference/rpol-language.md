@@ -2212,7 +2212,18 @@ modifications alongside positive fixtures.
 (`terms_total`, `terms_exercised`, `percent`, `terms_matched`,
 `matched_percent`, per-policy `status` of
 `tested`/`apply-only`/`untested`, per-term `evaluated`/`matched`
-counts, and `lints` with machine-readable `kind` labels). `percent`
+counts, and `lints` with machine-readable `kind` labels). Tested terms
+containing an `else if` chain or nested `if` additionally include an
+additive `branches` array of `{name, evaluated, matched}` objects
+named consistently with explain traces (for example `t.1`, `t.2`, `t`),
+and text output prints indented `branch` lines beneath those tested
+terms. An `untested` policy without parameters includes its chain
+branches with zero counts in `-j` output; an `untested` policy with
+parameters and an `apply-only` policy omit `branches` because branch
+names depend on the call arguments. Text output still lists an
+`untested` policy as never referenced and prints no branch lines for
+it. Flat `if`, non-chain terms, and branches inside `for`-loop bodies
+(unnamed in IR and explain traces) omit `branches`. `percent`
 continues to mean evaluated-term coverage; `matched_percent` is the
 separate matched-term percentage. The existing top-level `ok` describes
 compilation and test success; use the process exit code to enforce a

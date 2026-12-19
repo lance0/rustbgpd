@@ -2680,6 +2680,9 @@ remote received views have no retained VPN rows. See the
 also emits ordered `component_details` records with the API component `type`,
 `prefix`, `value`, and `offset`. The explicit offset preserves the RFC 8956
 IPv6 prefix-match semantics, including zero and nonzero values.
+`--json-version 2` reports `rbgp-json/2.0` and omits `components` from
+selected, received, and advertised rows; `--json-version 1` and unversioned
+`-j` keep the legacy array.
 When a returned row contains VPN scope, JSON also preserves nonempty `rd`
 and `route_targets`; empty fields are omitted, preserving global output.
 The CLI accepts and renders `l3vpn_ipv4_flowspec` and `l3vpn_ipv6_flowspec`,
@@ -3712,6 +3715,21 @@ pages; malformed, pre-restart, or filter-mismatched tokens return
 `INVALID_ARGUMENT`. `rbgp events evpn --all` pages until `next_page_token` is
 empty and prints all retained events in chronological order.
 
+The daemon admits up to 64 concurrent `WatchEvents` calls across all listeners.
+A call counts once, regardless of the number of sources, from admission until
+it fails, ends or is canceled. At capacity, new calls return `RESOURCE_EXHAUSTED`.
+Close unused streams and back off before reconnecting. One client can use all
+64 slots. When the gRPC server stops or restarts, it releases watch slots
+and reports `UNAVAILABLE` to readers. A client that stops reading can keep
+the old HTTP/2 connection open, but not its watch slot. Reconnect and check
+retained history for missed events where available.
+
+Each HTTP/2 connection allows up to 128 concurrent RPCs across all services.
+For example, 64 watches and 64 gNMI `POLL` subscriptions leave no room for
+ordinary calls. A new call can wait for a free stream or hit its deadline
+before reaching the handler, without receiving `RESOURCE_EXHAUSTED`. Use a
+separate connection for ordinary calls if you keep many streams open.
+
 Slow live-stream consumers do not block the daemon. If a `WatchEvents`
 subscriber falls behind the bounded broadcast channel, missed events are
 skipped and `bgp_event_stream_lagged_total{service,source}` records the missed
@@ -3852,7 +3870,7 @@ self.
 
 | Prefix | Next hop sent on each session |
 |---|---|
-| IPv4 | The session's local IPv4 address; with Extended Next Hop (RFC 8950) negotiated, the neighbor's `local_ipv6_nexthop` or the session's local IPv6 address in `MP_REACH_NLRI`. An IPv6-only session without Extended Next Hop has no local IPv4 address: the route is not sent to that peer (`exact_export_rejected:missing_ipv4_next_hop`), never with the router ID |
+| IPv4 | On IPv4 transport, the local IPv4 socket address, even with Extended Next Hop (RFC 8950). On IPv6 transport with Extended Next Hop, the neighbor's `local_ipv6_nexthop` or the local IPv6 socket address in `MP_REACH_NLRI`. On IPv6 transport without Extended Next Hop, the route is not sent to that peer (`exact_export_rejected:missing_ipv4_next_hop`); the router ID is never substituted |
 | IPv6 | The neighbor's `local_ipv6_nexthop`, else the session's local IPv6 address |
 
 An IPv6 route on a session with neither, for example IPv6 unicast over an
@@ -4191,11 +4209,19 @@ above. Each page lists keys in request order. Each key appears as one
 `routes` entry that echoes the key as requested, with the key's rows as
 `ListPathExportDispositions` lists them.
 
+A malformed key does not fail the call. A key that `ListPathExportDispositions`
+would refuse with `INVALID_ARGUMENT`, such as an invalid prefix address or a
+`prefix_length` outside 0..=32 for IPv4 or 0..=128 for IPv6, keeps its place
+as one entry with `found = false`, no rows and `error` set: `code` is
+`invalid_key` and `message` begins with `keys[i]:`. Malformed keys are never
+duplicates, even of each other.
+
 A key with no local route is listed with `found = false` and no rows; the
-call does not fail with `NOT_FOUND`. `found = false` means the key had no
-local route when the page that lists it was read. Each resumed page also
-checks that every key has a route exactly when it had one on the first page,
-so a key that gains or loses its route between those reads returns `ABORTED`.
+call does not fail with `NOT_FOUND`. When `error` is unset, `found = false`
+means the key had no local route when the page that lists it was read; a
+malformed key also has `found = false` with `error` set. Each resumed page
+also checks that every key has a route exactly when it had one on the first
+page, so a key that gains or loses its route between those reads returns `ABORTED`.
 The check compares reads, not the history between them: a route added and
 removed again between two pages leaves nothing to compare and does not abort
 the walk.
@@ -4204,8 +4230,9 @@ The cost of a walk is bounded in three ways:
 
 - **Keys per walk.** A request names 1 to 1000 keys. This bounds the keys,
   not the routes or rows one response returns. An empty list, more than 1000
-  keys, or a key named twice after host bits are masked returns
+  keys, or a parsed key named twice after host bits are masked returns
   `INVALID_ARGUMENT` before any work. Split a larger set across walks.
+  Malformed keys are never duplicates.
 - **Entries per page.** `page_size` 0 returns up to 100 entries, and larger
   values are capped at 1000. Each peer row is one entry, and so is a key
   listed with no rows. Peer rows use up the page budget, so a page covers
@@ -4224,9 +4251,9 @@ A resumed page returns `ABORTED` on the changes `ListPathExportDispositions`
 checks. The route check covers every named key, not only the one being listed:
 if any key's route content, or whether it has a route, differs from the
 first page, the whole walk aborts. Changes to local routes outside the
-key list do not abort it. The `next_page_token` is bound to the key list in
-order, `include_configured` and the daemon process. A token for another key
-list returns `INVALID_ARGUMENT`.
+key list do not abort it. The `next_page_token` is bound to the keys exactly
+as sent, in order, `include_configured` and the daemon process. A token for
+another key list returns `INVALID_ARGUMENT`.
 
 ```bash
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
@@ -4297,22 +4324,21 @@ echoes the key as requested, with its rows as
 `ListFlowSpecExportDispositions` lists them. This diagnostic RPC is outside
 v1. Daemons that predate it return `UNIMPLEMENTED`.
 
-The contract is that of the unicast batch, except for malformed keys:
+The contract is that of the unicast batch, with the FlowSpec key validation:
 
 - A key with no local rule is listed with `found = false` and no rows; the
   call does not fail with `NOT_FOUND`.
-- A malformed key does not fail the call either. A key that
+- A malformed FlowSpec key does not fail the call either. A key that
   `ListFlowSpecExportDispositions` would refuse with `INVALID_ARGUMENT`, such
   as a non-FlowSpec family, a VPN key without an RD, a global key with one,
   or invalid or out-of-order components, keeps its place as one entry with
   `found = false`, no rows and `error` set: `code` is `invalid_key` and
-  `message` begins with `keys[i]:`. The unicast batch still fails the call on
-  a malformed key.
+  `message` begins with `keys[i]:`.
 - A request names 1 to 1000 keys. An empty list, more than 1000 keys, or a
-  key named twice returns `INVALID_ARGUMENT` naming the offending index
-  (`keys[i]`) before any rule is read. Two parsed keys are the same when they
-  name the same family, RD and components. Malformed keys are never
-  duplicates, even of each other: each is reported at its own index.
+  parsed key named twice returns `INVALID_ARGUMENT` naming the offending
+  index (`keys[i]`) before any rule is read. Two parsed keys are the same
+  when they name the same family, RD and components. Malformed keys are
+  never duplicates, even of each other: each is reported at its own index.
 - `page_size` counts entries: each peer row is one, and so is a key listed
   with no rows, including a malformed key. A key whose rows do not fit
   continues at the start of the next page.

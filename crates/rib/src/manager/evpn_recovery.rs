@@ -1318,7 +1318,9 @@ impl RibManager {
             let key = route.key();
             if current(&key).is_some() {
                 let old = prior(&key);
-                if old.is_none_or(|old| !super::helpers::evpn_routes_equal(old, route)) {
+                if old.is_none_or(|old| {
+                    !super::helpers::evpn_routes_equal_for_target(old, route, group.is_ebgp)
+                }) {
                     announce.push(route.clone());
                     if clean_regroup && old.is_none() {
                         fresh.push(key);

@@ -9,7 +9,7 @@ use super::helpers::{LOCAL_PEER, prefix_family, unicast_deferral_exempt};
 use super::initial_member_replay::PacedFallbackCause;
 use super::intake::{RouteInput, operation};
 use super::private_departure::PrivateTables;
-use super::{Afi, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
+use super::{Afi, HashMap, HashSet, Overtake, PeerId, Prefix, RibManager, RibUpdate, Safi};
 use crate::adj_rib_in::AdjRibIn;
 use crate::route::{FlowSpecKey, Route};
 use std::collections::hash_set;
@@ -87,9 +87,19 @@ pub(super) fn quiet_delivery_members(keys: usize) -> usize {
 
 #[derive(Clone, Copy)]
 enum PrimaryTurn {
-    AfterBatch(usize),
-    CheckFrom(usize),
+    AfterBatch { head: Option<u64>, offset: usize },
+    CheckFrom { head: Option<u64>, offset: usize },
     Fenced,
+}
+
+impl PrimaryTurn {
+    fn with_head(pages: usize, head: Option<u64>, offset: usize) -> Self {
+        if pages == 1 {
+            Self::CheckFrom { head, offset }
+        } else {
+            Self::AfterBatch { head, offset }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -135,7 +145,9 @@ pub(super) struct SourceDeparture {
     unicast: [Vec<Prefix>; 2],
     exporters: [Exporters; 2],
     flowspec: hash_set::IntoIter<FlowSpecKey>,
-    families: HashSet<(Afi, Safi)>,
+    // Families held through the last page, with their full key counts.
+    // FlowSpec selection has already removed every withdrawn winner.
+    family_keys: HashMap<(Afi, Safi), usize>,
     page: Option<Page>,
     primary: PrimaryTurn,
     /// Receiver-keys of the open key page: its keys toward the whole roster.
@@ -164,16 +176,23 @@ impl SourceDeparture {
             unicast: Default::default(),
             exporters: [Exporters::Private; 2],
             flowspec: HashSet::new().into_iter(),
-            families: HashSet::new(),
+            family_keys: HashMap::new(),
             page: None,
-            primary: PrimaryTurn::CheckFrom(0),
+            primary: PrimaryTurn::CheckFrom {
+                head: None,
+                offset: 0,
+            },
             page_rows: 0,
             progress: 0,
         }
     }
 
     pub(super) fn holds_family(&self, family: (Afi, Safi)) -> bool {
-        self.families.contains(&family)
+        self.family_keys.contains_key(&family)
+    }
+
+    pub(super) fn family_keys(&self, family: (Afi, Safi)) -> usize {
+        self.family_keys.get(&family).copied().unwrap_or(0)
     }
 
     pub(super) fn peer_batch(&self, after: Option<PeerId>, limit: usize) -> Vec<PeerId> {
@@ -436,24 +455,24 @@ impl RibManager {
         } else {
             self.select_flowspec_departure_keys(fs_affected)
         };
-        let mut families: HashSet<_> = flowspec
-            .iter()
-            .inspect(|_| checkpoint())
-            .map(FlowSpecKey::family)
-            .collect();
+        let mut family_keys = HashMap::new();
+        for key in &flowspec {
+            checkpoint();
+            *family_keys.entry(key.family()).or_default() += 1;
+        }
         for keys in &unicast {
             if let Some(key) = keys.first() {
-                families.insert(prefix_family(key));
+                family_keys.insert(prefix_family(key), keys.len());
             }
         }
         if let Some(rib) = &detached {
             for (afi, count) in [Afi::Ipv4, Afi::Ipv6].into_iter().zip(rib.unicast_lens()) {
                 if count != 0 {
-                    families.insert((afi, Safi::Unicast));
+                    family_keys.insert((afi, Safi::Unicast), count);
                 }
             }
         }
-        if detached.is_none() && families.is_empty() {
+        if detached.is_none() && family_keys.is_empty() {
             return;
         }
         let mut peers: Vec<_> = self
@@ -478,11 +497,7 @@ impl RibManager {
             + flowspec.len().div_ceil(KEYS_PER_PAGE);
         // With a single key batch, the first safe seam is also the last
         // chance to admit an independent message before all its rows are sent.
-        let primary = if pages == 1 {
-            PrimaryTurn::CheckFrom(0)
-        } else {
-            PrimaryTurn::AfterBatch(0)
-        };
+        let primary = PrimaryTurn::with_head(pages, None, 0);
         let mut work = Box::new(SourceDeparture {
             source,
             after: None,
@@ -498,7 +513,7 @@ impl RibManager {
             unicast,
             exporters,
             flowspec: flowspec.into_iter(),
-            families,
+            family_keys,
             page: None,
             primary,
             page_rows: 0,
@@ -508,14 +523,11 @@ impl RibManager {
         // for the whole departure. Fence it now so the first page runs quiet.
         self.parked.peek(&mut self.rx);
         if let Some((update, shape)) = self.parked.classified_head() {
+            let parked_head = self.parked.head_seq();
             work.primary = match work.classify(operation(update), shape, 0) {
                 PrimaryHead::Fenced => PrimaryTurn::Fenced,
                 PrimaryHead::Independent(next) | PrimaryHead::CheckFrom(next) => {
-                    if pages == 1 {
-                        PrimaryTurn::CheckFrom(next)
-                    } else {
-                        PrimaryTurn::AfterBatch(next)
-                    }
+                    PrimaryTurn::with_head(pages, parked_head, next)
                 }
             };
         }
@@ -598,8 +610,8 @@ impl RibManager {
         work.best = best;
         work.held = held;
         work.unicast = unicast;
-        if let PrimaryTurn::AfterBatch(offset) = work.primary {
-            work.primary = PrimaryTurn::CheckFrom(offset);
+        if let PrimaryTurn::AfterBatch { head, offset } = work.primary {
+            work.primary = PrimaryTurn::CheckFrom { head, offset };
         }
     }
 
@@ -679,8 +691,8 @@ impl RibManager {
                 let work = self.source_departure.as_mut().expect("active departure");
                 work.private = tables;
                 work.progress += retired;
-                if let PrimaryTurn::AfterBatch(offset) = work.primary {
-                    work.primary = PrimaryTurn::CheckFrom(offset);
+                if let PrimaryTurn::AfterBatch { head, offset } = work.primary {
+                    work.primary = PrimaryTurn::CheckFrom { head, offset };
                 }
                 return;
             }
@@ -727,7 +739,7 @@ impl RibManager {
                 let peers = work.peers[*next..end].to_vec();
                 let done = end == work.peers.len();
                 *next = end;
-                self.distribute_flowspec_departure_page(keys, &peers);
+                self.distribute_flowspec_departure_page(keys, &peers, done);
                 done
             }
         };
@@ -740,8 +752,8 @@ impl RibManager {
             return;
         }
         work.progress += std::mem::take(&mut work.page_rows);
-        if let PrimaryTurn::AfterBatch(offset) = work.primary {
-            work.primary = PrimaryTurn::CheckFrom(offset);
+        if let PrimaryTurn::AfterBatch { head, offset } = work.primary {
+            work.primary = PrimaryTurn::CheckFrom { head, offset };
         }
     }
 
@@ -783,25 +795,40 @@ impl RibManager {
             .source_departure
             .as_mut()
             .expect("departure owns the actor");
-        if let PrimaryTurn::CheckFrom(offset) = work.primary {
-            work.primary = PrimaryTurn::AfterBatch(0);
+        if let PrimaryTurn::CheckFrom { head, offset } = work.primary {
+            work.primary = PrimaryTurn::AfterBatch {
+                head: None,
+                offset: 0,
+            };
             debug_assert!(work.page.is_none());
             self.parked.peek(&mut self.rx);
+            let current_head = self.parked.head_seq();
+            if let Some(head) = head {
+                debug_assert_eq!(
+                    current_head,
+                    Some(head),
+                    "departure offset belongs to a different parked head"
+                );
+            }
             if let Some((update, shape)) = self.parked.classified_head() {
+                let head = self.parked.head_seq();
                 match work.classify(operation(update), shape, offset) {
                     PrimaryHead::CheckFrom(offset) => {
-                        work.primary = PrimaryTurn::CheckFrom(offset);
+                        work.primary = PrimaryTurn::CheckFrom { head, offset };
                         return false;
                     }
                     PrimaryHead::Fenced => work.primary = PrimaryTurn::Fenced,
                     PrimaryHead::Independent(end) => {
                         // A disjoint route stays at the FIFO head if a writer or replay holds it.
-                        work.primary = PrimaryTurn::AfterBatch(end);
+                        work.primary = PrimaryTurn::AfterBatch { head, offset: end };
                         if let Some(update) = self.try_recv_primary() {
                             self.source_departure
                                 .as_mut()
                                 .expect("live departure")
-                                .primary = PrimaryTurn::AfterBatch(0);
+                                .primary = PrimaryTurn::AfterBatch {
+                                head: None,
+                                offset: 0,
+                            };
                             self.handle_update(update);
                             return false;
                         }

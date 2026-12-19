@@ -32,6 +32,7 @@ use crate::connect_info::RustbgpdTcpStream;
 use crate::control_service::{ControlService, MrtTriggerTx};
 use crate::credentials::CredentialStore;
 use crate::credentials::PinnedCredentialGeneration;
+pub use crate::event_service::WatchEventSlots;
 use crate::event_service::{DataplaneEventBroadcaster, EventService, dataplane_event_broadcaster};
 use crate::evpn_service::{
     BumEnforcementSnapshotFn, DuplicateMacClearFn, EthernetSegmentDrainReasonsFn,
@@ -1284,6 +1285,8 @@ pub struct ServeConfig {
     /// The streamed config-plan state every run of the server shares. Pass
     /// `StreamPlanSlot::default()`.
     pub stream_plan: StreamPlanSlot,
+    /// Process-wide `WatchEvents` admission, shared even across restarts.
+    pub watch_slots: WatchEventSlots,
     /// Daemon hook used to reject persisted runtime-config mutations while a
     /// confirmed transaction is pending.
     pub config_mutation_gate: Option<ConfigMutationGateFn>,
@@ -1904,6 +1907,7 @@ async fn run_listener(
                 dataplane_route_events,
                 bfd_session_snapshot,
                 bfd_events,
+                config.watch_slots,
                 dataplane_events,
                 shutdown_rx,
                 rpc_shutdown_tx,
@@ -1978,6 +1982,7 @@ async fn run_listener(
                 dataplane_route_events,
                 bfd_session_snapshot,
                 bfd_events,
+                config.watch_slots,
                 dataplane_events,
                 shutdown_rx,
                 rpc_shutdown_tx,
@@ -2059,6 +2064,7 @@ async fn run_tcp_listener(
     dataplane_route_events: Option<tokio::sync::broadcast::Sender<crate::proto::BgpEvent>>,
     bfd_session_snapshot: crate::bfd_service::BfdSessionSnapshotFn,
     bfd_events: Option<tokio::sync::broadcast::Sender<crate::proto::BgpEvent>>,
+    watch_slots: WatchEventSlots,
     dataplane_events: DataplaneEventBroadcaster,
     shutdown_rx: watch::Receiver<bool>,
     rpc_shutdown_tx: watch::Sender<bool>,
@@ -2100,7 +2106,7 @@ async fn run_tcp_listener(
     let audit_context =
         audit_context.with_dynamic_bearer(credential_store.clone(), credential_index);
     let interceptor = AuthInterceptor::new(credential_store.clone(), credential_index);
-    let builder = Server::builder();
+    let builder = grpc_server();
     let mut builder = builder.layer(GrpcAuthzLayer::new(audit_context, metrics.clone()));
     let handshake_metrics = metrics.clone();
     let unusable_after = resolve_test_grpc_tcp_listener_unusable_after();
@@ -2168,8 +2174,10 @@ async fn run_tcp_listener(
             dataplane_events,
             dataplane_route_events,
             bfd_events,
+            watch_slots,
             metrics.clone(),
         )
+        .with_shutdown(shutdown_rx.clone())
         .with_peer_roster(import_roster.clone())
         .with_operator_queries(peer_mgr_operator_tx.clone()),
         interceptor.clone(),
@@ -2393,6 +2401,7 @@ async fn run_uds_listener(
     dataplane_route_events: Option<tokio::sync::broadcast::Sender<crate::proto::BgpEvent>>,
     bfd_session_snapshot: crate::bfd_service::BfdSessionSnapshotFn,
     bfd_events: Option<tokio::sync::broadcast::Sender<crate::proto::BgpEvent>>,
+    watch_slots: WatchEventSlots,
     dataplane_events: DataplaneEventBroadcaster,
     shutdown_rx: watch::Receiver<bool>,
     rpc_shutdown_tx: watch::Sender<bool>,
@@ -2459,8 +2468,10 @@ async fn run_uds_listener(
             dataplane_events,
             dataplane_route_events,
             bfd_events,
+            watch_slots,
             metrics.clone(),
         )
+        .with_shutdown(shutdown_rx.clone())
         .with_peer_roster(import_roster.clone())
         .with_operator_queries(peer_mgr_operator_tx.clone()),
         interceptor.clone(),
@@ -2602,7 +2613,7 @@ async fn run_uds_listener(
     ));
 
     let (accept_ended_tx, accept_ended_rx) = oneshot::channel();
-    let serve = Server::builder()
+    let serve = grpc_server()
         .layer(GrpcAuthzLayer::new(audit_context, metrics.clone()))
         .add_routes(routes.routes())
         .serve_with_incoming_shutdown(
@@ -3043,7 +3054,12 @@ fn accept_end_drain_expired(listener: &str) -> String {
     )
 }
 
-async fn await_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
+/// Shared by all RPCs on the connection; no reserved unary capacity.
+pub(crate) fn grpc_server() -> Server {
+    Server::builder().max_concurrent_streams(128)
+}
+
+pub(crate) async fn await_shutdown(mut shutdown_rx: watch::Receiver<bool>) {
     if *shutdown_rx.borrow() {
         return;
     }
@@ -3066,6 +3082,33 @@ mod tests {
     use crate::proto::global_service_client::GlobalServiceClient;
     use crate::proto::{EventCategory, WatchEventsRequest};
     use crate::test_support::{session_event, spawn_fake_peer_manager, spawn_fake_rib};
+
+    #[tokio::test]
+    async fn grpc_advertises_the_per_connection_stream_limit() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (rib, _) = spawn_fake_rib();
+        let (peers, _, _) = spawn_fake_peer_manager();
+        let (mut client, server) = tokio::io::duplex(4096);
+        tokio::spawn(
+            grpc_server()
+                .add_service(EventServiceServer::new(EventService::new(rib, peers)))
+                .serve_with_incoming(tokio_stream::once(Ok::<_, std::io::Error>(server))),
+        );
+        client
+            .write_all(b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n\0\0\0\x04\0\0\0\0\0")
+            .await
+            .unwrap();
+        // RFC 9113 §6.5: the server preface starts with SETTINGS. Each
+        // parameter is a two-byte identifier and a four-byte value.
+        let mut header = [0; 9];
+        client.read_exact(&mut header).await.unwrap();
+        assert_eq!(header[3], 4);
+        let len = u32::from_be_bytes([0, header[0], header[1], header[2]]);
+        let mut settings = vec![0; len as usize];
+        client.read_exact(&mut settings).await.unwrap();
+        assert!(settings.as_chunks::<6>().0.contains(&[0, 3, 0, 0, 0, 128]));
+    }
 
     /// The persisted copy of a neighbor mutation keeps the selector's
     /// interface, so it folds into that neighbor's record when several

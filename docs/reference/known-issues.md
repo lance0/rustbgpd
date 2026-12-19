@@ -11,6 +11,21 @@ resolved.
 
 ## Open issues
 
+- **Sustained churn can delay a waiting End-of-RIB on the shared row cursor.**
+  A receiver catching up through a family's shared change list gets its
+  End-of-RIB only once its cursor reaches the end of that list. Updating a
+  route the receiver has already been sent moves that key back to the end of
+  the list, so while already-sent routes keep changing at least as fast as
+  the receiver reads them, the marker waits. No route is lost. A Graceful
+  Restart helper waiting on that marker keeps stale routes until its own
+  stale-route timer expires. This affects unicast, labeled unicast, VPN,
+  EVPN and FlowSpec, and only markers that had to wait (for example after a
+  selection release or another hold while the family is owed), not an
+  ordinary initial table. The wait ends once route changes slow down below
+  the receiver's drain rate, the receiver sends a ROUTE-REFRESH for the
+  family, or the session restarts. See
+  [Receiver falls behind](rib-lifecycle.md#receiver-falls-behind).
+
 - **Some slow-peer isolation moves hold the RIB for a whole table.** With
   `slow_peer_isolation = true` and at least 10,000 routes in the Loc-RIB,
   a caught-up eBGP unicast peer in a single-best group with no locally
@@ -24,15 +39,12 @@ resolved.
   detection without these moves. See
   [Slow peers](operations.md#slow-peers-detection-and-isolation).
 
-- **An import policy change can leave stale routes from a disconnected
-  dynamic neighbor in use.** If the neighbor was already down, a reload,
-  configuration transaction or peer-group edit can succeed without
-  withdrawing routes the new policy denies. To withdraw them before
-  restart retention expires, remove the accepting range in a separate
-  reload if it supports live removal. This affects **all** idle members
-  of that range. See
-  [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart)
-  before restoring it.
+- **A restarted dynamic neighbor can retain routes from more than one
+  session.** If an import change requires separating those routes outside
+  unicast, rustbgpd can report an unconfirmed withdrawal rather than remove
+  a newer session's routes. Check the affected routes after replay or
+  retention expiry. See
+  [Import replay and graceful restart](reload-matrix.md#import-replay-and-graceful-restart).
 
 - **Reloads can produce transient readiness failures.** `/readyz` and
   `GetHealth` share one 200 ms core-actor deadline, and either can fail during
@@ -215,8 +227,9 @@ resolved.
     membership changes is still resynced as a whole peer. The evidence is
     work counts and wire content in unit-level tests; no timed run has
     been made.
-  - Whole-family sends of the other families, still in v0.84.0:
-    FlowSpec, BGP-LS and RT-Constrain owed whole still go
+  - FlowSpec recovery now uses [charged cursor steps](rib-lifecycle.md#receiver-falls-behind)
+    for global and VPN rules. Refresh and replay remain whole operations.
+  - BGP-LS and RT-Constrain owed whole still go
     out as one operation per receiver that is not charged against the
     outbound credit, in one RIB turn that grows with the family's table.
 

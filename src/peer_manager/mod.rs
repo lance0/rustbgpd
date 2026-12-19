@@ -69,9 +69,14 @@ mod unnumbered {
 
     pub(crate) enum Unnumbered {}
     pub(crate) enum DiscoveryEvent {}
+    pub(super) enum GtsmCompletion {}
     #[derive(Default)]
     pub(crate) struct UnnumberedRuntime {
         pub(crate) config_due: bool,
+    }
+
+    impl UnnumberedRuntime {
+        pub(super) fn clear_gtsm_in_flight(&mut self) {}
     }
 
     impl Unnumbered {
@@ -92,6 +97,12 @@ mod unnumbered {
         }
         pub(super) fn handle_discovery_event(&mut self, event: DiscoveryEvent) {
             match event {}
+        }
+        pub(super) async fn receive_gtsm_completion(_: &mut UnnumberedRuntime) -> GtsmCompletion {
+            std::future::pending().await
+        }
+        pub(super) fn finish_gtsm_completion(&mut self, completion: GtsmCompletion) {
+            match completion {}
         }
         pub(super) fn unnumbered_reconcile_due(&self) -> bool {
             false
@@ -613,12 +624,11 @@ pub(crate) enum TransactionConfigScope {
 #[derive(Debug)]
 pub(crate) struct TransactionConfigRollbackToken {
     previous: Box<Config>,
-    scope: TransactionConfigScope,
 }
 
 impl TransactionConfigRollbackToken {
-    pub(crate) fn capture(previous: Box<Config>, scope: TransactionConfigScope) -> Self {
-        Self { previous, scope }
+    pub(crate) fn capture(previous: Box<Config>) -> Self {
+        Self { previous }
     }
 
     pub(crate) fn previous(&self) -> &Config {
@@ -733,11 +743,11 @@ pub(crate) enum InternalCommand {
     ReplaceConfigSnapshot {
         config: Box<Config>,
         deletions: Vec<crate::policy_admin::CatalogDeletion>,
-        /// Optional acknowledgement, sent after `current_config` is assigned.
+        /// Sent after snapshot adoption and settlement of retained imports.
         /// The SIGHUP reload path awaits this before releasing the FIB
         /// coordinator lock so a following gRPC FIB-table CRUD can't have its
         /// snapshot overtaken by this (stale) one on the separate channel.
-        ack: Option<oneshot::Sender<()>>,
+        ack: Option<oneshot::Sender<Result<(), String>>>,
     },
     /// Plan a retained accepted snapshot for an apply and return the exact
     /// typed object that was planned.
@@ -769,7 +779,7 @@ pub(crate) enum InternalCommand {
     /// [`InternalCommand::StageTransactionConfig`].
     RestoreTransactionConfig {
         rollback: TransactionConfigRollbackToken,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
@@ -1070,6 +1080,8 @@ pub struct PeerManager {
     /// family, stage), so a later warning for that scope merges without a
     /// queue scan. The warning carries the total when it is released.
     deferred_warning_crossings: HashMap<(u64, &'static str, &'static str), u64>,
+    #[cfg(test)]
+    pub(super) deferred_notification_scan_visits: usize,
     session_lifecycle_tx: mpsc::Sender<SessionLifecycleNotification>,
     session_lifecycle_rx: mpsc::Receiver<SessionLifecycleNotification>,
     session_notification_event_tx: mpsc::Sender<TransportNotificationEvent>,
@@ -1110,11 +1122,12 @@ pub struct PeerManager {
     /// config transaction. Consumed only by commit; restore/replacement clear
     /// it without retiring series.
     staged_policy_routes_prior: Option<policy::InstalledPolicyRoutesReachability>,
-    /// Import changes a session acknowledged for a forward chain, waiting for
-    /// the outer operation's commit point to end the GR/LLGR retention they
-    /// predate. Inner applies only append; the explicit outer entry drains or
-    /// drops them. A config-staged transaction keeps them past its apply
-    /// commands for the persistence boundary's commit.
+    /// Dynamic members whose import chain this uncommitted outer operation
+    /// changed, plus static members with a captured purge claim. A retirement
+    /// while this set holds its key records rollback exposure; the outer
+    /// commit or rollback drains it and ends every retained record's mark.
+    /// Inner applies only append; a config-staged transaction keeps the set
+    /// past its apply commands for the persistence boundary's commit.
     pending_import_retention: BTreeSet<PeerKey>,
     /// Committed claims whose ordered purge was not confirmed. A retry that
     /// changes nothing collects no new claim, so every later commit also
@@ -1411,7 +1424,21 @@ impl PeerManager {
     /// Replace the live configuration, republishing its dataset bindings in
     /// the import roster. Every wholesale replacement goes through here.
     fn replace_current_config(&mut self, config: Config) -> Config {
+        self.replace_current_config_with_datasets(config, &[])
+    }
+
+    fn replace_current_config_with_datasets(
+        &mut self,
+        config: Config,
+        changed_datasets: &[String],
+    ) -> Config {
         let (previous, bfd) = self.install_current_config(config);
+        if self.import_retention_scope.is_some() {
+            self.claim_retained_dynamic_imports(
+                &previous,
+                retained_dynamic::ImportEdit::Policy { changed_datasets },
+            );
+        }
         if let Err(error) = bfd {
             warn!(%error, "BFD membership not updated for the configuration change");
         }
@@ -1423,7 +1450,10 @@ impl PeerManager {
         config: Config,
         deletions: Vec<crate::policy_admin::CatalogDeletion>,
     ) {
-        self.replace_current_config(config);
+        let previous = self.replace_current_config(config);
+        // A range-only edit has no Apply step. Include primaries whose
+        // end is published but whose idle notice is still queued.
+        self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
         for deletion in deletions {
             self.publish_policy_config_event(
                 &deletion.kind.delete_event(deletion.name),
@@ -2389,6 +2419,8 @@ impl PeerManager {
             deferred_session_notifications: VecDeque::new(),
             deferred_session_notification_counts: HashMap::new(),
             deferred_warning_crossings: HashMap::new(),
+            #[cfg(test)]
+            deferred_notification_scan_visits: 0,
             session_lifecycle_tx,
             session_lifecycle_rx,
             session_notification_event_tx,
@@ -3075,6 +3107,9 @@ impl PeerManager {
                         )
                         .await
                     }
+                    OwnedCatalogMutation::SetPolicies { definitions } => {
+                        self.apply_policy_changes_owned(definitions).await
+                    }
                     OwnedCatalogMutation::DeletePolicy { name } => {
                         self.apply_policy_change_owned(
                             ConfigEvent::DeletePolicy { name, ack: None },
@@ -3683,6 +3718,7 @@ impl PeerManager {
                     }
                 }
                 // Final lifetime-0 Router Advertisements (RFC 4861 §6.2.5).
+                self.unnumbered_runtime.clear_gtsm_in_flight();
                 if let Some(unnumbered) = self.unnumbered.take() {
                     unnumbered.shutdown().await;
                 }
@@ -3859,13 +3895,15 @@ impl PeerManager {
                             let _ = reply.send(outcome);
                         }
                         Some(InternalCommand::ReplaceConfigSnapshot { config, deletions, ack }) => {
-                            self.adopt_sighup_catalog(*config, deletions);
-                            self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
+                            // Discard the superseded stage, not the claims of
+                            // this publication. A range-only SIGHUP has no
+                            // earlier policy command to collect them.
+                            self.discard_pending_import_retention();
+                            self.clear_rollback_marks();
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
-                            // A staged transaction's claims belong to a
-                            // snapshot this replacement supersedes.
-                            self.discard_pending_import_retention();
+                            self.adopt_sighup_catalog(*config, deletions);
+                            self.local_forwarding_state.publish_fib(&self.current_config.fib_tables);
                         // #338: rebuild the live dynamic-neighbor accept-matcher so
                         // [[dynamic_neighbors]] edits applied via SIGHUP take effect
                         // (previously only `current_config` was swapped). The shared
@@ -3887,8 +3925,9 @@ impl PeerManager {
                         // (the daemon re-accepted the artifacts). A rejected
                         // reload aborts before this command is ever sent.
                         self.metrics.record_policy_generation_loaded();
+                            let result = boxed(|| self.settle_snapshot_imports()).await;
                             if let Some(ack) = ack {
-                                let _ = ack.send(());
+                                let _ = ack.send(result);
                             }
                         }
                         Some(InternalCommand::PlanAcceptedTransactionConfig {
@@ -3968,6 +4007,7 @@ impl PeerManager {
                             // A new stage supersedes any earlier staged
                             // transaction that never reached a commit.
                             self.discard_pending_import_retention();
+                            self.clear_rollback_marks();
                             let policy_routes_prior =
                                 self.installed_policy_routes_reachability();
                             let result = match scope {
@@ -3994,8 +4034,8 @@ impl PeerManager {
                                 }
                             }
                             .map(|staged| {
-                                    let previous = self.replace_current_config(staged,
-                                    );
+                                    let previous = self.replace_current_config(staged);
+                                    self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
                                     self.dynamic_ranges =
                                         Self::parse_dynamic_ranges(&self.current_config);
                                     self.retention.admission_dirty = true;
@@ -4004,7 +4044,6 @@ impl PeerManager {
                                     self.metrics.record_policy_generation_loaded();
                                     TransactionConfigRollbackToken::capture(
                                         Box::new(previous),
-                                        scope,
                                     )
                                 });
                             let _ = reply.send(result);
@@ -4024,15 +4063,12 @@ impl PeerManager {
                             );
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
-                            // Discard only the uncommitted forward claims.
-                            // A restored session may still owe a replay.
-                            self.discard_pending_import_retention();
+                            // Withdraw only retained routes the ended
+                            // session could have accepted under the
+                            // discarded policy; other forward claims drop.
+                            let result = boxed(|| self.rollback_import_retention()).await;
                             self.metrics.record_policy_generation_loaded();
-                            if rollback.scope == TransactionConfigScope::Full {
-                                self.reap_dynamic_peers_not_allowed_by_current_ranges()
-                                    .await;
-                            }
-                            let _ = reply.send(());
+                            let _ = reply.send(result);
                         }
                         None => {}
                     }
@@ -4099,6 +4135,9 @@ impl PeerManager {
                     if let Some(event) = event {
                         self.handle_discovery_event(event);
                     }
+                }
+                completion = Self::receive_gtsm_completion(&mut self.unnumbered_runtime) => {
+                    self.finish_gtsm_completion(completion);
                 }
                 () = async {
                     match unnumbered_retry_at {

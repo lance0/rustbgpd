@@ -1203,6 +1203,11 @@ pub struct PacedApplyOutcome {
     pub cost: Option<PacedMemberCost>,
 }
 
+/// One connection boundary within a reused session ID. The session queues
+/// the capture before its new `PeerUp`; the RIB alone stamps the generation.
+#[derive(Debug, Default)]
+pub struct RetainedRedial(pub(crate) OnceLock<usize>);
+
 /// Answer to [`RibUpdate::EndRetainedThrough`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetainedEnd {
@@ -2353,11 +2358,27 @@ pub type RouteQueryFilter = Box<dyn Fn(&Route) -> bool + Send + Sync>;
 type OrderedRouteQuery = (Option<Afi>, Option<u64>);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PrefixRouteQuery {
+    pub(crate) prefix: Prefix,
+    pub(crate) known_total: Option<u64>,
+    pub(crate) filter_is_prefix_only: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RouteQueryPlan {
     Ordered(OrderedRouteQuery),
-    Prefix(Prefix),
+    Prefix(PrefixRouteQuery),
     /// An opaque filter that matches only this unicast family.
     Family(Afi),
+}
+
+/// Test-facing identity of a paged route filter's registered plan.
+#[doc(hidden)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RouteQueryPlanKind {
+    Ordered,
+    Prefix,
+    Family,
 }
 
 static ROUTE_QUERY_PLANS: OnceLock<Mutex<HashMap<usize, RouteQueryPlan>>> = OnceLock::new();
@@ -2409,9 +2430,26 @@ pub fn prefix_route_query_filter(
     prefix: Prefix,
     filter: impl Fn(&Route) -> bool + Send + Sync + 'static,
 ) -> RouteQueryFilter {
+    prefix_route_query_filter_with_total(prefix, filter, None, false)
+}
+
+/// Build an exact-prefix filter that carries a continuation page's known total
+/// and whether the predicate is only the prefix equality.
+#[doc(hidden)]
+#[must_use = "the filter must be passed to a paged route query"]
+pub fn prefix_route_query_filter_with_total(
+    prefix: Prefix,
+    filter: impl Fn(&Route) -> bool + Send + Sync + 'static,
+    known_total: Option<u64>,
+    filter_is_prefix_only: bool,
+) -> RouteQueryFilter {
     registered_route_query_filter(
         move |route| route.prefix == prefix && filter(route),
-        RouteQueryPlan::Prefix(prefix),
+        RouteQueryPlan::Prefix(PrefixRouteQuery {
+            prefix,
+            known_total,
+            filter_is_prefix_only,
+        }),
     )
 }
 
@@ -2464,6 +2502,17 @@ fn route_query_plan(filter: &RouteQueryFilter) -> Option<RouteQueryPlan> {
         .copied()
 }
 
+/// The registered plan kind for `filter`, for API-level wiring tests.
+#[doc(hidden)]
+#[must_use]
+pub fn route_query_plan_kind(filter: &RouteQueryFilter) -> Option<RouteQueryPlanKind> {
+    match route_query_plan(filter)? {
+        RouteQueryPlan::Ordered(_) => Some(RouteQueryPlanKind::Ordered),
+        RouteQueryPlan::Prefix(_) => Some(RouteQueryPlanKind::Prefix),
+        RouteQueryPlan::Family(_) => Some(RouteQueryPlanKind::Family),
+    }
+}
+
 pub(crate) fn ordered_route_query(filter: &RouteQueryFilter) -> Option<OrderedRouteQuery> {
     match route_query_plan(filter)? {
         RouteQueryPlan::Ordered(query) => Some(query),
@@ -2472,8 +2521,12 @@ pub(crate) fn ordered_route_query(filter: &RouteQueryFilter) -> Option<OrderedRo
 }
 
 pub(crate) fn prefix_route_query(filter: &RouteQueryFilter) -> Option<Prefix> {
+    prefix_route_query_plan(filter).map(|query| query.prefix)
+}
+
+pub(crate) fn prefix_route_query_plan(filter: &RouteQueryFilter) -> Option<PrefixRouteQuery> {
     match route_query_plan(filter)? {
-        RouteQueryPlan::Prefix(prefix) => Some(prefix),
+        RouteQueryPlan::Prefix(query) => Some(query),
         RouteQueryPlan::Ordered(_) | RouteQueryPlan::Family(_) => None,
     }
 }
@@ -2483,8 +2536,14 @@ pub(crate) fn prefix_route_query(filter: &RouteQueryFilter) -> Option<Prefix> {
 pub(crate) fn route_query_family(filter: &RouteQueryFilter) -> Option<Afi> {
     match route_query_plan(filter)? {
         RouteQueryPlan::Ordered((family, _)) => family,
-        RouteQueryPlan::Prefix(Prefix::V4(_)) => Some(Afi::Ipv4),
-        RouteQueryPlan::Prefix(Prefix::V6(_)) => Some(Afi::Ipv6),
+        RouteQueryPlan::Prefix(PrefixRouteQuery {
+            prefix: Prefix::V4(_),
+            ..
+        }) => Some(Afi::Ipv4),
+        RouteQueryPlan::Prefix(PrefixRouteQuery {
+            prefix: Prefix::V6(_),
+            ..
+        }) => Some(Afi::Ipv6),
         RouteQueryPlan::Family(family) => Some(family),
     }
 }
@@ -3115,6 +3174,31 @@ pub struct SelectionDeferralPeerFamilyState {
     pub release_reason: String,
 }
 
+/// The RPKI and ASPA tables a session validated a batch against, by identity
+/// only. The RIB keeps the session's verdicts when it still holds the same
+/// table and re-validates otherwise.
+///
+/// The references are weak, so a batch waiting in a queue never keeps a
+/// replaced table's data alive. A weak reference still keeps the table's
+/// allocation from being reused, so a pointer match always names the same
+/// table.
+#[derive(Debug, Clone, Default)]
+pub struct ValidationProvenance {
+    /// The VRP table, if the session had one.
+    pub vrp_table: Option<std::sync::Weak<VrpTable>>,
+    /// The ASPA table, if the session had one.
+    pub aspa_table: Option<std::sync::Weak<AspaTable>>,
+}
+
+impl From<&rustbgpd_rpki::ValidationSnapshot> for ValidationProvenance {
+    fn from(snapshot: &rustbgpd_rpki::ValidationSnapshot) -> Self {
+        Self {
+            vrp_table: snapshot.vrp_table.as_ref().map(Arc::downgrade),
+            aspa_table: snapshot.aspa_table.as_ref().map(Arc::downgrade),
+        }
+    }
+}
+
 /// One original-wire batch, retaining the boundary before synthetic withdrawals.
 ///
 /// This travels on the same primary lane and owns the same vectors as
@@ -3139,8 +3223,8 @@ pub struct WireRoutesReceived {
     pub evpn_announced: Vec<EvpnRibRoute>,
     /// EVPN withdrawals, outside this unicast history consumer.
     pub evpn_withdrawn: Vec<EvpnRouteKey>,
-    /// Existing validation snapshot, unchanged by history classification.
-    pub validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+    /// Existing validation provenance, unchanged by history classification.
+    pub validated_with: Option<ValidationProvenance>,
 }
 
 impl WireRoutesReceived {
@@ -3323,11 +3407,11 @@ pub enum RibUpdate {
         evpn_announced: Vec<EvpnRibRoute>,
         /// EVPN route keys withdrawn.
         evpn_withdrawn: Vec<EvpnRouteKey>,
-        /// The RPKI/ASPA tables the session validated `announced` against,
-        /// or `None` if it did not validate them. The RIB keeps a stored
-        /// verdict only for a table it still holds by pointer identity and
-        /// re-validates against its own table otherwise.
-        validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+        /// The RPKI/ASPA table identities the session validated `announced`
+        /// against, or `None` if it did not validate them. The RIB keeps a
+        /// stored verdict only for a table it still holds by pointer identity
+        /// and re-validates against its own table otherwise.
+        validated_with: Option<ValidationProvenance>,
     },
     /// Peer session sent us BGP-LS routes (RFC 9552).
     BgpLsRoutesReceived {
@@ -3395,6 +3479,13 @@ pub enum RibUpdate {
     /// otherwise it is handled as the end it wraps. Only the hand-off sends
     /// it: every other session end keeps its authoritative handling.
     LateSessionEnd(Box<RibUpdate>),
+    /// A staged import still owns the preceding connection's retention.
+    /// Split the supplier generation only if this actor drops again.
+    CaptureRetainedRedial {
+        peer: PeerId,
+        session_id: u64,
+        boundary: Arc<RetainedRedial>,
+    },
     /// End the routes `peer` retains (GR- or LLGR-stale) that session
     /// `through` or an earlier session supplied, and keep those a later
     /// session supplied. Session ids increase over the peer manager's
@@ -3408,6 +3499,8 @@ pub enum RibUpdate {
         peer: PeerId,
         /// The newest session whose retained routes end.
         through: u64,
+        /// Narrow a reused session ID to its pre-redial connection.
+        before_redial: Option<Arc<RetainedRedial>>,
         /// What was ended.
         reply: oneshot::Sender<RetainedEnd>,
     },
@@ -3941,11 +4034,13 @@ pub enum RibUpdate {
     /// Destinations are the sessions registered for outbound updates plus,
     /// when `managed` is set, every managed peer without one, in
     /// destination order per key, keys in query order, at most `page_size`
-    /// entries per page. The caller bounds `keys` (non-empty, unique, at most
-    /// [`crate::manager::LOCAL_ROUTE_EXPORT_MAX_KEYS`]).
+    /// entries per page. The caller bounds `keys` (non-empty, unique parsed
+    /// keys, at most [`crate::manager::LOCAL_ROUTE_EXPORT_MAX_KEYS`]).
     QueryLocalRouteExport {
-        /// Local route keys, in walk order.
-        keys: Vec<(Prefix, u32)>,
+        /// Local route keys, in walk order. `None` holds the place of a key
+        /// the caller could not parse: it lists like a key with no local
+        /// route.
+        keys: Vec<Option<(Prefix, u32)>>,
         /// Managed peers, listed as not Established unless registered.
         managed: Option<Vec<ExportDestination>>,
         /// Resume here, provided the walk's state still matches the version
@@ -5318,6 +5413,7 @@ impl RibUpdate {
             | Self::RetireEorGraceInterface { .. }
             | Self::ReleasePeer { .. }
             | Self::RebindPeer { .. }
+            | Self::CaptureRetainedRedial { .. }
             | Self::EndRetainedThrough { .. }
             | Self::PeerGracefulRestart { .. } => RibActorTurnKind::PeerLifecycle,
             Self::PeerFamilySendable { .. }
