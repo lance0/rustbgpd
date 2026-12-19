@@ -219,6 +219,40 @@ fn full_producer_reads_displaced_attributes_instead_of_current_values_as_old() {
 }
 
 #[test]
+fn complete_feed_reannounces_a_reflected_source_identifier_change() {
+    let reopened = Ipv4Addr::new(198, 51, 100, 10);
+    for (is_ebgp, carried) in [(false, false), (true, false), (false, true)] {
+        let (mut manager, peer, gid, _output) = fixture();
+        manager.group_ribs.get_mut(&gid).unwrap().is_ebgp = is_ebgp;
+        let mut old = received(100);
+        if carried {
+            old.attributes = AttrSet::new(vec![
+                PathAttribute::ExtendedCommunities(vec![rt(100)]),
+                PathAttribute::OriginatorId(Ipv4Addr::new(192, 0, 2, 99)),
+            ]);
+        }
+        stage(&mut manager, gid, &old);
+        let mut updated = old.clone();
+        updated.peer_router_id = reopened;
+        let changed = stage(&mut manager, gid, &updated);
+        assert_eq!(changed.deltas.len(), 1);
+        let feed = manager
+            .prepare_complete_evpn_feed_before_deltas(peer, gid, Some(gid), true, &changed.deltas)
+            .unwrap();
+        let replacement = !is_ebgp && !carried;
+        assert_eq!(
+            feed.announce.len(),
+            usize::from(replacement),
+            "eBGP={is_ebgp}, carried={carried}"
+        );
+        if replacement {
+            assert_eq!(feed.announce[0].peer_router_id, reopened);
+        }
+        assert_eq!(feed.withdraw, Vec::new());
+    }
+}
+
+#[test]
 fn displaced_projection_preserves_removed_old_rows_without_including_new_rows() {
     let (mut manager, peer, gid, _output) = fixture();
     let old = received(100);

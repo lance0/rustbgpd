@@ -1450,7 +1450,7 @@ impl RibManager {
                             self.cluster_id,
                             filter.as_ref(),
                             None,
-                        ) && (delta.changed_announce().is_some()
+                        ) && (delta.changed_announce(group.is_ebgp).is_some()
                             || delta.old.as_ref().is_some_and(|old| {
                                 old.input.eligible(
                                     &old.route,
@@ -1469,7 +1469,7 @@ impl RibManager {
                         .deltas
                         .iter()
                         .inspect(|_| checkpoint())
-                        .filter_map(crate::manager::update_groups::EvpnGroupDelta::changed_announce)
+                        .filter_map(|delta| delta.changed_announce(group.is_ebgp))
                         .cloned()
                         .collect::<Vec<_>>();
                     routes.sort_unstable_by_key(crate::route::EvpnRibRoute::key);

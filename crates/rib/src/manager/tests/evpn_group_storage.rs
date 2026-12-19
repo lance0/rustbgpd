@@ -831,38 +831,62 @@ fn es_import_and_captured_source_rr_role_use_received_projection_input() {
 }
 
 #[test]
-fn router_id_only_change_refreshes_storage_and_replay_without_an_ordinary_event() {
-    let (mut manager, member, gid, _output) = fixture();
-    let original = received(100);
-    stage(&mut manager, gid, &original);
-    let mut updated = original.clone();
-    updated.peer_router_id = Ipv4Addr::new(198, 51, 100, 10);
-    assert_eq!(updated.key(), original.key());
-    assert_eq!(updated.peer, original.peer);
-    assert_eq!(updated.next_hop, original.next_hop);
-    assert!(Arc::ptr_eq(&updated.attributes, &original.attributes));
-    assert!(evpn_routes_equal(&original, &updated));
-    let staged = stage(&mut manager, gid, &updated);
-    assert_eq!(staged.deltas.len(), 1);
-    assert_eq!(
-        staged.deltas[0].old.as_ref().unwrap().route.peer_router_id,
-        original.peer_router_id
-    );
-    assert_eq!(
-        manager.group_ribs[&gid]
-            .table
-            .get_evpn(&updated.key())
-            .unwrap()
-            .peer_router_id,
-        updated.peer_router_id
-    );
-    let replay = manager.group_ribs[&gid]
-        .evpn_member_projection(member, manager.cluster_id, None, None)
-        .next()
-        .unwrap();
-    assert_eq!(replay.peer_router_id, updated.peer_router_id);
-    let ordinary = events(&manager, gid, &staged, member, None, None);
-    assert!(ordinary.0.is_empty() && ordinary.1.is_empty());
+fn router_id_only_change_refreshes_storage_and_replay_per_target() {
+    let reopened = Ipv4Addr::new(198, 51, 100, 10);
+    for (is_ebgp, carried) in [(false, false), (true, false), (false, true)] {
+        let (mut manager, member, gid, _output) = fixture();
+        manager.group_ribs.get_mut(&gid).unwrap().is_ebgp = is_ebgp;
+        let mut original = received(100);
+        if carried {
+            original.attributes = AttrSet::new(vec![
+                PathAttribute::ExtendedCommunities(vec![rt(100)]),
+                PathAttribute::OriginatorId(Ipv4Addr::new(192, 0, 2, 99)),
+            ]);
+        }
+        stage(&mut manager, gid, &original);
+        let mut updated = original.clone();
+        updated.peer_router_id = reopened;
+        assert_eq!(updated.key(), original.key());
+        assert_eq!(updated.peer, original.peer);
+        assert_eq!(updated.next_hop, original.next_hop);
+        assert!(Arc::ptr_eq(&updated.attributes, &original.attributes));
+        assert!(evpn_routes_equal(&original, &updated));
+        let staged = stage(&mut manager, gid, &updated);
+        assert_eq!(staged.deltas.len(), 1);
+        assert_eq!(
+            staged.deltas[0].old.as_ref().unwrap().route.peer_router_id,
+            original.peer_router_id
+        );
+        assert_eq!(
+            manager.group_ribs[&gid]
+                .table
+                .get_evpn(&updated.key())
+                .unwrap()
+                .peer_router_id,
+            updated.peer_router_id
+        );
+        let replay = manager.group_ribs[&gid]
+            .evpn_member_projection(member, manager.cluster_id, None, None)
+            .next()
+            .unwrap();
+        assert_eq!(replay.peer_router_id, updated.peer_router_id);
+        let replacement = !is_ebgp && !carried;
+        assert_eq!(
+            staged.deltas[0].changed_announce(is_ebgp).is_some(),
+            replacement,
+            "eBGP={is_ebgp}, carried={carried}"
+        );
+        let ordinary = events(&manager, gid, &staged, member, None, None);
+        assert_eq!(
+            ordinary.0.len(),
+            usize::from(replacement),
+            "eBGP={is_ebgp}, carried={carried}"
+        );
+        if replacement {
+            assert_eq!(ordinary.0[0].peer_router_id, reopened);
+        }
+        assert_eq!(ordinary.1, Vec::new());
+    }
 }
 
 #[test]
