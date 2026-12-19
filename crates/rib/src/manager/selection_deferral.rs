@@ -1493,6 +1493,14 @@ impl RibManager {
         };
     }
 
+    #[cfg(feature = "bench-internals")]
+    pub(in crate::manager) fn set_bench_selection_deferral_identity_limit(
+        &mut self,
+        identities: usize,
+    ) {
+        self.deferred_selection_keys.limits.identities = identities;
+    }
+
     #[cfg(test)]
     pub(in crate::manager) fn mark_deferred_selection_overflow_for_test(
         &mut self,
