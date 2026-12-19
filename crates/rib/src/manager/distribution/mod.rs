@@ -2641,11 +2641,22 @@ mod shared_unicast_probe_cache_tests {
         fn reuse_successful_probes(
             &self,
             source: &dyn ExactExportSnapshot,
-            _encoded_lengths: &[usize],
+            encoded_lengths: &[usize],
         ) -> Option<Vec<Result<ExactExportResult, ExactExportError>>> {
             self.rechecks.fetch_add(1, Ordering::Relaxed);
             let source = source.as_any().downcast_ref::<Self>()?;
-            (self.profile == source.profile).then(Vec::new)
+            (self.profile == source.profile).then(|| {
+                encoded_lengths
+                    .iter()
+                    .map(|&encoded_len| {
+                        Ok(ExactExportResult {
+                            encoded_len,
+                            max_len: 4_096,
+                            generation: 1,
+                        })
+                    })
+                    .collect()
+            })
         }
 
         fn as_any(&self) -> &dyn Any {
@@ -2937,22 +2948,57 @@ mod shared_unicast_probe_cache_tests {
         );
 
         // Maximum lookup reuses matching maximum-only entries (and length-bearing
-        // entries alike) and sees the 128th stored maximum-only profile.
+        // entries alike) and hits the 128th stored maximum-only profile.
         let hit_rechecks = Arc::new(AtomicUsize::new(0));
         let last_clean = RefusingSnapshot {
             profile: 10_000 + u64::try_from(MAX_CLEAN_UNICAST_PROBE_COHORTS - 1).unwrap(),
             rechecks: Arc::clone(&hit_rechecks),
         };
-        assert!(
+        assert_eq!(
             cache
                 .reuse_grouped_exact_export_maximum(7, &announce, &v0, &last_clean)
-                .is_none()
+                .expect("128th stored maximum-only profile must hit")
+                .expect("reused maximum result succeeds")
+                .encoded_len,
+            64
         );
-        // RefusingSnapshot returns Vec::new() on profile match (0 elements != 1),
-        // confirming it scanned past the 8 length entries through all 128 clean entries.
         assert_eq!(
             hit_rechecks.load(Ordering::Relaxed),
             MAX_SHARED_UNICAST_PROBE_COHORTS + MAX_CLEAN_UNICAST_PROBE_COHORTS
+        );
+        // A profile that missed the 128-entry cap does not hit.
+        assert!(
+            cache
+                .reuse_grouped_exact_export_maximum(7, &announce, &v0, &target)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn maximum_only_per_variant_cap_applies_below_group_cap() {
+        let announce: Arc<Vec<crate::route::Route>> = Vec::new().into();
+        let v0: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>> = vec![None].into();
+        let v1: Arc<Vec<Option<rustbgpd_policy::NextHopAction>>> = vec![None; 2].into();
+        let mut cache = SharedUnicastProbeCache::default();
+
+        // Fill only v0 to 128 entries (group total = 128 < 256): the 129th
+        // profile on v0 must still be refused by the per-variant limit, while
+        // v1 in the same group still accepts its own entries.
+        for profile in 0..(MAX_CLEAN_UNICAST_PROBE_COHORTS + 2) {
+            let p = u64::try_from(profile).unwrap();
+            assert_eq!(
+                store_maximum_only(&mut cache, 5, &announce, &v0, p),
+                profile < MAX_CLEAN_UNICAST_PROBE_COHORTS
+            );
+        }
+        assert_eq!(
+            cache.groups[&5].total_maximum_entries,
+            MAX_CLEAN_UNICAST_PROBE_COHORTS
+        );
+        assert!(store_maximum_only(&mut cache, 5, &announce, &v1, 0));
+        assert_eq!(
+            cache.groups[&5].total_maximum_entries,
+            MAX_CLEAN_UNICAST_PROBE_COHORTS + 1
         );
     }
 

@@ -633,3 +633,95 @@ async fn clean_transition_129th_profile_refuses_cache_and_delivers_routes() {
         "both members in the 129th profile must count probe_cache_cap"
     );
 }
+
+#[tokio::test]
+async fn authoritative_reload_mixed_nine_profiles_reuses_and_avoids_probe_cache_cap() {
+    use crate::session::tests::rib_park::counter;
+
+    // 18 members across 9 distinct real SessionExportProfiles (2 members each)
+    // going through ReplacePeerExportPoliciesAuthoritatively: each profile
+    // checks in full once and its second member reuses the folded-maximum cache
+    // with zero probe_cache_cap fallbacks.
+    let member_profiles: Vec<usize> = (0..9).chain(0..9).collect();
+    let rows_per_source = 8_u32;
+    let rows = u32::from(SOURCES) * rows_per_source;
+    let metrics = BgpMetrics::new();
+    let (primary, rx) = mpsc::channel(64);
+    let (query, queries) = mpsc::channel(8);
+    let actor =
+        tokio::spawn(rustbgpd_rib::RibManager::new(rx, queries, None, None, metrics.clone()).run());
+    seed_probe_routes(&primary, rows_per_source).await;
+
+    let mut members = Vec::with_capacity(member_profiles.len());
+    let mut captured_profiles = Vec::with_capacity(member_profiles.len());
+    for (idx, &profile_id) in member_profiles.iter().enumerate() {
+        let (peer, profile, exports) =
+            probe_member_with_profile(&primary, u8::try_from(idx).unwrap(), profile_id, rows).await;
+        captured_profiles.push(profile);
+        members.push((peer, exports));
+    }
+    assert_eq!(count_distinct_wire_profiles(&captured_profiles), 9);
+
+    let replacements = members
+        .iter()
+        .map(|(peer, _)| PeerExportPolicyReplacement {
+            original_registration: None,
+            peer: *peer,
+            export_policy: Some(work_policy(NEW)),
+        })
+        .collect();
+    let (reply, applied) = oneshot::channel();
+    take_probe_work();
+    primary
+        .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply,
+        })
+        .await
+        .unwrap();
+    assert_eq!(applied.await.unwrap().unwrap(), Vec::<PeerId>::new());
+    let [_, _, exact_batch_rows, reused_exact_lengths] = take_probe_work();
+    let cap_fallbacks = counter(
+        &metrics,
+        "bgp_rib_paced_fallback_total",
+        &[
+            ("job", "authoritative_cohort"),
+            ("cause", "probe_cache_cap"),
+        ],
+    );
+    assert_eq!(
+        exact_batch_rows,
+        9 * usize::try_from(rows).unwrap(),
+        "9 distinct profiles must run exactly 9 full probes"
+    );
+    assert_eq!(
+        reused_exact_lengths, 9,
+        "all 9 second members must reuse the cached folded maximum"
+    );
+    assert_eq!(
+        cap_fallbacks, 0.0,
+        "9 profiles must not overflow the authoritative-cohort probe cache"
+    );
+
+    let expected_prefixes: BTreeSet<Prefix> = (0..rows)
+        .map(|index| Prefix::V4(work_prefix(index)))
+        .collect();
+    for (peer, mut exports) in members {
+        let update = exports.try_recv().unwrap();
+        assert_eq!(update.announce_source_exclusion, Some(peer));
+        assert_eq!(update.unicast_withdrawals().count(), 0);
+        let actual_prefixes: BTreeSet<Prefix> = update
+            .announce
+            .iter()
+            .map(|route| {
+                assert_eq!(route.communities(), [NEW]);
+                route.prefix
+            })
+            .collect();
+        assert_eq!(actual_prefixes, expected_prefixes);
+        assert!(exports.try_recv().is_err());
+    }
+
+    drop((primary, query));
+    actor.await.unwrap();
+}

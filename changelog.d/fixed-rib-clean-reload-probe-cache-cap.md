@@ -1,9 +1,9 @@
 ### Fixed
 
-- RIB shared exact-export probe cache: raised the capacity for length-less
-  folded-maximum entries used by clean and authoritative policy transitions to
-  128 wire profiles per payload variant (256 per group), tracked independently
-  from the 8-per-variant / 16-per-group cap for entries that retain per-row
-  encoded lengths, so reloads across peering-LAN cohorts with more than eight
-  distinct export profiles reuse repeated profiles instead of re-probing every
-  member.
+- When one update group held clients with more than eight different export
+  settings, a policy reload re-checked every later client from scratch instead
+  of reusing earlier results. Clean and authoritative policy reloads now keep
+  up to 128 export-setting profiles per payload variant (256 per group), so
+  repeated settings are reused without raising per-row memory. Ordinary
+  distribution and initial replay keep their 8-per-variant / 16-per-group cap
+  independently.
