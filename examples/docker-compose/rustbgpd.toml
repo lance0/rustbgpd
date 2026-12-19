@@ -25,7 +25,7 @@ log_format = "json"
 [global.telemetry.grpc_tcp]
 enabled = true
 address = "0.0.0.0:50051"
-token_file = "/run/rustbgpd/grpc-test-only-operator.token"
+token_file = "/var/lib/rustbgpd/grpc-test-only-operator.token"
 principal = "rustbgpd://operator/test-only"
 
 [security.grpc]

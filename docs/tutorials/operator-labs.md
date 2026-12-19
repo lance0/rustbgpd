@@ -14,7 +14,10 @@ from the repository root.
 You need Linux, Bash, Python 3, `just`, and Docker with the Compose plugin and
 BuildKit. Your user must be able to run Docker. The first `up` builds the daemon
 from this checkout and pulls the pinned FRR image; build time depends on the
-machine and cache. Later runs reuse cached build layers.
+machine and cache. Later runs reuse cached build layers. The Compose and lab
+services copy the repository's public test-only token to a daemon-owned 0600
+file before starting the daemon, so the credential does not raise a file-mode
+warning.
 
 Stop the ordinary Compose demo before starting this lab: both use the same
 address ranges and loopback ports 50051 and 9179. The lab uses its own fixed

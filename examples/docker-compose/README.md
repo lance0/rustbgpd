@@ -17,8 +17,11 @@ on the host. Build time depends on the machine and available cache; wait for
 the neighbor to reach `Established` before continuing.
 
 The committed bearer token is intentionally public and test-only: it keeps the
-quick-start runnable while demonstrating tier authorization. Replace this
-entire credential arrangement in any real deployment.
+quick-start runnable while demonstrating tier authorization. The compose
+service mounts it read-only at `/run/rustbgpd-fixture/` and copies it to the
+daemon-owned `/var/lib/rustbgpd/grpc-test-only-operator.token` with mode `0600`
+before starting the daemon, so the startup check does not warn on it. Replace
+this entire credential arrangement in any real deployment.
 
 ## Try it
 
