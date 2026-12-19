@@ -12,11 +12,11 @@ ast.stmt.for 123
 ast.stmt.call 96
 ast.for.field 102
 ast.for.set 21
-ast.action.accept 1420
+ast.action.accept 1416
 ast.action.done 23
-ast.action.reject 530
+ast.action.reject 509
 ast.action.set-local-pref 208
-ast.action.set-med 378
+ast.action.set-med 342
 ast.action.set-next-hop-self 3
 ast.action.set-next-hop-address 9
 ast.action.set-next-hop-parameter 1
@@ -65,7 +65,7 @@ ast.call-arg.integer 43
 ast.call-arg.name 17
 ast.call-arg.community 13
 ast.call-arg.ip 13
-ast.value.literal 502
+ast.value.literal 486
 ast.value.community 16
 ast.value.identifier 128
 ast.value.field 212
