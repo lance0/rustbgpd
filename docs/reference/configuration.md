@@ -3528,18 +3528,24 @@ reference-counted.
     value copies of every rule advertised to it.
   - Unmodified exports share the `Loc-RIB` path-attribute allocation across all
     receiving peers. When export policy modifies attributes, modified attribute
-    sets are memoized per `(source attribute set, export modification)` within
-    each distribution, refresh, or initial-dump pass (and reused across passes
-    on resyncs through the weak export intern table), so modifying export
-    policies add attribute memory per distinct `(source attribute set,
-    modification)` produced in a pass rather than per advertised rule or peer.
+    sets are memoized only within a single pass — per `(source attribute set,
+    export modification)` — and are not shared across passes. A shared live
+    distribution pass shares one modified attribute allocation across peers
+    that produce the same modification, whereas separate passes (such as
+    separate per-peer initial dumps, refreshes, or resyncs) create separate
+    modified allocations that remain retained in each receiving peer's
+    `Adj-RIB-Out` until replaced or withdrawn.
   - In-flight announcements and withdrawals queued between the RIB and a
     receiving session also hold owned copies of each rule until the session
-    writes and drops the envelope. Incremental updates are bounded per peer by
-    the weighted outbound row-credit budget (rules with more components or
-    operator terms consume extra credit units), and whole-table operations
+    writes and drops the envelope. Incremental updates are gated per peer by
+    the weighted outbound row-credit admission threshold (rules with more
+    components or operator terms consume extra credit units): a peer still
+    under its credit admits the entire next pass, and envelopes admitted while
+    fewer peers were registered (under a higher per-peer share) remain charged
+    until drained, so queued memory can exceed the nominal per-peer share by up
+    to one oversize pass plus that retained excess. Whole-table operations
     (initial dumps, refreshes, and resyncs) are bounded to one live operation
-    per peer.
+    per peer rather than charged against row credit.
 
 ### Per-neighbor policy
 
