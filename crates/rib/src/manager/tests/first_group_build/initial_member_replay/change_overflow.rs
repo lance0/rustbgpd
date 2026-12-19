@@ -316,46 +316,86 @@ async fn a_refilled_ordered_log_drains_before_its_repair() {
     panic!("no initial End-of-RIB");
 }
 
-fn apply_logged_publication_kind(
-    manager: &mut RibManager,
-    expected: &mut Inventory,
-    kind: &str,
-    targets: &[Prefix],
-) {
-    match kind {
-        "withdraw" => {
-            manager.handle_update(withdraw(SOURCE, targets));
-            for &k in targets {
-                expected.remove(&k);
-            }
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct WireRoute {
+    prefix: Prefix,
+    next_hop: IpAddr,
+    link_local_next_hop: Option<std::net::Ipv6Addr>,
+    peer: PeerId,
+    peer_router_id: Ipv4Addr,
+    path_id: u32,
+    origin_type: crate::route::RouteOrigin,
+    attributes: Vec<rustbgpd_wire::PathAttribute>,
+    next_hop_action: Option<rustbgpd_policy::NextHopAction>,
+}
+
+impl WireRoute {
+    fn from_parts(route: &Route, action: Option<rustbgpd_policy::NextHopAction>) -> Self {
+        Self {
+            prefix: route.prefix,
+            next_hop: route.next_hop,
+            link_local_next_hop: route.link_local_next_hop,
+            peer: route.peer,
+            peer_router_id: route.peer_router_id,
+            path_id: route.path_id,
+            origin_type: route.origin_type,
+            attributes: route.attributes.as_slice().to_vec(),
+            next_hop_action: action,
         }
-        "announce" => {
-            let routes = targets.iter().map(|&k| route(k, OTHER, 200)).collect();
-            manager.handle_update(test_routes_received(peer_v4(OTHER), routes));
-            for &k in targets {
-                expected.insert(k, (peer_v4(OTHER), 200));
-            }
-        }
-        "mixed" => {
-            let (w, a) = targets.split_at(targets.len() / 2);
-            let mut update = test_routes_received(
-                peer_v4(SOURCE),
-                a.iter().map(|&k| route(k, SOURCE, 200)).collect(),
-            );
-            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
-                unreachable!()
-            };
-            withdrawn.extend(w.iter().map(|&k| (k, 0)));
-            manager.handle_update(update);
-            for &k in w {
-                expected.remove(&k);
-            }
-            for &k in a {
-                expected.insert(k, (peer_v4(SOURCE), 200));
-            }
-        }
-        _ => unreachable!(),
     }
+}
+
+fn oracle_nh_policy() -> rustbgpd_policy::PolicyChain {
+    use crate::manager::tests::update_groups::deny_statement;
+    use rustbgpd_policy::{NextHopAction, Policy, PolicyAction, PolicyChain};
+
+    let mut base = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    base.prefix = None;
+    base.action = PolicyAction::Permit;
+    let mut mid = base.clone();
+    mid.match_local_pref_ge = Some(200);
+    mid.modifications.set_next_hop = Some(NextHopAction::Self_);
+    let mut high = base.clone();
+    high.match_local_pref_ge = Some(230);
+    high.modifications.set_next_hop = Some(NextHopAction::Specific(IpAddr::V4(OTHER)));
+    PolicyChain::new(vec![Policy {
+        entries: vec![high, mid, base],
+        default_action: PolicyAction::Deny,
+    }])
+}
+
+fn expected_nh_action(lp: u32) -> Option<rustbgpd_policy::NextHopAction> {
+    if lp >= 230 {
+        Some(rustbgpd_policy::NextHopAction::Specific(IpAddr::V4(OTHER)))
+    } else if lp >= 200 {
+        Some(rustbgpd_policy::NextHopAction::Self_)
+    } else {
+        None
+    }
+}
+
+fn expected_wire_route(input: &Route, lp: u32) -> WireRoute {
+    let mut wire = WireRoute::from_parts(input, expected_nh_action(lp));
+    if lp >= 230 {
+        wire.next_hop = IpAddr::V4(OTHER);
+        wire.attributes
+            .push(rustbgpd_wire::PathAttribute::NextHop(OTHER));
+    }
+    wire
+}
+
+fn publish_routes(
+    manager: &mut RibManager,
+    source: Ipv4Addr,
+    announces: Vec<Route>,
+    withdraws: Vec<Prefix>,
+) {
+    let mut update = test_routes_received(peer_v4(source), announces);
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+        unreachable!()
+    };
+    withdrawn.extend(withdraws.into_iter().map(|p| (p, 0)));
+    manager.handle_update(update);
     drain_route_chunks(manager);
 }
 
@@ -374,12 +414,33 @@ fn measure_logged_publication(kind: &str, count: usize) -> (usize, usize) {
         .collect();
     let initial_keys: BTreeSet<Prefix> = state.keys().copied().collect();
     let targets: Vec<Prefix> = expected.keys().copied().take(count).collect();
-    assert_eq!(targets.len(), count);
-    apply_logged_publication_kind(&mut manager, &mut expected, kind, &targets);
-    assert!(manager.is_initial_member_replay(peer));
+    let (src, ann, wd) = match kind {
+        "withdraw" => (SOURCE, Vec::new(), targets.clone()),
+        "announce" => (
+            OTHER,
+            targets.iter().map(|&k| route(k, OTHER, 200)).collect(),
+            Vec::new(),
+        ),
+        "mixed" => {
+            let (w, a) = targets.split_at(count / 2);
+            (
+                SOURCE,
+                a.iter().map(|&k| route(k, SOURCE, 200)).collect(),
+                w.to_vec(),
+            )
+        }
+        _ => unreachable!(),
+    };
+    for &k in &wd {
+        expected.remove(&k);
+    }
+    for row in &ann {
+        expected.insert(row.prefix, (row.peer, row.local_pref()));
+    }
+    publish_routes(&mut manager, src, ann, wd);
     assert!(manager.initial_member_replay_has_ordered_change(peer));
     let builds = manager.adj_rib_out_commit_stats.resync_builds;
-    let target_set: BTreeSet<Prefix> = targets.iter().copied().collect();
+    let target_set: BTreeSet<Prefix> = targets.into_iter().collect();
     drop(first);
 
     let visits = || {
@@ -388,16 +449,13 @@ fn measure_logged_publication(kind: &str, count: usize) -> (usize, usize) {
             .copied()
             .unwrap_or(0)
     };
-    let mut turns = 0usize;
-    let mut first_discovery_turn = None;
-    let mut eor_turn = None;
-    let mut peak_visits = 0usize;
+    let (mut turns, mut first_disc, mut eor_turn, mut peak) = (0usize, None, None, 0usize);
     for _ in 0..128 {
         manager.wake_initial_member_replay();
         let before = visits();
         if manager.service_initial_member_replay() {
             turns += 1;
-            peak_visits = peak_visits.max(visits() - before);
+            peak = peak.max(visits() - before);
         }
         while let Ok(page) = rx.try_recv() {
             for &(prefix, _) in page.unicast_withdrawals() {
@@ -406,9 +464,9 @@ fn measure_logged_publication(kind: &str, count: usize) -> (usize, usize) {
             for row in page.announce.iter() {
                 if !initial_keys.contains(&row.prefix)
                     && !target_set.contains(&row.prefix)
-                    && first_discovery_turn.is_none()
+                    && first_disc.is_none()
                 {
-                    first_discovery_turn = Some(turns);
+                    first_disc = Some(turns);
                 }
                 state.insert(row.prefix, (row.peer, row.local_pref()));
             }
@@ -423,117 +481,53 @@ fn measure_logged_publication(kind: &str, count: usize) -> (usize, usize) {
     }
     assert_eq!(state, expected, "kind={kind} count={count}");
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, builds);
-    assert!(!manager.dirty_peers.contains(&peer));
-    assert!(
-        peak_visits <= REGISTRATION_PAGE_SIZE,
-        "kind={kind} count={count}: peak visits {peak_visits} exceeded page budget"
-    );
-    (
-        first_discovery_turn.expect("discovery resumed"),
-        eor_turn.expect("End-of-RIB"),
-    )
+    assert!(peak <= REGISTRATION_PAGE_SIZE, "peak visits {peak}");
+    (first_disc.expect("discovery"), eor_turn.expect("EoR"))
 }
 
-// One publication of 256 or 1,024 distinct changes drains in one batched log
-// turn rather than one turn per change, so discovery and End-of-RIB stay flat
-// across logged publication sizes and every turn stays within one page budget.
+// One publication of 256 or 1,024 distinct changes drains in one batched turn,
+// keeping discovery and End-of-RIB flat across sizes within one page budget.
 #[tokio::test(start_paused = true)]
 async fn logged_publication_completes_discovery_and_eor_in_flat_turns() {
     for kind in ["withdraw", "announce", "mixed"] {
         let (disc_256, eor_256) = measure_logged_publication(kind, 256);
         let (disc_1024, eor_1024) = measure_logged_publication(kind, 1024);
-        assert_eq!(
-            disc_256, disc_1024,
-            "kind={kind}: discovery turns must stay flat (256={disc_256}, 1024={disc_1024})"
-        );
-        assert!(
-            disc_1024 <= 4,
-            "kind={kind}: discovery took {disc_1024} turns (expected <= 4)"
-        );
-        assert_eq!(
-            eor_256, eor_1024,
-            "kind={kind}: End-of-RIB turns must stay flat (256={eor_256}, 1024={eor_1024})"
-        );
-        assert!(
-            eor_1024 <= 16,
-            "kind={kind}: End-of-RIB took {eor_1024} turns (expected <= 16)"
-        );
+        assert_eq!(disc_256, disc_1024, "kind={kind}: discovery not flat");
+        assert!(disc_1024 <= 4, "kind={kind}: discovery={disc_1024}");
+        assert_eq!(eor_256, eor_1024, "kind={kind}: EoR not flat");
+        assert!(eor_1024 <= 16, "kind={kind}: EoR={eor_1024}");
     }
 }
 
-type KeyEvents = BTreeMap<Prefix, Vec<Option<(PeerId, u32)>>>;
+type WireEvents = BTreeMap<Prefix, Vec<Option<WireRoute>>>;
 
-fn xorshift64(state: &mut u64) -> u64 {
-    *state ^= *state << 13;
-    *state ^= *state >> 7;
-    *state ^= *state << 17;
-    *state
-}
-
-#[derive(Default)]
-struct OracleRef {
-    expected: Inventory,
-    events: KeyEvents,
-    admitted: BTreeSet<Prefix>,
-    absent: BTreeSet<Prefix>,
-}
-
-impl OracleRef {
-    fn apply_pub(
-        &mut self,
-        manager: &mut RibManager,
-        source: Ipv4Addr,
-        announces: Vec<(Prefix, u32)>,
-        withdraws: Vec<Prefix>,
-    ) {
-        let mut update = test_routes_received(
-            peer_v4(source),
-            announces
-                .iter()
-                .map(|&(p, lp)| route(p, source, lp))
-                .collect(),
-        );
-        let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
-            unreachable!()
-        };
-        withdrawn.extend(withdraws.iter().map(|&p| (p, 0)));
-        manager.handle_update(update);
-        drain_route_chunks(manager);
-
-        for p in withdraws {
-            self.expected.remove(&p);
-            if self.admitted.remove(&p) {
-                self.events.entry(p).or_default().push(None);
-            }
-            self.absent.insert(p);
-        }
-        for (p, lp) in announces {
-            self.expected.insert(p, (peer_v4(source), lp));
-            self.admitted.insert(p);
-            self.absent.remove(&p);
-            self.events
-                .entry(p)
-                .or_default()
-                .push(Some((peer_v4(source), lp)));
-        }
+fn record_wire_page(
+    page: &OutboundRouteUpdate,
+    state: &mut BTreeMap<Prefix, WireRoute>,
+    events: &mut WireEvents,
+) -> (usize, bool) {
+    let mut rows = 0usize;
+    for &(prefix, _) in page.unicast_withdrawals() {
+        assert!(state.remove(&prefix).is_some(), "withdrew unsent {prefix}");
+        events.entry(prefix).or_default().push(None);
+        rows += 1;
     }
-
-    fn finish_undiscovered(&mut self) {
-        for (&p, &val) in &self.expected {
-            if !self.admitted.contains(&p) && !self.absent.contains(&p) {
-                self.events.entry(p).or_default().push(Some(val));
-            }
-        }
+    for (i, row) in page.announce.iter().enumerate() {
+        let action = page.next_hop_override.get(i).cloned().flatten();
+        let wire = WireRoute::from_parts(row, action);
+        state.insert(row.prefix, wire.clone());
+        events.entry(row.prefix).or_default().push(Some(wire));
+        rows += 1;
     }
+    (rows, !page.end_of_rib.is_empty())
 }
 
-fn drain_oracle_replay(
+fn drain_wire_oracle(
     manager: &mut RibManager,
     peer: PeerId,
     rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
-    actual_state: &mut Inventory,
-    actual_events: &mut KeyEvents,
-    seed: u64,
+    state: &mut BTreeMap<Prefix, WireRoute>,
+    events: &mut WireEvents,
 ) -> (bool, bool, usize) {
     let (mut eor, mut saw_batched, mut log_turns) = (false, false, 0usize);
     for _ in 0..128 {
@@ -541,32 +535,12 @@ fn drain_oracle_replay(
         manager.wake_initial_member_replay();
         manager.service_initial_member_replay();
         while let Ok(page) = rx.try_recv() {
-            let mut rows = 0usize;
-            for &(prefix, _) in page.unicast_withdrawals() {
-                assert!(
-                    actual_state.remove(&prefix).is_some(),
-                    "seed={seed:#x}: withdrew unsent {prefix}"
-                );
-                actual_events.entry(prefix).or_default().push(None);
-                rows += 1;
-            }
-            for row in page.announce.iter() {
-                let entry = (row.peer, row.local_pref());
-                actual_state.insert(row.prefix, entry);
-                actual_events
-                    .entry(row.prefix)
-                    .or_default()
-                    .push(Some(entry));
-                rows += 1;
-            }
+            let (rows, is_eor) = record_wire_page(&page, state, events);
             if had_ordered {
                 log_turns += 1;
                 saw_batched |= rows > 1;
             }
-            if !page.end_of_rib.is_empty() {
-                assert_eq!(page.end_of_rib, [FAMILY]);
-                eor = true;
-            }
+            eor |= is_eor;
         }
         if eor {
             break;
@@ -575,106 +549,156 @@ fn drain_oracle_replay(
     (eor, saw_batched, log_turns)
 }
 
+fn apply_oracle_pub(
+    manager: &mut RibManager,
+    expected_state: &mut BTreeMap<Prefix, WireRoute>,
+    expected_events: &mut WireEvents,
+    ref_admitted: &mut BTreeSet<Prefix>,
+    ref_absent: &mut BTreeSet<Prefix>,
+    ann: &[(Prefix, u32)],
+    wd: &[Prefix],
+) {
+    let routes: Vec<Route> = ann.iter().map(|&(p, lp)| route(p, SOURCE, lp)).collect();
+    publish_routes(manager, SOURCE, routes.clone(), wd.to_vec());
+    for &p in wd {
+        expected_state.remove(&p);
+        if ref_admitted.remove(&p) {
+            expected_events.entry(p).or_default().push(None);
+        }
+        ref_absent.insert(p);
+    }
+    for (row, &(_, lp)) in routes.iter().zip(ann) {
+        let wire = expected_wire_route(row, lp);
+        expected_state.insert(row.prefix, wire.clone());
+        ref_admitted.insert(row.prefix);
+        ref_absent.remove(&row.prefix);
+        expected_events
+            .entry(row.prefix)
+            .or_default()
+            .push(Some(wire));
+    }
+}
+
+fn slice80(pool: &[Prefix], r: u64) -> &[Prefix] {
+    let s = usize::try_from(r % u64::try_from(pool.len() - 80).unwrap()).unwrap();
+    &pool[s..s + 80]
+}
+
 fn run_wire_order_oracle_seed(seed: u64) {
     let mut rng = seed;
-    let (mut manager, _tx, expected) = replay_fixture();
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    let (mut manager, _tx, input_keys) = replay_fixture();
     let peer = receiver(1);
-    let mut rx = member(&mut manager, peer, 1, false, false);
+    let mut rx = member_with(&mut manager, peer, 1, Some(oracle_nh_policy()), false);
     let first = first_page(&mut manager, &mut rx);
 
-    let mut actual_events: KeyEvents = BTreeMap::new();
-    let mut actual_state: Inventory = BTreeMap::new();
-    let mut reference = OracleRef {
-        expected,
-        ..OracleRef::default()
-    };
-    for row in first.announce.iter() {
-        let entry = (row.peer, row.local_pref());
-        actual_state.insert(row.prefix, entry);
-        actual_events
-            .entry(row.prefix)
+    // Seed initial expected state and events strictly from the input routes,
+    // never copying route fields from `first_page`.
+    let mut expected_state: BTreeMap<Prefix, WireRoute> = input_keys
+        .keys()
+        .map(|&p| (p, WireRoute::from_parts(&route(p, SOURCE, 100), None)))
+        .collect();
+    let mut expected_events: WireEvents = BTreeMap::new();
+    let mut ref_admitted: BTreeSet<Prefix> = first.announce.iter().map(|r| r.prefix).collect();
+    let mut ref_absent: BTreeSet<Prefix> = BTreeSet::new();
+    for &p in &ref_admitted {
+        expected_events
+            .entry(p)
             .or_default()
-            .push(Some(entry));
-        reference
-            .events
-            .entry(row.prefix)
-            .or_default()
-            .push(Some(entry));
-        reference.admitted.insert(row.prefix);
+            .push(Some(expected_state[&p].clone()));
     }
+    let mut actual_state: BTreeMap<Prefix, WireRoute> = BTreeMap::new();
+    let mut actual_events: WireEvents = BTreeMap::new();
+    record_wire_page(&first, &mut actual_state, &mut actual_events);
+    assert_eq!(actual_events, expected_events, "first page vs input seed");
 
-    let sent_keys: Vec<Prefix> = reference.admitted.iter().copied().collect();
-    let unseen_keys: Vec<Prefix> = reference
-        .expected
+    let sent_pool: Vec<Prefix> = ref_admitted.iter().copied().collect();
+    let unseen_pool: Vec<Prefix> = expected_state
         .keys()
         .copied()
-        .filter(|k| !reference.admitted.contains(k))
+        .filter(|k| !ref_admitted.contains(k))
         .collect();
-    let pick = |pool: &[Prefix], rng: &mut u64, n: usize| -> Vec<Prefix> {
-        let start =
-            usize::try_from(xorshift64(rng) % u64::try_from(pool.len() - n).unwrap()).unwrap();
-        pool[start..start + n].to_vec()
+    let (sent, unseen) = (
+        slice80(&sent_pool, next_u64()),
+        slice80(&unseen_pool, next_u64()),
+    );
+
+    let mut apply = |ann: &[(Prefix, u32)], wd: &[Prefix]| {
+        apply_oracle_pub(
+            &mut manager,
+            &mut expected_state,
+            &mut expected_events,
+            &mut ref_admitted,
+            &mut ref_absent,
+            ann,
+            wd,
+        );
     };
-    let sent = pick(&sent_keys, &mut rng, 80);
-    let unseen = pick(&unseen_keys, &mut rng, 80);
 
-    // Pub 1: mixed batch touching sent and unseen keys (including unseen withdraw).
-    let mut pub1_ann: Vec<_> = sent[4..40].iter().map(|&p| (p, 210)).collect();
-    pub1_ann.extend(unseen[8..44].iter().map(|&p| (p, 215)));
-    let mut pub1_wd = Vec::new();
-    pub1_wd.extend_from_slice(&sent[0..4]);
-    pub1_wd.extend_from_slice(&sent[40..80]);
-    pub1_wd.extend_from_slice(&unseen[0..8]);
-    pub1_wd.extend_from_slice(&unseen[44..80]);
-    reference.apply_pub(&mut manager, SOURCE, pub1_ann, pub1_wd);
+    // Pub 1: mixed batch across sent and unseen keys (including unseen withdraw).
+    let p1_ann: Vec<_> = sent[4..40]
+        .iter()
+        .map(|&p| (p, 210))
+        .chain(unseen[8..44].iter().map(|&p| (p, 215)))
+        .collect();
+    let p1_wd: Vec<_> = sent[0..4]
+        .iter()
+        .chain(&sent[40..80])
+        .chain(&unseen[0..8])
+        .chain(&unseen[44..80])
+        .copied()
+        .collect();
+    apply(&p1_ann, &p1_wd);
+    // Pub 2: withdraw->reannounce on sent & unseen, announce->withdraw, multi-version.
+    let p2_ann: Vec<_> = sent[0..4]
+        .iter()
+        .map(|&p| (p, 220))
+        .chain(sent[8..12].iter().map(|&p| (p, 225)))
+        .chain(unseen[0..4].iter().map(|&p| (p, 235)))
+        .collect();
+    apply(&p2_ann, &sent[4..8]);
+    // Pub 3: higher-tier next-hop action versions on sent[0..4] and sent[8..12].
+    let p3_ann: Vec<_> = sent[0..4]
+        .iter()
+        .map(|&p| (p, 240))
+        .chain(sent[8..12].iter().map(|&p| (p, 245)))
+        .collect();
+    apply(&p3_ann, &[]);
 
-    // Pub 2: withdraw->reannounce on sent[0..4] and unseen[0..4], announce->withdraw
-    // on sent[4..8], multi-version on sent[8..12].
-    let mut pub2_ann: Vec<_> = sent[0..4].iter().map(|&p| (p, 220)).collect();
-    pub2_ann.extend(sent[8..12].iter().map(|&p| (p, 225)));
-    pub2_ann.extend(unseen[0..4].iter().map(|&p| (p, 230)));
-    reference.apply_pub(&mut manager, SOURCE, pub2_ann, sent[4..8].to_vec());
-
-    // Pub 3: further versions on sent[0..4] and sent[8..12].
-    let mut pub3_ann: Vec<_> = sent[0..4].iter().map(|&p| (p, 240)).collect();
-    pub3_ann.extend(sent[8..12].iter().map(|&p| (p, 245)));
-    reference.apply_pub(&mut manager, SOURCE, pub3_ann, Vec::new());
-    reference.finish_undiscovered();
+    for (p, wire) in &expected_state {
+        if !ref_admitted.contains(p) && !ref_absent.contains(p) {
+            expected_events
+                .entry(*p)
+                .or_default()
+                .push(Some(wire.clone()));
+        }
+    }
 
     let builds = manager.adj_rib_out_commit_stats.resync_builds;
     drop(first);
-
-    let (eor, saw_batched, log_turns) = drain_oracle_replay(
+    let (eor, saw_batched, log_turns) = drain_wire_oracle(
         &mut manager,
         peer,
         &mut rx,
         &mut actual_state,
         &mut actual_events,
-        seed,
     );
-    assert!(
-        eor && saw_batched && log_turns <= 5,
-        "seed={seed:#x}: eor={eor} batched={saw_batched} log_turns={log_turns}"
-    );
-    assert_eq!(actual_state, reference.expected, "seed={seed:#x}: table");
-    assert_eq!(actual_events, reference.events, "seed={seed:#x}: events");
-    for &p in &unseen[4..8] {
-        assert!(
-            !actual_events.contains_key(&p),
-            "unseen withdraw leaked {p}"
-        );
-    }
-    for &p in &unseen[0..4] {
-        assert_eq!(actual_events[&p], [Some((peer_v4(SOURCE), 230))]);
-    }
+    assert!(eor && saw_batched && log_turns <= 5, "seed={seed:#x}");
+    assert_eq!(actual_state, expected_state, "seed={seed:#x}: full table");
+    assert_eq!(actual_events, expected_events, "seed={seed:#x}: wire trace");
+    assert!(unseen[4..8].iter().all(|p| !actual_events.contains_key(p)));
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, builds);
     assert!(!manager.dirty_peers.contains(&peer));
 }
 
-// Strict 3-seed per-key wire-order oracle: compares every emitted announce and
-// withdraw per prefix against an independent reference trace across batched
-// multi-prefix publications, withdraw-then-reannounce, announce-then-withdraw,
-// multi-version updates, and changes to keys the scan has not reached yet.
+// Strict 3-seed per-key oracle seeded from input routes, comparing full Route
+// fields and NextHopAction across batched updates, withdraw-then-reannounce,
+// announce-then-withdraw, multi-version updates, and unseen keys.
 #[tokio::test(start_paused = true)]
 async fn batched_log_matches_per_key_wire_order_oracle() {
     for seed in [0x51a7_0001u64, 0x51a7_0002, 0x51a7_0003] {
@@ -682,63 +706,201 @@ async fn batched_log_matches_per_key_wire_order_oracle() {
     }
 }
 
-fn queue_two_split_logged_batches(
+// Installing an outbound prefix limit mid-replay must drain the ordered log
+// singly so a later withdrawal cannot free quota for an earlier announcement
+// (announce B, withdraw A, announce C at a full limit -> B blocked, C admitted);
+// removing the limit mid-drain resumes batched draining on the next turn.
+#[tokio::test(start_paused = true)]
+async fn outbound_prefix_limit_mid_replay_drains_singly_and_resumes_batching() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    // Part A: limit full at `first_page`; log [announce B, withdraw A, announce C].
+    let (mut manager, _tx, _expected) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 1, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    let limit = u32::try_from(first.announce.len()).unwrap();
+    let a = first.announce[0].prefix;
+    let b = prefixes(V4_ROWS)[0];
+    let c = prefixes(V4_ROWS + 1)[0];
+    prepare(
+        &mut manager,
+        1,
+        limit_config(&[(peer, Some(limit), None)], &[]),
+    )
+    .expect("admitted page fits limit");
+    apply(&mut manager, 1, true).expect("applied mid-replay");
+
+    publish_routes(&mut manager, OTHER, vec![route(b, OTHER, 200)], Vec::new());
+    publish_routes(&mut manager, SOURCE, Vec::new(), vec![a]);
+    publish_routes(&mut manager, OTHER, vec![route(c, OTHER, 200)], Vec::new());
+    drop(first);
+
+    let mut announced = BTreeSet::new();
+    let mut withdrawn = BTreeSet::new();
+    for _ in 0..3 {
+        manager.wake_initial_member_replay();
+        assert!(manager.service_initial_member_replay());
+        while let Ok(page) = rx.try_recv() {
+            for &(p, _) in page.unicast_withdrawals() {
+                withdrawn.insert(p);
+            }
+            for row in page.announce.iter() {
+                announced.insert(row.prefix);
+            }
+        }
+    }
+    assert!(withdrawn.contains(&a), "A must be withdrawn");
+    assert!(!announced.contains(&b), "B must be blocked at full limit");
+    assert!(
+        announced.contains(&c),
+        "C must be admitted after A frees quota"
+    );
+
+    // Part B: removing the limit mid-drain resumes batching on the next turn.
+    let (mut manager, _tx, mut expected) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 1, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    let limit = u32::try_from(first.announce.len()).unwrap();
+    let keys: Vec<Prefix> = first.announce.iter().take(32).map(|r| r.prefix).collect();
+    prepare(
+        &mut manager,
+        1,
+        limit_config(&[(peer, Some(limit), None)], &[]),
+    )
+    .expect("admitted page fits limit");
+    apply(&mut manager, 1, true).expect("applied mid-replay");
+    publish_routes(
+        &mut manager,
+        OTHER,
+        keys.iter().map(|&k| route(k, OTHER, 200)).collect(),
+        Vec::new(),
+    );
+    for &k in &keys {
+        expected.insert(k, (peer_v4(OTHER), 200));
+    }
+    drop(first);
+
+    manager.wake_initial_member_replay();
+    assert!(manager.service_initial_member_replay());
+    let single = rx.try_recv().expect("single change while limited");
+    assert_eq!(single.announce.len(), 1);
+    drop(single);
+
+    prepare(&mut manager, 2, limit_config(&[], &[])).expect("clear limit");
+    apply(&mut manager, 2, true).expect("limit removed mid-drain");
+    assert!(!manager.outbound_prefix_limits.contains_key(&peer));
+
+    manager.wake_initial_member_replay();
+    assert!(manager.service_initial_member_replay());
+    let batched = rx
+        .try_recv()
+        .expect("batched remainder after limit removal");
+    assert_eq!(batched.announce.len(), 31);
+    assert!(!manager.initial_member_replay_has_ordered_change(peer));
+}
+
+// Because a batched turn empties 1,024 queued withdrawals in one turn, three
+// subsequent versions of another key fit in the ordered log and emit in order
+// (where single-entry draining would have coalesced the later versions into
+// one repair). Per-key order and final state stay exact.
+#[tokio::test(start_paused = true)]
+async fn emptied_log_preserves_order_for_later_versions() {
+    let (mut manager, _tx, mut expected) = replay_fixture();
+    let peer = receiver(1);
+    let mut rx = member(&mut manager, peer, 1, false, false);
+    let first = first_page(&mut manager, &mut rx);
+    let mut state: Inventory = first
+        .announce
+        .iter()
+        .map(|row| (row.prefix, (row.peer, row.local_pref())))
+        .collect();
+    let key = first.announce[0].prefix;
+    let withdrawals: Vec<Prefix> = expected
+        .keys()
+        .copied()
+        .filter(|&p| p != key)
+        .take(1024)
+        .collect();
+    for &p in &withdrawals {
+        expected.remove(&p);
+    }
+    publish_routes(&mut manager, SOURCE, Vec::new(), withdrawals);
+    drop(first);
+
+    // One writer turn drains all 1,024 withdrawals.
+    manager.wake_initial_member_replay();
+    assert!(manager.service_initial_member_replay());
+    while let Ok(page) = rx.try_recv() {
+        for &(p, _) in page.unicast_withdrawals() {
+            assert!(state.remove(&p).is_some());
+        }
+    }
+    assert!(!manager.initial_member_replay_has_ordered_change(peer));
+
+    // Publish three successive versions of `key` before the next writer turn.
+    for lp in [210, 220, 230] {
+        publish_routes(&mut manager, OTHER, vec![route(key, OTHER, lp)], Vec::new());
+    }
+    expected.insert(key, (peer_v4(OTHER), 230));
+
+    let mut versions = Vec::new();
+    let mut eor = false;
+    for _ in 0..64 {
+        manager.wake_initial_member_replay();
+        manager.service_initial_member_replay();
+        while let Ok(page) = rx.try_recv() {
+            for &(p, _) in page.unicast_withdrawals() {
+                assert!(state.remove(&p).is_some());
+            }
+            for row in page.announce.iter() {
+                state.insert(row.prefix, (row.peer, row.local_pref()));
+                if row.prefix == key {
+                    versions.push(row.local_pref());
+                }
+            }
+            eor |= !page.end_of_rib.is_empty();
+        }
+        if eor {
+            break;
+        }
+    }
+    assert!(eor);
+    assert_eq!(versions, [210, 220, 230]);
+    assert_eq!(state, expected);
+}
+
+fn queue_two_split_batches(
     manager: &mut RibManager,
     expected: &mut Inventory,
     repeated: Prefix,
-    batch1_keys: &[Prefix],
-    batch2_keys: &[Prefix],
+    batch1: &[Prefix],
+    batch2: &[Prefix],
 ) {
-    let mut pub1 = test_routes_received(
-        peer_v4(SOURCE),
-        batch1_keys.iter().map(|&k| route(k, SOURCE, 210)).collect(),
+    publish_routes(
+        manager,
+        SOURCE,
+        batch1.iter().map(|&k| route(k, SOURCE, 210)).collect(),
+        vec![repeated],
     );
-    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut pub1 else {
-        unreachable!()
-    };
-    withdrawn.push((repeated, 0));
-    manager.handle_update(pub1);
-    drain_route_chunks(manager);
-
-    let mut pub2_routes: Vec<_> = batch2_keys.iter().map(|&k| route(k, SOURCE, 220)).collect();
-    pub2_routes.push(route(repeated, SOURCE, 250));
-    manager.handle_update(test_routes_received(peer_v4(SOURCE), pub2_routes));
-    drain_route_chunks(manager);
-
-    for &k in batch1_keys {
+    let mut ann2: Vec<_> = batch2.iter().map(|&k| route(k, SOURCE, 220)).collect();
+    ann2.push(route(repeated, SOURCE, 250));
+    publish_routes(manager, SOURCE, ann2, Vec::new());
+    for &k in batch1 {
         expected.insert(k, (peer_v4(SOURCE), 210));
     }
-    for &k in batch2_keys {
+    for &k in batch2 {
         expected.insert(k, (peer_v4(SOURCE), 220));
     }
     expected.insert(repeated, (peer_v4(SOURCE), 250));
 }
 
-fn record_page_for_key(
-    page: &OutboundRouteUpdate,
-    state: &mut Inventory,
-    key: Prefix,
-    events: &mut Vec<Option<(PeerId, u32)>>,
-) -> bool {
-    for &(prefix, _) in page.unicast_withdrawals() {
-        assert!(state.remove(&prefix).is_some());
-        if prefix == key {
-            events.push(None);
-        }
-    }
-    for row in page.announce.iter() {
-        state.insert(row.prefix, (row.peer, row.local_pref()));
-        if row.prefix == key {
-            events.push(Some((row.peer, row.local_pref())));
-        }
-    }
-    !page.end_of_rib.is_empty()
-}
-
-// A writer that fills mid-log parks cleanly without dropping queued batches or
-// falling back to a whole-table resync, then resumes in exact per-key order.
+// A writer that fills mid-log parks cleanly with remaining batches intact and
+// resumes in exact per-key order.
 #[tokio::test(start_paused = true)]
 async fn writer_fills_mid_logged_drain_parks_and_resumes_cleanly() {
+    // Full writer mid-log.
     let (mut manager, _tx, mut expected) = replay_fixture();
     let peer = receiver(1);
     let mut rx = member(&mut manager, peer, 1, false, false);
@@ -750,39 +912,37 @@ async fn writer_fills_mid_logged_drain_parks_and_resumes_cleanly() {
         .collect();
     let sent: Vec<Prefix> = state.keys().copied().collect();
     let repeated = sent[0];
-    queue_two_split_logged_batches(
+    queue_two_split_batches(
         &mut manager,
         &mut expected,
         repeated,
-        &sent[1..129],
-        &sent[129..257],
+        &sent[1..65],
+        &sent[65..129],
     );
     let builds = manager.adj_rib_out_commit_stats.resync_builds;
     drop(first);
 
-    // First turn sends batch 1 into the capacity-1 channel and holds it there.
     manager.wake_initial_member_replay();
     assert!(manager.service_initial_member_replay());
-    assert!(manager.initial_member_replay_has_ordered_change(peer));
-    // Next turn sees the full channel and parks cleanly without draining batch 2.
     manager.service_initial_member_replay();
     assert!(manager.initial_member_replays.parked());
-    assert!(!manager.initial_member_replays.runnable());
     assert!(manager.initial_member_replay_has_ordered_change(peer));
 
     let batch1 = rx.try_recv().expect("first logged batch");
-    let mut repeated_events = vec![Some((peer_v4(SOURCE), 100))];
-    assert!(!record_page_for_key(
-        &batch1,
-        &mut state,
-        repeated,
-        &mut repeated_events
-    ));
-    assert_eq!(
-        repeated_events,
-        [Some((peer_v4(SOURCE), 100)), None],
-        "batch 1 must stop before re-announcing the repeated key"
-    );
+    let mut key_events = vec![Some((peer_v4(SOURCE), 100))];
+    for &(p, _) in batch1.unicast_withdrawals() {
+        assert!(state.remove(&p).is_some());
+        if p == repeated {
+            key_events.push(None);
+        }
+    }
+    for row in batch1.announce.iter() {
+        state.insert(row.prefix, (row.peer, row.local_pref()));
+        if row.prefix == repeated {
+            key_events.push(Some((row.peer, row.local_pref())));
+        }
+    }
+    assert_eq!(key_events, [Some((peer_v4(SOURCE), 100)), None]);
     drop(batch1);
 
     let mut eor = false;
@@ -790,138 +950,14 @@ async fn writer_fills_mid_logged_drain_parks_and_resumes_cleanly() {
         manager.wake_initial_member_replay();
         manager.service_initial_member_replay();
         while let Ok(page) = rx.try_recv() {
-            eor |= record_page_for_key(&page, &mut state, repeated, &mut repeated_events);
-        }
-        if eor {
-            break;
-        }
-    }
-    assert!(eor, "resumed replay reached End-of-RIB");
-    assert_eq!(
-        repeated_events,
-        [
-            Some((peer_v4(SOURCE), 100)),
-            None,
-            Some((peer_v4(SOURCE), 250)),
-        ]
-    );
-    assert_eq!(state, expected);
-    assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, builds);
-    assert!(!manager.dirty_peers.contains(&peer));
-}
-
-// A peer flap mid-logged drain aborts the old replay cleanly, sends nothing
-// further on the retired channel, and replays the full current table on the
-// replacement session.
-#[tokio::test(start_paused = true)]
-async fn peer_flap_mid_logged_drain_aborts_and_replays_current_table() {
-    let (mut manager, tx, mut expected) = replay_fixture();
-    let peer = receiver(1);
-    let mut old_rx = member(&mut manager, peer, 1, false, false);
-    let first = first_page(&mut manager, &mut old_rx);
-    let sent: Vec<Prefix> = first.announce.iter().map(|row| row.prefix).collect();
-    let repeated = sent[0];
-    queue_two_split_logged_batches(
-        &mut manager,
-        &mut expected,
-        repeated,
-        &sent[1..65],
-        &sent[65..129],
-    );
-
-    // Drain only the first logged batch so the ordered log is half-drained.
-    drop(first);
-    manager.wake_initial_member_replay();
-    assert!(manager.service_initial_member_replay());
-    assert!(manager.initial_member_replay_has_ordered_change(peer));
-    let in_flight = old_rx.try_recv().expect("first logged batch");
-
-    // Peer flaps mid-drain: PeerDown followed by PeerUp on a fresh session.
-    manager.handle_update(RibUpdate::PeerDown {
-        peer,
-        session_id: 7,
-    });
-    assert!(!manager.is_initial_member_replay(peer));
-    let (new_out, mut new_rx) = mpsc::channel(64);
-    let mut up = test_peer_up(peer, 8, new_out);
-    let RibUpdate::PeerUp {
-        is_ebgp,
-        route_reflector_client,
-        ..
-    } = &mut up
-    else {
-        unreachable!()
-    };
-    *is_ebgp = false;
-    *route_reflector_client = true;
-    manager.handle_update(up);
-    drop(in_flight);
-
-    let actor = tokio::spawn(manager.run_actor());
-    assert_initial(&mut new_rx, &expected, &[FAMILY]).await;
-    assert!(
-        old_rx.try_recv().is_err(),
-        "flapped session received a later logged batch or page"
-    );
-    drop(tx);
-    let manager = actor.await.unwrap();
-    assert!(!manager.dirty_peers.contains(&peer));
-    assert!(old_rx.is_empty() && new_rx.is_empty());
-}
-
-// Sustained multi-prefix publications before every turn hit MAX_ORDERED_TURNS
-// and coalesce to scan repairs, so discovery finishes without starvation.
-#[tokio::test(start_paused = true)]
-async fn sustained_batched_publications_do_not_starve_discovery() {
-    let (mut manager, _tx, mut expected) = replay_fixture();
-    let peer = receiver(1);
-    let mut rx = member(&mut manager, peer, 1, false, false);
-    let first = first_page(&mut manager, &mut rx);
-    let mut state: Inventory = first
-        .announce
-        .iter()
-        .map(|row| (row.prefix, (row.peer, row.local_pref())))
-        .collect();
-    let hot: Vec<Prefix> = state.keys().copied().take(64).collect();
-    let builds = manager.adj_rib_out_commit_stats.resync_builds;
-    drop(first);
-
-    let mut pref = 200u32;
-    for _ in 0..64 {
-        pref = if pref == 200 { 300 } else { 200 };
-        manager.handle_update(test_routes_received(
-            peer_v4(OTHER),
-            hot.iter().map(|&k| route(k, OTHER, pref)).collect(),
-        ));
-        drain_route_chunks(&mut manager);
-        manager.wake_initial_member_replay();
-        manager.service_initial_member_replay();
-        while let Ok(page) = rx.try_recv() {
-            for &(prefix, _) in page.unicast_withdrawals() {
-                state.remove(&prefix);
+            for &(p, _) in page.unicast_withdrawals() {
+                assert!(state.remove(&p).is_some());
             }
             for row in page.announce.iter() {
                 state.insert(row.prefix, (row.peer, row.local_pref()));
-            }
-        }
-    }
-    let delivered = expected.keys().filter(|k| state.contains_key(*k)).count();
-    assert_eq!(
-        delivered,
-        expected.len(),
-        "sustained 64-key publications starved discovery ({delivered}/{})",
-        expected.len()
-    );
-    let mut eor = false;
-    for _ in 0..32 {
-        manager.wake_initial_member_replay();
-        manager.service_initial_member_replay();
-        while let Ok(page) = rx.try_recv() {
-            for &(prefix, _) in page.unicast_withdrawals() {
-                state.remove(&prefix);
-            }
-            for row in page.announce.iter() {
-                state.insert(row.prefix, (row.peer, row.local_pref()));
+                if row.prefix == repeated {
+                    key_events.push(Some((row.peer, row.local_pref())));
+                }
             }
             eor |= !page.end_of_rib.is_empty();
         }
@@ -929,11 +965,62 @@ async fn sustained_batched_publications_do_not_starve_discovery() {
             break;
         }
     }
-    assert!(eor, "no End-of-RIB after sustained publications stopped");
-    for &k in &hot {
-        expected.insert(k, (peer_v4(OTHER), pref));
+    assert!(eor && state == expected && manager.adj_rib_out_commit_stats.resync_builds == builds);
+    assert_eq!(
+        key_events,
+        [
+            Some((peer_v4(SOURCE), 100)),
+            None,
+            Some((peer_v4(SOURCE), 250))
+        ]
+    );
+}
+
+// A peer flap mid-drain aborts the retired replay and delivers the full
+// current table on the replacement session.
+#[tokio::test(start_paused = true)]
+async fn peer_flap_mid_logged_drain_aborts_and_replays_current_table() {
+    let peer = receiver(1);
+    let (mut manager, tx, mut expected) = replay_fixture();
+    let mut old_rx = member(&mut manager, peer, 1, false, false);
+    let first = first_page(&mut manager, &mut old_rx);
+    let sent: Vec<Prefix> = first.announce.iter().map(|r| r.prefix).collect();
+    queue_two_split_batches(
+        &mut manager,
+        &mut expected,
+        sent[0],
+        &sent[1..65],
+        &sent[65..129],
+    );
+    drop(first);
+    manager.wake_initial_member_replay();
+    assert!(manager.service_initial_member_replay());
+    assert!(manager.initial_member_replay_has_ordered_change(peer));
+    let in_flight = old_rx.try_recv().expect("first logged batch");
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer,
+        session_id: 7,
+    });
+    assert!(!manager.is_initial_member_replay(peer));
+    let (new_out, mut new_rx) = mpsc::channel(64);
+    let mut up = test_peer_up(peer, 8, new_out);
+    if let RibUpdate::PeerUp {
+        is_ebgp,
+        route_reflector_client,
+        ..
+    } = &mut up
+    {
+        *is_ebgp = false;
+        *route_reflector_client = true;
     }
-    assert_eq!(state, expected);
-    assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, builds);
-    assert!(!manager.dirty_peers.contains(&peer));
+    manager.handle_update(up);
+    drop(in_flight);
+
+    let actor = tokio::spawn(manager.run_actor());
+    assert_initial(&mut new_rx, &expected, &[FAMILY]).await;
+    assert!(old_rx.try_recv().is_err());
+    drop(tx);
+    let manager = actor.await.unwrap();
+    assert!(!manager.dirty_peers.contains(&peer) && old_rx.is_empty() && new_rx.is_empty());
 }

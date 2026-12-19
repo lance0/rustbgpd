@@ -194,13 +194,13 @@ impl ReplayChanges {
         true
     }
 
-    /// Drain up to one page of distinct-prefix entries in publication order.
+    /// Drain up to `limit` distinct-prefix entries in publication order.
     /// Stops before a repeated prefix so multiple versions of one key (for
     /// example withdraw then re-announce) travel in separate envelopes.
-    fn take_distinct_page(&mut self) -> Vec<Change> {
+    fn take_distinct_page(&mut self, limit: usize) -> Vec<Change> {
         let mut seen = FastSet::default();
         let mut page = Vec::new();
-        while page.len() < REGISTRATION_PAGE_SIZE {
+        while page.len() < limit {
             let Some(prefix) = self.pending.front().map(Change::prefix) else {
                 break;
             };
@@ -304,13 +304,21 @@ impl RibManager {
         peer: PeerId,
         mut operation: OutboundOperation,
     ) {
+        // A peer with an outbound prefix limit installed mid-replay drains one
+        // entry per turn so withdrawals do not free quota ahead of earlier
+        // announcements in the same batch.
+        let limit = if self.outbound_prefix_limits.contains_key(&peer) {
+            1
+        } else {
+            REGISTRATION_PAGE_SIZE
+        };
         let page = self
             .initial_member_replays
             .members
             .get_mut(&peer)
             .expect("active replay")
             .changes
-            .take_distinct_page();
+            .take_distinct_page(limit);
         #[cfg(test)]
         super::super::slice_timing::record_work("initial_member_replay_visits", page.len());
         let mut exact_export_snapshot = None;
