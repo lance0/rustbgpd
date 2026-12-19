@@ -374,9 +374,9 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     keys. While the log is more than half full, every build turn repairs
     instead of walking (`take_registration_page` in
     [`loc_rib.rs`](../../crates/rib/src/loc_rib.rs)). A build turn follows
-    at most one route chunk of 1,024 keys, so route messages of any size
-    that replace best paths of prefixes the table already holds no longer
-    fill the log; the walk slows instead. One unit that changes more than
+    at most one route chunk of 1,024 keys, so sustained input that replaces,
+    withdraws, or flaps existing prefixes slows the walk without filling the
+    log or stopping the build. One unit that changes more than
     4,096 best routes at once (a peer going down, a graceful-restart or
     refresh sweep, End-of-RIB, an RPKI table update) still overflows it:
     the partial table is retired, 1,024 slots a turn, and the build starts
@@ -416,21 +416,29 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     `imports_during_unpublished_build_reach_both_joiners_before_eor` in
     [`tests/first_group_build.rs`](../../crates/rib/src/manager/tests/first_group_build.rs)
     shows updates installing during a build;
-    `multi_chunk_messages_never_restart_the_cold_build` and
-    `joiner_registers_during_a_multi_chunk_stream_of_any_length` in
-    [`tests/first_group_build/sustained_feed.rs`](../../crates/rib/src/manager/tests/first_group_build/sustained_feed.rs)
-    count turns and restarts under streams of 2,048-, 4,096- and
-    16,378-route messages on 16,384 routes.
+    `multi_chunk_messages_never_restart_the_cold_build`,
+    `joiner_registers_during_a_multi_chunk_stream_of_any_length`,
+    `actor_finishes_first_group_build_during_withdraw_reannounce_stream`, and
+    `actor_finishes_first_group_build_after_sustained_new_prefix_growth_stops`
+    in [`tests/first_group_build/sustained_feed.rs`](../../crates/rib/src/manager/tests/first_group_build/sustained_feed.rs)
+    count turns, work, and restarts under sustained multi-chunk streams on
+    16,384 routes.
   - Measured: at 1M routes, during the first policy-free plain-unicast
     group build, unrelated UPDATE latency fell from 2,209 ms to 0.60 ms.
     That measurement covers construction for a session without export policy
     ([receipt](../perf/first-group-build-registration-2026-11.md): one
     iBGP route-reflector client, IPv4 unicast, in-process harness, one
     concurrent UPDATE).
-  - Not measured in time: a build under a sustained stream. A stream that
-    keeps announcing new prefixes or withdrawing faster than the build
-    turns cover still postpones the join until it ends; the build no
-    longer discards its work while it waits.
+  - Not measured in time: a build under a sustained stream. A feed that
+    keeps adding new prefixes grows the Loc-RIB shards and can rewind the
+    active shard's cursor on resize, postponing the first client's table
+    (and that of clients waiting for the same group) until the growth stops.
+    Every further doubling needs twice as many new prefixes. A maximum-prefix
+    limit bounds it only when every contributing peer has one whose action
+    stops accepting routes: limits are off by default, and `warning` keeps
+    accepting. A lone founder with nothing else waiting
+    leaves route input and timers flowing; once growth stops, the build
+    finishes with exact routes and one End-of-RIB per family.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
   a walk of the whole Loc-RIB that stages every family the group owns.
   That includes grouped sessions with a configured role,
