@@ -1,6 +1,10 @@
 ### Fixed
 
-- Sparse route-slab walks for Adj-RIB-In and update-group unicast tables now
-  checkpoint vacant slots as well as live routes. A peer or group that withdrew
-  most of a large table no longer scans the remaining vacancy run between
-  readiness checkpoints.
+- Sparse route-slab walks now checkpoint every allocated slot instead of only
+  live routes during: private and grouped route refresh, private dirty resync,
+  grouped advertised-view and prefix-limit inventory, regroup baselines, policy
+  transition inventories, dataset reevaluation, first route-server indexing,
+  grouped join replay, RS-control tag inventory and warm MRT snapshot
+  count/clone. Checkpoints now count vacant slots as well as live rows after
+  withdrawals; dense tables keep the same logical route work. Operator query
+  walks are unchanged.

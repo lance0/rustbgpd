@@ -41,11 +41,9 @@ pub(super) struct HoldHosts {
 impl HoldHosts {
     fn collect(manager: &RibManager, group: &GroupRibOut) -> Self {
         let mut hosts = Self::default();
-        for row in group.table.iter_slots() {
+        for row in group.table.iter_with_checkpoint(|| {
             manager.replacement_checkpoint_at("grouped_advertised_input", false);
-            let Some(row) = row else {
-                continue;
-            };
+        }) {
             if !is_unicast_host(&row.prefix) {
                 continue;
             }
@@ -235,7 +233,6 @@ impl RibManager {
     /// regroup one-shot diff compares wire state to wire state.
     #[expect(
         clippy::too_many_arguments,
-        clippy::too_many_lines,
         reason = "resync assembly keeps pending withdrawals and test work counts at the actual accesses"
     )]
     pub(in crate::manager) fn assemble_group_resync(
@@ -256,11 +253,7 @@ impl RibManager {
         use crate::manager::distribution::rs_control::rs_control_route_rewrite;
         checkpoint(true);
         let mut suppressed_withdraws: HashSet<(Prefix, u32)> = HashSet::new();
-        for staged in group.table.iter_slots() {
-            checkpoint(false);
-            let Some(staged) = staged else {
-                continue;
-            };
+        for staged in group.table.iter_with_checkpoint(|| checkpoint(false)) {
             #[cfg(test)]
             crate::manager::tests::grouped_move_work::count("resync table rows", 1);
             let key = (staged.prefix, staged.path_id);
@@ -554,11 +547,10 @@ impl RibManager {
         held: [bool; 2],
         rows: &mut Vec<(Option<String>, PolicyAction, u64)>,
     ) {
-        for route in group.table.iter_slots() {
-            self.replacement_checkpoint(false);
-            let Some(route) = route else {
-                continue;
-            };
+        for route in group
+            .table
+            .iter_with_checkpoint(|| self.replacement_checkpoint(false))
+        {
             if family.is_some_and(|f| f != crate::manager::helpers::prefix_family(&route.prefix)) {
                 continue;
             }
@@ -913,37 +905,32 @@ impl RibManager {
         // RFC 7947: the member's own wire slot, past control-community
         // suppression (and onto a per-client-best fallback).
         let rs_control = self.rs_control_context(peer);
-        Some(
-            group
-                .table
-                .iter()
-                .take(if prefix.is_none() { usize::MAX } else { 0 })
-                .chain(
-                    prefix
-                        .into_iter()
-                        .flat_map(|prefix| group.table.iter_prefix(&prefix)),
-                )
-                .inspect(move |_| self.replacement_checkpoint_at("grouped_advertised_input", false))
-                .filter_map(move |staged| {
-                    // The substitution sits at the same (prefix, path_id 0)
-                    // slot, so the member-local overlays key identically for
-                    // the staged entry and its lane replacement.
-                    let route = group
-                        .adv_entry_post_backstop_for(
-                            peer,
-                            &staged.prefix,
-                            staged.path_id,
-                            rs_control,
-                        )?
-                        .route;
-                    (initial.is_none_or(|admitted| {
-                        admitted.contains(&ExactExportKey::Unicast(route.prefix, route.path_id))
-                    }) && !rejected.is_some_and(|keys| {
-                        keys.contains(&ExactExportKey::Unicast(route.prefix, route.path_id))
-                    }) && limits.is_none_or(|limits| limits.admits_grouped(&route.prefix)))
-                    .then_some(route)
-                }),
-        )
+        let full = group
+            .table
+            .iter_slots()
+            .take(if prefix.is_none() { usize::MAX } else { 0 })
+            .filter_map(move |staged| {
+                self.replacement_checkpoint_at("grouped_advertised_input", false);
+                staged
+            });
+        let by_prefix = prefix
+            .into_iter()
+            .flat_map(|prefix| group.table.iter_prefix(&prefix))
+            .inspect(move |_| self.replacement_checkpoint_at("grouped_advertised_input", false));
+        Some(full.chain(by_prefix).filter_map(move |staged| {
+            // The substitution sits at the same (prefix, path_id 0)
+            // slot, so the member-local overlays key identically for
+            // the staged entry and its lane replacement.
+            let route = group
+                .adv_entry_post_backstop_for(peer, &staged.prefix, staged.path_id, rs_control)?
+                .route;
+            (initial.is_none_or(|admitted| {
+                admitted.contains(&ExactExportKey::Unicast(route.prefix, route.path_id))
+            }) && !rejected.is_some_and(|keys| {
+                keys.contains(&ExactExportKey::Unicast(route.prefix, route.path_id))
+            }) && limits.is_none_or(|limits| limits.admits_grouped(&route.prefix)))
+            .then_some(route)
+        }))
     }
 
     /// Borrowed VPN advertised view for group-owned members, with current RTC

@@ -429,14 +429,16 @@ impl RibManager {
                                 crate::fast_hash::FastState::default(),
                             );
                             self.replacement_checkpoint(false);
-                            for route in rib_out.iter() {
+                            for route in rib_out.iter_with_checkpoint(|| {
                                 self.replacement_checkpoint_at("fallback_baseline", false);
+                            }) {
                                 unicast.insert((route.prefix, route.path_id), route.clone());
                             }
                             let next_hop_overrides = rib_out
-                                .iter()
-                                .filter_map(|route| {
+                                .iter_with_checkpoint(|| {
                                     self.replacement_checkpoint_at("fallback_baseline", false);
+                                })
+                                .filter_map(|route| {
                                     rib_out.next_hop_override(&route.prefix, route.path_id).map(
                                         |action| ((route.prefix, route.path_id), action.clone()),
                                     )

@@ -415,6 +415,184 @@ fn peer_up_initial_table_work_is_linear() {
     );
 }
 
+const SPARSE_LIVE: usize = 4;
+const SPARSE_VACATED: usize = 240;
+const SPARSE_TOTAL: usize = SPARSE_LIVE + SPARSE_VACATED;
+
+fn sparse_slab_manager() -> (RibManager, Vec<mpsc::Receiver<OutboundRouteUpdate>>) {
+    let old = super::update_groups::community_chain(0xFC00_0001);
+    let new = super::update_groups::community_chain(0xFC00_0002);
+    let (_tx, mut manager) = manager();
+    let ungrouped_chain = ResidualArm::Ungrouped.chain(0xFC00_0001);
+    let mut receivers = vec![
+        join(&mut manager, 0, false, Some(old)).0,
+        join(&mut manager, 1, false, Some(new)).0,
+        join(&mut manager, 2, false, Some(ungrouped_chain)).0,
+    ];
+    assert!(manager.grouped_member_of(member(0)).is_some());
+    assert!(manager.grouped_member_of(member(1)).is_some());
+    assert_ne!(
+        manager.grouped_member_of(member(0)),
+        manager.grouped_member_of(member(1))
+    );
+    assert!(manager.grouped_member_of(member(2)).is_none());
+
+    manager.handle_update(routes_from(external(), 0, 1, SPARSE_TOTAL));
+    drain_route_chunks(&mut manager);
+    let _ = drain(&mut receivers);
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: external(),
+        session_id: 0,
+        announced: Vec::new(),
+        withdrawn: (SPARSE_LIVE..SPARSE_TOTAL)
+            .map(|index| (Prefix::V4(prefix(1, index)), 0))
+            .collect(),
+        flowspec_announced: Vec::new(),
+        flowspec_withdrawn: Vec::new(),
+        evpn_announced: Vec::new(),
+        evpn_withdrawn: Vec::new(),
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    let _ = drain(&mut receivers);
+    assert_eq!(manager.loc_rib.len(), SPARSE_LIVE);
+    (manager, receivers)
+}
+
+/// Five readiness walks over a sparse table (4 live rows, 240 vacant slots)
+/// each visit every slot between checkpoints: private refresh, private dirty
+/// resync, regroup baseline, policy transition inventory and warm snapshot.
+#[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table drives five independently measurable sparse-slab walks and their slot comparisons"
+)]
+fn sparse_slab_walks_checkpoint_vacant_slots() {
+    let total_checkpoints = || -> usize { checkpoints().values().sum() };
+    let measure = |manager: &mut RibManager, run: &mut dyn FnMut(&mut RibManager)| {
+        let before_slots = crate::test_support::VISITED_SLAB_SLOTS.get();
+        let before_checks = crate::test_support::WARM_SNAPSHOT_CHECKS.get();
+        let before_checkpoints = total_checkpoints();
+        run(manager);
+        let slots = crate::test_support::VISITED_SLAB_SLOTS.get() - before_slots;
+        let checks = crate::test_support::WARM_SNAPSHOT_CHECKS.get() - before_checks;
+        (total_checkpoints() - before_checkpoints, checks, slots)
+    };
+
+    let mut results = Vec::new();
+    for case in [
+        "refresh",
+        "resync",
+        "regroup_baseline",
+        "warm_snapshot",
+        "policy_transition",
+    ] {
+        let (mut manager, _receivers) = sparse_slab_manager();
+        let (checkpoints, warm_checks, slots) = match case {
+            "refresh" => {
+                manager.dirty_peers.insert(member(2));
+                measure(&mut manager, &mut |manager| {
+                    manager.send_route_refresh_response(member(2), Afi::Ipv4, Safi::Unicast);
+                })
+            }
+            "resync" => {
+                assert_eq!(manager.adj_ribs_out[&member(2)].len(), SPARSE_LIVE);
+                manager.set_selection_partial_caught_up(member(2), false);
+                manager.force_outbound_peers.insert(member(2));
+                measure(&mut manager, &mut |manager| {
+                    manager.distribute_scoped_resync([member(2)], HashMap::new(), false);
+                })
+            }
+            "regroup_baseline" => {
+                let group_id = manager.grouped_member_of(member(0)).unwrap();
+                let group = manager.group_ribs.get(&group_id).unwrap();
+                let rejected = HashSet::new();
+                let mut baseline_checks = 0usize;
+                let before_slots = crate::test_support::VISITED_SLAB_SLOTS.get();
+                let _ = group.member_view_snapshot_with_checkpoint(
+                    member(0),
+                    None,
+                    &rejected,
+                    &mut |_| baseline_checks += 1,
+                );
+                let slots = crate::test_support::VISITED_SLAB_SLOTS.get() - before_slots;
+                (baseline_checks, 0, slots)
+            }
+            "warm_snapshot" => {
+                let (reply, mut response) = oneshot::channel();
+                let budget = crate::update::WarmMrtSnapshotBudget {
+                    deadline: std::time::Instant::now() + Duration::from_secs(30),
+                    cancelled: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    max_materialized_bytes: 64 * 1024 * 1024,
+                };
+                let view = crate::update::WarmMrtSnapshotView {
+                    peer: member(0),
+                    session_id: 1,
+                    peer_asn: 65_100,
+                    peer_router_id: Ipv4Addr::UNSPECIFIED,
+                    afi: Afi::Ipv4,
+                    safi: Safi::Unicast,
+                    add_path_receive: false,
+                };
+                let before_slots = crate::test_support::VISITED_SLAB_SLOTS.get();
+                let before_checks = crate::test_support::WARM_SNAPSHOT_CHECKS.get();
+                let before_checkpoints = total_checkpoints();
+                manager.handle_query_warm_mrt_snapshot(&[view], &budget, reply);
+                let measured = (
+                    total_checkpoints() - before_checkpoints,
+                    crate::test_support::WARM_SNAPSHOT_CHECKS.get() - before_checks,
+                    crate::test_support::VISITED_SLAB_SLOTS.get() - before_slots,
+                );
+                assert!(
+                    response.try_recv().unwrap().is_ok(),
+                    "warm snapshot must succeed over a sparse table"
+                );
+                measured
+            }
+            "policy_transition" => {
+                let source_gid = manager.grouped_member_of(member(1)).unwrap();
+                let destination_gid = manager.grouped_member_of(member(0)).unwrap();
+                let source = &manager.group_ribs[&source_gid];
+                let destination = &manager.group_ribs[&destination_gid];
+                let mut transition_checks = 0usize;
+                let before_slots = crate::test_support::VISITED_SLAB_SLOTS.get();
+                let inventory = RibManager::batched_transition_inventory(
+                    source,
+                    destination,
+                    &[],
+                    false,
+                    |_| {},
+                    &mut |_| transition_checks += 1,
+                );
+                assert!(inventory.is_ok(), "batched transition inventory builds");
+                let slots = crate::test_support::VISITED_SLAB_SLOTS.get() - before_slots;
+                (transition_checks, 0, slots)
+            }
+            _ => unreachable!(),
+        };
+        assert!(
+            slots >= SPARSE_VACATED,
+            "{case}: walk visited only {slots} slots with {SPARSE_VACATED} vacant"
+        );
+        let counted = if case == "warm_snapshot" {
+            assert!(
+                warm_checks >= slots,
+                "{case}: warm checks {warm_checks} below visited slots {slots}"
+            );
+            warm_checks
+        } else {
+            checkpoints
+        };
+        assert!(
+            counted >= slots,
+            "{case}: {counted} checkpoints below {slots} visited slots: {:?}",
+            crate::manager::slice_timing::checkpoints()
+        );
+        results.push((case, counted, slots));
+    }
+    assert_eq!(results.len(), 5);
+}
+
 /// A new member's initial replay walks the group table slot by slot: 240
 /// vacant slots left by withdrawals add at least one `initial_group_replay`
 /// checkpoint each.

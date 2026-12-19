@@ -1676,6 +1676,18 @@ impl AdjRibOut {
         self.routes.iter_slots()
     }
 
+    /// Live advertised routes while running `checkpoint` on every allocated
+    /// slot, vacancies included.
+    pub(crate) fn iter_with_checkpoint<'a>(
+        &'a self,
+        mut checkpoint: impl FnMut() + 'a,
+    ) -> impl Iterator<Item = &'a Route> {
+        self.routes
+            .iter_slots()
+            .inspect(move |_| checkpoint())
+            .flatten()
+    }
+
     /// Slab handles and routes in (prefix, path ID) order for the sorted recovery universe.
     pub(crate) fn iter_unicast_in_key_order(&self) -> impl Iterator<Item = (u32, &Route)> {
         self.prefix_path_ids

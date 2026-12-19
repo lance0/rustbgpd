@@ -1705,11 +1705,8 @@ impl GroupRibOut {
             self.clear_rs_index(checkpoint);
             let keys: Vec<(Prefix, u32)> = self
                 .table
-                .iter()
-                .map(|route| {
-                    checkpoint();
-                    (route.prefix, route.path_id)
-                })
+                .iter_with_checkpoint(&mut *checkpoint)
+                .map(|route| (route.prefix, route.path_id))
                 .collect();
             for key in keys {
                 checkpoint();
@@ -2478,7 +2475,7 @@ impl GroupRibOut {
             .unicast
     }
 
-    fn member_view_snapshot_with_checkpoint(
+    pub(super) fn member_view_snapshot_with_checkpoint(
         &self,
         member: PeerId,
         rs_control: Option<(u32, u32)>,
@@ -4823,8 +4820,7 @@ impl RibManager {
                 prefixes.extend(
                     group
                         .table
-                        .iter()
-                        .inspect(|_| self.replacement_checkpoint(false))
+                        .iter_with_checkpoint(|| self.replacement_checkpoint(false))
                         .map(|route| route.prefix),
                 );
                 vpn.extend(
@@ -4840,8 +4836,7 @@ impl RibManager {
             if let Some(rib_out) = self.adj_ribs_out.get(peer) {
                 prefixes.extend(
                     rib_out
-                        .iter()
-                        .inspect(|_| self.replacement_checkpoint(false))
+                        .iter_with_checkpoint(|| self.replacement_checkpoint(false))
                         .map(|route| route.prefix),
                 );
                 vpn.extend(
@@ -5029,8 +5024,7 @@ impl RibManager {
                     prefixes.extend(
                         group
                             .table
-                            .iter()
-                            .inspect(|_| self.replacement_checkpoint(false))
+                            .iter_with_checkpoint(|| self.replacement_checkpoint(false))
                             .map(|route| route.prefix),
                     );
                     vpn_keys.extend(

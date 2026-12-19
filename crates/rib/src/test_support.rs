@@ -205,6 +205,9 @@ thread_local! {
     pub(crate) static REHASHED_KEYS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Physical slots examined by a slab scan (iterator or indexed slot probe), including vacancies.
     pub(crate) static VISITED_SLAB_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Cancellation and deadline checks passed by warm MRT snapshot walks.
+    pub(crate) static WARM_SNAPSHOT_CHECKS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
     /// Initialized route-body slots exposed to relocation by slab growth.
     pub(crate) static GROWING_SLAB_SLOTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

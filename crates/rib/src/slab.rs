@@ -276,11 +276,7 @@ impl<T> RouteSlab<T> {
     }
 
     pub(crate) fn iter(&self) -> impl Iterator<Item = &T> {
-        let slots = self.segments.iter().flatten();
-        #[cfg(test)]
-        let slots =
-            slots.inspect(|_| crate::test_support::VISITED_SLAB_SLOTS.with(|n| n.set(n.get() + 1)));
-        slots.filter_map(Option::as_ref)
+        self.iter_slots().flatten()
     }
 
     #[cfg(test)]
@@ -294,7 +290,11 @@ impl<T> RouteSlab<T> {
     /// Every allocated slot in handle order, vacancies included, so a
     /// checkpointed walk can yield between holes of a sparse table.
     pub(crate) fn iter_slots(&self) -> impl Iterator<Item = Option<&T>> {
-        self.segments.iter().flatten().map(Option::as_ref)
+        let slots = self.segments.iter().flatten();
+        #[cfg(test)]
+        let slots =
+            slots.inspect(|_| crate::test_support::VISITED_SLAB_SLOTS.with(|n| n.set(n.get() + 1)));
+        slots.map(Option::as_ref)
     }
 
     /// Mutable [`Self::iter_slots`].

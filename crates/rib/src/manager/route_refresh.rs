@@ -1981,18 +1981,13 @@ impl RibManager {
                 // captured source, scrub post-policy).
                 if cohort.is_none() {
                     let rs_control = rs_control_asn.zip(target_peer_asn);
-                    for staged in group
-                        .table
-                        .iter_slots()
-                        .inspect(|_| {
-                            super::replacement_readiness_checkpoint_at(
-                                &self.replacement_readiness,
-                                "refresh",
-                                false,
-                            );
-                        })
-                        .flatten()
-                    {
+                    for staged in group.table.iter_with_checkpoint(|| {
+                        super::replacement_readiness_checkpoint_at(
+                            &self.replacement_readiness,
+                            "refresh",
+                            false,
+                        );
+                    }) {
                         if prefix_family(&staged.prefix) != family {
                             continue;
                         }
@@ -2299,9 +2294,13 @@ impl RibManager {
                 }
                 for route in rib_out
                     .into_iter()
-                    .flat_map(AdjRibOut::iter)
-                    .inspect(|_| {
-                        super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
+                    .flat_map(|rib_out| {
+                        rib_out.iter_with_checkpoint(|| {
+                            super::replacement_readiness_checkpoint(
+                                &self.replacement_readiness,
+                                false,
+                            );
+                        })
                     })
                     .filter(|r| prefix_family(&r.prefix) == family)
                 {

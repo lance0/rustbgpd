@@ -158,11 +158,7 @@ pub(super) fn group_replay_rs_inert(
         !tags
             .get_or_insert_with(|| {
                 let mut tags = super::distribution::rs_control::ControlTagInventory::default();
-                for route in group.table.iter_slots() {
-                    checkpoint();
-                    let Some(route) = route else {
-                        continue;
-                    };
+                for route in group.table.iter_with_checkpoint(&mut *checkpoint) {
                     let (communities, large_communities) =
                         group.source_control((route.prefix, route.path_id));
                     tags.record(communities, large_communities);
@@ -3945,12 +3941,8 @@ impl RibManager {
         let mut replay = Vec::new();
         let mut unicast_deferral_exemptions = crate::fast_hash::FastMap::default();
         #[cfg(test)]
-        let mut visits = 0usize;
+        let before = crate::test_support::VISITED_SLAB_SLOTS.get();
         for staged in group.table.iter_slots() {
-            #[cfg(test)]
-            {
-                visits += 1;
-            }
             checkpoint();
             let Some(staged) = staged else {
                 continue;
@@ -3974,7 +3966,10 @@ impl RibManager {
             replay.push(entry);
         }
         #[cfg(test)]
-        super::slice_timing::record_work("initial_member_replay_visits", visits);
+        super::slice_timing::record_work(
+            "initial_member_replay_visits",
+            crate::test_support::VISITED_SLAB_SLOTS.get() - before,
+        );
         replay
     }
 
@@ -4786,27 +4781,22 @@ impl RibManager {
         let omitted_unicast = member_of
             .and_then(|gid| self.group_ribs.get(&gid))
             .is_some_and(|group| {
-                group
-                    .table
-                    .iter_slots()
-                    .inspect(|_| checkpoint())
-                    .flatten()
-                    .any(|staged| {
-                        let Some(entry) = group.adv_entry_post_backstop_for(
-                            peer,
-                            &staged.prefix,
-                            staged.path_id,
-                            rs_control_asn.zip(target_peer_asn),
-                        ) else {
-                            return false;
-                        };
-                        let family = prefix_family(&entry.route.prefix);
-                        self.selection_deferred(family)
-                            && !self.unicast_export_deferral_exempt(
-                                entry.route,
-                                &mut unicast_deferral_exemptions,
-                            )
-                    })
+                group.table.iter_with_checkpoint(&checkpoint).any(|staged| {
+                    let Some(entry) = group.adv_entry_post_backstop_for(
+                        peer,
+                        &staged.prefix,
+                        staged.path_id,
+                        rs_control_asn.zip(target_peer_asn),
+                    ) else {
+                        return false;
+                    };
+                    let family = prefix_family(&entry.route.prefix);
+                    self.selection_deferred(family)
+                        && !self.unicast_export_deferral_exempt(
+                            entry.route,
+                            &mut unicast_deferral_exemptions,
+                        )
+                })
             });
         let omitted_vpn = self
             .vpn_grouped_member_of(peer)

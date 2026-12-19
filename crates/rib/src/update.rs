@@ -5722,6 +5722,8 @@ impl WarmMrtSnapshotBudget {
     /// Returns a bounded diagnostic when the caller cancelled the query or
     /// the shared terminal deadline has elapsed.
     pub fn check(&self) -> Result<(), String> {
+        #[cfg(test)]
+        crate::test_support::WARM_SNAPSHOT_CHECKS.with(|n| n.set(n.get() + 1));
         if self.cancelled.load(Ordering::Acquire) {
             return Err("warm checkpoint snapshot was cancelled".to_string());
         }
