@@ -96,9 +96,6 @@ struct DynamicRetirement {
     managed: ManagedPeerState,
     end_retention: rustbgpd_transport::SessionEndRetention,
     primary_id: u64,
-    /// The ended session may have retained routes accepted under an
-    /// uncommitted changed import chain; a rollback must withdraw them.
-    import_change_exposed: bool,
     /// The primary's RIB registration, final once its task is joined. A
     /// retained neighbor's reconnect inherits it.
     registration: rustbgpd_transport::handle::RibRegistrationState,
@@ -1676,7 +1673,6 @@ impl PeerManager {
         let managed = self.peers.remove(peer)?;
         let (primary, primary_id, mut managed) = managed.into_parts();
         let end_retention = primary.session_end_retention();
-        let import_change_exposed = primary.import_change_exposed();
         let registration = primary.rib_registration_state();
         // After Apply the actor knows whether replay finished before the drop.
         // Transfer only a bound claim, never a newer reconnect's clean end.
@@ -1711,7 +1707,6 @@ impl PeerManager {
                 managed,
                 end_retention,
                 primary_id,
-                import_change_exposed,
                 registration,
             })),
         })
@@ -1728,7 +1723,6 @@ impl PeerManager {
             mut managed,
             end_retention,
             primary_id,
-            import_change_exposed,
             registration,
         } = retirement;
         let peer_addr = peer_key.address;
@@ -1784,7 +1778,6 @@ impl PeerManager {
             superseded,
             end_retention,
             (registration, primary_id),
-            import_change_exposed,
         ) {
             // Graceful restart may still hold routes on either
             // side: the RIB's for the peer, or the peer's of

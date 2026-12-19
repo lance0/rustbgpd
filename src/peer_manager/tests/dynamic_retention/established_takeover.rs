@@ -942,7 +942,6 @@ async fn zero_peer_restart_time_does_not_assume_retention() {
         session_id,
         &registration,
         HARD_RESET,
-        false,
     );
     assert!(
         mgr.retained_dynamic.is_empty(),

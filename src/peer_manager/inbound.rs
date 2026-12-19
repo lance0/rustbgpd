@@ -1755,7 +1755,6 @@ impl PeerManager {
             .shutdown_handle_bounded(peer_key.address, context, old_handle)
             .await;
         let end_retention = end_retention.get();
-        let import_change_exposed = retained_connection.import_change_exposed();
         // A primary that left Established by itself, before the promotion
         // could close it, reported its end too.
         if matches!(retirement, PrimaryRetirement::GracefulRestart) || end_retention.established {
@@ -1769,7 +1768,6 @@ impl PeerManager {
                 new_session_id,
                 &registration,
                 end_retention,
-                import_change_exposed,
             );
         }
         if let Some(managed) = self.peers.get(peer_key)

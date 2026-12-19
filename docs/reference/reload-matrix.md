@@ -381,9 +381,10 @@ withdrawal at the next import commit. An [honor change](#honor-knob-partial-appl
 reports `known_partial` and retries on the next sequential SIGHUP if the
 peer manager answers but cannot confirm the withdrawal. Losing the peer
 manager's reply stops the daemon for recovery. So does an unconfirmed
-withdrawal at generation commit, during final SIGHUP snapshot adoption
-or after a configuration transaction has persisted. Restart the daemon
-before making another change in those cases.
+withdrawal at generation commit, during final SIGHUP snapshot adoption,
+after a configuration transaction has persisted, or on a configuration
+transaction rollback. Restart the daemon before making another change in
+those cases.
 
 After an import policy change, the peer must replay its routes under the new
 chain. This includes catalog and named-set edits that change the peer's
@@ -405,9 +406,7 @@ change staged after that second drop, the next commit can prematurely
 withdraw routes learned between the two drops. If retained unicast routes
 share the restart with VPN or other families whose supplier cannot be
 verified, rustbgpd reports the selective withdrawal as unconfirmed. An
-unconfirmed withdrawal after persistence requires a restart. An unconfirmed
-withdrawal on a configuration transaction rollback fences configuration
-changes for recovery.
+unconfirmed withdrawal after persistence requires a restart.
 
 Rollback changes the import policy again. If the peer could have sent routes
 under the discarded policy, rustbgpd withdraws its retained routes or, on

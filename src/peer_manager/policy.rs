@@ -2474,6 +2474,7 @@ impl PeerManager {
     /// generation and durable transaction failures fence for restart.
     pub(super) async fn commit_import_retention(&mut self) -> Result<(), PolicySnapshotFailure> {
         let mut claims = std::mem::take(&mut self.pending_import_retention);
+        self.clear_rollback_marks();
         claims.extend(self.outstanding_import_retention.iter().cloned());
         claims.retain(|key| !self.collect_retained_import_claim(key));
         let mut failures = Vec::new();
@@ -2816,6 +2817,7 @@ impl PeerManager {
             };
             exposed.insert(key.clone(), claim);
         }
+        self.clear_rollback_marks();
         self.retention.pending_imports = exposed;
         if self.retention.pending_imports.is_empty() {
             return Ok(());
@@ -2908,19 +2910,27 @@ impl PeerManager {
     /// failed transaction drops the claim with its scope instead of purging
     /// rows the restore put back.
     ///
-    /// Include an Established install until replay settles. A disconnect
-    /// before the commit binds a retention; after commit the session owns
-    /// the decision at disconnect.
+    /// Every changed dynamic member belongs here until the outer commit or
+    /// rollback, whether or not its replay has settled: a retirement during
+    /// the uncommitted change decides rollback exposure from this membership.
+    /// Static members keep recording only a captured claim.
     pub(super) fn record_import_retention(&mut self, claimed: bool, peer_key: &PeerKey) {
         if !claimed {
             return;
         }
-        if self
-            .peers
-            .get(peer_key)
-            .is_some_and(|managed| managed.handle().capture_import_retention_claim())
-        {
+        let tracked = self.peers.get(peer_key).is_some_and(|managed| {
+            managed.is_dynamic || managed.handle().capture_import_retention_claim()
+        });
+        if tracked {
             self.pending_import_retention.insert(peer_key.clone());
+        }
+    }
+
+    /// End rollback exposure for every retained record. The enclosing commit
+    /// or rollback, or a superseded stage, owns this boundary.
+    pub(super) fn clear_rollback_marks(&mut self) {
+        for retained in self.retained_dynamic.values_mut() {
+            retained.rollback_purge = false;
         }
     }
 

@@ -66,9 +66,10 @@ pub(super) struct RetainedDynamicPeer {
     /// The RIB's next GR or LLGR deadline for its routes, from the last
     /// check that found them retained.
     pub(super) theirs_until: Option<Instant>,
-    /// The ended session may have retained routes accepted under an
-    /// uncommitted changed import chain. A rollback must withdraw them;
-    /// rows kept from before the change stay with their remaining time.
+    /// The ended session retired while the outer operation's
+    /// `pending_import_retention` still named it, so rollback must withdraw
+    /// its retained rows. Commit, rollback or a confirmed end clears it;
+    /// rows from before the change keep their remaining time.
     pub(super) rollback_purge: bool,
     /// The latest the neighbor, as our helper, can still hold our routes:
     /// the window its session reported, plus a hold time. `None` when it
@@ -193,7 +194,6 @@ impl PeerManager {
         last_session: Option<u64>,
         end: SessionEndRetention,
         retired: (RibRegistrationState, u64),
-        import_change_exposed: bool,
     ) -> bool {
         let Some(accepted) = managed.accepted_dynamic_range.clone() else {
             return false;
@@ -208,7 +208,6 @@ impl PeerManager {
             managed.import_policy.take(),
             last_session,
             end,
-            import_change_exposed,
             retired,
             false,
         )
@@ -229,7 +228,6 @@ impl PeerManager {
         new_session_id: u64,
         registration: &RibRegistrationState,
         end: SessionEndRetention,
-        import_change_exposed: bool,
     ) {
         let Some(managed) = self.peers.get(peer) else {
             return;
@@ -266,7 +264,6 @@ impl PeerManager {
             import_policy,
             last_session,
             end,
-            import_change_exposed,
             (registration.clone(), old_session_id),
             true,
         );
@@ -287,7 +284,6 @@ impl PeerManager {
         import_policy: Option<PolicyChain>,
         last_session: Option<u64>,
         end: SessionEndRetention,
-        import_change_exposed: bool,
         retired: (RibRegistrationState, u64),
         dormant: bool,
     ) -> bool {
@@ -322,7 +318,7 @@ impl PeerManager {
             retained_at: now,
             theirs: end.theirs,
             theirs_until: None,
-            rollback_purge: import_change_exposed && end.theirs,
+            rollback_purge: self.pending_import_retention.contains(peer) && end.theirs,
             ours_until,
             // Its routes need the RIB's answer; its hold of ours ends at a
             // known time. Dormant records wait for their live reconnect.
@@ -337,7 +333,7 @@ impl PeerManager {
             .retention
             .claim_on_retirement
             .remove(&retained.retired.1);
-        if (claimed || retained.rollback_purge)
+        if claimed
             && retained.theirs
             && let (Some(handle), Some(through)) = (retained.slot.get(), retained.last_session)
         {
@@ -686,14 +682,16 @@ impl PeerManager {
     /// settles all its suppliers. A narrower cutoff or a live reconnect
     /// still needs the usual retention check.
     pub(super) fn confirm_retained_end(&mut self, key: &PeerKey, peer: PeerId, through: u64) {
-        if let Some(retained) = self.retained_dynamic.get_mut(key)
-            && retained.check_at.is_some()
-            && retained.slot.get() == Some(peer)
-            && retained.last_session == Some(through)
-        {
+        let Some(retained) = self.retained_dynamic.get_mut(key) else {
+            return;
+        };
+        if retained.slot.get() != Some(peer) || retained.last_session != Some(through) {
+            return;
+        }
+        retained.rollback_purge = false;
+        if retained.check_at.is_some() {
             retained.theirs = false;
             retained.theirs_until = None;
-            retained.rollback_purge = false;
             self.publish_retained_dynamic(key);
         }
     }
