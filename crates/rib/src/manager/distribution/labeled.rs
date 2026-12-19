@@ -180,11 +180,12 @@ impl RibManager {
                         checkpoint.borrow_mut()();
                         split_horizon_peer != Some(candidate.peer)
                             && !should_suppress_ibgp_inner(
-                                super::rr_client_role(peer_is_rr_client, &candidate.peer),
+                                candidate.peer,
                                 candidate.origin_type,
                                 target_is_ebgp,
                                 target_is_rr_client,
                                 cluster_id,
+                                peer_is_rr_client,
                             )
                     })
                     .collect();
@@ -353,11 +354,12 @@ impl RibManager {
                         checkpoint.borrow_mut()();
                         split_horizon_peer != Some(candidate.peer)
                             && !should_suppress_ibgp_inner(
-                                super::rr_client_role(peer_is_rr_client, &candidate.peer),
+                                candidate.peer,
                                 candidate.origin_type,
                                 target_is_ebgp,
                                 target_is_rr_client,
                                 cluster_id,
+                                peer_is_rr_client,
                             )
                     })
                     .min_by(|a, b| {
@@ -482,21 +484,22 @@ impl RibManager {
                 || "route did not originate from the target peer".to_string(),
             );
 
-            let source_is_rr_client = super::rr_client_role(peer_is_rr_client, &best.peer);
             if should_suppress_ibgp_inner(
-                source_is_rr_client,
+                best.peer,
                 best.origin_type,
                 target_is_ebgp,
                 target_is_rr_client,
                 cluster_id,
+                peer_is_rr_client,
             ) {
                 if let Some(trace) = target.trace() {
                     let (code, detail) = super::rr_suppression_reason(
-                        source_is_rr_client,
+                        best.peer,
                         best.origin_type,
                         target_is_ebgp,
                         target_is_rr_client,
                         cluster_id,
+                        peer_is_rr_client,
                     );
                     trace.push(
                         "rr_reflection",

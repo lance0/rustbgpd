@@ -29,9 +29,9 @@ use super::eor_hold::EorTrigger;
 use super::helpers::{
     LOCAL_PEER, bgpls_route_family, bgpls_routes_equal, evpn_routes_equal, gauge_val,
     labeled_route_family, labeled_routes_equal, prefix_family, routes_equal_for_target,
-    rr_client_role, rtc_routes_equal, should_suppress_ibgp_inner, unicast_deferral_exempt,
-    unicast_route_family, unicast_routes_equal, validate_route_aspa, validate_route_rpki,
-    vpn_route_family, vpn_routes_equal_for_target,
+    rtc_routes_equal, should_suppress_ibgp_inner, unicast_deferral_exempt, unicast_route_family,
+    unicast_routes_equal, validate_route_aspa, validate_route_rpki, vpn_route_family,
+    vpn_routes_equal_for_target,
 };
 use super::initial_member_replay::{PacedFallbackCause, PacedJob};
 use super::update_groups::GroupMembership;
@@ -2974,16 +2974,17 @@ fn family_label(family: (Afi, Safi)) -> String {
 /// non-client-to-non-client reflection case from plain iBGP split
 /// horizon. Explain-only; inputs mirror the suppression check exactly.
 fn rr_suppression_reason(
-    source_is_rr_client: bool,
+    source: PeerId,
     origin_type: crate::route::RouteOrigin,
     target_is_ebgp: bool,
     target_is_rr_client: bool,
     cluster_id: Option<Ipv4Addr>,
+    peer_is_rr_client: &HashMap<PeerId, bool>,
 ) -> (&'static str, &'static str) {
     if !target_is_ebgp
         && origin_type != crate::route::RouteOrigin::Ebgp
         && cluster_id.is_some()
-        && !source_is_rr_client
+        && !peer_is_rr_client.get(&source).copied().unwrap_or(false)
         && !target_is_rr_client
     {
         (

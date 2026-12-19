@@ -4221,7 +4221,7 @@ impl RibManager {
             best_path_cmp_with_reason, best_path_reason_detail, orr_interior_cost_detail,
         };
         use crate::manager::conditional_advertisement::ConditionalGate;
-        use crate::manager::helpers::{rr_client_role, should_suppress_ibgp_inner};
+        use crate::manager::helpers::should_suppress_ibgp_inner;
         use rustbgpd_policy::{PolicyAction, RouteContext, RouteType, evaluate_chain};
 
         // Mirrors `distribution::route_type`. Local copy because that
@@ -4285,11 +4285,12 @@ impl RibManager {
             all_candidates.retain(|route| {
                 route.peer != peer_addr
                     && !should_suppress_ibgp_inner(
-                        rr_client_role(&self.peer_is_rr_client, &route.peer),
+                        route.peer,
                         route.origin_type,
                         target_is_ebgp,
                         target_is_rr_client,
                         self.cluster_id,
+                        &self.peer_is_rr_client,
                     )
             });
         }
@@ -4435,11 +4436,12 @@ impl RibManager {
                             return false; // split horizon
                         }
                         if should_suppress_ibgp_inner(
-                            rr_client_role(&self.peer_is_rr_client, &route.peer),
+                            route.peer,
                             route.origin_type,
                             target_is_ebgp,
                             target_is_rr_client,
                             cluster_id,
+                            &self.peer_is_rr_client,
                         ) {
                             return false;
                         }

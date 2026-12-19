@@ -588,11 +588,12 @@ impl RibManager {
         // Reuse the existing iBGP split-horizon / RR check with the rule's
         // source and origin type.
         should_suppress_ibgp_inner(
-            super::rr_client_role(peer_is_rr_client, &best.peer),
+            best.peer,
             best.origin_type,
             target_is_ebgp,
             target_is_rr_client,
             cluster_id,
+            peer_is_rr_client,
         )
         .then_some("ibgp_split_horizon")
     }

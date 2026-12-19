@@ -109,11 +109,12 @@ impl RibManager {
                 continue;
             }
             if should_suppress_ibgp_inner(
-                super::rr_client_role(peer_is_rr_client, &best.peer),
+                best.peer,
                 best.origin_type,
                 target_is_ebgp,
                 target_is_rr_client,
                 cluster_id,
+                peer_is_rr_client,
             ) {
                 if rib_out.get_bgpls(key).is_some() {
                     bgpls_withdraw.push(key.clone());
