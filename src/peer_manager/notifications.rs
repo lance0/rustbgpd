@@ -1791,8 +1791,6 @@ impl PeerManager {
                 self.fleet_ingest.clone(),
             );
             managed.enabled = false;
-            managed.retained_disabled_error =
-                barrier_failed.then(|| super::RETAINED_CLEANUP_ERROR.to_string());
             self.peers.insert(
                 peer_key.clone(),
                 ManagedPeer::new(handle, session_id, managed),

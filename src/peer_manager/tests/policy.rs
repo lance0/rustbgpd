@@ -1980,7 +1980,6 @@ async fn pending_refresh_re_arms_when_peer_still_not_established() {
             1,
             ManagedPeerState {
                 admin_down: None,
-                retained_disabled_error: None,
                 policy_known_down: false,
                 import_install_unknown: false,
                 export_install_unknown: false,

@@ -848,6 +848,7 @@ enum ReportedAdminState {
     ConfigAdminDown,
     MaxPrefixLatched,
     SessionCrashLatched,
+    DampeningCapacityLatched,
 }
 
 fn reported_admin_state(admin_state: Option<&str>) -> Option<ReportedAdminState> {
@@ -857,6 +858,7 @@ fn reported_admin_state(admin_state: Option<&str>) -> Option<ReportedAdminState>
         "config_admin_down" => Some(ReportedAdminState::ConfigAdminDown),
         "max_prefix_latched" => Some(ReportedAdminState::MaxPrefixLatched),
         "session_crash_latched" => Some(ReportedAdminState::SessionCrashLatched),
+        "dampening_capacity_latched" => Some(ReportedAdminState::DampeningCapacityLatched),
         _ => None,
     }
 }
@@ -870,6 +872,9 @@ fn held_latch(admin_state: Option<&str>) -> Option<&'static str> {
         }
         Some(ReportedAdminState::MaxPrefixLatched) => {
             Some("latched down after max-prefix shutdown")
+        }
+        Some(ReportedAdminState::DampeningCapacityLatched) => {
+            Some("latched down: route-flap dampening is out of capacity")
         }
         _ => None,
     }
@@ -962,7 +967,7 @@ fn peer_checks(
         });
     } else if let Some(detail) = match reported {
         Some(ReportedAdminState::OperatorDisabled) => Some(format!(
-            "peer {address} is administratively disabled by an operator, or by the daemon after a failed cleanup; last_error says which (state {state})"
+            "peer {address} is administratively disabled by operator (state {state})"
         )),
         Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
             "peer {address} is administratively disabled by config admin_down (state {state})"
@@ -1875,9 +1880,22 @@ fn interface_only_checks(
     let name = |what: &str| format!("interface_only.{interface}.{what}");
     let mut checks = Vec::new();
     let unbound = discovery != "bound";
-    let restart = max_prefix_restart_remaining_millis
-        .filter(|_| unbound && admin_state != Some("session_crash_latched"));
+    let reported = reported_admin_state(admin_state);
+    let restart = max_prefix_restart_remaining_millis.filter(|_| {
+        unbound && matches!(reported, Some(ReportedAdminState::MaxPrefixLatched) | None)
+    });
     let latch = held_latch(admin_state).filter(|_| unbound);
+    let held = unbound
+        && matches!(
+            reported,
+            Some(
+                ReportedAdminState::OperatorDisabled
+                    | ReportedAdminState::ConfigAdminDown
+                    | ReportedAdminState::MaxPrefixLatched
+                    | ReportedAdminState::SessionCrashLatched
+                    | ReportedAdminState::DampeningCapacityLatched
+            )
+        );
     if let Some(remaining) = restart {
         checks.push(Check {
             name: name("session"),
@@ -1901,12 +1919,31 @@ fn interface_only_checks(
             ),
             None => (CheckStatus::Warn, "for an unknown duration".to_string()),
         };
+        let cause = if last_error.is_empty() {
+            String::new()
+        } else {
+            format!("; last error: {last_error}")
+        };
         checks.push(Check {
             name: name("session"),
             status,
             detail: format!(
-                "interface-only neighbor on {interface} is {latch} {since}; it stays down, even once a peer is discovered. Once a peer address is bound on the link, `rbgp neighbor {interface} enable` clears it"
+                "interface-only neighbor on {interface} is {latch} {since}{cause}; it stays down, even once a peer is discovered. Once a peer address is bound on the link, `rbgp neighbor {interface} enable` clears it"
             ),
+        });
+    } else if let Some(detail) = match reported {
+        Some(ReportedAdminState::OperatorDisabled) => Some(format!(
+            "interface-only neighbor on {interface} is administratively disabled by operator"
+        )),
+        Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
+            "interface-only neighbor on {interface} is administratively disabled by config admin_down"
+        )),
+        _ => None,
+    } {
+        checks.push(Check {
+            name: name("session"),
+            status: CheckStatus::Ok,
+            detail,
         });
     }
     // An address was learned and admission turned it away: discovery itself
@@ -1950,7 +1987,7 @@ fn interface_only_checks(
         )),
         "link_down" => Some((
             CheckStatus::Warn,
-            if latch.is_some() || restart.is_some() {
+            if held || restart.is_some() {
                 format!(
                     "interface-only neighbor on {interface}: the link is down (carrier or admin)"
                 )
@@ -6799,9 +6836,7 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         let latch_details = [
             (
                 "operator_disabled",
-                Some(
-                    "disabled by an operator, or by the daemon after a failed cleanup; last_error says which",
-                ),
+                Some("administratively disabled by operator"),
                 None,
             ),
             (
@@ -6818,6 +6853,11 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                 "session_crash_latched",
                 None,
                 Some("latched down after repeated session task crashes"),
+            ),
+            (
+                "dampening_capacity_latched",
+                None,
+                Some("latched down: route-flap dampening is out of capacity"),
             ),
         ];
         for (admin_state, disabled_detail, latch_detail) in latch_details {
@@ -6859,6 +6899,13 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                         "{admin_state} #{index}: {}",
                         session.detail
                     );
+                    if admin_state == "dampening_capacity_latched" {
+                        assert!(
+                            session.detail.contains("last error: last error"),
+                            "{admin_state} #{index}: {}",
+                            session.detail
+                        );
+                    }
                 }
             }
         }
@@ -7479,6 +7526,102 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
             enabled[0]
                 .detail
                 .contains("the session starts when it comes up")
+        );
+    }
+
+    #[test]
+    fn interface_only_admin_and_capacity_holds_name_the_state_and_suppress_the_link_promise() {
+        let quiet = unnumbered_evidence(None);
+        for (admin_state, error, want_status, want_text) in [
+            (
+                "operator_disabled",
+                "",
+                CheckStatus::Ok,
+                "administratively disabled by operator",
+            ),
+            (
+                "config_admin_down",
+                "",
+                CheckStatus::Ok,
+                "administratively disabled by config admin_down",
+            ),
+            (
+                "max_prefix_latched",
+                "max prefix exceeded",
+                CheckStatus::Fail,
+                "latched down after max-prefix shutdown",
+            ),
+            (
+                "session_crash_latched",
+                "session task crashed",
+                CheckStatus::Fail,
+                "latched down after repeated session task crashes",
+            ),
+            (
+                "dampening_capacity_latched",
+                "dampening retained-source capacity exhausted",
+                CheckStatus::Fail,
+                "latched down: route-flap dampening is out of capacity",
+            ),
+        ] {
+            for discovery in ["link_down", "awaiting_discovery"] {
+                let checks = interface_only_checks(
+                    "swp1",
+                    discovery,
+                    error,
+                    Some(admin_state),
+                    None,
+                    Some(1_000),
+                    &quiet,
+                    2_000,
+                );
+                let session = checks
+                    .iter()
+                    .find(|check| check.name == "interface_only.swp1.session")
+                    .unwrap_or_else(|| {
+                        panic!("{admin_state} {discovery}: no session check: {checks:?}")
+                    });
+                assert_eq!(
+                    session.status, want_status,
+                    "{admin_state} {discovery}: {session:?}"
+                );
+                assert!(
+                    session.detail.contains(want_text),
+                    "{admin_state} {discovery}: {}",
+                    session.detail
+                );
+                if admin_state == "dampening_capacity_latched" {
+                    assert!(
+                        session.detail.contains(error),
+                        "{admin_state} {discovery}: {}",
+                        session.detail
+                    );
+                }
+                assert!(
+                    checks
+                        .iter()
+                        .all(|check| !check.detail.contains("the session starts when it comes up")),
+                    "{admin_state} {discovery}: {checks:?}"
+                );
+            }
+        }
+
+        // An older daemon sends no admin_state; the link-down promise stays.
+        let unspecified = interface_only_checks(
+            "swp1",
+            "link_down",
+            "",
+            None,
+            None,
+            Some(1_000),
+            &quiet,
+            2_000,
+        );
+        assert!(
+            unspecified
+                .iter()
+                .any(|check| check.detail.contains("the session starts when it comes up")),
+            "{unspecified:?}"
         );
     }
 

@@ -318,13 +318,11 @@ pub struct JsonNeighbor {
     pub discovery_state: Option<&'static str>,
     pub state: String,
     /// Administrative state: `enabled`, `operator_disabled`,
-    /// `config_admin_down`, `max_prefix_latched` or `session_crash_latched`.
-    /// While held down, `state` is `Idle`. For `operator_disabled`,
-    /// `last_error` names the failed cleanup when the daemon retained the
-    /// peer, or otherwise the failure from before the hold; for
-    /// `config_admin_down` it is the failure from before the hold. The two
-    /// latches report their latch message. Omitted from a daemon that does
-    /// not report it.
+    /// `config_admin_down`, `max_prefix_latched`, `session_crash_latched`
+    /// or `dampening_capacity_latched`. While held down, `state` is `Idle`
+    /// and `last_error` is the failure from before the hold (the latch
+    /// message or reason for the three latches). Omitted from a daemon that
+    /// does not report it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub admin_state: Option<&'static str>,
     /// True when the daemon couldn't read fresh state from the peer
@@ -963,6 +961,9 @@ pub(crate) fn admin_state_label(n: &proto::NeighborState) -> Option<&'static str
         Ok(proto::NeighborAdminState::ConfigAdminDown) => Some("config_admin_down"),
         Ok(proto::NeighborAdminState::MaxPrefixLatched) => Some("max_prefix_latched"),
         Ok(proto::NeighborAdminState::SessionCrashLatched) => Some("session_crash_latched"),
+        Ok(proto::NeighborAdminState::DampeningCapacityLatched) => {
+            Some("dampening_capacity_latched")
+        }
         _ => None,
     }
 }
@@ -971,9 +972,7 @@ pub(crate) fn admin_state_label(n: &proto::NeighborState) -> Option<&'static str
 /// while enabled or from an older daemon.
 pub(crate) fn admin_down_detail(n: &proto::NeighborState) -> Option<&'static str> {
     match proto::NeighborAdminState::try_from(n.admin_state) {
-        Ok(proto::NeighborAdminState::OperatorDisabled) => Some(
-            "disabled by an operator, or by the daemon after a failed cleanup; last_error says which",
-        ),
+        Ok(proto::NeighborAdminState::OperatorDisabled) => Some("disabled by operator"),
         Ok(proto::NeighborAdminState::ConfigAdminDown) => Some("disabled by config admin_down"),
         Ok(proto::NeighborAdminState::MaxPrefixLatched) => {
             Some("latched down after max-prefix shutdown")
@@ -981,13 +980,17 @@ pub(crate) fn admin_down_detail(n: &proto::NeighborState) -> Option<&'static str
         Ok(proto::NeighborAdminState::SessionCrashLatched) => {
             Some("latched down after repeated session task crashes")
         }
+        Ok(proto::NeighborAdminState::DampeningCapacityLatched) => {
+            Some("latched down: route-flap dampening is out of capacity")
+        }
         _ => None,
     }
 }
 
-/// The session state for human output, with `(Admin)`, `(PfxCt)` or
-/// `(Crash)` when the daemon holds the neighbor down, so it does not read as
-/// an Idle session the daemon will start. A stale row keeps its `Stale`.
+/// The session state for human output, with `(Admin)`, `(PfxCt)`,
+/// `(Crash)` or `(DampCap)` when the daemon holds the neighbor down, so it
+/// does not read as an Idle session the daemon will start. A stale row keeps
+/// its `Stale`.
 pub(crate) fn neighbor_state_label(n: &proto::NeighborState) -> String {
     let state = format_state_with_stale(n.state, n.stale);
     match admin_hold_suffix(n) {
@@ -1016,6 +1019,7 @@ fn admin_hold_suffix(n: &proto::NeighborState) -> Option<&'static str> {
         ) => Some("Admin"),
         Ok(proto::NeighborAdminState::MaxPrefixLatched) => Some("PfxCt"),
         Ok(proto::NeighborAdminState::SessionCrashLatched) => Some("Crash"),
+        Ok(proto::NeighborAdminState::DampeningCapacityLatched) => Some("DampCap"),
         _ => None,
     }
 }

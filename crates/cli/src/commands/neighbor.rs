@@ -1194,11 +1194,13 @@ fn render_neighbor_detail_human(n: &crate::proto::NeighborState) -> String {
     }
     rows.field(0, "Flap Count", n.flap_count);
     if !n.last_error.is_empty() {
-        // Config admin_down sends a Cease without replacing the error, so it
-        // predates the hold. An operator hold reports either a failed cleanup
-        // that kept the peer disabled or the prior error; last_error says which.
+        // An administrative hold-down sends a Cease without replacing the
+        // error, so outside a latch it predates the hold.
         let label = match crate::proto::NeighborAdminState::try_from(n.admin_state) {
-            Ok(crate::proto::NeighborAdminState::ConfigAdminDown) => "Error Before Disable",
+            Ok(
+                crate::proto::NeighborAdminState::OperatorDisabled
+                | crate::proto::NeighborAdminState::ConfigAdminDown,
+            ) => "Error Before Disable",
             _ => "Last Error",
         };
         if n.last_error_unix_ms == 0 {
@@ -2227,9 +2229,9 @@ mod tests {
     }
 
     /// A held-down neighbor reads as disabled with its owner, in the table,
-    /// the detail view and JSON, instead of a plain Idle. An operator hold
-    /// reports whether an operator disabled it or a failed cleanup did, while
-    /// a config `admin_down` hold labels its error as predating the hold.
+    /// the detail view and JSON, instead of a plain Idle. Outside a latch
+    /// its error is labeled as predating the hold; a latch reports its own
+    /// message or reason.
     #[test]
     fn administratively_held_neighbors_render_their_owner() {
         use crate::proto::NeighborAdminState as Admin;
@@ -2241,11 +2243,9 @@ mod tests {
             (
                 Admin::OperatorDisabled,
                 Some("Idle (Admin)"),
-                Some(
-                    "disabled by an operator, or by the daemon after a failed cleanup; last_error says which",
-                ),
+                Some("disabled by operator"),
                 Some("operator_disabled"),
-                "Last Error:",
+                "Error Before Disable:",
             ),
             (
                 Admin::ConfigAdminDown,
@@ -2266,6 +2266,13 @@ mod tests {
                 Some("Idle (PfxCt)"),
                 Some("latched down after max-prefix shutdown"),
                 Some("max_prefix_latched"),
+                "Last Error:",
+            ),
+            (
+                Admin::DampeningCapacityLatched,
+                Some("Idle (DampCap)"),
+                Some("latched down: route-flap dampening is out of capacity"),
+                Some("dampening_capacity_latched"),
                 "Last Error:",
             ),
             (Admin::Enabled, None, None, Some("enabled"), "Last Error:"),
