@@ -4437,6 +4437,23 @@ API-added, and accepted dynamic peers are checked. iBGP, route-reflector clients
 are excluded; the check also requires the daemon's global ASN and peer
 configuration to be available. This advisory warning retains exit status 0.
 
+`peer.<scoped-address>.evpn_prefix_bound` is yellow for an enabled iBGP
+neighbor or route-reflector client whose configuration (or negotiated session)
+includes `l2vpn_evpn` without an effective inbound EVPN prefix limit
+(`max_prefixes_l2vpn_evpn`, direct or inherited from its peer group) or
+aggregate `max_prefixes` (which counts EVPN routes alongside other families).
+The check inspects neighbor configuration rather than requiring an Established
+session with negotiated EVPN, so down or non-EVPN-negotiated peers with EVPN
+configured still warn while administratively disabled peers
+(`operator_disabled`, `config_admin_down`), eBGP non-clients (covered by
+`inbound_prefix_bound`), peers without EVPN, and stale snapshots are excluded.
+When setting a limit on a live peer, size it above the peer's current EVPN
+route count: under the default `shutdown` action, reaching the limit or
+hot-applying a per-family limit below current usage tears down the session.
+Under `max_prefix_action = "block"`, set `max_prefixes_l2vpn_evpn` rather than
+aggregate `max_prefixes` (config validation rejects combining `"block"` with
+aggregate `max_prefixes`). This advisory warning retains exit status 0.
+
 `peer.<scoped-address>.llgr_retention.<family>` is yellow for each family the
 RIB holds in the RFC 9494 LLGR phase. The detail names the time until the
 LLGR sweep; long retention is a configured outcome, so
