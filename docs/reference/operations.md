@@ -2139,7 +2139,8 @@ administratively; the daemon starts it when nothing else withholds it (strict
 BFD, or an interface-only neighbor with no bound link-local address).
 `rbgp doctor` reports a crash latch, or a max-prefix latch with no armed
 restart, as a stuck peer that names the latch and the last error, rather than
-as administratively disabled.
+as administratively disabled. A hold reported by the daemon is shown even when
+the session read is stale.
 
 Before an explicit enable, inspect the latch:
 
@@ -4391,13 +4392,16 @@ by interface:
   `peer.<learned>%<if>.*`, like any other peer.
 - `interface_only.<if>.session` names a max-prefix or session-crash latch
   holding an unbound neighbor down; it stays down until a peer address is
-  bound on the link and `rbgp neighbor <if> enable` clears it. Like a latched
-  peer, it is yellow and turns red once the last retained
-  event on the interface is more than two minutes old. A max-prefix restart
-  countdown is a timed hold instead: yellow with the time remaining, however
-  long, unless a session-crash latch also holds the neighbor. While either
-  hold is in place, the link-down detail no longer says the session starts
-  when the link comes up.
+  bound on the link and `rbgp neighbor <if> enable` clears it. It also names
+  an operator disable or configured `admin_down` hold of an unbound neighbor,
+  which is green. Like a latched peer, the latch is yellow and turns red once
+  the last retained event on the interface is more than two minutes old. A
+  max-prefix restart countdown is a timed hold instead: yellow with the time
+  remaining, however long, unless a session-crash latch also holds the
+  neighbor. The `interface_only.<if>.discovery` link-down detail says the
+  session starts when the link comes up only when the daemon reports the
+  neighbor as enabled; a reported hold, or an older daemon that reports no
+  state, leaves that promise out.
 - `interface_only.<if>.bmp` is yellow when the neighbor's session reports
   nothing to BMP (`NeighborState.bmp_identity_excluded`), or when its learned address was
   refused with `bmp_identity_conflict` because another BMP-monitored
