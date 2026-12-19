@@ -6422,7 +6422,9 @@ impl BgpMetrics {
                         | "l2vpn_evpn"
                         | "ipv4_flowspec"
                         | "ipv6_flowspec"
-                        | "rtc",
+                        | "rtc"
+                        | "linkstate"
+                        | "linkstate_vpn",
                     "accepted"
                 )
         ));

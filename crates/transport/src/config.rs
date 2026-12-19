@@ -322,11 +322,15 @@ pub enum PrefixLimitFamily {
     Ipv6Flowspec,
     /// RT-Constrain (AFI 1, SAFI 132).
     Rtc,
+    /// BGP-LS (AFI 16388, SAFI 71).
+    LinkState,
+    /// BGP-LS VPN (AFI 16388, SAFI 72).
+    LinkStateVpn,
 }
 
 impl PrefixLimitFamily {
     /// Every family, in enforcement and index order.
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 10] = [
         Self::L3vpnIpv4,
         Self::L3vpnIpv6,
         Self::Ipv4LabeledUnicast,
@@ -335,6 +339,8 @@ impl PrefixLimitFamily {
         Self::Ipv4Flowspec,
         Self::Ipv6Flowspec,
         Self::Rtc,
+        Self::LinkState,
+        Self::LinkStateVpn,
     ];
 
     /// Wire AFI/SAFI, carried in the RFC 4486 Cease/1 data.
@@ -349,6 +355,8 @@ impl PrefixLimitFamily {
             Self::Ipv4Flowspec => (Afi::Ipv4, Safi::FlowSpec),
             Self::Ipv6Flowspec => (Afi::Ipv6, Safi::FlowSpec),
             Self::Rtc => (Afi::Ipv4, Safi::RtConstrain),
+            Self::LinkState => (Afi::BgpLs, Safi::BgpLs),
+            Self::LinkStateVpn => (Afi::BgpLs, Safi::BgpLsVpn),
         }
     }
 
@@ -365,6 +373,8 @@ impl PrefixLimitFamily {
             Self::Ipv4Flowspec => "ipv4_flowspec",
             Self::Ipv6Flowspec => "ipv6_flowspec",
             Self::Rtc => "rtc",
+            Self::LinkState => "linkstate",
+            Self::LinkStateVpn => "linkstate_vpn",
         }
     }
 }

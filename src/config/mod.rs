@@ -2705,6 +2705,8 @@ fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)>
         | "max_prefixes_ipv4_flowspec"
         | "max_prefixes_ipv6_flowspec"
         | "max_prefixes_rtc"
+        | "max_prefixes_linkstate"
+        | "max_prefixes_linkstate_vpn"
         | "max_prefix_action"
         | "max_prefix_warning_percent"
         | "max_prefixes_out_ipv4_unicast"
@@ -2951,6 +2953,8 @@ pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldCha
     cmp_field!(max_prefixes_ipv4_flowspec);
     cmp_field!(max_prefixes_ipv6_flowspec);
     cmp_field!(max_prefixes_rtc);
+    cmp_field!(max_prefixes_linkstate);
+    cmp_field!(max_prefixes_linkstate_vpn);
     cmp_field!(max_prefix_action);
     cmp_field!(max_prefix_warning_percent);
     cmp_field!(max_prefixes_out_ipv4_unicast);
@@ -3104,6 +3108,8 @@ fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
         && old.max_prefixes_ipv4_flowspec == new.max_prefixes_ipv4_flowspec
         && old.max_prefixes_ipv6_flowspec == new.max_prefixes_ipv6_flowspec
         && old.max_prefixes_rtc == new.max_prefixes_rtc
+        && old.max_prefixes_linkstate == new.max_prefixes_linkstate
+        && old.max_prefixes_linkstate_vpn == new.max_prefixes_linkstate_vpn
         && old.max_prefix_action == new.max_prefix_action
         && old.max_prefix_warning_percent == new.max_prefix_warning_percent
         && old.max_prefixes_out_ipv4_unicast == new.max_prefixes_out_ipv4_unicast
@@ -4221,6 +4227,12 @@ impl Config {
             neighbor.max_prefixes_rtc = neighbor
                 .max_prefixes_rtc
                 .or_else(|| group.and_then(|g| g.max_prefixes_rtc));
+            neighbor.max_prefixes_linkstate = neighbor
+                .max_prefixes_linkstate
+                .or_else(|| group.and_then(|g| g.max_prefixes_linkstate));
+            neighbor.max_prefixes_linkstate_vpn = neighbor
+                .max_prefixes_linkstate_vpn
+                .or_else(|| group.and_then(|g| g.max_prefixes_linkstate_vpn));
             neighbor.max_prefix_action = neighbor
                 .max_prefix_action
                 .clone()
@@ -7891,6 +7903,8 @@ pub fn describe_peer_group_changes(
     cmp_field!(max_prefixes_ipv4_flowspec);
     cmp_field!(max_prefixes_ipv6_flowspec);
     cmp_field!(max_prefixes_rtc);
+    cmp_field!(max_prefixes_linkstate);
+    cmp_field!(max_prefixes_linkstate_vpn);
     cmp_field!(max_prefix_action);
     cmp_field!(max_prefix_warning_percent);
     cmp_field!(max_prefixes_out_ipv4_unicast);
@@ -7977,6 +7991,8 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
         max_prefixes_ipv4_flowspec,
         max_prefixes_ipv6_flowspec,
         max_prefixes_rtc,
+        max_prefixes_linkstate,
+        max_prefixes_linkstate_vpn,
         max_prefix_action,
         max_prefix_warning_percent,
         max_prefixes_out_ipv4_unicast,
@@ -8045,6 +8061,8 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
     target.max_prefixes_ipv4_flowspec = max_prefixes_ipv4_flowspec;
     target.max_prefixes_ipv6_flowspec = max_prefixes_ipv6_flowspec;
     target.max_prefixes_rtc = max_prefixes_rtc;
+    target.max_prefixes_linkstate = max_prefixes_linkstate;
+    target.max_prefixes_linkstate_vpn = max_prefixes_linkstate_vpn;
     target.max_prefix_action = max_prefix_action;
     target.max_prefix_warning_percent = max_prefix_warning_percent;
     target.max_prefixes_out_ipv4_unicast = max_prefixes_out_ipv4_unicast;

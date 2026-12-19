@@ -1262,6 +1262,12 @@ impl Config {
             neighbor
                 .max_prefixes_rtc
                 .or_else(|| group.and_then(|g| g.max_prefixes_rtc)),
+            neighbor
+                .max_prefixes_linkstate
+                .or_else(|| group.and_then(|g| g.max_prefixes_linkstate)),
+            neighbor
+                .max_prefixes_linkstate_vpn
+                .or_else(|| group.and_then(|g| g.max_prefixes_linkstate_vpn)),
         ]);
         // Spelling and cross-field rules are enforced in `Config::validate`;
         // an unparseable value cannot reach a loaded configuration.
@@ -1527,6 +1533,8 @@ impl Config {
             max_prefixes_ipv4_flowspec: None,
             max_prefixes_ipv6_flowspec: None,
             max_prefixes_rtc: None,
+            max_prefixes_linkstate: None,
+            max_prefixes_linkstate_vpn: None,
             max_prefix_action: None,
             max_prefix_warning_percent: None,
             max_prefixes_out_ipv4_unicast: None,

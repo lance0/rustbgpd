@@ -1068,7 +1068,8 @@ message InboundPrefixLimitState {
   // "aggregate" for the neighbor-wide max_prefixes, or the bound's canonical
   // family label: "ipv4_unicast", "ipv6_unicast", "l3vpn_ipv4_unicast",
   // "l3vpn_ipv6_unicast", "ipv4_labeled_unicast", "ipv6_labeled_unicast",
-  // "l2vpn_evpn", "ipv4_flowspec", "ipv6_flowspec" or "rtc".
+  // "l2vpn_evpn", "ipv4_flowspec", "ipv6_flowspec", "rtc", "linkstate"
+  // or "linkstate_vpn".
   string family = 7;
   // "accepted" (counted after import policy) or "received" (counted before
   // it, the max_prefixes_received_* bounds); only the unicast families have a
