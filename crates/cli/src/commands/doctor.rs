@@ -1593,8 +1593,8 @@ fn latest_admin_state_by_peer(events: &[serde_json::Value]) -> HashMap<String, R
     map
 }
 
-/// Warn when an iBGP neighbor or route-reflector client negotiates or
-/// configures EVPN without an effective EVPN (`max_prefixes_l2vpn_evpn`) or
+/// Warn when an enabled iBGP neighbor or route-reflector client configures or
+/// negotiates EVPN without an effective EVPN (`max_prefixes_l2vpn_evpn`) or
 /// aggregate (`max_prefixes`) inbound prefix limit.
 fn evpn_inbound_prefix_bound_check(
     identity: &str,
@@ -1603,7 +1603,13 @@ fn evpn_inbound_prefix_bound_check(
     effective_config: Option<&toml::Value>,
 ) -> Option<Check> {
     let config = neighbor.config.as_ref()?;
-    if neighbor.stale {
+    if neighbor.stale
+        || matches!(
+            crate::proto::NeighborAdminState::try_from(neighbor.admin_state),
+            Ok(crate::proto::NeighborAdminState::OperatorDisabled
+                | crate::proto::NeighborAdminState::ConfigAdminDown)
+        )
+    {
         return None;
     }
     let ibgp = match crate::proto::RemoteAsnMode::try_from(config.remote_asn_mode) {
@@ -1650,11 +1656,22 @@ fn evpn_inbound_prefix_bound_check(
     } else {
         "configures l2vpn_evpn"
     };
+    let advice = match neighbor.max_prefix_action.as_str() {
+        "block" => {
+            "configure max_prefixes_l2vpn_evpn on the neighbor or its peer group, set above the peer's current EVPN route count (under max_prefix_action = \"block\", net-new EVPN routes above the limit are withheld without teardown; aggregate max_prefixes is rejected in block mode)"
+        }
+        "warning" => {
+            "configure max_prefixes_l2vpn_evpn or aggregate max_prefixes on the neighbor or its peer group, set above the peer's current EVPN route count (max_prefix_action = \"warning\" reports crossings without capping routes; with the default shutdown action, reaching the limit tears down the session)"
+        }
+        _ => {
+            "configure max_prefixes_l2vpn_evpn on the neighbor or its peer group (or aggregate max_prefixes when max_prefix_action is not \"block\"), set above the peer's current EVPN route count — with the default shutdown action, reaching the limit or applying a per-family limit below current usage tears down the session"
+        }
+    };
     Some(Check {
         name: format!("peer.{identity}.evpn_prefix_bound"),
         status: CheckStatus::Warn,
         detail: format!(
-            "peer {identity} is {role} and {evpn_state} with no effective inbound EVPN prefix limit; configure max_prefixes_l2vpn_evpn or the aggregate max_prefixes on the neighbor or its peer group"
+            "peer {identity} is {role} and {evpn_state} with no effective inbound EVPN prefix limit; {advice}"
         ),
     })
 }
@@ -1663,11 +1680,13 @@ fn effective_config_bounds_unbound_evpn_peer(
     document: &toml::Value,
     config: &crate::proto::NeighborConfig,
 ) -> bool {
-    let positive_u32 = |table: &toml::Value, key: &str| {
+    // A configured `0` is a valid finite limit (`count > 0` triggers on the
+    // first route), not "unlimited".
+    let finite_u32 = |table: &toml::Value, key: &str| {
         table
             .get(key)
             .and_then(toml::Value::as_integer)
-            .is_some_and(|v| v > 0)
+            .is_some_and(|v| u32::try_from(v).is_ok())
     };
     let group_table = |name: &str| {
         (!name.is_empty())
@@ -1697,8 +1716,8 @@ fn effective_config_bounds_unbound_evpn_peer(
         .and_then(group_table)
         .or_else(|| group_table(&config.peer_group));
     let has_limit = |key: &str| {
-        row.is_some_and(|row| positive_u32(row, key))
-            || group.is_some_and(|group| positive_u32(group, key))
+        row.is_some_and(|row| finite_u32(row, key))
+            || group.is_some_and(|group| finite_u32(group, key))
     };
     has_limit("max_prefixes_l2vpn_evpn") || has_limit("max_prefixes")
 }
@@ -13362,19 +13381,107 @@ paths = ["x"]
         );
 
         // Stale snapshot is excluded.
-        let mut stale = ibgp_neg;
+        let mut stale = ibgp_neg.clone();
         stale.stale = true;
         assert!(evpn_inbound_prefix_bound_check("10.0.0.11", &stale, Some(65001), None).is_none());
+
+        // Administratively disabled peers (operator-disabled or config admin_down) are skipped.
+        for admin_state in [
+            crate::proto::NeighborAdminState::OperatorDisabled as i32,
+            crate::proto::NeighborAdminState::ConfigAdminDown as i32,
+        ] {
+            let mut disabled = ibgp_neg.clone();
+            disabled.admin_state = admin_state;
+            assert!(
+                evpn_inbound_prefix_bound_check("10.0.0.12", &disabled, Some(65001), None)
+                    .is_none(),
+                "admin_state {admin_state} must be skipped"
+            );
+        }
+
+        // Latched-down peers are not administratively disabled and still warn.
+        let mut crashed = ibgp_neg.clone();
+        crashed.admin_state = crate::proto::NeighborAdminState::SessionCrashLatched as i32;
+        assert!(
+            evpn_inbound_prefix_bound_check("10.0.0.13", &crashed, Some(65001), None).is_some()
+        );
+
+        // Advice text checks across max_prefix_action modes.
+        for action in ["", "shutdown", "restart"] {
+            let mut peer = ibgp_neg.clone();
+            peer.max_prefix_action = action.to_string();
+            let check =
+                evpn_inbound_prefix_bound_check("10.0.0.14", &peer, Some(65001), None).unwrap();
+            assert!(
+                check.detail.contains("tears down the session"),
+                "action={action:?}: {}",
+                check.detail
+            );
+            assert!(
+                check.detail.contains("current EVPN route count"),
+                "action={action:?}: {}",
+                check.detail
+            );
+            assert!(
+                check.detail.contains("not \"block\""),
+                "action={action:?}: {}",
+                check.detail
+            );
+        }
+
+        let mut block_peer = ibgp_neg.clone();
+        block_peer.max_prefix_action = "block".to_string();
+        let block_check =
+            evpn_inbound_prefix_bound_check("10.0.0.15", &block_peer, Some(65001), None).unwrap();
+        assert!(
+            block_check.detail.contains("max_prefixes_l2vpn_evpn"),
+            "{}",
+            block_check.detail
+        );
+        assert!(
+            block_check.detail.contains("current EVPN route count"),
+            "{}",
+            block_check.detail
+        );
+        assert!(
+            !block_check
+                .detail
+                .contains("configure max_prefixes_l2vpn_evpn or")
+                && block_check
+                    .detail
+                    .contains("aggregate max_prefixes is rejected in block mode"),
+            "{}",
+            block_check.detail
+        );
+
+        let mut warn_peer = ibgp_neg;
+        warn_peer.max_prefix_action = "warning".to_string();
+        let warn_check =
+            evpn_inbound_prefix_bound_check("10.0.0.16", &warn_peer, Some(65001), None).unwrap();
+        assert!(
+            warn_check.detail.contains("without capping routes"),
+            "{}",
+            warn_check.detail
+        );
+        assert!(
+            warn_check.detail.contains("tears down the session"),
+            "{}",
+            warn_check.detail
+        );
     }
 
     #[test]
     fn evpn_inbound_prefix_bound_unbound_interface_only_checks_effective_config_and_group() {
         let doc: toml::Value = toml::from_str(
             "[peer_groups.evpn-bounded]\nmax_prefixes_l2vpn_evpn = 5000\n\
+             [peer_groups.evpn-zero]\nmax_prefixes_l2vpn_evpn = 0\n\
              [peer_groups.evpn-unbounded]\n\
              [[neighbors]]\ninterface = \"eth0\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\npeer_group = \"evpn-bounded\"\n\
              [[neighbors]]\ninterface = \"eth1\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\npeer_group = \"evpn-unbounded\"\n\
-             [[neighbors]]\ninterface = \"eth2\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\nmax_prefixes_l2vpn_evpn = 1000\n",
+             [[neighbors]]\ninterface = \"eth2\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\nmax_prefixes_l2vpn_evpn = 1000\n\
+             [[neighbors]]\ninterface = \"eth3\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\nmax_prefixes_l2vpn_evpn = 0\n\
+             [[neighbors]]\ninterface = \"eth4\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\npeer_group = \"evpn-zero\"\n\
+             [[neighbors]]\ninterface = \"eth5\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\nmax_prefixes = 0\n",
         )
         .unwrap();
         let unbound = |iface: &str, group: &str| crate::proto::NeighborState {
@@ -13403,6 +13510,24 @@ paths = ["x"]
         // Direct limit on unbound interface-only peer -> no warning.
         assert!(
             evpn_inbound_prefix_bound_check("eth2", &unbound("eth2", ""), Some(65001), Some(&doc))
+                .is_none()
+        );
+        // Zero-valued direct/inherited EVPN or aggregate limit is still finite -> no warning.
+        assert!(
+            evpn_inbound_prefix_bound_check("eth3", &unbound("eth3", ""), Some(65001), Some(&doc))
+                .is_none()
+        );
+        assert!(
+            evpn_inbound_prefix_bound_check(
+                "eth4",
+                &unbound("eth4", "evpn-zero"),
+                Some(65001),
+                Some(&doc),
+            )
+            .is_none()
+        );
+        assert!(
+            evpn_inbound_prefix_bound_check("eth5", &unbound("eth5", ""), Some(65001), Some(&doc))
                 .is_none()
         );
         // Unbounded group on unbound interface-only peer -> warns.
@@ -13482,9 +13607,12 @@ paths = ["x"]
         let p_ebgp = make_peer("192.0.2.14", 65002, false, &["l2vpn_evpn"]);
         // 192.0.2.15: iBGP without EVPN -> ok
         let p_no_evpn = make_peer("192.0.2.15", 65001, false, &["ipv4_unicast"]);
+        // 192.0.2.16: administratively disabled iBGP EVPN -> skipped
+        let mut p_disabled = make_peer("192.0.2.16", 65001, false, &["l2vpn_evpn"]);
+        p_disabled.admin_state = rustbgpd_api::proto::NeighborAdminState::ConfigAdminDown as i32;
 
         *server.state.list_neighbors_response.lock().await =
-            vec![p_ibgp, p_rr, p_group, p_agg, p_ebgp, p_no_evpn];
+            vec![p_ibgp, p_rr, p_group, p_agg, p_ebgp, p_no_evpn, p_disabled];
 
         let output_dir = private_tempdir();
         let (code, manifest) =
