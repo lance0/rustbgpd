@@ -3359,12 +3359,13 @@ view. A filter received while the session is waiting for its outbound sender
 applies to that first advertisement. ORF entries follow prefix-list semantics.
 The first matching entry in sequence order wins. A non-empty list denies a
 prefix with no match. An empty or removed list permits all prefixes.
-`DEFER` installs the filter at once and holds back only the full resend.
-Route changes in the meantime use the new filter: for single-best receivers
-when the best path changes, and for Add-Path, per-client-best, and
-resolved-ORR receivers on any candidate update of the prefix. The sender
-finishes with `IMMEDIATE` or a plain `ROUTE-REFRESH` (RFC 5291 section 6) to
-re-evaluate the remaining prefixes.
+Valid `DEFER` updates install the filter at once and hold back only the full
+resend (a malformed group still resets the installed list and forces a resync
+even with `DEFER`). Route changes in the meantime use the new filter: for
+single-best receivers when the best path changes, and for Add-Path,
+per-client-best, and resolved-ORR receivers on any candidate update of the
+prefix. As receiver, rustbgpd re-evaluates the remaining prefixes when an
+`IMMEDIATE` ORF message or a plain `ROUTE-REFRESH` arrives (RFC 5291 section 6).
 
 Each peer and AFI/SAFI can retain at most **4,096 Address-Prefix ORF entries**,
 including entries accumulated across `DEFER` updates. Replacing an existing

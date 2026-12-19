@@ -334,50 +334,6 @@ async fn orf_immediate_withdraws_now_denied_prefix() {
 }
 
 #[tokio::test]
-async fn orf_defer_does_not_sweep_existing_routes() {
-    let (tx, handle, target, mut out_rx) = orf_setup().await;
-
-    // Gate-lift with permit-all → both advertised.
-    send_peer_orf(
-        &tx,
-        target,
-        WhenToRefresh::Immediate,
-        vec![orf_permit(
-            1,
-            0,
-            32,
-            Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0),
-        )],
-    )
-    .await;
-    let _ = collect_announced(&mut out_rx, 2).await;
-
-    // DEFER deny-all: filter installs, but the existing advertised routes are
-    // NOT swept (RFC 5291 When-to-refresh). No outbound update should arrive.
-    send_peer_orf(
-        &tx,
-        target,
-        WhenToRefresh::Defer,
-        vec![orf_deny(
-            1,
-            0,
-            32,
-            Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0),
-        )],
-    )
-    .await;
-    assert!(
-        tokio::time::timeout(Duration::from_millis(200), out_rx.recv())
-            .await
-            .is_err(),
-        "DEFER must not sweep already-advertised routes"
-    );
-
-    drop(tx);
-    handle.await.unwrap();
-}
-
-#[tokio::test]
 async fn orf_defer_then_plain_refresh_withdraws_now_denied_prefix() {
     let (tx, handle, target, mut out_rx) = orf_setup().await;
 
@@ -4139,14 +4095,25 @@ enum DeferTrigger {
     ConcludingImmediateOrf,
 }
 
-fn defer_ibgp_route(prefix: Ipv4Prefix, src: Ipv4Addr, nh: Ipv4Addr, lp: u32) -> Route {
+fn defer_route(
+    prefix: Ipv4Prefix,
+    src: Ipv4Addr,
+    nh: Ipv4Addr,
+    lp: u32,
+    ebgp: bool,
+    as_num: u32,
+) -> Route {
     let mut route = crate::test_support::make_route_with_lp(prefix, src, lp);
     route.next_hop = IpAddr::V4(nh);
-    route.origin_type = crate::RouteOrigin::Ibgp;
+    route.origin_type = if ebgp {
+        crate::RouteOrigin::Ebgp
+    } else {
+        crate::RouteOrigin::Ibgp
+    };
     route.attributes = AttrSet::new(vec![
         PathAttribute::Origin(Origin::Igp),
         PathAttribute::AsPath(AsPath {
-            segments: vec![AsPathSegment::AsSequence(vec![65100])],
+            segments: vec![AsPathSegment::AsSequence(vec![as_num])],
         }),
         PathAttribute::NextHop(nh),
         PathAttribute::LocalPref(lp),
@@ -4154,27 +4121,46 @@ fn defer_ibgp_route(prefix: Ipv4Prefix, src: Ipv4Addr, nh: Ipv4Addr, lp: u32) ->
     route
 }
 
-fn drain_prefix_counts(
-    rx: &mut mpsc::Receiver<OutboundRouteUpdate>,
-    prefix: Prefix,
-) -> (usize, usize) {
-    let mut announced = 0usize;
-    let mut withdrawn = 0usize;
-    while let Ok(update) = rx.try_recv().map(delivered) {
-        announced += update
-            .announce
-            .iter()
-            .filter(|r| r.prefix == prefix)
-            .count();
-        withdrawn += update
-            .unicast_withdrawals()
-            .filter(|(p, _)| *p == prefix)
-            .count();
-    }
-    (announced, withdrawn)
+#[derive(Default)]
+struct DrainedOutbound {
+    counts: std::collections::BTreeMap<Prefix, (usize, usize)>,
+    saw_v4_eor: bool,
 }
 
-fn register_defer_source(manager: &mut RibManager, session_id: u64, src: Ipv4Addr) {
+impl DrainedOutbound {
+    fn count(&self, prefix: Prefix) -> (usize, usize) {
+        self.counts.get(&prefix).copied().unwrap_or((0, 0))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.counts.is_empty() && !self.saw_v4_eor
+    }
+}
+
+fn drain_outbound(rx: &mut mpsc::Receiver<OutboundRouteUpdate>) -> DrainedOutbound {
+    let mut out = DrainedOutbound::default();
+    while let Ok(update) = rx.try_recv().map(delivered) {
+        for route in update.announce.iter() {
+            out.counts.entry(route.prefix).or_default().0 += 1;
+        }
+        for (prefix, _) in update.unicast_withdrawals() {
+            out.counts.entry(*prefix).or_default().1 += 1;
+        }
+        if update.end_of_rib.contains(&(Afi::Ipv4, Safi::Unicast)) {
+            out.saw_v4_eor = true;
+        }
+    }
+    out
+}
+
+fn register_defer_source(
+    manager: &mut RibManager,
+    session_id: u64,
+    src: Ipv4Addr,
+    ebgp: bool,
+    peer_asn: u32,
+    families: Vec<(Afi, Safi)>,
+) {
     let (stx, _srx) = mpsc::channel(8);
     manager.handle_update(RibUpdate::PeerUp {
         supersedes: None,
@@ -4182,124 +4168,19 @@ fn register_defer_source(manager: &mut RibManager, session_id: u64, src: Ipv4Add
         interpret_rfc1997: true,
         session_id,
         peer: peer_v4(src),
-        peer_asn: 65000,
+        peer_asn,
         peer_router_id: src,
         outbound_tx: stx,
         export_policy: None,
-        sendable_families: ipv4_sendable(),
-        is_ebgp: false,
-        route_reflector_client: true,
+        sendable_families: families,
+        is_ebgp: ebgp,
+        route_reflector_client: !ebgp,
         orr_vantage: None,
         add_path_send_families: Vec::new(),
         add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
-}
-
-fn setup_defer_receiver_manager(
-    kind: DeferReceiverKind,
-    target: PeerId,
-    initial_routes: &[(u64, Ipv4Addr, Route)],
-) -> (RibManager, mpsc::Receiver<OutboundRouteUpdate>) {
-    use crate::orr::fixtures::{B, X};
-
-    let (_tx, rx) = mpsc::channel(64);
-    let mut manager = RibManager::new(
-        rx,
-        dummy_query_rx(),
-        None,
-        Some(Ipv4Addr::new(10, 255, 0, 1)),
-        BgpMetrics::new(),
-    );
-    manager.test_force_ungrouped = false;
-
-    if matches!(kind, DeferReceiverKind::ResolvedOrr) {
-        let bgpls_feed = Ipv4Addr::new(10, 9, 9, 9);
-        let (feed_tx, _feed_rx) = mpsc::channel(8);
-        manager.handle_update(RibUpdate::PeerUp {
-            supersedes: None,
-            per_client_best: false,
-            interpret_rfc1997: true,
-            session_id: 1,
-            peer: peer_v4(bgpls_feed),
-            peer_asn: 65000,
-            peer_router_id: bgpls_feed,
-            outbound_tx: feed_tx,
-            export_policy: None,
-            sendable_families: vec![(Afi::BgpLs, Safi::BgpLs)],
-            is_ebgp: false,
-            route_reflector_client: true,
-            orr_vantage: None,
-            add_path_send_families: Vec::new(),
-            add_path_send_max: 0,
-            negotiated_orf_recv: Vec::new(),
-            negotiated_llgr_families: Vec::new(),
-        });
-        manager.handle_update(RibUpdate::BgpLsRoutesReceived {
-            session_id: 1,
-            peer: peer_v4(bgpls_feed),
-            announced: crate::orr::fixtures::square_topology(bgpls_feed),
-            withdrawn: vec![],
-        });
-    }
-
-    let mut seen_sources = std::collections::BTreeSet::new();
-    for &(session_id, src, ref route) in initial_routes {
-        if seen_sources.insert(src) {
-            register_defer_source(&mut manager, session_id, src);
-        }
-        manager.handle_update(RibUpdate::RoutesReceived {
-            session_id,
-            peer: peer_v4(src),
-            announced: vec![route.clone()],
-            withdrawn: vec![],
-            flowspec_announced: vec![],
-            flowspec_withdrawn: vec![],
-            evpn_announced: vec![],
-            evpn_withdrawn: vec![],
-            validated_with: None,
-        });
-        drain_route_chunks(&mut manager);
-    }
-
-    let (out_tx, mut out_rx) = mpsc::channel(64);
-    let (per_client_best, orr_vantage, add_path_send_families, add_path_send_max) = match kind {
-        DeferReceiverKind::SingleBest => (false, None, Vec::new(), 0),
-        DeferReceiverKind::AddPath => (false, None, vec![((Afi::Ipv4, Safi::Unicast), 2)], 2),
-        DeferReceiverKind::PerClientBest => (true, None, Vec::new(), 0),
-        DeferReceiverKind::ResolvedOrr => (
-            false,
-            Some(IpAddr::V4(Ipv4Addr::new(10, 0, B, X))),
-            Vec::new(),
-            0,
-        ),
-    };
-    manager.handle_update(RibUpdate::PeerUp {
-        supersedes: None,
-        per_client_best,
-        interpret_rfc1997: true,
-        session_id: 10,
-        peer: target,
-        peer_asn: 65000,
-        peer_router_id: Ipv4Addr::new(10, 10, 0, 1),
-        outbound_tx: out_tx,
-        export_policy: None,
-        sendable_families: ipv4_sendable(),
-        is_ebgp: false,
-        route_reflector_client: true,
-        orr_vantage,
-        add_path_send_families,
-        add_path_send_max,
-        negotiated_orf_recv: vec![(Afi::Ipv4, Safi::Unicast)],
-        negotiated_llgr_families: Vec::new(),
-    });
-    assert!(
-        manager.grouped_member_of(target).is_none(),
-        "{kind:?}: ORF receiver must stay ungrouped"
-    );
-    while out_rx.try_recv().map(delivered).is_ok() {}
-    (manager, out_rx)
 }
 
 fn send_defer_routes(
@@ -4323,28 +4204,213 @@ fn send_defer_routes(
     drain_route_chunks(manager);
 }
 
+fn setup_defer_receiver_manager(
+    kind: DeferReceiverKind,
+    target: PeerId,
+    initial_routes: &[(u64, Ipv4Addr, u32, Route)],
+) -> (RibManager, mpsc::Receiver<OutboundRouteUpdate>) {
+    use crate::orr::fixtures::{B, X};
+
+    let is_rs_ebgp = matches!(kind, DeferReceiverKind::PerClientBest);
+    let (_tx, rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 255, 0, 1)),
+        BgpMetrics::new(),
+    );
+    manager.test_force_ungrouped = false;
+
+    if matches!(kind, DeferReceiverKind::ResolvedOrr) {
+        let bgpls_feed = Ipv4Addr::new(10, 9, 9, 9);
+        register_defer_source(
+            &mut manager,
+            1,
+            bgpls_feed,
+            false,
+            65000,
+            vec![(Afi::BgpLs, Safi::BgpLs)],
+        );
+        manager.handle_update(RibUpdate::BgpLsRoutesReceived {
+            session_id: 1,
+            peer: peer_v4(bgpls_feed),
+            announced: crate::orr::fixtures::square_topology(bgpls_feed),
+            withdrawn: vec![],
+        });
+    }
+
+    let mut seen_sources = std::collections::BTreeSet::new();
+    for &(session_id, src, asn, ref route) in initial_routes {
+        if seen_sources.insert(src) {
+            register_defer_source(
+                &mut manager,
+                session_id,
+                src,
+                is_rs_ebgp,
+                asn,
+                ipv4_sendable(),
+            );
+        }
+        send_defer_routes(&mut manager, session_id, src, vec![route.clone()], vec![]);
+    }
+
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let (per_client_best, orr_vantage, add_path_send_families, add_path_send_max) = match kind {
+        DeferReceiverKind::SingleBest => (false, None, Vec::new(), 0),
+        DeferReceiverKind::AddPath => (false, None, vec![((Afi::Ipv4, Safi::Unicast), 2)], 2),
+        DeferReceiverKind::PerClientBest => (true, None, Vec::new(), 0),
+        DeferReceiverKind::ResolvedOrr => (
+            false,
+            Some(IpAddr::V4(Ipv4Addr::new(10, 0, B, X))),
+            Vec::new(),
+            0,
+        ),
+    };
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        per_client_best,
+        interpret_rfc1997: true,
+        session_id: 10,
+        peer: target,
+        peer_asn: if is_rs_ebgp { 65002 } else { 65000 },
+        peer_router_id: Ipv4Addr::new(10, 10, 0, 1),
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families: ipv4_sendable(),
+        is_ebgp: is_rs_ebgp,
+        route_reflector_client: !is_rs_ebgp,
+        orr_vantage,
+        add_path_send_families,
+        add_path_send_max,
+        negotiated_orf_recv: vec![(Afi::Ipv4, Safi::Unicast)],
+        negotiated_llgr_families: Vec::new(),
+    });
+    assert!(
+        manager.grouped_member_of(target).is_none(),
+        "{kind:?}: ORF receiver must stay ungrouped"
+    );
+    let _ = drain_outbound(&mut out_rx);
+    (manager, out_rx)
+}
+
+fn installed_orf_permits(manager: &RibManager, peer: PeerId, prefix: &Prefix) -> bool {
+    manager
+        .peer_orf_filters
+        .get(&peer)
+        .and_then(|by_fam| by_fam.get(&(Afi::Ipv4, Safi::Unicast)))
+        .is_none_or(|filter| filter.permits(prefix))
+}
+
+struct DeferCellResult {
+    on_defer: DrainedOutbound,
+    filter_permits_after_defer: bool,
+    on_trigger: DrainedOutbound,
+}
+
+fn fire_defer_trigger(
+    manager: &mut RibManager,
+    target: PeerId,
+    is_rs_ebgp: bool,
+    trigger: DeferTrigger,
+) {
+    use crate::orr::fixtures::{A, X};
+
+    let p = Ipv4Prefix::new(Ipv4Addr::new(10, 50, 0, 0), 24);
+    let p2 = Ipv4Prefix::new(Ipv4Addr::new(10, 50, 1, 0), 24);
+    let all_v4 = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0);
+    let s2 = Ipv4Addr::new(192, 0, 2, 2);
+    let nh_x = Ipv4Addr::new(10, 0, X, A);
+    match trigger {
+        DeferTrigger::NonBestCandidateUpdate => {
+            // Change S2's attribute (LP 100 -> 150) while keeping it strictly non-best (< S1 LP 200).
+            send_defer_routes(
+                manager,
+                2,
+                s2,
+                vec![defer_route(p, s2, nh_x, 150, is_rs_ebgp, 65102)],
+                vec![],
+            );
+        }
+        DeferTrigger::BestPathChange => {
+            send_defer_routes(
+                manager,
+                2,
+                s2,
+                vec![defer_route(p, s2, nh_x, 300, is_rs_ebgp, 65102)],
+                vec![],
+            );
+        }
+        DeferTrigger::PlainRouteRefresh => {
+            manager.handle_update(RibUpdate::RouteRefreshRequest {
+                peer: target,
+                session_id: 10,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            });
+        }
+        DeferTrigger::ConcludingImmediateOrf => {
+            // Real concluding IMMEDIATE entry denying p2 (seq 1) plus fallback permit (seq 100),
+            // leaving p governed strictly by what DEFER installed (seq 5 deny vs RemoveAll).
+            push_session_orf(
+                manager,
+                target,
+                10,
+                WhenToRefresh::Immediate,
+                vec![vec![
+                    orf_deny(1, 24, 24, p2),
+                    orf_permit(100, 0, 32, all_v4),
+                ]],
+            )
+            .unwrap();
+        }
+    }
+}
+
 fn run_defer_matrix_cell(
     kind: DeferReceiverKind,
     dir: DeferDirection,
     trigger: DeferTrigger,
-) -> ((usize, usize), (usize, usize)) {
+) -> DeferCellResult {
     use crate::orr::fixtures::{A, X, Y};
 
+    let is_rs_ebgp = matches!(kind, DeferReceiverKind::PerClientBest);
     let p = Ipv4Prefix::new(Ipv4Addr::new(10, 50, 0, 0), 24);
-    let p_key = Prefix::V4(p);
+    let p2 = Ipv4Prefix::new(Ipv4Addr::new(10, 50, 1, 0), 24);
+    let (p_key, companion_key) = (Prefix::V4(p), Prefix::V4(p2));
     let all_v4 = Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0);
-    let s1 = Ipv4Addr::new(192, 0, 2, 1);
-    let s2 = Ipv4Addr::new(192, 0, 2, 2);
-    let nh_y = Ipv4Addr::new(10, 0, Y, A);
-    let nh_x = Ipv4Addr::new(10, 0, X, A);
+    let (s1, s2) = (Ipv4Addr::new(192, 0, 2, 1), Ipv4Addr::new(192, 0, 2, 2));
+    let (asn1, asn2) = if is_rs_ebgp {
+        (65101, 65102)
+    } else {
+        (65000, 65000)
+    };
+    let (nh_y, nh_x) = (Ipv4Addr::new(10, 0, Y, A), Ipv4Addr::new(10, 0, X, A));
     let target = peer_v4(Ipv4Addr::new(10, 10, 0, 1));
 
     let (mut manager, mut out_rx) = setup_defer_receiver_manager(
         kind,
         target,
         &[
-            (1, s1, defer_ibgp_route(p, s1, nh_y, 200)),
-            (2, s2, defer_ibgp_route(p, s2, nh_x, 100)),
+            (
+                1,
+                s1,
+                asn1,
+                defer_route(p, s1, nh_y, 200, is_rs_ebgp, 65101),
+            ),
+            (
+                2,
+                s2,
+                asn2,
+                defer_route(p, s2, nh_x, 100, is_rs_ebgp, 65102),
+            ),
+            (
+                1,
+                s1,
+                asn1,
+                defer_route(p2, s1, nh_y, 200, is_rs_ebgp, 65101),
+            ),
         ],
     );
 
@@ -4367,10 +4433,11 @@ fn run_defer_matrix_cell(
     } else {
         1
     };
-    let init_counts = drain_prefix_counts(&mut out_rx, p_key);
+    let init = drain_outbound(&mut out_rx);
+    assert_eq!(init.count(companion_key), (1, 0));
     match dir {
-        DeferDirection::PermitToDeny => assert_eq!(init_counts, (expected_paths, 0)),
-        DeferDirection::DenyToPermit => assert_eq!(init_counts, (0, 0)),
+        DeferDirection::PermitToDeny => assert_eq!(init.count(p_key), (expected_paths, 0)),
+        DeferDirection::DenyToPermit => assert_eq!(init.count(p_key), (0, 0)),
     }
 
     let defer_entries = match dir {
@@ -4385,58 +4452,25 @@ fn run_defer_matrix_cell(
         vec![defer_entries],
     )
     .unwrap();
-    let on_defer = drain_prefix_counts(&mut out_rx, p_key);
+    let on_defer = drain_outbound(&mut out_rx);
+    let filter_permits_after_defer = installed_orf_permits(&manager, target, &p_key);
 
-    let on_trigger = match trigger {
-        DeferTrigger::NonBestCandidateUpdate => {
-            send_defer_routes(
-                &mut manager,
-                2,
-                s2,
-                vec![defer_ibgp_route(p, s2, nh_x, 100)],
-                vec![],
-            );
-            drain_prefix_counts(&mut out_rx, p_key)
-        }
-        DeferTrigger::BestPathChange => {
-            send_defer_routes(
-                &mut manager,
-                2,
-                s2,
-                vec![defer_ibgp_route(p, s2, nh_x, 300)],
-                vec![],
-            );
-            drain_prefix_counts(&mut out_rx, p_key)
-        }
-        DeferTrigger::PlainRouteRefresh => {
-            manager.handle_update(RibUpdate::RouteRefreshRequest {
-                peer: target,
-                session_id: 10,
-                afi: Afi::Ipv4,
-                safi: Safi::Unicast,
-                queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            });
-            drain_prefix_counts(&mut out_rx, p_key)
-        }
-        DeferTrigger::ConcludingImmediateOrf => {
-            push_session_orf(
-                &mut manager,
-                target,
-                10,
-                WhenToRefresh::Immediate,
-                vec![vec![]],
-            )
-            .unwrap();
-            drain_prefix_counts(&mut out_rx, p_key)
-        }
-    };
+    fire_defer_trigger(&mut manager, target, is_rs_ebgp, trigger);
 
-    (on_defer, on_trigger)
+    DeferCellResult {
+        on_defer,
+        filter_permits_after_defer,
+        on_trigger: drain_outbound(&mut out_rx),
+    }
 }
 
 #[test]
 fn orf_defer_receiver_matrix_pins_live_update_and_sweep_behavior() {
+    let p_key = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 50, 0, 0), 24));
+    let companion_key = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 50, 1, 0), 24));
+    let mut failures = Vec::new();
     for dir in [DeferDirection::PermitToDeny, DeferDirection::DenyToPermit] {
+        let expected_permit = matches!(dir, DeferDirection::DenyToPermit);
         for kind in [
             DeferReceiverKind::SingleBest,
             DeferReceiverKind::AddPath,
@@ -4458,13 +4492,18 @@ fn orf_defer_receiver_matrix_pins_live_update_and_sweep_behavior() {
                 DeferTrigger::PlainRouteRefresh,
                 DeferTrigger::ConcludingImmediateOrf,
             ] {
-                let (on_defer, on_trigger) = run_defer_matrix_cell(kind, dir, trigger);
-                assert_eq!(
-                    on_defer,
-                    (0, 0),
-                    "{dir:?} {kind:?} {trigger:?}: DEFER must hold back the full resend"
-                );
-                let expected = if matches!(
+                let res = run_defer_matrix_cell(kind, dir, trigger);
+                let mut cell_errs = Vec::new();
+                if !res.on_defer.is_empty() {
+                    cell_errs.push(format!("on_defer={:?}", res.on_defer.counts));
+                }
+                if res.filter_permits_after_defer != expected_permit {
+                    cell_errs.push(format!(
+                        "filter_permits={} (expected {expected_permit})",
+                        res.filter_permits_after_defer
+                    ));
+                }
+                let expected_p = if matches!(
                     (kind, trigger),
                     (
                         DeferReceiverKind::SingleBest,
@@ -4475,13 +4514,43 @@ fn orf_defer_receiver_matrix_pins_live_update_and_sweep_behavior() {
                 } else {
                     applied
                 };
-                assert_eq!(
-                    on_trigger, expected,
-                    "{dir:?} {kind:?} {trigger:?}: unexpected post-DEFER output"
-                );
+                if res.on_trigger.count(p_key) != expected_p {
+                    cell_errs.push(format!(
+                        "p={:?} (expected {expected_p:?})",
+                        res.on_trigger.count(p_key)
+                    ));
+                }
+                let (expected_c, expected_eor) = match trigger {
+                    DeferTrigger::PlainRouteRefresh => ((1, 0), Some(true)),
+                    DeferTrigger::ConcludingImmediateOrf => ((0, 1), Some(false)),
+                    DeferTrigger::NonBestCandidateUpdate | DeferTrigger::BestPathChange => {
+                        ((0, 0), None)
+                    }
+                };
+                if res.on_trigger.count(companion_key) != expected_c {
+                    cell_errs.push(format!(
+                        "companion={:?} (expected {expected_c:?})",
+                        res.on_trigger.count(companion_key)
+                    ));
+                }
+                if expected_eor.is_some_and(|want| res.on_trigger.saw_v4_eor != want) {
+                    cell_errs.push(format!("saw_v4_eor={}", res.on_trigger.saw_v4_eor));
+                }
+                if !cell_errs.is_empty() {
+                    failures.push(format!(
+                        "{dir:?}/{kind:?}/{trigger:?}: {}",
+                        cell_errs.join(", ")
+                    ));
+                }
             }
         }
     }
+    assert!(
+        failures.is_empty(),
+        "{} matrix cell(s) failed:\n{}",
+        failures.len(),
+        failures.join("\n")
+    );
 }
 
 #[test]
@@ -4497,7 +4566,7 @@ fn orf_defer_applies_on_source_withdrawal_and_fallback_selection() {
     let (mut manager, mut out_rx) = setup_defer_receiver_manager(
         DeferReceiverKind::SingleBest,
         target,
-        &[(1, s1, defer_ibgp_route(p, s1, s1, 200))],
+        &[(1, s1, 65000, defer_route(p, s1, s1, 200, false, 65100))],
     );
     push_session_orf(
         &mut manager,
@@ -4507,7 +4576,7 @@ fn orf_defer_applies_on_source_withdrawal_and_fallback_selection() {
         vec![vec![orf_permit(10, 0, 32, all_v4)]],
     )
     .unwrap();
-    assert_eq!(drain_prefix_counts(&mut out_rx, p_key), (1, 0));
+    assert_eq!(drain_outbound(&mut out_rx).count(p_key), (1, 0));
     push_session_orf(
         &mut manager,
         target,
@@ -4516,10 +4585,10 @@ fn orf_defer_applies_on_source_withdrawal_and_fallback_selection() {
         vec![vec![orf_deny(5, 24, 24, p)]],
     )
     .unwrap();
-    assert_eq!(drain_prefix_counts(&mut out_rx, p_key), (0, 0));
+    assert!(drain_outbound(&mut out_rx).is_empty());
     send_defer_routes(&mut manager, 1, s1, vec![], vec![(p_key, 0)]);
     assert_eq!(
-        drain_prefix_counts(&mut out_rx, p_key),
+        drain_outbound(&mut out_rx).count(p_key),
         (0, 1),
         "withdrawing the sole advertised path after DEFER deny must still withdraw it"
     );
@@ -4530,8 +4599,8 @@ fn orf_defer_applies_on_source_withdrawal_and_fallback_selection() {
             DeferReceiverKind::SingleBest,
             target,
             &[
-                (1, s1, defer_ibgp_route(p, s1, s1, 200)),
-                (2, s2, defer_ibgp_route(p, s2, s2, 100)),
+                (1, s1, 65000, defer_route(p, s1, s1, 200, false, 65100)),
+                (2, s2, 65000, defer_route(p, s2, s2, 100, false, 65100)),
             ],
         );
         let init_entries = match dir {
@@ -4548,7 +4617,7 @@ fn orf_defer_applies_on_source_withdrawal_and_fallback_selection() {
             vec![init_entries],
         )
         .unwrap();
-        let _ = drain_prefix_counts(&mut out_rx, p_key);
+        let _ = drain_outbound(&mut out_rx);
         let defer_entries = match dir {
             DeferDirection::PermitToDeny => vec![orf_deny(5, 24, 24, p)],
             DeferDirection::DenyToPermit => vec![orf_remove_all()],
@@ -4561,14 +4630,14 @@ fn orf_defer_applies_on_source_withdrawal_and_fallback_selection() {
             vec![defer_entries],
         )
         .unwrap();
-        assert_eq!(drain_prefix_counts(&mut out_rx, p_key), (0, 0));
+        assert!(drain_outbound(&mut out_rx).is_empty());
         send_defer_routes(&mut manager, 1, s1, vec![], vec![(p_key, 0)]);
         let expected = match dir {
             DeferDirection::PermitToDeny => (0, 1),
             DeferDirection::DenyToPermit => (1, 0),
         };
         assert_eq!(
-            drain_prefix_counts(&mut out_rx, p_key),
+            drain_outbound(&mut out_rx).count(p_key),
             expected,
             "{dir:?}: fallback selection after winning-source withdrawal must use the DEFER filter"
         );
@@ -4590,11 +4659,11 @@ fn orf_defer_multi_entry_message_applies_on_update_then_refresh() {
         DeferReceiverKind::SingleBest,
         target,
         &[
-            (1, s1, defer_ibgp_route(p1, s1, s1, 200)),
-            (1, s1, defer_ibgp_route(p2, s1, s1, 200)),
+            (1, s1, 65000, defer_route(p1, s1, s1, 200, false, 65100)),
+            (1, s1, 65000, defer_route(p2, s1, s1, 200, false, 65100)),
         ],
     );
-    register_defer_source(&mut manager, 2, s2);
+    register_defer_source(&mut manager, 2, s2, false, 65000, ipv4_sendable());
 
     // Initial filter: permit p1, deny p2.
     push_session_orf(
@@ -4608,14 +4677,8 @@ fn orf_defer_multi_entry_message_applies_on_update_then_refresh() {
         ]],
     )
     .unwrap();
-    let updates: Vec<_> = std::iter::from_fn(|| out_rx.try_recv().ok().map(delivered)).collect();
-    assert_eq!(
-        updates
-            .iter()
-            .flat_map(|u| u.announce.iter().map(|r| r.prefix))
-            .collect::<Vec<_>>(),
-        vec![p1_key]
-    );
+    let init = drain_outbound(&mut out_rx);
+    assert_eq!((init.count(p1_key), init.count(p2_key)), ((1, 0), (0, 0)));
 
     // Single DEFER message flipping both prefixes: deny p1 (seq 5) and permit p2 (seq 6).
     push_session_orf(
@@ -4627,7 +4690,7 @@ fn orf_defer_multi_entry_message_applies_on_update_then_refresh() {
     )
     .unwrap();
     assert!(
-        out_rx.try_recv().is_err(),
+        drain_outbound(&mut out_rx).is_empty(),
         "multi-entry DEFER must not sweep"
     );
 
@@ -4636,13 +4699,14 @@ fn orf_defer_multi_entry_message_applies_on_update_then_refresh() {
         &mut manager,
         2,
         s2,
-        vec![defer_ibgp_route(p1, s2, s2, 300)],
+        vec![defer_route(p1, s2, s2, 300, false, 65100)],
         vec![],
     );
-    assert_eq!(drain_prefix_counts(&mut out_rx, p1_key), (0, 1));
-    assert_eq!(drain_prefix_counts(&mut out_rx, p2_key), (0, 0));
+    let after_update = drain_outbound(&mut out_rx);
+    assert_eq!(after_update.count(p1_key), (0, 1));
+    assert_eq!(after_update.count(p2_key), (0, 0));
 
-    // Plain ROUTE-REFRESH sweeps the remaining deferred permit for p2.
+    // Plain ROUTE-REFRESH sweeps the remaining deferred permit for p2 and leaves p1 absent.
     manager.handle_update(RibUpdate::RouteRefreshRequest {
         peer: target,
         session_id: 10,
@@ -4650,7 +4714,9 @@ fn orf_defer_multi_entry_message_applies_on_update_then_refresh() {
         safi: Safi::Unicast,
         queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
     });
-    assert_eq!(drain_prefix_counts(&mut out_rx, p2_key), (1, 0));
+    let after_refresh = drain_outbound(&mut out_rx);
+    assert_eq!(after_refresh.count(p1_key), (0, 0));
+    assert_eq!(after_refresh.count(p2_key), (1, 0));
 }
 
 #[test]
@@ -4667,8 +4733,8 @@ fn orf_defer_uncommitted_filter_does_not_survive_peer_down_reconnect() {
         DeferReceiverKind::SingleBest,
         target,
         &[
-            (1, s1, defer_ibgp_route(p1, s1, s1, 200)),
-            (1, s1, defer_ibgp_route(p2, s1, s1, 200)),
+            (1, s1, 65000, defer_route(p1, s1, s1, 200, false, 65100)),
+            (1, s1, 65000, defer_route(p2, s1, s1, 200, false, 65100)),
         ],
     );
     push_session_orf(
@@ -4679,10 +4745,11 @@ fn orf_defer_uncommitted_filter_does_not_survive_peer_down_reconnect() {
         vec![vec![orf_permit(10, 0, 32, all_v4)]],
     )
     .unwrap();
-    while out_rx.try_recv().map(delivered).is_ok() {}
+    let init = drain_outbound(&mut out_rx);
+    assert_eq!((init.count(p1_key), init.count(p2_key)), ((1, 0), (1, 0)));
 
-    // Install a restrictive DEFER filter on session 10 without sweeping, then
-    // drop and reconnect with ORF negotiated on session 11.
+    // Install a restrictive DEFER filter on session 10 without sweeping: verify
+    // it is installed immediately and the old channel stays silent before PeerDown.
     push_session_orf(
         &mut manager,
         target,
@@ -4691,6 +4758,16 @@ fn orf_defer_uncommitted_filter_does_not_survive_peer_down_reconnect() {
         vec![vec![orf_deny(1, 0, 32, all_v4)]],
     )
     .unwrap();
+    assert!(
+        !installed_orf_permits(&manager, target, &p1_key)
+            && !installed_orf_permits(&manager, target, &p2_key),
+        "DEFER deny filter must be installed before PeerDown"
+    );
+    assert!(
+        drain_outbound(&mut out_rx).is_empty(),
+        "DEFER must keep the old channel silent before PeerDown"
+    );
+
     manager.handle_update(RibUpdate::PeerDown {
         peer: target,
         session_id: 10,
@@ -4717,7 +4794,7 @@ fn orf_defer_uncommitted_filter_does_not_survive_peer_down_reconnect() {
         negotiated_orf_recv: vec![(Afi::Ipv4, Safi::Unicast)],
         negotiated_llgr_families: Vec::new(),
     });
-    while reconnect_rx.try_recv().map(delivered).is_ok() {}
+    let _ = drain_outbound(&mut reconnect_rx);
     manager.handle_update(RibUpdate::RouteRefreshRequest {
         peer: target,
         session_id: 11,
@@ -4725,20 +4802,10 @@ fn orf_defer_uncommitted_filter_does_not_survive_peer_down_reconnect() {
         safi: Safi::Unicast,
         queued: Arc::new(std::sync::atomic::AtomicBool::new(true)),
     });
-    let mut announced: Vec<Prefix> =
-        std::iter::from_fn(|| reconnect_rx.try_recv().ok().map(delivered))
-            .flat_map(|u| {
-                u.announce
-                    .iter()
-                    .map(|r| r.prefix)
-                    .collect::<Vec<_>>()
-                    .into_iter()
-            })
-            .collect();
-    announced.sort();
+    let reconnected = drain_outbound(&mut reconnect_rx);
     assert_eq!(
-        announced,
-        vec![p1_key, p2_key],
+        (reconnected.count(p1_key), reconnected.count(p2_key)),
+        ((1, 0), (1, 0)),
         "reconnect after an uncommitted DEFER filter must start with a clean filter"
     );
 }
