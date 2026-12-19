@@ -1,5 +1,6 @@
 //! The old session still owes replay when the replacement establishes.
 //! Hold End-of-RIB throughout: only the transaction can remove its stale row.
+use super::staged_commit::{commit, stage};
 use super::*;
 use crate::peer_manager::tests::collision::deny_one_prefix_chain;
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
@@ -13,22 +14,7 @@ async fn staged_takeover(idle_first: bool) -> (Retained, TcpStream, u64, Vec<Res
         Box::pin(established_source(make_config(SOURCE, SOURCE_ASN), open)).await;
     let mgr = &mut fixture.mgr;
     let supplier = mgr.peers[&key(SOURCE)].session_id();
-    mgr.config_snapshot_staged = true;
-    let (reply, applied) = oneshot::channel();
-    let _ = Box::pin(
-        mgr.dispatch_command(PeerManagerCommand::ApplyPolicyImpactSnapshot {
-            static_targets: vec![ResolvedPeerPolicy {
-                address: SOURCE,
-                interface: None,
-                import_policy: Some(deny_one_prefix_chain()),
-                export_policy: None,
-            }],
-            dynamic_ranges: vec![],
-            reply,
-        }),
-    )
-    .await;
-    let priors = applied.await.unwrap().unwrap();
+    let priors = stage(mgr, deny_one_prefix_chain()).await;
     let mut open = restarting_open();
     open.capabilities.push(Capability::RouteRefresh);
     let (new, candidate) = if idle_first {
@@ -50,13 +36,6 @@ async fn staged_takeover(idle_first: bool) -> (Retained, TcpStream, u64, Vec<Res
     assert_eq!(retained.stale_routes, 1);
     assert_eq!(loc_rib_count(&fixture.rib_tx).await, 1);
     (fixture, new, supplier, priors)
-}
-
-async fn commit(mgr: &mut PeerManager) -> Result<(), RuntimeConfigPolicyFailureCode> {
-    let (reply, committed) = oneshot::channel();
-    let _ = Box::pin(mgr.dispatch_command(PeerManagerCommand::CommitConfigSnapshotStage { reply }))
-        .await;
-    committed.await.unwrap()
 }
 
 #[tokio::test]
@@ -116,6 +95,7 @@ async fn takeover_commit_needs_confirmation_for_the_original_supplier() {
         let RibUpdate::EndRetainedThrough {
             peer,
             through,
+            before_redial: None,
             reply,
         } = update
         else {
@@ -136,6 +116,7 @@ async fn takeover_commit_needs_confirmation_for_the_original_supplier() {
                 .send(RibUpdate::EndRetainedThrough {
                     peer,
                     through,
+                    before_redial: None,
                     reply,
                 })
                 .await

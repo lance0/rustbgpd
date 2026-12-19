@@ -341,6 +341,7 @@ async fn an_unconfirmed_end_is_retried_without_widening_the_watermark() {
         let RibUpdate::EndRetainedThrough {
             peer: target,
             through: bound,
+            before_redial: None,
             reply,
         } = update
         else {

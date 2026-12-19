@@ -2638,6 +2638,7 @@ impl PeerManager {
                                 RibUpdate::EndRetainedThrough {
                                     peer,
                                     through,
+                                    before_redial: None,
                                     reply,
                                 },
                             )
@@ -2702,6 +2703,9 @@ impl PeerManager {
     ) -> Result<(), rustbgpd_transport::PeerCommandError> {
         let settled = self.end_import_changed_retention_claim(peer_key).await;
         if settled.is_ok() {
+            if let Some(peer) = self.peers.get(peer_key) {
+                peer.handle().retained_connection_state().settle_redial();
+            }
             self.outstanding_import_retention.remove(peer_key);
         } else {
             self.outstanding_import_retention.insert(peer_key.clone());
@@ -2713,6 +2717,13 @@ impl PeerManager {
     /// actors settle the restore separately, including any replay still due.
     /// Outstanding claims from earlier committed transactions stay owed.
     pub(super) fn discard_pending_import_retention(&mut self) {
+        for key in &self.pending_import_retention {
+            if !self.outstanding_import_retention.contains(key)
+                && let Some(peer) = self.peers.get(key)
+            {
+                peer.handle().retained_connection_state().settle_redial();
+            }
+        }
         self.pending_import_retention.clear();
         self.retention.pending_imports.clear();
         self.retention.claim_on_retirement.clear();
@@ -2735,13 +2746,20 @@ impl PeerManager {
         let commands = managed.handle().commands_sender();
         let (reply_tx, reply_rx) = oneshot::channel();
         let round_trip = async move {
+            use rustbgpd_transport::PeerCommandError;
             commands
                 .send(rustbgpd_transport::PeerCommand::PurgeImportRetention { reply: reply_tx })
                 .await
-                .map_err(|_| rustbgpd_transport::PeerCommandError::SessionExited)?;
-            reply_rx
-                .await
-                .map_err(|_| rustbgpd_transport::PeerCommandError::ReplyDropped)?
+                .map_err(|_| PeerCommandError::SessionExited)?;
+            let lost = |_| PeerCommandError::ReplyDropped;
+            if let Some(receipt) = reply_rx.await.map_err(lost)??
+                && receipt.await.map_err(lost)? == rustbgpd_rib::RetainedEnd::Unproven
+            {
+                return Err(PeerCommandError::CommandFailed(
+                    "retained route supplier unproven".to_owned(),
+                ));
+            }
+            Ok(())
         };
         let result = match self
             .hot_apply_session_policy(round_trip, "purge_import_retention")

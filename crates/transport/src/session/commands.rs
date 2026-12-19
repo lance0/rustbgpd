@@ -2183,16 +2183,27 @@ impl PeerSession {
                     let _ = self.send_to_rib(RibUpdate::EndRetainedThrough {
                         peer,
                         through,
+                        before_redial: None,
                         reply,
                     });
                 }
                 ControlFlow::Continue(())
             }
             PeerCommand::PurgeImportRetention { reply } => {
-                let result = if self.gr_retained_connection.import_purge() {
-                    self.purge_retained_routes_owner_checked()
+                let result = if let Some((through, boundary)) = self.gr_retained_connection.redial()
+                {
+                    let (reply, receipt) = tokio::sync::oneshot::channel();
+                    let _ = self.send_to_rib(RibUpdate::EndRetainedThrough {
+                        peer: self.rib_peer(),
+                        through,
+                        before_redial: Some(boundary),
+                        reply,
+                    });
+                    Ok(Some(receipt))
+                } else if self.gr_retained_connection.import_purge() {
+                    self.purge_retained_routes_owner_checked().map(|()| None)
                 } else {
-                    Ok(())
+                    Ok(None)
                 };
                 let _ = reply.send(result);
                 ControlFlow::Continue(())

@@ -4548,7 +4548,7 @@ fn spawn_honor_test_session(
                     PeerCommand::PurgeImportRetention { reply },
                 ) => {
                     tokio::time::sleep(Duration::from_millis(400)).await;
-                    let _ = reply.send(Ok(()));
+                    let _ = reply.send(Ok(None));
                 }
                 (_, cmd) => {
                     if let PeerCommand::UpdateImportPolicy { policy, .. } = &cmd {
@@ -5333,7 +5333,7 @@ fn insert_purge_session(
                 PeerCommand::PurgeImportRetention { reply } => {
                     session.attempts.fetch_add(1, Ordering::SeqCst);
                     if session.answers.load(Ordering::SeqCst) {
-                        let _ = reply.send(Ok(()));
+                        let _ = reply.send(Ok(None));
                     } else {
                         parked.push(reply);
                     }
