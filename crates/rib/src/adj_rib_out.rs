@@ -221,10 +221,6 @@ type EvpnGrowthProbe = (Vec<usize>, usize, Vec<usize>);
 #[cfg(test)]
 type LabeledGrowthProbe = (Vec<usize>, usize, Vec<usize>, usize, Vec<usize>);
 
-/// Most EVPN or labeled route slots the slab's first segment holds before
-/// it is given the whole segment: see [`reserve_body_slots`].
-const FIRST_SEGMENT_AT: usize = 1 << 13;
-
 // One stored EVPN or labeled route and one index entry. A change to either
 // changes the memory per advertised route and the bytes an index rehash moves.
 #[cfg(all(target_os = "linux", target_pointer_width = "64"))]
@@ -234,41 +230,6 @@ const _: () = {
     assert!(std::mem::size_of::<Option<LabeledRibRoute>>() == 136);
     assert!(std::mem::size_of::<(LabeledRibRouteKey, u32)>() == 28);
 };
-
-/// Give a per-receiver route-body slab room for `additional` routes that are
-/// new to its index. Both the batch reserve and a single insert size it here.
-///
-/// Growing the first segment can copy its routes, so its capacity is a power
-/// of two of at most `FIRST_SEGMENT_AT` slots, or the whole segment.
-/// The first request past that threshold grows the segment once, with at
-/// most `FIRST_SEGMENT_AT` initialized slots (1.18 MB). Vacant slots
-/// count toward the room available for new routes.
-fn reserve_body_slots<T>(
-    bodies: &mut RouteSlab<T>,
-    additional: usize,
-    checkpoint: &mut impl FnMut(),
-) {
-    let rows = bodies.len() + additional;
-    if rows <= bodies.slot_count() {
-        return;
-    }
-    let slots = if rows > FIRST_SEGMENT_AT {
-        rows.max(SEGMENT)
-    } else {
-        rows.next_power_of_two().max(4)
-    };
-    bodies.reserve_with(slots - bodies.len(), checkpoint);
-}
-
-/// Store the route of a key that is new to its slab-backed index.
-fn new_body_slot<T>(bodies: &mut RouteSlab<T>, route: &mut Option<T>) -> u32 {
-    if bodies.slot_count() == FIRST_SEGMENT_AT {
-        // No reserve covered this insert. Below this the slab doubles the
-        // first segment itself, to the sizes the policy allows.
-        reserve_body_slots(bodies, 1, &mut || {});
-    }
-    bodies.insert(route.take().expect("a new key stores its route once"))
-}
 
 /// The route an EVPN index entry names.
 fn evpn_body(bodies: &RouteSlab<EvpnRibRoute>, handle: u32) -> &EvpnRibRoute {
@@ -1005,14 +966,13 @@ impl AdjRibOut {
         Self::with_capacity(peer, 0)
     }
 
-    /// Create a new Adj-RIB-Out with pre-sized capacity.
-    ///
-    /// Use `LocRib::len()` for an authoritative per-peer unicast table. A
-    /// freshly installed grouped peer's private table owns only the other
-    /// address families, so it starts with zero unicast capacity; the shared
-    /// group table carries the Loc-RIB-sized reservation. Group transfer
-    /// releases an existing private reservation; a later return to the
-    /// per-peer path grows the private table again from empty.
+    /// A Loc-RIB estimate can be large even when export admits no routes.
+    /// Allocate at most one segment before the checkpointed batch reserve.
+    pub(crate) fn with_hint(peer: PeerId, rows: usize) -> Self {
+        Self::with_capacity(peer, rows.min(SEGMENT))
+    }
+
+    /// Create a new Adj-RIB-Out with pre-sized unicast capacity.
     #[must_use]
     pub fn with_capacity(peer: PeerId, capacity: usize) -> Self {
         Self {
@@ -2174,15 +2134,30 @@ impl AdjRibOut {
     /// Reserve the EVPN index and route slots for a known outbound batch.
     pub(crate) fn reserve_evpn_with(&mut self, additional: usize, checkpoint: &mut impl FnMut()) {
         self.evpn_index.reserve_count_with(additional, checkpoint);
-        reserve_body_slots(&mut self.evpn_bodies, additional, checkpoint);
+        // Keep the first segment on the same powers of two as single
+        // inserts. Later segments are always allocated whole.
+        let bodies = &mut self.evpn_bodies;
+        let rows = bodies.len() + additional;
+        if rows > bodies.slot_count() {
+            let slots = if rows < SEGMENT {
+                rows.next_power_of_two().max(4)
+            } else {
+                rows
+            };
+            bodies.reserve_with(slots - bodies.len(), checkpoint);
+        }
     }
 
     /// Insert or replace an advertised EVPN route.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a new route needs a slot beyond the slab's `u32` handle space.
     pub fn insert_evpn(&mut self, route: EvpnRibRoute) {
         let bodies = &mut self.evpn_bodies;
         let key = route.key();
         let mut route = Some(route);
-        let new_slot = || new_body_slot(bodies, &mut route);
+        let new_slot = || bodies.insert(route.take().expect("a new key stores its route once"));
         let handle = *self.evpn_index.get_or_insert_with(key, new_slot);
         if let Some(route) = route {
             bodies.set(handle, route);
@@ -3882,8 +3857,10 @@ mod tests {
         }
     }
 
-    /// A small EVPN table keeps a small slab; the first segment is reserved
-    /// whole only once the table reaches `EVPN_FIRST_SEGMENT_AT` rows.
+    /// The last doubling fills the first segment.
+    const FIRST_SEGMENT_AT: usize = SEGMENT / 2;
+
+    /// A small EVPN table keeps a small slab until it needs the second half.
     #[test]
     fn evpn_slab_reserves_its_first_segment_once() {
         let mut rib = AdjRibOut::new(PeerId::from_addr(IpAddr::V4(Ipv4Addr::LOCALHOST)));
@@ -3956,7 +3933,7 @@ mod tests {
 
         /// A reserve is checkpointed, so its bound is on what it moves
         /// between two checkpoints: the slab's first segment, at most
-        /// `EVPN_FIRST_SEGMENT_AT` slots (1.18 MB), or the index's one
+        /// `FIRST_SEGMENT_AT` slots (288 KiB), or the index's one
         /// table when it splits, under 16,384 entries (1.11 MB). Index
         /// tables regrow one entry per checkpoint, several tables in one
         /// call, so their sum has no fixed bound and is only recorded.
@@ -4009,7 +3986,7 @@ mod tests {
         }
 
         /// The first segment was made whole once if the table passed
-        /// `EVPN_FIRST_SEGMENT_AT` slots, and never otherwise.
+        /// `FIRST_SEGMENT_AT` slots.
         fn assert_promoted_once(&self) {
             let passed = self.rib.evpn_bodies.slot_count() > FIRST_SEGMENT_AT;
             assert!(self.promotions <= 1, "{} promotions", self.promotions);
@@ -4020,9 +3997,7 @@ mod tests {
     /// Consecutive commits under a readiness owner reserve 1,024 new rows
     /// each, from empty to past two slab segments. The slab's
     /// first segment is made whole once, inside the reserve of the message
-    /// that crosses `EVPN_FIRST_SEGMENT_AT` rows.
-    /// Red proof: the old reserve grew the segment to 16,384 slots and
-    /// its first insert immediately resized it again (2,359,296 B charge).
+    /// that crosses `FIRST_SEGMENT_AT` rows.
     #[test]
     fn evpn_batched_commits_promote_the_slab_inside_the_reserve() {
         const BATCH: usize = 1024;
@@ -4046,10 +4021,8 @@ mod tests {
         assert!(routes_moved < 2 * FIRST_SEGMENT_AT * EVPN_SLOT_BYTES);
     }
 
-    /// One reserve larger than `EVPN_FIRST_SEGMENT_AT` on an empty table
-    /// allocates the first segment whole, so filling it moves no route.
-    /// Red proof: expanding a 20,000-slot allocation in the insert after
-    /// 8,192 rows incurs a 2,880,000 B charge.
+    /// A large reserve on an empty table allocates whole segments, so
+    /// filling them moves no route.
     #[test]
     fn evpn_large_first_reserve_leaves_no_route_to_move() {
         let mut run = EvpnCommits::new();
@@ -4061,14 +4034,12 @@ mod tests {
 
     /// Reserves of mixed sizes, some filled, some partly filled and some
     /// not at all, with inserts no reserve covers in between.
-    /// Red proof: a reserve that lets the slab double an 8,191-slot
-    /// segment incurs a 16,382-slot charge (2,359,008 B) at promotion.
     #[test]
     fn evpn_interleaved_reserves_keep_every_call_bounded() {
         let mut run = EvpnCommits::new();
         for (reserve, insert) in [
             (1, 1),
-            (8190, 8190),
+            (FIRST_SEGMENT_AT - 2, FIRST_SEGMENT_AT - 2),
             (1, 1),
             (300, 0),
             (0, 0),
@@ -4088,7 +4059,7 @@ mod tests {
 
         // Small reserves below the threshold, then one that crosses it.
         let mut run = EvpnCommits::new();
-        for (reserve, insert) in [(700, 700), (5000, 4000), (3000, 3000), (1, 0), (1000, 1000)] {
+        for (reserve, insert) in [(700, 700), (900, 800), (500, 500), (1, 0), (1000, 1000)] {
             run.reserve(reserve);
             run.insert_new(insert);
         }
@@ -4097,10 +4068,7 @@ mod tests {
 
     /// Freed slots are reused before the slab grows: a reserve they cover
     /// moves nothing and does not promote, the inserts that reuse them
-    /// move no route, and the reserve that first needs slot 8,193 promotes.
-    /// Red proof: counting slots instead of rows grows the segment at the
-    /// covered reserve. The old insert-only promotion grew it at the first
-    /// insert that reused a vacancy. Each incurs a 1,179,648 B charge.
+    /// move no route, and the first reserve beyond half a segment promotes.
     #[test]
     fn evpn_reserve_counts_freed_slots_before_promoting() {
         const BATCH: usize = 1024;
@@ -4679,6 +4647,68 @@ mod tests {
         assert!(rib.withdraw_with(&prefix, 1, &mut || checkpoints += 1));
         assert!(checkpoints >= 7);
         assert!(rib.path_ids_for_prefix(&prefix).is_empty());
+    }
+
+    #[test]
+    fn a_large_unicast_hint_defers_later_segments_to_the_batch() {
+        let mut rib = AdjRibOut::with_hint(PeerId::LOCAL, 1_000_000);
+        assert_eq!(rib.bench_route_capacity(), SEGMENT);
+        let mut checkpoints = 0;
+        rib.reserve_unicast_with(150_000, &mut || checkpoints += 1);
+        assert_eq!(checkpoints, 2 * (150_000_usize.div_ceil(SEGMENT) - 1));
+        assert!(rib.bench_route_capacity() >= 150_000);
+    }
+
+    /// A private table published before the feed arrives starts with one
+    /// slot. Charge initialized slots even if the allocator grows in place.
+    fn check_unicast_slab_growth(batch: u32) {
+        use crate::test_support::GROWING_SLAB_SLOTS;
+
+        const ROWS: u32 = 65_536 + 1024;
+        let mut rib = AdjRibOut::with_capacity(PeerId::LOCAL, 1);
+        let prefix = |i: u32| Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(i << 8), 24));
+        let mut peak = 0;
+        let mut fill = |rib: &mut AdjRibOut, start: u32, end: u32| {
+            for first in (start..end).step_by(batch as usize) {
+                let limit = (first + batch).min(end);
+                let before = GROWING_SLAB_SLOTS.get();
+                if batch > 1 {
+                    rib.reserve_unicast_with((limit - first) as usize, &mut || {});
+                }
+                for i in first..limit {
+                    rib.insert(make_route(prefix(i), i));
+                }
+                peak = peak.max(GROWING_SLAB_SLOTS.get() - before);
+            }
+        };
+
+        fill(&mut rib, 0, ROWS);
+        for i in 4095..4097 {
+            assert!(rib.withdraw(&prefix(i), i));
+            assert!(rib.get(&prefix(i), i).is_none());
+        }
+        rib.shrink_unicast_to_fit();
+        fill(&mut rib, 4095, 4097);
+        assert_eq!(rib.routes.slot_count(), ROWS as usize, "reuse both holes");
+        fill(&mut rib, ROWS, ROWS + 4096);
+        for i in 0..ROWS + 4096 {
+            let route = rib.get(&prefix(i), i).unwrap();
+            assert_eq!((route.prefix, route.path_id), (prefix(i), i));
+            if !(4095..4097).contains(&i) {
+                assert_eq!(rib.handle(&prefix(i), i), Some(i));
+            }
+        }
+        assert!(peak <= 4096, "batch {batch} moved {peak} route slots");
+    }
+
+    #[test]
+    fn unicast_slab_growth_in_update_batches() {
+        check_unicast_slab_growth(1024);
+    }
+
+    #[test]
+    fn unicast_slab_growth_in_single_inserts() {
+        check_unicast_slab_growth(1);
     }
 
     /// Bytes each insert moved while one unicast table fills with `count`
