@@ -2275,6 +2275,115 @@ async fn only_plain_route_input_from_another_peer_passes_a_retained_session_end(
     }
 }
 
+// A mixed route message follows the same rule as its non-unicast member: a
+// FlowSpec rider holds the message behind the retained end, while EVPN input
+// from another peer still passes. EVPN announcements have the same result as
+// withdrawals.
+#[tokio::test]
+async fn mixed_route_families_at_a_retained_session_end_keep_the_unicast_rules() {
+    let rule = crate::test_support::make_flowspec_route(OTHER);
+    let mixed_flow = other_route_input(|update| {
+        let RibUpdate::RoutesReceived {
+            announced,
+            flowspec_announced,
+            ..
+        } = update
+        else {
+            unreachable!()
+        };
+        announced.push(route(prefixes(40_000)[0], OTHER, 190));
+        flowspec_announced.push(rule.clone());
+    });
+    let mixed_evpn_flow = other_route_input(|update| {
+        let RibUpdate::RoutesReceived {
+            flowspec_announced,
+            evpn_withdrawn,
+            ..
+        } = update
+        else {
+            unreachable!()
+        };
+        flowspec_announced.push(rule.clone());
+        evpn_withdrawn.push(make_evpn_imet(OTHER, 1).key());
+    });
+    for held in [mixed_flow, mixed_evpn_flow] {
+        assert_held_behind_a_retained_session_end(held, None).await;
+    }
+
+    let (mut manager, primary, _receivers) = cold_build_with_policy_members(2048, 1);
+    let _policy_reply = clear_policy(&mut manager, receiver(1));
+    primary
+        .try_send(RibUpdate::PeerDown {
+            peer: receiver(1),
+            session_id: 1,
+        })
+        .unwrap();
+    assert!(manager.drain_ready_updates().await);
+    assert!(manager.session_end_retained());
+    let evpn_announce = || {
+        other_route_input(|update| {
+            let RibUpdate::RoutesReceived { evpn_announced, .. } = update else {
+                unreachable!()
+            };
+            evpn_announced.push(make_evpn_imet(OTHER, 1));
+        })
+    };
+    let mixed_evpn = other_route_input(|update| {
+        let RibUpdate::RoutesReceived {
+            announced,
+            evpn_withdrawn,
+            ..
+        } = update
+        else {
+            unreachable!()
+        };
+        announced.push(route(prefixes(40_001)[0], OTHER, 190));
+        evpn_withdrawn.push(make_evpn_imet(OTHER, 2).key());
+    });
+    let wire_evpn =
+        RibUpdate::WireRoutesReceived(crate::update::WireRoutesReceived::new(evpn_announce(), 0));
+    for message in [evpn_announce(), mixed_evpn, wire_evpn] {
+        assert!(
+            matches!(
+                manager.first_group_primary_intake(&message),
+                first_group_order::Intake::Apply
+            ),
+            "EVPN route input from another peer was held"
+        );
+    }
+}
+
+// Route input from the peer whose session end is retained cannot pass it,
+// even when its family would otherwise pass the retained end.
+#[tokio::test]
+async fn same_peer_non_unicast_route_input_waits_for_its_retained_session_end() {
+    let incumbent = receiver(1);
+    let peer = MEMBER(1);
+    let mut evpn = super::lifecycle::test_session_routes_received(incumbent, 1, vec![]);
+    let RibUpdate::RoutesReceived { evpn_announced, .. } = &mut evpn else {
+        unreachable!()
+    };
+    evpn_announced.push(make_evpn_imet(peer, 1));
+    let cases = [
+        evpn,
+        RibUpdate::LabeledRoutesReceived {
+            peer: incumbent,
+            session_id: 1,
+            announced: vec![make_labeled_rib_route(peer, 7, 100, 100)],
+            withdrawn: vec![],
+        },
+        RibUpdate::VpnRoutesReceived {
+            peer: incumbent,
+            session_id: 1,
+            announced: vec![make_vpn_rib_route(peer, 7, 100, 100)],
+            withdrawn: vec![],
+        },
+    ];
+    for message in cases {
+        assert_held_behind_a_retained_session_end(message, None).await;
+    }
+}
+
 // The source of each unicast prefix a receiver currently holds.
 #[derive(Default)]
 struct Held(BTreeMap<Prefix, PeerId>);
