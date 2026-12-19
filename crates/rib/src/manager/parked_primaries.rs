@@ -489,6 +489,11 @@ impl ParkedPrimaries {
         self.entries.front().map(|entry| &entry.update)
     }
 
+    /// The FIFO head's admission sequence, if one is parked.
+    pub(super) fn head_seq(&self) -> Option<u64> {
+        self.entries.front().map(|entry| entry.seq)
+    }
+
     pub(super) fn classified_head(&self) -> Option<(&RibUpdate, RouteInput)> {
         self.entries.front().map(|head| (&head.update, head.shape))
     }

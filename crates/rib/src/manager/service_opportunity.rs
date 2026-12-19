@@ -12,6 +12,10 @@ impl RibManager {
             .is_some_and(|deadline| deadline <= Instant::now())
     }
 
+    pub(super) fn next_service_deadline(&self, now: Instant) -> Option<Instant> {
+        now.checked_add(self.flush_poll_budget)
+    }
+
     pub(super) fn remaining_poll_budget(&self) -> std::time::Duration {
         self.service_deadline.map_or(self.flush_poll_budget, |due| {
             self.flush_poll_budget

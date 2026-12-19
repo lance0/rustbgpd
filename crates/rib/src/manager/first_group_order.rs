@@ -67,6 +67,155 @@ fn ordered_peer(next: &RibUpdate) -> Option<PeerId> {
     }
 }
 
+/// The final primary intake decision after the writer's affects check:
+/// peer-scoped state and independent global mutations apply; every other
+/// message holds. Exhaustive so a new variant must be classified here.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one exhaustive arm per RibUpdate variant keeps intake scope compile-checked"
+)]
+fn applies_before_writer(next: &RibUpdate) -> bool {
+    match next {
+        RibUpdate::SessionRoutes { routes, .. } => routes.session_peer().is_some(),
+        RibUpdate::LateSessionEnd(end) => end.session_peer().is_some(),
+        #[cfg(feature = "bench-internals")]
+        RibUpdate::BenchVpnAdmissionWithCredit { .. } => false,
+        RibUpdate::PublishDampeningOwners { .. }
+        | RibUpdate::PrepareDampeningEnable { .. }
+        | RibUpdate::CompleteDampeningEnable { .. }
+        | RibUpdate::WireRoutesReceived(..)
+        | RibUpdate::RoutesReceived { .. }
+        | RibUpdate::BgpLsRoutesReceived { .. }
+        | RibUpdate::VpnRoutesReceived { .. }
+        | RibUpdate::LabeledRoutesReceived { .. }
+        | RibUpdate::RtcRoutesReceived { .. }
+        | RibUpdate::PeerDown { .. }
+        | RibUpdate::PeerDeleted { .. }
+        | RibUpdate::ReleasePeer { .. }
+        | RibUpdate::RebindPeer { .. }
+        | RibUpdate::PeerUp { .. }
+        | RibUpdate::PeerFamilySendable { .. }
+        | RibUpdate::PeerOrfUpdate { .. }
+        | RibUpdate::PeerSlowState { .. }
+        | RibUpdate::SetPeerSessionExportPolicy { .. }
+        | RibUpdate::SetPeerSourceContext { .. }
+        | RibUpdate::SetPeerPolicyContext { .. }
+        | RibUpdate::SetPeerExportPolicyCounters { .. }
+        | RibUpdate::SetPeerExportContext { .. }
+        | RibUpdate::SetPeerWithheldFamilies { .. }
+        | RibUpdate::SetPeerRsControl { .. }
+        | RibUpdate::SetPeerExportEncoder { .. }
+        | RibUpdate::SetPeerGracefulRestartContext { .. }
+        | RibUpdate::InjectRoute { .. }
+        | RibUpdate::WithdrawInjected { .. }
+        | RibUpdate::InjectLeasedRoute { .. }
+        | RibUpdate::ExpireInjectionLeases { .. }
+        | RibUpdate::MarkReplayComplete { .. }
+        | RibUpdate::EndOfRib { .. }
+        | RibUpdate::PeerGracefulRestart { .. }
+        | RibUpdate::ReplayPeerOutbound { .. }
+        | RibUpdate::RefreshPeerOutbound { .. }
+        | RibUpdate::RouteRefreshRequest { .. }
+        | RibUpdate::BeginRouteRefresh { .. }
+        | RibUpdate::EndRouteRefresh { .. }
+        | RibUpdate::RouteRefreshTimeout { .. }
+        | RibUpdate::RpkiCacheUpdate { .. }
+        | RibUpdate::AspaTableUpdate { .. }
+        | RibUpdate::InjectFlowSpec { .. }
+        | RibUpdate::WithdrawFlowSpec { .. }
+        | RibUpdate::InjectLeasedFlowSpec { .. }
+        | RibUpdate::InjectGuardedFlowSpec { .. }
+        | RibUpdate::WithdrawGuardedFlowSpec { .. }
+        | RibUpdate::InjectEvpn { .. }
+        | RibUpdate::WithdrawEvpn { .. } => true,
+        RibUpdate::EndRetainedThrough { .. }
+        | RibUpdate::RetireEorGraceInterface { .. }
+        | RibUpdate::BeginClose
+        | RibUpdate::QueryRoutesPage { .. }
+        | RibUpdate::QueryBestRoutes { .. }
+        | RibUpdate::QueryBestRoutesPage { .. }
+        | RibUpdate::QueryFibInstallCandidates { .. }
+        | RibUpdate::QueryFibInstallCandidatesPage { .. }
+        | RibUpdate::QueryDataplaneVersions { .. }
+        | RibUpdate::QueryPeerGroupsVersioned { .. }
+        | RibUpdate::QueryBestRoutesExact { .. }
+        | RibUpdate::QueryFibInstallCandidatesExact { .. }
+        | RibUpdate::QueryInstalledExportChain { .. }
+        | RibUpdate::QueryPeerGroups { .. }
+        | RibUpdate::ExplainBestPath { .. }
+        | RibUpdate::LookupBestPath { .. }
+        | RibUpdate::ExplainAdvertisedRoute { .. }
+        | RibUpdate::QueryLocalRouteExport { .. }
+        | RibUpdate::QueryLocalFlowSpecExport { .. }
+        | RibUpdate::QueryLeasedKeys { .. }
+        | RibUpdate::SubscribeRouteEvents { .. }
+        | RibUpdate::SubscribeFibCandidateChanges { .. }
+        | RibUpdate::QueryRouteEventHistory { .. }
+        | RibUpdate::SubscribeEvpnRouteEvents { .. }
+        | RibUpdate::QueryEvpnRouteEventHistory { .. }
+        | RibUpdate::QueryLocRibCount { .. }
+        | RibUpdate::QueryBmpPeerStats { .. }
+        | RibUpdate::QueryAdvertisedCount { .. }
+        | RibUpdate::QueryPeerRetainedStale { .. }
+        | RibUpdate::QueryPeerRetention { .. }
+        | RibUpdate::ConfirmImportRollbackTeardown { .. }
+        | RibUpdate::QueryPeerRetentions { .. }
+        | RibUpdate::QueryPeerUpdateGroup { .. }
+        | RibUpdate::QueryPeerOutboundState { .. }
+        | RibUpdate::QueryNeighborRibSnapshots { .. }
+        | RibUpdate::QueryOutboundConvergence { .. }
+        | RibUpdate::QueryUpdateGroupSnapshot { .. }
+        | RibUpdate::PrepareOutboundPrefixLimits { .. }
+        | RibUpdate::StageOutboundPrefixLimits { .. }
+        | RibUpdate::ApplyOutboundPrefixLimits { .. }
+        | RibUpdate::ReplacePeerExportPolicy { .. }
+        | RibUpdate::ReplacePeerExportPolicies { .. }
+        | RibUpdate::ReplacePeerExportPoliciesAuthoritatively { .. }
+        | RibUpdate::ApplyPacedExportPolicies { .. }
+        | RibUpdate::RestorePeerExportPolicies { .. }
+        | RibUpdate::RestorePeerExportPoliciesAuthoritatively { .. }
+        | RibUpdate::RestorePacedExportPolicies { .. }
+        | RibUpdate::PrepareExportPolicyDestination { .. }
+        | RibUpdate::DiscardPreparedExportPolicyDestination { .. }
+        | RibUpdate::ReevaluatePeerExportPolicies { .. }
+        | RibUpdate::InstallConditionalAdvertisements { .. }
+        | RibUpdate::RestoreConditionalAdvertisements { .. }
+        | RibUpdate::ReobserveConditionalAdvertisements { .. }
+        | RibUpdate::QueryFlowSpecRoutes { .. }
+        | RibUpdate::QueryAdvertisedFlowSpecRoutes { .. }
+        | RibUpdate::QueryReceivedFlowSpecRoutes { .. }
+        | RibUpdate::QueryFlowSpecRoutesPage { .. }
+        | RibUpdate::QueryReceivedFlowSpecRoutesPage { .. }
+        | RibUpdate::ExplainEvpnRoute { .. }
+        | RibUpdate::QueryEvpnRemoteMacs { .. }
+        | RibUpdate::QueryEvpnRoutes { .. }
+        | RibUpdate::QueryEvpnSessionsSynced { .. }
+        | RibUpdate::QueryEvpnEsSnapshot { .. }
+        | RibUpdate::QueryEvpnRoutesPage { .. }
+        | RibUpdate::QueryEvpnDataplaneRoutes { .. }
+        | RibUpdate::QueryVpnRoutesPage { .. }
+        | RibUpdate::QueryLabeledRoutesPage { .. }
+        | RibUpdate::QueryBgpLsRoutesPage { .. }
+        | RibUpdate::QueryRtcRoutesPage { .. }
+        | RibUpdate::QueryOrrTopologyNodesPage { .. }
+        | RibUpdate::QueryOrrTopologyLinksPage { .. }
+        | RibUpdate::QueryOrrStatus { .. }
+        | RibUpdate::QueryConditionalAdvertisements { .. }
+        | RibUpdate::QueryMrtSnapshotChunk { .. }
+        | RibUpdate::QueryWarmMrtSnapshot { .. }
+        | RibUpdate::QueryBmpLocRibDump { .. }
+        | RibUpdate::QueryBmpLocRibStats { .. } => false,
+        #[cfg(test)]
+        RibUpdate::TestQueryVpnAdvertised { .. }
+        | RibUpdate::TestQueryPeerOutboundDirty { .. }
+        | RibUpdate::TestQueryPeerOutboundOwed { .. }
+        | RibUpdate::TestQueryPolicyTransitionStats { .. }
+        | RibUpdate::TestQueryUncommittedPolicyTransitionGroups { .. } => false,
+        #[cfg(any(test, feature = "bench-internals"))]
+        RibUpdate::TestQueryOutboundHealth { .. } => false,
+    }
+}
+
 impl RibManager {
     pub(super) fn session_end_retained(&self) -> bool {
         self.first_group_deferred_intents.iter().any(session_end)
@@ -311,7 +460,7 @@ impl RibManager {
         }
         // Peer-scoped state has already passed the writer and destination checks.
         // A new, unclassified mutation cannot borrow that proof.
-        if peer.is_some() || input.independent_global_mutation() {
+        if applies_before_writer(next) {
             Intake::Apply
         } else {
             Intake::Hold

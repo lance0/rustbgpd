@@ -100,6 +100,20 @@ fn down() -> RibUpdate {
     }
 }
 
+#[test]
+fn service_deadline_uses_the_configured_flush_budget() {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let now = tokio::time::Instant::now();
+    manager.flush_poll_budget = Duration::from_millis(7);
+    assert_eq!(
+        manager.next_service_deadline(now),
+        now.checked_add(Duration::from_millis(7))
+    );
+    manager.flush_poll_budget = Duration::MAX;
+    assert_eq!(manager.next_service_deadline(now), None);
+}
+
 #[tokio::test(start_paused = true)]
 async fn source_departure_initial_eor_follows_every_withdrawal_and_releases_in_pages() {
     const TARGETS: u8 = 12;
