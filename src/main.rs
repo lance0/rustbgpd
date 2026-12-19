@@ -7298,6 +7298,7 @@ async fn run<T>(
             runtime_state_directory.as_deref(),
         ),
         stream_plan: rustbgpd_api::server::StreamPlanSlot::default(),
+        watch_slots: rustbgpd_api::server::WatchEventSlots::default(),
         config_mutation_gate: Some(config_mutation_gate.clone()),
         runtime_config_lock: runtime_config_lock.clone(),
         runtime_config_settlement: runtime_config_settlement.clone(),
