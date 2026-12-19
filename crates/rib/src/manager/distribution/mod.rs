@@ -11847,7 +11847,7 @@ impl RibManager {
         flowspec_withdrawn: Vec<crate::route::FlowSpecKey>,
         evpn_announced: Vec<crate::route::EvpnRibRoute>,
         evpn_withdrawn: Vec<rustbgpd_wire::EvpnRouteKey>,
-        validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+        validated_with: Option<crate::update::ValidationProvenance>,
     ) {
         if let std::collections::hash_map::Entry::Vacant(entry) = self.ribs.entry(peer) {
             let pending = PendingRoutesReceived::new(
