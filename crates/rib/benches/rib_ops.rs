@@ -1501,11 +1501,12 @@ fn bench_announce_validation(c: &mut Criterion) {
                             .unwrap();
                             manager.bench_drain_primary_updates();
                         }
-                        let validated_with =
-                            (arm == "session_validated").then(|| ValidationSnapshot {
+                        let validated_with = (arm == "session_validated").then(|| {
+                            rustbgpd_rib::update::ValidationProvenance::from(&ValidationSnapshot {
                                 vrp_table: Some(Arc::clone(&vrps)),
                                 aspa_table: Some(Arc::clone(&aspa)),
-                            });
+                            })
+                        });
                         tx.try_send(RibUpdate::RoutesReceived {
                             peer,
                             session_id: 0,

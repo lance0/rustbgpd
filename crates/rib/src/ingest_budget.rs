@@ -654,7 +654,7 @@ mod tests {
         };
         let mut update = unicast(0, 10);
         if let RibUpdate::RoutesReceived { validated_with, .. } = &mut update {
-            *validated_with = Some(snapshot.clone());
+            *validated_with = Some(crate::update::ValidationProvenance::from(&snapshot));
         }
         let chunks = update.into_row_chunks(4);
         assert_eq!(chunks.len(), 3);
@@ -665,8 +665,9 @@ mod tests {
             let table = validated_with
                 .as_ref()
                 .and_then(|carried| carried.vrp_table.as_ref())
+                .and_then(std::sync::Weak::upgrade)
                 .expect("the snapshot is carried");
-            assert!(Arc::ptr_eq(table, snapshot.vrp_table.as_ref().unwrap()));
+            assert!(Arc::ptr_eq(&table, snapshot.vrp_table.as_ref().unwrap()));
         }
     }
 
