@@ -421,7 +421,9 @@ class PairedCells(unittest.TestCase):
                                      "authoritative_cohort/inventory_rejected"),
                                     (checker.PRE_RS_CONTROL_MEMBER_FALLBACKS, 518,
                                      "authoritative_cohort/rs_control_member"),
-                                    (checker.PRE_VRP_VALIDATION_FALLBACKS, 532, "vrp_validation/lag")):
+                                    (checker.PRE_VRP_VALIDATION_FALLBACKS, 532, "vrp_validation/lag"),
+                                    (checker.PRE_GROUPED_DISTRIBUTION_FALLBACKS, 570,
+                                     "grouped_distribution/probe_cache_cap")):
             with self.subTest(size=size):
                 old = dict.fromkeys(roster, 0)
                 self.assertEqual(len(old), size)
@@ -450,7 +452,7 @@ class PairedCells(unittest.TestCase):
         self.assertEqual(labels("PacedFallbackCause"), set(checker.CAUSES))
 
     def test_rejects_extra_fallback_series_on_both_legs(self):
-        self.assertEqual(len(checker.LABELS["fallbacks"]), 570)
+        self.assertEqual(len(checker.LABELS["fallbacks"]), 624)
         for jobs in (checker.JOBS[:1], checker.JOBS):
             with self.subTest(jobs=jobs):
                 windows = copy.deepcopy(self.windows)
