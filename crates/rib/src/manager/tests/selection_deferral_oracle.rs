@@ -117,6 +117,9 @@ mod deadlines;
 #[path = "selection_deferral_oracle/fresh_writer.rs"]
 mod fresh_writer;
 
+#[path = "selection_deferral_oracle/lag.rs"]
+mod lag;
+
 const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 81);
 const OBSERVER: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 82);
@@ -263,6 +266,10 @@ enum Op {
     /// behind backpressure.
     Resync,
     Backpressure(bool),
+    /// Stop reading until a drain, resume, or disconnect. A session with a
+    /// pending outbound step stops polling its channel (`session/mod.rs`,
+    /// `receive_outbound`); `SessionDown` retires it unread (`session/fsm.rs`).
+    Lag(bool),
     /// Free the writer and require dirty recovery with a refused admission
     /// proof. Random traces may refuse nothing when there is no proof to
     /// capture; dedicated refusal cases require one to fail. `cause` chooses
@@ -564,6 +571,7 @@ fn hold_strategy() -> impl Strategy<Value = Op> {
             cause,
         }),
         1 => Just(Op::RestoreAdmissionLimits),
+        2 => any::<bool>().prop_map(Op::Lag),
         2 => Just(Op::Drain),
         1 => Just(Op::Resync),
         2 => (
@@ -647,6 +655,8 @@ struct Harness {
     source: mpsc::Receiver<OutboundRouteUpdate>,
     waiter: Option<mpsc::Receiver<OutboundRouteUpdate>>,
     occupied: Vec<mpsc::OwnedPermit<OutboundRouteUpdate>>,
+    lagging: bool,
+    unread: std::collections::VecDeque<lag::Batch>,
     /// Receiver wire: key to the injection it carries.
     wire: HashMap<(Prefix, u32), usize>,
     /// Outgoing envelopes carrying at least one unicast body (announce or
@@ -740,6 +750,8 @@ impl Harness {
             source,
             waiter: None,
             occupied: Vec::new(),
+            lagging: false,
+            unread: std::collections::VecDeque::new(),
             wire: HashMap::new(),
             observed_body_envelopes: 0,
             injections: Vec::new(),
@@ -872,6 +884,8 @@ impl Harness {
         }
         drain_source_departure(&mut self.manager);
         // The transport discards the dying session's queued updates.
+        self.lagging = false;
+        self.unread.clear();
         self.occupied.clear();
         while self.rx.try_recv().is_ok() {}
         if self.helper && !notification {
@@ -1137,6 +1151,7 @@ impl Harness {
                 }
             }
             Op::Backpressure(false) => self.occupied.clear(),
+            Op::Lag(on) => self.lagging = on,
             Op::RefuseProof { required, cause } => {
                 self.occupied.clear();
                 let refusals = |manager: &RibManager| {
@@ -1733,6 +1748,10 @@ impl Harness {
             .as_mut()
             .is_some_and(|waiter| waiter.try_recv().is_ok())
         {}
+        if self.lagging {
+            self.record_unread()?;
+            return Ok(0);
+        }
         let mut updates = 0;
         while let Ok(update) = self.rx.try_recv() {
             updates += 1;
@@ -1756,7 +1775,7 @@ impl Harness {
             // ordinary row until our End-of-RIB; inside the hold only a key
             // whose prefix a fresh session would not advertise at all may
             // leave.
-            if self.held
+            if (self.held || !self.unread.is_empty())
                 && update.unicast_withdrawals().any(|key| {
                     self.stale.contains(key)
                         && self
@@ -1765,7 +1784,13 @@ impl Harness {
                             .is_some_and(|&injection| !self.injections[injection].exempt)
                 })
             {
-                let expected = self.expected();
+                let current;
+                let expected = if let Some(batch) = self.unread.front() {
+                    &batch.expected
+                } else {
+                    current = self.expected().into_keys().map(|key| key.0).collect();
+                    &current
+                };
                 for key in update.unicast_withdrawals() {
                     let retained = self.stale.contains(key)
                         && self
@@ -1773,7 +1798,7 @@ impl Harness {
                             .get(key)
                             .is_some_and(|&injection| !self.injections[injection].exempt);
                     prop_assert!(
-                        !retained || !expected.keys().any(|wanted| wanted.0 == key.0),
+                        !retained || !expected.contains(&key.0),
                         "I6: withdrew the stale ordinary row {}#{} a GR helper keeps inside the hold; wire {}",
                         key.0,
                         key.1,
@@ -1805,6 +1830,9 @@ impl Harness {
                     self.check_blackholed()?;
                 }
             }
+            if let Some(batch) = self.unread.pop_front_if(|batch| batch.end == updates) {
+                self.check_receipt(batch.receipt)?;
+            }
         }
         prop_assert!(
             self.late_withdrawals.is_empty() && self.late_announcements.is_empty(),
@@ -1812,7 +1840,7 @@ impl Harness {
             self.late_withdrawals,
             self.late_announcements
         );
-        self.check_receipt()?;
+        self.check_receipt(stored_receipt(&self.manager, peer_v4(OBSERVER)))?;
         Ok(updates)
     }
 
@@ -1851,7 +1879,11 @@ impl Harness {
                 );
                 self.late_announcements.remove(&route.prefix);
             }
-            let resurrected = self.injections[injection].exempt && !self.injections[injection].live;
+            let live = self.unread.front().map_or_else(
+                || self.injections[injection].live,
+                |batch| batch.live.contains(&injection),
+            );
+            let resurrected = self.injections[injection].exempt && !live;
             prop_assert!(
                 !resurrected,
                 "I4: removed exempt injection {injection} re-announced at {:?}",
@@ -1898,6 +1930,7 @@ impl Harness {
     }
 
     fn drain(&mut self) -> Checked {
+        let lagging = std::mem::take(&mut self.lagging);
         for _ in 0..DRAIN_ROUNDS {
             self.observe()?;
             if !self.manager.resync_tick_pending() {
@@ -1909,6 +1942,7 @@ impl Harness {
             self.manager.resync_dirty_peers_bounded();
         }
         self.observe()?;
+        self.lagging = lagging;
         Ok(())
     }
 
@@ -1986,7 +2020,13 @@ impl Harness {
     /// I1's safety half, after every UPDATE: a prefix that should be
     /// blackholed keeps an exempt row once it had one.
     fn check_blackholed(&mut self) -> Checked {
-        let wanted = self.wanted_blackholes();
+        let current;
+        let wanted = if let Some(batch) = self.unread.front() {
+            &batch.wanted
+        } else {
+            current = self.wanted_blackholes();
+            &current
+        };
         let blackholed = self.exempt_rows();
         for &index in self
             .blackholed
@@ -2021,16 +2061,14 @@ impl Harness {
     /// candidate was admitted. GR-stale rows belong to the ended session and
     /// never enter; a session flap clears the set.
     fn track_continuous_blackhole(&mut self) {
-        self.continuous_blackhole.retain(|&index| {
-            !(self.config.orf && self.deny & (1 << index) != 0)
-                && self
-                    .local
-                    .range((index, 0)..(index + 1, 0))
-                    .any(|(_, &id)| {
-                        let row = &self.injections[id];
-                        row.live && (row.exempt || self.tags.contains(&(index, row.preference)))
-                    })
+        let mut continuous = std::mem::take(&mut self.continuous_blackhole);
+        continuous.retain(|&index| {
+            self.unread.front().map_or_else(
+                || self.wants_local(index),
+                |batch| batch.local_exempt.contains(&index),
+            )
         });
+        self.continuous_blackhole = continuous;
         self.continuous_blackhole
             .extend(self.wire.iter().filter_map(|(key, &injection)| {
                 let row = &self.injections[injection];
@@ -2177,8 +2215,8 @@ impl Harness {
     /// I8: a stored admitted receipt counts this session's rows exactly,
     /// whether or not the manager offers it now. An unknown host slot is
     /// `usize::MAX`.
-    fn check_receipt(&self) -> Checked {
-        let Some(receipt) = stored_receipt(&self.manager, peer_v4(OBSERVER)) else {
+    fn check_receipt(&self, receipt: Option<[usize; 8]>) -> Checked {
+        let Some(receipt) = receipt else {
             return Ok(());
         };
         let (rows, hosts) = self.current_rows();
@@ -2235,6 +2273,7 @@ impl Harness {
             safi: FAMILY.1,
         });
         self.held = false;
+        self.lagging = false;
         self.observe()?;
         self.drain()?;
         self.resync_ticks()?;
@@ -2620,6 +2659,11 @@ fn run_counted(
         }
         harness.check_hold(drained)?;
     }
+    // End-of-RIB purges the helper's stale rows. Check the last recovery
+    // with a free writer before that purge can hide a missed withdrawal.
+    harness.occupied.clear();
+    harness.drain()?;
+    harness.check_hold(true)?;
     harness.release()?;
     harness.check_converged()?;
     Ok(harness.late_races)
@@ -2723,11 +2767,7 @@ fn oracle_config() -> ProptestConfig {
 #[test]
 fn gr_hold_matches_a_fresh_session_model() {
     let mut runner = proptest::test_runner::TestRunner::new(oracle_config());
-    let strategy = (
-        config_strategy(),
-        pre_hold_strategy(),
-        proptest::collection::vec(hold_strategy(), 1..40),
-    );
+    let strategy = (config_strategy(), pre_hold_strategy(), lag::hold_sequence());
     let late_races = std::cell::Cell::new(0);
     let Err(error) = runner.run(&strategy, |(config, setup, hold)| {
         let count = run_counted(config, &setup, &hold, Require::default())?;
