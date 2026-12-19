@@ -86,6 +86,16 @@ pub(super) struct CandidateIdentity {
     pub(super) counters: NeighborCounters,
 }
 
+/// An unconfirmed withdrawal is due at any import commit. A refused
+/// install is conditional on the same honor step running with the same
+/// value after the supplier has gone down.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum ImportRetry {
+    Unconfirmed,
+    GracefulShutdown(bool),
+    Blackhole(bool),
+}
+
 /// The checks that end each retention.
 pub(super) struct RetentionChecks {
     /// Sessions still on the old policy between Stage and Apply, or ending
@@ -94,8 +104,8 @@ pub(super) struct RetentionChecks {
     /// A reconnect can replace the retention before commit. Keep the original
     /// handle and supplier watermark, never just the address or latest owner.
     pub(super) pending_imports: BTreeMap<PeerKey, (PeerId, u64)>,
-    /// A committed end without an acknowledgement survives a failed edit.
-    pub(super) outstanding_imports: BTreeMap<PeerKey, (PeerId, u64)>,
+    /// Independent steps can owe different supplier cutoffs at one address.
+    pub(super) outstanding_imports: BTreeMap<(PeerKey, ImportRetry), (PeerId, u64)>,
     /// The one batched RIB retention query in flight.
     pub(super) pass: Option<RetentionPass>,
     /// The retry delay after an unanswered query; doubles to a cap.

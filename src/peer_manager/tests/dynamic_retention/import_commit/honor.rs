@@ -22,7 +22,7 @@ async fn lost_withdrawal_names_the_peer_and_retries_on_unchanged_sighup() {
     }
 }
 
-async fn reconnect(tx: &mpsc::Sender<PeerManagerCommand>) -> TcpStream {
+async fn connect(tx: &mpsc::Sender<PeerManagerCommand>, prefix: u8) -> TcpStream {
     let (stream, mut client) = localhost_inbound_stream().await;
     tx.send(PeerManagerCommand::AcceptInbound {
         stream,
@@ -43,8 +43,246 @@ async fn reconnect(tx: &mpsc::Sender<PeerManagerCommand>) -> TcpStream {
         Message::Keepalive
     ));
     send_bgp_message(&mut client, &Message::Keepalive).await;
-    announce_burst(&mut client, 2, 1).await;
+    announce_burst(&mut client, prefix, 1).await;
     client
+}
+
+async fn sighup(
+    tx: &mpsc::Sender<PeerManagerCommand>,
+    internal: &mpsc::Sender<InternalCommand>,
+    runtime: &mut Config,
+    desired: &Config,
+    redrive: &mut HonorRedrive,
+) -> SighupCompletion {
+    let trace = Arc::new(std::sync::Mutex::new(reload::SighupReloadTrace::default()));
+    let outcome = reload::reload_config_with_tcp_ao_recorded(
+        SighupReloadPlan {
+            baseline_runtime: runtime.clone(),
+            desired: AcceptedConfigSnapshot::from_config_for_test(desired.clone()),
+            honor_redrive: *redrive,
+            running_cluster_id: None,
+        },
+        runtime.global.telemetry.grpc_tcp.as_ref(),
+        runtime.global.telemetry.grpc_uds.as_ref(),
+        tx,
+        None,
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(Arc::clone(&trace)),
+    )
+    .await;
+    let SighupReloadOutcome::Acknowledged(result) = outcome else {
+        panic!("honor change not acknowledged: {outcome:?}")
+    };
+    *runtime = result.runtime;
+    let (ack, adopted) = oneshot::channel();
+    internal
+        .send(InternalCommand::ReplaceConfigSnapshot {
+            config: Box::new(runtime.clone()),
+            deletions: result.deletions,
+            ack: Some(ack),
+        })
+        .await
+        .unwrap();
+    adopted.await.unwrap().unwrap();
+    *redrive = redrive.after(&result.completion, &trace.lock().unwrap());
+    result.completion
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AfterRefusal {
+    Static,
+    Retry,
+    Revert,
+    LostReply,
+    Reconnect,
+    ReconnectThenDrop,
+}
+
+#[tokio::test]
+async fn static_refusal_retries_on_the_idle_session() {
+    for graceful in [true, false] {
+        Box::pin(refused_then_retired(graceful, AfterRefusal::Static)).await;
+    }
+}
+
+#[tokio::test]
+async fn refused_graceful_shutdown_is_retried_after_retirement() {
+    Box::pin(refused_then_retired(true, AfterRefusal::Retry)).await;
+}
+
+#[tokio::test]
+async fn refused_blackhole_is_retried_after_retirement() {
+    Box::pin(refused_then_retired(false, AfterRefusal::Retry)).await;
+}
+
+#[tokio::test]
+async fn reverting_a_refused_honor_change_keeps_routes_and_deadline() {
+    for graceful in [true, false] {
+        Box::pin(refused_then_retired(graceful, AfterRefusal::Revert)).await;
+    }
+}
+
+#[tokio::test]
+async fn refused_honor_retry_needs_the_rib_reply() {
+    for graceful in [true, false] {
+        Box::pin(refused_then_retired(graceful, AfterRefusal::LostReply)).await;
+    }
+}
+
+#[tokio::test]
+async fn refused_honor_retry_keeps_a_relearned_prefix_even_after_another_drop() {
+    for graceful in [true, false] {
+        for case in [AfterRefusal::Reconnect, AfterRefusal::ReconnectThenDrop] {
+            Box::pin(refused_then_retired(graceful, case)).await;
+        }
+    }
+}
+
+fn assert_partial(completion: &SighupCompletion, graceful: bool, reason: &str) {
+    let SighupCompletion::KnownPartial { failures } = completion else {
+        panic!("expected partial: {completion:?}");
+    };
+    assert_eq!(failures.len(), 1);
+    let bucket = if graceful {
+        "honor_graceful_shutdown.apply"
+    } else {
+        "honor_blackhole.apply"
+    };
+    assert_eq!(failures[0].bucket, bucket);
+    assert_eq!(failures[0].target, key(MEMBER).to_string());
+    assert!(
+        failures[0].error.to_string().contains(reason),
+        "{failures:?}"
+    );
+}
+
+async fn configure_supplier(mgr: &mut PeerManager, is_static: bool) -> Config {
+    let mut runtime = if is_static {
+        load_test_config(&format!(
+            "{}\n[[neighbors]]\naddress = \"{MEMBER}\"\nremote_asn = {MEMBER_ASN}\npeer_group = \"ix-members\"\n",
+            CONFIG.split_once("[[dynamic_neighbors]]").unwrap().0
+        ))
+    } else {
+        load_test_config(CONFIG)
+    };
+    runtime.global.honor_graceful_shutdown = false;
+    runtime.global.honor_blackhole = false;
+    mgr.replace_current_config(runtime.clone());
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&runtime);
+    if is_static {
+        let config = PeerManager::peer_manager_config_from_resolved(
+            runtime.resolved_neighbors().unwrap().pop().unwrap(),
+            false,
+        );
+        mgr.add_peer(config, false).await.unwrap();
+    }
+    runtime
+}
+
+async fn refused_then_retired(graceful: bool, case: AfterRefusal) {
+    let (mut mgr, real, rib) = manager_with_rib();
+    let mut runtime = Box::pin(configure_supplier(&mut mgr, case == AfterRefusal::Static)).await;
+    let roster = mgr.import_roster();
+    let (relay, mut ends) = relay_ends(&mut mgr, case == AfterRefusal::LostReply);
+    let mut desired = runtime.clone();
+    desired.global.honor_graceful_shutdown = graceful;
+    desired.global.honor_blackhole = !graceful;
+    let (tx, rx) = mpsc::channel(2);
+    let (internal, internal_rx) = mpsc::channel(1);
+    mgr.rx = rx;
+    mgr.internal_rx = Some(internal_rx);
+    let actor = tokio::spawn(mgr.run());
+    let mut redrive = HonorRedrive::default();
+    let mut client = connect(&tx, 1).await;
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while loc_rib_count(&real).await != 1 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the original session supplies a route");
+    let (peer, through) = {
+        let snapshot = roster.load();
+        let supplier = &snapshot.peers()[0];
+        (supplier.rib_peer.get().unwrap(), supplier.session_id)
+    };
+    // A second attempt while Established must refuse again, without
+    // withdrawing the first prefix or resetting the original connection.
+    for _ in 0..2 {
+        let result = sighup(&tx, &internal, &mut runtime, &desired, &mut redrive).await;
+        assert_partial(&result, graceful, "Route Refresh");
+        assert_ne!(redrive, HonorRedrive::default());
+        assert!(ends.is_empty());
+        assert_eq!(loc_rib_count(&real).await, 1);
+    }
+    announce_burst(&mut client, 2, 1).await;
+    until_retention(&real, peer, |n, r| n == 2 && r.stale_routes == 0).await;
+    drop(client);
+    let (_, before) = until_retention(&real, peer, |n, r| {
+        n == 2
+            && r.stale_routes == 2
+            && (case == AfterRefusal::Static || roster.load().peers().is_empty())
+    })
+    .await;
+    assert!(before.next_deadline.is_some());
+
+    let redial = matches!(
+        case,
+        AfterRefusal::Reconnect | AfterRefusal::ReconnectThenDrop
+    );
+    let mut successor = None;
+    if redial {
+        successor = Some(connect(&tx, 2).await);
+        until_retention(&real, peer, |n, r| n == 2 && r.stale_routes == 1).await;
+        if case == AfterRefusal::ReconnectThenDrop {
+            drop(successor.take());
+            until_retention(&real, peer, |_, r| {
+                r.stale_routes == 2 && roster.load().peers().is_empty()
+            })
+            .await;
+        }
+    }
+    if case == AfterRefusal::Revert {
+        desired.global.honor_graceful_shutdown = false;
+        desired.global.honor_blackhole = false;
+    }
+    if case == AfterRefusal::LostReply {
+        let result = sighup(&tx, &internal, &mut runtime, &desired, &mut redrive).await;
+        assert_partial(&result, graceful, "dropped retained-route end reply");
+        assert_eq!(ends.try_recv(), Ok((peer, through)));
+        assert!(ends.is_empty());
+        assert_eq!(retention(&real, peer).await.stale_routes, 2);
+    }
+    let retry = sighup(&tx, &internal, &mut runtime, &desired, &mut redrive).await;
+    assert!(matches!(retry, SighupCompletion::Complete), "{retry:?}");
+    assert_eq!(redrive, HonorRedrive::default());
+    if case == AfterRefusal::Revert {
+        let after = retention(&real, peer).await;
+        assert_eq!(after.stale_routes, 2);
+        assert_eq!(after.next_deadline, before.next_deadline);
+        assert_eq!(loc_rib_count(&real).await, 2);
+    } else if case == AfterRefusal::Static {
+        // The static path confirms session admission, not the RIB reply.
+        until_retention(&real, peer, |n, r| n == 0 && r.stale_routes == 0).await;
+    } else {
+        assert_eq!(ends.try_recv(), Ok((peer, through)));
+        assert_eq!(
+            retention(&real, peer).await.stale_routes,
+            usize::from(redial && successor.is_none())
+        );
+        assert_eq!(loc_rib_count(&real).await, usize::from(redial));
+        if redial {
+            assert_only_relearned_prefix(&real).await;
+        }
+    }
+    assert!(ends.is_empty());
+    actor.abort();
+    relay.abort();
+    rib.abort();
 }
 
 async fn honor_reload(graceful: bool, lose_reply: bool, redial: bool) {
@@ -54,13 +292,11 @@ async fn honor_reload(graceful: bool, lose_reply: bool, redial: bool) {
     let (relay, mut ends) = relay_ends(&mut mgr, lose_reply);
     let mut runtime = mgr.current_config.clone();
     let mut desired = runtime.clone();
-    let bucket = if graceful {
+    if graceful {
         desired.global.honor_graceful_shutdown = !runtime.global.honor_graceful_shutdown;
-        "honor_graceful_shutdown.apply"
     } else {
         desired.global.honor_blackhole = !runtime.global.honor_blackhole;
-        "honor_blackhole.apply"
-    };
+    }
     let (tx, rx) = mpsc::channel(2);
     let (internal, internal_rx) = mpsc::channel(1);
     mgr.rx = rx;
@@ -69,63 +305,18 @@ async fn honor_reload(graceful: bool, lose_reply: bool, redial: bool) {
     let mut redrive = HonorRedrive::default();
     let mut client = None;
     for round in 0..=usize::from(lose_reply) {
-        let trace = Arc::new(std::sync::Mutex::new(reload::SighupReloadTrace::default()));
-        let outcome = reload::reload_config_with_tcp_ao_recorded(
-            SighupReloadPlan {
-                baseline_runtime: runtime.clone(),
-                desired: AcceptedConfigSnapshot::from_config_for_test(desired.clone()),
-                honor_redrive: redrive,
-                running_cluster_id: None,
-            },
-            runtime.global.telemetry.grpc_tcp.as_ref(),
-            runtime.global.telemetry.grpc_uds.as_ref(),
-            &tx,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(Arc::clone(&trace)),
-        )
-        .await;
-        let SighupReloadOutcome::Acknowledged(result) = outcome else {
-            panic!("honor change not acknowledged: {outcome:?}")
-        };
+        let completion = sighup(&tx, &internal, &mut runtime, &desired, &mut redrive).await;
         assert_eq!(ends.try_recv(), Ok((peer, through)));
-        runtime = result.runtime;
-        let (ack, adopted) = oneshot::channel();
-        internal
-            .send(InternalCommand::ReplaceConfigSnapshot {
-                config: Box::new(runtime.clone()),
-                deletions: result.deletions,
-                ack: Some(ack),
-            })
-            .await
-            .unwrap();
-        adopted.await.unwrap().unwrap();
         assert!(ends.is_empty(), "snapshot retried the honor claim");
-        redrive = redrive.after(&result.completion, &trace.lock().unwrap());
         if lose_reply && round == 0 {
-            let SighupCompletion::KnownPartial { failures } = result.completion else {
-                panic!("unconfirmed withdrawal was reported complete");
-            };
-            assert_eq!(failures.len(), 1);
-            assert_eq!(failures[0].bucket, bucket);
-            assert_eq!(failures[0].target, key(MEMBER).to_string());
-            assert!(
-                failures[0]
-                    .error
-                    .to_string()
-                    .contains("dropped retained-route end reply")
-            );
+            assert_partial(&completion, graceful, "dropped retained-route end reply");
             assert_eq!(retention(&real, peer).await.stale_routes, 1);
             if redial {
-                client = Some(reconnect(&tx).await);
+                client = Some(connect(&tx, 2).await);
                 until_retention(&real, peer, |n, r| n == 2 && r.stale_routes == 1).await;
             }
         } else {
-            assert!(matches!(result.completion, SighupCompletion::Complete));
+            assert!(matches!(completion, SighupCompletion::Complete));
             assert_eq!(redrive, HonorRedrive::default());
         }
     }

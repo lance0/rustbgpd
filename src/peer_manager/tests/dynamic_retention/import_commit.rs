@@ -264,18 +264,21 @@ async fn reconnect_before_commit(eor: bool, disconnect: bool) {
     if disconnect {
         assert_eq!(after.next_deadline, before.next_deadline);
     }
+    assert_only_relearned_prefix(&mgr.rib_tx).await;
+    rib.abort();
+}
+
+async fn assert_only_relearned_prefix(tx: &mpsc::Sender<RibUpdate>) {
     let (reply, response) = oneshot::channel();
-    mgr.rib_tx
-        .send(RibUpdate::QueryBestRoutes {
-            deadline: tokio::time::Instant::now() + Duration::from_secs(5),
-            reply,
-        })
-        .await
-        .unwrap();
+    tx.send(RibUpdate::QueryBestRoutes {
+        deadline: tokio::time::Instant::now() + Duration::from_secs(5),
+        reply,
+    })
+    .await
+    .unwrap();
     let best = response.await.unwrap();
     assert_eq!(best.len(), 1);
     assert_eq!(best[0].prefix.to_string(), "10.2.0.0/24");
-    rib.abort();
 }
 
 #[tokio::test]
