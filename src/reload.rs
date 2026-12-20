@@ -3975,9 +3975,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         // The gap between this line and the peer manager's receipt log is
         // pure command-channel queue wait — the only piece of the
         let clone_started = Instant::now();
-        let rpol_files = new_config.policy.rpol_files.clone();
-        let rpol = new_config.policy.rpol.clone();
-        let dataset_bindings = new_config.policy.dataset_bindings.clone();
+        let snapshot = new_config.policy.rpol_snapshot();
         info!(
             clone_ms = u64::try_from(clone_started.elapsed().as_millis()).unwrap_or(u64::MAX),
             "rpol policy sync dispatched"
@@ -3985,11 +3983,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         let result = catalog_step(
             peer_mgr_tx,
             &mut progress,
-            OwnedCatalogMutation::SyncRpolPolicies {
-                rpol_files,
-                rpol,
-                dataset_bindings,
-            },
+            OwnedCatalogMutation::SyncRpolPolicies(snapshot),
         )
         .await;
         match result {
@@ -4007,11 +4001,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 progress.record_applied("policy.rpol.sync", "[policy] rpol_files");
                 working_config
                     .policy
-                    .rpol_files
-                    .clone_from(&new_config.policy.rpol_files);
-                working_config.policy.rpol = new_config.policy.rpol.clone();
-                working_config.policy.require_passing_tests =
-                    new_config.policy.require_passing_tests;
+                    .adopt_rpol(new_config.policy.rpol_snapshot());
                 info!("reload: rpol policy registry synced");
             }
             Err(failure) => {
@@ -9485,8 +9475,8 @@ hold_time = 90
                 OwnedCatalogMutation::ClearGlobalExportChain => {
                     "ClearGlobalExportChain".to_string()
                 }
-                OwnedCatalogMutation::SyncRpolPolicies { rpol, .. } => {
-                    format!("SyncRpolPolicies({})", rpol.policies.len())
+                OwnedCatalogMutation::SyncRpolPolicies(snapshot) => {
+                    format!("SyncRpolPolicies({})", snapshot.rpol.policies.len())
                 }
                 _ => "OwnedCatalogMutation".to_string(),
             },
@@ -9577,11 +9567,7 @@ hold_time = 90
             OwnedCatalogMutation::DeletePolicy {
                 name: "reply-loss".to_string(),
             },
-            OwnedCatalogMutation::SyncRpolPolicies {
-                rpol_files: Vec::new(),
-                rpol: rustbgpd_policy::rpol::RpolPolicySet::default(),
-                dataset_bindings: rustbgpd_policy::datasets::DatasetBindings::default(),
-            },
+            OwnedCatalogMutation::SyncRpolPolicies(config::PolicyConfig::default().rpol_snapshot()),
         ] {
             let (tx, mut rx) = mpsc::channel(1);
             tokio::spawn(async move {
@@ -12032,9 +12018,14 @@ import_policy_chain = ["origin-guard"]
             reloads,
             trace,
             running_cluster_id,
-            false,
+            None,
         )
         .await
+    }
+
+    enum SyncFault {
+        RejectRpol,
+        LoseExplainAck,
     }
 
     #[expect(
@@ -12047,7 +12038,7 @@ import_policy_chain = ["origin-guard"]
         reloads: usize,
         trace: Option<SighupReloadTraceHandle>,
         running_cluster_id: Option<std::net::Ipv4Addr>,
-        fail_policy_sync: bool,
+        fault: Option<SyncFault>,
     ) -> (Vec<SighupReloadOutcome>, Vec<String>) {
         let path = unique_temp_path("reload-driver");
         write_tier_test_config(&path, initial_toml);
@@ -12065,9 +12056,16 @@ import_policy_chain = ["origin-guard"]
             use rustbgpd_api::peer_types::PeerReconcileOutcome;
             while let Some(cmd) = peer_mgr_rx.recv().await {
                 mock_tags.lock().unwrap().push(cmd_tag(&cmd));
-                // Respond Ok(()) to every command that has a reply
-                // channel so reload_config doesn't hang.
                 match cmd {
+                    PeerManagerCommand::OwnedCatalogMutation {
+                        mutation: OwnedCatalogMutation::SyncRpolPolicies(_),
+                        reply,
+                        ..
+                    } if matches!(fault, Some(SyncFault::RejectRpol)) => {
+                        let _ = reply.send(OwnedCatalogMutationOutcome::RejectedNoEffect(
+                            CatalogMutationError::NotFound("missing policy".into()),
+                        ));
+                    }
                     PeerManagerCommand::OwnedCatalogMutation { reply, .. } => {
                         let _ = reply.send(OwnedCatalogMutationOutcome::Success);
                     }
@@ -12107,7 +12105,7 @@ import_policy_chain = ["origin-guard"]
                         let _ = reply.send(());
                     }
                     PeerManagerCommand::SyncExplainConfig { reply, .. } => {
-                        if fail_policy_sync {
+                        if matches!(fault, Some(SyncFault::LoseExplainAck)) {
                             drop(reply);
                         } else {
                             let _ = reply.send(());
@@ -12305,6 +12303,62 @@ import_policy_chain = ["origin-guard"]
 
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(&rpol_path).ok();
+    }
+
+    #[tokio::test]
+    async fn sequential_rpol_reload_round_trips_load_settings_in_one_pass() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("extra");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("lib.rpol"), "prefix-set lab { 192.0.2.0/24 }").unwrap();
+        let entry = dir.path().join("entry.rpol");
+        std::fs::write(
+            &entry,
+            "import \"lib.rpol\"\npolicy p { term t { if route.prefix in lab { accept } } }",
+        )
+        .unwrap();
+        // Changing an existing listener selector forces the sequential route.
+        let base = baseline_toml();
+        let with_root = format!(
+            "{}\n[policy]\nrpol_files = [{entry:?}]\nrpol_roots = [{root:?}]\n\
+             rpol_max_graph_bytes = 2097152\nrequire_passing_tests = true\n",
+            base.replace("hold_time = 90", "hold_time = 90\nttl_security = true")
+        );
+        for (from, to) in [(base, with_root.as_str()), (with_root.as_str(), base)] {
+            let (result, tags) = drive_reload(from, to).await;
+            let reloaded = result.expect("sequential reload completes");
+            assert!(tags.iter().any(|tag| tag.starts_with("SyncRpolPolicies")));
+            let desired = load_config_from_toml("rpol-desired", to);
+            let exported = reloaded
+                .effective_redacted()
+                .effective_redacted_toml()
+                .unwrap();
+            let checked = Config::load_toml_with_diagnostics(&exported, "effective.toml")
+                .expect("the effective config must resolve the same imports");
+            assert_eq!(checked.policy, desired.policy);
+            assert!(!config::diff_config(&reloaded, &desired).has_any_changes());
+
+            // Commit a prior step so rejection returns the partial runtime
+            // snapshot rather than a clean no-effect result.
+            let mixed = format!("{to}\n[policy.explain]\nenabled = true\n");
+            let (mut outcomes, _) = drive_reloads_with_policy_sync(
+                from,
+                &mixed,
+                1,
+                None,
+                None,
+                Some(SyncFault::RejectRpol),
+            )
+            .await;
+            let partial = outcomes.pop().unwrap().expect("known partial authority");
+            assert!(matches!(
+                partial.completion,
+                SighupCompletion::KnownPartial { .. }
+            ));
+            let mut expected = load_config_from_toml("rpol-prior", from).policy;
+            expected.explain.enabled = true;
+            assert_eq!(partial.policy, expected);
+        }
     }
 
     /// LAN-300: the rpol reload identity covers the whole resolved
@@ -16644,8 +16698,15 @@ peer_group = "secure"
                 "listen_port = 179\nhonor_graceful_shutdown = true"
             )
         );
-        let (mut outcomes, _tags) =
-            drive_reloads_with_policy_sync(baseline_toml(), &new_toml, 1, None, None, true).await;
+        let (mut outcomes, _tags) = drive_reloads_with_policy_sync(
+            baseline_toml(),
+            &new_toml,
+            1,
+            None,
+            None,
+            Some(SyncFault::LoseExplainAck),
+        )
+        .await;
         // A failed first mutation reports a clean rejection; a failure after
         // an earlier applied step reports a known-partial authority. Both
         // carry the same bucket/target.
