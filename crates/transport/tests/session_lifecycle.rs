@@ -125,6 +125,7 @@ fn transport_config(addr: SocketAddr) -> TransportConfig {
         discard_path_attributes: std::sync::Arc::from([]),
         max_as_path_length: rustbgpd_transport::DEFAULT_MAX_AS_PATH_LENGTH,
         cluster_id: None,
+        diagnostic_updates: rustbgpd_transport::config::DiagnosticUpdates::default(),
         explain_enabled: true,
         explain_cache_size: 4096,
         reject_retention_enabled: true,

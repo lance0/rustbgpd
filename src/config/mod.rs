@@ -3491,15 +3491,14 @@ pub struct ConfigDiff {
     #[serde(skip)]
     pub(crate) dynamic_range_bfd_changed: bool,
     /// `[policy.explain]` (`enabled` / `cache_size`, ADR-0073) changed.
-    /// These are read by `build_transport_config` / `resolve_neighbor`
-    /// when a session is constructed, so they do not hot-apply to live
+    /// These are read at establishment, so they do not hot-apply to live
     /// sessions — surfaced as restart-required (the new value reaches a
     /// peer only on its next session establishment). Diagnostic
     /// retention only; never affects which routes are accepted.
     pub policy_explain_changed: bool,
     /// `[policy.reject_retention]` (`enabled` / `capacity`, LAN-472)
     /// changed. Same restart-required-per-peer contract as
-    /// `[policy.explain]`: read at session construction, diagnostic
+    /// `[policy.explain]`: read at session establishment, diagnostic
     /// retention only.
     pub policy_reject_retention_changed: bool,
     /// Shape-aware ADR-0063 / ADR-0085 classification for EVPN runtime
@@ -4916,7 +4915,7 @@ pub(crate) struct ReloadPeerAction {
 ///
 /// The `[policy.explain]` / `[policy.reject_retention]` knobs ride in the
 /// transport config but are restart-required per peer: sessions read them
-/// when constructed, so they are neither a reshape nor a hot update. The
+/// at establishment, so they are neither a reshape nor a hot update. The
 /// hot-applied set is what the peer manager updates in place: the max-prefix
 /// family, the GR stale/restart timers, `local_ipv6_nexthop`,
 /// `remove_private_as`, the description, and the max-prefix restart

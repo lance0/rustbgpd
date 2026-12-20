@@ -318,6 +318,23 @@ impl PeerSession {
 }
 
 impl PeerSession {
+    // SessionDown already cleared both stores. Sample once, before this
+    // connection can process an UPDATE, never on a running session.
+    fn adopt_diagnostic_settings(&mut self) {
+        let Some(settings) = self.config.diagnostic_updates.take_changed() else {
+            return;
+        };
+        self.import_explain_enabled = settings.explain_enabled;
+        self.import_decision_cache =
+            super::import_decision_cache::ImportDecisionCache::with_capacity(
+                settings.explain_cache_size,
+            );
+        self.reject_retention_enabled = settings.reject_retention_enabled;
+        self.rejected_routes = super::rejected_routes::RejectedRouteStore::with_capacity(
+            settings.reject_retention_capacity,
+        );
+    }
+
     /// Whether this session must withhold negotiated IPv6 unicast from
     /// export: eBGP (not a route-server client) with no usable IPv6 next
     /// hop from `local_ipv6_nexthop`, the local socket, or a cap-77
@@ -1455,6 +1472,7 @@ impl PeerSession {
                     }
                 }
                 Action::SessionEstablished(legacy_negotiated) => {
+                    self.adopt_diagnostic_settings();
                     // The new session takes over from any GR-retained one.
                     // During local restart the RIB may hold restored routes even
                     // without a predecessor session or a remote restart bit.

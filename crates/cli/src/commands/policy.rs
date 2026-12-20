@@ -2086,9 +2086,9 @@ fn outcome_label(outcome: i32) -> &'static str {
 fn unanswerable_error(outcome: i32, neighbor: &str) -> Option<CliError> {
     match proto::ImportExplainOutcome::try_from(outcome) {
         Ok(proto::ImportExplainOutcome::CacheDisabled) => Some(CliError::Rpc(
-            "import-decision cache is disabled on this daemon (the default)\n  \
-             hint: add `[policy.explain]` with `enabled = true`, reload, and let the \
-             session re-establish\n  \
+            "import-decision cache is disabled on this session (the default)\n  \
+             hint: set `enabled = true` in `[policy.explain]`, reload, then wait for a \
+             reconnect or reset the neighbor\n  \
              cost: per session, up to `cache_size` (default 4096) entries of retained \
              decisions"
                 .to_string(),
@@ -4273,9 +4273,9 @@ mod tests {
         );
         assert_eq!(
             rendered,
-            "import-decision cache is disabled on this daemon (the default)\n  \
-             hint: add `[policy.explain]` with `enabled = true`, reload, and let the \
-             session re-establish\n  \
+            "import-decision cache is disabled on this session (the default)\n  \
+             hint: set `enabled = true` in `[policy.explain]`, reload, then wait for a \
+             reconnect or reset the neighbor\n  \
              cost: per session, up to `cache_size` (default 4096) entries of retained \
              decisions"
         );
