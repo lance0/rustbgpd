@@ -1535,24 +1535,15 @@ fn print_fib_routes(
             )?;
         }
     }
-    if include_page_meta && !json {
-        outln!("Total matching rows: {}", resp.total_count)?;
-        if !resp.next_page_token.is_empty() {
-            outln!("Next page token: {}", resp.next_page_token)?;
+    if !json {
+        if include_page_meta {
+            outln!("Total matching rows: {}", resp.total_count)?;
+            if !resp.next_page_token.is_empty() {
+                outln!("Next page token: {}", resp.next_page_token)?;
+            }
         }
-        for sampling in fib_sampling_metadata(&resp.routes) {
-            outln!(
-                "Sampling: table={} metric={} reason={} sampled={} suppressed={} total={} max_routes={} sample_limit={} complete={}",
-                sampling.table_name,
-                sampling.metric,
-                sampling.reason,
-                sampling.sampled_rows,
-                sampling.suppressed_rows,
-                sampling.total_rows,
-                sampling.max_routes,
-                sampling.sample_limit,
-                sampling.complete
-            )?;
+        for line in fib_sampling_lines(&resp.routes, include_page_meta) {
+            outln!("{line}")?;
         }
     }
     Ok(())
@@ -1606,6 +1597,35 @@ fn fib_sampling_metadata(
         }
     }
     out
+}
+
+fn fib_sampling_lines(
+    routes: &[crate::proto::FibRouteStatus],
+    include_page_meta: bool,
+) -> Vec<String> {
+    fib_sampling_metadata(routes)
+        .into_iter()
+        .filter(|sampling| include_page_meta || sampling.suppressed_rows > 0)
+        .map(|sampling| {
+            let max_routes = if sampling.max_routes > 0 {
+                format!(" max_routes={}", sampling.max_routes)
+            } else {
+                String::new()
+            };
+            format!(
+                "Sampling: table={} metric={} reason={} sampled={} suppressed={} total={}{} sample_limit={} complete={}",
+                sampling.table_name,
+                sampling.metric,
+                sampling.reason,
+                sampling.sampled_rows,
+                sampling.suppressed_rows,
+                sampling.total_rows,
+                max_routes,
+                sampling.sample_limit,
+                sampling.complete
+            )
+        })
+        .collect()
 }
 
 fn fib_route_sampling_metadata(
@@ -5105,6 +5125,74 @@ mod tests {
         assert_eq!(sampling.len(), 2);
         assert_eq!(sampling[0].table_name, "edge");
         assert_eq!(sampling[1].table_name, "core");
+    }
+
+    #[test]
+    fn fib_sampling_lines_surface_omitted_projection_drops_with_and_without_page_meta() {
+        let peer_drop = crate::proto::FibRouteStatus {
+            table_name: "t0".to_string(),
+            table_id: 1000,
+            metric: 200,
+            prefix: "10.0.0.0".to_string(),
+            prefix_length: 24,
+            peer_address: "198.51.100.2".to_string(),
+            state: crate::proto::FibRouteState::Rejected as i32,
+            reason: "peer_not_allowed".to_string(),
+            sampling_sampled_rows: 128,
+            sampling_suppressed_rows: 1747,
+            sampling_total_rows: 1875,
+            sampling_max_routes: 0,
+            sampling_sample_limit: 128,
+            sampling_complete: false,
+            ..Default::default()
+        };
+        let complete_limit_drop = crate::proto::FibRouteStatus {
+            table_name: "edge".to_string(),
+            table_id: 2000,
+            metric: 200,
+            reason: "route_limit_exceeded".to_string(),
+            sampling_sampled_rows: 2,
+            sampling_suppressed_rows: 0,
+            sampling_total_rows: 2,
+            sampling_max_routes: 1,
+            sampling_sample_limit: 128,
+            sampling_complete: true,
+            ..Default::default()
+        };
+
+        let unpaged = fib_sampling_lines(&[peer_drop.clone(), complete_limit_drop.clone()], false);
+        assert_eq!(
+            unpaged,
+            vec![
+                "Sampling: table=t0 metric=200 reason=peer_not_allowed sampled=128 suppressed=1747 total=1875 sample_limit=128 complete=false"
+            ]
+        );
+
+        let paged = fib_sampling_lines(&[peer_drop.clone(), complete_limit_drop], true);
+        assert_eq!(
+            paged,
+            vec![
+                "Sampling: table=t0 metric=200 reason=peer_not_allowed sampled=128 suppressed=1747 total=1875 sample_limit=128 complete=false",
+                "Sampling: table=edge metric=200 reason=route_limit_exceeded sampled=2 suppressed=0 total=2 max_routes=1 sample_limit=128 complete=true",
+            ]
+        );
+
+        let json_row = serde_json::to_value(fib_route_status_to_json(&peer_drop)).unwrap();
+        assert_eq!(
+            json_row["sampling"],
+            serde_json::json!({
+                "table_name": "t0",
+                "table_id": 1000,
+                "metric": 200,
+                "reason": "peer_not_allowed",
+                "sampled_rows": 128,
+                "suppressed_rows": 1747,
+                "total_rows": 1875,
+                "max_routes": 0,
+                "sample_limit": 128,
+                "complete": false
+            })
+        );
     }
 
     #[test]
