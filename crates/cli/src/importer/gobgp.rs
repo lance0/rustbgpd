@@ -1,11 +1,7 @@
 //! `GoBGP` TOML configuration structural frontend.
 //!
 //! Walks the parsed TOML value against an explicit whitelist of
-//! consumed keys; everything else is reported. Line numbers are
-//! recovered by scanning the source text for the first occurrence of
-//! the offending key/table header (`GoBGP` configs use explicit table
-//! headers, so this is reliable in practice; a miss reports without a
-//! line rather than guessing).
+//! consumed keys. Report a line only for a unique source match.
 
 use super::{
     FamilyLimit, GENERIC_GUIDANCE, Group, ImportError, MaxPrefixAction, Model, Neighbor,
@@ -48,7 +44,7 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
                         neighbor(&mut model, input, idx, item);
                     }
                 } else {
-                    warn_wrong_container(
+                    warn_wrong_type(
                         &mut model,
                         "neighbors",
                         val,
@@ -63,7 +59,7 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
                         peer_group(&mut model, input, item);
                     }
                 } else {
-                    warn_wrong_container(
+                    warn_wrong_type(
                         &mut model,
                         "peer-groups",
                         val,
@@ -107,10 +103,8 @@ fn type_with_article(value: &toml::Value) -> String {
     format!("{article} {ty}")
 }
 
-/// Report a container with the wrong TOML type without printing its contents
-/// (a mis-bracketed `[neighbors.config]` table or `config = [...]` array can
-/// contain `auth-password`).
-fn warn_wrong_container(
+/// Even a scalar can contain a misplaced password.
+fn warn_wrong_type(
     model: &mut Model,
     field: &str,
     value: &toml::Value,
@@ -118,7 +112,7 @@ fn warn_wrong_container(
     tail: &str,
 ) {
     model.warnings.push(format!(
-        "{field} is {}, expected {expected}; {tail}",
+        "{field} is {}, expected {expected}; {tail} (value <redacted>)",
         type_with_article(value),
     ));
 }
@@ -129,19 +123,13 @@ fn string_field(model: &mut Model, field: &str, value: &toml::Value) -> Option<S
     if let Some(s) = value.as_str() {
         Some(s.to_owned())
     } else {
-        if value.is_table() || value.is_array() {
-            warn_wrong_container(
-                model,
-                field,
-                value,
-                "a string",
-                "dropped — carry it over by hand if needed",
-            );
-        } else {
-            model.warnings.push(format!(
-                "{field} = {value} is not a string; dropped — carry it over by hand if needed"
-            ));
-        }
+        warn_wrong_type(
+            model,
+            field,
+            value,
+            "a string",
+            "dropped — carry it over by hand if needed",
+        );
         None
     }
 }
@@ -170,19 +158,19 @@ fn as_u32(value: &toml::Value) -> Option<u32> {
 fn u32_field(model: &mut Model, field: &str, value: &toml::Value) -> Option<u32> {
     let parsed = as_u32(value);
     if parsed.is_none() {
-        if value.is_table() || value.is_array() {
-            warn_wrong_container(
+        if value.is_integer() || value.is_float() {
+            model.warnings.push(format!(
+                "{field} = {value} is not a valid u32 (0..=4294967295); dropped — carry it \
+                 over by hand if needed"
+            ));
+        } else {
+            warn_wrong_type(
                 model,
                 field,
                 value,
                 "a u32 (0..=4294967295)",
                 "dropped — carry it over by hand if needed",
             );
-        } else {
-            model.warnings.push(format!(
-                "{field} = {value} is not a valid u32 (0..=4294967295); dropped — carry it \
-                 over by hand if needed"
-            ));
         }
     }
     parsed
@@ -192,33 +180,35 @@ fn u32_field(model: &mut Model, field: &str, value: &toml::Value) -> Option<u32>
 fn u16_field(model: &mut Model, field: &str, value: &toml::Value) -> Option<u16> {
     let parsed = as_u32(value).and_then(|v| u16::try_from(v).ok());
     if parsed.is_none() {
-        if value.is_table() || value.is_array() {
-            warn_wrong_container(
+        if value.is_integer() || value.is_float() {
+            model.warnings.push(format!(
+                "{field} = {value} is not a valid u16 (0..=65535); dropped — the rustbgpd \
+                 default applies"
+            ));
+        } else {
+            warn_wrong_type(
                 model,
                 field,
                 value,
                 "a u16 (0..=65535)",
                 "dropped — the rustbgpd default applies",
             );
-        } else {
-            model.warnings.push(format!(
-                "{field} = {value} is not a valid u16 (0..=65535); dropped — the rustbgpd \
-                 default applies"
-            ));
         }
     }
     parsed
 }
 
-/// First 1-based source line containing `needle`.
+/// 1-based source line for an unambiguous match.
 fn line_of(source: &str, needle: &str) -> Option<usize> {
     if needle.is_empty() {
         return None;
     }
-    source
-        .lines()
-        .position(|l| l.contains(needle))
-        .map(|i| i + 1)
+    let mut matches = source.match_indices(needle);
+    let (offset, _) = matches.next()?;
+    matches
+        .next()
+        .is_none()
+        .then(|| source[..offset].matches('\n').count() + 1)
 }
 
 fn skip_key(model: &mut Model, source: &str, needle: &str, stanza: &str, guidance: &str) {
@@ -231,7 +221,7 @@ fn skip_key(model: &mut Model, source: &str, needle: &str, stanza: &str, guidanc
 
 fn global(model: &mut Model, source: &str, value: &toml::Value) {
     let Some(table) = value.as_table() else {
-        warn_wrong_container(
+        warn_wrong_type(
             model,
             "global",
             value,
@@ -244,7 +234,7 @@ fn global(model: &mut Model, source: &str, value: &toml::Value) {
         match key.as_str() {
             "config" => {
                 let Some(config) = val.as_table() else {
-                    warn_wrong_container(
+                    warn_wrong_type(
                         model,
                         "global.config",
                         val,
@@ -314,7 +304,7 @@ fn session(
 ) -> Session {
     let mut s = Session::default();
     let Some(table) = value.as_table() else {
-        warn_wrong_container(
+        warn_wrong_type(
             model,
             label,
             value,
@@ -333,7 +323,7 @@ fn session(
                         afi_safi(model, source, header, label, afi, &mut s);
                     }
                 } else {
-                    warn_wrong_container(
+                    warn_wrong_type(
                         model,
                         &format!("{label}: afi-safis"),
                         val,
@@ -369,7 +359,7 @@ fn session_config(
     s: &mut Session,
 ) {
     let Some(config) = val.as_table() else {
-        warn_wrong_container(
+        warn_wrong_type(
             model,
             &format!("{label}: config"),
             val,
@@ -398,24 +388,23 @@ fn session_config(
             }
             "auth-password" => match cval.as_str() {
                 Some(p) => s.auth_present = !p.is_empty(),
-                None => model.warnings.push(format!(
-                    "{label}: config.auth-password is not a string; ignored — set \
-                     md5_password manually if TCP MD5/auth is required"
-                )),
+                None => warn_wrong_type(
+                    model,
+                    &format!("{label}: config.auth-password"),
+                    cval,
+                    "a string",
+                    "ignored — set md5_password manually if TCP MD5/auth is required",
+                ),
             },
             "admin-down" => match cval.as_bool() {
                 Some(admin_down) => s.admin_down = Some(admin_down),
-                None if cval.is_table() || cval.is_array() => warn_wrong_container(
+                None => warn_wrong_type(
                     model,
                     &format!("{label}: config.admin-down"),
                     cval,
                     "a boolean",
                     "dropped — set admin_down by hand if the session must stay down",
                 ),
-                None => model.warnings.push(format!(
-                    "{label}: config.admin-down = {cval} is not a boolean; \
-                     dropped — set admin_down by hand if the session must stay down"
-                )),
             },
             other => skip_key(
                 model,
@@ -430,7 +419,7 @@ fn session_config(
 
 fn timers(model: &mut Model, source: &str, label: &str, value: &toml::Value, s: &mut Session) {
     let Some(table) = value.as_table() else {
-        warn_wrong_container(
+        warn_wrong_type(
             model,
             &format!("{label}: timers"),
             value,
@@ -451,7 +440,7 @@ fn timers(model: &mut Model, source: &str, label: &str, value: &toml::Value, s: 
             continue;
         }
         let Some(config) = sval.as_table() else {
-            warn_wrong_container(
+            warn_wrong_type(
                 model,
                 &format!("{label}: timers.config"),
                 sval,
@@ -483,13 +472,18 @@ fn timers(model: &mut Model, source: &str, label: &str, value: &toml::Value, s: 
                 ),
             }
         }
-        if let (Some(keepalive), Some(hold)) = (keepalive, s.hold_time)
-            && keepalive * 3 != u32::from(hold)
-        {
-            model.warnings.push(format!(
-                "{label}: keepalive {keepalive}s is not hold/3 ({hold}/3); rustbgpd \
-                 always derives keepalive as hold_time/3"
-            ));
+        if let Some(keepalive) = keepalive {
+            match s.hold_time {
+                Some(hold) if keepalive == u32::from(hold) / 3 => {}
+                Some(hold) => model.warnings.push(format!(
+                    "{label}: keepalive {keepalive}s is not hold/3 ({hold}/3); rustbgpd \
+                     always derives keepalive as hold_time/3"
+                )),
+                None => model.warnings.push(format!(
+                    "{label}: timers.config.keepalive-interval without a usable hold-time \
+                     is not translated; rustbgpd derives keepalive as hold_time/3"
+                )),
+            }
         }
     }
 }
@@ -503,7 +497,7 @@ fn afi_safi(
     s: &mut Session,
 ) {
     let Some(table) = value.as_table() else {
-        warn_wrong_container(
+        warn_wrong_type(
             model,
             &format!("{label}: afi-safis entry"),
             value,
@@ -523,7 +517,7 @@ fn afi_safi(
         return;
     };
     let Some(config) = config_val.as_table() else {
-        warn_wrong_container(
+        warn_wrong_type(
             model,
             &format!("{label}: afi-safi.config"),
             config_val,
@@ -543,19 +537,13 @@ fn afi_safi(
         return;
     };
     let Some(name) = name_val.as_str() else {
-        if name_val.is_table() || name_val.is_array() {
-            warn_wrong_container(
-                model,
-                &format!("{label}: afi-safi.config.afi-safi-name"),
-                name_val,
-                "a string",
-                "skipped",
-            );
-        } else {
-            model.warnings.push(format!(
-                "{label}: afi-safi.config.afi-safi-name = {name_val} is not a string; skipped"
-            ));
-        }
+        warn_wrong_type(
+            model,
+            &format!("{label}: afi-safi.config.afi-safi-name"),
+            name_val,
+            "a string",
+            "skipped",
+        );
         return;
     };
     let (family, ipv6) = match name {
@@ -620,17 +608,13 @@ fn afi_safi_config_extras(
                      (GoBGP still advertises the family in OPEN even when enabled = false); \
                      emitted with `{family}` — review `families` by hand"
                 )),
-                None if cval.is_table() || cval.is_array() => warn_wrong_container(
+                None => warn_wrong_type(
                     model,
                     &format!("{label}: afi-safi {name}: config.enabled"),
                     cval,
                     "a boolean",
                     "ignored — review `families` by hand",
                 ),
-                None => model.warnings.push(format!(
-                    "{label}: afi-safi {name}: config.enabled = {cval} is not a boolean; \
-                     ignored — review `families` by hand"
-                )),
             },
             other => skip_key(
                 model,
@@ -653,7 +637,7 @@ fn prefix_limit(
     s: &mut Session,
 ) {
     let Some(table) = value.as_table() else {
-        warn_wrong_container(
+        warn_wrong_type(
             model,
             &format!("{label}: afi-safi {afi_name}: prefix-limit"),
             value,
@@ -674,7 +658,7 @@ fn prefix_limit(
             continue;
         }
         let Some(config) = sval.as_table() else {
-            warn_wrong_container(
+            warn_wrong_type(
                 model,
                 &format!("{label}: afi-safi {afi_name}: prefix-limit.config"),
                 sval,
@@ -772,6 +756,11 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         .unwrap_or("?");
     let label = format!("peer-groups ({name_label})");
     let s = session(model, source, "peer-groups", &label, value);
+    if s.description.is_some() {
+        model.warnings.push(format!(
+            "{label}: config.description is not translated for peer groups"
+        ));
+    }
     let Some(name) = s.group_name else {
         model.skips.push(Skip {
             line: None,

@@ -266,7 +266,7 @@ fn frr_report_lists_skipped_stanzas_with_lines() {
 }
 
 #[test]
-fn gobgp_report_lists_skipped_stanzas_with_lines() {
+fn gobgp_report_only_locates_unique_matches() {
     let report = import_source(SourceFormat::Gobgp, "gobgp.toml", GOBGP)
         .expect("translates")
         .report;
@@ -274,17 +274,17 @@ fn gobgp_report_lists_skipped_stanzas_with_lines() {
     assert!(
         skips
             .iter()
-            .any(|(l, s)| l.is_some() && s == "policy-definitions")
+            .any(|(l, s)| l.is_none() && s == "policy-definitions")
     );
     assert!(
         skips
             .iter()
-            .any(|(l, s)| l.is_some() && s == "defined-sets")
+            .any(|(l, s)| l.is_none() && s == "defined-sets")
     );
     assert!(
         skips
             .iter()
-            .any(|(l, s)| l.is_some() && s == "global.apply-policy")
+            .any(|(l, s)| l.is_none() && s == "global.apply-policy")
     );
     assert!(
         skips
@@ -2533,7 +2533,8 @@ enabled = "no"
             .report
             .warnings
             .iter()
-            .any(|w| w.contains("ipv6-unicast") && w.contains("not a boolean")),
+            .any(|w| w.contains("ipv6-unicast")
+                && w.contains("enabled is a string, expected a boolean")),
         "{:?}",
         imported.report.warnings
     );
@@ -2684,6 +2685,8 @@ fn gobgp_container_type_warnings_never_leak_auth_password() {
     let cases = [
         (
             "single-bracket-neighbors.toml",
+            3,
+            "neighbors is a table",
             "SENTINEL-GOBGP-NEIGHBORS-SECRET",
             r#"
 [global.config]
@@ -2698,6 +2701,8 @@ auth-password = "SENTINEL-GOBGP-NEIGHBORS-SECRET"
         ),
         (
             "single-bracket-peer-groups.toml",
+            2,
+            "peer-groups is a table",
             "SENTINEL-GOBGP-GROUPS-SECRET",
             r#"
 [global.config]
@@ -2717,6 +2722,8 @@ peer-as = 64496
         ),
         (
             "array-config.toml",
+            2,
+            "config is an array",
             "SENTINEL-GOBGP-ARRAY-CONFIG-SECRET",
             r#"
 [global.config]
@@ -2735,7 +2742,7 @@ peer-as = 64496
     ];
 
     let dir = tempfile::tempdir().expect("tempdir");
-    for (filename, secret, source) in cases {
+    for (filename, code, entry, secret, source) in cases {
         let src = dir.path().join(filename);
         std::fs::write(&src, source).expect("write source");
         for json in [false, true] {
@@ -2751,15 +2758,24 @@ peer-as = 64496
             let output = cmd.output().expect("run rbgp config import");
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(code), "{filename}: {stderr}");
+            let report = if json && code == 2 { &stdout } else { &stderr };
+            assert!(
+                report
+                    .lines()
+                    .any(|line| line.contains(entry) && line.contains("<redacted>")),
+                "{report}"
+            );
             assert!(
                 !stdout.contains(secret),
-                "{filename} (json={json}): secret leaked to stdout:\n{stdout}"
+                "{filename} (json={json}): {stdout}"
             );
             assert!(
                 !stderr.contains(secret),
-                "{filename} (json={json}): secret leaked to stderr:\n{stderr}"
+                "{filename} (json={json}): {stderr}"
             );
-            if let Ok(written) = std::fs::read_to_string(&out) {
+            if code == 2 {
+                let written = std::fs::read_to_string(&out).expect("translated config");
                 assert!(
                     !written.contains(secret),
                     "{filename} (json={json}): secret leaked to emitted config:\n{written}"
@@ -2832,7 +2848,19 @@ fn bird_and_frr_skips_never_leak_passwords() {
             let output = cmd.output().expect("run rbgp config import");
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);
-            let written = std::fs::read_to_string(&out).unwrap_or_default();
+            assert_eq!(output.status.code(), Some(2), "{filename}: {stderr}");
+            let report = if json { &stdout } else { &stderr };
+            if format_flag == "frr" {
+                assert!(report.contains("key-string <redacted>"), "{report}");
+                assert!(
+                    report.contains("no neighbor 192.0.2.1 password <redacted>"),
+                    "{report}"
+                );
+                assert!(!report.contains("enable secret"), "{report}");
+            } else {
+                assert_eq!(report.matches("password <redacted>").count(), 2, "{report}");
+            }
+            let written = std::fs::read_to_string(&out).expect("translated config");
             for secret in &secrets {
                 assert!(
                     !stdout.contains(secret),
@@ -2847,6 +2875,155 @@ fn bird_and_frr_skips_never_leak_passwords() {
                     "{filename} (json={json}): secret {secret} leaked to emitted config:\n{written}"
                 );
             }
+        }
+    }
+}
+
+#[test]
+fn limit_and_port_warnings_redact_quoted_secrets() {
+    for (format, source, expected) in [
+        (
+            SourceFormat::Bird,
+            r#"
+router id 192.0.2.10;
+protocol bgp p {
+    local as 64500;
+    neighbor 192.0.2.1 SeCrEt "SENTINEL" as 64496;
+    ipv4 { import limit 50 PaSsWoRd"SENTINEL"; };
+}
+"#,
+            "import limit",
+        ),
+        (
+            SourceFormat::Frr,
+            "router bgp 64500\n bgp router-id 192.0.2.10\n\
+             timers bgp password\"SENTINEL\" 90\n\
+             neighbor 192.0.2.1 remote-as 64496\n address-family ipv4 unicast\n\
+             neighbor 192.0.2.1 maximum-prefix 50 KEY-STRING 'SENTINEL'\n",
+            "maximum-prefix",
+        ),
+    ] {
+        let report = import_source(format, "limits.conf", source)
+            .expect("translates")
+            .report;
+        assert_eq!(report.exit_code, 2);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains(expected) && w.contains("<redacted>"))
+        );
+        let other = if format == SourceFormat::Bird {
+            "SeCrEt <redacted>"
+        } else {
+            "password <redacted>"
+        };
+        assert!(report.warnings.iter().any(|w| w.contains(other)));
+        assert!(!report.render_text().contains("SENTINEL"));
+        assert!(
+            !serde_json::to_string(&report)
+                .expect("JSON")
+                .contains("SENTINEL")
+        );
+    }
+}
+
+#[test]
+fn frr_key_chain_does_not_hide_following_settings() {
+    let source = "key chain bgp\n key 1\n  key-string hidden\nip route 192.0.2.0/24 Null0\n!\n\
+                  router bgp 64500\n neighbor 192.0.2.1 remote-as 64496\n";
+    let report = import_source(SourceFormat::Frr, "keys.conf", source)
+        .expect("translates")
+        .report;
+    let skips = skip_lines(&report);
+    assert!(skips.contains(&(Some(3), "key-string <redacted>".to_owned())));
+    assert!(skips.contains(&(Some(4), "ip route 192.0.2.0/24 Null0".to_owned())));
+}
+
+#[test]
+fn gobgp_wrong_scalar_types_report_only_key_and_type() {
+    let source = r#"
+global.config = { as = 64500, router-id = "192.0.2.10" }
+[[neighbors]]
+config = { neighbor-address = "192.0.2.1", peer-as = 64496, description = 987654, admin-down = "SENTINEL" }
+timers.config = { hold-time = "SENTINEL", keepalive-interval = "SENTINEL" }
+[[neighbors.afi-safis]]
+config.afi-safi-name = 987654
+[[neighbors.afi-safis]]
+config = { afi-safi-name = "ipv4-unicast", enabled = "SENTINEL" }
+"#;
+    let report = import_source(SourceFormat::Gobgp, "types.toml", source)
+        .expect("translates")
+        .report;
+    assert_eq!(report.exit_code, 2);
+    for entry in [
+        "description is an integer",
+        "admin-down is a string",
+        "hold-time is a string",
+        "keepalive-interval is a string",
+        "afi-safi-name is an integer",
+        "enabled is a string",
+    ] {
+        assert!(report.warnings.iter().any(|w| w.contains(entry)), "{entry}");
+    }
+    let text = report.render_text();
+    assert!(!text.contains("SENTINEL") && !text.contains("987654"));
+}
+
+#[test]
+fn gobgp_only_peer_group_description_warns() {
+    let source = r#"
+global.config = { as = 64500, router-id = "192.0.2.10" }
+[[peer-groups]]
+config = { peer-group-name = "edge", peer-as = 64496, description = "group label" }
+[[neighbors]]
+config = { neighbor-address = "192.0.2.1", peer-group = "edge", description = "neighbor label" }
+"#;
+    let imported = import_source(SourceFormat::Gobgp, "groups.toml", source).expect("translates");
+    assert_eq!(imported.report.exit_code, 2);
+    assert_eq!(imported.report.warnings.len(), 1);
+    assert!(
+        imported.report.warnings[0]
+            .contains("peer-groups (edge): config.description is not translated")
+    );
+    assert!(imported.config_toml.contains("neighbor label"));
+    assert!(!imported.config_toml.contains("group label"));
+}
+
+#[test]
+fn gobgp_keepalive_requires_hold_and_compares_without_overflow() {
+    for (timers, expected) in [
+        (
+            "keepalive-interval = 30",
+            Some("keepalive-interval without"),
+        ),
+        (
+            "hold-time = 90\nkeepalive-interval = 4294967295",
+            Some("not hold/3"),
+        ),
+        ("hold-time = 91\nkeepalive-interval = 30", None),
+    ] {
+        let source = format!(
+            r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-as = 64496
+[neighbors.timers.config]
+{timers}
+"#
+        );
+        let report = import_source(SourceFormat::Gobgp, "timers.toml", &source)
+            .expect("translates")
+            .report;
+        if let Some(entry) = expected {
+            assert_eq!(report.exit_code, 2);
+            assert!(report.warnings.iter().any(|w| w.contains(entry)));
+        } else {
+            assert_eq!(report.exit_code, 0);
         }
     }
 }

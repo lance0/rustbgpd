@@ -15,7 +15,8 @@
 #      sink's unique extra-RT /96, src's red /96, and the dual-originated
 #      blue /96 exactly once.
 #   5. RTC routes themselves reflect between clients (src sees sink's NLRI
-#      through the RR with ORIGINATOR_ID set).
+#      through the RR, with the RR's router ID as ORIGINATOR_ID and its
+#      session address as next hop, RFC 4684 section 3.2).
 #   6. The filter: sink (VRF blue only) receives the RT-65001:100 route and
 #      NOT the RT-65001:200 route.
 #   7. sink2 (no rtc family) receives BOTH routes unfiltered —
@@ -51,6 +52,8 @@ GOBGP_SRC="clab-${TOPO}-gobgp-src"
 GOBGP_SINK="clab-${TOPO}-gobgp-sink"
 GOBGP_SINK2="clab-${TOPO}-gobgp-sink2"
 
+# The RR's router ID is also its address on the src session.
+RR_ADDR="10.0.0.1"
 SRC_ADDR="10.0.0.2"
 SINK_ADDR="10.0.1.2"
 SINK2_ADDR="10.0.2.2"
@@ -414,15 +417,17 @@ test_rr_rtc_table() {
 
 test_rtc_reflection() {
     log "Test 3: RTC routes reflect between clients (src sees sink's NLRI via the RR)"
-    # src originates its own blue RTC NLRI, so the reflected copy shows up as
-    # an extra path under the same NLRI key carrying ORIGINATOR_ID (type 9)
-    # set to the sink's router-id.
+    # Only the sink originates the extra RT, so src can have this NLRI only
+    # from the RR. RFC 4684 section 3.2: toward a client the RR sets
+    # ORIGINATOR_ID (type 9) to its own router ID and the next hop (type 14)
+    # to its session address.
     for i in $(seq 1 30); do
-        if gobgp "$GOBGP_SRC" global rib -a rtc -j | jq -e --arg oid "$SINK_ADDR" '
-            [.[] | .[] | select(
-                [.attrs[] | select(.type == 9 and .value == $oid)] | length > 0
-            )] | length >= 1' >/dev/null; then
-            ok "src holds sink's reflected RTC NLRI with ORIGINATOR_ID=$SINK_ADDR (attempt $i)"
+        if gobgp "$GOBGP_SRC" global rib -a rtc -j | jq -e \
+            --arg key "65001:$SINK_EXTRA_RT" --arg rr "$RR_ADDR" '
+            .[$key] | length == 1 and (.[0].attrs
+                | any(.type == 9 and .value == $rr)
+                  and any(.type == 14 and .nexthop == $rr))' >/dev/null; then
+            ok "src holds sink's reflected RTC NLRI with the RR's ORIGINATOR_ID and next hop (attempt $i)"
             return 0
         fi
         sleep 2

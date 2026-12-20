@@ -186,10 +186,7 @@ pub fn parse(input: &str) -> Model {
             );
             continue;
         }
-        if text.starts_with("router ")
-            || text.starts_with("vrf ")
-            || text.starts_with("interface ")
-            || text.starts_with("key chain ")
+        if text.starts_with("router ") || text.starts_with("vrf ") || text.starts_with("interface ")
         {
             skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE);
             swallow_top = true;
@@ -276,24 +273,13 @@ pub fn parse(input: &str) -> Model {
     model
 }
 
-fn skip(model: &mut Model, line: usize, stanza: String, guidance: impl Into<String>) {
+fn skip(model: &mut Model, line: usize, mut stanza: String, guidance: impl Into<String>) {
+    super::redact_secret_line(&mut stanza);
     model.skips.push(Skip {
         line: Some(line),
-        stanza: redact_secret_line(stanza),
+        stanza,
         guidance: guidance.into(),
     });
-}
-
-fn redact_secret_line(line: String) -> String {
-    let words: Vec<&str> = line.split_whitespace().collect();
-    if let Some(pos) = words
-        .iter()
-        .position(|w| matches!(*w, "password" | "key-string" | "secret"))
-        && pos + 1 < words.len()
-    {
-        return format!("{} <redacted>", words[..=pos].join(" "));
-    }
-    line
 }
 
 /// One line inside `router bgp` (global part or a supported

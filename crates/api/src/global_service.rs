@@ -6,12 +6,13 @@ use rustbgpd_transport::TcpAoSupport as TransportTcpAoSupport;
 
 /// Read-only view of daemon global configuration.
 ///
-/// `GetGlobal` returns ASN, router-id, listen port, and host TCP-AO
-/// capability status.
+/// `GetGlobal` returns ASN, router-id, configured port, startup binds,
+/// host TCP-AO capability and the last accepted policy generation time.
 pub struct GlobalService {
     asn: u32,
     router_id: String,
     listen_port: u32,
+    bound_listeners: Vec<String>,
     tcp_ao_support: TransportTcpAoSupport,
     metrics: BgpMetrics,
 }
@@ -28,6 +29,11 @@ impl GlobalService {
         )
     }
 
+    pub(crate) fn with_bound_listeners(mut self, addresses: &[std::net::SocketAddr]) -> Self {
+        self.bound_listeners = addresses.iter().map(ToString::to_string).collect();
+        self
+    }
+
     fn new_with_tcp_ao_support(
         asn: u32,
         router_id: String,
@@ -39,6 +45,7 @@ impl GlobalService {
             asn,
             router_id,
             listen_port,
+            bound_listeners: Vec::new(),
             tcp_ao_support,
             metrics,
         }
@@ -67,6 +74,7 @@ impl proto::global_service_server::GlobalService for GlobalService {
             asn: self.asn,
             router_id: self.router_id.clone(),
             listen_port: self.listen_port,
+            bound_listeners: self.bound_listeners.clone(),
             tcp_ao_support: tcp_ao_support as i32,
             tcp_ao_detail,
             policy_generation_loaded_timestamp_seconds: self

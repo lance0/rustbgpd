@@ -8,6 +8,8 @@
 //! own, because an accepted-but-ignored `--strict` would make a CI gate
 //! report success for a config nobody checked.
 
+mod support;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -191,6 +193,84 @@ fn run_with_config_path(
 fn run(config_toml: &str, args: &[&str]) -> (Option<i32>, String, String) {
     let (_, code, stdout, stderr) = run_with_config_path(config_toml, args);
     (code, stdout, stderr)
+}
+
+#[cfg(target_os = "linux")]
+fn assert_socket_path_rejected(path: &str, reason: &str) {
+    let config = CLEAN.replace("/tmp/rustbgpd-check-strict/grpc.sock", path);
+    let (code, stdout, stderr) = run(&config, &["--check", "--strict"]);
+    assert_eq!(code, Some(1), "{stdout} {stderr}");
+    assert!(stderr.contains(path) && stderr.contains(reason), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_socket_path_rejects_trailing_slash() {
+    assert_socket_path_rejected("/run/rustbgpd/grpc.sock/", "end with a filename");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_socket_path_rejects_terminal_dot() {
+    assert_socket_path_rejected("/run/rustbgpd/grpc.sock/.", "end with a filename");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_socket_path_rejects_overlong_address() {
+    assert_socket_path_rejected(
+        &format!("/run/rustbgpd/{}", "x".repeat(108)),
+        "invalid socket path",
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_socket_directory_is_read_only_and_rejects_shared_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = support::private_tempdir();
+    let lab = dir.path().join("lab");
+    std::fs::create_dir(&lab).unwrap();
+    let state = lab.join("state");
+    let config = CLEAN.replace("/tmp/rustbgpd-check-strict", state.to_str().unwrap());
+    let mode = |path: &std::path::Path, bits| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    mode(&lab, 0o755);
+    let args = &["--check", "--strict"];
+    assert_eq!(run(&config, args).0, Some(0));
+    assert!(!state.exists());
+    std::fs::create_dir(&state).unwrap();
+    mode(&state, 0o700);
+    assert_eq!(run(&config, args).0, Some(0));
+    assert!(!state.join("grpc.sock").exists());
+
+    for folder in [&lab, &state] {
+        mode(folder, 0o775);
+        for flags in [&["--check"][..], &args[..]] {
+            let (code, stdout, stderr) = run(&config, flags);
+            assert_eq!(code, Some(1), "{stdout} {stderr}");
+            assert!(stderr.contains(folder.to_str().unwrap()), "{stderr}");
+            assert!(stderr.contains("chmod go-w"), "{stderr}");
+        }
+        mode(folder, 0o700);
+    }
+    assert_eq!(run(&config, args).0, Some(0));
+    assert!(!state.join("grpc.sock").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_socket_directory_for_another_user_is_only_a_note() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let config = CLEAN.replace("/tmp/rustbgpd-check-strict/grpc.sock", "/grpc.sock");
+    let (code, stdout, stderr) = run(&config, &["--check", "--strict"]);
+    assert_eq!(code, Some(0), "{stdout} {stderr}");
+    assert!(stderr.contains("note: gRPC UDS /grpc.sock"), "{stderr}");
+    assert!(stderr.contains("as the daemon user"), "{stderr}");
 }
 
 fn legacy_omission(config: &str) -> String {
@@ -627,7 +707,7 @@ fn write_private(path: &std::path::Path) {
 }
 
 fn check_tls_material(cert: &str, key: &str, ca: &str, expected_error: Option<&str>) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::private_tempdir();
     let cert_file = dir.path().join("server.pem");
     let key_file = dir.path().join("server.key");
     let ca_file = dir.path().join("client-ca.pem");
@@ -815,7 +895,7 @@ fn check_tls_expiry_warnings_are_opt_in_and_strict_sensitive() {
         (EXPIRED_CHECK_CERT, Some(0), false),
         (EXPIRED_CHECK_CERT, Some(1), true),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = support::private_tempdir();
         let cert_file = dir.path().join("server.pem");
         let key_file = dir.path().join("server.key");
         let ca_file = dir.path().join("client-ca.pem");

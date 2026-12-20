@@ -352,6 +352,25 @@ pub fn detect_format(path: &str, contents: &str) -> Result<SourceFormat, ImportE
     )))
 }
 
+// Include punctuation boundaries for quoted values and backtick-wrapped diagnostics.
+// Keep identifiers such as md5_password and auth-password intact.
+fn redact_secret_line(line: &mut String) {
+    let boundary = |c: char| !c.is_alphanumeric() && !matches!(c, '_' | '-');
+    let mut start = 0;
+    for part in line.split_inclusive(boundary) {
+        let word = part.trim_end_matches(boundary);
+        if ["password", "secret", "key-string"]
+            .iter()
+            .any(|key| word.eq_ignore_ascii_case(key))
+        {
+            line.truncate(start + word.len());
+            line.push_str(" <redacted>");
+            return;
+        }
+        start += part.len();
+    }
+}
+
 /// Parse and translate one source. `source_path` is used only for
 /// labels in the emitted header and report.
 ///
@@ -369,7 +388,24 @@ pub fn import_source(
         SourceFormat::Frr => frr::parse(contents),
         SourceFormat::Gobgp => gobgp::parse(contents)?,
     };
-    finish(format, source_path, model)
+    // Both renderers consume the same report. Refusals also carry frontend warnings.
+    let mut result = finish(format, source_path, model);
+    let warnings = match &mut result {
+        Ok(Imported { report, .. }) => {
+            redact_secret_line(&mut report.router_id);
+            for skip in &mut report.skipped {
+                redact_secret_line(&mut skip.stanza);
+                redact_secret_line(&mut skip.guidance);
+            }
+            &mut report.warnings
+        }
+        Err(ImportError::Empty(items)) => items,
+        Err(_) => return result,
+    };
+    for warning in warnings {
+        redact_secret_line(warning);
+    }
+    result
 }
 
 #[expect(
