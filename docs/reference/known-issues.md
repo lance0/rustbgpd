@@ -378,6 +378,20 @@ resolved.
 
 ## Resolved
 
+- **A new client could receive routes from before a dataset refresh
+  (fixed on main after v0.88.0).** From v0.85.0 through v0.88.0, this
+  could happen with at least 10,000 selected unicast routes when the first
+  client of a new single-best update group used a shared export policy
+  that read a dataset. The group table had to be complete but still waiting
+  for its first client because all 64 initial replays were busy or the
+  512 MiB replay proof budget lacked room. If the dataset changed during
+  that wait, the refresh could report success yet the client could receive
+  a newly denied route or miss a newly allowed one.
+  **Workaround:** If the affected client is the group's only member, reset
+  its BGP session after the refresh and initial replay finish. Reconnecting
+  rebuilds the table. A ROUTE-REFRESH alone replays the old table. Resetting
+  just one member of a shared group does not force a rebuild.
+
 - **Disabling or deleting a Notification GR peer left its routes stale
   (resolved in v0.84.0).** In v0.83.0 and earlier, with the RFC 8538 N bit
   negotiated, a neighbor disable, administrative down (`admin_down`),

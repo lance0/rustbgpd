@@ -948,6 +948,15 @@ pub(in crate::manager) fn observe_table_growth(
 }
 
 impl GroupRibOut {
+    /// Without swap identities any dataset the group reads may have changed.
+    pub(in crate::manager) fn reads_swapped_dataset(&self, swaps: Option<&[DatasetSwap]>) -> bool {
+        self.export_chain.as_ref().is_some_and(|chain| {
+            chain.compiled().referenced_datasets().any(|slot| {
+                swaps.is_none_or(|swaps| swaps.iter().any(|swap| slot.name == *swap.handle.name()))
+            })
+        })
+    }
+
     #[cfg(test)]
     pub(in crate::manager) fn recovery_snapshot_for_test(
         &self,
@@ -4552,9 +4561,9 @@ impl RibManager {
                 manager.replacement_summary_scope(peers.iter().map(|&peer| (peer, None)));
             manager.with_scoped_replacement_summary_reads("reevaluate", affected, |manager| {
                 let started = std::time::Instant::now();
-                // An unregistered peer has nothing staged to re-evaluate; its
-                // registration evaluates the current datasets. Dropping it keeps
-                // one deferred `PeerUp` from rejecting the whole batch.
+                // A deferred PeerUp has no member view, but its group can
+                // already have a complete table that any joiner could adopt.
+                manager.retire_dataset_founders(swaps);
                 let peers: Vec<PeerId> = peers
                     .iter()
                     .copied()
@@ -4897,7 +4906,6 @@ impl RibManager {
             .collect();
         // A partially named group keeps its committed table unless this
         // dataset change can affect the group's effective export chain.
-        // Without swap identities every referenced dataset can have changed.
         groups.retain(|gid| {
             self.group_ribs.get(gid).is_some_and(|group| {
                 (group.members.len() <= targets.len()
@@ -4905,13 +4913,7 @@ impl RibManager {
                         self.replacement_checkpoint(false);
                         targets.contains(p)
                     }))
-                    || group.export_chain.as_ref().is_some_and(|chain| {
-                        chain.compiled().referenced_datasets().any(|slot| {
-                            swaps.is_none_or(|swaps| {
-                                swaps.iter().any(|swap| slot.name == *swap.handle.name())
-                            })
-                        })
-                    })
+                    || group.reads_swapped_dataset(swaps)
             })
         });
         for gid in &groups {

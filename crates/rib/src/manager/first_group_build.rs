@@ -19,7 +19,7 @@ use super::update_groups::{
 };
 use super::{OutboundRouteUpdate, PeerId, RibManager};
 use crate::loc_rib::{REGISTRATION_PAGE_SIZE, RegistrationScanStatus};
-use crate::update::RibUpdate;
+use crate::update::{DatasetSwap, RibUpdate};
 
 /// Build turns in one attempt on which a build that keeps something waiting
 /// may find its repair log more than half full. A claimed build with a
@@ -594,7 +594,17 @@ impl RibManager {
         else {
             return false;
         };
-        if !self.policy_needs_other_build_slot(update, held) {
+        let needs_slot = match operation(update) {
+            // Detaching a published founder needs the same retirement slot
+            // as a discarded destination. Finish a competing build first.
+            RibUpdate::ReevaluatePeerExportPolicies { swaps, .. } => self
+                .initial_member_replays
+                .founder_groups
+                .iter()
+                .any(|&gid| self.dataset_founder_affected(gid, swaps.as_deref())),
+            _ => self.policy_needs_other_build_slot(update, held),
+        };
+        if !needs_slot {
             return false;
         }
         if let Some(job) = self.first_group_build.as_mut() {
@@ -825,6 +835,38 @@ impl RibManager {
                     retiring.group.export_policy(),
                 )
             })
+    }
+
+    fn dataset_founder_affected(&self, gid: usize, swaps: Option<&[DatasetSwap]>) -> bool {
+        self.group_ribs
+            .get(&gid)
+            .is_some_and(|group| group.members.is_empty() && group.reads_swapped_dataset(swaps))
+    }
+
+    /// Remove every affected table from lookup before acknowledging the
+    /// refresh. The waiters stay queued and rebuild from the live policy
+    /// after the detached tables retire under one shared page budget.
+    pub(super) fn retire_dataset_founders(&mut self, swaps: Option<&[DatasetSwap]>) {
+        for index in (0..self.initial_member_replays.founder_groups.len()).rev() {
+            self.replacement_checkpoint(false);
+            let gid = self.initial_member_replays.founder_groups[index];
+            if !self.dataset_founder_affected(gid, swaps) {
+                continue;
+            }
+            self.initial_member_replays
+                .founder_groups
+                .swap_remove(index);
+            self.note_paced_fallback(
+                PacedJob::FirstGroupBuild,
+                PacedFallbackCause::PolicyEvaluation,
+                None,
+            );
+            let table = self.detach_memberless_destination(gid, None);
+            self.optional_destination_retirement
+                .get_or_insert_default()
+                .detached
+                .push(table);
+        }
     }
 
     /// Retire a table published for a founder that waited for a replay slot

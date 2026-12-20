@@ -6953,9 +6953,9 @@ impl PeerManager {
         }
     }
 
-    /// The RIB skips a target it has not registered (a down peer, or a
-    /// deferred `PeerUp`): it has no staged exports, and its registration
-    /// evaluates the current datasets.
+    /// A down peer or deferred `PeerUp` has no member view to refresh.
+    /// The RIB discards affected tables built for waiting first members
+    /// before acknowledging the change, even with no registered targets.
     ///
     /// Only channel admission has a deadline: nothing has been dispatched
     /// before it, so expiry is a clean rejection. Once dispatched, the RIB
