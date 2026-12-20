@@ -624,6 +624,8 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         remote_asn: acc.remote_asn,
         description: acc.description,
         peer_group: acc.from,
+        peer_group_line: 0,
+        family_activation_lines: Vec::new(),
         hold_time: acc.hold_time,
         keepalive: acc.keepalive.map(u32::from),
         max_prefixes_ipv4_unlimited: false,
@@ -658,16 +660,52 @@ fn warn_untranslated_port_opts(
 }
 
 fn redacted_define_stanza(text: &str) -> String {
-    let name = text
-        .split_whitespace()
-        .nth(1)
-        .map(unquote_symbol)
-        .unwrap_or_default();
-    if name.is_empty() {
-        "define <value omitted>".to_string()
-    } else {
-        format!("define {name} <value omitted>")
+    let Some(name) = define_symbol(text) else {
+        return "define <value omitted>".to_string();
+    };
+    format!("define {name} <value omitted>")
+}
+
+/// Parse the symbol of a BIRD `define` statement without touching anything
+/// after the assignment operator. Quoted symbols may contain spaces or `=`;
+/// an unterminated quote or a statement without a clean symbol yields `None`
+/// so the caller reports no symbol rather than a possible value.
+fn define_symbol(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("define")?.trim_start();
+    let (symbol, after_symbol) =
+        if let Some(quote) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') {
+            let mut escaped = false;
+            let mut closing = None;
+            for (offset, ch) in rest.char_indices().skip(1) {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == quote {
+                    closing = Some(offset);
+                    break;
+                }
+            }
+            let closing = closing?;
+            let symbol = &rest[quote.len_utf8()..closing];
+            if symbol.trim().is_empty() {
+                return None;
+            }
+            (symbol, &rest[closing + quote.len_utf8()..])
+        } else {
+            let end = rest
+                .find(|ch: char| ch.is_whitespace() || ch == '=')
+                .unwrap_or(rest.len());
+            let symbol = &rest[..end];
+            if symbol.is_empty() {
+                return None;
+            }
+            (symbol, &rest[end..])
+        };
+    if !after_symbol.trim_start().starts_with('=') {
+        return None;
     }
+    Some(symbol.to_owned())
 }
 
 fn unquote(s: &str) -> String {

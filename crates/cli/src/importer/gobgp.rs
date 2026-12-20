@@ -749,6 +749,8 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         remote_asn: s.remote_asn,
         description: s.description,
         peer_group: s.peer_group,
+        peer_group_line: 0,
+        family_activation_lines: Vec::new(),
         hold_time: s.hold_time,
         keepalive: s.keepalive,
         max_prefixes_ipv4_unlimited: s.max_prefixes_ipv4_unlimited,

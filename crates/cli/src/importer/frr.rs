@@ -223,6 +223,15 @@ pub fn parse(input: &str) -> Model {
         }
         for family in explicit {
             if !group.families.iter().any(|active| active == family) {
+                let activation_line = neighbor
+                    .family_activation_lines
+                    .iter()
+                    .rev()
+                    .find(|(name, _)| name == family)
+                    .map_or(neighbor.source_line, |(_, line)| *line);
+                if neighbor.peer_group_line <= activation_line {
+                    continue;
+                }
                 family_order_warnings.push(format!(
                     "neighbor {}: line {}: source activates {family} and joins peer group {} \
                      without it; FRR command order can disable the family on joining the group \
@@ -358,7 +367,7 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
         return;
     }
     if let ["peer-group", group] = attr.as_slice() {
-        entry(model, &peer, line).peer_group(Some((*group).to_owned()));
+        entry(model, &peer, line).peer_group(Some((*group).to_owned()), line);
         return;
     }
 
@@ -399,8 +408,8 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
             entry(model, &peer, line).admin_down(Some(message.join(" ")));
         }
         ["activate"] => match af {
-            Some(Af::V4) => entry(model, &peer, line).family("ipv4_unicast"),
-            Some(Af::V6) => entry(model, &peer, line).family("ipv6_unicast"),
+            Some(Af::V4) => entry(model, &peer, line).family("ipv4_unicast", line),
+            Some(Af::V6) => entry(model, &peer, line).family("ipv6_unicast", line),
             _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
         },
         ["maximum-prefix", limit, rest @ ..] => {
@@ -506,9 +515,10 @@ impl Entry<'_> {
         }
         // Group descriptions have no rustbgpd equivalent; harmless.
     }
-    fn peer_group(self, group: Option<String>) {
+    fn peer_group(self, group: Option<String>, line: usize) {
         if let Entry::Neighbor(n) = self {
             n.peer_group = group;
+            n.peer_group_line = line;
         }
     }
     fn hold_time(self, hold: u16) {
@@ -531,10 +541,21 @@ impl Entry<'_> {
             Entry::Neighbor(n) => n.auth_present = true,
         }
     }
-    fn family(self, family: &str) {
+    fn family(self, family: &str, line: usize) {
         match self {
             Entry::Group(g) => g.families.push(family.to_owned()),
-            Entry::Neighbor(n) => n.families.push(family.to_owned()),
+            Entry::Neighbor(n) => {
+                n.families.push(family.to_owned());
+                if let Some((_, existing)) = n
+                    .family_activation_lines
+                    .iter_mut()
+                    .find(|(name, _)| name == family)
+                {
+                    *existing = line;
+                } else {
+                    n.family_activation_lines.push((family.to_owned(), line));
+                }
+            }
         }
     }
     fn set_family_limit(self, ipv6: bool, limit: FamilyLimit) {

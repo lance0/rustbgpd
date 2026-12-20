@@ -2082,6 +2082,69 @@ fn frr_peer_group_join_without_activated_family_warns_and_exits_two() {
 }
 
 #[test]
+fn frr_peer_group_join_before_family_activation_is_clean() {
+    let source = "router bgp 65001\n\
+                  bgp router-id 192.0.2.1\n\
+                  no bgp default ipv4-unicast\n\
+                  neighbor PG peer-group\n\
+                  neighbor 192.0.2.2 remote-as 65002\n\
+                  neighbor 192.0.2.2 peer-group PG\n\
+                  address-family ipv6 unicast\n\
+                   neighbor 192.0.2.2 activate\n\
+                  exit-address-family\n!\n";
+    let imported = import_source(SourceFormat::Frr, "frr-join-before-activate.conf", source)
+        .expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "join-before-activation must not trigger the order warning: {:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
+fn frr_saved_running_config_with_group_members_and_ipv6_is_clean() {
+    let source = r#"frr version 10.7.1_git
+frr defaults traditional
+hostname router
+!
+router bgp 65001
+ bgp router-id 192.0.2.1
+ no bgp default ipv4-unicast
+ neighbor G peer-group
+ neighbor G remote-as 65002
+ neighbor 192.0.2.1 peer-group G
+ neighbor 192.0.2.2 peer-group G
+ !
+ address-family ipv6 unicast
+  neighbor 192.0.2.1 activate
+  neighbor 192.0.2.2 activate
+ exit-address-family
+exit
+!
+end
+"#;
+    let imported = import_source(SourceFormat::Frr, "frr-saved.conf", source).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "saved FRR running-config must not trigger order warnings: {:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    assert!(doc["peer_groups"]["G"].get("families").is_none());
+    let members = doc["neighbors"].as_array().expect("neighbors");
+    assert_eq!(members.len(), 2);
+    assert!(members.iter().all(|member| {
+        member["families"].as_array().is_some_and(|families| {
+            families
+                .iter()
+                .any(|family| family.as_str() == Some("ipv6_unicast"))
+        })
+    }));
+}
+
+#[test]
 fn unused_bird_template_conflicting_limit_actions_is_silent() {
     let source = "router id 192.0.2.10;\n\
                   template bgp unused {\n\
@@ -3066,6 +3129,56 @@ fn bird_define_value_is_omitted_from_text_and_json_reports() {
     let healthy = import_source(SourceFormat::Bird, "clean.conf", control).expect("translates");
     assert!(healthy.report.skipped.is_empty());
     assert_eq!(healthy.report.exit_code, 0);
+}
+
+#[test]
+fn bird_define_symbols_without_spaces_or_quoted_do_not_leak_values() {
+    let cases = [
+        (
+            "define md5=\"hunter2-marker\";",
+            "define md5 <value omitted>",
+        ),
+        (
+            "define md5= \"hunter2-marker\";",
+            "define md5 <value omitted>",
+        ),
+        (
+            "define md5 =\"hunter2-marker\";",
+            "define md5 <value omitted>",
+        ),
+        (
+            "define 'md5=name' = \"hunter2-marker\";",
+            "define md5=name <value omitted>",
+        ),
+        (
+            "define \"name with space=1\" = \"hunter2-marker\";",
+            "define name with space=1 <value omitted>",
+        ),
+        ("define = \"hunter2-marker\";", "define <value omitted>"),
+        (
+            "define \"\" = \"hunter2-marker\";",
+            "define <value omitted>",
+        ),
+        ("define \"hunter2-marker\";", "define <value omitted>"),
+    ];
+    for (line, expected) in cases {
+        let source = format!(
+            "router id 192.0.2.10;\n{line}\nprotocol bgp p {{\n  local as 65001;\n  neighbor 192.0.2.2 as 65002;\n  ipv4 {{ import all; export all; }};\n}}\n"
+        );
+        let imported = import_source(SourceFormat::Bird, "define-edge.conf", &source)
+            .unwrap_or_else(|error| panic!("{line}: {error}"));
+        let define = imported
+            .report
+            .skipped
+            .iter()
+            .find(|skip| skip.stanza.starts_with("define"))
+            .unwrap_or_else(|| panic!("{line}: define is reported"));
+        assert_eq!(define.stanza, expected, "{line}");
+        let text = imported.report.render_text();
+        let json = serde_json::to_string(&imported.report).expect("serialize report");
+        assert!(!text.contains("hunter2-marker"), "{line}: {text}");
+        assert!(!json.contains("hunter2-marker"), "{line}: {json}");
+    }
 }
 
 #[test]

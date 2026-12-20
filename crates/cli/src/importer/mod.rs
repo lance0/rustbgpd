@@ -158,6 +158,10 @@ pub struct Neighbor {
     pub remote_asn: Option<u32>,
     pub description: Option<String>,
     pub peer_group: Option<String>,
+    /// 1-based source line of the peer-group join (0 = unknown).
+    pub peer_group_line: usize,
+    /// 1-based source lines of explicit family activations.
+    pub family_activation_lines: Vec<(String, usize)>,
     pub hold_time: Option<u16>,
     pub keepalive: Option<u32>,
     pub max_prefixes_ipv4_unlimited: bool,
@@ -510,6 +514,12 @@ fn finish(
                 (own_remote_asn, &group)
             && own != *group_asn
         {
+            // FRR 10.2 peer_remote_as rejects an own remote-as after joining
+            // a group that has an AS (BGP_ERR_PEER_GROUP_MEMBER), and the
+            // running-config writer prints a member's own remote-as only for
+            // an AS_UNSPECIFIED group, before its peer-group line. A saved
+            // config therefore never puts an operator-chosen own AS after a
+            // configured group AS; no line-order comparison is needed here.
             model.warnings.push(format!(
                 "neighbor {}: line {}: source sets remote-as {own} and joins peer group \
                  {group_name} with remote-as {group_asn}; FRR's peer-group join replaces the \
