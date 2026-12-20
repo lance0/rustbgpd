@@ -1312,3 +1312,298 @@ admin-down = "yes"
         imported.report.warnings
     );
 }
+
+#[test]
+fn gobgp_afi_safi_untranslated_settings_report_each_and_exit_two() {
+    let source = r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-as = 64496
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+extra-flag = true
+[neighbors.afi-safis.prefix-limit.config]
+max-prefixes = 1000
+shutdown-threshold-pct = 80
+restart-timer = 60
+[neighbors.afi-safis.prefix-limit.state]
+prefixes-received = 0
+[neighbors.afi-safis.add-paths.config]
+receive = true
+send-max = 4
+[neighbors.afi-safis.mp-graceful-restart.config]
+enabled = true
+[neighbors.afi-safis.long-lived-graceful-restart.config]
+enabled = true
+[neighbors.afi-safis.apply-policy.config]
+import-policy-list = ["p1"]
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-afi-safi.toml", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["max_prefixes_ipv4_unicast"].as_integer(), Some(1000));
+    assert_eq!(imported.report.exit_code, 2);
+
+    let stanzas: Vec<&str> = imported
+        .report
+        .skipped
+        .iter()
+        .map(|s| s.stanza.as_str())
+        .collect();
+    for expected in [
+        "config.extra-flag",
+        "prefix-limit.config.shutdown-threshold-pct",
+        "prefix-limit.config.restart-timer",
+        "prefix-limit.state",
+        "add-paths",
+        "mp-graceful-restart",
+        "long-lived-graceful-restart",
+        "apply-policy",
+    ] {
+        assert!(
+            stanzas.iter().any(|s| s.contains(expected)),
+            "missing skip for {expected:?} in {stanzas:?}"
+        );
+    }
+    let pct_skip = imported
+        .report
+        .skipped
+        .iter()
+        .find(|s| s.stanza.contains("shutdown-threshold-pct"))
+        .expect("shutdown-threshold-pct skip");
+    assert!(
+        pct_skip.guidance.contains("max_prefix_warning_percent"),
+        "{pct_skip:?}"
+    );
+    let policy_skip = imported
+        .report
+        .skipped
+        .iter()
+        .find(|s| s.stanza.contains("apply-policy"))
+        .expect("apply-policy skip");
+    assert!(policy_skip.guidance.contains(".rpol"), "{policy_skip:?}");
+}
+
+#[test]
+fn gobgp_afi_safi_enabled_true_clean_and_false_or_non_bool_warn() {
+    let clean = r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-as = 64496
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+enabled = true
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-enabled-true.toml", clean).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert!(
+        imported.report.skipped.is_empty(),
+        "{:?}",
+        imported.report.skipped
+    );
+    assert_eq!(imported.report.exit_code, 0);
+
+    let disabled_and_bad = r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-as = 64496
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+enabled = false
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv6-unicast"
+enabled = "no"
+"#;
+    let imported = import_source(
+        SourceFormat::Gobgp,
+        "gobgp-enabled-false.toml",
+        disabled_and_bad,
+    )
+    .expect("translates");
+    assert_eq!(imported.report.exit_code, 2);
+    assert!(
+        imported.report.warnings.iter().any(|w| {
+            w.contains("ipv4-unicast") && w.contains("enabled = false") && w.contains("OPEN")
+        }),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("ipv6-unicast") && w.contains("not a boolean")),
+        "{:?}",
+        imported.report.warnings
+    );
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let fams: Vec<&str> = doc["neighbors"].as_array().expect("neighbors")[0]["families"]
+        .as_array()
+        .expect("families")
+        .iter()
+        .map(|v| v.as_str().expect("str"))
+        .collect();
+    assert_eq!(fams, vec!["ipv4_unicast", "ipv6_unicast"]);
+}
+
+#[test]
+fn gobgp_timers_non_table_and_extra_sections_report_and_exit_two() {
+    let source = r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+
+[[neighbors]]
+timers = 30
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-as = 64496
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.2"
+peer-as = 64497
+[neighbors.timers]
+config = 30
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.3"
+peer-as = 64498
+[neighbors.timers.config]
+hold-time = 90
+[neighbors.timers.state]
+negotiated-hold-time = 90
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-timers.toml", source).expect("translates");
+    assert_eq!(imported.report.exit_code, 2);
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("192.0.2.1")
+                && w.contains("timers = 30")
+                && w.contains("not a table")),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("192.0.2.2")
+                && w.contains("timers.config = 30")
+                && w.contains("not a table")),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|s| s.stanza.contains("192.0.2.3") && s.stanza.contains("timers.state")),
+        "{:?}",
+        imported.report.skipped
+    );
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n3 = doc["neighbors"]
+        .as_array()
+        .expect("neighbors")
+        .iter()
+        .find(|n| n["address"].as_str() == Some("192.0.2.3"))
+        .expect("192.0.2.3");
+    assert_eq!(n3["hold_time"].as_integer(), Some(90));
+}
+
+#[test]
+fn gobgp_non_string_and_wrong_typed_structural_fields_warn_and_exit_two() {
+    let source = r#"
+[global.config]
+as = 64500
+router-id = 12345
+
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = 456
+peer-as = 64499
+
+[[neighbors]]
+afi-safis = "ipv4-unicast"
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-as = 64496
+description = 42
+peer-group = ["ixp"]
+auth-password = 99999
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = 123
+peer-as = 64497
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-bad-types.toml", source).expect("translates");
+    assert_eq!(imported.report.exit_code, 2);
+    for expected in [
+        "global.config.router-id",
+        "config.peer-group-name",
+        "config.description",
+        "config.peer-group",
+        "config.auth-password",
+        "afi-safis",
+        "config.neighbor-address",
+    ] {
+        assert!(
+            imported
+                .report
+                .warnings
+                .iter()
+                .any(|w| w.contains(expected)),
+            "missing warning for {expected:?} in {:?}",
+            imported.report.warnings
+        );
+    }
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .all(|w| !w.contains("99999")),
+        "auth-password warning must never echo secret value: {:?}",
+        imported.report.warnings
+    );
+    assert!(
+        !imported.config_toml.contains("99999"),
+        "emitted config must never contain auth-password value"
+    );
+}
