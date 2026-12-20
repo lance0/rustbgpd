@@ -2895,6 +2895,26 @@ impl Default for PolicyConfig {
 }
 
 impl PolicyConfig {
+    pub(crate) fn rpol_snapshot(&self) -> rustbgpd_api::peer_types::RpolSnapshot {
+        rustbgpd_api::peer_types::RpolSnapshot {
+            rpol_files: self.rpol_files.clone(),
+            rpol_roots: self.rpol_roots.clone(),
+            rpol_max_graph_bytes: self.rpol_max_graph_bytes,
+            require_passing_tests: self.require_passing_tests,
+            rpol: self.rpol.clone(),
+            dataset_bindings: self.dataset_bindings.clone(),
+        }
+    }
+
+    pub(crate) fn adopt_rpol(&mut self, snapshot: rustbgpd_api::peer_types::RpolSnapshot) {
+        self.rpol_files = snapshot.rpol_files;
+        self.rpol_roots = snapshot.rpol_roots;
+        self.rpol_max_graph_bytes = snapshot.rpol_max_graph_bytes;
+        self.require_passing_tests = snapshot.require_passing_tests;
+        self.rpol = snapshot.rpol;
+        self.dataset_bindings = snapshot.dataset_bindings;
+    }
+
     /// Run the in-language `test` blocks of every loaded `.rpol` unit
     /// (each unit once, in path order) and fail on the first unit with a
     /// failing test, naming the file, each failed test, and its expected

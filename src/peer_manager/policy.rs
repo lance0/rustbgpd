@@ -10,7 +10,7 @@ use rustbgpd_api::peer_types::{
     CatalogMutationError, ConfigEvent, DynamicRangeTarget, HonorKnobPartial,
     ImportValidationDependency, NamedPolicyDefinition, OwnedCatalogMutationOutcome,
     PeerGroupDefinition, PeerKey, PeerLifecycleError, PeerManagerNeighborConfig,
-    PolicySnapshotApplyError, ResolvedPeerPolicy, RestoredPolicySnapshot,
+    PolicySnapshotApplyError, ResolvedPeerPolicy, RestoredPolicySnapshot, RpolSnapshot,
 };
 use rustbgpd_api::runtime_config_settlement::RuntimeConfigPolicyFailureCode;
 use rustbgpd_fsm::SessionState;
@@ -8341,27 +8341,19 @@ impl PeerManager {
     /// `apply_resolved_policy_snapshot`.
     pub(super) async fn sync_rpol_policies_owned(
         &mut self,
-        rpol_files: Vec<String>,
-        rpol: rustbgpd_policy::rpol::RpolPolicySet,
-        dataset_bindings: rustbgpd_policy::datasets::DatasetBindings,
+        snapshot: RpolSnapshot,
     ) -> OwnedCatalogMutationOutcome {
         self.begin_import_retention_scope();
-        let outcome = self
-            .sync_rpol_policies_inner(rpol_files, rpol, dataset_bindings)
-            .await;
+        let outcome = self.sync_rpol_policies_inner(snapshot).await;
         self.finish_catalog_import_retention(outcome).await
     }
 
     async fn sync_rpol_policies_inner(
         &mut self,
-        rpol_files: Vec<String>,
-        rpol: rustbgpd_policy::rpol::RpolPolicySet,
-        dataset_bindings: rustbgpd_policy::datasets::DatasetBindings,
+        snapshot: RpolSnapshot,
     ) -> OwnedCatalogMutationOutcome {
         let mut next_config = self.current_config.clone();
-        next_config.policy.rpol_files = rpol_files;
-        next_config.policy.rpol = rpol;
-        next_config.policy.dataset_bindings = dataset_bindings;
+        next_config.policy.adopt_rpol(snapshot);
         // A reload installs its registry before later chain edits. Preserve
         // unresolved-reference tolerance, but never adopt an oversized interim
         // chain, including dynamic ranges with no currently connected peers.

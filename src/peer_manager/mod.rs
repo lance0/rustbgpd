@@ -3054,13 +3054,8 @@ impl PeerManager {
                             self.apply_peer_group_change_owned(event, affected).await
                         }
                     }
-                    OwnedCatalogMutation::SyncRpolPolicies {
-                        rpol_files,
-                        rpol,
-                        dataset_bindings,
-                    } => {
-                        boxed(|| self.sync_rpol_policies_owned(rpol_files, rpol, dataset_bindings))
-                            .await
+                    OwnedCatalogMutation::SyncRpolPolicies(snapshot) => {
+                        boxed(|| self.sync_rpol_policies_owned(snapshot)).await
                     }
                     OwnedCatalogMutation::DeletePeerGroup { name } => {
                         self.apply_peer_group_change_owned(

@@ -9166,19 +9166,13 @@ remote_asn = 65010
     // definition is still present.
     let sync_outcome = harness
         .mgr
-        .sync_rpol_policies_owned(
-            rpol_cfg.policy.rpol_files.clone(),
-            rpol_cfg.policy.rpol.clone(),
-            rpol_cfg.policy.dataset_bindings.clone(),
-        )
+        .sync_rpol_policies_owned(rpol_cfg.policy.rpol_snapshot())
         .await;
     assert!(
         matches!(sync_outcome, OwnedCatalogMutationOutcome::Success),
         "rpol sync must succeed: {sync_outcome:?}"
     );
-    working.policy.rpol_files = rpol_cfg.policy.rpol_files;
-    working.policy.rpol = rpol_cfg.policy.rpol;
-    working.policy.dataset_bindings = rpol_cfg.policy.dataset_bindings;
+    working.policy.adopt_rpol(rpol_cfg.policy.rpol_snapshot());
 
     // Step 7: acknowledge the TOML policy deletion, BEFORE adopt_sighup_catalog.
     let deleted = Box::pin(delete_once(
