@@ -5483,7 +5483,12 @@ for sampled projection rejections (`route_limit_exceeded`, `peer_not_allowed`,
 `next_hop_family_unsupported`, `link_local_next_hop_scope_missing`, and
 `next_hop_unspecified`, capped at 128 example rows per table and reason;
 `rbgp rib fib` prints a `Sampling:` line with the total whenever rows are
-omitted, and `bgp_fib_routes_rejected_total` counts every rejection).
+omitted). For the four filter reasons (`peer_not_allowed`,
+`next_hop_family_unsupported`, `link_local_next_hop_scope_missing`, and
+`next_hop_unspecified`), `bgp_fib_routes_rejected_total` counts every
+rejection; for `route_limit_exceeded`, it still counts the sampled rows. When
+routes change during a reconcile pass, sampled rejection rows or their sampling
+totals can be missing for that pass and are corrected on the next pass.
 
 - `installed` / `owned`: rustbgpd owns the row and the kernel table matches
   the current best route.

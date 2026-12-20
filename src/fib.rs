@@ -28,16 +28,30 @@ pub(crate) mod test_probes {
 
     thread_local! {
         static PEAK_HELD_DROPS: Cell<usize> = const { Cell::new(0) };
+        static LIVE_BUILDER_DROPS: Cell<usize> = const { Cell::new(0) };
         static PEAK_EXACT_PRESENT: Cell<usize> = const { Cell::new(0) };
     }
 
     pub(crate) fn reset() {
         PEAK_HELD_DROPS.with(|p| p.set(0));
+        LIVE_BUILDER_DROPS.with(|l| l.set(0));
         PEAK_EXACT_PRESENT.with(|p| p.set(0));
     }
 
     pub(crate) fn record_held(count: usize) {
         PEAK_HELD_DROPS.with(|p| p.set(p.get().max(count)));
+    }
+
+    pub(crate) fn record_builder_push() {
+        LIVE_BUILDER_DROPS.with(|l| {
+            let live = l.get() + 1;
+            l.set(live);
+            record_held(live);
+        });
+    }
+
+    pub(crate) fn record_builder_drain(count: usize) {
+        LIVE_BUILDER_DROPS.with(|l| l.set(l.get().saturating_sub(count)));
     }
 
     pub(crate) fn record_exact_present(count: usize) {
@@ -1055,7 +1069,12 @@ impl FibIntentBuilder {
                     );
                     continue;
                 }
+                // Per-class ECMP width for this candidate (homogeneous group ⇒ the
+                // best route's class picks the cap). The RIB already gathered
+                // siblings at the widest of these, so this re-caps the best-first set.
                 let max_paths = table.max_paths(route.is_ebgp());
+                // Keep only equal-cost next-hops from allowed peers whose family
+                // matches the prefix, best-first, capped at the per-class width.
                 let eligible = eligible_next_hops(candidate, route.prefix, max_paths, |peer| {
                     table.allows_peer(peer, &self.peer_groups)
                 });
@@ -1074,6 +1093,13 @@ impl FibIntentBuilder {
                         continue;
                     }
                 };
+                // Fail closed if the *selected best route's* own next-hop did not
+                // survive the eligibility filters (e.g. an IPv4 prefix advertised
+                // with an IPv6 best next-hop). Installing only the surviving
+                // siblings would leave the row's `peer` / `path_id` / `origin_type`
+                // (all best-route metadata) describing a path we never programmed —
+                // and matches today's single-path behavior, which drops a
+                // wrong-family best outright.
                 if !eligible.contains(&best_next_hop) {
                     push_next_hop_ineligible_drop(
                         record_filter_drops,
@@ -1153,6 +1179,8 @@ impl FibIntentBuilder {
             } else {
                 intent.routes.extend(state.intent.routes);
             }
+            #[cfg(test)]
+            test_probes::record_builder_drain(state.intent.drops.len());
             intent.drops.extend(state.intent.drops);
             intent.frozen_tables.extend(state.intent.frozen_tables);
             intent
@@ -1165,6 +1193,16 @@ impl FibIntentBuilder {
         #[cfg(test)]
         test_probes::record_held(intent.drops.len());
         intent
+    }
+}
+
+#[cfg(test)]
+impl Drop for FibIntentBuilder {
+    fn drop(&mut self) {
+        let remaining: usize = self.tables.iter().map(|s| s.intent.drops.len()).sum();
+        if remaining > 0 {
+            test_probes::record_builder_drain(remaining);
+        }
     }
 }
 
@@ -1183,6 +1221,8 @@ fn push_filter_drop(
     if entry.sampled < MAX_SAMPLED_DROPS_PER_TABLE_REASON {
         drops.push(make_drop());
         entry.sampled += 1;
+        #[cfg(test)]
+        test_probes::record_builder_push();
     }
 }
 
@@ -1373,6 +1413,8 @@ fn push_route_limit_drop_for_route(
             .expect("MAX_SAMPLED_DROPS_PER_TABLE_REASON (128) fits u32"),
     });
     counters.sampled += 1;
+    #[cfg(test)]
+    test_probes::record_builder_push();
 }
 
 fn annotate_route_limit_drops(
