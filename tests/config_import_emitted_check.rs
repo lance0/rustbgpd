@@ -487,6 +487,15 @@ fn bird_and_frr_max_prefix_actions_pass_rustbgpd_check() {
                   neighbor 192.0.2.3 as 64503;\n\
                   ipv4 { import limit 300 action disable; };\n\
                 }\n";
+    let bird_inherited = "router id 192.0.2.10;\n\
+                          template bgp rs_block {\n\
+                            local as 65500;\n\
+                            ipv4 { import limit 5000 action block; };\n\
+                          }\n\
+                          protocol bgp m_conflict from rs_block {\n\
+                            neighbor 192.0.2.1 as 64501;\n\
+                            ipv6 { import limit 100; };\n\
+                          }\n";
     let frr = "router bgp 65500\n\
                bgp router-id 192.0.2.10\n\
                no bgp default ipv4-unicast\n\
@@ -496,17 +505,88 @@ fn bird_and_frr_max_prefix_actions_pass_rustbgpd_check() {
                 neighbor 192.0.2.1 maximum-prefix 100 warning-only\n\
                exit-address-family\n!\n";
 
-    for (format, path, source) in [
-        (SourceFormat::Bird, "bird-limit-actions.conf", bird),
-        (SourceFormat::Frr, "frr-limit-actions.conf", frr),
+    let bird_imported =
+        import_source(SourceFormat::Bird, "bird-limit-actions.conf", bird).expect("bird import");
+    assert_eq!(
+        bird_imported.report.exit_code, 0,
+        "{:?}",
+        bird_imported.report
+    );
+    let bird_doc: toml::Value = toml::from_str(&bird_imported.config_toml).expect("valid toml");
+    assert_eq!(
+        bird_doc["peer_groups"]["rs_block"]["max_prefix_action"].as_str(),
+        Some("block")
+    );
+    let bird_neighbors = bird_doc["neighbors"].as_array().expect("neighbors");
+    assert!(
+        bird_neighbors
+            .iter()
+            .find(|n| n["address"].as_str() == Some("192.0.2.1"))
+            .expect("192.0.2.1")
+            .get("max_prefix_action")
+            .is_none(),
+        "192.0.2.1 inherits block from rs_block"
+    );
+    assert_eq!(
+        bird_neighbors
+            .iter()
+            .find(|n| n["address"].as_str() == Some("192.0.2.2"))
+            .expect("192.0.2.2")["max_prefix_action"]
+            .as_str(),
+        Some("warning")
+    );
+    assert_eq!(
+        bird_neighbors
+            .iter()
+            .find(|n| n["address"].as_str() == Some("192.0.2.3"))
+            .expect("192.0.2.3")["max_prefix_action"]
+            .as_str(),
+        Some("shutdown")
+    );
+
+    let inherited_imported = import_source(
+        SourceFormat::Bird,
+        "bird-inherited-conflict.conf",
+        bird_inherited,
+    )
+    .expect("bird inherited import");
+    assert_eq!(
+        inherited_imported.report.exit_code, 2,
+        "{:?}",
+        inherited_imported.report
+    );
+    let inherited_doc: toml::Value =
+        toml::from_str(&inherited_imported.config_toml).expect("valid toml");
+    assert_eq!(
+        inherited_doc["peer_groups"]["rs_block"]["max_prefix_action"].as_str(),
+        Some("block")
+    );
+    let m_conflict = &inherited_doc["neighbors"].as_array().expect("neighbors")[0];
+    let conflict_families: Vec<&str> = m_conflict["families"]
+        .as_array()
+        .expect("families")
+        .iter()
+        .map(|v| v.as_str().expect("str"))
+        .collect();
+    assert_eq!(conflict_families, vec!["ipv4_unicast", "ipv6_unicast"]);
+    assert_eq!(m_conflict["max_prefix_action"].as_str(), Some("shutdown"));
+
+    let frr_imported =
+        import_source(SourceFormat::Frr, "frr-limit-actions.conf", frr).expect("frr import");
+    assert_eq!(
+        frr_imported.report.exit_code, 0,
+        "{:?}",
+        frr_imported.report
+    );
+    let frr_doc: toml::Value = toml::from_str(&frr_imported.config_toml).expect("valid toml");
+    let frr_n = &frr_doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(frr_n["max_prefix_action"].as_str(), Some("warning"));
+
+    for (path, imported) in [
+        ("bird-limit-actions.conf", &bird_imported),
+        ("bird-inherited-conflict.conf", &inherited_imported),
+        ("frr-limit-actions.conf", &frr_imported),
     ] {
-        let imported = import_source(format, path, source)
-            .unwrap_or_else(|e| panic!("{path}: import failed: {e}"));
-        assert_eq!(
-            imported.report.exit_code, 0,
-            "{path}: {:?}",
-            imported.report
-        );
         assert!(
             !imported.config_toml.contains("\nmax_prefixes = "),
             "{path}: block mode must never emit aggregate max_prefixes:\n{}",

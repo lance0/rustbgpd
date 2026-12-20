@@ -37,15 +37,23 @@ rbgp diff advertised --neighbor 198.51.100.2 --against bird-member.ndjson
 
 The importer covers local AS, router-id, neighbors (address, remote AS,
 description), peer groups, address families, hold timers, max-prefix
-limits and actions (BIRD `block`/`warn`/`disable` and FRR `warning-only`;
-BIRD `restart` and other trailing limit options emit a review warning),
-and administrative-down state: BIRD `disabled`, FRR
+limits and closest actions (BIRD `block`/`warn`/`disable` and FRR
+`warning-only`; BIRD `restart`, other trailing limit options, and
+conflicting per-family actions emit a review warning), and
+administrative-down state: BIRD `disabled`, FRR
 `neighbor X shutdown [message ...]` and GoBGP `admin-down` become
 [`admin_down`](../reference/configuration.md#administrative-down-admin_down). MD5/auth presence is flagged but secrets are never imported. BIRD
 filters, FRR route-maps/prefix-lists, and GoBGP policy-definitions are
 deliberately not translated — a wrong mechanical policy translation would
 be worse than the honest list; the sections below are the hand-translation
 map for exactly those stanzas.
+
+Two max-prefix behavior differences apply after import. BIRD's `block`
+action stays blocked until the limit is reset, whereas rustbgpd's `block`
+resumes accepting routes once the count falls below the limit; BIRD's
+`warn` fires on the route after the limit, whereas rustbgpd warns when the
+limit is reached. FRR emits an early warning at 75 percent by default,
+whereas rustbgpd does not unless you set `max_prefix_warning_percent`.
 
 Because no policy is translated, the emitted `[global]` sets
 `ebgp_requires_policy = true` (ADR-0112) — a knob the source config did not

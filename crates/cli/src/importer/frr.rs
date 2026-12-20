@@ -6,7 +6,10 @@
 //! attachments) are reported for `.rpol` hand-translation, never
 //! guessed at.
 
-use super::{GENERIC_GUIDANCE, Group, MaxPrefixAction, Model, Neighbor, RPOL_GUIDANCE, Skip};
+use super::{
+    FamilyLimit, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model, Neighbor,
+    RPOL_GUIDANCE, Skip,
+};
 
 /// Top-level daemon boilerplate with no BGP-structural content.
 const BENIGN_TOP: &[&str] = &[
@@ -382,9 +385,9 @@ fn apply_maximum_prefix(
         return;
     };
     let ipv6 = matches!(af, Some(Af::V6));
-    let action = match rest {
-        [] => MaxPrefixAction::Shutdown,
-        ["warning-only"] => MaxPrefixAction::Warning,
+    let (action, note) = match rest {
+        [] => (MaxPrefixAction::Shutdown, None),
+        ["warning-only"] => (MaxPrefixAction::Warning, None),
         other => {
             let has_warning_only = other.contains(&"warning-only");
             let dropped_vec: Vec<&str> = other
@@ -397,32 +400,22 @@ fn apply_maximum_prefix(
             } else {
                 dropped_vec.join(" ")
             };
-            model.warnings.push(format!(
-                "neighbor {peer}: line {line}: `maximum-prefix` option(s) `{dropped}` \
-                 are outside the structural subset; dropped — review max-prefix \
-                 thresholds/restart settings by hand"
-            ));
-            if has_warning_only {
+            let action = if has_warning_only {
                 MaxPrefixAction::Warning
             } else {
                 MaxPrefixAction::Shutdown
-            }
+            };
+            (action, Some(LimitNote::FrrExtraOptions { line, dropped }))
         }
     };
-    entry(model, peer, line).max_prefixes(limit, ipv6);
-    let prev = entry(model, peer, line).set_max_prefix_action(action);
-    if let Some(existing) = prev
-        && existing != action
-    {
-        model.warnings.push(format!(
-            "neighbor {peer}: line {line}: `maximum-prefix` action \"{}\" \
-             conflicts with earlier \"{}\" on another address family (rustbgpd has \
-             one `max_prefix_action` per neighbor/group); keeping \"{}\"",
-            action.as_str(),
-            existing.as_str(),
-            existing.as_str(),
-        ));
-    }
+    entry(model, peer, line).set_family_limit(
+        ipv6,
+        FamilyLimit {
+            limit,
+            action,
+            note,
+        },
+    );
 }
 
 /// Where a `neighbor <peer>` attribute lands: the group of that name if
@@ -491,33 +484,15 @@ impl Entry<'_> {
             Entry::Neighbor(n) => n.families.push(family.to_owned()),
         }
     }
-    fn max_prefixes(self, limit: u32, ipv6: bool) {
+    fn set_family_limit(self, ipv6: bool, limit: FamilyLimit) {
         let (v4, v6) = match self {
-            Entry::Group(g) => (
-                &mut g.max_prefixes_ipv4_unicast,
-                &mut g.max_prefixes_ipv6_unicast,
-            ),
-            Entry::Neighbor(n) => (
-                &mut n.max_prefixes_ipv4_unicast,
-                &mut n.max_prefixes_ipv6_unicast,
-            ),
+            Entry::Group(g) => (&mut g.ipv4_limit, &mut g.ipv6_limit),
+            Entry::Neighbor(n) => (&mut n.ipv4_limit, &mut n.ipv6_limit),
         };
         if ipv6 {
             *v6 = Some(limit);
         } else {
             *v4 = Some(limit);
-        }
-    }
-    fn set_max_prefix_action(self, action: MaxPrefixAction) -> Option<MaxPrefixAction> {
-        let slot = match self {
-            Entry::Group(g) => &mut g.max_prefix_action,
-            Entry::Neighbor(n) => &mut n.max_prefix_action,
-        };
-        if let Some(existing) = *slot {
-            Some(existing)
-        } else {
-            *slot = Some(action);
-            None
         }
     }
 }

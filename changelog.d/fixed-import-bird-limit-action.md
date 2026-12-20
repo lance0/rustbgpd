@@ -1,8 +1,9 @@
 ### Fixed
 
 - **`rbgp config import` max-prefix actions**: BIRD `import limit` actions
-  `block` and `warn` now translate to `max_prefix_action = "block"` and
-  `"warning"` instead of silently falling back to latched shutdown. BIRD
-  `action restart`, unrecognized trailing limit tokens, FRR `maximum-prefix`
-  options outside `warning-only`, and dropped BIRD `local`/`neighbor` port
-  options now emit warnings and exit 2.
+  `block`/`warn`/`disable` and FRR `maximum-prefix ... warning-only` now
+  translate to the closest rustbgpd `max_prefix_action`, resolving inherited
+  peer-group limits, chained BIRD templates, and merged address families
+  before emission. Conflicting per-family actions now resolve to `shutdown`
+  with a review warning, and untranslated limit options, non-179 BIRD ports,
+  and per-neighbor BIRD `local` addresses warn and exit 2.

@@ -7,7 +7,10 @@
 //! headers, so this is reliable in practice; a miss reports without a
 //! line rather than guessing).
 
-use super::{GENERIC_GUIDANCE, Group, ImportError, Model, Neighbor, RPOL_GUIDANCE, Skip};
+use super::{
+    FamilyLimit, GENERIC_GUIDANCE, Group, ImportError, MaxPrefixAction, Model, Neighbor,
+    RPOL_GUIDANCE, Skip,
+};
 
 /// Parse the supported structural configuration, recording unsupported keys.
 ///
@@ -370,8 +373,16 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         peer_group: s.peer_group,
         hold_time: s.hold_time,
         families: s.families,
-        max_prefixes_ipv4_unicast: s.max_prefixes_ipv4_unicast,
-        max_prefixes_ipv6_unicast: s.max_prefixes_ipv6_unicast,
+        ipv4_limit: s.max_prefixes_ipv4_unicast.map(|limit| FamilyLimit {
+            limit,
+            action: MaxPrefixAction::Shutdown,
+            note: None,
+        }),
+        ipv6_limit: s.max_prefixes_ipv6_unicast.map(|limit| FamilyLimit {
+            limit,
+            action: MaxPrefixAction::Shutdown,
+            note: None,
+        }),
         max_prefix_action: None,
         auth_present: s.auth_present,
         admin_down: s.admin_down,
@@ -397,11 +408,20 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
     };
     model.groups.push(Group {
         name,
+        parent_group: None,
         remote_asn: s.remote_asn,
         hold_time: s.hold_time,
         families: s.families,
-        max_prefixes_ipv4_unicast: s.max_prefixes_ipv4_unicast,
-        max_prefixes_ipv6_unicast: s.max_prefixes_ipv6_unicast,
+        ipv4_limit: s.max_prefixes_ipv4_unicast.map(|limit| FamilyLimit {
+            limit,
+            action: MaxPrefixAction::Shutdown,
+            note: None,
+        }),
+        ipv6_limit: s.max_prefixes_ipv6_unicast.map(|limit| FamilyLimit {
+            limit,
+            action: MaxPrefixAction::Shutdown,
+            note: None,
+        }),
         max_prefix_action: None,
         auth_present: s.auth_present,
         admin_down: s.admin_down,

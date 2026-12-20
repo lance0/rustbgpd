@@ -100,17 +100,39 @@ impl MaxPrefixAction {
     }
 }
 
+/// Deferred per-family limit diagnostic, rendered only after inheritance and
+/// conflict resolution so advice matches the emitted `max_prefix_action`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LimitNote {
+    /// BIRD `action restart` — no fixed delay to translate.
+    BirdRestart { line: usize, limit: u32 },
+    /// BIRD unrecognized trailing tokens on `import limit`.
+    BirdUnknownTail { line: usize, tail: String },
+    /// FRR extra trailing options on `maximum-prefix`.
+    FrrExtraOptions { line: usize, dropped: String },
+}
+
+/// Per-family max-prefix limit and its requested action.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FamilyLimit {
+    pub limit: u32,
+    pub action: MaxPrefixAction,
+    pub note: Option<LimitNote>,
+}
+
 #[derive(Debug, Default)]
 pub struct Group {
     pub name: String,
+    /// Optional parent template (`template bgp child from base` in BIRD).
+    pub parent_group: Option<String>,
     /// Group-level remote AS (FRR peer-groups, `GoBGP` peer-groups).
     /// rustbgpd has no group-level `remote_asn`, so this is resolved
     /// down onto member neighbors at emit time.
     pub remote_asn: Option<u32>,
     pub hold_time: Option<u16>,
     pub families: Vec<String>,
-    pub max_prefixes_ipv4_unicast: Option<u32>,
-    pub max_prefixes_ipv6_unicast: Option<u32>,
+    pub ipv4_limit: Option<FamilyLimit>,
+    pub ipv6_limit: Option<FamilyLimit>,
     pub max_prefix_action: Option<MaxPrefixAction>,
     /// Source configures MD5/auth on the group. Never carries the secret.
     pub auth_present: bool,
@@ -130,8 +152,8 @@ pub struct Neighbor {
     pub peer_group: Option<String>,
     pub hold_time: Option<u16>,
     pub families: Vec<String>,
-    pub max_prefixes_ipv4_unicast: Option<u32>,
-    pub max_prefixes_ipv6_unicast: Option<u32>,
+    pub ipv4_limit: Option<FamilyLimit>,
+    pub ipv6_limit: Option<FamilyLimit>,
     pub max_prefix_action: Option<MaxPrefixAction>,
     /// Source configures MD5/auth for this session. Never carries the secret.
     pub auth_present: bool,
@@ -368,6 +390,11 @@ fn finish(
         );
     }
 
+    // Resolve chained templates (`template bgp child from base`) first so
+    // groups carry their full inherited families, limits, and attributes
+    // before neighbors inherit from them.
+    resolve_group_chains(&mut model.groups, &mut model.warnings);
+
     // Resolve remote AS down from groups (rustbgpd peer groups carry no
     // remote_asn) and drop neighbors that cannot be emitted, moving
     // each to the skip list — a neighbor silently dropped would be a
@@ -467,6 +494,10 @@ fn finish(
         }
         dedupe(&mut group.families);
     }
+
+    // Shared post-parse resolution of inherited families, per-family limits,
+    // and single neighbor/group max_prefix_action across BIRD and FRR.
+    resolve_limits_and_families(&mut model.groups, &mut neighbors, &mut model.warnings);
 
     // Fail closed on fields the daemon's `--check` rejects wholesale: a
     // clean exit alongside a translation validation refuses would break
@@ -591,6 +622,235 @@ fn finish(
     })
 }
 
+fn resolve_group_chains(groups: &mut [Group], warnings: &mut Vec<String>) {
+    let mut resolved = vec![false; groups.len()];
+    let mut visiting = vec![false; groups.len()];
+    for idx in 0..groups.len() {
+        resolve_one_group_chain(idx, groups, &mut resolved, &mut visiting, warnings);
+    }
+}
+
+fn resolve_one_group_chain(
+    idx: usize,
+    groups: &mut [Group],
+    resolved: &mut [bool],
+    visiting: &mut [bool],
+    warnings: &mut Vec<String>,
+) {
+    if resolved[idx] {
+        return;
+    }
+    let Some(parent_name) = groups[idx].parent_group.clone() else {
+        resolved[idx] = true;
+        return;
+    };
+    if visiting[idx] {
+        warnings.push(format!(
+            "peer group {}: cyclic template inheritance through {:?}; inherited settings stopped",
+            groups[idx].name, parent_name
+        ));
+        resolved[idx] = true;
+        return;
+    }
+    let Some(parent_idx) = groups.iter().position(|g| g.name == parent_name) else {
+        warnings.push(format!(
+            "peer group {}: parent template {:?} not found; inherited settings unavailable",
+            groups[idx].name, parent_name
+        ));
+        resolved[idx] = true;
+        return;
+    };
+    if parent_idx == idx {
+        warnings.push(format!(
+            "peer group {}: cyclic template inheritance through {:?}; inherited settings stopped",
+            groups[idx].name, parent_name
+        ));
+        resolved[idx] = true;
+        return;
+    }
+    visiting[idx] = true;
+    resolve_one_group_chain(parent_idx, groups, resolved, visiting, warnings);
+    visiting[idx] = false;
+
+    let parent_remote_asn = groups[parent_idx].remote_asn;
+    let parent_hold = groups[parent_idx].hold_time;
+    let parent_families = groups[parent_idx].families.clone();
+    let parent_v4 = groups[parent_idx].ipv4_limit.clone();
+    let parent_v6 = groups[parent_idx].ipv6_limit.clone();
+    let parent_auth = groups[parent_idx].auth_present;
+    let parent_admin_down = groups[parent_idx].admin_down;
+    let parent_admin_reason = groups[parent_idx].admin_down_reason.clone();
+
+    let child = &mut groups[idx];
+    if child.remote_asn.is_none() {
+        child.remote_asn = parent_remote_asn;
+    }
+    if child.hold_time.is_none() {
+        child.hold_time = parent_hold;
+    }
+    if !parent_families.is_empty() {
+        let mut merged = parent_families;
+        merged.append(&mut child.families);
+        dedupe(&mut merged);
+        child.families = merged;
+    }
+    if child.ipv4_limit.is_none() {
+        child.ipv4_limit = parent_v4.map(|mut limit| {
+            limit.note = None;
+            limit
+        });
+    }
+    if child.ipv6_limit.is_none() {
+        child.ipv6_limit = parent_v6.map(|mut limit| {
+            limit.note = None;
+            limit
+        });
+    }
+    child.auth_present |= parent_auth;
+    if child.admin_down.is_none() {
+        child.admin_down = parent_admin_down;
+        if child.admin_down_reason.is_none() {
+            child.admin_down_reason = parent_admin_reason;
+        }
+    }
+    resolved[idx] = true;
+}
+
+fn emit_limit_note(
+    scope: &str,
+    note: &LimitNote,
+    emitted: MaxPrefixAction,
+    warnings: &mut Vec<String>,
+) {
+    match note {
+        LimitNote::BirdRestart { line, limit } => {
+            if emitted == MaxPrefixAction::Shutdown {
+                warnings.push(format!(
+                    "{scope}: line {line}: `import limit {limit} action restart` has no fixed \
+                     restart delay to translate; emitted with `shutdown` action — set \
+                     `max_prefix_restart_seconds` by hand if automatic restart is wanted"
+                ));
+            } else {
+                warnings.push(format!(
+                    "{scope}: line {line}: `import limit {limit} action restart` has no fixed \
+                     restart delay to translate; emitted with `{}` action",
+                    emitted.as_str()
+                ));
+            }
+        }
+        LimitNote::BirdUnknownTail { line, tail } => {
+            warnings.push(format!(
+                "{scope}: line {line}: unrecognized `import limit` tail `{tail}`; kept the limit \
+                 with `{}` action — review `max_prefix_action` by hand",
+                emitted.as_str()
+            ));
+        }
+        LimitNote::FrrExtraOptions { line, dropped } => {
+            warnings.push(format!(
+                "{scope}: line {line}: `maximum-prefix` option(s) `{dropped}` are outside the \
+                 structural subset; dropped — emitted with `{}` action; review max-prefix \
+                 thresholds/restart settings by hand",
+                emitted.as_str()
+            ));
+        }
+    }
+}
+
+fn resolve_pair_action(
+    scope: &str,
+    v4: Option<&FamilyLimit>,
+    v6: Option<&FamilyLimit>,
+    warn_on_conflict: bool,
+    warnings: &mut Vec<String>,
+) -> Option<MaxPrefixAction> {
+    match (v4, v6) {
+        (None, None) => None,
+        (Some(limit), None) | (None, Some(limit)) => Some(limit.action),
+        (Some(v4), Some(v6)) if v4.action == v6.action => Some(v4.action),
+        (Some(v4), Some(v6)) => {
+            if warn_on_conflict {
+                warnings.push(format!(
+                    "{scope}: conflicting max-prefix actions across families (ipv4_unicast wants \
+                     \"{}\", ipv6_unicast wants \"{}\"); rustbgpd has one `max_prefix_action` per \
+                     neighbor/group — emitting \"shutdown\"",
+                    v4.action.as_str(),
+                    v6.action.as_str(),
+                ));
+            }
+            Some(MaxPrefixAction::Shutdown)
+        }
+    }
+}
+
+fn resolve_limits_and_families(
+    groups: &mut [Group],
+    neighbors: &mut [Neighbor],
+    warnings: &mut Vec<String>,
+) {
+    for group in groups.iter_mut() {
+        let scope = format!("peer group {}", group.name);
+        group.max_prefix_action = resolve_pair_action(
+            &scope,
+            group.ipv4_limit.as_ref(),
+            group.ipv6_limit.as_ref(),
+            true,
+            warnings,
+        );
+        let emitted = group.max_prefix_action.unwrap_or(MaxPrefixAction::Shutdown);
+        for limit in [group.ipv4_limit.as_ref(), group.ipv6_limit.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(note) = &limit.note {
+                emit_limit_note(&scope, note, emitted, warnings);
+            }
+        }
+    }
+
+    for neighbor in neighbors.iter_mut() {
+        let group = neighbor
+            .peer_group
+            .as_ref()
+            .and_then(|name| groups.iter().find(|g| &g.name == name));
+        // rustbgpd replaces the group's family list whenever a neighbor sets
+        // `families`; merge inherited group families so adding one family on a
+        // neighbor never drops another family from its group.
+        if !neighbor.families.is_empty()
+            && let Some(group) = group
+            && !group.families.is_empty()
+        {
+            let mut merged = group.families.clone();
+            merged.append(&mut neighbor.families);
+            dedupe(&mut merged);
+            neighbor.families = merged;
+        }
+        let eff_v4 = neighbor
+            .ipv4_limit
+            .as_ref()
+            .or_else(|| group.and_then(|g| g.ipv4_limit.as_ref()));
+        let eff_v6 = neighbor
+            .ipv6_limit
+            .as_ref()
+            .or_else(|| group.and_then(|g| g.ipv6_limit.as_ref()));
+        // Warn on neighbor conflict only when the neighbor itself contributed
+        // at least one of the surviving limits (if both came purely from the
+        // group, the group already emitted the conflict warning).
+        let neighbor_contributed = neighbor.ipv4_limit.is_some() || neighbor.ipv6_limit.is_some();
+        let scope = format!("neighbor {}", neighbor.address);
+        let effective = resolve_pair_action(&scope, eff_v4, eff_v6, neighbor_contributed, warnings);
+        neighbor.max_prefix_action = effective;
+        let emitted = effective.unwrap_or(MaxPrefixAction::Shutdown);
+        for limit in [neighbor.ipv4_limit.as_ref(), neighbor.ipv6_limit.as_ref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Some(note) = &limit.note {
+                emit_limit_note(&scope, note, emitted, warnings);
+            }
+        }
+    }
+}
+
 fn line_opt(line: usize) -> Option<usize> {
     if line == 0 { None } else { Some(line) }
 }
@@ -634,24 +894,16 @@ fn write_max_prefix_action(
     out: &mut String,
     action: Option<MaxPrefixAction>,
     inherited: Option<MaxPrefixAction>,
+    has_group: bool,
 ) {
-    match action {
-        Some(MaxPrefixAction::Block | MaxPrefixAction::Warning) => {
-            let _ = writeln!(
-                out,
-                "max_prefix_action = \"{}\"",
-                action.expect("matched Some").as_str()
-            );
+    let effective = action.unwrap_or(MaxPrefixAction::Shutdown);
+    let inherited_effective = inherited.unwrap_or(MaxPrefixAction::Shutdown);
+    if has_group {
+        if effective != inherited_effective {
+            let _ = writeln!(out, "max_prefix_action = \"{}\"", effective.as_str());
         }
-        Some(MaxPrefixAction::Shutdown)
-            if matches!(
-                inherited,
-                Some(MaxPrefixAction::Block | MaxPrefixAction::Warning)
-            ) =>
-        {
-            out.push_str("max_prefix_action = \"shutdown\"\n");
-        }
-        Some(MaxPrefixAction::Shutdown) | None => {}
+    } else if effective != MaxPrefixAction::Shutdown {
+        let _ = writeln!(out, "max_prefix_action = \"{}\"", effective.as_str());
     }
 }
 
@@ -739,13 +991,13 @@ fn emit_toml(
             let _ = writeln!(out, "hold_time = {hold}");
         }
         write_families(&mut out, &group.families);
-        if let Some(limit) = group.max_prefixes_ipv4_unicast {
-            let _ = writeln!(out, "max_prefixes_ipv4_unicast = {limit}");
+        if let Some(limit) = &group.ipv4_limit {
+            let _ = writeln!(out, "max_prefixes_ipv4_unicast = {}", limit.limit);
         }
-        if let Some(limit) = group.max_prefixes_ipv6_unicast {
-            let _ = writeln!(out, "max_prefixes_ipv6_unicast = {limit}");
+        if let Some(limit) = &group.ipv6_limit {
+            let _ = writeln!(out, "max_prefixes_ipv6_unicast = {}", limit.limit);
         }
-        write_max_prefix_action(&mut out, group.max_prefix_action, None);
+        write_max_prefix_action(&mut out, group.max_prefix_action, None, false);
         if group.auth_present {
             out.push_str(AUTH_COMMENT);
         }
@@ -773,18 +1025,23 @@ fn emit_toml(
             let _ = writeln!(out, "hold_time = {hold}");
         }
         write_families(&mut out, &neighbor.families);
-        if let Some(limit) = neighbor.max_prefixes_ipv4_unicast {
-            let _ = writeln!(out, "max_prefixes_ipv4_unicast = {limit}");
+        if let Some(limit) = &neighbor.ipv4_limit {
+            let _ = writeln!(out, "max_prefixes_ipv4_unicast = {}", limit.limit);
         }
-        if let Some(limit) = neighbor.max_prefixes_ipv6_unicast {
-            let _ = writeln!(out, "max_prefixes_ipv6_unicast = {limit}");
+        if let Some(limit) = &neighbor.ipv6_limit {
+            let _ = writeln!(out, "max_prefixes_ipv6_unicast = {}", limit.limit);
         }
-        let inherited_action = neighbor
+        let group_ref = neighbor
             .peer_group
             .as_ref()
-            .and_then(|name| groups.iter().find(|g| &g.name == name))
-            .and_then(|group| group.max_prefix_action);
-        write_max_prefix_action(&mut out, neighbor.max_prefix_action, inherited_action);
+            .and_then(|name| groups.iter().find(|g| &g.name == name));
+        let inherited_action = group_ref.and_then(|group| group.max_prefix_action);
+        write_max_prefix_action(
+            &mut out,
+            neighbor.max_prefix_action,
+            inherited_action,
+            group_ref.is_some(),
+        );
         if neighbor.auth_present {
             out.push_str(AUTH_COMMENT);
         }
