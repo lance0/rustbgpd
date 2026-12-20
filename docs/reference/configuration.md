@@ -6759,11 +6759,13 @@ the transition once per state change rather than every pass.
   Ethernet Segment's `member_vnis`.
 - Every `[[evpn_instances]].ip_vrf` resolves to a declared IP-VRF.
 - `[[evpn_ip_vrfs]]` follows the ADR-0063 coordinator lifecycle.
-  SIGHUP and `EvpnService.ApplyEvpnRuntime` can live-commit a single
-  IP-VRF add, standalone delete, or redefine with unchanged
-  L3VNI/device/table identity, and an atomic tenant teardown that drops a
-  linked IP-VRF together with its L2VNI (and any Ethernet Segment) in one
-  pass. `ip_vrf` relink and decomposable mixed edits ordered as deletes ->
+  A daemon that starts with no `[[evpn_ip_vrfs]]` entries requires a restart
+  to add its first IP-VRF; once an IP-VRF has been present at startup, later
+  IP-VRF adds commit live. SIGHUP and `EvpnService.ApplyEvpnRuntime` can
+  live-commit a single IP-VRF add, standalone delete, or redefine with
+  unchanged L3VNI/device/table identity, and an atomic tenant teardown that
+  drops a linked IP-VRF together with its L2VNI (and any Ethernet Segment) in
+  one pass. `ip_vrf` relink and decomposable mixed edits ordered as deletes ->
   redefines -> `ip_vrf` relinks -> adds commit live. L3VNI/device/table IP-VRF
   identity changes remain restart-required shapes.
 
@@ -7177,10 +7179,12 @@ list. EVPN tables (`[[evpn_instances]]`, `[[ethernet_segments]]`,
 and `[[evpn_ip_vrfs]]`) are coordinator-gated instead: SIGHUP and the
 whole-model `EvpnService.ApplyEvpnRuntime` RPC validate a full candidate,
 converge the daemon actors in order, and advance the committed runtime
-snapshot only after the actors accept the change. Supported live shapes include single L2VNI/IP-VRF/Ethernet-Segment
-add/delete/redefine, additive build-up, atomic tenant teardown, `ip_vrf`
-relink, and decomposable mixed edits ordered as deletes -> redefines ->
-`ip_vrf` relinks -> adds. Unsupported dependency cycles, missing actors,
+snapshot only after the actors accept the change. Supported live shapes
+include single L2VNI/Ethernet-Segment/IP-VRF add/delete/redefine (except the
+[first IP-VRF on a daemon started without one](#evpn_ip_vrfs)), additive
+build-up, atomic tenant teardown, `ip_vrf` relink, and decomposable mixed
+edits ordered as deletes -> redefines -> `ip_vrf` relinks -> adds.
+Unsupported dependency cycles, missing actors,
 actor convergence failure, or restart-only IP-VRF identity changes pin back to
 or fail-stop on the committed runtime model and keep the drift visible. The ADR-0061 `[[fib_tables]]` table is another
 reload-applied surface: when the FIB reconciler is running it
