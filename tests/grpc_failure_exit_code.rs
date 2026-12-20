@@ -42,6 +42,25 @@ struct Daemon {
 }
 
 impl Daemon {
+    /// Wait for a daemon log line written after a readiness or metrics answer.
+    fn wait_for_log_line(&mut self, needle: &str) {
+        let deadline = Instant::now() + Duration::from_secs(120);
+        loop {
+            let logs = self.logs();
+            if logs.contains(needle) {
+                return;
+            }
+            if let Ok(Some(status)) = self.child.try_wait() {
+                panic!("rustbgpd exited before logging {needle:?}: {status}\n{logs}");
+            }
+            assert!(
+                Instant::now() < deadline,
+                "rustbgpd never logged {needle:?}\n{logs}"
+            );
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+
     fn logs(&self) -> String {
         let read = |path: &Path| {
             std::fs::read_to_string(path)
@@ -1444,6 +1463,9 @@ fn rpki_forwarder_panic_keeps_bgp_up_and_forwards_the_table_again() {
     ] {
         assert!(after.contains(&expected), "missing {expected}\n{after}");
     }
+    f.daemon.wait_for_log_line(
+        "validation-table forwarder panicked; forwarding the latest table again in full",
+    );
     let logs = f.daemon.logs();
     for message in [
         "injected VRP forwarder panic",
@@ -2032,6 +2054,7 @@ fn grpc_listener_exit_restarts_in_place_and_keeps_bgp_sessions_established() {
         );
         thread::sleep(Duration::from_millis(20));
     }
+    daemon.wait_for_log_line("gRPC server restarted");
     let logs = daemon.logs();
     for message in [
         "injected gRPC TCP listener shutdown",
