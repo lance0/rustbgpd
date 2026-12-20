@@ -3025,6 +3025,39 @@ async fn bfd_failed_disable_still_drains_and_requires_a_fresh_strict_up() {
 }
 
 #[tokio::test]
+async fn bfd_rollback_does_not_start_a_peer_held_by_a_genuine_failure() {
+    let peer: IpAddr = "10.0.0.2".parse().unwrap();
+    let (tx, mut commands) = mpsc::channel(8);
+    let handle = PeerHandle::from_parts(tx, tokio::spawn(std::future::pending()));
+    let (mut mgr, _desired) = coupled_mgr(peer, false, handle);
+    mgr.current_config = bfd_reload_profile_config("fast", false, false);
+    mgr.handle_bfd_state_change(up(peer)).await;
+    mgr.handle_bfd_state_change(down(peer)).await;
+    assert!(matches!(commands.try_recv(), Ok(PeerCommand::BfdDown)));
+
+    let candidate = bfd_reload_profile_config("slow", false, true);
+    let _prepared = mgr.prepare_bfd_reload(&candidate).unwrap();
+    mgr.disable_peer(key(peer), None).await.unwrap();
+    assert!(matches!(commands.try_recv(), Ok(PeerCommand::Stop { .. })));
+
+    // A later step fails. Compensation restores admin state before abort
+    // republishes the accepted roster and the actor reports its level.
+    mgr.restore_bfd_reload_lookup();
+    mgr.enable_peer(key(peer)).await.unwrap();
+    mgr.abort_bfd_reload();
+    mgr.handle_bfd_state_change(down_ack(peer)).await;
+    assert!(mgr.peers[&key(peer)].enabled);
+    assert!(mgr.bfd_withholding(&peer));
+    assert!(
+        commands.try_recv().is_err(),
+        "rollback started BGP under a failure hold"
+    );
+    mgr.handle_bfd_state_change(up(peer)).await;
+    assert!(matches!(commands.try_recv(), Ok(PeerCommand::Start)));
+    assert!(!mgr.bfd_withholding(&peer));
+}
+
+#[tokio::test]
 async fn bfd_reload_disable_with_changed_profile_clears_failure_and_initial_holds() {
     let peer: IpAddr = "10.0.0.2".parse().unwrap();
     for strict in [false, true] {

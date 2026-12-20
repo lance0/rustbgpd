@@ -1286,6 +1286,20 @@ mod linux {
                     return;
                 }
                 Some(command) = reload_rx.recv() => {
+                    // A timed-out caller can already have published a newer
+                    // admin state. Drop its reserved sockets with the command.
+                    if command.reply.is_closed() {
+                        continue;
+                    }
+                    // Consume older publications only for a live command. If
+                    // cancellation raced the borrow, replay the unseen value.
+                    let changed = desired_rx.borrow_and_update().has_changed();
+                    if command.reply.is_closed() {
+                        if changed {
+                            desired_rx.mark_changed();
+                        }
+                        continue;
+                    }
                     if let Some(prepared) = command.prepared {
                         let ((v4, tx4), (v6, tx6)) = split_sockets(prepared.single_hop);
                         let ((mh4, mtx4), (mh6, mtx6)) = split_sockets(prepared.multihop);
@@ -1294,9 +1308,6 @@ mod linux {
                         if mh4.is_some() { rx_mh_v4 = mh4; actor.multihop_tx_v4 = mtx4; }
                         if mh6.is_some() { rx_mh_v6 = mh6; actor.multihop_tx_v6 = mtx6; }
                     }
-                    // Consume the matching watch update before acknowledging so an
-                    // older admin-state publication cannot undo this generation.
-                    desired_rx.borrow_and_update();
                     actor.reconcile(&command.desired, metrics, status_tx).await;
                     let states = actor.sessions.values().map(|entry| {
                         state_change_tx.pending_state(entry.peer).unwrap_or(BfdStateChange {
@@ -2804,6 +2815,64 @@ mod linux {
             }
             assert_eq!(status_rx.borrow().len(), 1);
             assert_eq!(series(&metrics), 1, "only the steady session's gauge");
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bfd_cancelled_reload_preserves_a_newer_disable_and_releases_its_sockets() {
+            use super::*;
+            let initial = BfdRuntimeConfig {
+                sessions: vec![reload_params("127.0.0.2", 1)],
+            };
+            let (desired_tx, desired_rx) = watch::channel(initial.clone());
+            let (reload_tx, reload_rx) = mpsc::channel(1);
+            let (status_tx, mut status_rx) = watch::channel(Vec::new());
+            let (events, _) = broadcast::channel(8);
+            let (states, _) = super::super::state_change_channel();
+            let sockets = || RuntimeSockets {
+                v4: Some(loopback_family_sockets(false).unwrap()),
+                v6: None,
+            };
+            let handle = spawn_prepared_with_reload(
+                Some(PreparedRuntime {
+                    single_hop: Some(sockets()),
+                    multihop: None,
+                }),
+                desired_rx,
+                BgpMetrics::new(),
+                status_tx,
+                events,
+                states,
+                CancellationToken::new(),
+                reload_rx,
+            );
+            status_rx.changed().await.unwrap();
+            assert_eq!(status_rx.borrow().len(), 1);
+
+            // No yield: both inputs are ready when the biased actor resumes.
+            let extra = sockets();
+            let reserved = extra.v4.as_ref().unwrap().rx.local_addr().unwrap();
+            let (reply, applied) = oneshot::channel();
+            reload_tx
+                .try_send(BfdReloadCommand {
+                    prepared: Some(PreparedRuntime {
+                        single_hop: None,
+                        multihop: Some(extra),
+                    }),
+                    desired: initial.clone(),
+                    reply,
+                })
+                .unwrap();
+            drop(applied);
+            let mut disabled = initial;
+            disabled.sessions[0].enabled = false;
+            desired_tx.send_replace(disabled);
+            tokio::time::timeout(Duration::from_secs(1), status_rx.wait_for(Vec::is_empty))
+                .await
+                .expect("cancelled command swallowed the disable")
+                .unwrap();
+            let _released =
+                std::net::UdpSocket::bind(reserved).expect("cancelled socket still installed");
+            handle.shutdown().await;
         }
 
         #[tokio::test]

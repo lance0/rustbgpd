@@ -470,6 +470,17 @@ impl PeerManager {
             (Ok(old), Ok(new)) => (old, new),
             (Err(error), _) | (_, Err(error)) => return Err(error.to_string()),
         };
+        // A timed-out binding can still own the address without a live
+        // peer. Never skip a new static member and start it without BFD.
+        if let Some(peer) = coupling
+            .bound
+            .iter()
+            .find(|peer| new.contains_key(peer) && !old.contains_key(peer))
+        {
+            return Err(format!(
+                "BFD registration at {peer} is still in use; retry after binding cleanup"
+            ));
+        }
         let changed: HashSet<IpAddr> = old
             .keys()
             .chain(new.keys())
@@ -1196,8 +1207,8 @@ impl PeerManager {
     }
 
     /// Whether starting BGP should be **withheld** when this peer is added or
-    /// enabled: true for any strict BFD peer. A strict peer is always added
-    /// pre-held; the actor's reconcile **ack** (or a fresh transition) releases
+    /// enabled: true for strict BFD or an accepted hold during rollback.
+    /// A strict peer starts pre-held. A reconcile ack or fresh transition releases
     /// it once BFD permits BGP (Up, or remote `AdminDown` per RFC 5882 §4.1).
     /// `PeerManager` never trusts a cached BFD state for this decision: a real
     /// disable→enable bumps the revision so BFD restarts for a fresh handshake,
@@ -1205,17 +1216,20 @@ impl PeerManager {
     /// never deadlocks because the reconcile ack re-confirms an already-Up
     /// session.
     pub(super) fn bfd_should_withhold(&self, peer: &PeerKey) -> bool {
-        self.bfd_coupling
-            .as_ref()
-            .and_then(|c| {
-                if c.rollback_lookup {
-                    &c.configured
-                } else {
-                    c.pending.as_ref().unwrap_or(&c.configured)
-                }
-                .get(&peer.address)
+        self.bfd_coupling.as_ref().is_some_and(|c| {
+            let members = if c.rollback_lookup {
+                &c.configured
+            } else {
+                c.pending.as_ref().unwrap_or(&c.configured)
+            };
+            // Compensation restores enabled peers before abort restores
+            // their holds. A Down level report will not stop them again.
+            members.get(&peer.address).is_some_and(|params| {
+                params.matches_interface(peer)
+                    && (params.strict
+                        || (c.rollback_lookup && c.prior_held.contains(&peer.address)))
             })
-            .is_some_and(|params| params.strict && params.matches_interface(peer))
+        })
     }
 
     /// Whether this peer's BGP is **currently** withheld/held by BFD (so an

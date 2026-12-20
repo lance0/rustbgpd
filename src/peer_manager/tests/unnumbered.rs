@@ -3707,13 +3707,20 @@ async fn recreation_never_rebinds_an_exited_session_at_the_old_index() {
 // path; rebinding replaces it and unbinding removes it.
 // ---------------------------------------------------------------------------
 
+struct DelayedBfdReply {
+    installed: crate::bfd_runtime::BfdRuntimeConfig,
+    reply: oneshot::Sender<Vec<crate::bfd_runtime::BfdStateChange>>,
+    states: Vec<crate::bfd_runtime::BfdStateChange>,
+}
+
 /// The BFD runtime side of a [`Harness`]: every acknowledged membership the
 /// manager asks for, and the state the fake actor reports for each session.
 struct BfdSide {
     applied: mpsc::UnboundedReceiver<crate::bfd_runtime::BfdRuntimeConfig>,
     state: Arc<std::sync::Mutex<rustbgpd_bfd::SessionState>>,
-    /// The actor takes the next membership change but never acknowledges it.
+    /// Apply the next membership change but leave its reply with the test.
     unanswered: Arc<std::sync::atomic::AtomicBool>,
+    delayed: mpsc::UnboundedReceiver<DelayedBfdReply>,
 }
 
 impl BfdSide {
@@ -3809,13 +3816,9 @@ fn attach_bfd(h: Harness, statics: &[IpAddr]) -> (Harness, BfdSide) {
     let metrics = mgr.metrics.clone();
     let unanswered = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let unanswer = Arc::clone(&unanswered);
+    let (delayed_tx, delayed) = mpsc::unbounded_channel();
     tokio::spawn(async move {
-        let mut held_replies = Vec::new();
         while let Some(command) = reload_rx.recv().await {
-            if unanswer.swap(false, Ordering::SeqCst) {
-                held_replies.push(command.reply);
-                continue;
-            }
             let state = *reported.lock().unwrap();
             // As the actor does, seed each running session's gauge before
             // acknowledging.
@@ -3842,6 +3845,14 @@ fn attach_bfd(h: Harness, statics: &[IpAddr]) -> (Harness, BfdSide) {
                     previous: None,
                 })
                 .collect();
+            if unanswer.swap(false, Ordering::SeqCst) {
+                let _ = delayed_tx.send(DelayedBfdReply {
+                    installed: command.desired,
+                    reply: command.reply,
+                    states: acks,
+                });
+                continue;
+            }
             let _ = applied_tx.send(command.desired);
             let _ = command.reply.send(acks);
         }
@@ -3859,6 +3870,7 @@ fn attach_bfd(h: Harness, statics: &[IpAddr]) -> (Harness, BfdSide) {
             applied,
             state,
             unanswered,
+            delayed,
         },
     )
 }
@@ -7391,6 +7403,46 @@ async fn deleting_a_neighbor_removes_the_registration_of_a_timed_out_bind() {
     );
 }
 
+#[tokio::test(start_paused = true)]
+async fn unfinished_strict_bfd_binding_refuses_a_static_bfd_add_until_cleanup() {
+    use rustbgpd_api::peer_types::RemoteAsnMode;
+    let (mut h, bfd) = attach_bfd(
+        harness_with(
+            &["swp1"],
+            &[("swp1", 7, true)],
+            "peer_group = \"fabric\"\n",
+            "[[bfd_profiles]]\nname = \"fast\"\n[peer_groups.fabric]\nbfd = { profile = \"fast\", strict = true }\n",
+            None,
+        ),
+        &[],
+    );
+    let peer = IpAddr::V6(ll(2));
+    bfd.unanswered.store(true, Ordering::SeqCst);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    h.bind("swp1", None).await;
+    assert!(h.mgr.bfd_coupling.as_ref().unwrap().configured[&peer].strict);
+    let mut create = interface_only_create("lo", RemoteAsnMode::Numeric);
+    create.address = Some(peer);
+    create.remote_asn = 65002;
+    create.peer_group = Some("fabric".into());
+    let before = h.mgr.current_config.clone();
+    let error = h.mgr.runtime_create_peer(create.clone()).await.unwrap_err();
+    assert!(error.to_string().contains("BFD"), "{error}");
+    assert_eq!(h.mgr.current_config, before);
+    assert_eq!(h.peers_at(ll(2)), [] as [PeerKey; 0]);
+
+    tokio::time::sleep_until(h.mgr.unnumbered_retry_at().unwrap()).await;
+    h.mgr.unnumbered_retry_due();
+    h.reconcile().await;
+    h.mgr.runtime_create_peer(create).await.unwrap();
+    assert_eq!(h.peers_at(ll(2)), [PeerKey::new(peer, Some("lo".into()))]);
+    assert!(h.mgr.bfd_withholding(&peer));
+    assert_eq!(
+        h.mgr.bfd_coupling.as_ref().unwrap().configured[&peer].peer_interface,
+        "lo"
+    );
+}
+
 /// A BFD registration whose actor acknowledgement times out after it was
 /// committed is removed on the unnumbered retry once its endpoint is gone.
 /// While the orphan is still live, the original registration's Down event
@@ -7411,7 +7463,7 @@ async fn a_timed_out_bfd_registration_is_removed_by_retry_and_its_event_cannot_h
     let (mut h, mut bfd) = attach_bfd(harness_with(&[], links, "", extra, None), &[]);
     let peer = IpAddr::V6(ll(2));
 
-    // The actor commits the registration but never acknowledges it.
+    // The actor installs the registration before the reply times out.
     bfd.unanswered.store(true, Ordering::SeqCst);
     h.bind("swp1", Some(endpoint(2, 7))).await;
     assert!(
@@ -7429,6 +7481,13 @@ async fn a_timed_out_bfd_registration_is_removed_by_retry_and_its_event_cannot_h
         "the registration names its interface"
     );
     assert!(bfd.applied.try_recv().is_err(), "never acknowledged");
+
+    let delayed = bfd.delayed.try_recv().expect("registration applied");
+    assert_eq!(BfdSide::sessions(&delayed.installed), [(peer, Some(7))]);
+    assert_eq!(
+        delayed.states[0].revision,
+        coupling.configured[&peer].revision
+    );
 
     // The endpoint goes away before any cleanup, and the orphan stays live
     // until the retry reconciles the port.
@@ -7494,6 +7553,11 @@ async fn a_timed_out_bfd_registration_is_removed_by_retry_and_its_event_cannot_h
     );
     let acknowledged = bfd.applied.try_recv().expect("removal acknowledged");
     assert_eq!(BfdSide::sessions(&acknowledged), []);
+    assert!(
+        delayed.reply.send(delayed.states).is_err(),
+        "the old caller has gone"
+    );
+    assert!(!h.mgr.bfd_withholding(&peer));
     assert!(h.mgr.peers.contains_key(&swp2), "swp2 survives the retry");
 }
 
