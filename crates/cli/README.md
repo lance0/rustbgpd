@@ -340,19 +340,25 @@ rbgp flowspec received 192.0.2.1 -a ipv4_flowspec
 rbgp flowspec advertised 192.0.2.1 -a ipv4_flowspec
 rbgp flowspec add -a ipv4_flowspec --match "dest=192.0.2.0/24 port==80" --action drop
 rbgp flowspec add -a ipv4_flowspec --match "dest=192.0.2.0/24" --match "port>=1024 & <=65535" --action drop
-rbgp flowspec add -a ipv4_flowspec --match "proto==6 tcp-flags!0x0004" --action drop
+rbgp flowspec add -a ipv4_flowspec --match "proto==6 tcp-flags=0x0012/any" --action drop
 rbgp flowspec delete -a ipv4_flowspec --match "dest=192.0.2.0/24 port==80" [--allow-missing] [--owner <name> | --override-owner]
 rbgp flowspec delete -a ipv4_flowspec --match "dest=192.0.2.0/24" --match "port==80, ==443"
 rbgp fib-table list
 rbgp fib-table set edge --table-id 1000 --metric 200 --families ipv4_unicast,ipv6_unicast
 ```
 
-A listed match pastes back into `--match`: quote a value containing spaces,
-for example `--match "port>=1024 & <=65535"`, and repeat the flag for several
-components. The one gap is an IPv6 prefix component with a nonzero offset: the
-listing does not show the offset, so it cannot be pasted back unchanged. The
-legacy `components` JSON strings print numeric operators once (`port==80`
-instead of `port===80`); `component_details` is unchanged. `rbgp --json flowspec` includes `extended_communities` as
+For `tcp-flags` and `fragment`, `/any` tests whether at least one masked bit
+is set. `tcp-flags=0x0012/any` matches SYN or ACK, including both. `/match`
+or no suffix requires both. `!` negates the test: `tcp-flags=!0x0012/any`
+matches neither. Older daemons reject `/any` and list any-bit masks without
+a suffix. Don't replay those bare masks as input: they would require all bits.
+
+Quote a listed match containing spaces, for example `--match "port>=1024 & <=65535"`,
+and repeat the flag for several components. Two cases don't paste back:
+the text omits nonzero IPv6 prefix offsets, and the API rejects always-false
+numeric comparisons such as `?6` on input.
+
+`rbgp --json flowspec` includes `extended_communities` as
 [extended-community strings](#extended-communities-in-json) in response order,
 including duplicates and values without a curated action. The field is an empty array when the route has none; `actions` retains
 its formatted summaries. In plain JSON and `--json-version 1`, `components`

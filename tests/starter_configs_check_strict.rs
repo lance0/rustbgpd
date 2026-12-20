@@ -214,6 +214,34 @@ fn every_example_config_passes_check_strict() {
 }
 
 #[test]
+fn mitigation_example_allows_injection_and_mirrors_outbound_updates() {
+    let source = fs::read_to_string(repo_root().join("examples/ddos-mitigation/config.toml"))
+        .expect("read mitigation example");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let token = private_token_copy(dir.path());
+    let literal = toml::Value::String(token.display().to_string()).to_string();
+    let enabled = enable_remote_tcp(&source, &literal);
+    let config: toml::Value = toml::from_str(&enabled).expect("enabled TCP example is TOML");
+    let tcp = &config["global"]["telemetry"]["grpc_tcp"];
+    assert_eq!(tcp["enabled"].as_bool(), Some(true));
+    let principal = tcp["principal"].as_str().expect("controller principal");
+    assert_eq!(
+        config["security"]["grpc"]["roles"][principal].as_str(),
+        Some("operator")
+    );
+    let views = config["bmp"]["collectors"][0]["monitor"]
+        .as_array()
+        .expect("collector monitor views");
+    for view in ["rib_in_pre", "rib_out_post"] {
+        assert!(views.iter().any(|v| v.as_str() == Some(view)), "{view}");
+    }
+    let path = dir.path().join("mitigation.toml");
+    fs::write(&path, enabled).expect("write enabled example");
+    let (code, stdout, stderr) = run(&["--check", "--strict", path.to_str().expect("UTF-8")]);
+    assert_clean("mitigation TCP example", code, &stdout, &stderr);
+}
+
+#[test]
 fn reflector_config_fences_pass_check_strict() {
     let dir = tempfile::tempdir().expect("tempdir");
     let path = dir.path().join("reflector.toml");

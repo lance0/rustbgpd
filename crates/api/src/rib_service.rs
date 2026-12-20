@@ -5275,9 +5275,7 @@ fn format_bitmask_ops(ops: &[rustbgpd_wire::BitmaskMatch]) -> String {
             rendered.push('!');
         }
         let _ = write!(rendered, "0x{:04x}", o.value);
-        if o.match_bit {
-            rendered.push_str("/match");
-        }
+        rendered.push_str(if o.match_bit { "/match" } else { "/any" });
     }
     rendered
 }
@@ -11016,11 +11014,11 @@ mod tests {
                 end_of_list: true,
                 and_bit: true,
                 not_bit: true,
-                match_bit: true,
+                match_bit: false,
                 value: 0x0004,
             },
         ]);
-        assert_eq!(rendered, "0x0002/match & !0x0004/match");
+        assert_eq!(rendered, "0x0002/match & !0x0004/any");
     }
 
     #[test]

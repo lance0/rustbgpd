@@ -108,6 +108,21 @@ after a rustbgpd restart unless your controller reconciles them.
 - Single binary, no sidecar container needed
 - gRPC API designed for automation, not human CLI use
 
+**Switching from GoBGP:** `rbgp config import --format gobgp gobgp.toml --out config.toml`
+reports skipped FlowSpec families and exits 2. The output can pass
+`rustbgpd --check config.toml` without them. Set `families` on each
+`[[neighbors]]` entry by hand, keeping any unicast families you need.
+Use `ipv4_flowspec` and `ipv6_flowspec` for global rules. For VPN rules,
+add `l3vpn_ipv4_flowspec` or `l3vpn_ipv6_flowspec` and run the
+[capability probe](../reference/api.md#vpn-flowspec-controller-api) for each.
+Translate policy by hand too.
+
+On sessions that only send mitigations, deny all imports as in
+`reject-edge-routes` below. Otherwise a peer can win the same global rule
+with a higher `LOCAL_PREF`. rustbgpd then withdraws the rule from that peer
+but keeps the controller's copy. Use a separate import policy for sessions
+where you need to learn routes.
+
 **Example config** (a simplified excerpt; the full, differently chained file is
 [`examples/ddos-mitigation/config.toml`](../../examples/ddos-mitigation/config.toml)):
 
@@ -165,6 +180,19 @@ families = ["ipv4_unicast", "ipv4_flowspec", "ipv6_flowspec"]
 hold_time = 30
 ```
 
+After the session comes up, check `negotiated_session.families` in
+`rbgp -j neighbor 10.0.0.1`. After injection, check each family and peer:
+
+```bash
+rbgp flowspec received 0.0.0.0 -a ipv4_flowspec
+rbgp flowspec advertised 10.0.0.1 -a ipv4_flowspec
+```
+
+Look for `selected=true` on the local rule and the expected rule in the
+[advertised view](../reference/api.md#list-flowspec-routes). Confirm receipt
+on the router before cutover. A successful add alone proves neither export
+nor enforcement.
+
 **API workflow — inject a FlowSpec rate-limit rule:**
 
 ```bash
@@ -203,16 +231,32 @@ counts it in `bgp_exact_export_rejections_total`. See
 [next-hop self](../reference/api.md#next-hop-self).
 
 ```bash
-# Withdraw when the attack subsides
+# When the attack subsides, remove each mitigation you applied.
+# DeletePath removes the blackhole only.
 grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto -d '{
   "prefix": "203.0.113.10",
   "prefix_length": 32
 }' -unix /var/lib/rustbgpd/grpc.sock rustbgpd.v1.InjectionService/DeletePath
+
+# Remove the UDP rate limit with the same family and match, without actions.
+grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto -d '{
+  "afi_safi": "ADDRESS_FAMILY_IPV4_FLOWSPEC",
+  "components": [
+    {"type": 1, "prefix": "203.0.113.10/32"},
+    {"type": 3, "value": "=17"},
+    {"type": 5, "value": "=53"}
+  ]
+}' -unix /var/lib/rustbgpd/grpc.sock rustbgpd.v1.InjectionService/DeleteFlowSpec
 ```
 
-**Monitoring:** Prometheus metrics track FlowSpec rule counts per peer. BMP
-export streams rule changes to collectors for audit. MRT dumps capture
-point-in-time snapshots for post-incident analysis.
+Repeat the two FlowSpec reads above. The rate limit should be absent from
+both local intent and each peer's advertised view.
+
+**Monitoring:** The full example enables
+[post-policy BMP](../reference/configuration.md#rfc-8671-adj-rib-out-monitoring)
+to mirror live outbound updates. The default inbound view misses those
+updates. BMP cannot show withheld rules or replay missed exports, and MRT
+dumps omit FlowSpec. Log changes in the controller and reconcile after gaps.
 
 **VPN FlowSpec:** controller origination of IPv4/IPv6 VPN FlowSpec (SAFI 134)
 with explicit RD/RT scope is opt-in and outside v1. Received VPN FlowSpec is
