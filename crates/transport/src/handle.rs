@@ -705,8 +705,8 @@ pub struct PeerRuntimeConfigUpdate {
 #[derive(Debug)]
 pub enum PeerCommand {
     /// Start the BGP session (`ManualStart`). In Idle, an operator start also
-    /// clears the NOTIFICATION reconnect-backoff streak; outside Idle it is
-    /// ignored (RFC 4271 §8.2.2).
+    /// clears the NOTIFICATION reconnect-backoff streak. In Established it
+    /// only lifts a BFD admission hold on the next dial.
     Start,
     /// Start a session that replaces this peer's previous one with an accepted
     /// inbound connection. The previous session's NOTIFICATION streak carries
@@ -732,6 +732,8 @@ pub enum PeerCommand {
         /// Shutdown communication reason (pre-encoded), or None.
         reason: Option<Bytes>,
     },
+    /// Stop new attempts and handshakes, but preserve an Established session.
+    BfdWithhold,
     /// Tear down an established session because BFD transitioned to Down.
     BfdDown,
     /// Fast external failover: the kernel link state changed. The session

@@ -1,4 +1,5 @@
 use super::*;
+use crate::peer_manager::bfd::BfdIntent;
 
 // ---------------------------------------------------------------------------
 // ADR-0067 step 4 — RFC 5882 BFD/BGP coupling (non-strict). Adversarial around
@@ -478,6 +479,286 @@ async fn nonstrict_coalesced_retry_after_established_loss_holds_bgp() {
     wait_counter(&counters.start, 1).await;
     assert!(mgr.bfd_withholding(&peer));
     assert_eq!(counters.bfd_down.load(Ordering::SeqCst), 1);
+}
+
+fn initializing(peer: IpAddr) -> crate::bfd_runtime::BfdStateChange {
+    crate::bfd_runtime::BfdStateChange {
+        previous: Some(rustbgpd_bfd::SessionState::Down),
+        state: rustbgpd_bfd::SessionState::Init,
+        ..up(peer)
+    }
+}
+
+async fn permitted_primary() -> (
+    PeerManager,
+    TcpListener,
+    TcpStream,
+    mpsc::Receiver<RibUpdate>,
+) {
+    let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+    let remote = listener.local_addr().unwrap();
+    let peer = remote.ip();
+    let mut mgr = test_peer_manager().with_bfd_coupling(
+        watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default()).0,
+        crate::bfd_runtime::state_change_channel().1,
+        HashMap::from([(peer, bfd_params(peer, true))]),
+    );
+    let rib = super::events::spawn_real_primary(&mut mgr, remote);
+    mgr.mark_bfd_withheld(peer);
+    mgr.handle_bfd_state_change(remote_admin_down(peer)).await;
+    let (stream, _) = listener.accept().await.unwrap();
+    (mgr, listener, stream, rib)
+}
+
+async fn expect_bfd_cease(stream: &mut TcpStream, buf: &mut BytesMut) {
+    let notification = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Message::Notification(n) = super::collision::read_bgp_message(stream, buf).await
+            {
+                break n;
+            }
+        }
+    })
+    .await
+    .expect("BFD Cease");
+    assert_eq!((notification.code.as_u8(), notification.subcode), (6, 10));
+}
+
+#[tokio::test]
+async fn strict_init_rejects_inbound_until_up() {
+    for down_first in [false, true] {
+        let (mut mgr, listener, _stream, _rib) = permitted_primary().await;
+        let peer = listener.local_addr().unwrap().ip();
+        if down_first {
+            mgr.handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
+                previous: Some(rustbgpd_bfd::SessionState::Down),
+                ..down(peer)
+            })
+            .await;
+        }
+        mgr.handle_bfd_state_change(initializing(peer)).await;
+        let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+        mgr.handle_inbound(server, sock(peer), None, None).await;
+        assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+        mgr.handle_bfd_state_change(up(peer)).await;
+        let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+        mgr.handle_inbound(server, sock(peer), None, None).await;
+        assert!(matches!(
+            super::collision::read_bgp_message(&mut client, &mut BytesMut::new()).await,
+            Message::Open(_)
+        ));
+    }
+}
+
+#[tokio::test]
+async fn strict_init_stops_outbound_handshakes_until_up() {
+    use super::collision::{mock_open, read_bgp_message, send_bgp_message};
+    for confirm in [false, true] {
+        let (mut mgr, listener, mut stream, _rib) = permitted_primary().await;
+        let peer = listener.local_addr().unwrap().ip();
+        let mut buf = BytesMut::new();
+        assert!(matches!(
+            read_bgp_message(&mut stream, &mut buf).await,
+            Message::Open(_)
+        ));
+        if confirm {
+            send_bgp_message(
+                &mut stream,
+                &Message::Open(mock_open(Ipv4Addr::new(10, 0, 0, 2))),
+            )
+            .await;
+            assert!(matches!(
+                read_bgp_message(&mut stream, &mut buf).await,
+                Message::Keepalive
+            ));
+        }
+        mgr.handle_bfd_state_change(initializing(peer)).await;
+        expect_bfd_cease(&mut stream, &mut buf).await;
+        let idle = super::events::session_state_where(&mgr, |_| true).await;
+        assert_eq!(
+            (idle.fsm_state, idle.reconnect_in_secs),
+            (SessionState::Idle, 0)
+        );
+        mgr.handle_bfd_state_change(up(peer)).await;
+        let (mut next, _) = tokio::time::timeout(Duration::from_secs(3), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        super::events::establish_real_session(&mgr, &mut next).await;
+    }
+}
+
+#[tokio::test]
+async fn strict_init_preserves_established_but_controls_the_next_dial() {
+    use super::events::{establish_real_session, session_state_where};
+    for up_first in [false, true] {
+        let (mut mgr, listener, mut stream, _rib) = permitted_primary().await;
+        let peer = listener.local_addr().unwrap().ip();
+        establish_real_session(&mgr, &mut stream).await;
+        let before = session_state_where(&mgr, |_| true).await;
+        if up_first {
+            mgr.enable_peer(key(peer)).await.unwrap();
+        }
+        mgr.handle_bfd_state_change(initializing(peer)).await;
+        let live = session_state_where(&mgr, |_| true).await;
+        assert_eq!(live.fsm_state, SessionState::Established);
+        assert_eq!(live.last_error, before.last_error);
+        assert_eq!(live.flap_count, before.flap_count);
+        if up_first {
+            mgr.handle_bfd_state_change(up(peer)).await;
+        }
+        stream.shutdown().await.unwrap();
+        let idle = session_state_where(&mgr, |s| s.fsm_state == SessionState::Idle).await;
+        assert_eq!(idle.reconnect_in_secs > 0, up_first);
+        if !up_first {
+            mgr.handle_bfd_state_change(up(peer)).await;
+        }
+        let (mut next, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+            .await
+            .unwrap()
+            .unwrap();
+        establish_real_session(&mgr, &mut next).await;
+    }
+}
+
+#[tokio::test]
+async fn strict_init_timeout_closes_established_once() {
+    let (mut mgr, listener, mut stream, _rib) = permitted_primary().await;
+    let peer = listener.local_addr().unwrap().ip();
+    super::events::establish_real_session(&mgr, &mut stream).await;
+    mgr.handle_bfd_state_change(initializing(peer)).await;
+    assert_eq!(
+        super::events::session_state_where(&mgr, |_| true)
+            .await
+            .fsm_state,
+        SessionState::Established
+    );
+    mgr.handle_bfd_state_change(handshake_timeout(peer)).await;
+    expect_bfd_cease(&mut stream, &mut BytesMut::new()).await;
+    mgr.handle_bfd_state_change(down_ack(peer)).await;
+    let idle = super::events::session_state_where(&mgr, |_| true).await;
+    assert_eq!(
+        (idle.fsm_state, idle.flap_count, idle.reconnect_in_secs),
+        (SessionState::Idle, 1, 0)
+    );
+}
+
+#[tokio::test]
+async fn strict_init_relaxation_releases_only_admission_not_failure() {
+    let peer = "10.0.0.2".parse().unwrap();
+    for failure in [false, true] {
+        let (tx, mut rx) = mpsc::channel(8);
+        let (mut mgr, _) = coupled_mgr(
+            peer,
+            true,
+            PeerHandle::from_parts(tx, tokio::spawn(std::future::pending())),
+        );
+        mgr.mark_bfd_withheld(peer);
+        mgr.handle_bfd_state_change(remote_admin_down(peer)).await;
+        assert!(matches!(rx.try_recv(), Ok(PeerCommand::Start)));
+        mgr.enable_peer(key(peer)).await.unwrap();
+        mgr.handle_bfd_state_change(initializing(peer)).await;
+        assert!(matches!(rx.try_recv(), Ok(PeerCommand::BfdWithhold)));
+        if failure {
+            mgr.handle_bfd_state_change(handshake_timeout(peer)).await;
+            assert!(matches!(rx.try_recv(), Ok(PeerCommand::BfdDown)));
+            // Neither a new handshake nor a repeated operator enable resolves
+            // the failure. Relaxing strict mode removes only the admission gate.
+            mgr.handle_bfd_state_change(initializing(peer)).await;
+            mgr.enable_peer(key(peer)).await.unwrap();
+        }
+        let (reload, mut commands) = mpsc::channel::<crate::bfd_runtime::BfdReloadCommand>(1);
+        mgr = mgr.with_bfd_reload(reload);
+        let coupling = mgr.bfd_coupling.as_mut().unwrap();
+        coupling.pending = Some(HashMap::from([(peer, bfd_params(peer, false))]));
+        coupling.reloading = true;
+        let actor = tokio::spawn(async move {
+            let ack = crate::bfd_runtime::BfdStateChange {
+                previous: None,
+                ..initializing(peer)
+            };
+            commands
+                .recv()
+                .await
+                .unwrap()
+                .reply
+                .send(vec![ack])
+                .unwrap();
+        });
+        mgr.commit_bfd_reload(None).await.unwrap();
+        actor.await.unwrap();
+        assert_eq!(mgr.bfd_withholding(&peer), failure);
+        if failure {
+            assert!(rx.try_recv().is_err());
+            mgr.handle_bfd_state_change(up(peer)).await;
+        }
+        assert!(matches!(rx.try_recv(), Ok(PeerCommand::Start)));
+        assert!(!mgr.bfd_withholding(&peer));
+    }
+}
+
+#[tokio::test]
+async fn strict_init_disable_beats_permission() {
+    let (mut mgr, listener, mut stream, _rib) = permitted_primary().await;
+    let peer = listener.local_addr().unwrap().ip();
+    super::events::establish_real_session(&mgr, &mut stream).await;
+    mgr.handle_bfd_state_change(initializing(peer)).await;
+    assert!(mgr.bfd_withholding(&peer));
+    mgr.disable_peer(key(peer), None).await.unwrap();
+    mgr.handle_bfd_state_change(up(peer)).await;
+    let idle = super::events::session_state_where(&mgr, |_| true).await;
+    assert_eq!(
+        (idle.fsm_state, idle.reconnect_in_secs),
+        (SessionState::Idle, 0)
+    );
+    assert!(!mgr.peers[&key(peer)].enabled);
+}
+
+#[tokio::test]
+async fn strict_init_retries_only_the_last_intent() {
+    let peer = "10.0.0.2".parse().unwrap();
+    for latest in ["init", "up", "timeout", "up-init", "non-strict", "admin"] {
+        let (tx, mut rx) = mpsc::channel(1);
+        let (mut mgr, _) = coupled_mgr(
+            peer,
+            latest != "non-strict",
+            PeerHandle::from_parts(tx, tokio::spawn(std::future::pending())),
+        );
+        mgr.mark_bfd_withheld(peer);
+        mgr.handle_bfd_state_change(remote_admin_down(peer)).await;
+        mgr.handle_bfd_state_change(if latest == "admin" {
+            remote_admin_down(peer)
+        } else {
+            initializing(peer)
+        })
+        .await;
+        if matches!(latest, "admin" | "non-strict") {
+            assert!(!mgr.bfd_withholding(&peer));
+            assert!(mgr.bfd_retry_deadline().is_none());
+            continue;
+        }
+        assert!(mgr.bfd_withholding(&peer));
+        assert!(mgr.bfd_retry_deadline().is_some());
+        if latest == "timeout" {
+            mgr.handle_bfd_state_change(handshake_timeout(peer)).await;
+        } else if latest != "init" {
+            mgr.handle_bfd_state_change(up(peer)).await;
+            if latest == "up-init" {
+                mgr.handle_bfd_state_change(initializing(peer)).await;
+            }
+        }
+        assert!(matches!(rx.try_recv(), Ok(PeerCommand::Start)));
+        mgr.retry_bfd_commands(None);
+        let command = rx.try_recv().unwrap();
+        assert_eq!(matches!(command, PeerCommand::Start), latest == "up");
+        assert_eq!(matches!(command, PeerCommand::BfdDown), latest == "timeout");
+        assert_eq!(
+            matches!(command, PeerCommand::BfdWithhold),
+            matches!(latest, "init" | "up-init")
+        );
+        assert_eq!(mgr.bfd_withholding(&peer), latest != "up");
+        assert!(mgr.bfd_retry_deadline().is_none());
+    }
 }
 
 #[tokio::test]
@@ -1565,7 +1846,7 @@ async fn bfd_retry_cancels_on_opposite_state_admin_and_replacement() {
         let counters = Arc::new(BfdCouplingCounters::default());
         let (mut mgr, _) = coupled_mgr(peer, true, fake_bfd_peer_handle(counters.clone()));
         mgr.mark_bfd_withheld(peer);
-        mgr.schedule_bfd_retry(peer, true);
+        mgr.schedule_bfd_retry(peer, BfdIntent::Start);
         match cancellation {
             "down" => mgr.handle_bfd_state_change(down(peer)).await,
             "disable" => mgr.set_bfd_peer_disabled(peer, true),
@@ -1628,7 +1909,7 @@ async fn bfd_retry_round_robin_reaches_peer_after_full_first_batch() {
                 .insert(peer, bfd_params(peer, true));
         }
         mgr.mark_bfd_withheld(peer);
-        mgr.schedule_bfd_retry(peer, true);
+        mgr.schedule_bfd_retry(peer, BfdIntent::Start);
     }
     let healthy = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 33));
     let counters = Arc::new(BfdCouplingCounters::default());
@@ -1640,7 +1921,7 @@ async fn bfd_retry_round_robin_reaches_peer_after_full_first_batch() {
     );
     // A detached member still needs its previously failed Start retried.
     mgr.mark_bfd_withheld(healthy);
-    mgr.schedule_bfd_retry(healthy, true);
+    mgr.schedule_bfd_retry(healthy, BfdIntent::Start);
     mgr.retry_bfd_commands(None);
     assert!(
         mgr.bfd_withholding(&healthy),
@@ -1714,7 +1995,7 @@ async fn bfd_retry_defers_to_queued_opposite_state() {
     let counters = Arc::new(BfdCouplingCounters::default());
     let (mut mgr, _) = coupled_mgr(peer, true, fake_bfd_peer_handle(counters.clone()));
     mgr.mark_bfd_withheld(peer);
-    mgr.schedule_bfd_retry(peer, true);
+    mgr.schedule_bfd_retry(peer, BfdIntent::Start);
     let (changes, mut events) = crate::bfd_runtime::state_change_channel();
     changes.send(down(peer));
     mgr.retry_bfd_commands(Some(&events));
@@ -3206,7 +3487,7 @@ async fn bfd_walk_seam_ignores_stale_admin_down_for_peer_reenabled_in_generation
             .as_ref()
             .unwrap()
             .prior_held
-            .contains(&peer)
+            .contains_key(&peer)
     );
 
     // Commit advances the revision; the new revision's Down ack supersedes the

@@ -3764,6 +3764,7 @@ impl PeerManager {
         let Some(managed) = self.peers.get(&peer) else {
             return Err(PeerLifecycleError::NotFound(peer));
         };
+        let already_enabled = managed.enabled;
         if !withhold {
             let commands = managed.handle().commands_sender();
             match self
@@ -3804,7 +3805,11 @@ impl PeerManager {
         // Re-arm this peer's BFD session in the desired set.
         self.set_bfd_peer_disabled(address, false);
         if withhold {
-            self.mark_bfd_withheld(address);
+            if already_enabled {
+                self.recheck_bfd_permission(address);
+            } else {
+                self.mark_bfd_withheld(address);
+            }
             info!(peer = %address, "strict BFD — withholding BGP until BFD Up (re-enable)");
         }
         info!(peer = %address, "peer enabled");
