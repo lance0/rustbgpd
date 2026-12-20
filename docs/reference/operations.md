@@ -1502,6 +1502,10 @@ rename.
 
 Either way, `rbgp doctor` reports `daemon.config_freshness.<pid>` yellow until a
 SIGHUP adopts the edit. After that, mutations write the file again.
+If you replace the file just after a successful daemon rename, the marker
+still records the daemon's write. A different modification time on the
+replacement warns of a pending edit even if the save finished before the
+daemon acknowledged the mutation.
 
 The check starts at boot, including after a commit-confirm boot revert. When
 the config path is a symlink, the check reads the file the write will
