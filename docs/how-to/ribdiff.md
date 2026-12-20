@@ -360,6 +360,11 @@ the incumbent side. Common rules:
 | `frr-advertised/1` | `vtysh -c "show ip bgp neighbor <ip> advertised-routes detail json"` (FRR 10.3.1) | [`scripts/ribsnap/frr-advertised-to-ribsnap.py`](../../scripts/ribsnap/frr-advertised-to-ribsnap.py) |
 | `gobgp-adjout/1` | `gobgp neighbor <ip> adj-out -j` (GoBGP 3.37.0, 4.7.0) | [`scripts/ribsnap/gobgp-adjout-to-ribsnap.py`](../../scripts/ribsnap/gobgp-adjout-to-ribsnap.py) |
 
+Run the Python adapters from `/usr/share/rustbgpd/ribsnap/` with a `.deb`
+or `.rpm`, `share/ribsnap/` in the extracted release archive, or
+`scripts/ribsnap/` in a checkout. For a container deployment, use the
+matching release archive on the host. The image doesn't include the scripts.
+
 `bird2-export/1` remains the stable legacy source identifier for both BIRD
 versions. The converters are stdlib-only Python 3; all take
 `--peer <ip> --peer-asn <asn> [--source <label>] [--generation <n>]` and
