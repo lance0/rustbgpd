@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::update::{RoutePage, RoutePageError, RoutePageVersion, RouteQueryFilter, RouteQueryKey};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static POLICY_BEFORE_RELEASE_DONE: AtomicBool = AtomicBool::new(false);
 
 pub(in crate::manager) const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const TARGET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -211,6 +214,140 @@ async fn input_queued_mid_release_precedes_the_last_batch_and_its_marker() {
         v4_added_after_probe > 0,
         "the unrelated update waited for all released prefixes"
     );
+}
+
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers the first batch seam, reply timing, final attributes and the single End-of-RIB"
+)]
+async fn policy_replacement_waits_for_the_running_release_batch_only() {
+    use crate::manager::tests::update_groups::community_chain;
+
+    let new_community = 0xFDE8_00C9;
+    let (tx, rx) = mpsc::channel(16);
+    let mut manager = gated_source(rx);
+    let mut outbound = private_receiver(&mut manager, TARGET);
+    let expected = start_release(&mut manager);
+
+    // Drive the real continuations until this receiver has admitted its first batch.
+    let mut admitted = BTreeSet::new();
+    for _ in 0..ROUTES * 4 {
+        assert!(
+            manager.selection_convergence_held(FAMILY),
+            "release completed in one turn"
+        );
+        if !manager.release_delivery_pending() {
+            manager.resync_dirty_peers_bounded();
+        }
+        while let Ok(envelope) = outbound.try_recv() {
+            apply(&mut admitted, &envelope);
+            assert_eq!(envelope.end_of_rib, []);
+        }
+        if !admitted.is_empty() && !manager.release_delivery_pending() {
+            break;
+        }
+        let before = manager.loc_rib.len();
+        manager.advance_unicast_release();
+        assert!(
+            manager.loc_rib.len() - before <= 1024,
+            "family-sized selection turn"
+        );
+    }
+    assert!(!admitted.is_empty());
+    assert!(admitted.len() < expected.len());
+
+    let (reply, mut response) = oneshot::channel();
+    tx.try_send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
+        peer: peer_v4(TARGET),
+        export_policy: Some(community_chain(new_community)),
+        reply,
+    })
+    .unwrap();
+    POLICY_BEFORE_RELEASE_DONE.store(false, Ordering::SeqCst);
+    manager.actor_turn_check = Some(|m| {
+        if m.export_policy_for(peer_v4(TARGET)).is_some() && m.selection_convergence_held(FAMILY) {
+            POLICY_BEFORE_RELEASE_DONE.store(true, Ordering::SeqCst);
+        }
+    });
+    let task = tokio::spawn(manager.run_actor());
+
+    let mut table: std::collections::BTreeMap<Prefix, Vec<u32>> = admitted
+        .iter()
+        .map(|&prefix| (prefix, Vec::new()))
+        .collect();
+    let mut markers = 0;
+    let mut reply_at = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let envelope = if reply_at.is_some() {
+                outbound.recv().await.expect("live receiver")
+            } else {
+                tokio::select! {
+                    biased;
+                    result = &mut response => {
+                        assert!(result.expect("policy reply").is_ok());
+                        reply_at = Some(table.len());
+                        continue;
+                    }
+                    envelope = outbound.recv() => envelope.expect("live receiver"),
+                }
+            };
+            for &(prefix, _) in envelope.unicast_withdrawals() {
+                assert!(
+                    table.remove(&prefix).is_some(),
+                    "withdrew an unadvertised prefix"
+                );
+            }
+            for route in envelope.announce.iter() {
+                assert_eq!(route.path_id, 0);
+                table.insert(route.prefix, route.communities().to_vec());
+            }
+            if !envelope.end_of_rib.is_empty() {
+                assert_eq!(envelope.end_of_rib, [FAMILY]);
+                markers += 1;
+                if table.len() == expected.len() && reply_at.is_some() {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("release and policy replacement did not finish");
+
+    let reply_at = reply_at.expect("policy replacement replied");
+    assert!(
+        POLICY_BEFORE_RELEASE_DONE.load(Ordering::SeqCst),
+        "policy replacement ran only after the whole release walk finished"
+    );
+    assert!(
+        reply_at < expected.len(),
+        "policy replacement waited for all released rows: {reply_at}/{}",
+        expected.len()
+    );
+    assert_eq!(
+        table.keys().copied().collect::<BTreeSet<_>>(),
+        expected,
+        "final advertised table"
+    );
+    assert!(
+        table
+            .values()
+            .all(|communities| communities == &vec![new_community]),
+        "every advertised route carries the replacement community"
+    );
+    assert_eq!(markers, 1, "one End-of-RIB after the last released route");
+
+    drop(tx);
+    let final_state = task.await.unwrap();
+    assert!(!final_state.eor_pending(peer_v4(TARGET)).contains(&FAMILY));
+    assert!(!final_state.owes(peer_v4(TARGET), FAMILY));
+    while let Ok(envelope) = outbound.try_recv() {
+        assert_eq!(envelope.end_of_rib, []);
+        assert!(envelope.announce.is_empty());
+        assert_eq!(envelope.unicast_withdrawals().count(), 0);
+    }
 }
 
 #[test]
