@@ -5191,14 +5191,16 @@ Daemon lifecycle, health checks, and metrics.
 obtained. It does not assert that every BGP session or the dataplane is healthy.
 Failure to obtain the snapshot returns an RPC error, rather than a successful
 `healthy=false` response. When the peer manager or the RIB misses the 200 ms
-core-probe deadline, the error is `UNAVAILABLE`. The miss may be transient, an
+core-probe deadline, the error is `UNAVAILABLE`. A reply first observed after
+the deadline counts as late even if it was already queued. The miss may be transient, an
 actor busy for example in the short tail of a configuration reload, or
 persistent, a wedged actor; a caller may retry once and should treat a
 repeated miss as a failure. A closed actor channel, a dropped reply, or a
 stalled RIB readiness owner returns `INTERNAL`.
-`GetHealth` follows the same daemon gate as HTTP `/readyz`: once coordinated
-shutdown begins, or a runtime-config settlement arms its recovery fence, it
-returns `UNAVAILABLE` without querying the actors, with a
+`GetHealth` and HTTP `/readyz` check the daemon gate before querying the
+actors and again before reporting success. If coordinated shutdown begins
+or a runtime-config settlement arms its recovery fence, `GetHealth` returns
+`UNAVAILABLE` with a
 `google.rpc.ErrorInfo` detail (`domain: "rustbgpd"`) whose `reason` is
 `DAEMON_SHUTTING_DOWN` or `RUNTIME_CONFIG_RECOVERY_FENCE`. That state lasts
 until the process exits, so a retry does not help. `CheckLiveness` never
