@@ -116,6 +116,8 @@ pub enum LimitNote {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FamilyLimit {
     pub limit: u32,
+    /// 1-based source line of the limiting statement (0 when unknown).
+    pub line: usize,
     /// `Some(action)` when the source sets or defaults an explicit action (all
     /// BIRD `import limit` statements, FRR `warning-only` / `restart`, `GoBGP`).
     /// `None` when the source sets a count whose action inherits from the same
@@ -135,6 +137,7 @@ pub struct Group {
     /// down onto member neighbors at emit time.
     pub remote_asn: Option<u32>,
     pub hold_time: Option<u16>,
+    pub keepalive: Option<u32>,
     pub families: Vec<String>,
     pub ipv4_limit: Option<FamilyLimit>,
     pub ipv6_limit: Option<FamilyLimit>,
@@ -155,7 +158,14 @@ pub struct Neighbor {
     pub remote_asn: Option<u32>,
     pub description: Option<String>,
     pub peer_group: Option<String>,
+    /// 1-based source line of the peer-group join (0 = unknown).
+    pub peer_group_line: usize,
+    /// 1-based source lines of explicit family activations.
+    pub family_activation_lines: Vec<(String, usize)>,
     pub hold_time: Option<u16>,
+    pub keepalive: Option<u32>,
+    pub max_prefixes_ipv4_unlimited: bool,
+    pub max_prefixes_ipv6_unlimited: bool,
     pub families: Vec<String>,
     pub ipv4_limit: Option<FamilyLimit>,
     pub ipv6_limit: Option<FamilyLimit>,
@@ -453,12 +463,70 @@ fn finish(
             });
             continue;
         };
+        let group = neighbor.peer_group.as_ref().and_then(|name| {
+            model
+                .groups
+                .iter()
+                .find(|group| &group.name == name)
+                .map(|group| {
+                    (
+                        name.clone(),
+                        group.hold_time,
+                        group.keepalive,
+                        group.remote_asn,
+                        group.ipv4_limit.is_some(),
+                        group.ipv6_limit.is_some(),
+                    )
+                })
+        });
+        let own_remote_asn = neighbor.remote_asn;
         if neighbor.remote_asn.is_none() {
-            neighbor.remote_asn = neighbor
-                .peer_group
-                .as_ref()
-                .and_then(|g| model.groups.iter().find(|group| &group.name == g))
-                .and_then(|group| group.remote_asn);
+            neighbor.remote_asn = group.as_ref().and_then(|group| group.3);
+        }
+        if format == SourceFormat::Gobgp
+            && let Some((group_name, _, _, _, group_v4_limit, group_v6_limit)) = &group
+        {
+            for (family, unlimited, group_limit) in [
+                (
+                    "ipv4_unicast",
+                    neighbor.max_prefixes_ipv4_unlimited,
+                    *group_v4_limit,
+                ),
+                (
+                    "ipv6_unicast",
+                    neighbor.max_prefixes_ipv6_unlimited,
+                    *group_v6_limit,
+                ),
+            ] {
+                if unlimited && group_limit {
+                    model.warnings.push(format!(
+                        "neighbor {}: max-prefixes = 0 for {family} means unlimited in GoBGP, \
+                         but peer group {group_name} sets a {family} limit; the importer drops \
+                         the 0 so rustbgpd inherits the group limit and can shut the session \
+                         down — adjust the group limit by hand",
+                        neighbor.address
+                    ));
+                }
+            }
+        }
+        if format == SourceFormat::Frr
+            && let (Some(own), Some((group_name, _, _, Some(group_asn), _, _))) =
+                (own_remote_asn, &group)
+            && own != *group_asn
+        {
+            // FRR 10.2 peer_remote_as rejects an own remote-as after joining
+            // a group that has an AS (BGP_ERR_PEER_GROUP_MEMBER), and the
+            // running-config writer prints a member's own remote-as only for
+            // an AS_UNSPECIFIED group, before its peer-group line. A saved
+            // config therefore never puts an operator-chosen own AS after a
+            // configured group AS; no line-order comparison is needed here.
+            model.warnings.push(format!(
+                "neighbor {}: line {}: source sets remote-as {own} and joins peer group \
+                 {group_name} with remote-as {group_asn}; FRR's peer-group join replaces the \
+                 neighbor's AS (the running config shows remote-as {group_asn}) while the \
+                 importer keeps remote_asn {own} — verify the intended AS by hand",
+                neighbor.address, neighbor.source_line
+            ));
         }
         if neighbor.remote_asn.is_none() {
             model.skips.push(Skip {
@@ -492,6 +560,59 @@ fn finish(
                  --check` rejects this config until a non-zero remote_asn is configured",
                 neighbor.address
             ));
+        }
+        let hold = neighbor
+            .hold_time
+            .map(u32::from)
+            .or_else(|| group.as_ref().and_then(|group| group.1.map(u32::from)));
+        let keepalive = neighbor
+            .keepalive
+            .or_else(|| group.as_ref().and_then(|group| group.2));
+        if matches!(format, SourceFormat::Bird | SourceFormat::Gobgp)
+            && let Some(keepalive) = keepalive
+        {
+            let keepalive_source = if neighbor.keepalive.is_some() {
+                "the protocol".to_string()
+            } else if let Some((name, _, _, _, _, _)) = &group {
+                if format == SourceFormat::Bird {
+                    format!("template {name}")
+                } else {
+                    format!("peer group {name}")
+                }
+            } else {
+                "the source".to_string()
+            };
+            let hold_source = if neighbor.hold_time.is_some() {
+                "the protocol".to_string()
+            } else if let Some((name, _, _, _, _, _)) = &group {
+                if format == SourceFormat::Bird {
+                    format!("template {name}")
+                } else {
+                    format!("peer group {name}")
+                }
+            } else {
+                "the source".to_string()
+            };
+            let direct_bird = format == SourceFormat::Bird
+                && neighbor.hold_time.is_some()
+                && neighbor.keepalive.is_some();
+            if let Some(hold) = hold {
+                if keepalive != hold / 3 && !direct_bird {
+                    model.warnings.push(format!(
+                        "neighbor {}: keepalive {keepalive}s (from {keepalive_source}) is not \
+                         hold/3 ({hold}/3 from {hold_source}); rustbgpd always derives \
+                         keepalive as hold_time/3",
+                        neighbor.address
+                    ));
+                }
+            } else if format == SourceFormat::Gobgp {
+                model.warnings.push(format!(
+                    "neighbor {}: timers.config.keepalive-interval without a usable hold-time is \
+                     not translated (got {keepalive}s); rustbgpd derives keepalive as \
+                     hold_time/3",
+                    neighbor.address
+                ));
+            }
         }
         if let Some(hold) = neighbor.hold_time
             && hold != 0
@@ -720,6 +841,7 @@ fn resolve_one_group_chain(
 
     let parent_remote_asn = groups[parent_idx].remote_asn;
     let parent_hold = groups[parent_idx].hold_time;
+    let parent_keepalive = groups[parent_idx].keepalive;
     let parent_families = groups[parent_idx].families.clone();
     let parent_v4 = groups[parent_idx].ipv4_limit.clone();
     let parent_v6 = groups[parent_idx].ipv6_limit.clone();
@@ -733,6 +855,9 @@ fn resolve_one_group_chain(
     }
     if child.hold_time.is_none() {
         child.hold_time = parent_hold;
+    }
+    if child.keepalive.is_none() {
+        child.keepalive = parent_keepalive;
     }
     if !parent_families.is_empty() {
         let mut merged = parent_families;
@@ -804,21 +929,21 @@ fn emit_limit_note(
 
 fn resolve_pair_action(
     scope: &str,
-    v4: Option<MaxPrefixAction>,
-    v6: Option<MaxPrefixAction>,
+    v4: Option<(MaxPrefixAction, String)>,
+    v6: Option<(MaxPrefixAction, String)>,
     warn_on_conflict: bool,
     warnings: &mut Vec<String>,
 ) -> Option<MaxPrefixAction> {
     match (v4, v6) {
         (None, None) => None,
-        (Some(action), None) | (None, Some(action)) => Some(action),
-        (Some(v4), Some(v6)) if v4 == v6 => Some(v4),
-        (Some(v4), Some(v6)) => {
+        (Some((action, _)), None) | (None, Some((action, _))) => Some(action),
+        (Some((v4, _)), Some((v6, _))) if v4 == v6 => Some(v4),
+        (Some((v4, origin_v4)), Some((v6, origin_v6))) => {
             if warn_on_conflict {
                 warnings.push(format!(
                     "{scope}: conflicting max-prefix actions across families (ipv4_unicast wants \
-                     \"{}\", ipv6_unicast wants \"{}\"); rustbgpd has one `max_prefix_action` per \
-                     neighbor/group — emitting \"shutdown\"",
+                     \"{}\" from {origin_v4}; ipv6_unicast wants \"{}\" from {origin_v6}); rustbgpd \
+                     has one `max_prefix_action` per neighbor/group — emitting \"shutdown\"",
                     v4.as_str(),
                     v6.as_str(),
                 ));
@@ -828,37 +953,108 @@ fn resolve_pair_action(
     }
 }
 
-fn effective_family_action(
-    own: Option<&FamilyLimit>,
-    inherited: Option<&FamilyLimit>,
-) -> Option<MaxPrefixAction> {
-    match (own, inherited) {
-        (Some(n), Some(g)) => Some(n.action.or(g.action).unwrap_or(MaxPrefixAction::Shutdown)),
-        (Some(n), None) => Some(n.action.unwrap_or(MaxPrefixAction::Shutdown)),
-        (None, Some(g)) => Some(g.action.unwrap_or(MaxPrefixAction::Shutdown)),
-        (None, None) => None,
+fn family_limit_origin(
+    format: SourceFormat,
+    group_name: Option<&str>,
+    limit: &FamilyLimit,
+) -> String {
+    let line = if limit.line > 0 {
+        format!(" line {}", limit.line)
+    } else {
+        String::new()
+    };
+    match group_name {
+        Some(group) => format!(
+            "{} {group}{line}",
+            if format == SourceFormat::Bird {
+                "template"
+            } else {
+                "peer group"
+            }
+        ),
+        None if line.is_empty() => "the neighbor or group setting".to_string(),
+        None => format!("line {}", limit.line),
     }
 }
 
+fn family_active(families: &[String], family: &str) -> bool {
+    families.is_empty() || families.iter().any(|candidate| candidate == family)
+}
+
+fn group_warned_limit_conflict(group: Option<&Group>) -> bool {
+    group.is_some_and(|group| {
+        family_active(&group.families, "ipv4_unicast")
+            && group.ipv4_limit.is_some()
+            && family_active(&group.families, "ipv6_unicast")
+            && group.ipv6_limit.is_some()
+    })
+}
+
+fn effective_family_action(
+    format: SourceFormat,
+    group_name: Option<&str>,
+    own: Option<&FamilyLimit>,
+    inherited: Option<&FamilyLimit>,
+) -> Option<(MaxPrefixAction, String)> {
+    let (action, limit, from_group) = match (own, inherited) {
+        (Some(n), Some(g)) => match (n.action, g.action) {
+            (Some(action), _) => (action, n, false),
+            (None, Some(action)) => (action, g, true),
+            (None, None) => (MaxPrefixAction::Shutdown, n, false),
+        },
+        (Some(n), None) => (n.action.unwrap_or(MaxPrefixAction::Shutdown), n, false),
+        (None, Some(g)) => (g.action.unwrap_or(MaxPrefixAction::Shutdown), g, true),
+        (None, None) => return None,
+    };
+    let origin = if from_group {
+        family_limit_origin(format, group_name, limit)
+    } else {
+        family_limit_origin(format, None, limit)
+    };
+    Some((action, origin))
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered group and member limit resolution shares warning and inheritance state"
+)]
 fn resolve_limits_and_families(
     format: SourceFormat,
     groups: &mut [Group],
     neighbors: &mut [Neighbor],
     warnings: &mut Vec<String>,
 ) {
+    let used_groups: std::collections::BTreeSet<&str> = neighbors
+        .iter()
+        .filter_map(|neighbor| neighbor.peer_group.as_deref())
+        .collect();
     for group in groups.iter_mut() {
         let scope = format!("peer group {}", group.name);
+        let v4 = if family_active(&group.families, "ipv4_unicast") {
+            group.ipv4_limit.as_ref().map(|limit| {
+                (
+                    limit.action.unwrap_or(MaxPrefixAction::Shutdown),
+                    family_limit_origin(format, None, limit),
+                )
+            })
+        } else {
+            None
+        };
+        let v6 = if family_active(&group.families, "ipv6_unicast") {
+            group.ipv6_limit.as_ref().map(|limit| {
+                (
+                    limit.action.unwrap_or(MaxPrefixAction::Shutdown),
+                    family_limit_origin(format, None, limit),
+                )
+            })
+        } else {
+            None
+        };
         group.max_prefix_action = resolve_pair_action(
             &scope,
-            group
-                .ipv4_limit
-                .as_ref()
-                .map(|l| l.action.unwrap_or(MaxPrefixAction::Shutdown)),
-            group
-                .ipv6_limit
-                .as_ref()
-                .map(|l| l.action.unwrap_or(MaxPrefixAction::Shutdown)),
-            true,
+            v4,
+            v6,
+            used_groups.contains(group.name.as_str()),
             warnings,
         );
         let emitted = group.max_prefix_action.unwrap_or(MaxPrefixAction::Shutdown);
@@ -891,20 +1087,43 @@ fn resolve_limits_and_families(
             dedupe(&mut merged);
             neighbor.families = merged;
         }
-        let eff_v4 = effective_family_action(
-            neighbor.ipv4_limit.as_ref(),
-            group.and_then(|g| g.ipv4_limit.as_ref()),
-        );
-        let eff_v6 = effective_family_action(
-            neighbor.ipv6_limit.as_ref(),
-            group.and_then(|g| g.ipv6_limit.as_ref()),
-        );
-        // Warn on neighbor conflict only when the neighbor itself contributed
-        // at least one of the surviving limits (if both came purely from the
-        // group, the group already emitted the conflict warning).
+        let active_families: &[String] = if !neighbor.families.is_empty() {
+            &neighbor.families
+        } else if let Some(group) = group {
+            &group.families
+        } else {
+            &neighbor.families
+        };
+        let group_name = group.map(|g| g.name.as_str());
+        let eff_v4 = if family_active(active_families, "ipv4_unicast") {
+            effective_family_action(
+                format,
+                group_name,
+                neighbor.ipv4_limit.as_ref(),
+                group.and_then(|g| g.ipv4_limit.as_ref()),
+            )
+        } else {
+            None
+        };
+        let eff_v6 = if family_active(active_families, "ipv6_unicast") {
+            effective_family_action(
+                format,
+                group_name,
+                neighbor.ipv6_limit.as_ref(),
+                group.and_then(|g| g.ipv6_limit.as_ref()),
+            )
+        } else {
+            None
+        };
+        // Warn on a neighbor conflict when the neighbor contributed a limit,
+        // or when both limits came from the group but the group did not see
+        // the conflict because the member activates a family the group keeps
+        // inactive (its limit is then absent from the group's active pair).
+        let group_warned_conflict = group_warned_limit_conflict(group);
         let neighbor_contributed = neighbor.ipv4_limit.is_some() || neighbor.ipv6_limit.is_some();
+        let warn_on_conflict = neighbor_contributed || !group_warned_conflict;
         let scope = format!("neighbor {}", neighbor.address);
-        let effective = resolve_pair_action(&scope, eff_v4, eff_v6, neighbor_contributed, warnings);
+        let effective = resolve_pair_action(&scope, eff_v4, eff_v6, warn_on_conflict, warnings);
         neighbor.max_prefix_action = effective;
         let emitted = effective.unwrap_or(MaxPrefixAction::Shutdown);
         for limit in [neighbor.ipv4_limit.as_ref(), neighbor.ipv6_limit.as_ref()]
@@ -1039,8 +1258,8 @@ fn emit_toml(
     out.push_str(EBGP_REQUIRES_POLICY_BLOCK);
     out.push_str(
         "\n# Local management surface (`rbgp` over UDS, file-permission gated) —\n\
-         # the same shape as examples/minimal/. Add prometheus_addr here to\n\
-         # scrape metrics.\n\
+         # the generated gRPC settings below are self-contained. Add\n\
+         # prometheus_addr here to scrape metrics.\n\
          [global.telemetry]\nlog_format = \"json\"\n\n\
          [global.telemetry.grpc_uds]\npath = \"/var/lib/rustbgpd/grpc.sock\"\nprincipal = \"operator\"\n\n\
          [security.grpc]\nenforcement = \"tier\"\n\n\

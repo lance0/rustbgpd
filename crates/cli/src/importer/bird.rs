@@ -364,7 +364,7 @@ fn top_stmt(model: &mut Model, line: usize, text: &str) {
         "define" => skip(
             model,
             line,
-            text,
+            &redacted_define_stanza(text),
             "constant used by filters; hand-translate alongside its filter to .rpol",
         ),
         _ => skip(model, line, text, GENERIC_GUIDANCE),
@@ -508,6 +508,16 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
     match words.as_slice() {
         // Accept-everything matches rustbgpd's default (no policy = accept).
         ["import" | "export", "all"] => {}
+        ["secondary", ..] => skip(
+            model,
+            line,
+            &format!("{acc_scope}: {text}"),
+            "BIRD `secondary` closely maps to rustbgpd `per_client_best = true` on a \
+             route-server client (which requires `route_server_client = true`). BIRD needs a \
+             `sorted` table and tries later routes until the export filter accepts one; \
+             rustbgpd advertises the best export-policy-allowed candidate and ignores \
+             `per_client_best` on families using Add-Path — set it by hand if intended",
+        ),
         [direction @ ("import" | "export"), "table", "on"] => skip(
             model,
             line,
@@ -541,6 +551,7 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
                 {
                     let pair = Some(FamilyLimit {
                         limit,
+                        line,
                         action: Some(action),
                         note,
                     });
@@ -573,7 +584,7 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
 
 fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
     if let (Some(keepalive), Some(hold)) = (acc.keepalive, acc.hold_time)
-        && u32::from(keepalive) * 3 != u32::from(hold)
+        && u32::from(keepalive) != u32::from(hold) / 3
     {
         model.warnings.push(format!(
             "{}: keepalive {keepalive}s is not hold/3 ({hold}/3); rustbgpd always derives \
@@ -587,6 +598,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
             parent_group: acc.from,
             remote_asn: acc.remote_asn,
             hold_time: acc.hold_time,
+            keepalive: acc.keepalive.map(u32::from),
             families: acc.families,
             ipv4_limit: acc.ipv4_limit,
             ipv6_limit: acc.ipv6_limit,
@@ -612,7 +624,12 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         remote_asn: acc.remote_asn,
         description: acc.description,
         peer_group: acc.from,
+        peer_group_line: 0,
+        family_activation_lines: Vec::new(),
         hold_time: acc.hold_time,
+        keepalive: acc.keepalive.map(u32::from),
+        max_prefixes_ipv4_unlimited: false,
+        max_prefixes_ipv6_unlimited: false,
         families: acc.families,
         ipv4_limit: acc.ipv4_limit,
         ipv6_limit: acc.ipv6_limit,
@@ -640,6 +657,55 @@ fn warn_untranslated_port_opts(
         "{scope}: line {line}: `{keyword}` option(s) `{dropped}` are outside the structural \
          subset; dropped — carry over by hand if needed"
     ));
+}
+
+fn redacted_define_stanza(text: &str) -> String {
+    let Some(name) = define_symbol(text) else {
+        return "define <value omitted>".to_string();
+    };
+    format!("define {name} <value omitted>")
+}
+
+/// Parse the symbol of a BIRD `define` statement without touching anything
+/// after the assignment operator. Quoted symbols may contain spaces or `=`;
+/// an unterminated quote or a statement without a clean symbol yields `None`
+/// so the caller reports no symbol rather than a possible value.
+fn define_symbol(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("define")?.trim_start();
+    let (symbol, after_symbol) =
+        if let Some(quote) = rest.chars().next().filter(|c| *c == '\'' || *c == '"') {
+            let mut escaped = false;
+            let mut closing = None;
+            for (offset, ch) in rest.char_indices().skip(1) {
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == quote {
+                    closing = Some(offset);
+                    break;
+                }
+            }
+            let closing = closing?;
+            let symbol = &rest[quote.len_utf8()..closing];
+            if symbol.trim().is_empty() {
+                return None;
+            }
+            (symbol, &rest[closing + quote.len_utf8()..])
+        } else {
+            let end = rest
+                .find(|ch: char| ch.is_whitespace() || ch == '=')
+                .unwrap_or(rest.len());
+            let symbol = &rest[..end];
+            if symbol.is_empty() {
+                return None;
+            }
+            (symbol, &rest[end..])
+        };
+    if !after_symbol.trim_start().starts_with('=') {
+        return None;
+    }
+    Some(symbol.to_owned())
 }
 
 fn unquote(s: &str) -> String {
