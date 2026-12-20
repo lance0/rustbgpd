@@ -1770,17 +1770,25 @@ async fn unrelated_prepared_table_survives_occupied_lower_gid_cohort_and_is_adop
             (peer, outbound_rx)
         };
 
-    let (ebgp_0, w_e0) = register(Ipv4Addr::new(10, 43, 0, 1), 1, true, false, &old);
-    let (ebgp_1, w_e1) = register(Ipv4Addr::new(10, 43, 0, 2), 2, true, false, &old);
-    let (_ebgp_stayer, mut w_stayer) = register(Ipv4Addr::new(10, 43, 0, 4), 6, true, false, &old);
-    let (ebgp_incumbent, w_inc) = register(Ipv4Addr::new(10, 43, 0, 3), 3, true, false, &new);
-    let (ibgp_0, w_i0) = register(Ipv4Addr::new(10, 43, 1, 1), 4, false, true, &old);
-    let (ibgp_1, w_i1) = register(Ipv4Addr::new(10, 43, 1, 2), 5, false, true, &old);
+    let (ebgp_0, ebgp_writer_0) = register(Ipv4Addr::new(10, 43, 0, 1), 1, true, false, &old);
+    let (ebgp_1, ebgp_writer_1) = register(Ipv4Addr::new(10, 43, 0, 2), 2, true, false, &old);
+    let (_ebgp_stayer, mut stayer_writer) =
+        register(Ipv4Addr::new(10, 43, 0, 4), 6, true, false, &old);
+    let (ebgp_incumbent, incumbent_writer) =
+        register(Ipv4Addr::new(10, 43, 0, 3), 3, true, false, &new);
+    let (ibgp_0, ibgp_writer_0) = register(Ipv4Addr::new(10, 43, 1, 1), 4, false, true, &old);
+    let (ibgp_1, ibgp_writer_1) = register(Ipv4Addr::new(10, 43, 1, 2), 5, false, true, &old);
     let ebgp_peers = [ebgp_0, ebgp_1];
     let ibgp_peers = [ibgp_0, ibgp_1];
-    let mut writers = vec![w_e0, w_e1, w_inc, w_i0, w_i1];
+    let mut writers = vec![
+        ebgp_writer_0,
+        ebgp_writer_1,
+        incumbent_writer,
+        ibgp_writer_0,
+        ibgp_writer_1,
+    ];
     let mut views = populate_rows(&mut manager, &mut writers, ROWS);
-    while w_stayer.try_recv().is_ok() {}
+    while stayer_writer.try_recv().is_ok() {}
     settle_fixture_startup(&mut manager);
 
     let ebgp_source = manager.grouped_member_of(ebgp_0).unwrap();

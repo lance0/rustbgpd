@@ -807,3 +807,60 @@ fn random_aspa_and_joined_touches_match_an_independent_full_scan() {
         }
     }
 }
+
+/// An RPKI cache update dispatched on the owed-intake path publishes page one
+/// synchronously and must hand off before `advance_validation_walk` publishes
+/// page two in the same actor poll.
+#[tokio::test]
+async fn owed_resume_hands_off_before_second_validation_page() {
+    use std::task::{Context, Waker};
+
+    let (tx, rx) = mpsc::channel(4);
+    let mut m = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    m.flush_poll_budget = Duration::MAX;
+    let total = u32::try_from(3 * PAGE).unwrap();
+    insert_routes(&mut m, A, (0..total).map(host).collect());
+    m.after_owed_cut().await;
+
+    VALIDATION_WORK.set((0, 0));
+    tx.try_send(RibUpdate::RpkiCacheUpdate {
+        table: delta_table(&[delta_vrp(Ipv4Addr::UNSPECIFIED, 0, 32, 65001)]),
+        delta: None,
+        admission: None,
+    })
+    .unwrap();
+
+    let mut actor = Box::pin(m.run_actor());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(tx.capacity(), 4, "VRP update dispatched");
+    assert_eq!(
+        VALIDATION_WORK.get().0,
+        PAGE as u64,
+        "page two of validation must not run in the VRP dispatch poll"
+    );
+
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        VALIDATION_WORK.get().0,
+        (2 * PAGE) as u64,
+        "page two must run on the following poll"
+    );
+
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        VALIDATION_WORK.get().0,
+        (3 * PAGE) as u64,
+        "page three must finish validation"
+    );
+
+    drop(tx);
+    let m = actor.await;
+    assert_eq!(m.loc_rib.len(), 3 * PAGE);
+    for i in 0..total {
+        assert_eq!(
+            m.loc_rib.get(&host(i).prefix).unwrap().validation_state,
+            RpkiValidation::Valid
+        );
+    }
+}

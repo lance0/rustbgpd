@@ -414,6 +414,18 @@ impl RibManager {
         changed + aspa_changed != 0
     }
 
+    pub(super) fn validation_walk_runnable(&self) -> bool {
+        if self.accepted_reload_build() || !self.pending_route_batches.is_empty() {
+            return false;
+        }
+        self.validation_walk.is_some()
+            || (!self.release_owns_selection()
+                && self
+                    .waiting_validation
+                    .front()
+                    .is_some_and(|cache| !self.validation_open(cache)))
+    }
+
     pub(super) fn advance_validation_walk(&mut self) -> bool {
         if (self.validation_walk.is_none() && self.waiting_validation.is_empty())
             || self.accepted_reload_build()

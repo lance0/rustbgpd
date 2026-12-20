@@ -405,6 +405,10 @@ fn refused_cold_restore_reports_each_prior_member_in_reverse_order() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises keyed prepare, late route append, clean handback, late refusal, and paged retirement end to end"
+)]
 async fn handed_back_late_refusal_retires_rejected_rows_in_pages() {
     use crate::update::{CohortPreparation, DestinationPreparation, ExportPolicyCohortOutcome};
     use std::num::NonZeroU64;
