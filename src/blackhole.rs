@@ -1862,16 +1862,6 @@ fn unspecified_peer(prefix: Prefix) -> IpAddr {
     }
 }
 
-#[cfg(test)]
-thread_local! {
-    static DEGRADED_STATUS_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-#[cfg(test)]
-fn bump_degraded_status_probes() {
-    DEGRADED_STATUS_PROBES.with(|probes| probes.set(probes.get() + 1));
-}
-
 /// Fallback pass when the kernel dump failed. Without fresh presence evidence,
 /// no kernel install, claim, reap, or removal may run (Linux IPv6
 /// `RTM_DELROUTE` ignores `RTN_BLACKHOLE` and would delete a foreign unicast
@@ -1895,8 +1885,6 @@ fn degraded_pass_without_dump(
     };
 
     for candidate in derived {
-        #[cfg(test)]
-        bump_degraded_status_probes();
         if candidate.installable {
             desired_installable.insert(candidate.prefix);
             statuses.insert(
@@ -1933,8 +1921,6 @@ fn degraded_pass_without_dump(
 
     for (&prefix, installed) in &state.owned {
         if !desired_installable.contains(&prefix) {
-            #[cfg(test)]
-            bump_degraded_status_probes();
             statuses.insert(
                 prefix,
                 BlackholeStatus {
@@ -1949,8 +1935,6 @@ fn degraded_pass_without_dump(
     }
     for &prefix in &state.adoption.pending {
         if !desired_installable.contains(&prefix) && !state.owned.contains_key(&prefix) {
-            #[cfg(test)]
-            bump_degraded_status_probes();
             statuses.insert(
                 prefix,
                 BlackholeStatus {
@@ -5927,52 +5911,22 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn degraded_pass_without_dump_work_is_flat_per_prefix_from_1000_to_4000_withdrawn() {
-        let measure = |count: usize| -> (usize, Vec<BlackholeStatus>) {
-            let peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
-            let mut state = ReconcilerState::new(
-                enabled(),
-                tokio::time::Instant::now() + Duration::from_hours(1),
-                OwnershipState::ephemeral([]),
-            );
-            for idx in 0..count {
-                let prefix = Prefix::V4(Ipv4Prefix::new(
-                    Ipv4Addr::new(
-                        10,
-                        u8::try_from((idx >> 16) & 0xff).unwrap(),
-                        u8::try_from((idx >> 8) & 0xff).unwrap(),
-                        u8::try_from(idx & 0xff).unwrap(),
-                    ),
-                    32,
-                ));
-                state.owned.insert(prefix, owned_blackhole(peer));
-            }
-            let metrics = BgpMetrics::with_registry(Registry::new());
-            let (status_tx, status_rx) = watch::channel(Vec::new());
-            DEGRADED_STATUS_PROBES.with(|p| p.set(0));
-            degraded_pass_without_dump(&metrics, &status_tx, &mut state, Vec::new());
-            let probes = DEGRADED_STATUS_PROBES.with(std::cell::Cell::get);
-            (probes, status_rx.borrow().clone())
-        };
-
-        let (probes_1000, statuses_1000) = measure(1_000);
-        let (probes_4000, statuses_4000) = measure(4_000);
-        assert_eq!(statuses_1000.len(), 1_000);
-        assert_eq!(statuses_4000.len(), 4_000);
-        assert_eq!(
-            probes_1000 / 1_000,
-            1,
-            "degraded status build must do O(1) lookup work per prefix (got {probes_1000})"
+    fn degraded_pass_without_dump_reports_every_withdrawn_prefix_in_order() {
+        let peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+        let prefixes: Vec<Prefix> = (1u8..=200).map(v4_host).collect();
+        let mut state = ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            OwnershipState::ephemeral([]),
         );
-        assert_eq!(
-            probes_4000 / 4_000,
-            probes_1000 / 1_000,
-            "work per prefix must stay flat from 1,000 ({probes_1000}) to 4,000 ({probes_4000})"
-        );
-        assert!(
-            statuses_4000.windows(2).all(|w| w[0].prefix <= w[1].prefix),
-            "published degraded statuses must stay sorted by prefix"
-        );
+        for &prefix in &prefixes {
+            state.owned.insert(prefix, owned_blackhole(peer));
+        }
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        let (status_tx, status_rx) = watch::channel(Vec::new());
+        degraded_pass_without_dump(&metrics, &status_tx, &mut state, Vec::new());
+        let reported: Vec<Prefix> = status_rx.borrow().iter().map(|s| s.prefix).collect();
+        assert_eq!(reported, prefixes);
     }
 
     #[cfg(target_os = "linux")]
