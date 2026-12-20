@@ -2466,10 +2466,10 @@ pub(super) struct LiveSessionRecord {
     registration_wait_since: Option<tokio::time::Instant>,
     /// This waiting session must rebuild from authoritative inputs after
     /// invalidation: its policy changed mid-build, or input kept overflowing
-    /// its per-client-best repair log.
+    /// its repair log.
     registration_policy_fallback: bool,
-    /// Repair-log overflows that retired this session's per-client-best build.
-    registration_pcb_overflows: u8,
+    /// Repair-log overflows that retired this session's cold group build.
+    registration_overflows: u8,
     source_context: Option<Arc<crate::update::PeerSourceContext>>,
     /// Interned scope of `source_context`'s interface, resolved at
     /// registration; `DEFAULT` for a numbered neighbor.
@@ -2565,7 +2565,7 @@ impl LiveSessionRecord {
             next_hop_warned: 0,
             registration_wait_since: None,
             registration_policy_fallback: false,
-            registration_pcb_overflows: 0,
+            registration_overflows: 0,
             source_context: None,
             peer_scope: crate::route::AspaContextId::DEFAULT,
             peer_group: None,

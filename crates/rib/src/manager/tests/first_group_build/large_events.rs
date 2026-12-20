@@ -491,6 +491,88 @@ async fn enhanced_refresh_sweeps_over_4096_unreplayed_routes_during_first_build(
     finish_bulk_build(&mut m, build, &expected, &DUAL, 1).await;
 }
 
+// Keep the FIFO nonempty across sweeps. Each refill gets its normal chunk
+// turns, but an empty refresh window removes all 5,000 keys at once.
+#[tokio::test]
+async fn repeated_empty_refreshes_cannot_starve_a_cold_founder() {
+    const CYCLES: usize = 8;
+    let (mut m, primary, base) = fixture(BASE_PER_FAMILY);
+    let peer = peer_v4(OTHER);
+    let founder = receiver(1);
+    let mut rx = join(&mut m, founder, 1, &DUAL);
+    assert!(m.first_group_build.is_some());
+    for _ in 0..CYCLES {
+        for update in [
+            test_routes_received(peer, flap_routes()),
+            RibUpdate::BeginRouteRefresh {
+                peer,
+                session_id: 0,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+            RibUpdate::EndRouteRefresh {
+                peer,
+                session_id: 0,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            },
+        ] {
+            primary.try_send(update).unwrap();
+        }
+    }
+
+    // Same primary/build alternation as the registration branch in run().
+    let mut search = 0;
+    let mut turns = 0;
+    let mut primary_turns = 0;
+    while m.grouped_member_of(founder).is_none() {
+        assert!(turns < 256, "registration did not finish");
+        if m.drain_ready_updates().await {
+            primary_turns += 1;
+        }
+        if !m.pending_route_batches.is_empty()
+            || (m.can_receive_release_primary() && m.primary_backlog() > 0)
+        {
+            m.advance_busy_first_group(&mut search);
+        } else {
+            m.advance_pending_initial_registration();
+        }
+        turns += 1;
+    }
+    let remaining = m.primary_backlog();
+    let overflows = paced_fallbacks(&m, "job", "first_group_build");
+    eprintln!(
+        "{CYCLES} refreshes: {overflows} overflows, {turns} registration turns, \
+         {primary_turns} primary turns, {remaining} queued at registration"
+    );
+
+    // Publication can fall on either side of the sweep, never mid-refill.
+    let mut wire = base.clone();
+    if m.loc_rib.len() != base.len() {
+        wire.extend((0..FLAP_ROUTES).map(|i| (flap_prefix(i), (peer, 100))));
+    }
+    assert_initial(&mut rx, &wire, &DUAL).await;
+    while m.drain_ready_updates().await {
+        while let Ok(update) = rx.try_recv() {
+            for &(prefix, path_id) in update.unicast_withdrawals() {
+                assert_eq!(path_id, 0);
+                wire.remove(&prefix);
+            }
+            for row in update.announce.iter() {
+                assert_eq!(row.path_id, 0);
+                wire.insert(row.prefix, (row.peer, row.local_pref()));
+            }
+        }
+    }
+    assert_eq!(wire, base);
+    assert!(remaining >= 3, "joined only once the refresh stream ended");
+    assert_eq!(overflows, 2.0);
+    assert_eq!(paced_fallbacks(&m, "cause", "scan_repair_limit"), overflows);
+    // Eight primary turns per cycle: admission, five chunks and two markers.
+    // Allow one cycle per attempt plus two for retirement and the batch boundary.
+    assert!(turns <= 4 * 8, "registration took {turns} turns");
+}
+
 #[tokio::test(start_paused = true)]
 async fn lease_expiry_withdraws_over_4096_routes_during_first_build() {
     let (mut m, _primary, expected) = fixture(BASE_PER_FAMILY);

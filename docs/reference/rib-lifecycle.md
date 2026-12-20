@@ -393,7 +393,10 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     overflow their repair log and restart the build. A single unpaced unit
     that changes more than 4,096 best routes at once still overflows the log:
     the partial table is retired, 1,024 slots a turn, and the build starts
-    again. An RPKI validation walk uses its own paced pages; in the tested
+    again. If the same waiting session overflows a second time, for example
+    when a peer repeatedly refreshes and removes a large table, registration
+    builds the table in one turn at the next available route-batch boundary.
+    An RPKI validation walk uses its own paced pages; in the tested
     5,000-route build shape it did not overflow the build.
   - For a policy build, the repair log keeps the first displaced winner of
     each queued key. The builder uses it to correct private term-hit counts

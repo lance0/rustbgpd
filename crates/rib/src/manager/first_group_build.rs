@@ -38,13 +38,10 @@ use crate::update::{DatasetSwap, RibUpdate};
 /// the waiting command sooner under input that does not stop.
 pub(super) const BEHIND_TURNS_BEFORE_SEAL: u16 = 64;
 
-/// Paced per-client-best attempts a founder may lose to repair-log overflow
-/// before it takes the synchronous build. One restart absorbs a single burst,
-/// such as a source's full table arriving as the build starts. A second
-/// overflow means ingest outruns the candidate repairs (about a dozen prefixes
-/// per poll against 1,024-route chunks); another restart would only repeat
-/// discovery, so the founder accepts the parent's one-turn build instead.
-pub(super) const PCB_OVERFLOW_RESTARTS: u8 = 1;
+/// One restart absorbs a single burst. Repeated refresh sweeps can outrun
+/// even a plain founder's repairs, just as sustained input can outrun
+/// per-client ranking. After that, use the synchronous registration path.
+pub(super) const FOUNDER_OVERFLOW_RESTARTS: u8 = 1;
 
 #[cfg(any(test, feature = "bench-internals"))]
 thread_local! {
@@ -1352,11 +1349,8 @@ impl RibManager {
             if writer_wait {
                 self.seal_first_group_commit_frontier();
             }
-            if current
-                && job.pcb.is_some()
-                && self.loc_rib.registration_scan_status() == RegistrationScanStatus::Overflow
-            {
-                self.count_pcb_build_overflow(&job);
+            if current && job.writer.is_none() && cause == PacedFallbackCause::ScanRepairLimit {
+                self.count_founder_overflow(&job);
             }
             job.stop_scan(&mut self.loc_rib);
             job.phase = FirstGroupPhase::Retiring;
@@ -1497,7 +1491,7 @@ impl RibManager {
 
     // Past the restart bound, sustained ingest completes the founder
     // through the one-turn `ensure_group_table`. LAN-3470 paces it instead.
-    fn count_pcb_build_overflow(&mut self, job: &FirstGroupBuild) {
+    fn count_founder_overflow(&mut self, job: &FirstGroupBuild) {
         let Some(record) = self
             .live_sessions
             .get_mut(&job.peer)
@@ -1506,12 +1500,10 @@ impl RibManager {
         else {
             return;
         };
-        record.registration_pcb_overflows = record.registration_pcb_overflows.saturating_add(1);
-        if record.registration_pcb_overflows > PCB_OVERFLOW_RESTARTS {
+        record.registration_overflows = record.registration_overflows.saturating_add(1);
+        if record.registration_overflows > FOUNDER_OVERFLOW_RESTARTS {
             record.registration_policy_fallback = true;
-            tracing::debug!(peer = %job.peer, "per-client-best build overflowed again; using the synchronous build");
-            #[cfg(test)]
-            super::slice_timing::record_work("pcb_build_overflow_fallback", 1);
+            tracing::debug!(peer = %job.peer, "first group build overflowed again; using the synchronous build");
         }
     }
 
