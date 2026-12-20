@@ -2890,20 +2890,14 @@ async fn all_deferred_cohort_releases_prepared_destination() {
     let (tx, rx) = mpsc::channel(64);
     let old = policy_chain(PolicyAction::Permit);
     let new = policy_chain(PolicyAction::Deny);
-    let mut manager = RibManager::new(
-        rx,
-        dummy_query_rx(),
-        Some(old.clone()),
-        None,
-        BgpMetrics::new(),
-    );
+    let mut manager = RibManager::new(rx, dummy_query_rx(), Some(old), None, BgpMetrics::new());
     manager.initial_dump_defer_min_routes = 0;
     let members = [
         peer_v4(Ipv4Addr::new(10, 0, 0, 1)),
         peer_v4(Ipv4Addr::new(10, 0, 0, 2)),
     ];
-    let source = peer_v4(Ipv4Addr::new(10, 0, 0, 9));
-    let prefix = Ipv4Prefix::new(Ipv4Addr::new(192, 168, 9, 0), 24);
+    let source_addr = Ipv4Addr::new(10, 0, 0, 9);
+    let source = peer_v4(source_addr);
     let mut first_sessions = Vec::new();
     for (session_id, &peer) in (1..).zip(&members) {
         let (outbound_tx, outbound_rx) = mpsc::channel(64);
@@ -2911,10 +2905,14 @@ async fn all_deferred_cohort_releases_prepared_destination() {
         first_sessions.push(outbound_rx);
     }
     register_test_peer(&mut manager, source, 0);
-    manager.handle_update(test_routes_received(
-        source,
-        vec![make_route(prefix, Ipv4Addr::new(10, 0, 0, 9))],
-    ));
+    // Denying more than one production slice leaves a rejected but owned table.
+    let routes = (0..=u32::try_from(POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE).unwrap())
+        .map(|i| {
+            let prefix = Ipv4Prefix::new(Ipv4Addr::from(0x0a00_0000 + i), 32);
+            make_route(prefix, source_addr)
+        })
+        .collect();
+    manager.handle_update(test_routes_received(source, routes));
     drain_route_chunks(&mut manager);
 
     let (reply, prepared) = tokio::sync::oneshot::channel();

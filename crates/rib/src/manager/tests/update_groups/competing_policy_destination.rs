@@ -953,7 +953,8 @@ fn assert_handed_off_table_is_compared(blocked: bool, settle: Settle) {
     let case = format!("blocked={blocked} settle={settle:?}");
     let (old, answer) = if blocked {
         (
-            deny_prefixes_chain(&[Prefix::V4(overlap_prefix(3))]),
+            // Releasing all 2,050 denials exceeds the clean delta limit.
+            deny_all_chain(),
             crate::update::DestinationPreparation::InventoryRejected,
         )
     } else {

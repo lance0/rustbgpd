@@ -3028,7 +3028,7 @@ mod shared_unicast_probe_cache_tests {
     }
 
     #[test]
-    fn clean_probe_advance_resets_maximum_and_store_counts_unconditionally() {
+    fn clean_probe_store_counts_maximum_visits_with_and_without_lengths() {
         let visits = || {
             super::super::slice_timing::group_work()
                 .get("prestaged_max_length_visits")
@@ -3080,9 +3080,14 @@ mod shared_unicast_probe_cache_tests {
             (visits() - before, checkpoints, first_max(&cache, 2)),
             (1, 1, 256)
         );
+    }
 
-        // CleanPolicyTransitionProbe::advance must reset cursor and encoded_maximum
-        // across Raw -> Variant -> Private -> done and for unruled Raw -> done.
+    #[test]
+    fn clean_probe_advance_resets_cursor_and_maximum_at_every_target() {
+        let snapshot: Arc<dyn crate::update::ExactExportSnapshot> = Arc::new(RefusingSnapshot {
+            profile: 1,
+            rechecks: Arc::new(AtomicUsize::new(0)),
+        });
         let (sender, _rx) = tokio::sync::mpsc::channel(1);
         let mut ruled = CleanPolicyTransitionProbe {
             peer: PeerId::from_ipv4(std::net::Ipv4Addr::new(10, 0, 0, 1)),
