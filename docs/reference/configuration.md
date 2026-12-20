@@ -3891,13 +3891,16 @@ registered without waiting. See
 Optional. Configures RPKI origin validation via a persistent RTR client (RFC 8210).
 rustbgpd connects to one or more RPKI cache validators and uses their VRP
 (Validated ROA Payload) data to classify routes as Valid, Invalid, or NotFound.
-The RTR session stays connected after `EndOfData`, uses `SerialNotify` for
-immediate refreshes when the cache sends them, falls back to periodic serial
-polling at `refresh_interval`, and expires cached VRPs if no fresh `EndOfData`
-arrives before the effective expiry timer. That timer is the cache's advertised
-End of Data expire (capped at the RFC 8210 two-day maximum), or
-`expire_interval` until the cache supplies one; `max_expire_interval` lets the
-operator cap it lower.
+The RTR session stays connected after End of Data. A Serial Notify triggers
+an immediate query only while the session is idle. rustbgpd ignores notices
+during version negotiation and does not queue them during a transfer. The
+next poll picks up any changes the transfer missed.
+
+rustbgpd starts with `refresh_interval`, `retry_interval` and
+`expire_interval`. Each nonzero timer in End of Data replaces the
+corresponding interval, subject to protocol limits. Without a fresh End of
+Data, cached records expire at the effective expiry interval, at most two
+days. Set `max_expire_interval` to shorten that limit.
 
 ### Prerequisites
 
@@ -3928,8 +3931,10 @@ address = "127.0.0.1:3323"
 ### Multiple cache servers (redundancy)
 
 For production, connect to 2+ caches. Addresses must be numeric IP endpoints;
-DNS hostnames are not supported, and IPv6 addresses must be bracketed. VRPs are
-merged (union) across all connected caches:
+DNS hostnames are not supported, and IPv6 addresses must be bracketed.
+rustbgpd uses the union of the caches' accepted VRPs. After an ordinary
+disconnect, that cache's data still counts until rustbgpd replaces or
+flushes it, or it expires.
 
 ```toml
 [rpki]
@@ -3945,8 +3950,8 @@ address = "[2001:db8::10]:3323"
 | Field | Type | Required | Default | Description |
 |-------|------|:--------:|:-------:|-------------|
 | `address` | string | yes | -- | Numeric cache server `IP:port`; bracket IPv6 addresses |
-| `refresh_interval` | u64 | no | 3600 | Seconds between Serial Queries |
-| `retry_interval` | u64 | no | 600 | Seconds before reconnect on failure |
+| `refresh_interval` | u64 | no | 3600 | Seconds between polls until the cache supplies a refresh interval |
+| `retry_interval` | u64 | no | 600 | Seconds before reconnecting after a failure until the cache supplies a retry interval |
 | `expire_interval` | u64 | no | 7200 | Seconds before discarding stale VRPs, until the cache's End of Data supplies its own expire |
 | `max_expire_interval` | u64 | no | unset | Ceiling on the effective expire, in seconds: the cache-advertised expire (and `expire_interval`) is clamped down to it, so this cache's VRPs are discarded once older than this no matter what the cache advertises. Must be <= 172800 and > both `refresh_interval` and `retry_interval`. Unset: only the two-day maximum applies |
 | `md5_password` | string | no | unset | TCP MD5 key (RFC 2385, 1..=80 bytes) installed on the RTR socket before connect. Mutually exclusive with `tcp_ao` |
@@ -4083,9 +4088,13 @@ outcome would have admitted. A reject that holds for every validation outcome
 policy for the retained routes covered by the changed VRPs; a changed ASPA
 snapshot does the same for routes whose `AS_PATH` contains a changed customer
 ASN. Newly admitted routes enter the RIB and newly rejected ones are withdrawn
-through the ordinary inbound path, and no ROUTE-REFRESH is sent. The first
-table after startup, an RTR cache reset, and a full snapshot re-evaluate every
-retained route. Re-evaluation runs in bounded chunks on the session task.
+through the ordinary inbound path, and no ROUTE-REFRESH is sent.
+
+After a Cache Reset, rustbgpd requests a full table. If the merged data
+stays the same, rustbgpd skips re-evaluation. With a previous table for
+that cache, it checks only the affected routes described above. It checks
+all retained routes if there is no previous table or the list of changes
+is larger than the new table. In either case it works in batches.
 
 Each session keeps at most 65,536 retained rejects. A session that exceeds the
 bound discards its retained input, logs a warning, and falls back to inbound
