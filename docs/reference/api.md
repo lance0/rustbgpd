@@ -3335,7 +3335,7 @@ grpcurl -plaintext -import-path . -proto proto/rustbgpd.proto \
 `ListBgpLsRibRoutes` is the ADR-0077 controller-facing BGP-LS surface; see
 [bounded pages](#bounded-vpn-labeled-rtc-bgp-ls-and-evpn-best-pages) for its
 views, paging and errors. `rbgp rib bgpls` walks every page and prints one
-JSON array. It preserves BGP-LS routes as opaque RFC 9552 objects: raw Route Distinguisher
+JSON array with `--json` (without it, a summary table). It preserves BGP-LS routes as opaque RFC 9552 objects: raw Route Distinguisher
 bytes for BGP-LS VPN, raw NLRI descriptor/payload bytes, and raw BGP-LS
 Attribute (type 29) bytes when present. Negotiated BGP-LS routes can also be
 reflected to eligible peers through the normal route-reflector pipeline and feed

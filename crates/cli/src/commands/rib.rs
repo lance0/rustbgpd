@@ -4722,10 +4722,12 @@ mod tests {
             expected
         );
         route.family.clear();
+        route.route_distinguisher.clear();
         route.path_id = 0;
         route.stale = false;
         route.llgr_stale = false;
         expected["family"] = "linkstate".into();
+        expected["route_distinguisher"] = "".into();
         for key in ["path_id", "stale", "llgr_stale"] {
             expected.as_object_mut().unwrap().remove(key);
         }
