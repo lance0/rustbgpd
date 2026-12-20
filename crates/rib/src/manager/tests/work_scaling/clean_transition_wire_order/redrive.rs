@@ -343,7 +343,9 @@ async fn scenario(size: usize, event: Event) -> Count {
             };
             assert_eq!(
                 apply(&tx, start..size, CohortPreparation::Resume(id)).await,
-                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None
+                }
             );
             drop(permits);
         } else if event == Event::Lost {
@@ -658,7 +660,9 @@ async fn initial_and_restore_require_two_members() {
         prepare(&tx, member(0), id).await;
         assert_eq!(
             apply(&tx, 0..1, preparation).await,
-            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None,
+            },
             "{preparation:?}"
         );
         drop(tx);
@@ -1094,7 +1098,9 @@ async fn churn_at_cut(churn: Churn) {
             assert_eq!(prepared, Ok(DestinationPreparation::Staged));
             assert_eq!(
                 apply(&tx, 1..LARGE, CohortPreparation::Resume(id)).await,
-                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None
+                }
             );
             authoritative_suffix(&tx, id).await;
         }
@@ -1363,7 +1369,9 @@ async fn markers_owed_through_a_clean_refusal_and_reload_build_follow_the_routes
             assert_eq!(prepared.await.unwrap(), Ok(DestinationPreparation::Staged));
             assert_eq!(
                 apply(&tx, 0..SMALL, CohortPreparation::Initial(id)).await,
-                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None,
+                }
             );
         }
         // The peer manager's fallback: discard the staged destination, then

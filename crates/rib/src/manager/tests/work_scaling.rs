@@ -352,9 +352,10 @@ fn policy_reload(size: usize) -> Work {
             reply,
         });
         finish_clean_transition(&mut manager);
-        if response.try_recv().unwrap().unwrap()
-            == crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
-        {
+        if matches!(
+            response.try_recv().unwrap().unwrap(),
+            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { .. }
+        ) {
             manager
                 .apply_export_policy_replacements_synchronously(replacements)
                 .unwrap();

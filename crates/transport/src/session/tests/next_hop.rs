@@ -4942,7 +4942,9 @@ async fn action_only_replacement_frames(
                 .unwrap();
             assert_eq!(
                 response.await.unwrap().unwrap(),
-                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None
+                },
                 "action-only inventory must hand off before any cohort member commits"
             );
             assert!(

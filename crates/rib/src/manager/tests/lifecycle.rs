@@ -2576,7 +2576,9 @@ pub(super) fn finish_clean_transition(manager: &mut RibManager) {
                     .expect("fallback cleanup succeeds");
                 if let Some(reply) = failed.take_reply() {
                     let _ = reply.send(Ok(
-                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                            prepared_batch: None,
+                        },
                     ));
                 }
             }
@@ -2686,7 +2688,10 @@ async fn cohort_skips_unregistered_member(member: UnregisteredMember) {
         .await
         .expect("the cohort replies")
         .unwrap_or_else(|error| panic!("{member:?}: cohort rejected: {error}"));
-    if outcome == crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+    if matches!(
+        outcome,
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { .. }
+    ) {
         manager
             .apply_export_policy_replacements_synchronously(
                 [first, second, third]

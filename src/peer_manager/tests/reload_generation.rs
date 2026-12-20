@@ -6571,7 +6571,7 @@ async fn failed_policy_snapshot_restores_the_conditional_install() {
                 }
                 RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
                     let _ = reply.send(Ok(
-                        rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                        rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { prepared_batch: None },
                     ));
                 }
                 RibUpdate::RestorePeerExportPoliciesAuthoritatively {

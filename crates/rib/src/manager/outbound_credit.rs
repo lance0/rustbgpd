@@ -234,6 +234,12 @@ impl RibManager {
     /// the shutdown drains reach the sessions before their Cease.
     pub(super) fn begin_outbound_close(&mut self) {
         self.outbound_closing = true;
+        if self.completed_memberless_optional().is_some()
+            && self.first_group_build.is_none()
+            && !self.optional_destination_retirement_active()
+        {
+            self.discard_prepared_export_destination();
+        }
         self.owing_close_flush();
     }
 

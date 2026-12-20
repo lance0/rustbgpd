@@ -337,6 +337,21 @@ impl RibManager {
         let threshold = self.first_group_build_min_routes;
         #[cfg(not(test))]
         let threshold = super::INITIAL_DUMP_DEFER_MIN_ROUTES;
+        // Waiting for a stale prepared table to retire is still pre-acceptance:
+        // replay rechecks a closed forward reply and skips the batch before
+        // installing a reload build or any candidate policy.
+        if self.loc_rib.len() >= threshold
+            && self.pending_clean_policy_transition.is_none()
+            && !self.unicast_release_partial()
+            && self.first_group_slot_available_ignoring_prepared()
+            && let Some(prepared) = self.completed_memberless_optional()
+            && self.reload_build_pair(replacements, false).is_some()
+        {
+            self.prepared_clean_batch = None;
+            self.retire_memberless_destination(prepared, None);
+            self.first_group_deferred_intents.push_front(command);
+            return;
+        }
         if self.loc_rib.len() >= threshold
             && self.pending_clean_policy_transition.is_none()
             && !self.unicast_release_partial()
@@ -642,11 +657,15 @@ impl RibManager {
             .is_some_and(|prestage| prestage.owned_destination().is_some())
     }
 
-    pub(super) fn first_group_slot_available(&self) -> bool {
+    pub(super) fn first_group_slot_available_ignoring_prepared(&self) -> bool {
         self.first_group_build.is_none()
             && self.paced_policy_destination.is_none()
             && !self.destination_prestage_holds_build_slot()
             && !self.optional_destination_retirement_active()
+    }
+
+    pub(super) fn first_group_slot_available(&self) -> bool {
+        self.first_group_slot_available_ignoring_prepared()
             && self.completed_memberless_optional().is_none()
     }
 
