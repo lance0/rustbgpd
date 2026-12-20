@@ -972,6 +972,14 @@ struct ActorState {
     /// schedule without one remote's backoff gating another's.
     flood_retry: RetrySchedule<(EvpnInstanceId, IpAddr)>,
     flood_permanent_failures: BTreeMap<(EvpnInstanceId, IpAddr), DataplaneOp>,
+    /// VNIs with a flood or remote-MAC failure that reported
+    /// [`DataplaneError::LinkNotFound`] because their VXLAN target was
+    /// absent. The first later probe that resolves the target clears
+    /// the VNI's remembered failures so the same operation is attempted
+    /// again. The VNI stays here while its instance is absent (there is
+    /// no probe to resolve the target) until no remembered flood or MAC
+    /// failure for it remains.
+    waiting_for_vxlan_target: BTreeSet<EvpnInstanceId>,
     /// VNIs already warned as foreign-blocked flood lists.
     warned_foreign_flood: BTreeSet<EvpnInstanceId>,
     /// ADR-0079: `extern_learn` zero-MAC flood destinations adopted from
@@ -1381,6 +1389,7 @@ impl ActorState {
             inventory_retry: RetrySchedule::new(),
             flood_retry: RetrySchedule::new(),
             flood_permanent_failures: BTreeMap::new(),
+            waiting_for_vxlan_target: BTreeSet::new(),
             current_apply_failures: BTreeMap::new(),
             current_failure_sequence: 0,
             warned_foreign_flood: BTreeSet::new(),
@@ -1941,6 +1950,13 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         let probes = match self.dataplane.probe(&intent.instances).await {
             Ok(probes) => {
                 self.inventory_ready(InventoryRead::Topology);
+                let state = &mut self.state;
+                forget_resolved_vxlan_target_failures(
+                    &mut state.waiting_for_vxlan_target,
+                    &mut state.flood_permanent_failures,
+                    &mut state.permanent_failures,
+                    &probes,
+                );
                 let probes = Arc::new(probes);
                 self.state.last_probes = Arc::clone(&probes);
                 self.state.last_probed_instances = Arc::clone(&intent.instances);
@@ -2866,6 +2882,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             &snapshot,
             intent.remote_macs.as_ref(),
             intent.instances.as_ref(),
+            &probes,
             !failed.is_empty(),
             &unconfirmed,
         )
@@ -4372,6 +4389,11 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                             );
                         }
                         FailureClass::Permanent => {
+                            if matches!(&err, DataplaneError::LinkNotFound { .. })
+                                && op_waits_for_vxlan_target(op)
+                            {
+                                self.state.waiting_for_vxlan_target.insert(fdb_op_vni(op));
+                            }
                             // Record the *exact op shape* under its
                             // op-shape-aware key. Subsequent passes
                             // suppress only when the shape matches; a
@@ -6966,12 +6988,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// passed and this pass converged, the adopted rows that no route claimed.
     /// The first unanswered call ends the pass for all of them, and its VNI
     /// goes last in the next one, so that a silent device can't block the rest.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "leftover cleanup keeps the pass snapshot, intent, and probe evidence explicit"
+    )]
     async fn remove_leftover_fdb(
         &mut self,
         stale_rows: Vec<(FdbVlanKey, u32)>,
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
+        probes: &InstanceProbes,
         pass_had_failures: bool,
         unconfirmed: &BTreeSet<FdbVlanKey>,
     ) {
@@ -7003,7 +7030,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let stopped = self.remove_stale_rows(vni, &stale_rows).await
                 || reap
                     && (self
-                        .reap_adopted_flood(vni, snapshot, desired, instances, unconfirmed)
+                        .reap_adopted_flood(vni, snapshot, desired, instances, probes, unconfirmed)
                         .await
                         || self
                             .reap_adopted_fdb(vni, snapshot, desired, instances, unconfirmed)
@@ -7164,6 +7191,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
+        probes: &InstanceProbes,
         unconfirmed: &BTreeSet<FdbVlanKey>,
     ) -> bool {
         let candidates: Vec<_> = self
@@ -7190,6 +7218,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 self.state.adopted_flood.remove(&(vni, dst));
                 continue;
             }
+            if !probes.target_resolved(vni) {
+                continue;
+            }
             let op = DataplaneOp::RemoveFloodFdb { vni, dst };
             match self.dataplane.apply(&op).await {
                 Ok(()) => {
@@ -7209,7 +7240,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     return true;
                 }
                 Err(DataplaneError::LinkNotFound { .. }) => {
-                    self.state.adopted_flood.remove(&(vni, dst));
+                    // The target vanished after the probe. Keep the adopted
+                    // receipt so a later pass retries once the probe resolves
+                    // the target again.
                 }
                 Err(e) => {
                     tracing::warn!(
@@ -12802,6 +12835,69 @@ fn release_fdb_nhg_group_refs(
     }
 }
 
+/// Operations that resolve the VXLAN target for a VNI and remember a
+/// permanent failure in the flood or remote-MAC maps.
+fn op_waits_for_vxlan_target(op: &DataplaneOp) -> bool {
+    matches!(
+        op,
+        DataplaneOp::AddFloodFdb { .. }
+            | DataplaneOp::RemoveFloodFdb { .. }
+            | DataplaneOp::AddRemoteFdb { .. }
+            | DataplaneOp::UpdateRemoteFdb { .. }
+            | DataplaneOp::RemoveRemoteFdb { .. }
+            | DataplaneOp::InstallFdbNhg { .. }
+            | DataplaneOp::RemoveFdbNhg { .. }
+    )
+}
+
+/// Clear remembered flood/MAC failures for VNIs waiting on a VXLAN
+/// target once the current probe resolves that target, whether or not
+/// the instance is ready. A VNI without a probe counts as not resolved,
+/// so removing its instance keeps its failures suppressed until the
+/// instance returns. A waiting VNI leaves the set only when the target
+/// resolves or no remembered flood or MAC failure for it remains. This
+/// clears every remembered flood/MAC failure for the VNI; tracking the
+/// failure cause per key would need a second per-key map. A refusal for
+/// another reason never enters the waiting set on its own, so it stays
+/// suppressed across target changes.
+fn forget_resolved_vxlan_target_failures(
+    waiting: &mut BTreeSet<EvpnInstanceId>,
+    flood_failures: &mut BTreeMap<(EvpnInstanceId, IpAddr), DataplaneOp>,
+    mac_failures: &mut BTreeMap<(EvpnInstanceId, MacAddress), DataplaneOp>,
+    probes: &InstanceProbes,
+) -> usize {
+    let with_failures: BTreeSet<EvpnInstanceId> = flood_failures
+        .keys()
+        .map(|(vni, _)| *vni)
+        .chain(mac_failures.keys().map(|(vni, _)| *vni))
+        .collect();
+    let mut cleared = Vec::new();
+    waiting.retain(|&vni| {
+        if !with_failures.contains(&vni) {
+            return false;
+        }
+        if probes.get(vni).is_some_and(|_| probes.target_resolved(vni)) {
+            cleared.push(vni);
+            return false;
+        }
+        true
+    });
+    if cleared.is_empty() {
+        return 0;
+    }
+    let cleared: BTreeSet<EvpnInstanceId> = cleared.into_iter().collect();
+    let before = flood_failures.len() + mac_failures.len();
+    flood_failures.retain(|(vni, _), _| !cleared.contains(vni));
+    mac_failures.retain(|(vni, _), _| !cleared.contains(vni));
+    let removed = before.saturating_sub(flood_failures.len() + mac_failures.len());
+    tracing::debug!(
+        removed,
+        vnis = cleared.len(),
+        "forgot permanent failures after the VXLAN target resolved"
+    );
+    removed
+}
+
 /// Op-shape-aware permanent-failure check. Returns `true` if the
 /// op should be skipped (recorded shape unchanged), `false` if it
 /// should run (no record, or the shape changed since the failure
@@ -17184,6 +17280,7 @@ mod accepted_probe_tests {
     };
 
     use super::*;
+    use crate::KernelFdbFlags;
 
     fn vni(n: u32) -> EvpnInstanceId {
         EvpnInstanceId::new(n).unwrap()
@@ -19167,5 +19264,400 @@ mod accepted_probe_tests {
                 "CreateManagedSvdVxlan (applied={applied}) did not converge"
             );
         }
+    }
+
+    fn flood_test_actor(
+        dp: crate::in_memory::InMemoryDataplane,
+    ) -> (
+        ReconcileActor<crate::in_memory::InMemoryDataplane>,
+        tokio::sync::mpsc::Receiver<DataplaneReport>,
+        tokio::sync::watch::Sender<std::sync::Arc<DataplaneIntent>>,
+    ) {
+        let (intent_tx, intent_rx) =
+            tokio::sync::watch::channel(std::sync::Arc::new(DataplaneIntent::empty()));
+        let (report_tx, report_rx) = tokio::sync::mpsc::channel(64);
+        let mut config = ReconcileActorConfig::for_tests();
+        config.apply_bum_enforcement = true;
+        let actor = ReconcileActor::new(
+            config,
+            dp,
+            intent_rx,
+            report_tx,
+            tokio_util::sync::CancellationToken::new(),
+        );
+        (actor, report_rx, intent_tx)
+    }
+
+    fn flood_intent_with_instance(
+        intent_tx: &tokio::sync::watch::Sender<std::sync::Arc<DataplaneIntent>>,
+        present: bool,
+        generation: u64,
+    ) {
+        let mut intent = DataplaneIntent::empty();
+        intent.generation = generation;
+        if present {
+            intent.instances = Arc::new(table([instance(100, "br100")]));
+        }
+        intent_tx.send_replace(Arc::new(intent));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_vxlan_target_is_attempted_and_warned_once() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(
+            vni,
+            InstanceProbe::NotReady {
+                reason: "bridge missing".into(),
+            },
+        );
+        handle.set_probe_target_resolved(vni, false);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        flood_intent_with_instance(&intent_tx, true, 1);
+        actor.state.owned.record_flood_applied(vni, dst);
+        handle.inject_failure_link_not_found(op);
+
+        let warns = std::sync::Arc::new(AtomicUsize::new(0));
+        let dispatch = tracing::Dispatch::new(WarnCounter {
+            warns: warns.clone(),
+        });
+        let mut failed_reports = 0;
+        for pass in 0..20 {
+            tracing::dispatcher::with_default(&dispatch, || {
+                futures::executor::block_on(actor.reconcile_once_for_test());
+            });
+            while let Ok(report) = report_rx.try_recv() {
+                if !report.failed.is_empty() {
+                    failed_reports += 1;
+                }
+            }
+            assert_eq!(
+                handle.apply_count(),
+                1,
+                "pass {pass}: missing target must be attempted once"
+            );
+        }
+        assert_eq!(warns.load(Ordering::Relaxed), 1, "one warning");
+        assert_eq!(failed_reports, 1, "one failed report");
+        assert_eq!(
+            actor.state.flood_retry.next_due_for((vni, dst)),
+            None,
+            "no retry work for a permanent missing-target failure"
+        );
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+        assert!(actor.state.waiting_for_vxlan_target.contains(&vni));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn other_permanent_failure_stays_suppressed_when_target_changes() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(vni, InstanceProbe::Ready);
+        handle.set_probe_target_resolved(vni, true);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        flood_intent_with_instance(&intent_tx, true, 1);
+        actor.state.owned.record_flood_applied(vni, dst);
+        handle.inject_failure_permission_denied(Some(op));
+
+        let warns = std::sync::Arc::new(AtomicUsize::new(0));
+        let dispatch = tracing::Dispatch::new(WarnCounter {
+            warns: warns.clone(),
+        });
+        for _ in 0..5 {
+            tracing::dispatcher::with_default(&dispatch, || {
+                futures::executor::block_on(actor.reconcile_once_for_test());
+            });
+            while report_rx.try_recv().is_ok() {}
+            assert_eq!(
+                handle.apply_count(),
+                1,
+                "same target keeps the unrelated refusal suppressed"
+            );
+        }
+        assert_eq!(warns.load(Ordering::Relaxed), 1);
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+        assert!(!actor.state.waiting_for_vxlan_target.contains(&vni));
+
+        handle.set_probe_target_resolved(vni, false);
+        tracing::dispatcher::with_default(&dispatch, || {
+            futures::executor::block_on(actor.reconcile_once_for_test());
+        });
+        handle.set_probe_target_resolved(vni, true);
+        tracing::dispatcher::with_default(&dispatch, || {
+            futures::executor::block_on(actor.reconcile_once_for_test());
+        });
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(
+            handle.apply_count(),
+            1,
+            "permission refusal stays remembered across target changes"
+        );
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+        assert_eq!(warns.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn failure_between_identical_probes_retries_when_target_is_resolved() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(vni, InstanceProbe::Ready);
+        handle.set_probe_target_resolved(vni, true);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        flood_intent_with_instance(&intent_tx, true, 1);
+        actor.state.owned.record_flood_applied(vni, dst);
+        handle.inject_failure_link_not_found(op);
+
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 1);
+        assert!(actor.state.waiting_for_vxlan_target.contains(&vni));
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+
+        // The next probe looks exactly like the first: ready, same target
+        // resolved. The failed write itself recorded the missing target.
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 2);
+        assert!(!actor.state.owned.owns_flood(vni, dst));
+        assert!(actor.state.waiting_for_vxlan_target.is_empty());
+        assert!(actor.state.flood_permanent_failures.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn target_back_while_not_ready_clears_waiting_failure() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(
+            vni,
+            InstanceProbe::NotReady {
+                reason: "bridge down".into(),
+            },
+        );
+        handle.set_probe_target_resolved(vni, false);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        flood_intent_with_instance(&intent_tx, true, 1);
+        actor.state.owned.record_flood_applied(vni, dst);
+        handle.inject_failure_link_not_found(op);
+
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 1);
+        assert!(actor.state.waiting_for_vxlan_target.contains(&vni));
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+
+        // Resolvable target while the instance is still NotReady.
+        handle.set_probe_target_resolved(vni, true);
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 2);
+        assert!(!actor.state.owned.owns_flood(vni, dst));
+        assert!(actor.state.waiting_for_vxlan_target.is_empty());
+        assert!(actor.state.flood_permanent_failures.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn removing_and_restoring_instance_keeps_failed_withdrawal_waiting() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let op = DataplaneOp::RemoveFloodFdb { vni, dst };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(vni, InstanceProbe::Ready);
+        handle.set_probe_target_resolved(vni, false);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        flood_intent_with_instance(&intent_tx, true, 1);
+        actor.state.owned.record_flood_applied(vni, dst);
+        handle.inject_failure_link_not_found(op);
+
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 1);
+        assert!(actor.state.waiting_for_vxlan_target.contains(&vni));
+        assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+
+        flood_intent_with_instance(&intent_tx, false, 2);
+        for pass in 0..3 {
+            actor.reconcile_once_for_test().await;
+            while report_rx.try_recv().is_ok() {}
+            assert_eq!(
+                handle.apply_count(),
+                1,
+                "pass {pass}: removed instance keeps the remembered failure suppressed"
+            );
+            assert_eq!(actor.state.flood_permanent_failures.len(), 1);
+        }
+
+        handle.set_probe_target_resolved(vni, true);
+        flood_intent_with_instance(&intent_tx, true, 3);
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(
+            handle.apply_count(),
+            2,
+            "restored instance with a resolved target retries the withdrawal"
+        );
+        assert!(!actor.state.owned.owns_flood(vni, dst));
+        assert!(actor.state.waiting_for_vxlan_target.is_empty());
+        assert!(actor.state.flood_permanent_failures.is_empty());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn missing_vxlan_target_waits_for_remote_mac_failure_too() {
+        let vni = EvpnInstanceId::new(100).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let op = DataplaneOp::RemoveRemoteFdb {
+            vni,
+            mac,
+            vlan: None,
+            dst: Some(dst),
+            nh_id: None,
+        };
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_probe(vni, InstanceProbe::Ready);
+        handle.set_probe_target_resolved(vni, false);
+        let (mut actor, mut report_rx, intent_tx) = flood_test_actor(dp);
+        let mut intent = DataplaneIntent::empty();
+        intent.instances = Arc::new(table([instance(100, "br100")]));
+        intent_tx.send_replace(Arc::new(intent));
+        handle.pre_load_fdb(
+            vni,
+            KernelFdbEntry {
+                mac,
+                vlan: None,
+                dst: Some(dst),
+                nh_id: None,
+                protocol: None,
+                flags: KernelFdbFlags {
+                    extern_learn: true,
+                    master: true,
+                    ..Default::default()
+                },
+            },
+        );
+        actor.state.owned.record_applied(
+            vni,
+            mac,
+            OwnedEntry {
+                vlan: None,
+                kind: OwnedEntryKind::SingleDst {
+                    dst,
+                    mobility_seq: None,
+                },
+            },
+        );
+        handle.inject_failure_link_not_found(op);
+
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 1);
+        assert!(actor.state.waiting_for_vxlan_target.contains(&vni));
+        assert!(actor.state.permanent_failures.contains_key(&(vni, mac)));
+
+        handle.set_probe_target_resolved(vni, true);
+        actor.reconcile_once_for_test().await;
+        while report_rx.try_recv().is_ok() {}
+        assert_eq!(handle.apply_count(), 2);
+        assert!(actor.state.waiting_for_vxlan_target.is_empty());
+        assert!(actor.state.permanent_failures.is_empty());
+    }
+
+    #[test]
+    fn resolved_target_clears_flood_and_mac_failures_for_that_vni_only() {
+        let v100 = EvpnInstanceId::new(100).unwrap();
+        let v200 = EvpnInstanceId::new(200).unwrap();
+        let dst: IpAddr = "10.0.0.2".parse().unwrap();
+        let mac = MacAddress::new([2, 0, 0, 0, 0, 1]);
+        let flood_op = DataplaneOp::AddFloodFdb { vni: v100, dst };
+        let mac_op = DataplaneOp::AddRemoteFdb {
+            vni: v100,
+            mac,
+            vlan: None,
+            dst,
+        };
+        let v300 = EvpnInstanceId::new(300).unwrap();
+        let mut flood = BTreeMap::from([
+            ((v100, dst), flood_op.clone()),
+            ((v200, dst), DataplaneOp::AddFloodFdb { vni: v200, dst }),
+            ((v300, dst), DataplaneOp::AddFloodFdb { vni: v300, dst }),
+        ]);
+        let mut macs = BTreeMap::from([
+            ((v100, mac), mac_op.clone()),
+            (
+                (v200, mac),
+                DataplaneOp::AddRemoteFdb {
+                    vni: v200,
+                    mac,
+                    vlan: None,
+                    dst,
+                },
+            ),
+            (
+                (v300, mac),
+                DataplaneOp::AddRemoteFdb {
+                    vni: v300,
+                    mac,
+                    vlan: None,
+                    dst,
+                },
+            ),
+        ]);
+        let v400 = EvpnInstanceId::new(400).unwrap();
+        let mut waiting = BTreeSet::from([v100, v200, v300, v400]);
+        let mut current = InstanceProbes::new();
+        current.insert(
+            v100,
+            InstanceProbe::NotReady {
+                reason: "target back, instance down".into(),
+            },
+        );
+        current.set_target_resolved(v100, true);
+        current.insert(
+            v200,
+            InstanceProbe::NotReady {
+                reason: "target still missing".into(),
+            },
+        );
+        current.set_target_resolved(v200, false);
+        // v300 is absent from the current probe: its instance was removed.
+
+        assert_eq!(
+            forget_resolved_vxlan_target_failures(&mut waiting, &mut flood, &mut macs, &current),
+            2
+        );
+        assert_eq!(
+            waiting,
+            BTreeSet::from([v200, v300]),
+            "v300 has no probe so it counts as unresolved; v400 has no failure left"
+        );
+        assert_eq!(
+            flood.keys().copied().collect::<Vec<_>>(),
+            vec![(v200, dst), (v300, dst)]
+        );
+        assert_eq!(
+            macs.keys().copied().collect::<Vec<_>>(),
+            vec![(v200, mac), (v300, mac)]
+        );
+        assert_eq!(
+            forget_resolved_vxlan_target_failures(&mut waiting, &mut flood, &mut macs, &current),
+            0
+        );
     }
 }

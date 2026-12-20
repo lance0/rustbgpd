@@ -114,6 +114,9 @@ struct State {
     route_lookups: Vec<EvpnIpPrefixValue>,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
+    /// Per-VNI override for whether the fake probe resolves a VXLAN
+    /// target. Absent means the fake's bridge/VXLAN target is present.
+    probe_target_resolved: BTreeMap<EvpnInstanceId, bool>,
     /// Failure injection — popped FIFO. Each entry is consumed once
     /// per matching `apply` call; once the queue empties, applies
     /// succeed normally. Tests use this to validate the actor's
@@ -379,6 +382,7 @@ impl InMemoryDataplane {
                 route_lookups: Vec::new(),
                 snapshot_gate: None,
                 probes: InstanceProbes::new(),
+                probe_target_resolved: BTreeMap::new(),
                 failures: VecDeque::new(),
                 apply_count: 0,
                 bum_port_flags: std::collections::BTreeMap::new(),
@@ -481,12 +485,19 @@ impl Default for InMemoryDataplane {
 impl Dataplane for InMemoryDataplane {
     fn probe(
         &mut self,
-        _instances: &EvpnInstanceTable,
+        instances: &EvpnInstanceTable,
     ) -> impl Future<Output = Result<InstanceProbes, crate::ProbeError>> + Send {
         let mut state = self.state.lock().expect("poisoned");
         let failed = state.probe_dump_failures > 0;
         state.probe_dump_failures = state.probe_dump_failures.saturating_sub(1);
-        let probes = state.probes.clone();
+        let mut probes = InstanceProbes::new();
+        let overrides = state.probe_target_resolved.clone();
+        for inst in instances.iter() {
+            if let Some(probe) = state.probes.get(inst.id) {
+                probes.insert(inst.id, probe.clone());
+            }
+            probes.set_target_resolved(inst.id, overrides.get(&inst.id).copied().unwrap_or(true));
+        }
         drop(state);
         async move {
             if failed {
@@ -2665,6 +2676,15 @@ impl InMemoryHandle {
             .insert(vni, probe);
     }
 
+    /// Set whether the instance probe resolves a bridge-attached VXLAN target.
+    pub fn set_probe_target_resolved(&self, vni: EvpnInstanceId, resolved: bool) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .probe_target_resolved
+            .insert(vni, resolved);
+    }
+
     /// Pause one snapshot after it captures the kernel view. The caller waits
     /// for entry, then releases it after publishing the concurrent change.
     #[must_use]
@@ -4078,13 +4098,39 @@ mod tests {
 
     #[tokio::test]
     async fn probe_returns_recorded_outcomes() {
+        use rustbgpd_evpn::{EvpnInstance, RouteDistinguisher, RouteTarget};
+
         let mut dp = InMemoryDataplane::new();
         let h = dp.handle();
         h.set_probe(vni(100), InstanceProbe::Ready);
         h.set_probe(vni(200), InstanceProbe::NotReady { reason: "x".into() });
-        let probes = dp.probe(&EvpnInstanceTable::new()).await.expect("probe");
+        h.set_probe(vni(300), InstanceProbe::Ready);
+        let mut instances = EvpnInstanceTable::new();
+        for n in [100, 200] {
+            instances
+                .insert(
+                    EvpnInstance::new(
+                        vni(n),
+                        RouteDistinguisher::new([0, 0, 0, 1, 0, 0, 0, u8::try_from(n).unwrap()]),
+                        vec![RouteTarget::TwoOctetAs {
+                            asn: 65001,
+                            value: n,
+                        }],
+                        "10.0.0.1".parse().unwrap(),
+                        Some("br100".to_string()),
+                        false,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let probes = dp.probe(&instances).await.expect("probe");
         assert!(probes.is_ready(vni(100)));
         assert!(!probes.is_ready(vni(200)));
+        assert!(
+            probes.get(vni(300)).is_none() && !probes.target_resolved(vni(300)),
+            "a removed instance's recorded probe must not be returned"
+        );
     }
 
     #[tokio::test]

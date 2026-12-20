@@ -2,6 +2,8 @@
 //! entry nor report it as another program's.
 
 use super::*;
+use std::collections::BTreeSet;
+
 use rustbgpd_evpn::L3AdoptionCounters;
 use rustbgpd_evpn_linux::in_memory::InMemoryL3RouteTargets;
 
@@ -673,6 +675,81 @@ async fn old_peer_sync_and_flood_rows_missing_from_the_first_read_are_removed() 
 }
 
 #[tokio::test(start_paused = true)]
+async fn adopted_flood_row_waits_for_target_at_deadline_after_restart() {
+    let mut h = Harness::spawn(config());
+    h.handle.set_probe(
+        vni(100),
+        InstanceProbe::NotReady {
+            reason: "bridge missing".into(),
+        },
+    );
+    h.handle.set_probe_target_resolved(vni(100), false);
+    h.handle.pre_load_flood_row(vni(100), ipa("10.0.0.2"), true);
+    h.intent_tx
+        .send(intent(1, bridge_100(), RemoteMacTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+    assert_eq!(
+        h.handle.kernel_flood_dsts(vni(100)),
+        BTreeSet::from([ipa("10.0.0.2")])
+    );
+
+    // The restart-time deadline arrives while the bridge/VXLAN target is
+    // missing. An attempt now would fail with LinkNotFound, and the old
+    // behavior forgot the adopted receipt and left the kernel row behind.
+    h.handle
+        .inject_failure_link_not_found(DataplaneOp::RemoveFloodFdb {
+            vni: vni(100),
+            dst: ipa("10.0.0.2"),
+        });
+    tokio::time::advance(GRACE + Duration::from_millis(200)).await;
+    h.intent_tx
+        .send(intent(2, bridge_100(), RemoteMacTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        h.handle.apply_count(),
+        0,
+        "no reap attempt while the probe cannot resolve the target"
+    );
+    assert_eq!(
+        h.handle.kernel_flood_dsts(vni(100)),
+        BTreeSet::from([ipa("10.0.0.2")])
+    );
+
+    // The target returns after the takeover window closed. The injected
+    // LinkNotFound now fires after a probe resolved the target; the adopted
+    // receipt must survive that race and a later pass must retry.
+    h.handle.set_probe(vni(100), InstanceProbe::Ready);
+    h.handle.set_probe_target_resolved(vni(100), true);
+    h.intent_tx
+        .send(intent(3, bridge_100(), RemoteMacTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 3).await;
+    assert_eq!(
+        h.handle.apply_count(),
+        1,
+        "reap attempted once the target resolved"
+    );
+    assert_eq!(
+        h.handle.kernel_flood_dsts(vni(100)),
+        BTreeSet::from([ipa("10.0.0.2")]),
+        "LinkNotFound after the probe keeps the adopted receipt and row"
+    );
+
+    h.handle.clear_injected_failures();
+    h.intent_tx
+        .send(intent(4, bridge_100(), RemoteMacTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 4).await;
+    assert!(
+        h.handle.kernel_flood_dsts(vni(100)).is_empty(),
+        "adopted flood row must be reaped once the target returns"
+    );
+    h.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
 async fn old_remote_mac_missing_from_the_first_read_is_removed() {
     let mut h = Harness::spawn(config());
     h.handle.set_probe(vni(100), InstanceProbe::Ready);
@@ -1266,10 +1343,11 @@ async fn a_silent_flood_lookup_holds_the_other_removals_for_one_pass() {
     h.shutdown().await;
 }
 
-/// The device of an old flood row goes away before the cleanup. A row on a
-/// later device with the same VNI is not the previous daemon's.
+/// The device of an old flood row goes away before the cleanup. The adopted
+/// receipt is kept without attempts while the target is unresolved and the
+/// row is reaped once the target returns.
 #[tokio::test(start_paused = true)]
-async fn a_flood_reap_without_a_device_is_not_repeated() {
+async fn a_flood_reap_without_a_device_waits_for_it_to_return() {
     let dst = ipa("10.0.0.2");
     for gone_before_read in [false, true] {
         let mut h = Harness::spawn(config());
@@ -1282,14 +1360,24 @@ async fn a_flood_reap_without_a_device_is_not_repeated() {
             h.handle
                 .inject_failure_link_not_found(DataplaneOp::RemoveFloodFdb { vni: vni(100), dst });
         }
+        h.handle.set_probe(
+            vni(100),
+            InstanceProbe::NotReady {
+                reason: "bridge missing".into(),
+            },
+        );
+        h.handle.set_probe_target_resolved(vni(100), false);
         tokio::time::advance(GRACE).await;
         withdraw_l2(&mut h, 2).await;
         h.handle.set_remote_fdb_lookup_missing_vni(vni(100), false);
+        h.handle.clear_injected_failures();
+        h.handle.set_probe(vni(100), InstanceProbe::Ready);
+        h.handle.set_probe_target_resolved(vni(100), true);
         h.handle.pre_load_flood_row(vni(100), dst, true);
         run_for(&mut h, Duration::from_mins(3)).await;
         assert_eq!(
             h.handle.kernel_flood_dsts(vni(100)),
-            flood_set(&["10.0.0.2"]),
+            BTreeSet::new(),
             "{gone_before_read}"
         );
         h.shutdown().await;
