@@ -136,6 +136,9 @@ to `<out_dir>/mrt` with a one-day interval, so a run takes dumps only when it
 asks for one with `rbgp mrt-dump`. Works with every other shape. Absent or 0,
 the emitted config is unchanged.
 
+`RELOADSTALL_NEIGHBOR_CHURN=1` reserves the next stub address for a dynamic
+GR source in the IPv4 route-server soak. It receives no table.
+
 Converged-rejoin extension: `GEN_CONVERGED_REJOIN=1` explicitly enables IPv4
 GR helper retention with a 180-second disconnected window and 360-second
 post-reconnect EoR window, matching `--converged-rejoin`. This is a harness
@@ -187,6 +190,12 @@ update_wait = os.environ.get("GEN_UPDATE_WAIT", os.environ.get("RELOADSTALL_UPDA
 if update_wait not in ("0", "1"):
     sys.exit("GEN_UPDATE_WAIT must be 0 or 1")
 update_wait = update_wait == "1"
+neighbor_churn = os.environ.get("RELOADSTALL_NEIGHBOR_CHURN", "0")
+if neighbor_churn not in ("0", "1"):
+    sys.exit("RELOADSTALL_NEIGHBOR_CHURN must be 0 or 1")
+neighbor_churn = neighbor_churn == "1"
+if neighbor_churn and (trip_max_prefixes is None or dualstack or update_wait or n_peers >= 51200):
+    sys.exit("neighbor churn needs IPv4 trip mode and one free stub address")
 # Defaults to the harness knob, so one variable configures both sides.
 quiet_probe = os.environ.get("GEN_QUIET_PROBE", os.environ.get("RELOADSTALL_QUIET_PROBE", "0"))
 if quiet_probe not in ("0", "1"):
@@ -373,6 +382,7 @@ policy probe-forward {
     term rest { reject }
 }
 """
+    if update_wait or neighbor_churn:
         probe_policies += """
 policy probe-none {
     term rest { reject }
@@ -505,6 +515,21 @@ if update_wait:
             f'export_policy_chain = ["{export_chain}"]',
             "",
         ]
+if neighbor_churn:
+    config += [
+        "[peer_groups.churn]",
+        "route_server_client = true",
+        'families = ["ipv4_unicast"]',
+        "graceful_restart = true",
+        "max_prefixes = 2",
+        'export_policy_chain = ["probe-none"]',
+        "",
+        "[[dynamic_neighbors]]",
+        f'prefix = "{stub_addr(n_peers)}/32"',
+        f"remote_asn = {stub_asn(n_peers)}",
+        'peer_group = "churn"',
+        "",
+    ]
 (out / "config.toml").write_text("\n".join(config))
 if evpn:
     text = "\n".join(config)

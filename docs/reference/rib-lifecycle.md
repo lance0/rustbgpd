@@ -1022,17 +1022,19 @@ changed sessions to the RIB, which moves them by one of three paths.
   400,400 prefixes). Clean means grouped to grouped across one pair of
   groups, with no dirty member, Add-Path, per-client best, ORF,
   RT-Constrain, VPN or other private family, and no route blocked by a
-  role's OTC check in either group. Both groups must filter the same routes
-  for the same reasons (`stable_denials`). An outstanding encoding refusal
-  also prevents a clean move. Once a policy move or resync settles a denied
+  role's OTC check in either group. Both groups must deny the same
+  prefixes from the same source peers with the same path IDs. Renaming
+  the policy keeps the denial history and counts the new evaluations
+  under the new name. An outstanding encoding refusal also prevents a
+  clean move. Once a policy move or resync settles a denied
   prefix for a client with no remaining route to advertise, the earlier
   refusal no longer blocks that client's next reload.
   The check scans the smaller of
   the two filtered-route tables, up to 16,384 allocated hash buckets
   (14,336 routes) or 16,384 ordered entries. If both tables retain larger
   allocations, even a few remaining denials can cause a handoff. Two empty
-  tables need no scan. The path covers changes that alter attributes
-  only; a change in what is filtered, or a check refused by that bound,
+  tables need no scan. The path covers attribute and policy label
+  changes. A change in what is filtered, or a check refused by that bound,
   takes one of the paths below. A poll works in strides of
   1,024 routes or eight
   members and keeps taking strides until a nominal 25 ms budget is spent,
@@ -1468,6 +1470,22 @@ session end behind a claimed export-policy change:
   with periodic primary-queue reads (BMP statistics, EVPN dataplane
   queries) that re-hold the queue. A mass disconnect during a build
   exceeds the window of eight and holds the queue.
+
+### What paced source departure and reload builds hold
+
+A large source departure or an accepted export-policy reload build splits its work into pages, but neither has a limit in seconds. Page limits bound one poll, not the job's length.
+
+| Source departure | While the job is live |
+| --- | --- |
+| Still answered | Readiness between polls. Between pages, eligible installed-chain reads can pass; best-path lookups and receiver-free explanations can pass for families the job does not hold, subject to pending teardown and expiry ordering. One unrelated unicast UPDATE can pass between pages. |
+| Waits | Session changes, commands, other reads and summaries, resyncs, replays, builds, End-of-RIB markers, and timers that would send anything. Graceful-restart, LLGR, refresh-window and selection timers keep their original deadlines. |
+
+| Accepted reload build | While the job is live |
+| --- | --- |
+| Still answered | Readiness. Affected peers and members of touched groups retain acceptance-time summaries; unrelated summaries stay live. Ordinary unicast UPDATEs from other peers apply under the old policy between pages. Initial replays, resyncs and marker retries can progress before the build starts holding the queue for commit. |
+| Waits | General reads, session changes, incoming End-of-RIB, refresh and policy commands, and commit. Before the build holds the queue for commit, a due timer can fire between pages. Once it holds the queue, only non-sending End-of-RIB hold and conditional-advertisement expiry can run; graceful-restart, LLGR, refresh and selection expiry wait. |
+
+Turns grow with the table and receiver count. Source departure input pages visit up to 1,024 source slots or conflict keys; private pages spend up to 1,024 retirement units; delivery width depends on receiver shape and queue pressure. A reload build construction page visits at most 1,024 physical Loc-RIB buckets or repair keys, and input during the build can add repair pages. Its final inventory comparison, membership changes and outbound commit run together without paging in one turn that grows with the table size and the number of clients. Expect duration proportional to these counts, not a fixed timeout.
 
 ## Invariants
 

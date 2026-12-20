@@ -1108,6 +1108,27 @@ TRIP_RESTART_SECONDS=20 WARMUP_SEC=30 SAMPLE_INTERVAL=10 \
 bash tests/soak/run-soak-rs-flagship.sh
 ```
 
+Set `SOAK_NEIGHBOR_CHURN=1` on either command to add two checks after each
+reload. One extra dynamic IPv4 source announces a host route, drops TCP,
+returns during graceful restart, refreshes the route and sends End-of-RIB,
+then leaves. The engine requires one retained stale route, a successful
+rejoin and release of the dynamic slot. The runner adds a local IPv4
+FlowSpec drop rule through the controller socket, checks selection, deletes
+it and checks that it is gone. This tests controller state, not forwarding.
+
+The checks can overlap. `cycles.log` lists FlowSpec first because the runner
+finishes it before reading the engine's neighbor markers. The whole FlowSpec
+check has 5 s, reduced to half a second below `SAMPLE_INTERVAL` for intervals
+of 5 s or less. The neighbor check has 60 s. `RELOAD_INTERVAL_SEC` is a pause
+**after** the neighbor check, not a deadline for both checks. An interval
+shorter than their combined budgets can extend the run beyond its nominal
+duration. Both checks must finish before the next reload.
+
+The session, flap and message totals
+track the static fleet only. Neighbor reads must still include every static
+member. The read, readiness and memory limits are unchanged. This mode
+does not restart the daemon and is not a release requirement.
+
 Smokes may lengthen the probe schedules with
 `MANAGEMENT_METRICS_INTERVAL_SEC`, `MANAGEMENT_CLI_INTERVAL_SEC`, and
 `MANAGEMENT_DOCTOR_INTERVAL_SEC`, or change the per-attempt

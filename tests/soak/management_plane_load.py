@@ -157,11 +157,16 @@ def validate_evpn_view(operation: str, value: object, peer: str) -> str:
     return "ok"
 
 
+def rs_stub_address(index: int) -> str:
+    return f"127.1.{index // 200}.{index % 200 + 1}"
+
+
 def validate_cli_json(
     operation: str,
     payload: Optional[bytes],
     peer_count: int,
     route_prefix: str,
+    static_roster: Optional[frozenset[str]] = None,
 ) -> str:
     """`route_prefix` is the EVPN peer address for the EVPN view operations."""
     if payload is None:
@@ -173,6 +178,26 @@ def validate_cli_json(
     if operation == "neighbor":
         if not isinstance(value, list):
             return "schema"
+        if static_roster is not None:
+            # A RIB-only retention row has no inventory entry, so is_dynamic
+            # defaults to false. Neither kind of extra may mask a lost member.
+            if len(value) not in (peer_count, peer_count + 1):
+                return "cardinality"
+            static = set()
+            extra_seen = False
+            for row in value:
+                if (not isinstance(row, dict) or not isinstance(row.get("address"), str)
+                        or not isinstance(row.get("is_dynamic"), bool)):
+                    return "schema"
+                if row["is_dynamic"] or row.get("retention_only") is True:
+                    if extra_seen or row["address"] != rs_stub_address(peer_count):
+                        return "cardinality"
+                    extra_seen = True
+                else:
+                    static.add(row["address"])
+            if static != static_roster or len(value) != peer_count + extra_seen:
+                return "cardinality"
+            return "ok"
         return "ok" if len(value) == peer_count else "cardinality"
     if operation == "policy_stats":
         if not isinstance(value, dict) or not isinstance(value.get("chains"), list):
@@ -276,6 +301,7 @@ def run_cli_command(
     timeout_seconds: float,
     peer_count: int,
     route_prefix: str,
+    static_roster: Optional[frozenset[str]] = None,
 ) -> ProbeResult:
     with tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         # A blocking wait() stamps the exit when waitpid returns. A timed
@@ -312,7 +338,7 @@ def run_cli_command(
         if returncode != 0 and not reported:
             result = "cli_exit"
         else:
-            result = validate_cli_json(operation, payload, peer_count, route_prefix)
+            result = validate_cli_json(operation, payload, peer_count, route_prefix, static_roster)
         excerpt = None if result == "ok" else _stderr_excerpt(stderr)
         doctor_output, failed_checks = None, ()
         if operation == "doctor" and returncode != 0:
@@ -396,6 +422,7 @@ class ManagementPlaneLoad:
         doctor_interval_seconds: float,
         timeout_seconds: float,
         evpn_peer: Optional[str] = None,
+        rs_neighbor_churn: bool = False,
     ) -> None:
         self.sink = JsonlSink(output)
         self.operations = OPERATIONS if evpn_peer is None else EVPN_OPERATIONS
@@ -405,6 +432,10 @@ class ManagementPlaneLoad:
             {"route_prefix": route_prefix} if evpn_peer is None
             else {"evpn_peer": evpn_peer}
         )
+        self.static_roster = None
+        if rs_neighbor_churn:
+            self.static_roster = frozenset(map(rs_stub_address, range(peer_count)))
+            self.identity["neighbor_churn"] = True
         self.subject = route_prefix if evpn_peer is None else evpn_peer
         self.evidence_dir = os.path.dirname(os.path.abspath(output))
         self.metrics_url = metrics_url
@@ -470,6 +501,7 @@ class ManagementPlaneLoad:
             self.timeout_seconds,
             self.peer_count,
             self.subject,
+            self.static_roster,
         )
 
     def request_stop(self) -> None:
@@ -617,6 +649,7 @@ def main() -> int:
     parser.add_argument("--rbgp", required=True)
     parser.add_argument("--socket", required=True)
     parser.add_argument("--peers", required=True, type=positive_int)
+    parser.add_argument("--rs-neighbor-churn", action="store_true")
     parser.add_argument("--route-prefix", default="20.0.0.0/24")
     parser.add_argument("--evpn-peer", default=None,
                         help="EVPN RR mode: read this client's EVPN peer views")
@@ -640,6 +673,7 @@ def main() -> int:
         doctor_interval_seconds=args.doctor_interval,
         timeout_seconds=args.timeout,
         evpn_peer=args.evpn_peer,
+        rs_neighbor_churn=args.rs_neighbor_churn,
     )
 
     def stop_on_sigterm(_signum: int, _frame: object) -> None:

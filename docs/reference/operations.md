@@ -2513,7 +2513,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `exact_export` | The cohort could not prove exact export of its announcements |
 | `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers) |
 | `outbound_credit` | Outbound queue credit refused a page or a gated stream |
-| `probe_cache_cap` | A shared unicast exact-export probe could not be retained because the group's probe cache already held 8 wire profiles for that payload variant or 16 total entries for the group, so later siblings in that profile re-probe |
+| `probe_cache_cap` | A shared unicast exact-export probe could not be retained because the group's probe cache reached its cap — 8 wire profiles per payload variant (16 per group) for length-bearing entries in ordinary distribution and initial replay, or 128 per payload variant (256 per group) for folded-maximum entries in clean and authoritative transitions — so later siblings in that profile re-probe. When one cohort has many distinct export profiles (for example, distinct local addresses), each distinct profile runs one full pre-commit check, and exceeding the 60 s limit falls back with `lag` |
 
 An `initial_replay` can restart as a paced reconcile. The RIB counts each
 new rewind, including one requested by a selection release, forced refresh
@@ -5817,6 +5817,10 @@ the `ManagedPeer` desired-state record, mirrors to the live session,
 and survives session flaps mid-maintenance. The toggle does NOT
 persist across daemon restart by design (RFC 8326 is a maintenance-
 window action, not a steady state).
+
+If route selection is on hold when you set or clear `gshut`, the daemon
+refreshes the affected routes with the current setting when the hold ends.
+Wait for traffic to shift before taking the session down.
 
 `--all` and `--all --clear` also reach neighbors that are between sessions,
 so one that comes back during the maintenance window follows the latest
