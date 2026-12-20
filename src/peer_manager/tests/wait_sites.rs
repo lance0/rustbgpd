@@ -141,6 +141,7 @@ enum Drive {
     /// An edit that changes an export policy checks the queue for room.
     ExportRoomCheck,
     ExportReplacementCapacity,
+    DatasetInvalidationCapacity,
     DatasetExportCapacity {
         failed_restore: bool,
     },
@@ -823,6 +824,17 @@ const WAIT_SITES: &[WaitSite] = &[
         rib: RibHold::LaterReply(is_reevaluate, 1),
         session: answer_all,
         additional_entry: Some("dataset generation restoration after rejected session replacement"),
+        window: HELD_FOREVER,
+        contract: Contract::Served,
+        completion: Completion::Finished,
+    },
+    WaitSite {
+        site: "policy.rs::reevaluate_dataset_exports",
+        awaits: "full RIB channel before invalidating memberless tables without peer targets",
+        drive: Drive::DatasetInvalidationCapacity,
+        rib: RibHold::Capacity,
+        session: answer_all,
+        additional_entry: None,
         window: HELD_FOREVER,
         contract: Contract::Served,
         completion: Completion::Finished,
@@ -1640,6 +1652,7 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         | Drive::RetainedStaleCapacity
         | Drive::ExportRoomCheck
         | Drive::ExportReplacementCapacity
+        | Drive::DatasetInvalidationCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh
         | Drive::Ipv6UnlockPacing
@@ -1808,6 +1821,10 @@ async fn drive(manager: &mut PeerManager, drive: Drive, peers: [IpAddr; 2]) -> R
         }
         Drive::ExportReplacementCapacity => manager.replace_peer_export_policy_in_rib(
             manager.rib_peer_of(&key(peers[0])), Some(deny_policy_chain()), None, None, OperatorReadAdmission::Served).await.map_err(|e| e.to_string()),
+        Drive::DatasetInvalidationCapacity => manager
+            .reevaluate_dataset_exports(Vec::new(), OperatorReadAdmission::Served, None)
+            .await
+            .map_err(|error| error.to_string()),
         Drive::DatasetExportCapacity { failed_restore } => manager.reevaluate_dataset_exports(
             peers.iter().copied().map(key).collect(), if failed_restore { OperatorReadAdmission::Fenced {
                 reason: "an earlier failed restoration retains its fence while awaiting capacity",
@@ -2213,6 +2230,7 @@ async fn run(row: &WaitSite) {
         | Drive::RetainedStaleCapacity
         | Drive::ExportRoomCheck
         | Drive::ExportReplacementCapacity
+        | Drive::DatasetInvalidationCapacity
         | Drive::DatasetExportCapacity { .. }
         | Drive::OutboundRefresh
         | Drive::Ipv6UnlockPacing

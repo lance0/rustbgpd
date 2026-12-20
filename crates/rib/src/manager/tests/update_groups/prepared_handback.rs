@@ -1703,6 +1703,79 @@ fn prepare_destination_staged(
     manager.prepared_destination.expect("prepared destination")
 }
 
+// A late exact-id discard can still be in the peer manager's deferred
+// queue when a dataset refresh arrives through the ordinary mailbox.
+#[test]
+fn dataset_refresh_before_delayed_discard_invalidates_the_prepared_table() {
+    use crate::manager::tests::cursor_presize::prefix_dataset;
+    use crate::manager::tests::local_route_export::allowed_dataset_chain;
+
+    let (new, handle) = allowed_dataset_chain(
+        "policy p { term block { if route.prefix in allowed { reject } accept } }",
+        false,
+    );
+    let old = one_row_tag_chain(0xFDE8_2101);
+    let MixedProfileFixture {
+        mut manager,
+        ebgp_peers,
+        ..
+    } = mixed_profile_fixture(4096, &old, &new, false);
+    let batch = NonZeroU64::new(711).unwrap();
+    let gid = prepare_destination_staged(
+        &mut manager,
+        batch,
+        ebgp_peers[0],
+        &new,
+        DestinationPreparation::Staged,
+    );
+    let key = Prefix::V4(row(0));
+    assert!(manager.group_ribs[&gid].table.get(&key, 0).is_some());
+    let prior = handle.pin();
+    handle.refresh(prefix_dataset([key])).unwrap();
+    let before = group_work();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+        peers: vec![],
+        swaps: Some(vec![crate::update::DatasetSwap { handle, prior }]),
+        reply,
+    });
+    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert!(
+        !manager.group_ribs.contains_key(&gid),
+        "stale table still adoptable"
+    );
+    assert_eq!(
+        work_delta(&before, &group_work(), "first_group_retired_slots"),
+        0
+    );
+    assert!(drain_optional_retirement_bounded(&mut manager).0 > 1);
+    manager.settle_prepared_clean_batch(batch);
+    assert!(manager.first_group_slot_available());
+    // The empty restore after a late discard has nothing left to scan.
+    let before = group_work();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+        peers: vec![],
+        swaps: None,
+        reply,
+    });
+    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert_eq!(group_work(), before);
+    assert!(manager.first_group_slot_available());
+    let (peer, _writer) = register_mixed_peer(
+        &mut manager,
+        Ipv4Addr::new(10, 43, 0, 5),
+        7,
+        true,
+        false,
+        &new,
+    );
+    settle_fixture_startup(&mut manager);
+    let table = &manager.group_ribs[&manager.grouped_member_of(peer).unwrap()].table;
+    assert!(table.get(&key, 0).is_none());
+    assert_eq!(table.len(), 4095);
+}
+
 fn register_mixed_peer(
     manager: &mut RibManager,
     ip: Ipv4Addr,

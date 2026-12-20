@@ -1117,6 +1117,95 @@ fn waiting_founder_dataset_cancellation_leaves_no_table_for_a_later_join() {
     waiting_founder_dataset_change(true, Waiter::Cancelled);
 }
 
+// As in the queued-rejoin test, changing the other of two crowded prefixes
+// while one is ranked never invalidates the active rank or fills the repair
+// log. A dataset refresh waiting for this competing per-client-best build's
+// slot must still reach its bounded handoff.
+#[test]
+fn two_alternating_crowded_prefixes_cannot_starve_a_waiting_dataset_refresh() {
+    use crate::manager::INITIAL_DUMP_DEFER_MIN_ROUTES;
+    use crate::manager::tests::cursor_presize::prefix_dataset;
+
+    // Include discovery of all 10,000 winners and paged retirement.
+    const TURNS: usize = 4096;
+    let Published {
+        mut manager,
+        tx: _tx,
+        ..
+    } = published_with(INITIAL_DUMP_DEFER_MIN_ROUTES);
+    manager.first_group_build_min_routes = INITIAL_DUMP_DEFER_MIN_ROUTES;
+    manager.initial_member_replays.min_routes = None;
+    manager.initial_dump_defer_min_routes = INITIAL_DUMP_DEFER_MIN_ROUTES;
+    let _parked = fill_replay_slots(&mut manager);
+    let (handle, policy) = blocked_policy();
+    let key = prefixes(0)[0];
+    let peer = receiver(100);
+    let _founder = policy_client(&mut manager, 100, None, &policy);
+    settle(&mut manager);
+    assert!(manager.pending_initial_registrations.contains(&peer));
+    let gid = manager.pending_replay_rows(peer).1.expect("published");
+    assert!(manager.group_ribs[&gid].members.is_empty());
+
+    // Two crowded prefixes of the competing per-client-best build, with the
+    // losing path changing between preferences 101 and 102.
+    let pcb_peer = 102;
+    let client_asn = 64_600 + u32::from(pcb_peer);
+    super::super::pcb_work::seed_crowded_prefixes(&mut manager, 2, 128, client_asn);
+    let _pcb_rx = shaped_client(&mut manager, pcb_peer, 64, Some(RS_ASN), &V4, true);
+    assert!(manager.first_group_build.is_some());
+
+    // The refresh waits behind the competing build without changing the
+    // waiting founder until that build gives up the slot.
+    let prior = handle.pin();
+    handle.refresh(prefix_dataset([key])).unwrap();
+    let (reply, mut response) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReevaluatePeerExportPolicies {
+        peers: vec![peer],
+        swaps: Some(vec![crate::update::DatasetSwap { handle, prior }]),
+        reply,
+    });
+    assert!(response.try_recv().is_err(), "refresh did not wait");
+    assert!(
+        manager.first_group_pending_writer().is_some(),
+        "the build did not hold the waiting refresh"
+    );
+
+    let mut next = 0;
+    let mut changes = 0;
+    let mut replayed = false;
+    for _ in 0..TURNS {
+        if let Some(command) = manager.take_first_group_deferred_intent() {
+            manager.handle_update(command);
+            replayed = true;
+            break;
+        }
+        let prefix = prefixes(next)[0];
+        if !manager.loc_rib.registration_candidate_queued(&prefix) {
+            let losing = route(prefix, OTHER, 101 + (changes / 2) % 2);
+            manager.handle_update(test_routes_received(peer_v4(OTHER), vec![losing]));
+            drain_route_chunks(&mut manager);
+            changes += 1;
+        }
+        let queued = manager.loc_rib.registration_candidate_queued(&prefix);
+        manager.advance_first_group_build();
+        if queued && !manager.loc_rib.registration_candidate_queued(&prefix) {
+            next ^= 1;
+        }
+    }
+    assert!(changes > 2);
+    assert!(
+        replayed,
+        "the dataset refresh still waits after {TURNS} turns"
+    );
+    assert_eq!(response.try_recv().unwrap(), Ok(()));
+    assert!(!manager.group_ribs.contains_key(&gid));
+    assert_paced_fallbacks_where(
+        &manager.metrics,
+        |job| job == "per_client_best_build",
+        &[("per_client_best_build", "lag", 1.0)],
+    );
+}
+
 // A reload of the export policy's dataset mid-cohort restages the group
 // with no Loc-RIB write: a row rider A already took in a shared page is now
 // rejected. A keeps its place on the scan and withdraws the row from the

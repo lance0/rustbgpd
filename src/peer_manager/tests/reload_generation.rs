@@ -9263,13 +9263,26 @@ async fn dataset_reload_reobserve_waits_over_a_full_rib_queue() {
     let mut harness = GenerationHarness::new(&prior);
     let (log, relay) = relay_conditional_to_real_rib(&mut harness);
     inject_condition_route(&harness).await;
-    // A one-slot queue that already holds a command, released after 6 s.
+    // Fill the sole slot before invalidation, then again before allowing
+    // re-observation to start. Both must wait for room.
     let (tx, mut rx) = mpsc::channel::<RibUpdate>(1);
-    let (reply, _dropped) = oneshot::channel();
-    tx.try_send(RibUpdate::QueryConditionalAdvertisements { reply })
-        .unwrap();
-    let relay_tx = std::mem::replace(&mut harness.mgr.rib_tx, tx);
+    let fill = |tx: &mpsc::Sender<RibUpdate>| {
+        let (reply, _) = oneshot::channel();
+        tx.try_send(RibUpdate::QueryConditionalAdvertisements { reply })
+            .unwrap();
+    };
+    fill(&tx);
+    let relay_tx = std::mem::replace(&mut harness.mgr.rib_tx, tx.clone());
     let interposer = tokio::spawn(async move {
+        tokio::time::sleep(RIB_REPLY_TIMEOUT + Duration::from_secs(1)).await;
+        relay_tx.send(rx.recv().await.unwrap()).await.unwrap();
+        let invalidation = rx.recv().await.unwrap();
+        assert!(
+            matches!(&invalidation, RibUpdate::ReevaluatePeerExportPolicies { peers, .. } if peers.is_empty())
+        );
+        fill(&tx);
+        drop(tx);
+        relay_tx.send(invalidation).await.unwrap();
         tokio::time::sleep(RIB_REPLY_TIMEOUT + Duration::from_secs(1)).await;
         while let Some(command) = rx.recv().await {
             if relay_tx.send(command).await.is_err() {

@@ -574,8 +574,10 @@ holds under [Restart](#restart)).
   first waits for any other table that is being built, prepared for a policy
   change or retired. If an export dataset changes after the group table
   is complete but before its first member joins, the RIB removes the old
-  table from lookup before acknowledging the refresh. It frees the table
-  in pages and rebuilds it from the current policy for the next joiner.
+  table from lookup before acknowledging the refresh. This includes
+  a completed policy preparation awaiting discard, even when no managed
+  peer still uses the dataset. The RIB frees the old tables in pages
+  under one shared budget. The next joiner builds from the current policy.
   While a joiner waits, nothing is sent to it and no replay
   starts for it: an export-policy change or reload makes it register later
   under the new policy, a ROUTE-REFRESH is answered by the table it waits

@@ -380,13 +380,18 @@ resolved.
 
 - **A new client could receive routes from before a dataset refresh
   (fixed on main after v0.88.0).** From v0.85.0 through v0.88.0, this
-  could happen with at least 10,000 selected unicast routes when the first
-  client of a new single-best update group used a shared export policy
-  that read a dataset. The group table had to be complete but still waiting
-  for its first client because all 64 initial replays were busy or the
-  512 MiB replay proof budget lacked room. If the dataset changed during
-  that wait, the refresh could report success yet the client could receive
-  a newly denied route or miss a newly allowed one.
+  could happen when a dataset changed after the RIB finished a shared
+  export table that used it but before the first client joined. The
+  refresh could report success yet the next client could receive a newly
+  denied route or miss a newly allowed one, even if the original client
+  had disconnected.
+  For a new group built in pages, this requires at least 10,000 selected
+  unicast routes and a single-best client eligible for paged replay.
+  The client waits if all 64 replay slots are busy, if active replays
+  leave too little proof budget, or if an earlier client is already
+  waiting for that budget. A table prepared for an export policy change
+  can also be reused before its discard reaches the RIB. That case does
+  not require a full replay queue.
   **Workaround:** If the affected client is the group's only member, reset
   its BGP session after the refresh and initial replay finish. Reconnecting
   rebuilds the table. A ROUTE-REFRESH alone replays the old table. Resetting

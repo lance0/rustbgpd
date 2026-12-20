@@ -238,11 +238,11 @@ impl FirstGroupBuild {
             if waiter.session_id == record.session_id && waiter.sender.same_channel(&record.outbound_tx))
     }
 
-    fn behind(&self, loc: &crate::loc_rib::LocRib, rejoin: bool) -> bool {
+    fn behind(&self, loc: &crate::loc_rib::LocRib, waiting_for_slot: bool) -> bool {
         // Two crowded prefixes can keep changing each other while neither
         // invalidates the active rank or fills the log.
         loc.registration_scan_behind()
-            || (rejoin
+            || (waiting_for_slot
                 && loc.registration_discovery_finished()
                 && loc.registration_scan_status() != RegistrationScanStatus::Ready)
             || self.pcb.as_ref().is_some_and(|pcb| pcb.active_changed(loc))
@@ -597,11 +597,12 @@ impl RibManager {
         let needs_slot = match operation(update) {
             // Detaching a published founder needs the same retirement slot
             // as a discarded destination. Finish a competing build first.
-            RibUpdate::ReevaluatePeerExportPolicies { swaps, .. } => self
-                .initial_member_replays
-                .founder_groups
-                .iter()
-                .any(|&gid| self.dataset_founder_affected(gid, swaps.as_deref())),
+            RibUpdate::ReevaluatePeerExportPolicies { swaps, .. } => {
+                self.first_group_build.is_some()
+                    && self
+                        .dataset_destinations()
+                        .any(|gid| self.dataset_table_affected(gid, swaps.as_deref()))
+            }
             _ => self.policy_needs_other_build_slot(update, held),
         };
         if !needs_slot {
@@ -837,7 +838,19 @@ impl RibManager {
             })
     }
 
-    fn dataset_founder_affected(&self, gid: usize, swaps: Option<&[DatasetSwap]>) -> bool {
+    // A completed preparation can outlive the policy command: its exact-id
+    // discard may still be in the peer manager's deferred queue. A writer
+    // can also leave its published destination with a waiting registration.
+    fn dataset_destinations(&self) -> impl Iterator<Item = usize> + '_ {
+        self.initial_member_replays
+            .founder_groups
+            .iter()
+            .copied()
+            .chain(self.prepared_destination)
+            .chain(self.paced_policy_destination)
+    }
+
+    fn dataset_table_affected(&self, gid: usize, swaps: Option<&[DatasetSwap]>) -> bool {
         self.group_ribs
             .get(&gid)
             .is_some_and(|group| group.members.is_empty() && group.reads_swapped_dataset(swaps))
@@ -847,15 +860,29 @@ impl RibManager {
     /// refresh. The waiters stay queued and rebuild from the live policy
     /// after the detached tables retire under one shared page budget.
     pub(super) fn retire_dataset_founders(&mut self, swaps: Option<&[DatasetSwap]>) {
-        for index in (0..self.initial_member_replays.founder_groups.len()).rev() {
-            self.replacement_checkpoint(false);
-            let gid = self.initial_member_replays.founder_groups[index];
-            if !self.dataset_founder_affected(gid, swaps) {
+        let affected: SmallVec<[usize; 1]> = self
+            .dataset_destinations()
+            .filter(|&gid| {
+                self.replacement_checkpoint(false);
+                self.dataset_table_affected(gid, swaps)
+            })
+            .collect();
+        if affected.is_empty() {
+            return;
+        }
+        for gid in affected {
+            // A founder and a policy command may name the same table.
+            if !self.group_ribs.contains_key(&gid) {
                 continue;
             }
-            self.initial_member_replays
-                .founder_groups
-                .swap_remove(index);
+            if self.prepared_destination == Some(gid) {
+                self.prepared_clean_batch = None;
+            }
+            if let Some(inventory) = self.take_destination_inventory_retirement(gid) {
+                self.optional_destination_retirement
+                    .get_or_insert_default()
+                    .inventory = inventory;
+            }
             self.note_paced_fallback(
                 PacedJob::FirstGroupBuild,
                 PacedFallbackCause::PolicyEvaluation,
@@ -867,6 +894,9 @@ impl RibManager {
                 .detached
                 .push(table);
         }
+        self.initial_member_replays
+            .founder_groups
+            .retain(|gid| self.group_ribs.contains_key(gid));
     }
 
     /// Retire a table published for a founder that waited for a replay slot
@@ -1256,7 +1286,7 @@ impl RibManager {
         let writer_wait = job.writer.is_some() && (rejoin || self.session_end_retained());
         let founder_wait = job.other_destination_waits || (rejoin && job.writer.is_none());
         let keeps_waiting = job.reload.is_some() || founder_wait || writer_wait;
-        if keeps_waiting && job.behind(&self.loc_rib, rejoin) {
+        if keeps_waiting && job.behind(&self.loc_rib, rejoin || job.other_destination_waits) {
             job.behind_turns = job.behind_turns.saturating_add(1);
         }
         let outrun = job.behind_turns >= BEHIND_TURNS_BEFORE_SEAL
