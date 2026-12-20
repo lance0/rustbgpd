@@ -384,7 +384,9 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     completed scan stays unpublished with its repair scan active until the
     departure ends, including when two graceful-restart or LLGR peers share
     one expiry cutoff. A ready member replay does not consume the build's
-    page. Per-client-best builds do not take these private departure pages:
+    page, and private departure pages do not spend the ordinary lag budget
+    that hands the slot to a waiting command or seals its commit frontier.
+    Per-client-best builds do not take these private departure pages:
     their candidate ranks wait for the departure, and a large departure can
     overflow their repair log and restart the build. A single unpaced unit
     that changes more than 4,096 best routes at once still overflows the log:

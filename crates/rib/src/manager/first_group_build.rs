@@ -1305,18 +1305,7 @@ impl RibManager {
         let writer_wait = job.writer.is_some() && (rejoin || self.session_end_retained());
         let founder_wait = job.other_destination_waits || (rejoin && job.writer.is_none());
         let keeps_waiting = job.reload.is_some() || founder_wait || writer_wait;
-        if keeps_waiting && job.behind(&self.loc_rib, rejoin || job.other_destination_waits) {
-            job.behind_turns = job.behind_turns.saturating_add(1);
-        }
-        let outrun = job.behind_turns >= BEHIND_TURNS_BEFORE_SEAL
-            // Repairs can keep up while shard growth repeatedly erases
-            // discovery progress. Use the same seal or handoff as repair lag;
-            // never seal a lone founder with no owner to release the lane.
-            || (keeps_waiting
-                && self.loc_rib.registration_rewound_pages()
-                    >= usize::from(BEHIND_TURNS_BEFORE_SEAL))
-            || ((rejoin || job.reload.is_some())
-                && self.loc_rib.registration_scan_rewinds() >= BEHIND_TURNS_BEFORE_SEAL);
+        let outrun = self.first_group_outrun(&mut job, allow_finish, rejoin, keeps_waiting);
         // Before repairs took every turn past half, such input overflowed
         // the log and the founder's build made way for the waiting command.
         // It still does once the attempt's budget is spent. Up to four
@@ -1380,6 +1369,31 @@ impl RibManager {
             self.seal_first_group_commit_frontier();
         }
         self.advance_first_group_page(job, allow_finish);
+    }
+
+    fn first_group_outrun(
+        &self,
+        job: &mut FirstGroupBuild,
+        allow_finish: bool,
+        rejoin: bool,
+        keeps_waiting: bool,
+    ) -> bool {
+        if !allow_finish {
+            return false;
+        }
+        if keeps_waiting && job.behind(&self.loc_rib, rejoin || job.other_destination_waits) {
+            job.behind_turns = job.behind_turns.saturating_add(1);
+        }
+        job.behind_turns >= BEHIND_TURNS_BEFORE_SEAL
+            // Repairs can keep up while shard growth repeatedly erases
+            // discovery progress. Use the same seal or handoff as repair lag;
+            // never seal a lone founder with no owner to release the lane.
+            || (keeps_waiting
+                && self.loc_rib.registration_rewound_pages()
+                    >= usize::from(BEHIND_TURNS_BEFORE_SEAL))
+            || ((rejoin || job.reload.is_some())
+                && self.loc_rib.registration_scan_rewinds()
+                    >= BEHIND_TURNS_BEFORE_SEAL)
     }
 
     /// Stage one bounded page. A completed scan can publish only after all

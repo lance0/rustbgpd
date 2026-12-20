@@ -29,6 +29,28 @@ fn populate() -> (RibManager, mpsc::Sender<RibUpdate>, Inventory, Vec<Route>) {
     (manager, primary, inventory, flap)
 }
 
+fn paced_fallback_cause(manager: &RibManager, cause: &str) -> f64 {
+    manager
+        .metrics
+        .registry()
+        .gather()
+        .into_iter()
+        .find(|family| family.name() == "bgp_rib_paced_fallback_total")
+        .map_or(0.0, |family| {
+            family
+                .get_metric()
+                .iter()
+                .filter(|metric| {
+                    metric
+                        .get_label()
+                        .iter()
+                        .any(|label| label.name() == "cause" && label.value() == cause)
+                })
+                .map(|metric| metric.get_counter().get_value())
+                .sum()
+        })
+}
+
 fn first_group_work() -> (usize, usize) {
     let work = crate::manager::slice_timing::group_work();
     (
@@ -790,4 +812,208 @@ async fn ready_member_replay_does_not_starve_the_first_build_during_departure() 
         "the build survived the departure"
     );
     assert!(manager.is_initial_member_replay(member));
+}
+
+#[tokio::test]
+async fn long_departure_keeps_the_build_for_a_waiting_command() {
+    use crate::manager::first_group_build::BEHIND_TURNS_BEFORE_SEAL;
+    use crate::manager::source_departure::take_departure_pages;
+
+    let (mut manager, _primary, _expected) = fixture(0);
+    let (out, mut incumbent_rx) = mpsc::channel(32);
+    let mut up = test_peer_up(receiver(1), 1, out);
+    let RibUpdate::PeerUp {
+        is_ebgp,
+        route_reflector_client,
+        sendable_families,
+        export_policy,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *is_ebgp = false;
+    *route_reflector_client = true;
+    *sendable_families = DUAL.to_vec();
+    *export_policy = Some(deny_default_prefix_chain());
+    manager.handle_update(up);
+    finish(&mut manager);
+    while incumbent_rx.try_recv().is_ok() {}
+    let incumbent = receiver(1);
+    let routes: Vec<Route> = (0..70_000u32)
+        .map(|i| {
+            route(
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0xac10_0000 + i), 32)),
+                SOURCE,
+                100,
+            )
+        })
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), routes));
+    drain_route_chunks(&mut manager);
+    let founder = receiver(100);
+    let _founder_rx = join(&mut manager, founder, 1, &DUAL);
+    assert!(manager.first_group_build.is_some());
+
+    let (command, mut response) = other_destination(incumbent, 0xfde8_2415);
+    manager.handle_update(command);
+    assert!(manager.first_group_pending_writer().is_some());
+    assert_eq!(manager.first_group_deferred_intents.len(), 1);
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+    });
+    assert!(manager.source_departure.is_some());
+    let _ = take_departure_pages();
+    let mut units = 0usize;
+    let mut restarted = None;
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        units += 1;
+        assert!(units < 20_000, "source departure did not finish");
+        if manager.first_group_retiring_slots().is_some() {
+            restarted.get_or_insert(units);
+        }
+    }
+    let pages = take_departure_pages();
+    assert!(
+        pages > usize::from(BEHIND_TURNS_BEFORE_SEAL),
+        "expected a long departure, got {pages} pages in {units} units"
+    );
+    assert_eq!(paced_fallback_cause(&manager, "lag"), 0.0);
+    assert_eq!(restarted, None, "the build restarted during the departure");
+    assert!(manager.first_group_build.is_some());
+
+    let (mut primary_due, mut search) = (true, 0usize);
+    let mut replied = false;
+    for turn in 1..=20_000 {
+        let sealed = manager.first_group_commit_remaining == Some(0)
+            && manager.first_group_pending_writer().is_some();
+        owner_turn(&mut manager, sealed, &mut primary_due, &mut search).await;
+        if let Ok(result) = response.try_recv() {
+            result.expect("waiting policy command failed");
+            replied = true;
+            break;
+        }
+        assert!(turn < 20_000, "waiting policy command did not complete");
+    }
+    assert!(replied);
+    assert_eq!(paced_fallback_cause(&manager, "lag"), 0.0);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one departure and UPDATE order read top to bottom"
+)]
+async fn admitted_multi_chunk_update_gives_the_build_a_page_per_chunk_during_departure() {
+    use crate::manager::ROUTES_RECEIVED_CHUNK_SIZE;
+
+    let (mut manager, primary, expected, withdrawn, replaced) = departure_fixture();
+    let founder = receiver(1);
+    let (founder_tx, mut founder_rx) = mpsc::channel(16_384);
+    let mut up = test_peer_up(founder, 1, founder_tx);
+    let RibUpdate::PeerUp {
+        is_ebgp,
+        route_reflector_client,
+        sendable_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *is_ebgp = false;
+    *route_reflector_client = true;
+    *sendable_families = DUAL.to_vec();
+    manager.handle_update(up);
+    assert!(manager.first_group_build.is_some());
+    let third_ip = Ipv4Addr::new(192, 0, 2, 4);
+    let third = peer_v4(third_ip);
+    register_test_peer(&mut manager, third, 0);
+    let extra: Vec<Route> = (0..5_000u32)
+        .map(|i| {
+            route(
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0xcb00_7100 + i), 32)),
+                third_ip,
+                100,
+            )
+        })
+        .collect();
+    let mut final_expected = expected;
+    for entry in &extra {
+        final_expected.insert(entry.prefix, (third, 100));
+    }
+    let first_extra = extra[0].prefix;
+    let chunks = extra.len().div_ceil(ROUTES_RECEIVED_CHUNK_SIZE);
+    primary
+        .try_send(test_routes_received(third, extra))
+        .unwrap();
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+    });
+    assert!(manager.source_departure.is_some());
+    let mut admission_units = 0usize;
+    while manager.pending_route_batches.is_empty() {
+        assert!(manager.source_departure.is_some());
+        manager.poll_source_departure_turn();
+        admission_units += 1;
+        assert!(admission_units < 10_000, "UPDATE was never admitted");
+    }
+    assert!(manager.source_departure.is_some());
+    assert!(manager.first_group_build.is_some());
+    assert!(manager.grouped_member_of(founder).is_none());
+
+    let mut work_before = first_group_work();
+    let mut chunk_progress = Vec::with_capacity(chunks);
+    let mut chunk_turns = 0usize;
+    while !manager.pending_route_batches.is_empty() {
+        manager.poll_source_departure_turn();
+        let work_after = first_group_work();
+        chunk_progress.push((
+            work_after.0.saturating_sub(work_before.0),
+            work_after.1.saturating_sub(work_before.1),
+        ));
+        work_before = work_after;
+        chunk_turns += 1;
+        assert!(chunk_turns <= chunks + 2, "chunks did not finish");
+        assert!(
+            manager.first_group_retiring_slots().is_none(),
+            "the build restarted during chunk {chunk_turns}"
+        );
+        assert!(
+            manager.grouped_member_of(founder).is_none(),
+            "the build published before the departure and UPDATE finished"
+        );
+        assert!(founder_rx.try_recv().is_err());
+    }
+    assert_eq!(chunk_turns, chunks);
+    for (index, progress) in chunk_progress.iter().enumerate() {
+        assert!(
+            progress.0 + progress.1 > 0,
+            "chunk {} gave the build no private page",
+            index + 1
+        );
+    }
+    assert!(manager.source_departure.is_some());
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        assert!(manager.first_group_retiring_slots().is_none());
+        assert!(manager.grouped_member_of(founder).is_none());
+        assert!(founder_rx.try_recv().is_err());
+        admission_units += 1;
+        assert!(admission_units < 20_000, "departure did not finish");
+    }
+    assert!(manager.grouped_member_of(founder).is_none());
+    assert!(manager.loc_rib.get(&withdrawn).is_none());
+    assert!(manager.loc_rib.get(&replaced).is_some());
+    assert!(manager.loc_rib.get(&first_extra).is_some());
+    let actor = tokio::spawn(manager.run_actor());
+    assert_initial(&mut founder_rx, &final_expected, &DUAL).await;
+    assert!(founder_rx.try_recv().is_err());
+    let manager = finish_actor(primary, actor).await;
+    assert!(manager.loc_rib.get(&withdrawn).is_none());
+    assert!(manager.loc_rib.get(&replaced).is_some());
+    assert!(manager.loc_rib.get(&first_extra).is_some());
 }
