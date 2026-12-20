@@ -79,6 +79,7 @@ import math
 import re
 import sys
 from datetime import datetime, timezone
+from itertools import zip_longest
 from pathlib import Path
 from typing import Optional
 
@@ -213,7 +214,10 @@ def route_prefix_identity(meta: dict) -> tuple[dict, list[str]]:
         errors.append(
             "run metadata management route prefix mismatches stub 1 first route"
         )
-    return {"route_prefix": expected_prefix}, errors
+    identity = {"route_prefix": expected_prefix}
+    if meta.get("neighbor_churn"):
+        identity["neighbor_churn"] = True
+    return identity, errors
 
 
 def doctor_availability_detail(run_dir: Optional[str], record: dict) -> Optional[str]:
@@ -825,6 +829,8 @@ def parse_cycles(lines: list[str]) -> dict:
     number, per-trip evidence, trip windows (epoch seconds), abort records."""
     reload_issued: dict[int, float] = {}
     reload_complete: dict[int, float] = {}
+    # Keep the order and multiplicity that the timestamp maps discard.
+    reload_events: list[str] = []
     trips: dict[int, dict] = {}
     aborts: list[str] = []
     sample_scrape_failures = 0
@@ -843,10 +849,15 @@ def parse_cycles(lines: list[str]) -> dict:
         r = re.match(r"^reload (\d+) issued$", body)
         if r:
             reload_issued[int(r.group(1))] = ts
+            reload_events.append(body)
             continue
         r = re.match(r"^reload (\d+) complete$", body)
         if r:
             reload_complete[int(r.group(1))] = ts
+            reload_events.append(body)
+            continue
+        if body.startswith("churn "):
+            reload_events.append(body)
             continue
         r = re.match(r"^trip (\d+) (.+)$", body)
         if not r:
@@ -881,6 +892,7 @@ def parse_cycles(lines: list[str]) -> dict:
     return {
         "reload_issued": reload_issued,
         "reload_complete": reload_complete,
+        "reload_events": reload_events,
         "trips": trips,
         "aborts": aborts,
         "sample_scrape_failures": sample_scrape_failures,
@@ -1133,6 +1145,25 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
         "outbound_registration_wait": registration_wait_gate(rows, elapsed),
     }
 
+    observed = cycles["reload_events"]
+    if meta.get("neighbor_churn") or any(line.startswith("churn ") for line in observed):
+        phases = ("flowspec created", "flowspec selected", "flowspec deleted", "flowspec empty",
+                  "admitted", "retained", "restarting", "rejoined", "removed")
+        expected = (
+            event for n in range(1, planned_reloads + 1)
+            for event in (f"reload {n} issued", f"reload {n} complete",
+                          *(f"churn {n} {phase}" for phase in phases))
+        )
+        mismatch = next(
+            ({"expected": want, "observed": got}
+             for want, got in zip_longest(expected, observed) if want != got),
+            None,
+        )
+        gates["neighbor_churn"] = {
+            "value": {"planned": planned_reloads, "first_mismatch": mismatch},
+            "pass": meta.get("neighbor_churn") is True and planned_reloads > 0 and mismatch is None,
+        }
+
     all_pass = all(g["pass"] for g in gates.values())
     return {
         "verdict": "pass" if all_pass else "fail",
@@ -1190,6 +1221,10 @@ def main() -> int:
     if (isinstance(meta["sample_interval_sec"], bool)
             or meta["sample_interval_sec"] <= 0):
         print("error: sample_interval_sec must be positive", file=sys.stderr)
+        return 2
+
+    if not isinstance(meta.get("neighbor_churn", False), bool):
+        print("error: run.json neighbor_churn must be boolean", file=sys.stderr)
         return 2
 
     load_file = meta.get("management_load_file")

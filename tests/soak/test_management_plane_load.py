@@ -145,6 +145,42 @@ class ManagementPlaneLoadContracts(unittest.TestCase):
         self.assertEqual(load.validate_cli_json("neighbor", valid, 2, "p"), "cardinality")
         self.assertEqual(load.validate_cli_json("neighbor", b"{}", 3, "p"), "schema")
 
+    def test_churn_neighbor_cannot_replace_a_static_member(self):
+        roster = frozenset(("127.1.0.1", "127.1.0.2"))
+        first, second = ({"address": address, "is_dynamic": False} for address in sorted(roster))
+        extra = {"address": "127.1.0.3", "is_dynamic": True}
+
+        def check(*rows):
+            return load.validate_cli_json("neighbor", json.dumps(rows).encode(), 2, "p", roster)
+
+        self.assertEqual(check(second, first), "ok")
+        self.assertEqual(check(first, extra, second), "ok")
+        retained = dict(extra, is_dynamic=False, retention_only=True)
+        self.assertEqual(check(first, second, retained), "ok")
+        self.assertEqual(check(first, retained), "cardinality")
+        for bad in ((first,), (first, extra), (first, first, extra), (first, second, second),
+                    (first, second, extra, extra), (first, second, dict(extra, is_dynamic=False)),
+                    (first, second, dict(extra, address="127.1.0.4"))):
+            with self.subTest(rows=bad):
+                self.assertEqual(check(*bad), "cardinality")
+
+    def test_runner_excludes_only_the_extra_peers_counters(self):
+        runner = HERE / "run-soak-rs-flagship.sh"
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, ".metrics.prom").write_text(
+                'bgp_session_flaps_total{peer="127.1.0.1"} 2\n'
+                'bgp_session_flaps_total{peer="127.1.0.13"} 7\n'
+                'bgp_session_flaps_total{peer="127.1.0.14"} 1\n'
+            )
+            for mode, total in (("0", "10"), ("1", "3")):
+                result = subprocess.check_output(
+                    ["bash", "-c", 'source "$1"; prom_sum bgp_session_flaps_total "$CHURN_ADDR"',
+                     "runner-flaps-test", str(runner)],
+                    env={**os.environ, "SOAK_NEIGHBOR_CHURN": mode, "SOAK_PEERS": "12",
+                         "RUN_DIR_OVERRIDE": tmp}, text=True,
+                )
+                self.assertEqual(result, total)
+
     def test_policy_requires_object_with_chains_array(self):
         self.assertEqual(
             load.validate_cli_json("policy_stats", b'{"chains":[]}', 1, "p"),
