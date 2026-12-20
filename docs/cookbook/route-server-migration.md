@@ -321,8 +321,9 @@ Prerequisites and limitations:
   config change needed, but it reflects the table *now*, not what was
   actually sent. If the incumbent has `export table on` (an Adj-RIB-Out
   kept per protocol, at ~one table's memory cost per member), capture
-  that instead (`show route export table <member-channel> all`) for a
-  true sent-view; the converter accepts both (same text format).
+  that instead (`show route export table <member-protocol>.ipv4 all`, or
+  `.ipv6` for IPv6) for a true sent-view; the converter accepts both
+  (same text format).
 - The view is pre-encoding: locally-originated routes carry no
   `BGP.as_path` / `BGP.next_hop` / `BGP.origin` — those fields are
   omitted, never fabricated. A transparent route server neither prepends
@@ -610,6 +611,36 @@ snapshots, daemon versions/configurations, and report for qualification.
 
 8. Cut member sessions in small batches. Keep the incumbent read-only during the
    first batch so advertised-view diffs remain available.
+
+### Rolling back a batch
+
+While the incumbent still holds Established sessions for the batch (step 8),
+rolling back is make-before-break:
+
+1. **Re-enable export on the incumbent** for the batch members (for BIRD, restore
+   `export` on those protocols and run `birdc configure`). Confirm each member
+   receives the incumbent's routes before touching `rustbgpd` — the member now
+   holds both paths with zero route loss and zero session flaps.
+2. **Stop advertising from `rustbgpd`:**
+   - **Soft rollback (return to receive-only shadow, zero flaps):** switch the
+     member's export chain to a deny-all policy (such as `shadow-receive-only`
+     from the [shadow pilot](route-server-shadow-pilot.md#the-shadow-config)):
+     ```bash
+     rbgp policy chain set-export --neighbor <member> shadow-receive-only
+     ```
+     `rustbgpd` withdraws its routes while keeping both BGP sessions Established
+     so diffs and `rbgp doctor` remain available.
+   - **Hard rollback (park the member down):** disable the neighbor so
+     `rustbgpd` sends Cease/2 (`Administrative Shutdown`) and persists
+     `admin_down = true` across restarts:
+     ```bash
+     rbgp neighbor <member> disable --reason "rollback to incumbent"
+     ```
+3. **Verify on the member:** confirm `rbgp rib sent <member>` is empty (or
+   `rbgp summary` shows `Idle (Admin)` after `disable`), and confirm the member
+   still holds its full route count from the incumbent with zero incumbent flaps.
+   Re-enable later with `rbgp neighbor <member> enable` or restore its export
+   chain once the cause is fixed.
 
 [openbgpd-bgpctl-out]: https://man.openbsd.org/OpenBSD-7.7/bgpctl.8#out
 [openbgpd-dump]: https://man.openbsd.org/OpenBSD-7.7/bgpd.conf.5#dump

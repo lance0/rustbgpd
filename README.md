@@ -145,8 +145,10 @@ checksum verification, and image architecture availability.
 
 - **Install a release:** follow the [deployment guide](docs/how-to/deployment.md#install)
   for packages, tarballs, Docker, and systemd.
-- **Build from source:** follow [Contributing](CONTRIBUTING.md#development-setup)
-  for the Rust toolchain and build prerequisites.
+- **Build from source:** build just the daemon and CLI with the
+  [quickstart build command](docs/tutorials/quickstart.md#or-build-from-source),
+  or follow [Contributing](CONTRIBUTING.md#development-setup) for full
+  workspace development.
 - **Configure real peers:** start with the [host quickstart](docs/tutorials/quickstart.md)
   or a [scenario recipe](docs/cookbook/README.md).
 
