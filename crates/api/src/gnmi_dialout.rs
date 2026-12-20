@@ -29,6 +29,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
+use futures::FutureExt;
 use rustbgpd_telemetry::BgpMetrics;
 use tokio::task::AbortHandle;
 use tokio_stream::StreamExt;
@@ -722,6 +723,21 @@ enum PublishState {
 enum PublishEvent {
     Headers(Result<(), tonic::Status>),
     Message(Result<Option<crate::gnmi_dialout_proto::PublishResponse>, tonic::Status>),
+    OutboundEnded { cancelled: bool },
+    QueueTick,
+}
+
+async fn next_session_event(
+    events: &mut (impl futures::Stream<Item = PublishEvent> + Unpin),
+    ended: &mut tokio::sync::oneshot::Receiver<()>,
+    observation: &mut tokio::time::Interval,
+) -> Option<PublishEvent> {
+    tokio::select! {
+        biased;
+        event = events.next() => event,
+        result = ended => Some(PublishEvent::OutboundEnded { cancelled: result.is_err() }),
+        _ = observation.tick() => Some(PublishEvent::QueueTick),
+    }
 }
 
 /// Mark the session connected once: either Publish response headers arrived,
@@ -917,9 +933,7 @@ async fn publish_session(
     let session_started = tokio::time::Instant::now();
     let mut connected = false;
 
-    // Every ending reports a recorded subscription failure. A collector that
-    // closes its response stream at request EOF makes the inbound end ready
-    // alongside `ended_rx`, and either branch may win.
+    // Every ending reports a recorded subscription failure, even at simultaneous EOF.
     let session_end = |cancelled: bool, connected: bool| {
         session_end_outcome(
             failure
@@ -945,64 +959,67 @@ async fn publish_session(
     let mut observed_progress = 0_u64;
     let mut stall_deadline: Option<tokio::time::Instant> = None;
     loop {
-        tokio::select! {
-            _ = queue_observation.tick() => {
-                series.write(|metrics, name| refresh_queue_depth(metrics, name, &queue_probe));
-                if !connected
-                    && handed_over.load(Ordering::Relaxed)
-                    && session_started.elapsed() >= QUEUE_OBSERVATION_INTERVAL
-                {
-                    mark_connected(series, target, permission_warnings, &mut connected);
-                }
-                if queued_data_stalled(
-                    &queue_probe,
-                    &outbound_progress,
-                    &mut observed_progress,
-                    &mut stall_deadline,
-                ) {
-                    debug!(
-                        target = %target.name,
-                        "gNMI dial-out queued data made no progress; reconnecting"
-                    );
-                    return finish_session(
-                        Err(SessionError::Transport {
-                            status: tonic::Status::deadline_exceeded(
-                                "queued dial-out data made no progress",
-                            ),
-                            handed_over: handed_over.load(Ordering::Relaxed),
-                        }),
-                        connected,
-                    );
-                }
+        match next_session_event(&mut publish_events, &mut ended_rx, &mut queue_observation).await {
+            Some(PublishEvent::Headers(Ok(()))) => {
+                mark_connected(series, target, permission_warnings, &mut connected);
+                debug!(
+                    target = %target.name,
+                    "gNMI dial-out Publish response headers received"
+                );
+                continue;
             }
-            ended = &mut ended_rx => {
+            Some(PublishEvent::Headers(Err(status))) => {
+                debug!(target = %target.name, error = %status, "gNMI dial-out Publish failed");
+                return finish_session(stream_error(status, connected), connected);
+            }
+            Some(PublishEvent::Message(Ok(None))) | None => {
+                return finish_session(session_end(false, connected), connected);
+            }
+            Some(PublishEvent::Message(Err(status))) => {
+                debug!(target = %target.name, error = %status, "gNMI dial-out stream error");
+                return finish_session(stream_error(status, connected), connected);
+            }
+            Some(PublishEvent::OutboundEnded { cancelled }) => {
                 debug!(
                     target = %target.name,
                     "gNMI dial-out outbound stream ended; reconnecting to resync"
                 );
-                return finish_session(session_end(ended.is_err(), connected), connected);
+                return finish_session(session_end(cancelled, connected), connected);
             }
-            event = futures::StreamExt::next(&mut publish_events) => match event {
-                Some(PublishEvent::Headers(Ok(()))) => {
-                    mark_connected(series, target, permission_warnings, &mut connected);
-                    debug!(
-                        target = %target.name,
-                        "gNMI dial-out Publish response headers received"
-                    );
+            Some(PublishEvent::Message(Ok(Some(_flow_control)))) => {
+                // A steady flow of messages must not starve the watchdog.
+                if queue_observation.tick().now_or_never().is_none() {
+                    continue;
                 }
-                Some(PublishEvent::Headers(Err(status))) => {
-                    debug!(target = %target.name, error = %status, "gNMI dial-out Publish failed");
-                    return finish_session(stream_error(status, connected), connected);
-                }
-                Some(PublishEvent::Message(Ok(Some(_flow_control)))) => {}
-                Some(PublishEvent::Message(Ok(None))) | None => {
-                    return finish_session(session_end(false, connected), connected);
-                }
-                Some(PublishEvent::Message(Err(status))) => {
-                    debug!(target = %target.name, error = %status, "gNMI dial-out stream error");
-                    return finish_session(stream_error(status, connected), connected);
-                }
-            },
+            }
+            Some(PublishEvent::QueueTick) => {}
+        }
+        series.write(|metrics, name| refresh_queue_depth(metrics, name, &queue_probe));
+        if !connected
+            && handed_over.load(Ordering::Relaxed)
+            && session_started.elapsed() >= QUEUE_OBSERVATION_INTERVAL
+        {
+            mark_connected(series, target, permission_warnings, &mut connected);
+        }
+        if queued_data_stalled(
+            &queue_probe,
+            &outbound_progress,
+            &mut observed_progress,
+            &mut stall_deadline,
+        ) {
+            debug!(
+                target = %target.name,
+                "gNMI dial-out queued data made no progress; reconnecting"
+            );
+            return finish_session(
+                Err(SessionError::Transport {
+                    status: tonic::Status::deadline_exceeded(
+                        "queued dial-out data made no progress",
+                    ),
+                    handed_over: handed_over.load(Ordering::Relaxed),
+                }),
+                connected,
+            );
         }
     }
 }
@@ -1782,6 +1799,25 @@ mod tests {
                 .unwrap_or_else(PoisonError::into_inner)
                 .push(tokio::time::Instant::now());
             Err(Status::unimplemented("stream refused"))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_refusal_precedes_queue_observation() {
+        let (_sender, mut ended) = tokio::sync::oneshot::channel();
+        let mut observation = tokio::time::interval(QUEUE_OBSERVATION_INTERVAL);
+        observation.tick().await;
+        // Repeat the tie to catch randomized selection.
+        for _ in 0..64 {
+            advance_to(tokio::time::Instant::now() + QUEUE_OBSERVATION_INTERVAL).await;
+            let mut events = tokio_stream::iter([PublishEvent::Headers(Err(
+                Status::unimplemented("stream refused"),
+            ))]);
+            assert!(matches!(
+                next_session_event(&mut events, &mut ended, &mut observation).await,
+                Some(PublishEvent::Headers(Err(_)))
+            ));
+            assert!(observation.tick().now_or_never().is_some());
         }
     }
 
@@ -2651,6 +2687,39 @@ mod tests {
             2,
             "a terminal subscription error behind blocked data did not recover after 600 s"
         );
+        manager.apply(&[]);
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn http2_keepalive_reconnects_when_collector_never_sends_frames() {
+        let (reservation, addr) = reserve_port(None);
+        let listener = reservation.listen(1024).expect("serve collector");
+        let attempts = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let accepted = Arc::clone(&attempts);
+        let server = tokio::spawn(async move {
+            let _first = listener.accept().await.unwrap();
+            accepted.fetch_add(1, Ordering::SeqCst);
+            let _second = listener.accept().await.unwrap();
+            accepted.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<()>().await;
+        });
+        let mut manager = DialoutManager::new(test_service(), BgpMetrics::new());
+        let started = tokio::time::Instant::now();
+        manager.apply(&[test_target("no-http2-frames", addr)]);
+        assert_eq!(
+            advance_until_attempts(&attempts, 1, 100, Duration::from_millis(10)).await,
+            1
+        );
+
+        advance_to(started + HTTP2_KEEPALIVE_INTERVAL).await;
+        assert_eq!(
+            advance_until_attempts(&attempts, 2, 30, Duration::from_secs(1)).await,
+            2,
+            "missing PONG did not trigger a reconnect"
+        );
+        assert!(started.elapsed() >= HTTP2_KEEPALIVE_INTERVAL + HTTP2_KEEPALIVE_TIMEOUT);
+        assert!(started.elapsed() < QUEUED_DATA_STALL_TIMEOUT);
         manager.apply(&[]);
         server.abort();
     }
