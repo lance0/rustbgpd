@@ -5409,8 +5409,13 @@ connection attempt, which retries with backoff.
 never affects BGP operation: each target retries independently with capped
 exponential backoff, logs one `warn` per outage (`debug` for repeated
 retries), and surfaces its state as the `gnmi_dialout_connected{target}`
-gauge. Every (re)connection starts a fresh subscription — collectors
-resync from the initial snapshot exactly as a dial-in reconnect would.
+gauge. Connection establishment (including TLS) is bounded to ten seconds;
+collectors need not send response headers. A 120-second local queue-progress
+watchdog reconnects a stalled target, and session exit aborts the old
+transport tasks. Every (re)connection starts a fresh subscription — collectors
+resync from the initial snapshot exactly as a dial-in reconnect would. See
+[gNMI dial-out collector unreachable](operations.md#gnmi-dial-out-collector-unreachable)
+for the timers and limits.
 
 **Reload.** Reload-applied: SIGHUP reconciles targets in place (removed
 targets stop and their gauge series is reaped, added targets start,

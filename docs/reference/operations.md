@@ -1959,14 +1959,32 @@ unreachable and one `info` when it (re)connects; repeated retries log at
 connection state and `gnmi_dialout_resync_total{target}` for established
 sessions that ended and entered the fresh-snapshot reconnect path; failed dials
 do not increment it. A connected target whose `gnmi_dialout_queue_depth`
-stays elevated or whose `time() - gnmi_dialout_last_publish_timestamp_seconds`
-keeps growing is not making healthy publish progress even if its connection
-gauge remains 1. Publish establishment is bounded, HTTP/2 keepalive is
-enabled, and a session whose queued subscription data makes no outbound
-progress is torn down and reconnected. The timestamp records a response
-handed to the local gRPC transport, not a collector acknowledgement;
-`PublishResponse` remains reserved and no remote-apply acknowledgement
-exists. Every (re)connection restarts the subscription, so the
+stays elevated is not keeping up with the local subscription queue.
+`time() - gnmi_dialout_last_publish_timestamp_seconds` measures the last
+response handed to the local gRPC transport, not collector acknowledgement:
+`PublishResponse` remains reserved and there is no remote-apply acknowledgement.
+An idle `ON_CHANGE` subscription and a `SAMPLE` interval naturally have no new
+handoff, so a growing age alone is not a stall.
+
+Connection establishment, including the TLS handshake, is bounded to ten
+seconds. Collectors need not send anything on the response stream, and
+response headers are optional: a receive-only collector can omit them and still
+receive the stream. No header deadline applies for that reason. HTTP/2
+keepalive PINGs run every six minutes (above grpc-go's default five-minute
+minimum client interval) and TCP keepalive probes start after 30 seconds idle
+with a 10-second interval and three retries. A session is torn down and
+reconnected when its local subscription queue stays non-empty while no response
+is handed to the outbound stream for 120 seconds. The queue count includes
+terminal subscription errors even after the producer exits. This watchdog
+observes only the local queue and dequeue progress: it does not measure
+individual bytes, confirm delivery, or detect a single large response already
+buffered by the transport when the subscription queue is empty. A queue stall
+or transport failure grows the retry backoff instead of resetting it; a
+subscription error after data was handed to the transport resets it. Session
+end and target removal abort that session's transport tasks, so an obsolete
+connection cannot keep sending beside its replacement.
+
+Every (re)connection restarts the subscription, so the
 collector resyncs from a fresh initial snapshot + `sync_response` — the
 disconnect window is not replayed (same contract as a dial-in Subscribe
 reconnect; BMP, Prometheus, and the daemon logs are the durable record).
@@ -3365,9 +3383,9 @@ and the daemon logs are the durable record.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `gnmi_dialout_connected{target}` | 1 while the dial-out Publish stream to this `[gnmi_dialout]` target is established, 0 while disconnected/retrying. Refreshed on both transitions; the series exists (at 0) from startup even when the collector is down, and is reaped when the target is removed from config (SIGHUP) |
-| `gnmi_dialout_resync_total{target}` | Established Publish sessions that ended and entered the reconnect path, where the next connection starts a fresh initial snapshot. Failed dials do not increment it; the series exists at 0 from startup and is reaped with the target |
-| `gnmi_dialout_queue_depth{target}` | SubscribeResponse items waiting in the bounded local subscription queue. Sustained non-zero depth identifies a target whose transport is not keeping up; it returns to 0 on disconnect and the series is reaped with the target |
+| `gnmi_dialout_connected{target}` | 1 while the dial-out transport (TCP/TLS/HTTP-2 plus local subscription) is established, 0 while disconnected or retrying. It rises before optional Publish response headers. Refreshed on both transitions; the series exists (at 0) from startup even when the collector is down, and is reaped when the target is removed from config (SIGHUP) |
+| `gnmi_dialout_resync_total{target}` | Established dial-out sessions that ended and entered the reconnect path, where the next connection starts a fresh initial snapshot. Failed dials do not increment it; the series exists at 0 from startup and is reaped with the target |
+| `gnmi_dialout_queue_depth{target}` | SubscribeResponse items waiting in the bounded local subscription queue, including terminal errors. Sustained non-zero depth identifies a target whose transport is not consuming the queue; it returns to 0 on disconnect and the series is reaped with the target |
 | `gnmi_dialout_last_publish_timestamp_seconds{target}` | Unix time the last SubscribeResponse was handed to the local gRPC transport, or 0 before the first publish. Use `time() - <metric>` for publish age. This is not a collector acknowledgement; the series is reaped with the target |
 
 ### BMP
