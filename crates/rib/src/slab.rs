@@ -21,10 +21,10 @@
 
 use crate::adj_rib_out::{RetirementCheckpoint, RetirementProgress};
 
-/// Slots per segment: 64Ki routes. One segment holds 6.5 MiB of 104-byte
-/// unicast bodies, 9 MiB of 144-byte VPN bodies or 8.5 MiB of 136-byte
-/// labeled-unicast bodies.
-pub(crate) const SEGMENT: usize = 1 << 16;
+/// Receivers often grow together in one UPDATE. Bound each copy to one
+/// segment: 416 KiB of unicast, 576 KiB of VPN or EVPN, 544 KiB of labeled
+/// routes on 64-bit Linux.
+pub(crate) const SEGMENT: usize = 1 << 12;
 
 /// Dense storage for route bodies addressed by `u32` handles.
 ///
@@ -254,6 +254,13 @@ impl<T> RouteSlab<T> {
     pub(crate) fn release_with(&mut self, checkpoint: &mut impl RetirementCheckpoint) {
         self.retire_with(checkpoint);
 
+        // A large reservation can leave many empty segments, even if
+        // there were no live slots to retire.
+        while let Some(segment) = self.segments.pop() {
+            checkpoint.checkpoint(RetirementProgress::Boundary);
+            drop(segment);
+            checkpoint.checkpoint(RetirementProgress::Boundary);
+        }
         let segments = std::mem::take(&mut self.segments);
         checkpoint.checkpoint(RetirementProgress::Boundary);
         drop(segments);
@@ -466,6 +473,23 @@ mod tests {
             last,
             "the existing free slot remains reusable"
         );
+    }
+
+    #[test]
+    fn large_reserve_and_release_bracket_each_segment() {
+        for rows in [150_000_usize, 1_000_000] {
+            let mut slab = RouteSlab::<u32>::default();
+            let mut checkpoints = 0;
+            slab.reserve_with(rows, &mut || checkpoints += 1);
+            let segments = rows.div_ceil(SEGMENT);
+            assert_eq!(slab.segments.len(), segments);
+            assert!(slab.capacity() >= rows);
+            assert_eq!(checkpoints, 2 * segments);
+            let mut releases = 0;
+            slab.release_with(&mut || releases += 1);
+            assert!(releases >= 2 * segments, "{segments} segments: {releases}");
+            assert_eq!(slab.capacity(), 0);
+        }
     }
 
     #[test]

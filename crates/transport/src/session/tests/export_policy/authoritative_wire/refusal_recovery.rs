@@ -1,6 +1,7 @@
 //! Exercise the registration's native export encoder and read only the
 //! decoded output. No refusal keys are seeded into the RIB.
 use super::*;
+use rustbgpd_rib::ExportPolicyCohortOutcome::{self, Committed, RequiresAuthoritativePerPeerApply};
 
 fn adjusted_policy(tag: u32) -> PolicyChain {
     let entries = [0, 1]
@@ -93,7 +94,7 @@ async fn change_policy(
     primary: &mpsc::Sender<RibUpdate>,
     peers: [PeerId; 2],
     restore: bool,
-    clean: bool,
+    clean: Option<ExportPolicyCohortOutcome>,
 ) {
     let previous = group(primary, peers[0]).await.unwrap();
     assert!(previous.starts_with("group:"));
@@ -110,7 +111,7 @@ async fn change_policy(
             export_policy: Some(next.clone()),
         })
         .into();
-    if clean {
+    if let Some(expected) = &clean {
         let (reply, result) = oneshot::channel();
         primary
             .try_send(RibUpdate::ReplacePeerExportPolicies {
@@ -119,39 +120,36 @@ async fn change_policy(
                 reply,
             })
             .unwrap();
-        assert_eq!(
-            result.await.unwrap().unwrap(),
-            rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
-                prepared_batch: None
-            }
-        );
+        assert_eq!(&result.await.unwrap().unwrap(), expected);
     }
-    if restore {
-        let (reply, response) = oneshot::channel();
-        primary
-            .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
-                replacements,
-                reply,
-            })
-            .await
-            .unwrap();
-        assert_eq!(
-            response.await.unwrap().unwrap(),
-            [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored {
-                original_matched: false,
-                peer
-            })
-        );
-    } else {
-        let (reply, response) = oneshot::channel();
-        primary
-            .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-                replacements,
-                reply,
-            })
-            .await
-            .unwrap();
-        assert_eq!(response.await.unwrap().unwrap(), []);
+    if clean != Some(Committed) {
+        if restore {
+            let (reply, response) = oneshot::channel();
+            primary
+                .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                })
+                .await
+                .unwrap();
+            assert_eq!(
+                response.await.unwrap().unwrap(),
+                [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored {
+                    original_matched: false,
+                    peer
+                })
+            );
+        } else {
+            let (reply, response) = oneshot::channel();
+            primary
+                .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                    replacements,
+                    reply,
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.await.unwrap().unwrap(), []);
+        }
     }
     let destination = group(primary, peers[0]).await.unwrap();
     assert_ne!(destination, previous);
@@ -233,7 +231,7 @@ async fn exercise_receiver_history() {
             "{peer}: missing native refusal: {counters:?}"
         );
     }
-    change_policy(&primary, peers, false, false).await;
+    change_policy(&primary, peers, false, None).await;
     assert_phase(
         &primary,
         &mut members,
@@ -246,7 +244,7 @@ async fn exercise_receiver_history() {
     .await;
     send_input(&primary, vec![], true).await;
     assert_phase(&primary, &mut members, &mut states, &[], &[0], NEW, &[1]).await;
-    change_policy(&primary, peers, true, false).await;
+    change_policy(&primary, peers, true, None).await;
     assert_phase(&primary, &mut members, &mut states, &[1], &[], OLD, &[1]).await;
     drop((primary, query, members));
     actor.await.unwrap();
@@ -331,10 +329,21 @@ async fn re_permit_extended_route(
         )
     };
     let before = rejections();
-    // Re-permitting changes the key set. The clean inventory must hand off
-    // before probing. The authoritative writer must make a fresh decision.
-    change_policy(tx, peers, true, true).await;
-    assert!(clean_fallbacks(metrics, "inventory_rejected") > 0.0);
+    // Only an incompatible receiver forces handoff. The probe must use
+    // the current path, not the refusal recorded before the denial.
+    let expected = if both_capable {
+        Committed
+    } else {
+        RequiresAuthoritativePerPeerApply {
+            prepared_batch: None,
+        }
+    };
+    change_policy(tx, peers, true, Some(expected)).await;
+    assert_eq!(
+        clean_fallbacks(metrics, "exact_export") > 0.0,
+        !both_capable
+    );
+    assert!(clean_fallbacks(metrics, "inventory_rejected") < f64::EPSILON);
     for (i, member) in members.iter_mut().enumerate() {
         let delta = member.read_delta().await;
         let n = if i == 0 || both_capable { 2 } else { 1 };
@@ -491,10 +500,16 @@ async fn member_refusal(rs: bool, clean: bool) {
     send_input(&tx, routes(65009), false).await;
     dirty_prestage::settle(&tx, 2).await;
     capture(&mut members, OLD, None).await;
-    change_policy(&tx, peers, false, clean).await;
+    change_policy(
+        &tx,
+        peers,
+        false,
+        clean.then_some(RequiresAuthoritativePerPeerApply {
+            prepared_batch: None,
+        }),
+    )
+    .await;
     if clean && rs {
-        // Unlike a re-permit, removing the rewrite preserves both keys,
-        // so this handoff must come from the actual encoder probe.
         assert!(clean_fallbacks(&metrics, "exact_export") > 0.0);
     }
     // The refused receiver may get its own repair after the batch reply.

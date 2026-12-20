@@ -1015,34 +1015,43 @@ An export-policy change moves sessions between update groups, because the
 export chain is part of a group's identity. The peer manager hands the
 changed sessions to the RIB, which moves them by one of three paths.
 
-- **Clean cohort: bounded turns.** A clean, unicast-only, single-best
+- **Clean cohort: paged comparison and commit.** A clean, unicast-only, single-best
   cohort moves as one transaction split into actor polls
   ([ADR-0105](../adr/0105-grouped-export-policy-transition.md);
   [receipt](../perf/prestaged-transition-inventory-2026-10.md), 700 peers,
   400,400 prefixes). Clean means grouped to grouped across one pair of
   groups, with no dirty member, Add-Path, per-client best, ORF,
   RT-Constrain, VPN or other private family, and no route blocked by a
-  role's OTC check in either group. Both groups must filter the same routes
-  for the same reasons (`stable_denials`). An outstanding encoding refusal
-  also prevents a clean move. Once a policy move or resync settles a denied
+  role's OTC check in either group. Up to 1,024 prefixes in total can
+  switch between permitted and denied if no moving client has an outbound
+  prefix limit. For a newly permitted route, the old denial must match
+  the current best route's source peer and input path ID. For a new
+  denial, the old advertisement must match the source peer, and the
+  current best route must match both the source peer and the input path
+  ID. Clients receive announcements under the new rules and
+  withdrawals only for routes they held under the old rules, including
+  split horizon and route-server control. A new denial generates one
+  event per client except the source. Renaming the policy keeps the
+  denial history and counts new evaluations under the new name.
+  An outstanding encoding refusal prevents a
+  clean move. Once a policy move or resync settles a denied
   prefix for a client with no remaining route to advertise, the earlier
   refusal no longer blocks that client's next reload.
-  The check scans the smaller of
-  the two filtered-route tables, up to 16,384 allocated hash buckets
-  (14,336 routes) or 16,384 ordered entries. If both tables retain larger
-  allocations, even a few remaining denials can cause a handoff. Two empty
-  tables need no scan. The path covers changes that alter attributes
-  only; a change in what is filtered, or a check refused by that bound,
-  takes one of the paths below. A poll works in strides of
-  1,024 routes or eight
+  The RIB checks the new denial table against the old group. If the
+  new table exceeds the scan limit, the old table can still prove an
+  unchanged set. The scan covers at most 16,384 hash buckets (14,336
+  routes) or 16,384 ordered entries. Each client's old history check
+  covers at most 16,384 denials. A check above these bounds or a
+  withdrawal without a matching denial sends the cohort to one of the
+  paths below. A poll works in strides of 1,024 routes or eight
   members and keeps taking strides until a nominal 25 ms budget is spent,
   so several strides can run in one poll
   (`commit_flush_uses_full_poll_budget_before_parking` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
-  The strides are not caps on a poll. One snapshot step can still walk a
-  whole table in one poll: the destination table's keys, when no pre-staged
-  inventory can be used (`begin_clean_policy_transition_inventory` in
-  [`policy_transition.rs`](../../crates/rib/src/manager/update_groups/policy_transition.rs)).
+  The strides are not caps on a poll. The RIB rechecks all keys changed
+  between preparation and commit in one turn. It also installs each
+  client's route-server control index in one step. If the RIB cannot use
+  a prepared inventory, it compares destination slots in pages under the fence.
   A new destination group reads the Loc-RIB in pages, one per poll.
   The last commit poll settles pending End-of-RIB markers and helper-stale
   withdrawals for the movers. The RIB
@@ -1477,6 +1486,22 @@ session end behind a claimed export-policy change:
   with periodic primary-queue reads (BMP statistics, EVPN dataplane
   queries) that re-hold the queue. A mass disconnect during a build
   exceeds the window of eight and holds the queue.
+
+### What paced source departure and reload builds hold
+
+A large source departure or an accepted export-policy reload build splits its work into pages, but neither has a limit in seconds. Page limits bound one poll, not the job's length.
+
+| Source departure | While the job is live |
+| --- | --- |
+| Still answered | Readiness between polls. Between pages, eligible installed-chain reads can pass; best-path lookups and receiver-free explanations can pass for families the job does not hold, subject to pending teardown and expiry ordering. One unrelated unicast UPDATE can pass between pages. |
+| Waits | Session changes, commands, other reads and summaries, resyncs, replays, builds, End-of-RIB markers, and timers that would send anything. Graceful-restart, LLGR, refresh-window and selection timers keep their original deadlines. |
+
+| Accepted reload build | While the job is live |
+| --- | --- |
+| Still answered | Readiness. Affected peers and members of touched groups retain acceptance-time summaries; unrelated summaries stay live. Ordinary unicast UPDATEs from other peers apply under the old policy between pages. Initial replays, resyncs and marker retries can progress before the build starts holding the queue for commit. |
+| Waits | General reads, session changes, incoming End-of-RIB, refresh and policy commands, and commit. Before the build holds the queue for commit, a due timer can fire between pages. Once it holds the queue, only non-sending End-of-RIB hold and conditional-advertisement expiry can run; graceful-restart, LLGR, refresh and selection expiry wait. |
+
+Turns grow with the table and receiver count. Source departure input pages visit up to 1,024 source slots or conflict keys; private pages spend up to 1,024 retirement units; delivery width depends on receiver shape and queue pressure. A reload build construction page visits at most 1,024 physical Loc-RIB buckets or repair keys, and input during the build can add repair pages. Its final inventory comparison, membership changes and outbound commit run together without paging in one turn that grows with the table size and the number of clients. Expect duration proportional to these counts, not a fixed timeout.
 
 ## Invariants
 

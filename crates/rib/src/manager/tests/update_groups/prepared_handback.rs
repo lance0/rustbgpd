@@ -1,7 +1,6 @@
 //! Completed prepared export destinations handed across a pre-commit clean
 //! transition fallback to the authoritative fallback and settled once.
 
-use super::commit_source_retirement::one_prefix_chain;
 use super::*;
 use crate::PeerExportPolicyReplacement;
 use crate::manager::slice_timing::group_work;
@@ -9,16 +8,30 @@ use crate::update::{CohortPreparation, DestinationPreparation, ExportPolicyCohor
 use rustbgpd_policy::NextHopAction;
 use std::num::NonZeroU64;
 
+const DENIED_BLOCK_ROUTES: u32 = 2_048;
+
 fn row(index: u32) -> Ipv4Prefix {
-    Ipv4Prefix::new(Ipv4Addr::from(0xC633_0000 + (index << 8)), 24)
+    Ipv4Prefix::new(Ipv4Addr::from(0xC630_0000 + (index << 8)), 24)
 }
 
-/// Ten-term export filter (1 exact deny + 8 exact prefix tag permits + 1 default
-/// tagged permit): exceeds `bounded_reload_policy`'s 2-term cap, so rebuilding in
-/// authoritative fallback would be synchronous.
-fn ten_term_filter(denied: u32, default_tag: u32) -> PolicyChain {
+fn block_13(block: u32) -> Ipv4Prefix {
+    Ipv4Prefix::new(Ipv4Addr::from(0xC630_0000 + (block << 19)), 13)
+}
+
+fn deny_block_statement(block: u32) -> PolicyStatement {
+    let mut stmt = deny_statement(block_13(block));
+    stmt.ge = Some(24);
+    stmt.le = Some(24);
+    stmt
+}
+
+/// Ten-term export filter (1 `/13` block deny covering 2,048 `/24`s + 8 exact
+/// prefix tag permits + 1 default tagged permit): exceeds both the clean
+/// transition's 1,024 changed-denial cap and `bounded_reload_policy`'s 2-term
+/// cap, so rebuilding in authoritative fallback would be synchronous.
+fn ten_term_filter(denied_block: u32, default_tag: u32) -> PolicyChain {
     let mut entries = Vec::with_capacity(10);
-    entries.push(deny_statement(row(denied)));
+    entries.push(deny_block_statement(denied_block));
     for i in 0..8_u32 {
         let mut permit = deny_statement(row(500 + i));
         permit.action = PolicyAction::Permit;
@@ -33,6 +46,19 @@ fn ten_term_filter(denied: u32, default_tag: u32) -> PolicyChain {
     PolicyChain::new(vec![Policy {
         entries,
         default_action: PolicyAction::Deny,
+    }])
+}
+
+fn one_row_tag_chain(community: u32) -> PolicyChain {
+    let mut first = deny_statement(row(0));
+    first.action = PolicyAction::Permit;
+    first.modifications.communities_add.push(community);
+    let mut rest = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    rest.prefix = None;
+    rest.action = PolicyAction::Permit;
+    PolicyChain::new(vec![Policy {
+        entries: vec![first, rest],
+        default_action: PolicyAction::Permit,
     }])
 }
 
@@ -212,11 +238,11 @@ fn setup_handed_back<'a>(
 /// back with its batch ID, and authoritative adopts it with zero rebuilds.
 #[tokio::test]
 async fn changed_denial_ten_term_filter_stages_destination_once_across_sizes() {
-    let old = ten_term_filter(3, 0xFDE8_2101);
-    let new = ten_term_filter(4, 0xFDE8_2101);
+    let old = ten_term_filter(0, 0xFDE8_2101);
+    let new = ten_term_filter(1, 0xFDE8_2101);
     let batch_id = NonZeroU64::new(101).unwrap();
 
-    for (members, rows) in [(8_usize, 1024_u32), (8, 4096), (32, 1024), (32, 4096)] {
+    for (members, rows) in [(8_usize, 4096_u32), (8, 8192), (32, 4096), (32, 8192)] {
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&old, members, 0, None, None);
         let mut views = populate_rows(&mut manager, &mut writers, rows);
@@ -309,9 +335,9 @@ async fn changed_denial_ten_term_filter_stages_destination_once_across_sizes() {
 
         for (writer, view) in writers.iter_mut().zip(&mut views) {
             apply_wire_updates(writer, view);
-            assert_eq!(view.len(), (rows - 1) as usize);
-            assert!(view.contains_key(&(Prefix::V4(row(3)), 0)));
-            assert!(!view.contains_key(&(Prefix::V4(row(4)), 0)));
+            assert_eq!(view.len(), (rows - DENIED_BLOCK_ROUTES) as usize);
+            assert!(view.contains_key(&(Prefix::V4(row(0)), 0)));
+            assert!(!view.contains_key(&(Prefix::V4(row(DENIED_BLOCK_ROUTES)), 0)));
         }
     }
 }
@@ -460,8 +486,8 @@ async fn next_hop_only_change_builds_destination_once_instead_of_three_times() {
     reason = "compares pre-Clean and sealed-seam churn through handback against an authoritative oracle"
 )]
 async fn churn_between_prepare_and_fallback_and_in_seam_matches_authoritative() {
-    let old = one_prefix_chain(0xFDE8_2101);
-    let new = one_prefix_chain(0xFDE8_2102);
+    let old = one_row_tag_chain(0xFDE8_2101);
+    let new = one_row_tag_chain(0xFDE8_2102);
     let batch_id = NonZeroU64::new(303).unwrap();
 
     for (members, rows) in [(8_usize, 64_u32), (8, 1024), (32, 64), (32, 1024)] {
@@ -697,14 +723,14 @@ async fn churn_between_prepare_and_fallback_and_in_seam_matches_authoritative() 
     reason = "covers every prepared-table handback release path in one shared fixture"
 )]
 async fn every_prepared_handback_release_path_cleans_up_once() {
-    let old = ten_term_filter(3, 0xFDE8_2101);
-    let new = ten_term_filter(4, 0xFDE8_2101);
+    let old = ten_term_filter(0, 0xFDE8_2101);
+    let new = ten_term_filter(1, 0xFDE8_2101);
     let batch_id = NonZeroU64::new(404).unwrap();
 
     // 4a. Normal end + idempotent second settlement (no double release).
     {
         let (mut manager, peers, _writers, gid) =
-            setup_handed_back(&old, &new, batch_id, 128).await;
+            setup_handed_back(&old, &new, batch_id, 4096).await;
         let (reply, mut auth_rx) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements: batch_replacements(&peers, &new),
@@ -731,7 +757,7 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
     {
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&old, 4, 0, None, None);
-        populate_rows(&mut manager, &mut writers, 2048);
+        populate_rows(&mut manager, &mut writers, 4096);
         let (tx, rx) = mpsc::channel(8);
         manager.rx = rx;
         let actor = tokio::spawn(manager.run_actor());
@@ -744,7 +770,10 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
         })
         .await
         .unwrap();
-        prep_rx.await.unwrap().unwrap();
+        assert_eq!(
+            prep_rx.await.unwrap(),
+            Ok(DestinationPreparation::InventoryRejected)
+        );
         let (reply, dropped_rx) = oneshot::channel();
         drop(dropped_rx);
         tx.send(RibUpdate::ReplacePeerExportPolicies {
@@ -766,8 +795,8 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
     // 4c. Timeout: Clean precommit ownership budget expires, caller drops reply,
     // and the real actor settles and retires the prepared table in pages.
     {
-        let tag_old = one_prefix_chain(0xFDE8_2101);
-        let tag_new = one_prefix_chain(0xFDE8_2102);
+        let tag_old = one_row_tag_chain(0xFDE8_2101);
+        let tag_new = one_row_tag_chain(0xFDE8_2102);
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&tag_old, 4, 0, None, None);
         populate_rows(&mut manager, &mut writers, 128);
@@ -806,7 +835,7 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
     // 4d. Rollback before adoption: exact-id settlement retires once; second settle is a no-op.
     {
         let (mut manager, peers, _writers, _gid) =
-            setup_handed_back(&old, &new, batch_id, 2048).await;
+            setup_handed_back(&old, &new, batch_id, 4096).await;
         manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
             peer: peers[0],
             export_policy: Some(new.clone()),
@@ -830,7 +859,7 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
     // 4e-i. Cold client adopts the kept prepared table; late settle leaves live group intact.
     {
         let (mut manager, peers, _writers, gid) =
-            setup_handed_back(&old, &new, batch_id, 128).await;
+            setup_handed_back(&old, &new, batch_id, 4096).await;
         let cold = peer_v4(Ipv4Addr::new(10, 42, 0, 200));
         let (cold_tx, _cold_rx) = mpsc::channel(8);
         let before = group_work();
@@ -870,10 +899,10 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
     // late settle is a no-op and does not disturb the evictor.
     {
         let (mut manager, peers, _writers, gid) =
-            setup_handed_back(&old, &new, batch_id, 128).await;
+            setup_handed_back(&old, &new, batch_id, 4096).await;
         manager.first_group_build_min_routes = 1;
         let evictor = peer_v4(Ipv4Addr::new(10, 42, 0, 201));
-        let other_policy = ten_term_filter(9, 0xFDE8_2199);
+        let other_policy = ten_term_filter(2, 0xFDE8_2199);
         let (ev_tx, _ev_rx) = mpsc::channel(8);
         manager.handle_update(RibUpdate::PeerUp {
             supersedes: None,
@@ -910,7 +939,7 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
     // 4f. All cohort peers disappear before authoritative; post-apply settle retires table.
     {
         let (mut manager, peers, _writers, gid) =
-            setup_handed_back(&old, &new, batch_id, 128).await;
+            setup_handed_back(&old, &new, batch_id, 4096).await;
         for &peer in &peers {
             manager.handle_update(RibUpdate::PeerDown {
                 peer,
@@ -939,7 +968,7 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
 
     // 4g. Shutdown (`BeginClose`) retires an unclaimed handed-back table cleanly.
     {
-        let (manager, _peers, _writers, _gid) = setup_handed_back(&old, &new, batch_id, 2048).await;
+        let (manager, _peers, _writers, _gid) = setup_handed_back(&old, &new, batch_id, 4096).await;
         let end = run_shutdown(manager, ShutdownSignal::BeginClose, vec![]);
         assert!(end.manager.prepared_destination.is_none());
         assert!(end.manager.prepared_clean_batch.is_none());
@@ -951,7 +980,7 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
     {
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&old, 4, 0, None, None);
-        populate_rows(&mut manager, &mut writers, 2048);
+        populate_rows(&mut manager, &mut writers, 4096);
         let (reply, mut clean_rx) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
             preparation: Some(CohortPreparation::Initial(batch_id)),
@@ -992,8 +1021,8 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
     reason = "checks wrong batch ID, superseded batch ID, and stale settlement together"
 )]
 async fn wrong_or_old_batch_id_never_uses_prepared_table() {
-    let old = ten_term_filter(3, 0xFDE8_2101);
-    let new = ten_term_filter(4, 0xFDE8_2101);
+    let old = ten_term_filter(0, 0xFDE8_2101);
+    let new = ten_term_filter(1, 0xFDE8_2101);
     let first_id = NonZeroU64::new(501).unwrap();
     let second_id = NonZeroU64::new(502).unwrap();
     let wrong_id = NonZeroU64::new(599).unwrap();
@@ -1005,7 +1034,7 @@ async fn wrong_or_old_batch_id_never_uses_prepared_table() {
     ] {
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&old, 8, 0, None, None);
-        populate_rows(&mut manager, &mut writers, 1024);
+        populate_rows(&mut manager, &mut writers, 4096);
         settle_fixture_startup(&mut manager);
 
         let (reply, mut prep_rx) = oneshot::channel();
@@ -1072,7 +1101,7 @@ async fn wrong_or_old_batch_id_never_uses_prepared_table() {
     {
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&old, 8, 0, None, None);
-        populate_rows(&mut manager, &mut writers, 1024);
+        populate_rows(&mut manager, &mut writers, 4096);
 
         let (reply, mut prep2_rx) = oneshot::channel();
         manager.prepare_export_policy_destination(Some(second_id), peers[0], Some(&new), reply);
@@ -1110,17 +1139,18 @@ async fn wrong_or_old_batch_id_never_uses_prepared_table() {
     }
 }
 
-/// Two-term filter eligible for `bounded_reload_policy` (1 exact deny + 1
-/// default permit with 1 standard community): above `INITIAL_DUMP_DEFER_MIN_ROUTES`
-/// (10,000), authoritative fallback without handover uses the paced builder and
-/// retires the old source table in pages.
-fn two_term_filter(denied: u32, tag: u32) -> PolicyChain {
+/// Two-term filter eligible for `bounded_reload_policy` (1 `/13` block deny
+/// covering 2,048 `/24`s + 1 default permit with 1 standard community): exceeds
+/// the clean transition's 1,024 changed-denial cap, and above
+/// `INITIAL_DUMP_DEFER_MIN_ROUTES` (10,000), authoritative fallback without
+/// handover uses the paced builder and retires the old source table in pages.
+fn two_term_filter(denied_block: u32, tag: u32) -> PolicyChain {
     let mut permit = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
     permit.prefix = None;
     permit.action = PolicyAction::Permit;
     permit.modifications.communities_add.push(tag);
     PolicyChain::new(vec![Policy {
-        entries: vec![deny_statement(row(denied)), permit],
+        entries: vec![deny_block_statement(denied_block), permit],
         default_action: PolicyAction::Deny,
     }])
 }
@@ -1275,9 +1305,9 @@ async fn large_table_handover_pages_source_retirement_at_12288_routes() {
         assert_no_memberless_groups(&manager);
         assert!(manager.first_group_slot_available());
         for view in &views {
-            assert_eq!(view.len(), (ROWS - 1) as usize);
-            assert!(view.contains_key(&(Prefix::V4(row(3)), 0)));
-            assert!(!view.contains_key(&(Prefix::V4(row(4)), 0)));
+            assert_eq!(view.len(), (ROWS - DENIED_BLOCK_ROUTES) as usize);
+            assert!(view.contains_key(&(Prefix::V4(row(0)), 0)));
+            assert!(!view.contains_key(&(Prefix::V4(row(DENIED_BLOCK_ROUTES)), 0)));
         }
         (
             max_poll_checkpoints,
@@ -1292,13 +1322,13 @@ async fn large_table_handover_pages_source_retirement_at_12288_routes() {
     for (label, old, new) in [
         (
             "2-term",
-            two_term_filter(3, 0xFDE8_2101),
-            two_term_filter(4, 0xFDE8_2101),
+            two_term_filter(0, 0xFDE8_2101),
+            two_term_filter(1, 0xFDE8_2101),
         ),
         (
             "10-term",
-            ten_term_filter(3, 0xFDE8_2101),
-            ten_term_filter(4, 0xFDE8_2101),
+            ten_term_filter(0, 0xFDE8_2101),
+            ten_term_filter(1, 0xFDE8_2101),
         ),
     ] {
         let (no_ho_max, _, no_ho_staged, _, _, _) = Box::pin(run_case(&old, &new, false)).await;
@@ -1340,10 +1370,10 @@ async fn large_table_handover_pages_source_retirement_at_12288_routes() {
 async fn two_source_groups_in_one_reload_with_one_handed_over_table_retire_both_sources() {
     const ROWS: u32 = 12_288;
 
-    let old_a = two_term_filter(3, 0xFDE8_2101);
-    let new_a = two_term_filter(4, 0xFDE8_2101);
-    let old_b = two_term_filter(5, 0xFDE8_2201);
-    let new_b = two_term_filter(6, 0xFDE8_2201);
+    let old_a = two_term_filter(0, 0xFDE8_2101);
+    let new_a = two_term_filter(1, 0xFDE8_2101);
+    let old_b = two_term_filter(2, 0xFDE8_2201);
+    let new_b = two_term_filter(3, 0xFDE8_2201);
     let batch_id = NonZeroU64::new(702).unwrap();
 
     // Start with 4 peers in group A, then register 4 more peers in group B.
@@ -1518,14 +1548,14 @@ async fn two_source_groups_in_one_reload_with_one_handed_over_table_retire_both_
     assert_eq!(manager.group_ribs[&dest_a].members.len(), 4);
     assert_eq!(manager.group_ribs[&dest_b].members.len(), 4);
     for view in &views[..4] {
-        assert_eq!(view.len(), (ROWS - 1) as usize);
-        assert!(view.contains_key(&(Prefix::V4(row(3)), 0)));
-        assert!(!view.contains_key(&(Prefix::V4(row(4)), 0)));
+        assert_eq!(view.len(), (ROWS - DENIED_BLOCK_ROUTES) as usize);
+        assert!(view.contains_key(&(Prefix::V4(row(0)), 0)));
+        assert!(!view.contains_key(&(Prefix::V4(row(DENIED_BLOCK_ROUTES)), 0)));
     }
     for view in &views[4..] {
-        assert_eq!(view.len(), (ROWS - 1) as usize);
-        assert!(view.contains_key(&(Prefix::V4(row(5)), 0)));
-        assert!(!view.contains_key(&(Prefix::V4(row(6)), 0)));
+        assert_eq!(view.len(), (ROWS - DENIED_BLOCK_ROUTES) as usize);
+        assert!(view.contains_key(&(Prefix::V4(row(2 * DENIED_BLOCK_ROUTES)), 0)));
+        assert!(!view.contains_key(&(Prefix::V4(row(3 * DENIED_BLOCK_ROUTES)), 0)));
     }
 }
 
@@ -1537,8 +1567,8 @@ async fn member_departure_during_paged_source_retirement_leaves_no_table_and_fre
     const ROWS: u32 = 12_288;
     const MEMBERS: usize = 8;
 
-    let old = two_term_filter(3, 0xFDE8_2101);
-    let new = two_term_filter(4, 0xFDE8_2101);
+    let old = two_term_filter(0, 0xFDE8_2101);
+    let new = two_term_filter(1, 0xFDE8_2101);
     let batch_id = NonZeroU64::new(703).unwrap();
 
     for drop_all in [false, true] {

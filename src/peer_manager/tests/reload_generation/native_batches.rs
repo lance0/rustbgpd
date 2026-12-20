@@ -191,6 +191,14 @@ fn observe_second_pair(
                     if cold_client {
                         let client =
                             rustbgpd_rib::PeerId::from_addr(Ipv4Addr::new(127, 2, 0, 1).into());
+                        // A missing encoder would fail the founder's first replay
+                        // and dirty the destination *after* Prepare answered.
+                        rib.try_send(RibUpdate::SetPeerExportEncoder {
+                            peer: client,
+                            session_id: 9002,
+                            encoder: Arc::new(crate::test_support::AnyExport),
+                        })
+                        .unwrap();
                         let (up, receiver) = generation_peer_up(client, 9002, None);
                         pair.clients.push(receiver);
                         rib.try_send(up).unwrap();
@@ -240,16 +248,32 @@ fn assert_second_pair_in_batches(pair: &SecondPair) {
     );
 }
 
-#[tokio::test]
-async fn filtered_second_pair_switches_only_one_batch_at_a_time() {
+fn assert_second_pair_clean(pair: &SecondPair) {
+    assert_eq!(
+        pair.steps,
+        [("clean", 251, 0), ("prepare", 0, 0), ("clean", 250, 250)]
+    );
+    assert_eq!(
+        pair.answers,
+        [Ok(rustbgpd_rib::update::DestinationPreparation::Staged)]
+    );
+}
+
+// One more change than the clean transition permits.
+const OVER_LIMIT: u16 = 1_025;
+
+async fn filtered_second_pair(filtered: u16) -> SecondPair {
     let fixture = generated_scenario_fixture(
         "501",
         "501",
-        &[("GEN_EXPORT_PAIRS", "2"), ("GEN_FILTER_COUNT", "1")],
+        &[
+            ("GEN_EXPORT_PAIRS", "2"),
+            ("GEN_FILTER_COUNT", &filtered.to_string()),
+        ],
     );
     let mut harness = GenerationHarness::new(&fixture.load());
     let mut receivers = register_inventory(&mut harness).await;
-    let _source = seed_inventory(&harness.mgr.rib_tx, INVENTORY_ROWS).await;
+    let _source = seed_inventory(&harness.mgr.rib_tx, INVENTORY_ROWS.max(filtered)).await;
     let observer = observe_second_pair(&mut harness, false);
     std::fs::copy(
         fixture.dir.path().join("gen-b.rpol"),
@@ -262,30 +286,41 @@ async fn filtered_second_pair_switches_only_one_batch_at_a_time() {
         "{outcome:?}"
     );
     harness.shutdown().await;
-    assert_second_pair_in_batches(&observer.await.unwrap());
+    let pair = observer.await.unwrap();
     for receiver in &mut receivers {
         let mut withdrawn = 0;
         while let Ok(update) = receiver.try_recv() {
-            withdrawn += update.withdraw.len();
+            withdrawn += update.unicast_withdrawals().count();
         }
-        assert_eq!(withdrawn, 1);
+        assert_eq!(withdrawn, usize::from(filtered));
     }
+    pair
+}
+
+#[tokio::test]
+async fn filtered_second_pair_with_one_withdrawal_commits_cleanly() {
+    assert_second_pair_clean(&Box::pin(filtered_second_pair(1)).await);
+}
+
+#[tokio::test]
+async fn filtered_second_pair_switches_only_one_batch_at_a_time() {
+    assert_second_pair_in_batches(&Box::pin(filtered_second_pair(OVER_LIMIT)).await);
 }
 
 /// The second pair drops its filter. Its permit-all table is built for a new
 /// client that registers just ahead of Prepare, and then handed over.
-#[tokio::test]
-async fn handed_off_destination_keeps_a_newly_permitted_prefix_in_batches() {
+async fn handed_off_destination(filtered: &str, released: usize) -> SecondPair {
     const SECOND: &str = "export_policy_chain = [\"member-out-1\"]\n";
     let fixture = generated_scenario_fixture("501", "501", &[("GEN_EXPORT_PAIRS", "2")]);
     let write_policies = |tag: u32| {
         std::fs::write(
             fixture.dir.path().join("member.rpol"),
             format!(
-                "policy member-in {{ term all {{ accept }} }}
+                "prefix-set filtered {{ {filtered} }}
+                 policy member-in {{ term all {{ accept }} }}
                  policy member-out {{ term all {{ add community 65400:{tag}; accept }} }}
                  policy member-out-1 {{
-                     term drop {{ if route.prefix == 20.0.0.0/24 {{ reject }} }}
+                     term drop {{ if route.prefix in filtered {{ reject }} }}
                      term all {{ accept }}
                  }}"
             ),
@@ -319,7 +354,38 @@ async fn handed_off_destination_keeps_a_newly_permitted_prefix_in_batches() {
         "{outcome:?}"
     );
     harness.shutdown().await;
-    assert_second_pair_in_batches(&observer.await.unwrap());
+    let pair = observer.await.unwrap();
+    let mut second_pair = 0;
+    for receiver in &mut receivers {
+        let mut announced = 0;
+        while let Ok(update) = receiver.try_recv() {
+            assert_eq!(update.unicast_withdrawals().next(), None);
+            announced += update.announce.len();
+        }
+        if announced == released {
+            second_pair += 1;
+        } else {
+            assert_eq!(announced, 10_240, "the first pair retags every row");
+        }
+    }
+    assert_eq!(second_pair, 250);
+    pair
+}
+
+#[tokio::test]
+async fn handed_off_destination_releases_one_prefix_cleanly() {
+    let pair = Box::pin(handed_off_destination("20.0.0.0/24", 1)).await;
+    assert_second_pair_clean(&pair);
+}
+
+#[tokio::test]
+async fn handed_off_destination_keeps_over_limit_permits_in_batches() {
+    let pair = Box::pin(handed_off_destination(
+        "20.0.0.0/14 ge 24 le 24, 20.4.0.0/24",
+        usize::from(OVER_LIMIT),
+    ))
+    .await;
+    assert_second_pair_in_batches(&pair);
 }
 
 #[tokio::test]
@@ -327,11 +393,14 @@ async fn failed_filtered_pair_settles_its_preparation_and_leaves_no_movers() {
     let fixture = generated_scenario_fixture(
         "203",
         "203",
-        &[("GEN_EXPORT_PAIRS", "2"), ("GEN_FILTER_COUNT", "1")],
+        &[
+            ("GEN_EXPORT_PAIRS", "2"),
+            ("GEN_FILTER_COUNT", &OVER_LIMIT.to_string()),
+        ],
     );
     let mut harness = GenerationHarness::new(&fixture.load());
     let _receivers = register_inventory(&mut harness).await;
-    let _source = seed_inventory(&harness.mgr.rib_tx, INVENTORY_ROWS).await;
+    let _source = seed_inventory(&harness.mgr.rib_tx, OVER_LIMIT).await;
     let (relay, mut rx) = mpsc::channel(32);
     let rib = std::mem::replace(&mut harness.mgr.rib_tx, relay);
     let prior: Vec<_> = harness

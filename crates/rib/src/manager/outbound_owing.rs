@@ -276,7 +276,7 @@ const OWED_ROWS_SLACK: usize = 4 * CHUNK_ROWS;
 /// step to size it for the rest of the walk
 /// ([`RibManager::presize_walk_table`]): that one rebuild moves at most
 /// these index entries. An EVPN table's slab may also move its first
-/// segment once, at most 8,192 slots (holes included), as any EVPN insert
+/// segment once, at most 2,048 slots (holes included), as any EVPN insert
 /// that grows that segment does.
 const PRESIZE_ROWS: usize = 2 * CHUNK_ROWS;
 
@@ -2728,7 +2728,7 @@ impl RibManager {
     /// and again in the same steps for every receiver walking the same
     /// list. Past the limit the table grows by those per-step reserves, so
     /// no presize moves more than [`PRESIZE_ROWS`] index entries; an EVPN
-    /// slab may also move its first segment once, at most 8,192 slots, as
+    /// slab may also move its first segment once, at most 2,048 slots, as
     /// on any insert that grows it.
     fn presize_walk_table(
         &mut self,

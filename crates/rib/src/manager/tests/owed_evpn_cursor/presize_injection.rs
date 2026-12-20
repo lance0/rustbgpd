@@ -625,7 +625,7 @@ fn acceptance_in_blocks_after_a_release_never_sizes_past_the_control() {
 /// 20,000 RT 300 routes in later passes. Only the first pass after the
 /// cursor starts (its starting log) is a sample of its own keys. Red when
 /// the estimate extrapolates past it: the index 28 times what it holds and
-/// the slab's first segment 65,536 slots, against 1.75 times and 1,024.
+/// a full first slab segment, against 1.75 times and 1,024 slots.
 #[test]
 fn an_imported_evpn_block_ahead_of_an_unimported_one_fits() {
     const ACCEPTED: u32 = 1_024;
@@ -806,8 +806,8 @@ fn mixed_walk(changes: &[(usize, Change)]) -> MixedWalk {
 /// rows), its membership drops RT 100: R now denies most keys ahead, which
 /// stay where they are in the starting log. The unlogged change drops the
 /// walk's sample, so it makes no estimate. Red without that: the index 14
-/// times what it holds and the slab's first segment 65,536 slots, against
-/// 1.8 times and 1,024.
+/// times what it holds and a full first slab segment, against 1.8 times
+/// and 1,024 slots.
 #[test]
 fn an_rtc_drop_mid_sample_under_an_evpn_cursor_fits() {
     let shape = || mixed_walk(&[(384, Change::DropRt100)]);

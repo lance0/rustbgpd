@@ -1250,7 +1250,7 @@ fn fenced_inventory_slot_or_len_mismatch_fails_closed() {
 
     let mut fixture =
         build_maintained_pair_fixture_with_policies(8, 64, 16, &policy_a, &policy_b, None);
-    let slot_limit = fixture
+    let (slot_limit, _) = fixture
         .manager
         .begin_clean_policy_transition_inventory(fixture.src, fixture.dst)
         .expect("clean pair");

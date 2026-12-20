@@ -108,7 +108,12 @@ fn down(peer: PeerId, session_id: u64) -> RibUpdate {
     RibUpdate::PeerDown { peer, session_id }
 }
 fn replacements(range: std::ops::Range<usize>, tag: u32) -> Vec<PeerExportPolicyReplacement> {
-    let chain = community_chain(tag);
+    replacements_for(range, &community_chain(tag))
+}
+fn replacements_for(
+    range: std::ops::Range<usize>,
+    chain: &rustbgpd_policy::PolicyChain,
+) -> Vec<PeerExportPolicyReplacement> {
     range
         .map(|i| PeerExportPolicyReplacement {
             peer: member(i),
@@ -118,11 +123,20 @@ fn replacements(range: std::ops::Range<usize>, tag: u32) -> Vec<PeerExportPolicy
         .collect()
 }
 async fn prepare(tx: &mpsc::Sender<RibUpdate>, peer: PeerId, id: NonZeroU64) {
+    prepare_for(tx, peer, id, community_chain(NEW)).await;
+}
+
+async fn prepare_for(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    id: NonZeroU64,
+    target: rustbgpd_policy::PolicyChain,
+) {
     let (reply, rx) = oneshot::channel();
     tx.send(RibUpdate::PrepareExportPolicyDestination {
         preparation: Some(id),
         peer,
-        export_policy: Some(community_chain(NEW)),
+        export_policy: Some(target),
         reply,
     })
     .await
@@ -492,6 +506,143 @@ async fn only_the_initial_forward_cohort_can_yield() {
     }
     scenario(3, Event::Member(1)).await;
     scenario(2, Event::Last).await;
+}
+
+/// Subscribe after the initial two permits. The departed member's counter
+/// handle outlives its registration, so a charge to the lost suffix is visible.
+fn denial_accounting(m: &RibManager) -> impl FnMut(&[usize], [(u64, u64); 4]) + use<> {
+    let mut events = m.route_events_tx.subscribe();
+    let counters = [0, 1, 2, 3].map(|i| m.export_policy_counters[&member(i)].clone());
+    move |denied, totals| {
+        let mut targets = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            assert_eq!(
+                event.event_type,
+                crate::event::RouteEventType::PolicyFiltered
+            );
+            assert_eq!(event.prefix, Prefix::V4(prefix(42, 0)));
+            assert_eq!(event.peer, Some(external().addr()));
+            targets.push(event.target_peer.unwrap());
+        }
+        targets.sort_unstable();
+        assert!(
+            targets
+                .iter()
+                .copied()
+                .eq(denied.iter().map(|&i| member(i).addr())),
+            "{targets:?}"
+        );
+        for (counter, expected) in counters.iter().zip(totals) {
+            let stats = counter.snapshot();
+            assert_eq!(
+                (
+                    stats.export_policy_routes_permitted,
+                    stats.export_policy_routes_denied
+                ),
+                expected
+            );
+        }
+    }
+}
+
+/// Lose an unsent member immediately after the first withdrawal. The
+/// suffix must release its reservations and take a new inventory before
+/// commit. Roll back, then deny the route again on the surviving sessions.
+#[tokio::test(start_paused = true)]
+async fn new_denial_across_departure_restore_and_second_reload() {
+    use crate::manager::tests::update_groups::deny_statement;
+    let (tx, mut m) = manager();
+    m.flush_poll_budget = Duration::ZERO;
+    let mut receivers = members(&mut m, 4, true, Some(&community_chain(OLD)));
+    m.handle_update(input(external(), 0, [0, 1]));
+    drain_route_chunks(&mut m);
+    let mut wires: [Wire; 4] = std::array::from_fn(|_| Wire::default());
+    record_all(&mut wires, &mut receivers, false);
+    let key = prefix(42, 0).to_string();
+    for w in &mut wires {
+        assert!(w.held.contains_key(&key));
+        w.sequence.clear();
+    }
+    ARRIVAL.with_borrow_mut(|slot| {
+        *slot = Some(Trigger {
+            at: installs() + 1,
+            tx: tx.clone(),
+            events: vec![down(member(3), 1)],
+        });
+    });
+    let mut check = denial_accounting(&m);
+    m.actor_turn_check = Some(inject);
+    let actor = tokio::spawn(m.run_actor());
+    let mut terms = community_chain(OLD).policies;
+    terms[0]
+        .policy
+        .entries
+        .insert(0, deny_statement(prefix(42, 0)));
+    let target = rustbgpd_policy::PolicyChain::from_named(terms);
+    for (round, range) in [(1, 0..4), (2, 1..3), (3, 0..3)] {
+        let id = NonZeroU64::new(round).unwrap();
+        prepare_for(&tx, member(range.start), id, target.clone()).await;
+        let batch = replacements_for(range, &target);
+        let (reply, result) = oneshot::channel();
+        tx.send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: Some(if round == 2 {
+                CohortPreparation::Resume(id)
+            } else {
+                CohortPreparation::Initial(id)
+            }),
+            replacements: batch,
+            reply,
+        })
+        .await
+        .unwrap();
+        let outcome = result.await.unwrap().unwrap();
+        record_all(&mut wires, &mut receivers, false);
+        if round == 1 {
+            assert_eq!(
+                outcome,
+                ExportPolicyCohortOutcome::Yielded {
+                    first: member(1),
+                    exemplar: member(1),
+                }
+            );
+            for rx in &receivers[1..] {
+                assert_eq!(rx.capacity(), rx.max_capacity());
+            }
+            assert!(wires[1..].iter().all(|w| w.sequence.is_empty()));
+            check(&[0], [(3, 1), (2, 0), (2, 0), (2, 0)]);
+            continue;
+        }
+        assert_eq!(outcome, ExportPolicyCohortOutcome::Committed);
+        for w in &mut wires[..3] {
+            assert_eq!(w.sequence, [format!("-{key}")]);
+            assert!(!w.held.contains_key(&key));
+            assert!(w.held.contains_key(&prefix(42, 1).to_string()));
+            w.sequence.clear();
+        }
+        if round == 2 {
+            check(&[1, 2], [(3, 1), (3, 1), (3, 1), (2, 0)]);
+            restore(&tx, 3).await;
+            check(&[], [(5, 1), (5, 1), (5, 1), (2, 0)]);
+            record_all(&mut wires, &mut receivers, false);
+            for w in &mut wires[..3] {
+                assert_eq!(w.sequence.len(), 1);
+                assert!(w.held[&key].contains("old"));
+                w.sequence.clear();
+            }
+        } else {
+            check(&[0, 1, 2], [(6, 2), (6, 2), (6, 2), (2, 0)]);
+        }
+    }
+    drop(tx);
+    let m = actor.await.unwrap();
+    assert_eq!(m.current_session_id(member(3)), None);
+    for i in 0..3 {
+        assert_eq!(
+            m.grouped_member_of(member(i)),
+            m.grouped_member_of(member(0))
+        );
+        assert_eq!(m.policy_filtered_routes[&member(i)].len(), 1);
+    }
 }
 
 #[tokio::test(start_paused = true)]
