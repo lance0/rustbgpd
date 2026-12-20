@@ -1469,6 +1469,22 @@ session end behind a claimed export-policy change:
   queries) that re-hold the queue. A mass disconnect during a build
   exceeds the window of eight and holds the queue.
 
+### What paced source departure and reload builds hold
+
+A large source departure and an accepted export-policy reload build page their work, but neither has a limit in seconds; the page limits below bound one poll, not the job's length.
+
+| Source departure | While the job is live |
+| --- | --- |
+| Still answered | Readiness between polls; installed export-chain reads and unicast best-path lookups for families the job does not hold; one unrelated unicast UPDATE between pages. |
+| Waits | Session changes, commands, other reads and summaries, resyncs, replays, builds, End-of-RIB markers, and timers that would send anything. Graceful-restart, LLGR, refresh-window and selection timers keep their original deadlines. |
+
+| Accepted reload build | While the job is live |
+| --- | --- |
+| Still answered | Readiness; acceptance-time summaries for the moved peers (unrelated summaries stay live); ordinary unicast UPDATEs from other peers, applied under the old policy between pages. |
+| Waits | General reads, session changes, End-of-RIB, refresh and policy commands, other paced jobs, and commit. An unsealed build can expire a timer between pages; a sealed commit holds sending timers. |
+
+Turns grow with the table and receiver count. Source departure takes one input page per 1,024 source slots, then one per 1,024 prefix-conflict keys, plus key and member pages sized by the receiver count and one private page per 1,024 entries. A reload build takes one page per 1,024 Loc-RIB physical buckets, plus one page per 1,024 owed repair keys, then one commit turn. Expect duration proportional to these counts, not a fixed timeout.
+
 ## Invariants
 
 The RIB keeps these across every stage. Each is pinned by tests; none of
