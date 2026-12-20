@@ -845,6 +845,47 @@ impl PartialEq for RibPeerSlot {
 
 impl Eq for RibPeerSlot {}
 
+/// Diagnostic retention for one BGP establishment. Both stores change together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiagnosticSettings {
+    /// Record import decisions.
+    pub explain_enabled: bool,
+    /// Maximum import decisions per session.
+    pub explain_cache_size: usize,
+    /// Retain rejected routes.
+    pub reject_retention_enabled: bool,
+    /// Maximum rejected routes per session.
+    pub reject_retention_capacity: usize,
+}
+
+/// A subscription starts with the transport's construction settings. A later
+/// publication supersedes them at Established, including on a cloned transport
+/// used for an inbound replacement. Standalone transports have no publisher.
+#[derive(Clone, Debug, Default)]
+pub struct DiagnosticUpdates(Option<tokio::sync::watch::Receiver<DiagnosticSettings>>);
+
+impl DiagnosticUpdates {
+    /// Follow committed reloads without waking the session on every change.
+    #[must_use]
+    pub fn subscribe(settings: &tokio::sync::watch::Sender<DiagnosticSettings>) -> Self {
+        Self(Some(settings.subscribe()))
+    }
+
+    pub(crate) fn take_changed(&mut self) -> Option<DiagnosticSettings> {
+        let latest = self.0.as_mut()?.borrow_and_update();
+        latest.has_changed().then_some(*latest)
+    }
+}
+
+// The subscription is runtime state, not a change to the peer configuration.
+impl PartialEq for DiagnosticUpdates {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for DiagnosticUpdates {}
+
 /// Transport-layer configuration for a single BGP peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[expect(
@@ -992,6 +1033,8 @@ pub struct TransportConfig {
     /// Local cluster ID for route reflection. `Some` means this speaker is a
     /// route reflector; used for `CLUSTER_LIST` prepend and loop detection.
     pub cluster_id: Option<Ipv4Addr>,
+    /// Committed changes to the construction settings below.
+    pub diagnostic_updates: DiagnosticUpdates,
     /// Whether the per-session import-decision cache is populated
     /// (ADR-0073). **Defaults to `false`** — import explainability is
     /// opt-in, because its retention cost multiplies by session count.
@@ -1183,6 +1226,7 @@ impl TransportConfig {
             discard_path_attributes: std::sync::Arc::from([]),
             max_as_path_length: DEFAULT_MAX_AS_PATH_LENGTH,
             cluster_id: None,
+            diagnostic_updates: DiagnosticUpdates::default(),
             explain_enabled: false,
             explain_cache_size: crate::session::import_decision_cache::DEFAULT_EXPLAIN_CACHE_SIZE,
             reject_retention_enabled: true,

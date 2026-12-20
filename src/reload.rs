@@ -2948,7 +2948,7 @@ async fn reload_config_with_tcp_ao_recorded_inner(
         && peer_group_diff.changed.is_empty();
     // ADR-0073: `[policy.explain]` (enabled / cache_size) and
     // `[policy.reject_retention]` (enabled / capacity) are read when a
-    // session is constructed (`build_transport_config`), so a reload of
+    // session reaches Established, so a reload of
     // either section is restart-required per peer — the new snapshot is
     // adopted (new sessions honour it) but live sessions keep their
     // current behaviour until they re-establish. The diff machinery
@@ -3712,12 +3712,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
                 trace.explain_snapshot_pending = explain_changed;
                 trace.reject_retention_snapshot_pending = reject_retention_changed;
             }
-            let sections = policy_snapshot_sync_target(explain_changed, reject_retention_changed);
-            warn!(
-                "config reloaded — only {sections} changed; the new values apply to sessions \
-                 established after this reload (restart-required per peer). Existing sessions \
-                 keep their current behavior until they re-establish."
-            );
         } else if dynamic_neighbor_limit_changed {
             info!(
                 limit = new_config.effective_dynamic_neighbor_limit(),
@@ -3732,15 +3726,6 @@ async fn reload_config_with_tcp_ao_recorded_inner(
             dialout_targets,
             progress.completion,
             progress.deletions,
-        );
-    }
-
-    if policy_snapshot_changed {
-        let sections = policy_snapshot_sync_target(explain_changed, reject_retention_changed);
-        warn!(
-            "{sections} changed — the new values apply to sessions established after this \
-             reload (restart-required per peer); existing sessions are unaffected until they \
-             re-establish."
         );
     }
 
