@@ -466,13 +466,14 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   The Keepalive and MinRouteAdvertisementInterval timers are not jittered.
 - DampPeerOscillations (RFC 4271 §8.1.1) is not implemented as the
   optional attribute with its IdleHoldTimer. The transport layer applies a
-  fixed policy instead. NOTIFICATION errors and peer TCP losses in
-  OpenConfirm or Established double the Idle reconnect wait from
-  `connect_retry_secs` up to 300 s. Only errors count toward holding inbound
-  connections, starting with the second error. The streak clears after
-  five minutes Established, an operator enable in Idle or an operator
-  reset. Local closes without
-  a NOTIFICATION (an operator drain, fast external failover) keep the
+  fixed policy instead. NOTIFICATION errors count even during the OPEN
+  exchange. Peer TCP losses count only in OpenConfirm or Established.
+  Both double the Idle reconnect wait from `connect_retry_secs` up to
+  300 s. The cap never shortens the configured base interval before jitter.
+  Only errors count toward holding inbound connections, starting with the
+  second error. The streak clears after five minutes Established, an
+  operator enable in Idle or an operator reset. Local closes without a
+  NOTIFICATION (an operator drain, fast external failover) keep the
   configured interval. Dial misses in Connect or Active back off inside the
   FSM as above and do not advance the streak. There is no configuration
   knob for either curve.

@@ -846,10 +846,27 @@ async fn received_cease_backoff_controls_the_first_inbound_connection() {
             tokio::time::advance(Duration::from_secs(wait + 1)).await;
             tokio::time::resume();
         }
-        let wait = notify_real_primary(&mgr, &listener, cause).await;
-        let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
-        let addr = server.peer_addr().unwrap();
-        mgr.handle_inbound(server, addr, None, None).await;
+        // A redial would test collision handling instead of Idle admission.
+        // A blocking watchdog keeps paused time from auto-advancing during
+        // loopback I/O and bounds the exchange in real time.
+        tokio::time::pause();
+        let frozen = tokio::time::Instant::now();
+        let (done, rx) = std::sync::mpsc::channel::<()>();
+        let watchdog =
+            tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(10)));
+        let (wait, mut client) = tokio::select! {
+            result = async {
+                let wait = notify_real_primary(&mgr, &listener, cause).await;
+                let (server, client) = super::inbound_admission::localhost_inbound_stream().await;
+                let addr = server.peer_addr().unwrap();
+                mgr.handle_inbound(server, addr, None, None).await;
+                (wait, client)
+            } => result,
+            _ = watchdog => panic!("inbound admission timed out after {cause:?}"),
+        };
+        assert_eq!(tokio::time::Instant::now(), frozen);
+        tokio::time::resume();
+        drop(done);
         let managed = &mgr.peers[&peer];
         assert_eq!(
             managed.session_id() == 1,
