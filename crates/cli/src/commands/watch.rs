@@ -369,15 +369,6 @@ fn parse_event_category(s: &str) -> Result<i32, CliError> {
     }
 }
 
-fn bgp_event_type_is_route(event_type: i32) -> bool {
-    matches!(
-        BgpEventType::try_from(event_type),
-        Ok(BgpEventType::RouteAdded
-            | BgpEventType::RouteWithdrawn
-            | BgpEventType::RouteBestChanged)
-    )
-}
-
 fn bgp_event_type_is_dataplane_route(event_type: i32) -> bool {
     matches!(
         BgpEventType::try_from(event_type),
@@ -393,21 +384,22 @@ fn validate_route_only_filters(
     family: Option<i32>,
     prefix: Option<&str>,
 ) -> Result<(), CliError> {
-    let route_category_selected =
-        categories.is_empty() || categories.contains(&(EventCategory::Route as i32));
-    let route_type_selected =
-        event_types.is_empty() || event_types.iter().copied().any(bgp_event_type_is_route);
-    let dataplane_category_selected =
+    if (family.is_none() && prefix.is_none()) || wants_route_events(categories, event_types) {
+        return Ok(());
+    }
+    let dataplane =
         categories.is_empty() || categories.contains(&(EventCategory::Dataplane as i32));
-    let dataplane_type_selected = event_types.is_empty()
+    if !dataplane && !categories.contains(&(EventCategory::Route as i32)) {
+        return Err(CliError::Argument(
+            "--family and --prefix require --category route or --category dataplane".into(),
+        ));
+    }
+    let dataplane_type = event_types.is_empty()
         || event_types
             .iter()
             .copied()
             .any(bgp_event_type_is_dataplane_route);
-    if !((route_category_selected && route_type_selected)
-        || (dataplane_category_selected && dataplane_type_selected))
-        && (family.is_some() || prefix.is_some())
-    {
+    if !dataplane || !dataplane_type {
         return Err(CliError::Argument(
             "--family and --prefix require route or dataplane route events; remove them or select a compatible category/type"
                 .into(),
@@ -952,44 +944,6 @@ fn parse_optional_prefix_filter(
     Ok((addr.to_string(), length))
 }
 
-fn validate_event_filter_categories(
-    categories: &[i32],
-    neighbor: &Option<String>,
-    family: Option<i32>,
-    prefix: &Option<String>,
-) -> Result<(), CliError> {
-    if categories.is_empty() {
-        return Ok(());
-    }
-
-    let wants_route = categories.contains(&(EventCategory::Route as i32));
-    let wants_session = categories.contains(&(EventCategory::Session as i32));
-    let wants_dataplane = categories.contains(&(EventCategory::Dataplane as i32));
-    let wants_evpn = categories.contains(&(EventCategory::Evpn as i32));
-    // PolicyChanged entries scope by peer when the mutation targets one
-    // neighbor; --neighbor narrows to those.
-    let wants_policy = categories.contains(&(EventCategory::Policy as i32));
-    if !wants_route && !wants_dataplane && (family.is_some() || prefix.is_some()) {
-        return Err(CliError::Argument(
-            "--family and --prefix require --category route or --category dataplane".into(),
-        ));
-    }
-    if !wants_route
-        && !wants_session
-        && !wants_dataplane
-        && !wants_evpn
-        && !wants_policy
-        && neighbor.is_some()
-    {
-        return Err(CliError::Argument(
-            "--neighbor requires --category route, --category session, --category dataplane, --category evpn, or --category policy"
-                .into(),
-        ));
-    }
-
-    Ok(())
-}
-
 pub fn validate_events_watch_filter(
     categories: &[String],
     event_types: &[String],
@@ -1117,14 +1071,12 @@ pub async fn events_watch(
         .map(String::as_str)
         .map(parse_event_category)
         .collect::<Result<Vec<_>, _>>()?;
-    validate_event_filter_categories(&categories, &neighbor, family, &prefix)?;
     let event_types = event_types
         .iter()
         .map(String::as_str)
         .map(parse_bgp_event_type)
         .collect::<Result<Vec<_>, _>>()?;
-    let route_events_requested = wants_route_events(&categories, &event_types);
-    if backfill > 0 && !route_events_requested {
+    if backfill > 0 && !wants_route_events(&categories, &event_types) {
         return Err(CliError::Argument(
             "--backfill requires a route-capable event stream".into(),
         ));
@@ -1146,7 +1098,9 @@ pub async fn events_watch(
         .await?
         .into_inner();
 
-    let mut last_backfilled_route_event_id = 0;
+    // History is oldest first. Keep only the IDs printed from the bounded
+    // ring: a shorter history window can omit earlier events already queued live.
+    let mut backfilled = Vec::new();
     if backfill > 0 {
         let mut rib_client =
             RibServiceClient::with_interceptor(connection.channel(), connection.interceptor());
@@ -1164,16 +1118,16 @@ pub async fn events_watch(
         )
         .await?
         .into_inner();
-        let mut events = response
-            .events
-            .into_iter()
-            .filter(|event| route_history_event_matches_types(event, &event_types))
-            .collect::<Vec<_>>();
-        if events.len() > backfill as usize {
-            events.drain(0..events.len() - backfill as usize);
+        let mut events = response.events;
+        if !event_types.is_empty() {
+            events.retain(|event| route_history_event_matches_types(event, &event_types));
         }
-        for event in events {
-            last_backfilled_route_event_id = last_backfilled_route_event_id.max(event.event_id);
+        let skip = events.len().saturating_sub(backfill as usize);
+        backfilled.reserve(events.len() - skip);
+        for event in events.into_iter().skip(skip) {
+            if event.event_id != 0 {
+                backfilled.push(event.event_id);
+            }
             let mut event = route_event_to_bgp_event(event);
             scope_bgp_event(&mut event);
             print_bgp_event(&event, json)?;
@@ -1181,10 +1135,14 @@ pub async fn events_watch(
     }
 
     while let Some(mut event) = stream.message().await? {
-        if last_backfilled_route_event_id > 0
-            && route_event_id(&event).is_some_and(|id| id <= last_backfilled_route_event_id)
+        if let Some(&last) = backfilled.last()
+            && let Some(id) = route_event_id(&event)
         {
-            continue;
+            if id > last {
+                backfilled = Vec::new();
+            } else if backfilled.binary_search(&id).is_ok() {
+                continue;
+            }
         }
         scope_bgp_event(&mut event);
         print_bgp_event(&event, json)?;
@@ -2207,33 +2165,6 @@ mod tests {
     }
 
     #[test]
-    fn validate_event_filter_categories_accepts_policy_with_address() {
-        // OTC events ride on EVENT_CATEGORY_POLICY and are peer-
-        // scoped. The CLI must not reject the natural shape
-        // `--category policy --neighbor 10.0.0.2` before the
-        // request even reaches the EHM auto-route.
-        validate_event_filter_categories(
-            &[EventCategory::Policy as i32],
-            &Some("10.0.0.2".to_string()),
-            None,
-            &None,
-        )
-        .expect("--neighbor must be allowed on --category policy");
-        let err = validate_event_filter_categories(
-            &[EventCategory::Bfd as i32],
-            &Some("10.0.0.2".to_string()),
-            None,
-            &None,
-        )
-        .expect_err("a peer filter needs a peer-scoped category");
-        assert!(
-            err.to_string()
-                .starts_with("--neighbor requires --category"),
-            "{err}"
-        );
-    }
-
-    #[test]
     fn route_history_request_limit_only_expands_when_type_filtering() {
         assert_eq!(route_history_request_limit(5, &[]), 5);
         assert_eq!(
@@ -2837,47 +2768,18 @@ mod tests {
     #[test]
     fn event_filter_rejects_route_filters_without_route_or_dataplane_category() {
         let categories = vec![EventCategory::Session as i32, EventCategory::Policy as i32];
-        let err = validate_event_filter_categories(
+        let err = validate_route_only_filters(
             &categories,
-            &None,
+            &[],
             Some(AddressFamily::Ipv4Unicast as i32),
-            &None,
-        )
-        .unwrap_err();
-        assert!(format!("{err}").contains("--category route or --category dataplane"));
-
-        let err = validate_event_filter_categories(
-            &categories,
-            &None,
             None,
-            &Some("203.0.113.0/24".to_string()),
         )
         .unwrap_err();
         assert!(format!("{err}").contains("--category route or --category dataplane"));
-    }
 
-    #[test]
-    fn event_filter_allows_peer_for_session_dataplane_category() {
-        let categories = vec![
-            EventCategory::Session as i32,
-            EventCategory::Dataplane as i32,
-        ];
-        validate_event_filter_categories(&categories, &Some("10.0.0.1".to_string()), None, &None)
-            .unwrap();
-    }
-
-    #[test]
-    fn event_filter_allows_peer_for_evpn_category() {
-        let categories = vec![EventCategory::Evpn as i32];
-        validate_event_filter_categories(&categories, &Some("10.0.0.1".to_string()), None, &None)
-            .unwrap();
-    }
-
-    #[test]
-    fn event_filter_allows_peer_for_dataplane_route_events() {
-        let categories = vec![EventCategory::Dataplane as i32];
-        validate_event_filter_categories(&categories, &Some("10.0.0.1".to_string()), None, &None)
-            .unwrap();
+        let err = validate_route_only_filters(&categories, &[], None, Some("203.0.113.0/24"))
+            .unwrap_err();
+        assert!(format!("{err}").contains("--category route or --category dataplane"));
     }
 
     #[test]
@@ -3009,7 +2911,10 @@ mod tests {
         let categories = vec![EventCategory::Policy as i32];
         let err = validate_route_only_filters(&categories, &[], None, Some("203.0.113.0/24"))
             .unwrap_err();
-        assert!(err.to_string().contains("route or dataplane route events"));
+        assert!(
+            err.to_string()
+                .contains("--category route or --category dataplane")
+        );
     }
 
     #[test]
