@@ -5409,8 +5409,9 @@ connection attempt, which retries with backoff.
 never affects BGP operation: each target retries independently with capped
 exponential backoff, logs one `warn` per outage (`debug` for repeated
 retries), and surfaces its state as the `gnmi_dialout_connected{target}`
-gauge (raised on Publish response headers or after the first handed-over data
-tick). TCP/TLS connection establishment is bounded to ten seconds; collectors
+gauge (raised on Publish response headers or on the first observation tick
+after the outbound stream receives a response). TCP/TLS connection
+establishment is bounded to ten seconds; collectors
 need not send response headers. A 600-second local queue-progress watchdog
 reconnects a stalled target, and session exit aborts the old transport tasks.
 Every (re)connection starts a fresh subscription — collectors resync from the

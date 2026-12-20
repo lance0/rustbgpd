@@ -338,12 +338,12 @@ operational behavior: `docs/reference/operations.md`.
 A dial-out subscription that ends with an error status, such as a render over
 the 65,536-update bound, ends its stream as a dial-in one does. The target logs
 the status once at `warn`, counts a resync, and reconnects with growing backoff
-while the subscription keeps failing before it delivers any data; a
-subscription error after data was handed over restarts the backoff. Other
-endings restart the retry delay and warning when data was handed over and the
-session lasted longer than the delay before it; response headers remain
-optional, and a session that never connects is a failed connection, not a
-resync.
+while the subscription keeps failing before it hands data to the outbound
+stream; a subscription error after the stream received a response restarts
+the backoff. Other endings restart the retry delay and warning when the
+outbound stream received a response and the session lasted longer than the
+preceding delay; response headers remain optional, and a session that never
+connects is a failed connection, not a resync.
 
 ## Supported Paths
 

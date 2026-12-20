@@ -581,35 +581,43 @@ enum SessionError {
     /// The subscription itself is invalid — do not retry.
     Fatal(String),
     /// The subscription ended with an error status (a render over the update
-    /// bound, a peer-snapshot outage, `ON_CHANGE` lag). `handed_over` records
-    /// whether any response was handed to the outbound stream first.
+    /// bound, a peer-snapshot outage, `ON_CHANGE` lag). `handed_over` is true
+    /// if the outbound stream received at least one response before the error.
     Ended {
         status: tonic::Status,
         handed_over: bool,
     },
     /// A transport, keepalive, or local-queue stall failure without a
-    /// subscription status. `handed_over` records whether any response was
-    /// handed to the outbound stream first.
+    /// subscription status. `handed_over` is true if the outbound stream
+    /// received at least one response before the failure.
     Transport {
         status: tonic::Status,
         handed_over: bool,
     },
 }
 
-/// Whether a finished session restarts the reconnect schedule at
-/// `backoff_initial`. A session that delivered data was healthy; one refused
-/// before any data would otherwise reconnect, handshake and take a roster
-/// snapshot every `backoff_initial`. Transport failures and stalls keep the
-/// current backoff.
-fn session_restarts_backoff(outcome: &Result<(), SessionError>) -> bool {
-    matches!(
-        outcome,
-        Ok(())
-            | Err(SessionError::Ended {
-                published: true,
-                ..
-            })
-    )
+/// Whether a finished session restarts the reconnect delay and warning state.
+/// A subscription error restarts them when the outbound stream received any
+/// response. Every other retry restarts them only when the outbound stream
+/// received a response and the session lasted longer than the preceding delay.
+fn session_restarts_backoff(
+    outcome: &Result<bool, SessionError>,
+    elapsed: Duration,
+    delay_before: Duration,
+) -> bool {
+    match outcome {
+        // A subscription error resets on any response handed to the stream.
+        Err(SessionError::Ended {
+            handed_over: true, ..
+        }) => true,
+        // Other endings reset only after a response and a session that
+        // outlasted the retry delay before it.
+        Ok(true)
+        | Err(SessionError::Transport {
+            handed_over: true, ..
+        }) => elapsed > delay_before,
+        _ => false,
+    }
 }
 
 fn subscription_queue_depth(probe: &SubscribeQueueProbe) -> usize {
@@ -703,8 +711,9 @@ enum PublishEvent {
     Message(Result<Option<crate::gnmi_dialout_proto::PublishResponse>, tonic::Status>),
 }
 
-/// Mark the session connected once: response headers arrived, or a queue
-/// observation tick saw handed-over data on a session at least one tick old.
+/// Mark the session connected once: either Publish response headers arrived,
+/// or a queue observation tick ran for a session at least one tick old that
+/// had already received a response.
 fn mark_connected(
     series: &TargetSeries,
     target: &DialoutTarget,
@@ -1565,18 +1574,50 @@ mod tests {
                 handed_over,
             })
         };
-        assert!(session_restarts_backoff(&Ok(())));
-        assert!(session_restarts_backoff(&ended(true)));
-        assert!(!session_restarts_backoff(&ended(false)));
-        assert!(!session_restarts_backoff(&Err(SessionError::Connect(
-            "refused".into()
-        ))));
-        assert!(!session_restarts_backoff(&Err(SessionError::Stalled {
-            status: Status::deadline_exceeded("stalled"),
-        })));
-        assert!(!session_restarts_backoff(&Err(SessionError::Transport {
-            status: Status::unavailable("keepalive timeout"),
-        })));
+        let transport = |handed_over| {
+            Err(SessionError::Transport {
+                status: Status::unavailable("keepalive timeout"),
+                handed_over,
+            })
+        };
+        let delay = Duration::from_secs(10);
+        assert!(session_restarts_backoff(
+            &ended(true),
+            Duration::ZERO,
+            Duration::from_secs(30)
+        ));
+        assert!(!session_restarts_backoff(
+            &ended(false),
+            Duration::from_secs(30),
+            Duration::from_secs(1)
+        ));
+        assert!(session_restarts_backoff(
+            &Ok(true),
+            Duration::from_secs(11),
+            delay
+        ));
+        assert!(!session_restarts_backoff(&Ok(true), delay, delay));
+        assert!(!session_restarts_backoff(
+            &Ok(false),
+            Duration::from_secs(11),
+            delay
+        ));
+        assert!(session_restarts_backoff(
+            &transport(true),
+            Duration::from_secs(11),
+            delay
+        ));
+        assert!(!session_restarts_backoff(&transport(true), delay, delay));
+        assert!(!session_restarts_backoff(
+            &transport(false),
+            Duration::from_secs(11),
+            delay
+        ));
+        assert!(!session_restarts_backoff(
+            &Err(SessionError::Connect("refused".into())),
+            Duration::from_secs(11),
+            delay
+        ));
     }
 
     /// A service whose roster puts a full-state all-neighbors subscription
@@ -1638,6 +1679,196 @@ mod tests {
             Duration::ZERO
         ));
         assert!(received.try_recv().is_err());
+    }
+
+    #[derive(Clone)]
+    struct RefusingCollector {
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        times: std::sync::Arc<Mutex<Vec<tokio::time::Instant>>>,
+    }
+
+    #[tonic::async_trait]
+    impl GnmiDialout for RefusingCollector {
+        type PublishStream =
+            Pin<Box<dyn Stream<Item = Result<PublishResponse, Status>> + Send + 'static>>;
+
+        async fn publish(
+            &self,
+            _request: Request<Streaming<gnmi::SubscribeResponse>>,
+        ) -> Result<Response<Self::PublishStream>, Status> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.times
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(tokio::time::Instant::now());
+            Err(Status::unimplemented("stream refused"))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_stream_is_a_failed_connection_with_growing_backoff() {
+        let (reservation, addr) = reserve_port(None);
+        let listener = reservation.listen(1024).expect("serve collector");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let times = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let collector = RefusingCollector {
+            attempts: attempts.clone(),
+            times: times.clone(),
+        };
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(GnmiDialoutServer::new(collector))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        let mut target = test_target("refusing", addr);
+        target.backoff_initial = Duration::from_millis(100);
+        target.backoff_max = Duration::from_millis(400);
+        let metrics = BgpMetrics::new();
+        let mut manager = DialoutManager::new(test_service(), metrics.clone());
+        let info_before = CONNECTED_INFO_LOGGED.with(std::cell::Cell::get);
+        let warnings_before = FAILURE_WARNINGS_LOGGED.with(std::cell::Cell::get);
+        manager.apply(&[target]);
+        for _ in 0..400 {
+            if attempts.load(std::sync::atomic::Ordering::SeqCst) >= 4 {
+                break;
+            }
+            advance_steps(1, Duration::from_millis(100)).await;
+        }
+        assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 4);
+        assert_eq!(gauge_value(&metrics, "refusing"), Some(0));
+        assert_eq!(counter_value(&metrics, "refusing"), Some(0.0));
+        assert_eq!(
+            CONNECTED_INFO_LOGGED.with(std::cell::Cell::get) - info_before,
+            0,
+            "a refused Publish stream must not log connected"
+        );
+        assert_eq!(
+            FAILURE_WARNINGS_LOGGED.with(std::cell::Cell::get) - warnings_before,
+            1,
+            "repeated refusals in one outage log one warning"
+        );
+        let times = times.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let gaps: Vec<_> = times.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            gaps[1] > gaps[0] && gaps[2] > gaps[1],
+            "refusal backoff did not grow: {times:?}"
+        );
+        manager.apply(&[]);
+        server.abort();
+    }
+
+    #[derive(Clone)]
+    struct LongSessionThenResetCollector {
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        starts: std::sync::Arc<Mutex<Vec<tokio::time::Instant>>>,
+        data_seen: mpsc::UnboundedSender<()>,
+    }
+
+    #[tonic::async_trait]
+    impl GnmiDialout for LongSessionThenResetCollector {
+        type PublishStream =
+            Pin<Box<dyn Stream<Item = Result<PublishResponse, Status>> + Send + 'static>>;
+
+        async fn publish(
+            &self,
+            request: Request<Streaming<gnmi::SubscribeResponse>>,
+        ) -> Result<Response<Self::PublishStream>, Status> {
+            let attempt = self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.starts
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(tokio::time::Instant::now());
+            if attempt == 0 {
+                return Err(Status::unavailable("first outage"));
+            }
+            if attempt == 1 {
+                let mut inbound = request.into_inner();
+                let data_seen = self.data_seen.clone();
+                let stream = futures::stream::once(async move {
+                    let _ = inbound.message().await;
+                    let _ = data_seen.send(());
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    Err::<PublishResponse, Status>(Status::unavailable("transport reset"))
+                });
+                return Ok(Response::new(Box::pin(stream)));
+            }
+            Err(Status::unimplemented("stop"))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn long_session_transport_error_resets_delay_and_warns_again() {
+        let (reservation, addr) = reserve_port(None);
+        let listener = reservation.listen(1024).expect("serve collector");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let starts = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let (data_tx, mut data_rx) = mpsc::unbounded_channel();
+        let collector = LongSessionThenResetCollector {
+            attempts: attempts.clone(),
+            starts: starts.clone(),
+            data_seen: data_tx,
+        };
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(GnmiDialoutServer::new(collector))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        let mut target = test_target("long-reset", addr);
+        target.backoff_initial = Duration::from_millis(100);
+        target.backoff_max = Duration::from_millis(400);
+        let metrics = BgpMetrics::new();
+        let mut manager = DialoutManager::new(test_service(), metrics.clone());
+        let info_before = CONNECTED_INFO_LOGGED.with(std::cell::Cell::get);
+        let warnings_before = FAILURE_WARNINGS_LOGGED.with(std::cell::Cell::get);
+        manager.apply(&[target]);
+        let mut warned_at = None;
+        let mut saw_data = false;
+        for _ in 0..2_000 {
+            if data_rx.try_recv().is_ok() {
+                saw_data = true;
+            }
+            if warned_at.is_none()
+                && FAILURE_WARNINGS_LOGGED.with(std::cell::Cell::get) - warnings_before >= 2
+            {
+                warned_at = Some(tokio::time::Instant::now());
+            }
+            if warned_at.is_some() && attempts.load(std::sync::atomic::Ordering::SeqCst) >= 3 {
+                break;
+            }
+            advance_steps(1, Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            3,
+            "expected the initial failure, long session, and retry"
+        );
+        assert!(saw_data, "the long session never handed data over");
+        let warned_at = warned_at.expect("the long session never failed");
+        let starts = starts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let gap = starts[2] - warned_at;
+        assert!(
+            gap >= Duration::from_millis(80) && gap < Duration::from_millis(160),
+            "long healthy session did not reset the retry delay: {gap:?}"
+        );
+        assert_eq!(
+            CONNECTED_INFO_LOGGED.with(std::cell::Cell::get) - info_before,
+            1
+        );
+        assert_eq!(
+            FAILURE_WARNINGS_LOGGED.with(std::cell::Cell::get) - warnings_before,
+            2,
+            "the warning must be emitted again after a long healthy session"
+        );
+        manager.apply(&[]);
+        server.abort();
     }
 
     /// Closes its response stream once the client's request stream ends,

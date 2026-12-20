@@ -1950,12 +1950,12 @@ multiply daemon shutdown latency by the number of configured collectors.
 ### gNMI dial-out collector unreachable
 
 Each `[gnmi_dialout]` target dials independently, retries with capped exponential backoff (`backoff_initial`, doubling to `backoff_max`), logs one `warn` per outage and one `info` on connect, and never affects BGP operation when down; repeated retries log at `debug`.
-A target is connected (`gnmi_dialout_connected{target}=1`) after Publish response headers, or after data is handed over on a session at least one 250 ms queue-observation tick old, whichever comes first; a stream that never gets there ends as a failed connection without a resync.
+A target is connected (`gnmi_dialout_connected{target}=1`) when Publish response headers arrive, or on the first 250 ms observation tick after the outbound stream receives a response, whichever comes first; a stream that never reaches that point ends as a failed connection without a resync.
 Response headers are optional for receive-only collectors. The 10-second connection limit covers TCP and TLS only; a peer that never speaks HTTP/2 is found by HTTP/2 keepalive after about 6.5 minutes.
 A session reconnects when its local subscription queue stays non-empty without an outbound handoff for 600 seconds; the queue count includes terminal errors after the producer exits. A collector that stops reading while the queue is empty is not detected.
 Behind a proxy that ends HTTP/2, the state of the collector behind it is unknown.
 `gnmi_dialout_last_publish_timestamp_seconds{target}` records the last local transport handoff, not collector acknowledgement; an idle subscription is not a stall.
-The retry delay and warning restart when data was handed over and the session lasted longer than the delay before it; subscription errors keep their own rule; failed/refused connections, stalls, and transport errors grow the delay.
+The retry delay and warning restart when the outbound stream received a response and the session lasted longer than the preceding delay. A subscription error restarts them as soon as the stream received any response. Failed or refused connections, stalls, and other transport errors grow the delay.
 Session exit aborts that session's transport tasks; every (re)connection restarts the subscription from a fresh initial snapshot + `sync_response`, so the disconnect window is not replayed (BMP, Prometheus, and the daemon logs are the durable record).
 
 ### MRT dump failure
@@ -3352,7 +3352,7 @@ and the daemon logs are the durable record.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `gnmi_dialout_connected{target}` | 1 after optional Publish response headers or after handed-over data on a session at least one 250 ms observation tick old, whichever is first; 0 while disconnected or retrying. A refused stream that never gets there is a failed connection without a resync. Refreshed on both transitions; the series exists (at 0) from startup even when the collector is down, and is reaped when the target is removed from config (SIGHUP) |
+| `gnmi_dialout_connected{target}` | 1 after optional Publish response headers, or on the first 250 ms observation tick after the outbound stream receives a response, whichever is first; 0 while disconnected or retrying. A refused stream that never gets there is a failed connection without a resync. Refreshed on both transitions; the series exists (at 0) from startup even when the collector is down, and is reaped when the target is removed from config (SIGHUP) |
 | `gnmi_dialout_resync_total{target}` | Connected dial-out sessions that ended and entered the reconnect path, where the next connection starts a fresh initial snapshot. Failed connections and dials do not increment it; the series exists at 0 from startup and is reaped with the target |
 | `gnmi_dialout_queue_depth{target}` | SubscribeResponse items waiting in the bounded local subscription queue, including terminal errors. Sustained non-zero depth identifies a target whose transport is not consuming the queue; it returns to 0 on disconnect and the series is reaped with the target |
 | `gnmi_dialout_last_publish_timestamp_seconds{target}` | Unix time the last SubscribeResponse was handed to the local gRPC transport, or 0 before the first publish. Use `time() - <metric>` for publish age. This is not a collector acknowledgement; the series is reaped with the target |
