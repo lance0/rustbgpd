@@ -1110,16 +1110,18 @@ state lasts for the one step, a RIB batch and the step's refreshes, not for
 the whole change. If the change fails part-way, only the peers of the steps
 it reached were touched, and only those are restored.
 
-Elapsed time does not roll
-the change back. Neither the forward walk nor a rollback has a total deadline;
-each is bounded by a two-minute stall timeout, measured from the last piece of
-work it completed, inside the 30-minute settlement budget described in
+Elapsed time does not roll the change back, and no walk has a total deadline.
+After the first group of peers has moved, the forward walk and its rollback
+have a two-minute stall timeout, measured from the last piece of work it
+completed, inside the 30-minute settlement budget described in
 [the settlement watchdog guide](../how-to/settlement-watchdog.md). For the
 forward walk that is one peer's session policy change (or the whole change of
 a peer that is a step of its own), one RIB command, or the Route Refreshes of
-one step; for a rollback it is one RIB command. A change is rolled back when
-a peer refuses or fails its step, or when the walk completes nothing for two
-minutes; a rollback that stalls the same way fences. The log reports a walk
+one step; for a rollback it is one RIB command. The first group of peers has
+no two-minute stall check: if it stops making progress, only the settlement
+budget ends it. A later walk is rolled back when a peer refuses or fails its
+step, or when it completes nothing for two minutes; a rollback that stalls
+the same way fences. The log reports a walk
 over more than one peer with `authoritative policy walk started`, then a progress line about every ten seconds, as units
 complete (`authoritative policy walk in progress`, or `paced export-policy
 walk in progress` inside a batch), and the `reload generation phase timing`
@@ -2034,8 +2036,9 @@ on SIGHUP), or in `[global]` (restart-required).
 When a peer exceeds `max_prefixes`, `max_prefixes_ipv4_unicast`, `max_prefixes_ipv6_unicast`,
 the pre-policy `max_prefixes_received_ipv4_unicast` / `max_prefixes_received_ipv6_unicast`
 bounds, or a non-unicast `max_prefixes_<family>` bound (VPN, labeled unicast,
-EVPN, FlowSpec, RT-Constrain), the daemon sends a NOTIFICATION and tears down
-the session. Without negotiated Notification GR this is Cease/1 (Maximum Number of
+EVPN, FlowSpec, RT-Constrain, BGP-LS `linkstate` or BGP-LS VPN `linkstate_vpn`),
+the daemon sends a NOTIFICATION and tears down the session. Without negotiated
+Notification GR this is Cease/1 (Maximum Number of
 Prefixes Reached). With the RFC 8538 N-bit, the daemon sends outer Cease/9
 (Hard Reset) whose data encapsulates the same Cease/1 reason and RFC 4486 data,
 preventing the over-limit routes from being retained as stale. By default the
@@ -2136,7 +2139,8 @@ administratively; the daemon starts it when nothing else withholds it (strict
 BFD, or an interface-only neighbor with no bound link-local address).
 `rbgp doctor` reports a crash latch, or a max-prefix latch with no armed
 restart, as a stuck peer that names the latch and the last error, rather than
-as administratively disabled.
+as administratively disabled. A hold reported by the daemon is shown even when
+the session read is stale.
 
 Before an explicit enable, inspect the latch:
 
@@ -2188,7 +2192,8 @@ Prometheus exposes the same live actor authority as
 `bgp_max_prefix_headroom`, keyed by `peer`, `family` and `stage`. `family` is
 `aggregate` or a canonical family label (`ipv4_unicast`, `ipv6_unicast`,
 `l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`,
-`ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`).
+`ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`,
+`linkstate`, `linkstate_vpn`).
 `stage` is `accepted` (counted after import policy) or `received` (counted
 before import policy). The two labels name the bound's configuration key:
 `max_prefixes_ipv4_unicast` is `family="ipv4_unicast",stage="accepted"`,
@@ -2469,6 +2474,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `destination_prestage` | Optional preparation of a clean policy destination |
 | `policy_inventory` | A fenced rebuild after a missing or incomplete inventory, or retirement of a retained export proof |
 | `owed_rows` | A receiver's owed-row drain or gated stream handed to resync |
+| `grouped_distribution` | Ordinary grouped unicast route distribution |
 
 | `cause` | Meaning |
 |---------|---------|
@@ -2507,6 +2513,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `exact_export` | The cohort could not prove exact export of its announcements |
 | `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers) |
 | `outbound_credit` | Outbound queue credit refused a page or a gated stream |
+| `probe_cache_cap` | A shared unicast exact-export probe could not be retained because the group's probe cache reached its cap — 8 wire profiles per payload variant (16 per group) for length-bearing entries in ordinary distribution and initial replay, or 128 per payload variant (256 per group) for folded-maximum entries in clean and authoritative transitions — so later siblings in that profile re-probe. When one cohort has many distinct export profiles (for example, distinct local addresses), each distinct profile runs one full pre-commit check, and exceeding the 60 s limit falls back with `lag` |
 
 An `initial_replay` can restart as a paced reconcile. The RIB counts each
 new rewind, including one requested by a selection release, forced refresh
@@ -3001,7 +3008,7 @@ name it.
 | `bgp_inbound_connections_dropped_total{reason}` | Accept-path inbound connection drops by bounded reason: `unconfigured`, `rate_limited` (ADR-0120 `[inbound_admission]`), `dynamic_limit`, `notification_backoff` (a configured neighbor held by its escalated NOTIFICATION reconnect wait), `rib_cleanup_pending` (a deleted neighbor's RIB cleanup was waiting for RIB mailbox room), or `bfd_unavailable` (a BFD range's new session could not register its BFD session without waiting). All six series are exported at 0 from startup |
 | `bgp_bmp_identity_conflicts_total{outcome}` | Neighbors admitted at a link-local address another BMP-monitored neighbor holds: `refused` before the session starts, or `excluded` from BMP when every collector sets `on_identity_conflict = "exclude"`. Both series are exported at 0 from startup |
 | `bgp_bmp_identity_excluded_neighbors` | Neighbors whose sessions currently report nothing to BMP for an identity conflict |
-| `bgp_max_prefix_usage{peer,family,stage}` | Live session-actor max-prefix enforcement count. `family` is `aggregate`, `ipv4_unicast`, `ipv6_unicast`, or a non-unicast family (`l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`); `stage` is `accepted` (after import policy) or `received` (before import policy, unicast only). Series are absent while the session is down, and the `received` and non-unicast family series are absent while their bound is unset |
+| `bgp_max_prefix_usage{peer,family,stage}` | Live session-actor max-prefix enforcement count. `family` is `aggregate`, `ipv4_unicast`, `ipv6_unicast`, or a non-unicast family (`l3vpn_ipv4_unicast`, `l3vpn_ipv6_unicast`, `ipv4_labeled_unicast`, `ipv6_labeled_unicast`, `l2vpn_evpn`, `ipv4_flowspec`, `ipv6_flowspec`, `rtc`, `linkstate`, `linkstate_vpn`); `stage` is `accepted` (after import policy) or `received` (before import policy, unicast only). Series are absent while the session is down, and the `received` and non-unicast family series are absent while their bound is unset |
 | `bgp_max_prefix_limit{peer,family,stage}` | Effective finite bound for the same family and stage; absent means unlimited, never zero |
 | `bgp_max_prefix_headroom{peer,family,stage}` | Saturating `limit - usage` for a finite bound; absent when unlimited or disconnected |
 | `bgp_max_prefix_blocking{peer,family,stage}` | 1 while a `max_prefix_action = "block"` episode is open for a finite bound — net-new prefixes are being withheld until usage falls back under the bound; present for every finite bound, reaped with the other capacity series |
@@ -4385,13 +4392,16 @@ by interface:
   `peer.<learned>%<if>.*`, like any other peer.
 - `interface_only.<if>.session` names a max-prefix or session-crash latch
   holding an unbound neighbor down; it stays down until a peer address is
-  bound on the link and `rbgp neighbor <if> enable` clears it. Like a latched
-  peer, it is yellow and turns red once the last retained
-  event on the interface is more than two minutes old. A max-prefix restart
-  countdown is a timed hold instead: yellow with the time remaining, however
-  long, unless a session-crash latch also holds the neighbor. While either
-  hold is in place, the link-down detail no longer says the session starts
-  when the link comes up.
+  bound on the link and `rbgp neighbor <if> enable` clears it. It also names
+  an operator disable or configured `admin_down` hold of an unbound neighbor,
+  which is green. Like a latched peer, the latch is yellow and turns red once
+  the last retained event on the interface is more than two minutes old. A
+  max-prefix restart countdown is a timed hold instead: yellow with the time
+  remaining, however long, unless a session-crash latch also holds the
+  neighbor. The `interface_only.<if>.discovery` link-down detail says the
+  session starts when the link comes up only when the daemon reports the
+  neighbor as enabled; a reported hold, or an older daemon that reports no
+  state, leaves that promise out.
 - `interface_only.<if>.bmp` is yellow when the neighbor's session reports
   nothing to BMP (`NeighborState.bmp_identity_excluded`), or when its learned address was
   refused with `bmp_identity_conflict` because another BMP-monitored
@@ -4430,12 +4440,31 @@ Otherwise each family in `negotiated_session.families` needs its own bound:
 `max_prefixes_ipv4_unicast` or `max_prefixes_received_ipv4_unicast` for IPv4 unicast,
 `max_prefixes_ipv6_unicast` or `max_prefixes_received_ipv6_unicast` for IPv6 unicast, and
 `max_prefixes_<family>` for the other families that have a per-family key.
-BGP-LS has no per-family key, so only the aggregate covers it. The detail names
+For BGP-LS use `max_prefixes_linkstate` and for BGP-LS VPN use
+`max_prefixes_linkstate_vpn`. In `block` mode you must leave the aggregate
+unset, so use the per-family keys. The detail names
 the peer and each unbounded family with the keys that would bound it. A bound
 on one family does not satisfy the check for another. Static,
 API-added, and accepted dynamic peers are checked. iBGP, route-reflector clients, down sessions, and stale snapshots
 are excluded; the check also requires the daemon's global ASN and peer
 configuration to be available. This advisory warning retains exit status 0.
+
+`peer.<scoped-address>.evpn_prefix_bound` is yellow for an enabled iBGP
+neighbor or route-reflector client whose configuration (or negotiated session)
+includes `l2vpn_evpn` without an effective inbound EVPN prefix limit
+(`max_prefixes_l2vpn_evpn`, direct or inherited from its peer group) or
+aggregate `max_prefixes` (which counts EVPN routes alongside other families).
+The check inspects neighbor configuration rather than requiring an Established
+session with negotiated EVPN, so down or non-EVPN-negotiated peers with EVPN
+configured still warn while administratively disabled peers
+(`operator_disabled`, `config_admin_down`), eBGP non-clients (covered by
+`inbound_prefix_bound`), peers without EVPN, and stale snapshots are excluded.
+When setting a limit on a live peer, size it above the peer's current EVPN
+route count: under the default `shutdown` action, reaching the limit or
+hot-applying a per-family limit below current usage tears down the session.
+Under `max_prefix_action = "block"`, set `max_prefixes_l2vpn_evpn` rather than
+aggregate `max_prefixes` (config validation rejects combining `"block"` with
+aggregate `max_prefixes`). This advisory warning retains exit status 0.
 
 `peer.<scoped-address>.llgr_retention.<family>` is yellow for each family the
 RIB holds in the RFC 9494 LLGR phase. The detail names the time until the
@@ -5788,6 +5817,10 @@ the `ManagedPeer` desired-state record, mirrors to the live session,
 and survives session flaps mid-maintenance. The toggle does NOT
 persist across daemon restart by design (RFC 8326 is a maintenance-
 window action, not a steady state).
+
+If route selection is on hold when you set or clear `gshut`, the daemon
+refreshes the affected routes with the current setting when the hold ends.
+Wait for traffic to shift before taking the session down.
 
 `--all` and `--all --clear` also reach neighbors that are between sessions,
 so one that comes back during the maintenance window follows the latest

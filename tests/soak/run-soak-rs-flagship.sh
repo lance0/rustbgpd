@@ -2,6 +2,8 @@
 # Soak: route-server flagship — 1000 real eBGP RS clients x 400 routes each
 # against a bare-host rustbgpd, driven by the bench/scale/reloadstall engine.
 #
+# SOAK_NEIGHBOR_CHURN=1 also cycles a dynamic GR source and a controller
+# FlowSpec rule after every reload. Off by default.
 # Injections (both serialized by the engine, churn running throughout):
 #   - a real SIGHUP policy-file reload every RELOAD_INTERVAL_SEC, each one
 #     verified by the engine's generation-marker barriers and terminal
@@ -45,11 +47,29 @@ REPO_ROOT="$(cd "$SOAK_SCRIPT_DIR/../.." && pwd)"
 
 # --- Shape (flagship defaults; env-overridable for smokes) ---
 SOAK_PEERS="${SOAK_PEERS:-1000}"
+SOAK_NEIGHBOR_CHURN="${SOAK_NEIGHBOR_CHURN:-0}"
+CHURN_ADDR=""
+CHURN_ARGS=()
+case "$SOAK_NEIGHBOR_CHURN" in
+    0) ;;
+    1)
+        # The next stub after the static roster, matching stub_addr(n_peers).
+        CHURN_ADDR="127.1.$((SOAK_PEERS / 200)).$((SOAK_PEERS % 200 + 1))"
+        CHURN_ARGS=(--rs-neighbor-churn)
+        ;;
+    *) echo "SOAK_NEIGHBOR_CHURN must be 0 or 1" >&2; exit 2 ;;
+esac
 SOAK_ROUTES_PER_PEER="${SOAK_ROUTES_PER_PEER:-400}"
 SOAK_SECONDS="${SOAK_SECONDS:-86400}"
 RELOAD_INTERVAL_SEC="${RELOAD_INTERVAL_SEC:-1800}"
 TRIP_INTERVAL_SEC="${TRIP_INTERVAL_SEC:-14400}"
 SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-30}"
+# Bound all five controller calls together, including helper startup.
+FLOWSPEC_TIMEOUT=5
+if ((SOAK_NEIGHBOR_CHURN && SAMPLE_INTERVAL <= FLOWSPEC_TIMEOUT)); then
+    ((SAMPLE_INTERVAL > 0)) || { echo "SAMPLE_INTERVAL must be positive" >&2; exit 2; }
+    FLOWSPEC_TIMEOUT="$((SAMPLE_INTERVAL - 1)).5"
+fi
 WARMUP_SEC="${WARMUP_SEC:-300}"
 CONTROL_SECS="${CONTROL_SECS:-30}"
 TRIP_LIMIT_MARGIN="${TRIP_LIMIT_MARGIN:-50}"
@@ -295,9 +315,12 @@ prom_scrape() {
     curl -fsS --max-time 5 "http://127.0.0.1:${METRICS_PORT}/metrics" >"$PROM_TMP"
 }
 
-# Sum every series of one metric family (0 when no series exists yet).
+# Dynamic series disappear on removal. Keep the static fleet's exact flap
+# budget, session floor and monotonic message count independent of that peer.
 prom_sum() {
-    awk -v n="$1" '$0 ~ "^"n"[{ ]" { s += $NF } END { printf "%.0f", s }' <"$PROM_TMP"
+    awk -v n="$1" -v skip="${2:-}" '$0 ~ "^"n"[{ ]" {
+        if (skip == "" || !index($1, "peer=\"" skip "\"")) s += $NF
+    } END { printf "%.0f", s }' <"$PROM_TMP"
 }
 
 # Exact unlabeled gauge value (nan when absent).
@@ -425,7 +448,17 @@ handle_line() {
     if [[ $line =~ ^reload\ ([0-9]+)\ SIGHUP\  ]]; then
         cycle_log "reload ${BASH_REMATCH[1]} issued"
     elif [[ $line =~ ^reloadstall_csv,([0-9]+), ]]; then
-        cycle_log "reload ${BASH_REMATCH[1]} complete"
+        local round=${BASH_REMATCH[1]}
+        cycle_log "reload $round complete"
+        if ((SOAK_NEIGHBOR_CHURN)); then
+            timeout --signal=KILL "$FLOWSPEC_TIMEOUT" \
+                python3 -u "$SOAK_SCRIPT_DIR/rs_flowspec_cycle.py" "$RBGP" "unix://$SCEN/grpc.sock" |
+                while IFS= read -r step; do
+                    cycle_log "churn $round flowspec $step" || exit 1
+                done || abort "reload $round FlowSpec controller cycle failed"
+        fi
+    elif [[ $line == "churn "* ]]; then
+        cycle_log "$line"
     elif [[ $line =~ ^FAIL:\ reload\ ([0-9]+)\ (.*)$ ]]; then
         abort "reload ${BASH_REMATCH[1]} failed: ${BASH_REMATCH[2]}"
     elif [[ $line =~ ^trip\ ([0-9]+)\ announce_over\  ]]; then
@@ -493,9 +526,9 @@ sample_row() {
     timestamp=$(date -u +%Y-%m-%dT%H:%M:%SZ) || :
     rss_mb=$(tree_rss_mb) || :
     intern_size=$(prom_get bgp_rib_attr_intern_global_size) || :
-    established=$(prom_sum bgp_peer_session_established) || :
-    flaps=$(prom_sum bgp_session_flaps_total) || :
-    messages_sent=$(prom_sum bgp_messages_sent_total) || :
+    established=$(prom_sum bgp_peer_session_established "$CHURN_ADDR") || :
+    flaps=$(prom_sum bgp_session_flaps_total "$CHURN_ADDR") || :
+    messages_sent=$(prom_sum bgp_messages_sent_total "$CHURN_ADDR") || :
     max_prefix=$(prom_sum bgp_max_prefix_exceeded_total) || :
     registration_wait=$(prom_get bgp_rib_outbound_registration_pending_oldest_seconds) || :
     printf '%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s\n' \
@@ -532,6 +565,7 @@ start_management_load() {
         --rbgp "$RBGP" \
         --socket "unix://$SCEN/grpc.sock" \
         --peers "$SOAK_PEERS" \
+        "${CHURN_ARGS[@]}" \
         --route-prefix "$MANAGEMENT_ROUTE_PREFIX" \
         --metrics-interval "$MANAGEMENT_METRICS_INTERVAL_SEC" \
         --cli-interval "$MANAGEMENT_CLI_INTERVAL_SEC" \
@@ -578,6 +612,9 @@ write_run_json() {
         printf '  "reload_interval_sec": %d,\n' "$RELOAD_INTERVAL_SEC"
         printf '  "trip_interval_sec": %d,\n' "$TRIP_INTERVAL_SEC"
         printf '  "planned_reloads": %d,\n' "$RELOADS"
+        if ((SOAK_NEIGHBOR_CHURN)); then
+            echo '  "neighbor_churn": true,'
+        fi
         printf '  "planned_trips": %d,\n' "$PLANNED_TRIPS"
         printf '  "trip_every": %d,\n' "$TRIP_EVERY"
         printf '  "max_prefixes": %d,\n' "$MAX_PREFIXES"
@@ -645,6 +682,7 @@ main() {
     # Fresh scenario per run, never reused; /tmp keeps the gRPC UDS under
     # the SUN_LEN path cap (see gen-scenario.py).
     SCEN="$(mktemp -d /tmp/rsfs.XXXXXX)"
+    RELOADSTALL_NEIGHBOR_CHURN=$SOAK_NEIGHBOR_CHURN \
     GEN_TRIP_MAX_PREFIXES=$MAX_PREFIXES GEN_TRIP_RESTART_SECONDS=$TRIP_RESTART_SECONDS \
         python3 "$REPO_ROOT/bench/scale/reloadstall/gen-scenario.py" \
         "$SOAK_PEERS" "$SCEN" "$LISTEN_PORT" "$SOAK_PEERS" >"$RUN_DIR/generator.log"
@@ -670,6 +708,7 @@ main() {
     ((ready == 1)) || abort "daemon did not become ready within 120s"
     log "daemon ready"
 
+    RELOADSTALL_NEIGHBOR_CHURN=$SOAK_NEIGHBOR_CHURN \
     RELOADSTALL_CYCLE_QUIESCE_SECS=$RELOAD_INTERVAL_SEC \
         RELOADSTALL_RELOAD_METRICS_ADDR="127.0.0.1:${METRICS_PORT}" \
         RELOADSTALL_TRIP_EVERY=$TRIP_EVERY \
@@ -702,7 +741,6 @@ main() {
     overall_deadline=$((start_epoch + OVERALL_CAP_SEC))
 
     while :; do
-        now=$(date +%s)
         if ! pid_running "$H_PID"; then
             abort "engine exited before final evidence acknowledgement"
         fi
@@ -724,6 +762,7 @@ main() {
             printf 'ack\n' >"$RUN_DIR/engine-finish/ack"
             break
         fi
+        now=$(date +%s)
         if ((now >= next_sample)); then
             sample_row $((now - start_epoch))
             next_sample=$((now + SAMPLE_INTERVAL))

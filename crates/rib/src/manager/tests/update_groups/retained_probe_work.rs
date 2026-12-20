@@ -472,6 +472,7 @@ enum LengthRule {
 
 struct RecordingProbeEncoder {
     owner: u64,
+    profile: u64,
     max_len: usize,
     rule: LengthRule,
     probes: Arc<AtomicUsize>,
@@ -480,6 +481,7 @@ struct RecordingProbeEncoder {
 
 struct RecordingProbeSnapshot {
     owner: u64,
+    profile: u64,
     max_len: usize,
     rule: LengthRule,
     probes: Arc<AtomicUsize>,
@@ -565,7 +567,10 @@ impl crate::update::ExactExportSnapshot for RecordingProbeSnapshot {
         encoded_lengths: &[usize],
     ) -> Option<Vec<Result<crate::update::ExactExportResult, crate::update::ExactExportError>>>
     {
-        source.as_any().downcast_ref::<Self>()?;
+        let source = source.as_any().downcast_ref::<Self>()?;
+        if self.profile != source.profile {
+            return None;
+        }
         self.reused_maxima
             .lock()
             .unwrap()
@@ -604,6 +609,7 @@ impl crate::update::ExactExportEncoder for RecordingProbeEncoder {
     fn snapshot(&self) -> Arc<dyn crate::update::ExactExportSnapshot> {
         Arc::new(RecordingProbeSnapshot {
             owner: self.owner,
+            profile: self.profile,
             max_len: self.max_len,
             rule: self.rule.clone(),
             probes: Arc::clone(&self.probes),
@@ -619,12 +625,24 @@ fn install_recording_encoder(
     max_len: usize,
     rule: LengthRule,
 ) -> (Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<usize>>>) {
+    install_recording_encoder_with_profile(manager, peer, owner, 0, max_len, rule)
+}
+
+fn install_recording_encoder_with_profile(
+    manager: &mut RibManager,
+    peer: PeerId,
+    owner: u64,
+    profile: u64,
+    max_len: usize,
+    rule: LengthRule,
+) -> (Arc<AtomicUsize>, Arc<std::sync::Mutex<Vec<usize>>>) {
     let probes = Arc::new(AtomicUsize::new(0));
     let reused_maxima = Arc::new(std::sync::Mutex::new(Vec::new()));
     manager.peer_export_encoders.insert(
         peer,
         Arc::new(RecordingProbeEncoder {
             owner,
+            profile,
             max_len,
             rule,
             probes: Arc::clone(&probes),
@@ -862,4 +880,389 @@ fn cold_probe_advance_resets_maximum_across_raw_variant_and_private() {
             .into_iter()
             .collect();
     assert_announced_prefixes(&mut receivers, &expected_prefixes, None);
+}
+
+struct MultiProfileRsFixture {
+    manager: RibManager,
+    peers: Vec<PeerId>,
+    receivers: Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+    probe_counters: Vec<Arc<AtomicUsize>>,
+    expected_prefixes: std::collections::BTreeSet<Prefix>,
+}
+
+fn setup_multi_profile_rs_fixture_with_profiles(
+    member_profiles: &[u64],
+    raw_only_rows: usize,
+    variant_rows: usize,
+) -> MultiProfileRsFixture {
+    let old = community_chain(0xFDE8_2101);
+    let from = Ipv4Addr::new(192, 0, 2, 42);
+    let variant_lc = rustbgpd_wire::LargeCommunity::new(RS_ASN, 101, 0);
+    let (mut manager, peers, mut receivers) =
+        direct_clean_transition_fixture(&old, member_profiles.len(), 0, None, Some(RS_ASN));
+    let mut routes = Vec::with_capacity(raw_only_rows + variant_rows);
+    let mut expected_prefixes = std::collections::BTreeSet::new();
+    for idx in 0..raw_only_rows {
+        let p = Ipv4Prefix::new(
+            Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 180, 0, 0)) + u32::try_from(idx).unwrap()),
+            32,
+        );
+        expected_prefixes.insert(Prefix::V4(p));
+        routes.push(crate::test_support::make_route_with_lp(p, from, 100));
+    }
+    for idx in 0..variant_rows {
+        let p = Ipv4Prefix::new(
+            Ipv4Addr::from(u32::from(Ipv4Addr::new(10, 181, 0, 0)) + u32::try_from(idx).unwrap()),
+            32,
+        );
+        expected_prefixes.insert(Prefix::V4(p));
+        routes.push(route_with_large_community(p, from, 100, variant_lc));
+    }
+    churn_fixture_source(&mut manager, routes, vec![]);
+    for rx in &mut receivers {
+        while rx.try_recv().map(delivered).is_ok() {}
+    }
+    let probe_counters: Vec<Arc<AtomicUsize>> = peers
+        .iter()
+        .enumerate()
+        .map(|(i, &peer)| {
+            let (probes, _) = install_recording_encoder_with_profile(
+                &mut manager,
+                peer,
+                u64::try_from(i + 1).unwrap(),
+                member_profiles[i],
+                65_535,
+                LengthRule::PrependedIsLong,
+            );
+            probes
+        })
+        .collect();
+    MultiProfileRsFixture {
+        manager,
+        peers,
+        receivers,
+        probe_counters,
+        expected_prefixes,
+    }
+}
+
+fn setup_multi_profile_rs_fixture(
+    profiles: usize,
+    members: usize,
+    raw_only_rows: usize,
+    variant_rows: usize,
+) -> MultiProfileRsFixture {
+    let member_profiles: Vec<u64> = (0..members)
+        .map(|i| u64::try_from(i % profiles).unwrap())
+        .collect();
+    setup_multi_profile_rs_fixture_with_profiles(&member_profiles, raw_only_rows, variant_rows)
+}
+
+fn run_multi_profile_rs_transition_with_profiles(
+    member_profiles: &[u64],
+    raw_only_rows: usize,
+    variant_rows: usize,
+) -> (Vec<usize>, f64) {
+    let next = community_chain(0xFDE8_2102);
+    let MultiProfileRsFixture {
+        mut manager,
+        peers,
+        mut receivers,
+        probe_counters,
+        expected_prefixes,
+    } = setup_multi_profile_rs_fixture_with_profiles(member_profiles, raw_only_rows, variant_rows);
+    let cap_before = counter_metric_value(
+        &manager.metrics,
+        "bgp_rib_paced_fallback_total",
+        &[("job", "clean_transition"), ("cause", "probe_cache_cap")],
+    );
+    let mut reply = start_clean_transition(&mut manager, &peers, &next);
+    loop {
+        let (phase, outcome) = step_parked_transition(&mut manager);
+        match outcome {
+            "continue" => {}
+            "committed" => break,
+            other => panic!("members={}: {phase} reached {other}", member_profiles.len()),
+        }
+    }
+    assert_eq!(
+        reply.try_recv().unwrap().unwrap(),
+        crate::update::ExportPolicyCohortOutcome::Committed
+    );
+    let cap_after = counter_metric_value(
+        &manager.metrics,
+        "bgp_rib_paced_fallback_total",
+        &[("job", "clean_transition"), ("cause", "probe_cache_cap")],
+    );
+    assert_announced_prefixes(&mut receivers, &expected_prefixes, Some(0xFDE8_2102));
+    let per_member = probe_counters
+        .into_iter()
+        .map(|counter| counter.load(Ordering::Relaxed))
+        .collect();
+    (per_member, cap_after - cap_before)
+}
+
+fn run_multi_profile_rs_transition(
+    profiles: usize,
+    members: usize,
+    raw_only_rows: usize,
+    variant_rows: usize,
+) -> (Vec<usize>, f64) {
+    let member_profiles: Vec<u64> = (0..members)
+        .map(|i| u64::try_from(i % profiles).unwrap())
+        .collect();
+    run_multi_profile_rs_transition_with_profiles(&member_profiles, raw_only_rows, variant_rows)
+}
+
+#[test]
+fn shared_probe_cache_keeps_up_to_eight_profiles_per_variant_flat_across_members() {
+    let raw_only = 4;
+    let variant = 4;
+    let full_probe_per_profile = (raw_only + variant) + variant;
+    for profiles in [5, 8] {
+        let (counts_k8, cap_k8) = run_multi_profile_rs_transition(profiles, 8, raw_only, variant);
+        let (counts_k32, cap_k32) =
+            run_multi_profile_rs_transition(profiles, 32, raw_only, variant);
+        let total_k8: usize = counts_k8.iter().sum();
+        let total_k32: usize = counts_k32.iter().sum();
+        let expected_total = profiles * full_probe_per_profile;
+        assert_eq!(
+            total_k8, expected_total,
+            "profiles={profiles} K=8 per-member probes={counts_k8:?}"
+        );
+        assert_eq!(
+            total_k32, expected_total,
+            "profiles={profiles} K=32 per-member probes={counts_k32:?}"
+        );
+        assert_eq!(cap_k8, 0.0, "profiles={profiles} K=8 must not overflow");
+        assert_eq!(cap_k32, 0.0, "profiles={profiles} K=32 must not overflow");
+        // Only the first member of each profile probes; every later member reuses both Raw and Variant.
+        assert!(
+            counts_k32[profiles..].iter().all(|&c| c == 0),
+            "profiles={profiles} K=32 later members re-probed: {:?}",
+            &counts_k32[profiles..]
+        );
+    }
+}
+
+#[test]
+fn clean_transition_keeps_ninth_profile_and_caps_at_129th() {
+    let raw_only = 4;
+    let variant = 4;
+    let full_probe_per_profile = (raw_only + variant) + variant;
+    // 9 distinct wire profiles across 18 members (2 per profile) all fit in
+    // the clean-transition maximum-only cache (128 per variant / 256 per group)
+    // and reuse on every second member with zero probe_cache_cap fallbacks.
+    let (counts, cap_fallbacks) = run_multi_profile_rs_transition(9, 18, raw_only, variant);
+    let mut expected_nine = vec![full_probe_per_profile; 9];
+    expected_nine.extend(std::iter::repeat_n(0, 9));
+    assert_eq!(counts, expected_nine);
+    assert_eq!(
+        cap_fallbacks, 0.0,
+        "9 clean-transition profiles must fit without probe_cache_cap overflow"
+    );
+
+    // 129 distinct wire profiles across 131 members: profiles 0..128 fill both
+    // Raw and Variant caches (256 total maximum-only entries), profile 0 reuses
+    // on member 129, and profile 128 overflows both Raw and Variant on both of
+    // its members (2 * 2 = 4 ProbeCacheCap counts) while still delivering routes.
+    let small_raw = 1;
+    let small_variant = 1;
+    let small_full = (small_raw + small_variant) + small_variant;
+    let mut member_profiles: Vec<u64> = (0..129).collect();
+    member_profiles.push(0);
+    member_profiles.push(128);
+    let (counts, cap_fallbacks) =
+        run_multi_profile_rs_transition_with_profiles(&member_profiles, small_raw, small_variant);
+    let mut expected = vec![small_full; 129];
+    expected.push(0);
+    expected.push(small_full);
+    assert_eq!(counts, expected);
+    assert_eq!(
+        cap_fallbacks, 4.0,
+        "each of the 2 members in the 129th profile overflows Raw and Variant once"
+    );
+}
+
+#[test]
+fn multi_variant_probe_cache_retires_cleanly_on_mid_probe_abort() {
+    let next = community_chain(0xFDE8_2102);
+    let MultiProfileRsFixture {
+        mut manager,
+        peers,
+        mut receivers,
+        probe_counters,
+        expected_prefixes,
+    } = setup_multi_profile_rs_fixture(5, 10, 4, 4);
+    let mut reply = start_clean_transition(&mut manager, &peers, &next);
+    // Advance ProbeAndPrepare until all 5 profiles have populated both Raw and Variant.
+    for _ in 0..200 {
+        let (phase, outcome) = step_parked_transition(&mut manager);
+        assert_eq!(outcome, "continue", "unexpected early {phase} -> {outcome}");
+        if probe_counters[..5]
+            .iter()
+            .all(|counter| counter.load(Ordering::Relaxed) == 12)
+        {
+            break;
+        }
+    }
+    assert!(
+        probe_counters[..5]
+            .iter()
+            .all(|counter| counter.load(Ordering::Relaxed) == 12),
+        "expected all 5 profiles to populate Raw+Variant before abort: {:?}",
+        probe_counters[..5]
+            .iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect::<Vec<_>>()
+    );
+    // Mid-probe peer departure aborts the transition and retires the multi-variant cache.
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peers[9],
+        session_id: manager.outbound_session_ids[&peers[9]],
+    });
+    let fallback_cause = loop {
+        let pending = manager
+            .pending_clean_policy_transition
+            .take()
+            .expect("parked transition must stay present until fallback");
+        match manager.advance_clean_policy_transition(pending) {
+            crate::manager::distribution::CleanPolicyTransitionAdvance::Continue(next) => {
+                manager.pending_clean_policy_transition = Some(next);
+            }
+            crate::manager::distribution::CleanPolicyTransitionAdvance::Fallback(
+                mut failed,
+                cause,
+            ) => {
+                failed
+                    .discard_uncommitted_transition(&mut manager)
+                    .expect("fallback cleanup succeeds");
+                if let Some(tx) = failed.take_reply() {
+                    let _ = tx.send(Ok(
+                        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { prepared_batch: None },
+                    ));
+                }
+                break cause;
+            }
+            crate::manager::distribution::CleanPolicyTransitionAdvance::Committed(_) => {
+                panic!("mid-probe peer departure must not commit");
+            }
+        }
+    };
+    assert_eq!(
+        fallback_cause,
+        crate::manager::initial_member_replay::PacedFallbackCause::SourceChanged
+    );
+    assert_eq!(
+        reply.try_recv().unwrap().unwrap(),
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
+    );
+    assert!(manager.pending_clean_policy_transition.is_none());
+    // Surviving peers received no partial transition update from the aborted run.
+    for rx in &mut receivers[..9] {
+        assert!(
+            rx.try_recv().is_err(),
+            "aborted transition must not emit partial updates to surviving peers"
+        );
+    }
+
+    // A follow-up transition for the remaining 9 members commits cleanly.
+    let mut follow_up = start_clean_transition(&mut manager, &peers[..9], &next);
+    loop {
+        let (phase, outcome) = step_parked_transition(&mut manager);
+        match outcome {
+            "continue" => {}
+            "committed" => break,
+            other => panic!("follow-up {phase} reached {other}"),
+        }
+    }
+    assert_eq!(
+        follow_up.try_recv().unwrap().unwrap(),
+        crate::update::ExportPolicyCohortOutcome::Committed
+    );
+    assert_announced_prefixes(&mut receivers[..9], &expected_prefixes, Some(0xFDE8_2102));
+}
+
+#[test]
+fn ordinary_distribution_ninth_profile_counts_probe_cache_cap_fallback() {
+    let policy = community_chain(0xFDE8_2101);
+    let from = Ipv4Addr::new(192, 0, 2, 42);
+    let run = |profiles: usize| -> (Vec<usize>, f64) {
+        let members = profiles * 2;
+        let (mut manager, peers, mut receivers) =
+            direct_clean_transition_fixture(&policy, members, 0, None, None);
+        let probe_counters: Vec<Arc<AtomicUsize>> = peers
+            .iter()
+            .enumerate()
+            .map(|(i, &peer)| {
+                let (probes, _) = install_recording_encoder_with_profile(
+                    &mut manager,
+                    peer,
+                    u64::try_from(i + 1).unwrap(),
+                    u64::try_from(i % profiles).unwrap(),
+                    65_535,
+                    LengthRule::PrependedIsLong,
+                );
+                probes
+            })
+            .collect();
+        let cap_before = counter_metric_value(
+            &manager.metrics,
+            "bgp_rib_paced_fallback_total",
+            &[
+                ("job", "grouped_distribution"),
+                ("cause", "probe_cache_cap"),
+            ],
+        );
+        let mut expected_prefixes = std::collections::BTreeSet::new();
+        let routes: Vec<_> = (0..4)
+            .map(|idx| {
+                let p = Ipv4Prefix::new(Ipv4Addr::new(10, 184, 0, idx), 32);
+                expected_prefixes.insert(Prefix::V4(p));
+                crate::test_support::make_route_with_lp(p, from, 100)
+            })
+            .collect();
+        churn_fixture_source(&mut manager, routes, vec![]);
+        let cap_after = counter_metric_value(
+            &manager.metrics,
+            "bgp_rib_paced_fallback_total",
+            &[
+                ("job", "grouped_distribution"),
+                ("cause", "probe_cache_cap"),
+            ],
+        );
+        assert_announced_prefixes(&mut receivers, &expected_prefixes, Some(0xFDE8_2101));
+        let counts = probe_counters
+            .into_iter()
+            .map(|c| c.load(Ordering::Relaxed))
+            .collect();
+        (counts, cap_after - cap_before)
+    };
+
+    let profile_pairs = |profiles: usize, counts: &[usize]| -> Vec<[usize; 2]> {
+        let mut pairs: Vec<[usize; 2]> = (0..profiles)
+            .map(|p| {
+                let mut pair = [counts[p], counts[p + profiles]];
+                pair.sort_unstable();
+                pair
+            })
+            .collect();
+        pairs.sort_unstable();
+        pairs
+    };
+
+    let (counts_8, cap_8) = run(8);
+    assert_eq!(cap_8, 0.0, "8 profiles fit without overflow");
+    assert_eq!(profile_pairs(8, &counts_8), vec![[0, 4]; 8]);
+
+    let (counts_9, cap_9) = run(9);
+    assert_eq!(
+        cap_9, 2.0,
+        "both members in the 9th profile overflow ordinary grouped distribution"
+    );
+    let mut expected_9 = vec![[0, 4]; 8];
+    expected_9.push([4, 4]);
+    assert_eq!(profile_pairs(9, &counts_9), expected_9);
 }

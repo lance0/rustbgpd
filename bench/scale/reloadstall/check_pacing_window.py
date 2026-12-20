@@ -31,12 +31,14 @@ PRE_RELEASE_SELECTION_JOBS = LEGACY_JOBS + (
     "clean_transition", "destination_prestage", "policy_inventory", "owed_rows")
 PRE_AUTHORITATIVE_COHORT_JOBS = PRE_RELEASE_SELECTION_JOBS + ("release_selection",)
 PRE_VRP_VALIDATION_JOBS = PRE_AUTHORITATIVE_COHORT_JOBS + ("authoritative_cohort",)
-JOBS = PRE_VRP_VALIDATION_JOBS + ("vrp_validation",)
+PRE_GROUPED_DISTRIBUTION_JOBS = PRE_VRP_VALIDATION_JOBS + ("vrp_validation",)
+JOBS = PRE_GROUPED_DISTRIBUTION_JOBS + ("grouped_distribution",)
 PRE_RS_CONTROL_CAUSES = LEGACY_CAUSES + ("inventory_missing", "inventory_incomplete", "inventory_rejected",
                                         "dirty_proof_retired", "exact_export", "small_departure",
                                         "outbound_credit")
 PRE_RS_CONTROL_MEMBER_CAUSES = PRE_RS_CONTROL_CAUSES + ("rs_control_changed",)
-CAUSES = PRE_RS_CONTROL_MEMBER_CAUSES + ("rs_control_member",)
+PRE_PROBE_CACHE_CAP_CAUSES = PRE_RS_CONTROL_MEMBER_CAUSES + ("rs_control_member",)
+CAUSES = PRE_PROBE_CACHE_CAP_CAUSES + ("probe_cache_cap",)
 LEGACY_FALLBACKS = {f"{job}/{cause}" for job in LEGACY_JOBS for cause in LEGACY_CAUSES}
 PRE_RELEASE_SELECTION_FALLBACKS = {f"{job}/{cause}" for job in PRE_RELEASE_SELECTION_JOBS
                                    for cause in PRE_RS_CONTROL_CAUSES}
@@ -46,7 +48,10 @@ PRE_AUTHORITATIVE_COHORT_FALLBACKS = {f"{job}/{cause}" for job in PRE_AUTHORITAT
                                      for cause in PRE_RS_CONTROL_MEMBER_CAUSES}
 PRE_RS_CONTROL_MEMBER_FALLBACKS = {f"{job}/{cause}" for job in PRE_VRP_VALIDATION_JOBS
                                    for cause in PRE_RS_CONTROL_MEMBER_CAUSES}
-PRE_VRP_VALIDATION_FALLBACKS = {f"{job}/{cause}" for job in PRE_VRP_VALIDATION_JOBS for cause in CAUSES}
+PRE_VRP_VALIDATION_FALLBACKS = {f"{job}/{cause}" for job in PRE_VRP_VALIDATION_JOBS
+                                for cause in PRE_PROBE_CACHE_CAP_CAUSES}
+PRE_GROUPED_DISTRIBUTION_FALLBACKS = {f"{job}/{cause}" for job in PRE_GROUPED_DISTRIBUTION_JOBS
+                                      for cause in PRE_PROBE_CACHE_CAP_CAUSES}
 LABELS = {"fallbacks": {f"{job}/{cause}" for job in JOBS for cause in CAUSES},
           "transitions": {"committed", "fallback_handoff", "fallback_cleanup_error"}}
 MATRIX = Path(__file__).resolve().parent.parent / "matrix" / "verify-provenance.py"
@@ -536,7 +541,8 @@ def counter_delta(row, key):
             or (key == "fallbacks"
                 and labels in (LEGACY_FALLBACKS, PRE_RELEASE_SELECTION_FALLBACKS,
                                PRE_RS_CONTROL_FALLBACKS, PRE_AUTHORITATIVE_COHORT_FALLBACKS,
-                               PRE_RS_CONTROL_MEMBER_FALLBACKS, PRE_VRP_VALIDATION_FALLBACKS)),
+                               PRE_RS_CONTROL_MEMBER_FALLBACKS, PRE_VRP_VALIDATION_FALLBACKS,
+                               PRE_GROUPED_DISTRIBUTION_FALLBACKS)),
             f"wrong {key} label roster")
     for label in values:
         integer(values, label)

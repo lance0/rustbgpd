@@ -1137,7 +1137,7 @@ export_policy_chain = ["dataset-export"]
         })
         .await
         .unwrap();
-    restore_rx.await.unwrap();
+    restore_rx.await.unwrap().unwrap();
     tx.send(PeerManagerCommand::Shutdown).await.unwrap();
     task.await.unwrap();
     responder.await.unwrap();
@@ -1208,7 +1208,7 @@ async fn transaction_fib_stage_overlays_only_tables_and_posture_and_restores_raw
         })
         .await
         .unwrap();
-    restore_rx.await.unwrap();
+    restore_rx.await.unwrap().unwrap();
     let (snapshot_tx, snapshot_rx) = oneshot::channel();
     tx.send(PeerManagerCommand::RuntimeConfigSnapshot { reply: snapshot_tx })
         .await
@@ -1360,7 +1360,7 @@ async fn staged_snapshot_fences_dynamic_accept_and_rollback_restores_prior_range
         })
         .await
         .unwrap();
-    restore_rx.await.unwrap();
+    restore_rx.await.unwrap().unwrap();
 
     let after_rollback_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let after_rollback_addr = after_rollback_listener.local_addr().unwrap();
@@ -1617,7 +1617,7 @@ async fn policy_route_series_retire_only_when_a_staged_snapshot_commits() {
         })
         .await
         .unwrap();
-    restore_rx.await.unwrap();
+    restore_rx.await.unwrap().unwrap();
     assert_eq!(
         policy_route_counter(&metrics, "192.0.2.142", "staged-old", "import", "deny"),
         Some(1.0),
@@ -2496,7 +2496,7 @@ async fn unrelated_full_transaction_rollback_preserves_enabled_and_releases_idle
         })
         .await
         .unwrap();
-    restore2_rx.await.unwrap();
+    restore2_rx.await.unwrap().unwrap();
 
     // The surviving enabled member must remain; the unadmitted disabled and
     // retained members must be released by the post-rollback idle pass.

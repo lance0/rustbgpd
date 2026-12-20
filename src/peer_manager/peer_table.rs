@@ -87,6 +87,8 @@ pub(super) struct PeerTable {
     batch_depth: u32,
     /// A mutation inside the open batches has not been published yet.
     stale: bool,
+    #[cfg(test)]
+    pub(super) published_rows: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl PeerTable {
@@ -97,6 +99,8 @@ impl PeerTable {
             publisher: ImportRosterPublisher::new(),
             batch_depth: 0,
             stale: false,
+            #[cfg(test)]
+            published_rows: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         };
         table.publish();
         table
@@ -297,6 +301,9 @@ impl PeerTable {
             return;
         }
         self.stale = false;
+        #[cfg(test)]
+        self.published_rows
+            .fetch_add(self.peers.len(), std::sync::atomic::Ordering::Relaxed);
         let peers = self
             .peers
             .iter()

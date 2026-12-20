@@ -34,16 +34,21 @@
 //!   before its stale deadline, that deadline never expires
 //!   (`bgp_gr_timer_expired_total`), however long an earlier deadline's
 //!   drain runs past it.
+//!   Conversely, a refresh queued after the actor first saw both deadlines
+//!   due cannot save the later one, even while its backlog is draining.
 //! - I8, an honest receipt: after every operation, in the hold or outside
 //!   it, a valid admitted receipt in the session's record counts the
 //!   current session's unicast and host rows exactly, even while the
 //!   manager does not offer it. An undercount could prove a row the
 //!   receiver holds absent, and a later hold can offer a stored receipt.
+//! - I9, received Add-Path identity: a surviving path of the same blackhole
+//!   class keeps its key across each envelope. After the receiver catches
+//!   up, its current rows match the source path IDs in Adj-RIB-Out.
 //!
 //! Before the hold, a timer race restarts the source and a GR peer that
 //! never returns, then runs a segment through the real actor loop on a
 //! paused clock: queued input it does not drain (a bulk UPDATE of
-//! withdrawals, the source's refresh) and advances to the next GR deadline,
+//! withdrawals, the source's refresh) and advances to or past GR deadlines,
 //! each followed by one actor turn. The segment settles when its queue
 //! closes and the actor hands the manager back.
 //!
@@ -53,10 +58,13 @@
 //! starts the hold, runs the operations, then releases and drains. The
 //! receiver's session may flap before and during the hold. The source peer
 //! sends several Add-Path paths per prefix, on prefixes that also carry
-//! local paths. Not modelled: IPv6, LLGR, leases, export policy edits, a
-//! second hold, more than one receiver, and timer expiry other than GR
-//! stale deadlines (the ORF and RT-Constrain End-of-RIB caps and selection
-//! deferral are 60 s, beyond every advance). The one waiter always releases by
+//! local paths. The separate `deadlines` races use the same paused actor
+//! with two LLGR, ORF or RT-Constrain owners and check wire order. They do
+//! not run inside the random unicast hold: its receiver, lease-free routes
+//! and selection timer stay independent of these longer advances.
+//! Not modelled: IPv6, leases, export policy edits or a second hold.
+//! Inputs use bare updates, not the transport's metered `SessionRoutes` wrapper.
+//! The one waiter always releases by
 //! End-of-RIB, which retires the receipt, so no case reaches a receipt that
 //! outlives a release; a direct test covers that and the second hold
 //! (`a_second_hold_never_reads_a_receipt_the_first_release_outran`).
@@ -106,8 +114,14 @@ use super::selection_deferral_dirty_rtbh::{
 use super::*;
 use crate::update::OutboundRouteUpdate;
 
+#[path = "selection_deferral_oracle/deadlines.rs"]
+mod deadlines;
+
 #[path = "selection_deferral_oracle/fresh_writer.rs"]
 mod fresh_writer;
+
+#[path = "selection_deferral_oracle/lag.rs"]
+mod lag;
 
 const FAMILY: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 81);
@@ -255,6 +269,10 @@ enum Op {
     /// behind backpressure.
     Resync,
     Backpressure(bool),
+    /// Stop reading until a drain, resume, or disconnect. A session with a
+    /// pending outbound step stops polling its channel (`session/mod.rs`,
+    /// `receive_outbound`); `SessionDown` retires it unread (`session/fsm.rs`).
+    Lag(bool),
     /// Free the writer and require dirty recovery with a refused admission
     /// proof. Random traces may refuse nothing when there is no proof to
     /// capture; dedicated refusal cases require one to fail. `cause` chooses
@@ -306,9 +324,13 @@ enum Op {
     /// backlog that takes several actor turns and changes no route.
     QueueBulk,
     /// Queue, without draining it, the restarted source's refresh: every
-    /// live received path again, then its End-of-RIB. Only before its GR
-    /// deadline; once that has passed, nothing.
+    /// live received path again, then its End-of-RIB, before its deadline.
     QueueRefresh,
+    /// Start a fresh drain, advance past both deadlines before the first
+    /// poll, then queue the source refresh behind the captured backlog.
+    /// The transport's `session/inbound.rs` sends `RoutesReceived` and `EndOfRib`
+    /// on the primary queue; neither knows about the RIB's timer cutoff.
+    AdvancePastDeadlinesAndRefresh,
     /// Move the paused clock to the earliest GR deadline still ahead, then
     /// give the actor one turn.
     AdvanceToDeadline,
@@ -500,18 +522,42 @@ fn timer_race_strategy() -> impl Strategy<Value = Vec<Op>> {
         )
 }
 
-/// The ops before the hold: single setup ops and whole timer races. A case
-/// keeps about as many setup ops as before races existed (mean 3.4 against
-/// 3.5) and adds about one race.
+/// Draw the late race separately so it never replaces setup or an early
+/// race. Give the source a path whose expiry can be seen on the wire.
 fn pre_hold_strategy() -> impl Strategy<Value = Vec<Op>> {
-    proptest::collection::vec(
+    let setup = proptest::collection::vec(
         prop_oneof![
             3 => setup_strategy().prop_map(|op| vec![op]),
             1 => timer_race_strategy(),
         ],
         0..10,
-    )
-    .prop_map(|parts| parts.into_iter().flatten().collect())
+    );
+    let late = prop::option::of((1u8..=2, 1u8..=3, 0..PREFIXES, any::<bool>()));
+    (setup, late, any::<bool>()).prop_map(|(mut parts, late, first)| {
+        if let Some((restart, gap, prefix, blackhole)) = late {
+            let race = vec![
+                Op::Receive {
+                    prefix,
+                    path: 0,
+                    preference: 0,
+                    blackhole,
+                },
+                Op::RestartPeer {
+                    source: false,
+                    restart,
+                    stale: 0,
+                },
+                Op::RestartPeer {
+                    source: true,
+                    restart: 1,
+                    stale: restart + gap,
+                },
+                Op::AdvancePastDeadlinesAndRefresh,
+            ];
+            parts.insert(if first { 0 } else { parts.len() }, race);
+        }
+        parts.into_iter().flatten().collect()
+    })
 }
 
 fn hold_strategy() -> impl Strategy<Value = Op> {
@@ -528,6 +574,7 @@ fn hold_strategy() -> impl Strategy<Value = Op> {
             cause,
         }),
         1 => Just(Op::RestoreAdmissionLimits),
+        2 => any::<bool>().prop_map(Op::Lag),
         2 => Just(Op::Drain),
         1 => Just(Op::Resync),
         2 => (
@@ -559,6 +606,8 @@ struct Injection {
     /// Originated on this receiver's peer rather than a local injection.
     /// Stable after a local withdrawal, unlike a lookup in `received`.
     local: bool,
+    /// Inbound path ID for received paths (`0` for local injections).
+    source_path_id: u32,
 }
 
 /// The real run loop while a timer segment is open.
@@ -573,13 +622,18 @@ struct Absent {
     deadline: tokio::time::Instant,
 }
 
+#[derive(Clone, Copy)]
+enum Refresh {
+    BeforeDeadline,
+    AfterCapture,
+}
+
 /// The source's open GR window.
 struct SourceGr {
     deadline: tokio::time::Instant,
     /// Received paths still stale: held at the restart, not received again.
     stale: BTreeSet<(usize, usize)>,
-    /// Its refresh was queued before the deadline.
-    refreshed: bool,
+    refresh: Option<Refresh>,
     /// The source's `bgp_gr_timer_expired_total` at the restart.
     expired: f64,
 }
@@ -606,6 +660,8 @@ struct Harness {
     source: mpsc::Receiver<OutboundRouteUpdate>,
     waiter: Option<mpsc::Receiver<OutboundRouteUpdate>>,
     occupied: Vec<mpsc::OwnedPermit<OutboundRouteUpdate>>,
+    lagging: bool,
+    unread: std::collections::VecDeque<lag::Batch>,
     /// Receiver wire: key to the injection it carries.
     wire: HashMap<(Prefix, u32), usize>,
     /// Outgoing envelopes carrying at least one unicast body (announce or
@@ -658,6 +714,10 @@ struct Harness {
     source_gr: Option<SourceGr>,
     /// An I7 violation a settled segment found, reported by `observe`.
     timer_failure: Option<String>,
+    late_races: usize,
+    /// Keys that must leave before the fresh source can refill their prefix.
+    late_withdrawals: HashSet<(Prefix, u32)>,
+    late_announcements: HashSet<Prefix>,
 }
 
 type Checked = Result<(), TestCaseError>;
@@ -695,6 +755,8 @@ impl Harness {
             source,
             waiter: None,
             occupied: Vec::new(),
+            lagging: false,
+            unread: std::collections::VecDeque::new(),
             wire: HashMap::new(),
             observed_body_envelopes: 0,
             injections: Vec::new(),
@@ -721,6 +783,9 @@ impl Harness {
             absent: None,
             source_gr: None,
             timer_failure: None,
+            late_races: 0,
+            late_withdrawals: HashSet::new(),
+            late_announcements: HashSet::new(),
         };
         if !config.late {
             harness.establish();
@@ -824,6 +889,8 @@ impl Harness {
         }
         drain_source_departure(&mut self.manager);
         // The transport discards the dying session's queued updates.
+        self.lagging = false;
+        self.unread.clear();
         self.occupied.clear();
         while self.rx.try_recv().is_ok() {}
         if self.helper && !notification {
@@ -961,6 +1028,7 @@ impl Harness {
             live: true,
             deleted: false,
             local: false,
+            source_path_id: 0,
         });
         self.injections.len() - 1
     }
@@ -1046,6 +1114,7 @@ impl Harness {
                 // Odd, so a received path never ties a local one.
                 let preference = 101 + 2 * (u32::try_from(path).unwrap() + 3 * preference);
                 let injection = self.new_injection(index, preference, false, blackhole);
+                self.injections[injection].source_path_id = PATH_IDS[path];
                 let route = Self::received_route(index, path, preference, blackhole, injection);
                 self.receive(vec![route], vec![]);
                 let old = self.received.insert((index, path), injection);
@@ -1089,6 +1158,7 @@ impl Harness {
                 }
             }
             Op::Backpressure(false) => self.occupied.clear(),
+            Op::Lag(on) => self.lagging = on,
             Op::RefuseProof { required, cause } => {
                 self.occupied.clear();
                 let refusals = |manager: &RibManager| {
@@ -1177,7 +1247,8 @@ impl Harness {
                 ..
             } => self.restart_absent(restart),
             Op::QueueBulk => self.queue_bulk(),
-            Op::QueueRefresh => self.queue_refresh(),
+            Op::QueueRefresh => self.queue_refresh(Refresh::BeforeDeadline),
+            Op::AdvancePastDeadlinesAndRefresh => self.late_refresh(),
             Op::AdvanceToDeadline => self.advance_to_deadline(),
         }
     }
@@ -1253,7 +1324,7 @@ impl Harness {
         self.source_gr = Some(SourceGr {
             deadline: self.manager.gr_stale_deadlines[&peer_v4(SOURCE)],
             stale: self.received.keys().copied().collect(),
-            refreshed: false,
+            refresh: None,
             expired: self.source_expirations(),
         });
     }
@@ -1349,18 +1420,60 @@ impl Harness {
         });
     }
 
-    /// Every live received path again as a fresh injection, then the
-    /// source's End-of-RIB, queued before its deadline.
-    fn queue_refresh(&mut self) {
+    fn late_refresh(&mut self) {
+        // No earlier cutoff can be draining: this op starts its own segment.
+        let (Some(absent), Some(gr)) = (&self.absent, &self.source_gr) else {
+            return;
+        };
+        // A preceding race may have kept one window open. Only a source
+        // strictly later than the absent peer exercises the capture bound.
+        if gr.deadline <= absent.deadline {
+            return;
+        }
+        self.late_races += 1;
+        let past = gr.deadline + Duration::from_millis(1);
+        // Backpressure can coalesce the sweep with the refresh. With a
+        // ready writer a stale-only prefix must disappear first. A local
+        // or already refreshed alternate can instead replace it in place.
+        if self.occupied.is_empty() && !self.manager.dirty_peers.contains(&peer_v4(OBSERVER)) {
+            for (&key, &id) in &self.wire {
+                let index = self.injections[id].prefix;
+                if self.stale.contains(&key)
+                    || self
+                        .local
+                        .range((index, 0)..(index + 1, 0))
+                        .next()
+                        .is_some()
+                    || !gr
+                        .stale
+                        .iter()
+                        .any(|path| self.received.get(path) == Some(&id))
+                    || self
+                        .received
+                        .range((index, 0)..(index + 1, 0))
+                        .any(|(path, _)| !gr.stale.contains(path))
+                {
+                    continue;
+                }
+                self.late_withdrawals.insert(key);
+                self.late_announcements.insert(key.0);
+            }
+        }
+        self.queue_bulk();
+        self.advance_and_poll(past);
+        self.queue_refresh(Refresh::AfterCapture);
+    }
+
+    /// Every live received path again as a fresh injection, then End-of-RIB.
+    fn queue_refresh(&mut self, timing: Refresh) {
         let now = {
             let _clock = self.rt.enter();
             tokio::time::Instant::now()
         };
-        if self
-            .source_gr
-            .as_ref()
-            .is_none_or(|gr| gr.refreshed || now >= gr.deadline)
-        {
+        if self.source_gr.as_ref().is_none_or(|gr| {
+            gr.refresh.is_some()
+                || (matches!(timing, Refresh::BeforeDeadline) && now >= gr.deadline)
+        }) {
             return;
         }
         let paths: Vec<_> = self
@@ -1368,11 +1481,22 @@ impl Harness {
             .iter()
             .map(|(&key, &old)| (key, old))
             .collect();
+        if matches!(timing, Refresh::AfterCapture) {
+            // The sweep precedes these announcements. Recompute intent in
+            // that gap: a stale received BLACKHOLE can legitimately leave
+            // the wire, but I1 still protects any surviving blackhole.
+            let gr = self.source_gr.as_ref().expect("open window");
+            self.received.retain(|key, _| !gr.stale.contains(key));
+            let continuous = self.wanted_blackholes();
+            self.blackholed
+                .retain(|index, _| continuous.contains(index));
+        }
         let mut announced = Vec::new();
         for ((index, path), old) in paths {
             let preference = self.injections[old].preference;
             let blackhole = self.injections[old].community;
             let injection = self.new_injection(index, preference, false, blackhole);
+            self.injections[injection].source_path_id = PATH_IDS[path];
             announced.push(Self::received_route(
                 index, path, preference, blackhole, injection,
             ));
@@ -1399,15 +1523,14 @@ impl Harness {
             safi: FAMILY.1,
         });
         let gr = self.source_gr.as_mut().expect("checked above");
-        gr.refreshed = true;
+        gr.refresh = Some(timing);
         gr.stale.clear();
     }
 
     /// The earliest GR deadline still ahead, then one actor turn.
     fn advance_to_deadline(&mut self) {
-        let rt = Rc::clone(&self.rt);
         let now = {
-            let _clock = rt.enter();
+            let _clock = self.rt.enter();
             tokio::time::Instant::now()
         };
         let next = [
@@ -1418,11 +1541,17 @@ impl Harness {
         .flatten()
         .filter(|&deadline| deadline > now)
         .min();
-        if let Some(deadline) = next {
+        self.advance_and_poll(next.unwrap_or(now));
+    }
+
+    fn advance_and_poll(&mut self, deadline: tokio::time::Instant) {
+        let rt = Rc::clone(&self.rt);
+        let _clock = rt.enter();
+        let now = tokio::time::Instant::now();
+        if deadline > now {
             rt.block_on(tokio::time::advance(deadline - now));
         }
         self.start_actor();
-        let _clock = rt.enter();
         let actor = self.actor.as_mut().expect("just started");
         assert!(
             actor
@@ -1463,12 +1592,15 @@ impl Harness {
         let Some(gr) = &self.source_gr else {
             return;
         };
-        if gr.refreshed {
+        if let Some(timing) = gr.refresh {
             let expired = self.source_expirations();
-            if expired > gr.expired {
+            let expected = match timing {
+                Refresh::BeforeDeadline => 0.0,
+                Refresh::AfterCapture => 1.0,
+            };
+            if (expired - gr.expired - expected).abs() > f64::EPSILON {
                 self.timer_failure = Some(format!(
-                    "I7: the source's GR deadline expired although its refresh was queued before it; \
-                     expirations {} -> {expired}",
+                    "I7: expected {expected} GR expirations for the source; saw {} -> {expired}",
                     gr.expired
                 ));
             }
@@ -1624,6 +1756,10 @@ impl Harness {
             .as_mut()
             .is_some_and(|waiter| waiter.try_recv().is_ok())
         {}
+        if self.lagging {
+            self.record_unread()?;
+            return Ok(0);
+        }
         let mut updates = 0;
         while let Ok(update) = self.rx.try_recv() {
             updates += 1;
@@ -1647,7 +1783,7 @@ impl Harness {
             // ordinary row until our End-of-RIB; inside the hold only a key
             // whose prefix a fresh session would not advertise at all may
             // leave.
-            if self.held
+            if (self.held || !self.unread.is_empty())
                 && update.unicast_withdrawals().any(|key| {
                     self.stale.contains(key)
                         && self
@@ -1656,7 +1792,13 @@ impl Harness {
                             .is_some_and(|&injection| !self.injections[injection].exempt)
                 })
             {
-                let expected = self.expected();
+                let current;
+                let expected = if let Some(batch) = self.unread.front() {
+                    &batch.expected
+                } else {
+                    current = self.expected().into_keys().map(|key| key.0).collect();
+                    &current
+                };
                 for key in update.unicast_withdrawals() {
                     let retained = self.stale.contains(key)
                         && self
@@ -1664,7 +1806,7 @@ impl Harness {
                             .get(key)
                             .is_some_and(|&injection| !self.injections[injection].exempt);
                     prop_assert!(
-                        !retained || !expected.keys().any(|wanted| wanted.0 == key.0),
+                        !retained || !expected.contains(&key.0),
                         "I6: withdrew the stale ordinary row {}#{} a GR helper keeps inside the hold; wire {}",
                         key.0,
                         key.1,
@@ -1672,7 +1814,9 @@ impl Harness {
                     );
                 }
             }
+            let pre_received_keys = self.snapshot_received_add_path_keys();
             for key in update.unicast_withdrawals() {
+                self.late_withdrawals.remove(key);
                 self.wire.remove(key);
                 self.stale.remove(key);
             }
@@ -1685,6 +1829,7 @@ impl Harness {
             // blackholing ones, the worst order, and check the peer's state
             // after the withdrawals and after every announcement.
             self.apply_announcements(&update)?;
+            self.check_received_add_path_stability(&pre_received_keys, &update)?;
             // Our End-of-RIB ends a GR helper's retention: it purges every
             // stale row this session did not re-announce.
             if update.end_of_rib.contains(&FAMILY) && !self.stale.is_empty() {
@@ -1695,9 +1840,90 @@ impl Harness {
                     self.check_blackholed()?;
                 }
             }
+            if let Some(batch) = self.unread.pop_front_if(|batch| batch.end == updates) {
+                self.check_receipt(batch.receipt)?;
+            }
         }
-        self.check_receipt()?;
+        prop_assert!(
+            self.late_withdrawals.is_empty() && self.late_announcements.is_empty(),
+            "I7: late refresh missing withdrawals {:?} or announcements {:?}",
+            self.late_withdrawals,
+            self.late_announcements
+        );
+        self.check_receipt(stored_receipt(&self.manager, peer_v4(OBSERVER)))?;
+        self.check_received_add_path_provenance()?;
         Ok(updates)
+    }
+
+    fn snapshot_received_add_path_keys(&self) -> HashMap<(Prefix, u32, bool), u32> {
+        if !self.config.add_path {
+            return HashMap::new();
+        }
+        self.wire
+            .iter()
+            .filter(|&(key, &inj)| !self.stale.contains(key) && !self.injections[inj].local)
+            .map(|(&(pfx, out_key), &inj)| {
+                let bh = self.wire_tag.get(&(pfx, out_key)).copied().unwrap_or(false);
+                ((pfx, self.injections[inj].source_path_id, bh), out_key)
+            })
+            .collect()
+    }
+
+    fn check_received_add_path_stability(
+        &self,
+        pre_received_keys: &HashMap<(Prefix, u32, bool), u32>,
+        update: &OutboundRouteUpdate,
+    ) -> Checked {
+        if !self.config.add_path {
+            return Ok(());
+        }
+        for route in update.announce.iter() {
+            let inj = Self::identity(route);
+            if self.injections[inj].local {
+                continue;
+            }
+            let bh = route
+                .communities()
+                .contains(&rustbgpd_wire::COMMUNITY_BLACKHOLE);
+            if let Some(&old_key) =
+                pre_received_keys.get(&(route.prefix, self.injections[inj].source_path_id, bh))
+            {
+                prop_assert_eq!(
+                    route.path_id,
+                    old_key,
+                    "I9: received Add-Path {} (source path_id {}) changed outbound key {} -> {} without leaving or changing class; wire {}",
+                    route.prefix,
+                    self.injections[inj].source_path_id,
+                    old_key,
+                    route.path_id,
+                    show(&self.wire)
+                );
+            }
+        }
+        Ok(())
+    }
+
+    fn check_received_add_path_provenance(&self) -> Checked {
+        if self.config.add_path
+            && self.registered
+            && !self.config.grouped
+            && let Some(rib_out) = self.manager.adj_ribs_out.get(&peer_v4(OBSERVER))
+        {
+            for (&(pfx, out_key), &inj) in &self.wire {
+                if self.stale.contains(&(pfx, out_key)) || self.injections[inj].local {
+                    continue;
+                }
+                prop_assert_eq!(
+                    rib_out.received_export_source(&pfx, out_key),
+                    self.injections[inj].source_path_id,
+                    "I9: Adj-RIB-Out provenance mismatch for {}#{}; wire {}",
+                    pfx,
+                    out_key,
+                    show(&self.wire)
+                );
+            }
+        }
+        Ok(())
     }
 
     /// I4 for every announcement; I1 and I6 after the withdrawals and after
@@ -1722,7 +1948,24 @@ impl Harness {
             .split_at(update.exempt_announce.min(update.announce.len()));
         for route in worst(lead).into_iter().chain(worst(rest)) {
             let injection = Self::identity(route);
-            let resurrected = self.injections[injection].exempt && !self.injections[injection].live;
+            if self.late_announcements.contains(&route.prefix)
+                && self.received.values().any(|&id| id == injection)
+            {
+                prop_assert!(
+                    !self
+                        .late_withdrawals
+                        .iter()
+                        .any(|key| key.0 == route.prefix),
+                    "I7: refreshed {} before withdrawing its expired paths",
+                    route.prefix
+                );
+                self.late_announcements.remove(&route.prefix);
+            }
+            let live = self.unread.front().map_or_else(
+                || self.injections[injection].live,
+                |batch| batch.live.contains(&injection),
+            );
+            let resurrected = self.injections[injection].exempt && !live;
             prop_assert!(
                 !resurrected,
                 "I4: removed exempt injection {injection} re-announced at {:?}",
@@ -1769,6 +2012,7 @@ impl Harness {
     }
 
     fn drain(&mut self) -> Checked {
+        let lagging = std::mem::take(&mut self.lagging);
         for _ in 0..DRAIN_ROUNDS {
             self.observe()?;
             if !self.manager.resync_tick_pending() {
@@ -1780,6 +2024,7 @@ impl Harness {
             self.manager.resync_dirty_peers_bounded();
         }
         self.observe()?;
+        self.lagging = lagging;
         Ok(())
     }
 
@@ -1857,7 +2102,13 @@ impl Harness {
     /// I1's safety half, after every UPDATE: a prefix that should be
     /// blackholed keeps an exempt row once it had one.
     fn check_blackholed(&mut self) -> Checked {
-        let wanted = self.wanted_blackholes();
+        let current;
+        let wanted = if let Some(batch) = self.unread.front() {
+            &batch.wanted
+        } else {
+            current = self.wanted_blackholes();
+            &current
+        };
         let blackholed = self.exempt_rows();
         for &index in self
             .blackholed
@@ -1892,16 +2143,14 @@ impl Harness {
     /// candidate was admitted. GR-stale rows belong to the ended session and
     /// never enter; a session flap clears the set.
     fn track_continuous_blackhole(&mut self) {
-        self.continuous_blackhole.retain(|&index| {
-            !(self.config.orf && self.deny & (1 << index) != 0)
-                && self
-                    .local
-                    .range((index, 0)..(index + 1, 0))
-                    .any(|(_, &id)| {
-                        let row = &self.injections[id];
-                        row.live && (row.exempt || self.tags.contains(&(index, row.preference)))
-                    })
+        let mut continuous = std::mem::take(&mut self.continuous_blackhole);
+        continuous.retain(|&index| {
+            self.unread.front().map_or_else(
+                || self.wants_local(index),
+                |batch| batch.local_exempt.contains(&index),
+            )
         });
+        self.continuous_blackhole = continuous;
         self.continuous_blackhole
             .extend(self.wire.iter().filter_map(|(key, &injection)| {
                 let row = &self.injections[injection];
@@ -2048,8 +2297,8 @@ impl Harness {
     /// I8: a stored admitted receipt counts this session's rows exactly,
     /// whether or not the manager offers it now. An unknown host slot is
     /// `usize::MAX`.
-    fn check_receipt(&self) -> Checked {
-        let Some(receipt) = stored_receipt(&self.manager, peer_v4(OBSERVER)) else {
+    fn check_receipt(&self, receipt: Option<[usize; 8]>) -> Checked {
+        let Some(receipt) = receipt else {
             return Ok(());
         };
         let (rows, hosts) = self.current_rows();
@@ -2106,6 +2355,7 @@ impl Harness {
             safi: FAMILY.1,
         });
         self.held = false;
+        self.lagging = false;
         self.observe()?;
         self.drain()?;
         self.resync_ticks()?;
@@ -2441,6 +2691,15 @@ fn start_hold(harness: &mut Harness, setup: &[Op]) -> Checked {
 /// [`run`] plus the fixed case's drain-boundary assertions. The setup, hold,
 /// allowances, release and convergence are the same phase driver.
 fn run_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> Checked {
+    run_counted(config, setup, hold, require).map(|_| ())
+}
+
+fn run_counted(
+    config: Config,
+    setup: &[Op],
+    hold: &[Op],
+    require: Require,
+) -> Result<usize, TestCaseError> {
     let mut harness = Harness::new(config);
     let rt = Rc::clone(&harness.rt);
     let _clock = rt.enter();
@@ -2482,8 +2741,14 @@ fn run_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> 
         }
         harness.check_hold(drained)?;
     }
+    // End-of-RIB purges the helper's stale rows. Check the last recovery
+    // with a free writer before that purge can hide a missed withdrawal.
+    harness.occupied.clear();
+    harness.drain()?;
+    harness.check_hold(true)?;
     harness.release()?;
-    harness.check_converged()
+    harness.check_converged()?;
+    Ok(harness.late_races)
 }
 
 fn failure_required(config: Config, setup: &[Op], hold: &[Op], require: Require) -> Option<String> {
@@ -2570,25 +2835,31 @@ fn minimize(
     }
 }
 
-#[test]
-fn gr_hold_matches_a_fresh_session_model() {
-    let cases = std::env::var("PROPTEST_CASES")
-        .ok()
-        .and_then(|cases| cases.parse().ok())
-        .unwrap_or(128);
-    let mut runner = proptest::test_runner::TestRunner::new(ProptestConfig {
-        cases,
+fn oracle_config() -> ProptestConfig {
+    ProptestConfig {
+        cases: std::env::var("PROPTEST_CASES")
+            .ok()
+            .and_then(|cases| cases.parse().ok())
+            .unwrap_or(128),
         failure_persistence: None,
         ..ProptestConfig::default()
-    });
-    let strategy = (
-        config_strategy(),
-        pre_hold_strategy(),
-        proptest::collection::vec(hold_strategy(), 1..40),
-    );
+    }
+}
+
+#[test]
+fn gr_hold_matches_a_fresh_session_model() {
+    let mut runner = proptest::test_runner::TestRunner::new(oracle_config());
+    let strategy = (config_strategy(), pre_hold_strategy(), lag::hold_sequence());
+    let late_races = std::cell::Cell::new(0);
     let Err(error) = runner.run(&strategy, |(config, setup, hold)| {
-        run(config, &setup, &hold)
+        let count = run_counted(config, &setup, &hold, Require::default())?;
+        late_races.set(late_races.get() + count);
+        Ok(())
     }) else {
+        eprintln!("staggered late GR races: {}", late_races.get());
+        if runner.config().cases >= 128 {
+            assert!(late_races.get() > 0, "never raced a later GR deadline");
+        }
         return;
     };
     let proptest::test_runner::TestError::Fail(reason, (config, setup, hold)) = error else {
@@ -3683,6 +3954,27 @@ fn hold_added_rtbh_keeps_its_key_at_release() {
     }
 }
 
+/// The receiver reads the rank swap and the sibling's withdrawal together.
+/// Check keys at each envelope, not just the surviving row at drain time.
+#[test]
+fn lagged_received_blackhole_keeps_its_key_across_rank_swap_and_withdrawal() {
+    let receive = |path, preference| Op::Receive {
+        prefix: 2,
+        path,
+        preference,
+        blackhole: true,
+    };
+    let setup = [
+        receive(0, 1),
+        receive(1, 0),
+        Op::Lag(true),
+        receive(1, 2),
+        Op::ReceiveWithdraw { prefix: 2, path: 0 },
+        Op::Lag(false),
+    ];
+    run(add_path_config(), &setup, &[]).unwrap();
+}
+
 /// Two received paths of one peer fill the send limit before the hold; an
 /// RTBH path added during it replaces a frozen received row in place.
 #[test]
@@ -4141,6 +4433,57 @@ fn queued_refresh_closes_its_window_behind_an_earlier_drain() {
     if let Some(reason) = failure(config, &setup, &[Op::Drain]) {
         panic!("{reason}");
     }
+}
+
+/// The received BLACKHOLE expires before the late refresh. Its withdrawal
+/// is legitimate, unlike a gap while a local blackhole is still selected.
+#[test]
+fn late_refresh_reannounces_an_expired_blackhole() {
+    let setup = [
+        Op::Receive {
+            prefix: 0,
+            path: 0,
+            preference: 0,
+            blackhole: true,
+        },
+        Op::RestartPeer {
+            source: false,
+            restart: 1,
+            stale: 0,
+        },
+        Op::RestartPeer {
+            source: true,
+            restart: 1,
+            stale: 2,
+        },
+        Op::AdvancePastDeadlinesAndRefresh,
+    ];
+    let mut harness = Harness::new(Config {
+        grouped: false,
+        add_path: false,
+        per_client_best: false,
+        orf: false,
+        limit: false,
+        late: false,
+    });
+    let rt = Rc::clone(&harness.rt);
+    let _clock = rt.enter();
+    for op in &setup {
+        harness.apply(op);
+        harness.observe().unwrap();
+    }
+    assert_eq!(harness.late_withdrawals, HashSet::from([(prefix(0), 0)]));
+    assert_eq!(harness.late_announcements, HashSet::from([prefix(0)]));
+    harness.settle();
+    // observe requires the withdrawal before the fresh announcement.
+    harness.observe().unwrap();
+    assert_eq!(harness.wire.len(), 1);
+    assert_eq!(
+        harness.wire.get(&(prefix(0), 0)),
+        harness.received.get(&(0, 0))
+    );
+    assert!(harness.exempt_rows().contains_key(&0));
+    assert!((harness.source_expirations() - 1.0).abs() < f64::EPSILON);
 }
 
 /// A later race in the same case restarts the absent peer again once its

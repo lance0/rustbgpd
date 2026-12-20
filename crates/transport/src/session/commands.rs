@@ -2183,16 +2183,29 @@ impl PeerSession {
                     let _ = self.send_to_rib(RibUpdate::EndRetainedThrough {
                         peer,
                         through,
+                        before_redial: None,
                         reply,
                     });
                 }
                 ControlFlow::Continue(())
             }
             PeerCommand::PurgeImportRetention { reply } => {
-                let result = if self.gr_retained_connection.import_purge() {
-                    self.purge_retained_routes_owner_checked()
+                // A later change bound while down covers the whole retention,
+                // including any earlier, unconfirmed selective withdrawal.
+                let result = if self.gr_retained_connection.bound_import_purge() {
+                    self.purge_retained_routes_owner_checked().map(|()| None)
+                } else if let Some((through, before_redial)) = self.gr_retained_connection.redial()
+                {
+                    let (reply, receipt) = tokio::sync::oneshot::channel();
+                    let _ = self.send_to_rib(RibUpdate::EndRetainedThrough {
+                        peer: self.rib_peer(),
+                        through,
+                        before_redial,
+                        reply,
+                    });
+                    Ok(Some(receipt))
                 } else {
-                    Ok(())
+                    Ok(None)
                 };
                 let _ = reply.send(result);
                 ControlFlow::Continue(())
@@ -2326,14 +2339,14 @@ impl PeerSession {
                     } else {
                         // Publish before queuing so an immediate admission sees
                         // the new next hop on the RIB's first encode.
-                        self.publish_export_profile();
-                        // IPv4 under Extended Next Hop is already exporting: in
-                        // the body with the local IPv4 next hop, or on a scoped
-                        // session with the socket's link-local address. The new
-                        // IPv6 next hop changes that existing family too.
-                        let ipv4_next_hop_changes = neg
-                            .negotiated_families
-                            .contains(&(Afi::Ipv4, Safi::Unicast))
+                        let profile = self.publish_export_profile();
+                        // On IPv4 transport the existing IPv4 advertisements
+                        // keep their socket next hop. Scoped sessions can
+                        // switch from a link-local to the new global address.
+                        let ipv4_next_hop_changes = !profile.prefers_ipv4_self()
+                            && neg
+                                .negotiated_families
+                                .contains(&(Afi::Ipv4, Safi::Unicast))
                             && neg
                                 .extended_nexthop_families
                                 .get(&(Afi::Ipv4, Safi::Unicast))

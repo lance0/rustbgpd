@@ -480,7 +480,9 @@ async fn source_trace_distinguishes_handoff_refusal_and_authoritative_residuals(
                 let (_, answer) = tokio::join!(Box::pin(manager.run_actor()), outcome);
                 assert_eq!(
                     answer,
-                    ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+                    ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                        prepared_batch: None
+                    }
                 );
                 assert!(receivers.iter_mut().all(|rx| rx.try_recv().is_err()));
                 batch

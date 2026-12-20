@@ -1768,6 +1768,30 @@ fn a_pass_with_no_winner_change_that_overfills_a_vpn_list_evicts_in_that_pass() 
     assert!(lists_freed(&manager));
 }
 
+#[test]
+fn vpn_marker_under_churn() {
+    for family in [P4, P6] {
+        let i = afi(family);
+        for width in [STEP, STEP + 1, 24] {
+            let (mut manager, mut receivers) =
+                owing(manager(CREDIT), family, &[family], 1, 24, 4096);
+            manager.owed_vpn_rows[i].sort_starting_log();
+            let rows = churn_until_marker(all(24), STEP, width, |batch| {
+                if !batch.is_empty() {
+                    received(&mut manager, family, batch, &[]);
+                }
+                tick(&mut manager, &mut receivers);
+                let wire = &receivers[0].wire;
+                (wire.markers[i], wire.table.len(), wire.rows_after_marker[i])
+            });
+            drain(&mut manager, &mut receivers);
+            assert_eq!(receivers[0].wire.table, table_of(family, &rows));
+            assert_eq!(receivers[0].wire.markers[i], 1);
+            assert!(lists_freed(&manager));
+        }
+    }
+}
+
 mod actor;
 mod presize;
 mod presize_acceptance;

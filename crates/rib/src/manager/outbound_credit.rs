@@ -106,6 +106,22 @@ impl RibManager {
         if self.selection_release_resync_pending(peer) {
             return true;
         }
+        // Keep one channel slot free for a dirty ORR peer's bounded resync
+        // tick so steady churn in another private family cannot consume the
+        // last slot and starve the pending resync. Skip `selection_partial_caught_up`
+        // (the resync tick skips it while a selection hold is active) and
+        // shutdown (`outbound_closing` still admits withdrawals).
+        if !self.outbound_closing
+            && self.peer_orr_vantage.contains_key(&peer)
+            && self.dirty_peers.contains(&peer)
+            && !self.selection_partial_caught_up(peer)
+            && self
+                .outbound_peers
+                .get(&peer)
+                .is_some_and(|tx| tx.capacity() < 2)
+        {
+            return true;
+        }
         if !self.outbound_credit_exhausted(peer)
             || (self.outbound_operation_live(peer) && !self.dirty_peers.contains(&peer))
         {
@@ -218,6 +234,12 @@ impl RibManager {
     /// the shutdown drains reach the sessions before their Cease.
     pub(super) fn begin_outbound_close(&mut self) {
         self.outbound_closing = true;
+        if self.completed_memberless_optional().is_some()
+            && self.first_group_build.is_none()
+            && !self.optional_destination_retirement_active()
+        {
+            self.discard_prepared_export_destination();
+        }
         self.owing_close_flush();
     }
 

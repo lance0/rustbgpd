@@ -32,7 +32,11 @@ async fn resume_without_a_batch_id_hands_the_suffix_back_before_prepare() {
         manager
             .resume_export_cohort(&suffix, peer, None, &mut context(), false)
             .await,
-        Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply)
+        Ok(
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None
+            }
+        )
     );
     assert!(matches!(
         rx.try_recv(),

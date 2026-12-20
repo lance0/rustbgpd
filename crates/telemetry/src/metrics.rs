@@ -2786,7 +2786,7 @@ impl BgpMetrics {
         let rib_paced_fallback = IntCounterVec::new(
             Opts::new(
                 "bgp_rib_paced_fallback_total",
-                "Paced RIB decisions to decline a path, restart, finish a prefix over budget, or hand work to recovery, by job and cause.",
+                "RIB paced and grouped fallback decisions to decline a path or cache entry, restart, finish a prefix over budget, or hand work to recovery, by job and cause.",
             ),
             &["job", "cause"],
         )
@@ -6422,7 +6422,9 @@ impl BgpMetrics {
                         | "l2vpn_evpn"
                         | "ipv4_flowspec"
                         | "ipv6_flowspec"
-                        | "rtc",
+                        | "rtc"
+                        | "linkstate"
+                        | "linkstate_vpn",
                     "accepted"
                 )
         ));

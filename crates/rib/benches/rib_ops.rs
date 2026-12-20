@@ -1073,6 +1073,92 @@ fn bench_adj_rib_in_insert(c: &mut Criterion) {
     group.finish();
 }
 
+/// Report-only storage probes. Like evpn-tester, vary only the low 24 MAC
+/// bits within a single Type 2 source. The two sizes straddle the index split.
+fn bench_evpn_adj_rib_in(c: &mut Criterion) {
+    use rustbgpd_rib::route::EvpnRibRoute;
+    use rustbgpd_wire::evpn::{
+        EthernetSegmentIdentifier, EthernetTagId, EvpnMacIp, EvpnRoute, MacAddress, MplsLabel,
+        RouteDistinguisher,
+    };
+
+    let router_id = Ipv4Addr::new(10, 78, 0, 1);
+    let peer = PeerId::from_addr(IpAddr::V4(router_id));
+    let attributes = AttrSet::new(vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::LocalPref(100),
+    ]);
+    let received_at = std::time::Instant::now();
+    let route = |index: u32| {
+        let [_, a, b, c] = index.to_be_bytes();
+        EvpnRibRoute {
+            route: EvpnRoute::MacIp(EvpnMacIp {
+                rd: RouteDistinguisher([0, 1, 10, 78, 0, 1, 0, 1]),
+                esi: EthernetSegmentIdentifier([0; 10]),
+                ethernet_tag: EthernetTagId(0),
+                mac: MacAddress([2, 0, 0, a, b, c]),
+                ip: None,
+                label1: MplsLabel::new(100),
+                label2: None,
+            }),
+            next_hop: peer.addr(),
+            link_local_next_hop: None,
+            peer,
+            attributes: Arc::clone(&attributes),
+            received_at,
+            origin_type: RouteOrigin::Ibgp,
+            peer_router_id: router_id,
+            is_stale: false,
+            is_llgr_stale: false,
+        }
+    };
+
+    let mut group = c.benchmark_group("evpn_adj_rib_in");
+    group.sample_size(10);
+    for count in [10_000_u32, 100_000] {
+        // Build inputs and drop the table outside the measured interval.
+        group.bench_function(BenchmarkId::new("insert", count), |b| {
+            b.iter_batched_ref(
+                || {
+                    (
+                        AdjRibIn::new(peer),
+                        (0..count).map(route).collect::<Vec<_>>(),
+                    )
+                },
+                |(rib, routes)| {
+                    for row in routes.drain(..) {
+                        rib.insert_evpn(row);
+                    }
+                    assert_eq!(rib.evpn_len(), count as usize);
+                },
+                BatchSize::PerIteration,
+            );
+        });
+        group.bench_function(BenchmarkId::new("withdraw", count), |b| {
+            let keys: Vec<_> = (0..count).map(|i| route(i).key()).collect();
+            b.iter_batched_ref(
+                || {
+                    let mut rib = AdjRibIn::new(peer);
+                    for i in 0..count {
+                        rib.insert_evpn(route(i));
+                    }
+                    assert_eq!(rib.evpn_len(), keys.len());
+                    rib
+                },
+                |rib| {
+                    for key in &keys {
+                        rib.withdraw_evpn(key);
+                    }
+                    assert_eq!(rib.evpn_len(), 0);
+                },
+                BatchSize::PerIteration,
+            );
+        });
+    }
+    group.finish();
+}
+
 fn bench_loc_rib_recompute(c: &mut Criterion) {
     let mut group = c.benchmark_group("loc_rib_recompute");
     let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24));
@@ -1501,11 +1587,12 @@ fn bench_announce_validation(c: &mut Criterion) {
                             .unwrap();
                             manager.bench_drain_primary_updates();
                         }
-                        let validated_with =
-                            (arm == "session_validated").then(|| ValidationSnapshot {
+                        let validated_with = (arm == "session_validated").then(|| {
+                            rustbgpd_rib::update::ValidationProvenance::from(&ValidationSnapshot {
                                 vrp_table: Some(Arc::clone(&vrps)),
                                 aspa_table: Some(Arc::clone(&aspa)),
-                            });
+                            })
+                        });
                         tx.try_send(RibUpdate::RoutesReceived {
                             peer,
                             session_id: 0,
@@ -1650,6 +1737,7 @@ criterion_group!(
     bench_attr_hashing_route_churn,
     bench_best_path_cmp,
     bench_adj_rib_in_insert,
+    bench_evpn_adj_rib_in,
     bench_loc_rib_recompute,
     bench_loc_rib_steady,
     bench_rib_pipeline,

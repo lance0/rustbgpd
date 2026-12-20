@@ -1203,6 +1203,11 @@ pub struct PacedApplyOutcome {
     pub cost: Option<PacedMemberCost>,
 }
 
+/// One connection boundary within a reused session ID. The session queues
+/// the capture before its new `PeerUp`; the RIB alone stamps the generation.
+#[derive(Debug, Default)]
+pub struct RetainedRedial(pub(crate) OnceLock<usize>);
+
 /// Answer to [`RibUpdate::EndRetainedThrough`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RetainedEnd {
@@ -1310,7 +1315,10 @@ pub enum ExportPolicyCohortOutcome {
         prepared_batch: Option<std::num::NonZeroU64>,
     },
     /// The optimized transition was ineligible or became stale before commit.
-    RequiresAuthoritativePerPeerApply,
+    RequiresAuthoritativePerPeerApply {
+        /// Release this batch's completed preparation after the authoritative fallback settles.
+        prepared_batch: Option<std::num::NonZeroU64>,
+    },
 }
 
 /// Reply of [`RibUpdate::RestorePeerExportPolicies`]: a rollback restore run
@@ -1602,6 +1610,10 @@ pub struct OutboundOwed {
     pub owed: Vec<((u16, u8), Option<String>)>,
     /// Keys and whole families still owed at this query, excluding settled log entries.
     pub owed_pending: Vec<((u16, u8), Option<String>)>,
+    /// Active marker sweeps (`None`) and their as-yet unread keys.
+    pub sweep_unread: std::collections::BTreeSet<((u16, u8), Option<String>)>,
+    /// Unicast and EVPN changes still pending after a completed marker sweep.
+    pub post_marker_keys: Vec<((u16, u8), String)>,
 }
 
 /// Aggregate route-policy evaluation counters for one neighbor.
@@ -3169,6 +3181,31 @@ pub struct SelectionDeferralPeerFamilyState {
     pub release_reason: String,
 }
 
+/// The RPKI and ASPA tables a session validated a batch against, by identity
+/// only. The RIB keeps the session's verdicts when it still holds the same
+/// table and re-validates otherwise.
+///
+/// The references are weak, so a batch waiting in a queue never keeps a
+/// replaced table's data alive. A weak reference still keeps the table's
+/// allocation from being reused, so a pointer match always names the same
+/// table.
+#[derive(Debug, Clone, Default)]
+pub struct ValidationProvenance {
+    /// The VRP table, if the session had one.
+    pub vrp_table: Option<std::sync::Weak<VrpTable>>,
+    /// The ASPA table, if the session had one.
+    pub aspa_table: Option<std::sync::Weak<AspaTable>>,
+}
+
+impl From<&rustbgpd_rpki::ValidationSnapshot> for ValidationProvenance {
+    fn from(snapshot: &rustbgpd_rpki::ValidationSnapshot) -> Self {
+        Self {
+            vrp_table: snapshot.vrp_table.as_ref().map(Arc::downgrade),
+            aspa_table: snapshot.aspa_table.as_ref().map(Arc::downgrade),
+        }
+    }
+}
+
 /// One original-wire batch, retaining the boundary before synthetic withdrawals.
 ///
 /// This travels on the same primary lane and owns the same vectors as
@@ -3193,8 +3230,8 @@ pub struct WireRoutesReceived {
     pub evpn_announced: Vec<EvpnRibRoute>,
     /// EVPN withdrawals, outside this unicast history consumer.
     pub evpn_withdrawn: Vec<EvpnRouteKey>,
-    /// Existing validation snapshot, unchanged by history classification.
-    pub validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+    /// Existing validation provenance, unchanged by history classification.
+    pub validated_with: Option<ValidationProvenance>,
 }
 
 impl WireRoutesReceived {
@@ -3377,11 +3414,11 @@ pub enum RibUpdate {
         evpn_announced: Vec<EvpnRibRoute>,
         /// EVPN route keys withdrawn.
         evpn_withdrawn: Vec<EvpnRouteKey>,
-        /// The RPKI/ASPA tables the session validated `announced` against,
-        /// or `None` if it did not validate them. The RIB keeps a stored
-        /// verdict only for a table it still holds by pointer identity and
-        /// re-validates against its own table otherwise.
-        validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+        /// The RPKI/ASPA table identities the session validated `announced`
+        /// against, or `None` if it did not validate them. The RIB keeps a
+        /// stored verdict only for a table it still holds by pointer identity
+        /// and re-validates against its own table otherwise.
+        validated_with: Option<ValidationProvenance>,
     },
     /// Peer session sent us BGP-LS routes (RFC 9552).
     BgpLsRoutesReceived {
@@ -3449,6 +3486,13 @@ pub enum RibUpdate {
     /// otherwise it is handled as the end it wraps. Only the hand-off sends
     /// it: every other session end keeps its authoritative handling.
     LateSessionEnd(Box<RibUpdate>),
+    /// A staged import still owns the preceding connection's retention.
+    /// Split the supplier generation only if this actor drops again.
+    CaptureRetainedRedial {
+        peer: PeerId,
+        session_id: u64,
+        boundary: Arc<RetainedRedial>,
+    },
     /// End the routes `peer` retains (GR- or LLGR-stale) that session
     /// `through` or an earlier session supplied, and keep those a later
     /// session supplied. Session ids increase over the peer manager's
@@ -3462,6 +3506,8 @@ pub enum RibUpdate {
         peer: PeerId,
         /// The newest session whose retained routes end.
         through: u64,
+        /// Narrow a reused session ID to its pre-redial connection.
+        before_redial: Option<Arc<RetainedRedial>>,
         /// What was ended.
         reply: oneshot::Sender<RetainedEnd>,
     },
@@ -5374,6 +5420,7 @@ impl RibUpdate {
             | Self::RetireEorGraceInterface { .. }
             | Self::ReleasePeer { .. }
             | Self::RebindPeer { .. }
+            | Self::CaptureRetainedRedial { .. }
             | Self::EndRetainedThrough { .. }
             | Self::PeerGracefulRestart { .. } => RibActorTurnKind::PeerLifecycle,
             Self::PeerFamilySendable { .. }

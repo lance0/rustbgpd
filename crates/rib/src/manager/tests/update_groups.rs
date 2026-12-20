@@ -2497,7 +2497,10 @@ async fn apply_authoritative_policy_handoff(
     export_policy: Option<PolicyChain>,
     outcome: crate::update::ExportPolicyCohortOutcome,
 ) {
-    if outcome != crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+    if !matches!(
+        outcome,
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { .. }
+    ) {
         return;
     }
     for &peer in peers {
@@ -2633,7 +2636,9 @@ async fn run_clean_transition_equivalence(force_ungrouped: bool) -> Vec<Vec<Stri
     assert_eq!(
         outcome,
         if force_ungrouped {
-            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None,
+            }
         } else {
             crate::update::ExportPolicyCohortOutcome::Committed
         }
@@ -3619,7 +3624,9 @@ async fn divergent_group_handoff_count(members: u8) -> f64 {
     .unwrap();
     assert_eq!(
         response.await.unwrap().unwrap(),
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     assert_eq!(
         query_update_group(&tx, PeerId::from_addr(peers[0])).await,
@@ -4936,7 +4943,9 @@ async fn clean_policy_transition_falls_back_wholesale_on_member_ceiling_rejectio
     let outcome = response.await.unwrap().unwrap();
     assert_eq!(
         outcome,
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     assert!(
         receivers
@@ -5117,6 +5126,10 @@ async fn clean_policy_transition_falls_back_wholesale_on_member_ceiling_rejectio
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sets up an Add-Path cohort and checks the whole-cohort fallback outcome"
+)]
 async fn clean_policy_transition_falls_back_wholesale_for_add_path_member() {
     let RunningManager { tx, handle } = spawn_running_manager(64, BgpMetrics::new());
     let probes = Arc::new(AtomicUsize::new(0));
@@ -5197,7 +5210,9 @@ async fn clean_policy_transition_falls_back_wholesale_for_add_path_member() {
     let outcome = response.await.unwrap().unwrap();
     assert_eq!(
         outcome,
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     apply_authoritative_policy_handoff(&tx, &peers, Some(next_policy.clone()), outcome).await;
 
@@ -5630,7 +5645,9 @@ async fn clean_policy_transition_saturation_falls_back_and_heals_without_duplica
     let outcome = response.await.unwrap().unwrap();
     assert_eq!(
         outcome,
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     apply_authoritative_policy_handoff(&tx, &peers, Some(next_policy.clone()), outcome).await;
 
@@ -5758,7 +5775,9 @@ async fn clean_policy_transition_generation_change_rejects_stale_plan() {
     let outcome = response.await.unwrap().unwrap();
     assert_eq!(
         outcome,
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     apply_authoritative_policy_handoff(&tx, &peers, Some(next_policy.clone()), outcome).await;
     for receiver in &mut receivers {
@@ -7642,7 +7661,9 @@ async fn healthy_transition_past_precommit_budget_hands_off_fail_closed() {
             let reply = failed.take_reply().expect("fallback owns the caller reply");
             reply
                 .send(Ok(
-                    crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                    crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                        prepared_batch: None,
+                    },
                 ))
                 .expect("caller awaits the handoff");
         }
@@ -7655,7 +7676,11 @@ async fn healthy_transition_past_precommit_budget_hands_off_fail_closed() {
     }
     assert_eq!(
         response.try_recv().unwrap(),
-        Ok(crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply)
+        Ok(
+            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None
+            }
+        )
     );
     // Fail-closed: nothing externally visible happened — no envelope
     // reached any member and every membership is unchanged.
@@ -15925,6 +15950,7 @@ fn replacement_readiness_services_production_interiors_before_ack_and_queued_mut
             reply.send(Ok(Vec::new())).unwrap();
         } else if residual {
             fleet.manager.paced_elapsed_for_test = Some(Duration::ZERO);
+            fleet.manager.paced_recompute_for_test = Some(Duration::ZERO);
             fleet
                 .manager
                 .handle_update(RibUpdate::ApplyPacedExportPolicies {
@@ -18788,7 +18814,9 @@ fn assert_rs_control_changed_degrades(prestage: bool) {
                     .expect("fallback cleanup succeeds");
                 if let Some(reply) = failed.take_reply() {
                     let _ = reply.send(Ok(
-                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                            prepared_batch: None,
+                        },
                     ));
                 }
             }
@@ -18806,7 +18834,9 @@ fn assert_rs_control_changed_degrades(prestage: bool) {
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, missing);
     assert_eq!(
         response.try_recv().unwrap().unwrap(),
-        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     for &peer in &peers {
         let (reply, mut response) = oneshot::channel();
@@ -18964,8 +18994,10 @@ fn fenced_inventory(
     destination: usize,
     rs_asns: &[u32],
 ) -> Option<super::super::update_groups::CleanPolicyTransitionInventory> {
-    let slot_limit = manager.begin_clean_policy_transition_inventory(source, destination)?;
+    let (slot_limit, newly_denied) =
+        manager.begin_clean_policy_transition_inventory(source, destination)?;
     let mut fenced = super::super::update_groups::CleanPolicyTransitionInventoryBuilder::default();
+    fenced.newly_denied = newly_denied;
     let seen = manager
         .extend_clean_policy_transition_inventory(
             source,
@@ -20427,6 +20459,7 @@ fn replacement_summaries_answer_frozen_interiors_before_restore_or_apply_ack() {
                 // batch does, so the per-member interior runs in a paced
                 // restore command, here one that admits every member.
                 fleet.manager.paced_elapsed_for_test = Some(Duration::ZERO);
+                fleet.manager.paced_recompute_for_test = Some(Duration::ZERO);
                 let (reply, mut response) = oneshot::channel();
                 fleet
                     .manager
@@ -20461,6 +20494,7 @@ fn replacement_summaries_answer_frozen_interiors_before_restore_or_apply_ack() {
                 // so the per-member interior runs in a paced command, here
                 // one that admits every member.
                 fleet.manager.paced_elapsed_for_test = Some(Duration::ZERO);
+                fleet.manager.paced_recompute_for_test = Some(Duration::ZERO);
                 let (reply, mut response) = oneshot::channel();
                 fleet
                     .manager
@@ -22997,6 +23031,7 @@ mod distinct_reload_scope_receipt;
 mod distinct_reload_work;
 mod fenced_inventory_paging;
 mod optional_eviction_writer;
+mod prepared_handback;
 mod prestaged_control_index;
 mod reload_joiner;
 mod retained_probe_work;

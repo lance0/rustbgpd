@@ -442,6 +442,27 @@ impl crate::update::ExactExportSnapshot for PermissiveTestExactExport {
         })
     }
 
+    fn reuse_successful_probes(
+        &self,
+        source: &dyn crate::update::ExactExportSnapshot,
+        encoded_lengths: &[usize],
+    ) -> Option<Vec<Result<crate::update::ExactExportResult, crate::update::ExactExportError>>>
+    {
+        source.as_any().downcast_ref::<Self>()?;
+        Some(
+            encoded_lengths
+                .iter()
+                .map(|&encoded_len| {
+                    Ok(crate::update::ExactExportResult {
+                        encoded_len,
+                        max_len: usize::MAX,
+                        generation: 0,
+                    })
+                })
+                .collect(),
+        )
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -851,6 +872,8 @@ pub struct RibManager {
     /// The same lists for `VPNv4` and `VPNv6`, keyed by RD and prefix,
     /// boxed: they are idle unless a VPN receiver owes its family whole.
     owed_vpn_rows: Box<[outbound_owing::OwedRows<rustbgpd_wire::VpnRouteKey>; 2]>,
+    /// Global and VPN `FlowSpec`, one shared log per negotiated family.
+    owed_flowspec_rows: Box<[outbound_owing::OwedRows<outbound_owing::FlowRow>; 4]>,
     /// Receivers the owed-row cap evicted ([`Self::cap_owed_rows`]): dirty,
     /// except a group member, which the resync tick makes dirty one a tick
     /// and which keeps its debt (and a cursor no drain reads) until its
@@ -1240,8 +1263,8 @@ pub struct RibManager {
     /// Includes withdrawals so restored rows absent from Adj-RIB-In are
     /// still removed when the gate releases.
     deferred_selection_keys: selection_deferral::DeferredSelectionKeys,
-    /// Route-refresh responses received while family convergence and `EoR`
-    /// remain held. Replayed after the convergence `EoR` is queued.
+    /// Peer requests and local forced resends waiting for family convergence.
+    /// Replayed after the convergence `EoR` is queued.
     selection_deferred_refresh: HashMap<(Afi, Safi), BTreeSet<PeerId>>,
     /// Local BGP autonomous system number used for RFC 6811 §2 origin
     /// validation of routes with an absent or empty `AS_PATH` (locally
@@ -1713,6 +1736,13 @@ impl PrimaryRunBudget {
         self.started.take().is_some()
     }
 
+    /// Only owed intake borrows a batch of dispatches. Hand off before
+    /// another owner spends its own page budget in that same poll.
+    fn take_owed_run(&mut self, manager: &RibManager) -> bool {
+        matches!(manager.owed_resume, OwedResume::Ingest(_))
+            && self.take_active(&manager.actor_suspended)
+    }
+
     /// Clear the open primary run after a branch that already suspended.
     fn clear(&mut self) {
         self.started = None;
@@ -1821,6 +1851,12 @@ enum OwedResume {
     Wait,
     Ready,
     Ingest(std::time::Instant),
+}
+
+/// Read-ahead can use a poll without spending the queued input's turn.
+enum PrimaryUnit {
+    Applied,
+    ReadAhead,
 }
 
 /// What an intake seam's look at the overtake lane did.
@@ -3131,7 +3167,7 @@ struct PendingRoutesReceived {
     flowspec_announced: std::vec::IntoIter<crate::route::FlowSpecRoute>,
     evpn_withdrawn: std::vec::IntoIter<rustbgpd_wire::EvpnRouteKey>,
     evpn_announced: std::vec::IntoIter<crate::route::EvpnRibRoute>,
-    validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+    validated_with: Option<crate::update::ValidationProvenance>,
     phase: PendingRoutePhase,
     /// A chunk of this batch parked its EVPN fanout; the batch continues,
     /// or finishes its message, once [`RibManager::pending_evpn_fanout`]
@@ -3155,7 +3191,7 @@ impl PendingRoutesReceived {
         flowspec_withdrawn: Vec<crate::route::FlowSpecKey>,
         evpn_announced: Vec<crate::route::EvpnRibRoute>,
         evpn_withdrawn: Vec<rustbgpd_wire::EvpnRouteKey>,
-        validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+        validated_with: Option<crate::update::ValidationProvenance>,
     ) -> Self {
         let route_capacity_hint = (announced.len() + withdrawn.len()).max(16);
         let flowspec_capacity_hint = (flowspec_announced.len() + flowspec_withdrawn.len()).max(4);
@@ -3542,6 +3578,7 @@ impl RibManager {
             owed_rows: Default::default(),
             owed_evpn_rows: outbound_owing::OwedRows::default(),
             owed_vpn_rows: Box::default(),
+            owed_flowspec_rows: Box::default(),
             owed_row_evicted: HashSet::new(),
             held_rebuilds: Default::default(),
             owing_theta_floor: None,
@@ -5243,6 +5280,26 @@ impl RibManager {
             || self.owed_eviction_pending()
     }
 
+    /// Whether an ORR-bound dirty peer is immediately runnable on the next
+    /// resync tick (matches `begin_outbound_operation` admission so a full
+    /// writer or live whole-table operation keeps the ordinary retry cadence
+    /// instead of spinning at the backlog interval).
+    fn orr_resync_runnable(&self) -> bool {
+        if self.peer_orr_vantage.is_empty() || self.dirty_peers.is_empty() {
+            return false;
+        }
+        self.dirty_peers.iter().any(|&peer| {
+            self.peer_orr_vantage.contains_key(&peer)
+                && self.dirty_unit_due(peer)
+                && !self.outbound_operation_live(peer)
+                && self.peer_export_encoders.contains_key(&peer)
+                && self
+                    .outbound_peers
+                    .get(&peer)
+                    .is_some_and(|tx| !tx.is_closed() && tx.capacity() > 0)
+        })
+    }
+
     /// Whether dirty `peer`'s resync is a unit the tick may run now: not
     /// one a selection gate holds after it caught up for the other
     /// families, nor an evicted receiver's inside an EVPN selection hold
@@ -5526,6 +5583,20 @@ impl RibManager {
             // lasts.
             if ran {
                 return true;
+            }
+            // An ORR resync walks every Loc-RIB prefix privately for one peer.
+            // End the tick after one ORR client build so K=8 and K=32 bound
+            // each turn identically; report backlog only when the peer made
+            // progress and another due unit remains.
+            if self.peer_orr_vantage.contains_key(&last) && built {
+                if (!still_dirty || self.selection_partial_caught_up(last))
+                    && self.dirty_unit_remains(&attempted)
+                {
+                    return true;
+                }
+                if still_dirty && !self.selection_partial_caught_up(last) {
+                    return recovered;
+                }
             }
             if recovery && built {
                 return recovered;
@@ -6068,7 +6139,7 @@ impl RibManager {
     /// Apply one queued actor unit before timer or idle-only work. Returning
     /// `true` keeps that work deferred until the primary backlog is empty.
     async fn drain_ready_updates(&mut self) -> bool {
-        if !self.drain_primary_unit(false) {
+        if self.drain_primary_unit(false).is_none() {
             return false;
         }
         tokio::task::yield_now().await;
@@ -6077,11 +6148,10 @@ impl RibManager {
 
     /// Apply one queued primary unit (one route chunk or one message) and
     /// serve the read seams after it, without yielding; the caller decides.
-    fn drain_primary_unit(&mut self, retiring: bool) -> bool {
+    fn drain_primary_unit(&mut self, retiring: bool) -> Option<PrimaryUnit> {
         // Include the first dispatched unit in the budget, whichever owner
         // admitted it. Read-ahead alone yields but does not spend the turn.
-        let mut started =
-            matches!(self.owed_resume, OwedResume::Ready).then(std::time::Instant::now);
+        let started = matches!(self.owed_resume, OwedResume::Ready).then(std::time::Instant::now);
         // Finish an older route batch before receiving its following EoR or
         // other primary message. One unit per call preserves that FIFO and
         // gives operator reads their ordinary seam between units.
@@ -6090,6 +6160,7 @@ impl RibManager {
             && self.pending_route_batches.is_empty()
             && self.parked.len() <= 1
             && self.parked.indexed_rows() == 0;
+        let mut unit = PrimaryUnit::Applied;
         if !self.traced_route_chunk() {
             let parked = self.first_group_deferred_intents.len();
             let caches = self.waiting_validation.len();
@@ -6122,14 +6193,16 @@ impl RibManager {
                     self.traced_route_chunk();
                 }
             } else if read {
-                started = None;
+                unit = PrimaryUnit::ReadAhead;
             } else if parked == self.first_group_deferred_intents.len()
                 && caches == self.waiting_validation.len()
             {
-                return false;
+                return None;
             }
         }
-        if let Some(started) = started {
+        if let Some(started) = started
+            && matches!(unit, PrimaryUnit::Applied)
+        {
             self.owed_resume = OwedResume::Ingest(started);
         }
         let transition_elapsed = self
@@ -6140,7 +6213,7 @@ impl RibManager {
         // A newly accepted cohort owns the next actor turn. Its own
         // between-poll seam decides when general queries can be served.
         self.drain_general_queries_if_unfenced();
-        true
+        Some(unit)
     }
 
     /// Process a single `RibUpdate` message: one actor turn, timed by kind
@@ -6465,12 +6538,21 @@ impl RibManager {
                 );
                 self.retire_eor_grace_interface(interface);
             }
+            RibUpdate::CaptureRetainedRedial {
+                peer,
+                session_id,
+                boundary,
+            } => {
+                self.capture_retained_redial(peer, session_id, &boundary);
+            }
             RibUpdate::EndRetainedThrough {
                 peer,
                 through,
+                before_redial,
                 reply,
             } => {
-                let _ = reply.send(self.end_retained_through(peer, through));
+                let _ =
+                    reply.send(self.end_retained_through(peer, through, before_redial.as_ref()));
             }
             RibUpdate::ReleasePeer { peer } => self.handle_release_peer(peer),
             RibUpdate::RebindPeer { peer, endpoint } => self.handle_rebind_peer(peer, endpoint),
@@ -7038,6 +7120,8 @@ impl RibManager {
                         .owing(peer)
                         .map_or_else(Vec::new, outbound_owing::PeerOwing::rendered),
                     owed: self.take_owing_log(peer),
+                    sweep_unread: self.sweep_unread(peer),
+                    post_marker_keys: self.post_marker_keys(peer),
                 });
             }
             #[cfg(test)]
@@ -8856,12 +8940,10 @@ impl RibManager {
         self.rebuild_orr_and_resync();
     }
 
-    /// Resync every established peer bound to a changed ORR vantage: a
-    /// changed next-hop cost surface (metric shift, lookup change, or
-    /// vantage resolution flip) can
-    /// move those peers' per-vantage bests without any unicast RIB
-    /// change. Restage their outbound tables and emit the announce/withdraw
-    /// delta against each peer's admitted routes.
+    /// Mark every established peer bound to a changed ORR vantage dirty so
+    /// the bounded resync tick (`resync_dirty_peers`) restages them one peer
+    /// per turn at the backlog cadence instead of walking the full Loc-RIB
+    /// for all bound peers synchronously in one actor turn.
     fn resync_orr_bound_peers(&mut self, changed: &HashSet<IpAddr>) {
         if changed.is_empty() {
             return;
@@ -8880,10 +8962,9 @@ impl RibManager {
         // Preserve the single dirty-marking seam: ORR currently disqualifies
         // grouping, but routing through the helper also marks group state if
         // that eligibility rule changes later.
-        for &peer in &bound {
+        for peer in bound {
             self.mark_outbound_dirty(peer);
         }
-        self.distribute_scoped_resync(bound, HashMap::new(), false);
     }
 
     /// The ORR topology input: every peer's BGP-LS Adj-RIB-In, excluding
@@ -9174,9 +9255,22 @@ impl RibManager {
         loop {
             if self.service_due() {
                 let next = tokio::time::Instant::now() + FLUSH_POLL_BUDGET;
-                if self.offer_paced_service() {
-                    self.service_deadline = Some(next);
+                match self.offer_paced_service_with_run(&mut primary_run) {
+                    service_opportunity::PacedService::CaughtUp => {
+                        self.service_deadline = Some(next);
+                    }
+                    service_opportunity::PacedService::MoreWork => {}
+                    service_opportunity::PacedService::YieldForExpiry => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                 }
+            }
+            // The last dispatch can have accepted a policy cohort, which yields
+            // *after* its page, too late for entry.
+            if self.pending_clean_policy_transition.is_some() && primary_run.take_owed_run(&self) {
+                tokio::task::yield_now().await;
+                continue;
             }
             if self.source_departure.is_none()
                 && let Some(expiry) = self.stale_expiry.take()
@@ -9291,6 +9385,10 @@ impl RibManager {
             if self.orr_rebuild_owed_updates > 0 {
                 let deadlines = self.protocol_deadlines();
                 self.observe_page_cutoffs(deadlines, tokio::time::Instant::now());
+                if primary_run.take_owed_run(&self) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 if self.drain_ready_updates().await {
                     primary_run.clear();
                     continue;
@@ -9339,6 +9437,7 @@ impl RibManager {
                 let kind = pending.poll_kind();
                 let started = std::time::Instant::now();
                 let mut terminal_reply = None;
+                let mut closed_settle_batch = None;
                 let mut restore_reply = None;
                 let policy_transition_elapsed = self.with_replacement_readiness_age(pending.elapsed(), |manager| { match manager.advance_clean_policy_transition(pending)
                 {
@@ -9362,16 +9461,30 @@ impl RibManager {
                             RibPolicyTransitionOutcome::Committed
                         };
                         manager.finish_policy_transition_observability(transition, member_count, done.elapsed());
+                        if shared != 0
+                            && let Some(id) = done.preparation.map(crate::update::CohortPreparation::id)
+                        {
+                            manager.prepared_clean_batch.take_if(|owner| *owner == id);
+                        }
                         let batch = done.source_batch;
+                        let mut deferred_prepared_batch = None;
                         let outcome = if let Some((first, exemplar)) = done.yielded() {
                             crate::update::ExportPolicyCohortOutcome::Yielded { first, exemplar }
                         } else if deferred.is_empty() {
                             crate::update::ExportPolicyCohortOutcome::Committed
                         } else {
-                            let prepared_batch = done.preparation.map(crate::update::CohortPreparation::id).filter(|id| shared == 0
-                                && manager.prepared_clean_batch == Some(*id)
-                                && manager.completed_memberless_optional().is_some());
-                            crate::update::ExportPolicyCohortOutcome::CommittedExcept { peers: deferred, prepared_batch }
+                            deferred_prepared_batch = done
+                                .preparation
+                                .map(crate::update::CohortPreparation::id)
+                                .filter(|id| {
+                                    shared == 0
+                                        && manager.prepared_clean_batch == Some(*id)
+                                        && manager.completed_memberless_optional().is_some()
+                                });
+                            crate::update::ExportPolicyCohortOutcome::CommittedExcept {
+                                peers: deferred,
+                                prepared_batch: deferred_prepared_batch,
+                            }
                         };
                         restore_reply = done.take_restore_commit(manager);
                         done.retire_inputs(manager);
@@ -9382,6 +9495,7 @@ impl RibManager {
                             Self::record_policy_source_batch(batch_id, usize::from(shared != 0), if shared == 0 { "deferred" } else { "committed" });
                         }
                         if let Some(reply) = reply {
+                            closed_settle_batch = deferred_prepared_batch;
                             terminal_reply = Some((reply, Ok(outcome)));
                         }
                         manager.post_commit_query_trace = Some(PostCommitQueryTrace {
@@ -9400,6 +9514,8 @@ impl RibManager {
                     }
                     distribution::CleanPolicyTransitionAdvance::Fallback(mut failed, cause) => {
                         manager.note_paced_fallback(initial_member_replay::PacedJob::CleanTransition, cause, None);
+                        let classified_destination = failed.classified_destination();
+                        let deferred_matches_prepared = failed.deferred_matches_prepared;
                         let cleanup = failed.discard_uncommitted_transition(manager);
                         manager.record_policy_transition_poll(kind, started.elapsed());
                         let member_count = failed.member_count();
@@ -9417,13 +9533,29 @@ impl RibManager {
                         if let Some(batch_id) = failed.source_batch {
                             Self::record_policy_source_batch(batch_id, 0, if cleanup.is_ok() { "handoff" } else { "failed" });
                         }
+                        let preparation_id =
+                            failed.preparation.map(crate::update::CohortPreparation::id);
+                        let prepared_batch = cleanup
+                            .is_ok()
+                            .then(|| {
+                                let prepared = manager.completed_memberless_optional()?;
+                                (classified_destination == Some(prepared)
+                                    && deferred_matches_prepared)
+                                    .then_some(preparation_id)
+                                    .flatten()
+                                    .filter(|id| manager.prepared_clean_batch == Some(*id))
+                            })
+                            .flatten();
                         let reply = failed.take_reply();
                         restore_reply = failed.take_restore_handoff(&cleanup);
                         drop(failed);
                         manager.replacement_checkpoint(true);
                         if let Some(reply) = reply {
+                            closed_settle_batch = preparation_id;
                             let result = cleanup.map(|()| {
-                                crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+                                crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                                    prepared_batch,
+                                }
                             });
                             terminal_reply = Some((reply, result));
                         }
@@ -9436,10 +9568,8 @@ impl RibManager {
                 }
                 if let Some((reply, result)) = terminal_reply {
                     self.publish_export_roster();
-                    if let Err(Ok(crate::update::ExportPolicyCohortOutcome::CommittedExcept {
-                        prepared_batch: Some(batch),
-                        ..
-                    })) = reply.send(result)
+                    if reply.send(result).is_err()
+                        && let Some(batch) = closed_settle_batch
                     {
                         self.settle_prepared_clean_batch(batch);
                     }
@@ -9460,6 +9590,15 @@ impl RibManager {
                 && (self.first_group_pending_writer().is_some()
                     || self.optional_destination_retirement_active());
             let mut first_group_turn = deferred_intent.is_some() || sealed_owner;
+            if !first_group_turn
+                && (self.validation_walk_runnable()
+                    || self.flowspec_validation_runnable()
+                    || self.dampening_history.retirement_pending())
+                && primary_run.take_owed_run(&self)
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
             let maintenance_progress = if first_group_turn {
                 false
             } else {
@@ -9501,7 +9640,9 @@ impl RibManager {
                 // work already armed the ordinary interval: credit returns
                 // without telling the RIB, so the tick is what notices it.
                 if !resync_armed && self.resync_timer_pending() {
-                    let interval = if self.owing_runnable() || self.initial_member_replays.parked()
+                    let interval = if self.owing_runnable()
+                        || self.initial_member_replays.parked()
+                        || self.orr_resync_runnable()
                     {
                         DIRTY_RESYNC_BACKLOG_INTERVAL
                     } else {
@@ -9511,7 +9652,7 @@ impl RibManager {
                         .as_mut()
                         .reset(tokio::time::Instant::now() + interval);
                     resync_armed = true;
-                } else if resync_armed && self.owing_runnable() {
+                } else if resync_armed && (self.owing_runnable() || self.orr_resync_runnable()) {
                     let soon = tokio::time::Instant::now() + DIRTY_RESYNC_BACKLOG_INTERVAL;
                     if resync_sleep.deadline() > soon {
                         resync_sleep.as_mut().reset(soon);
@@ -9699,6 +9840,19 @@ impl RibManager {
             let (llgr_due, wake_llgr) = schedule(ExpiryTimer::LlgrStale, llgr_due);
             let (refresh_due, wake_refresh) = schedule(ExpiryTimer::RefreshWindow, refresh_due);
             let selection_due = selection_due && !cutoffs.yields(ExpiryTimer::SelectionDeferral);
+            // Capture the cutoff before yielding: arrivals during the
+            // handoff must not join the pre-deadline backlog.
+            if (rtc_eor_due
+                || conditional_due
+                || gr_due
+                || llgr_due
+                || refresh_due
+                || selection_due)
+                && primary_run.take_owed_run(&self)
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
             if rtc_eor_due {
                 // A queued RT-Constrain EoR releases the hold with its
                 // membership applied; let it win over the cap. RFC 4684 §6
@@ -9718,6 +9872,14 @@ impl RibManager {
             // Let the normal admission paths run between pages. A busy
             // route batch bypasses select, so give the next page priority
             // again after one iteration.
+            if !served_attr_gc
+                && has_attr_gc_timer
+                && attr_gc_sleep.deadline() <= now
+                && primary_run.take_owed_run(&self)
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
             if !std::mem::take(&mut served_attr_gc)
                 && has_attr_gc_timer
                 && attr_gc_sleep.deadline() <= now
@@ -9752,6 +9914,12 @@ impl RibManager {
                     self.owed_resume = OwedResume::Wait;
                 }
             } else if resync_due {
+                // The shared retry can become due during the intake run
+                // between owed pages. Give it a fresh poll as well.
+                if primary_run.take_owed_run(&self) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 debug!(
                     count = self.dirty_peers.len(),
                     "resync timer fired for dirty peers"
@@ -9781,6 +9949,10 @@ impl RibManager {
                 continue;
             }
             if marker_due {
+                if primary_run.take_owed_run(&self) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 let pass_open = self.traced(PostCommitWork::ResyncTick, |manager| {
                     manager.with_resync_readiness(|manager| {
                         if retry_due {
@@ -9857,6 +10029,10 @@ impl RibManager {
             }
 
             if self.validation_walk.is_none() && self.unicast_release_runnable() {
+                if primary_run.take_owed_run(&self) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 if (release_primary_due || self.marker_waits_for_distribution())
                     && self.drain_ready_updates().await
                 {
@@ -9931,7 +10107,7 @@ impl RibManager {
                 let retiring = self.transition_source_retiring().is_some();
                 if !continuing && !slice_owed {
                     let before = std::time::Instant::now();
-                    if self.drain_primary_unit(retiring) {
+                    if self.drain_primary_unit(retiring).is_some() {
                         let started = primary_run.start(before, &self.actor_suspended);
                         // Yield on the receive path's flush budget, not per
                         // unit: while other tasks saturate the workers, each
@@ -10030,12 +10206,30 @@ impl RibManager {
             // Borrow only the ordinary intake slot between polls. Check the
             // live debt again: a primary unit can fence or drop a receiver.
             if !matches!(self.owed_resume, OwedResume::Wait) && !self.rx.is_closed() {
+                let before = std::time::Instant::now();
                 if (!self.pending_route_batches.is_empty() || (accept_primary && backlog != 0))
                     && !matches!(self.owed_resume, OwedResume::Ingest(start)
-                        if start.elapsed() >= self.flush_poll_budget)
-                    && self.drain_ready_updates().await
+                        if before.duration_since(start) >= self.flush_poll_budget)
+                    && let Some(unit) = self.drain_primary_unit(false)
                 {
-                    primary_run.clear();
+                    // Ingest bounds the turn across suspensions; the primary
+                    // run bounds this poll. Inspection alone ends the poll
+                    // without taking the first dispatch away from the FIFO.
+                    let started = primary_run.start(before, &self.actor_suspended);
+                    if matches!(unit, PrimaryUnit::ReadAhead)
+                        || primary_run.should_yield(
+                            started,
+                            std::time::Instant::now(),
+                            self.flush_poll_budget,
+                        )
+                    {
+                        primary_run.clear();
+                        tokio::task::yield_now().await;
+                    }
+                    continue;
+                }
+                if primary_run.take_active(&self.actor_suspended) {
+                    tokio::task::yield_now().await;
                     continue;
                 }
                 self.owed_resume = OwedResume::Wait;
@@ -10052,6 +10246,10 @@ impl RibManager {
                 }
             }
 
+            if self.rx.is_closed() && primary_run.take_owed_run(&self) {
+                tokio::task::yield_now().await;
+                continue;
+            }
             if resync_due && !self.rx.is_closed() {
                 // The ordinary tick owns the retry lanes. Recheck the timer
                 // rather than admitting more input through select.

@@ -87,7 +87,7 @@ async fn an_import_purge_joins_the_sessions_rib_queue_behind_its_graceful_restar
         .handle_command(PeerCommand::PurgeImportRetention { reply })
         .await;
     assert!(flow.is_continue());
-    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+    assert!(matches!(reply_rx.await, Ok(Ok(None))));
     assert!(
         matches!(
             session.rib_backlog.back().map(|(update, _)| update),
@@ -148,7 +148,7 @@ async fn selective_end_waits_behind_gr_for_the_ribs_reply() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_newer_retention_supersedes_an_earlier_import_purge_claim() {
+async fn a_purged_retention_cannot_end_a_later_connections_routes() {
     let mut rib = GatedRib::spawn();
     let (mut session, _commands, _peer) = established(&rib, 1).await;
     negotiate_retention(&mut session);
@@ -171,10 +171,12 @@ async fn a_newer_retention_supersedes_an_earlier_import_purge_claim() {
     assert!(matches!(reply_rx.await, Ok(Ok(()))));
     assert!(session.gr_retained_connection.import_purge());
 
-    // The session reaches Established again, which always clears the cell,
-    // then the next close retains a new connection's routes. The old claim
-    // cannot survive that Established transition.
-    session.gr_retained_connection.set(None);
+    // An administrative purge ends this retention before a later connection.
+    let _ = session
+        .handle_command(PeerCommand::Stop { reason: None })
+        .await;
+    rib.release().await;
+    assert_eq!(rib.loc_rib_count().await, 0);
     let session_id = session.session_identity.id;
     session
         .gr_retained_connection
@@ -189,14 +191,14 @@ async fn a_newer_retention_supersedes_an_earlier_import_purge_claim() {
         }));
     assert!(
         !session.gr_retained_connection.import_purge(),
-        "an Established transition and a newer retention clear the claim"
+        "the administrative purge cancelled the old claim"
     );
 
     let (reply, reply_rx) = oneshot::channel();
     let _ = session
         .handle_command(PeerCommand::PurgeImportRetention { reply })
         .await;
-    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+    assert!(matches!(reply_rx.await, Ok(Ok(None))));
     assert!(
         session.gr_retained_connection.get().is_some(),
         "the stale claim never ends the newer retention"
@@ -235,7 +237,7 @@ async fn an_equal_import_install_binds_no_purge_claim() {
     let _ = session
         .handle_command(PeerCommand::PurgeImportRetention { reply })
         .await;
-    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+    assert!(matches!(reply_rx.await, Ok(Ok(None))));
     assert!(
         session.gr_retained_connection.get().is_some(),
         "nothing ends the retained rows"
@@ -438,7 +440,7 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
         "a non-retaining end keeps nothing"
     );
 
-    // A carrier write keeps a bound claim; a new epoch clears it.
+    // A carrier write keeps a bound claim; an administrative end clears it.
     cell.set(Some(retained()));
     cell.bind_import_purge();
     assert!(cell.import_purge());
@@ -447,7 +449,7 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
     cell.set(None);
     assert!(
         !cell.import_retention_claim(),
-        "a new Established epoch clears the bound claim"
+        "an administrative end clears the bound claim"
     );
 
     // Multiple provisional installs before one commit keep the committed
@@ -504,6 +506,25 @@ fn restore_and_handoff_preserve_only_the_obligation_they_own() {
     successor.inherit(&predecessor);
     assert!(successor.restore_requires_purge());
     assert_eq!(successor.commit_import_claim(), Some(7));
+}
+
+#[test]
+fn discarding_a_stage_either_side_of_redial_leaves_no_end_for_the_next_commit() {
+    for before in [true, false] {
+        let cell = crate::handle::RetainedConnectionState::default();
+        cell.set(Some(retained()));
+        cell.bind_import_purge();
+        if before {
+            cell.settle_redial();
+        }
+        assert_eq!(cell.establish(7).is_some(), !before);
+        if !before {
+            cell.settle_redial();
+        }
+        cell.arm_import_replay_debt([(Afi::Ipv4, Safi::Unicast)]);
+        assert_eq!(cell.commit_import_claim(), None);
+        assert!(!cell.finish_connection(Some(retained()), "test", |_, _| true));
+    }
 }
 
 /// A failed purge must not acknowledge the restore or forget its owner.
@@ -928,7 +949,7 @@ async fn a_drop_after_refresh_admission_binds_the_purge_to_the_commit() {
         .handle_command(PeerCommand::PurgeImportRetention { reply })
         .await;
     assert!(flow.is_continue());
-    assert!(matches!(reply_rx.await, Ok(Ok(()))));
+    assert!(matches!(reply_rx.await, Ok(Ok(None))));
     let peer = session.rib_peer();
     rib.release().await;
     assert_eq!(

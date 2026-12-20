@@ -35,7 +35,12 @@ async fn a_writer_closing_before_validate_refuses_the_pair_then_retires_the_memb
     })
     .unwrap();
     let actor = tokio::spawn(m.run_actor());
-    assert_eq!(result.await.unwrap(), Ok(RequiresAuthoritativePerPeerApply));
+    assert_eq!(
+        result.await.unwrap(),
+        Ok(RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        })
+    );
     drop(tx);
     let m = actor.await.unwrap();
     assert!(feeds.iter().all(mpsc::Receiver::is_empty));

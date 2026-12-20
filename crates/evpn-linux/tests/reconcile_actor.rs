@@ -14388,6 +14388,100 @@ async fn unanswered_install_fdb_nhg_never_records_pending_attempt_or_false_apply
     h.shutdown().await;
 }
 
+/// Planned `Unanswered` checks on one silent device (with several planned MACs
+/// keeping retry passes busy) stop that pass's remaining planned writes, but
+/// must NOT starve drift cleanup of stale tagged entries on another, healthy
+/// device.
+#[tokio::test(start_paused = true)]
+async fn unanswered_checks_on_one_device_do_not_block_drift_cleanup_on_healthy_device() {
+    let mut h = Harness::spawn(ReconcileActorConfig {
+        periodic_dump: Duration::from_secs(60),
+        ..ReconcileActorConfig::for_tests()
+    });
+    let silent = vni(100);
+    let healthy = vni(200);
+    for v in [silent, healthy] {
+        h.handle.set_probe(v, InstanceProbe::Ready);
+    }
+    let instances = two_vni_instances();
+
+    // Pass 1: empty intent so startup adoption finishes and seeds `last_drift_check`.
+    h.intent_tx
+        .send(intent(1, instances.clone(), RemoteMacTable::new()))
+        .unwrap();
+    wait_for_generation(&mut h, 1).await;
+
+    // Load a stale tagged FDB entry on the healthy device.
+    h.handle.pre_load_fdb(
+        healthy,
+        KernelFdbEntry {
+            dst: None,
+            nh_id: Some(0x4000_0BAE),
+            ..extern_learn_row(mac(8), "10.0.0.9")
+        },
+    );
+
+    // Three planned MACs on the silent device whose pre-write checks stay
+    // Unanswered across many consecutive passes so every retry/periodic pass
+    // stops in `apply_plan`.
+    let mut desired = RemoteMacTable::builder();
+    for m in [1u8, 2, 3] {
+        desired
+            .insert(silent, mac(m), entry("10.0.0.2", None))
+            .unwrap();
+        let op = DataplaneOp::AddRemoteFdb {
+            vni: silent,
+            mac: mac(m),
+            vlan: None,
+            dst: ipa("10.0.0.2"),
+        };
+        for _ in 0..40 {
+            h.handle
+                .inject_failure_unanswered(Some(op.clone()), "silent device pre-write check");
+        }
+    }
+    let desired = desired.build();
+
+    h.intent_tx.send(intent(2, instances, desired)).unwrap();
+    let report2 = wait_for_generation(&mut h, 2).await;
+    assert_eq!(
+        report2.failed.len(),
+        1,
+        "first pass must stop after the first Unanswered check"
+    );
+
+    // A 2 s per-pass wait mirrors `WRITE_TIMEOUT` so the 3 MACs outpace the
+    // 5 s max backoff and one is always due again on every pass.
+    h.handle.set_snapshot_delay(Duration::from_secs(2));
+
+    // Advance past `periodic_dump` so several retry passes and the due drift
+    // check run while the silent device keeps returning Unanswered.
+    let mut failed_passes = 1usize;
+    for _ in 0..70 {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for r in h.try_drain_reports().await {
+            if !r.failed.is_empty() {
+                failed_passes += 1;
+            }
+        }
+    }
+    assert!(
+        failed_passes >= 3,
+        "silent device must have failed across multiple passes (saw {failed_passes})"
+    );
+    for m in [1u8, 2, 3] {
+        assert!(
+            !h.handle.kernel_has_fdb(silent, mac(m)),
+            "silent device MAC {m} must remain uninstalled while unanswered"
+        );
+    }
+    assert!(
+        !h.handle.kernel_has_fdb(healthy, mac(8)),
+        "stale tagged FDB entry on healthy device must be removed even while another device stays unanswered"
+    );
+    h.shutdown().await;
+}
+
 #[path = "reconcile_actor/skipped_rows.rs"]
 mod skipped_rows;
 

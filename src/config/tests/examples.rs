@@ -183,7 +183,7 @@ fn shared_test_only_operator_auth_is_tier_valid_and_wired() {
         compose_volumes.iter().any(|volume| {
             volume.as_str()
                 == Some(
-                    "../../tests/fixtures/grpc-test-only-operator.token:/run/rustbgpd/grpc-test-only-operator.token:ro",
+                    "../../tests/fixtures/grpc-test-only-operator.token:/run/rustbgpd-fixture/grpc-test-only-operator.token:ro",
                 )
         }),
         "Compose must mount the shared test-only token at its configured path"

@@ -369,6 +369,109 @@ async fn queued_commit(range_only: bool, lose_reply: bool) {
 }
 
 #[tokio::test]
+async fn committed_queued_retirement_does_not_leave_rollback_debt() {
+    let (mut mgr, real, rib) = manager_with_rib();
+    let dest = mgr.rib_tx.clone();
+    let mut held_rib = hold_rib(&mut mgr);
+    let (seen, mut ends) = mpsc::unbounded_channel();
+    let relay = tokio::spawn(async move {
+        let mut parked = Vec::new();
+        while let Some(update) = held_rib.recv().await {
+            if matches!(update, RibUpdate::QueryPeerRetentions { .. }) {
+                parked.push(update);
+                continue;
+            }
+            if let RibUpdate::EndRetainedThrough { peer, through, .. } = &update {
+                seen.send((*peer, *through)).unwrap();
+            }
+            if dest.send(update).await.is_err() {
+                break;
+            }
+        }
+        drop(parked);
+    });
+    let (client, peer) = source(&mut mgr, false).await;
+    let primary = mgr.peers[&key(MEMBER)].session_id();
+    let previous = mgr.replace_current_config(load_test_config(&tightened()));
+    mgr.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
+    mgr.config_snapshot_staged = true;
+    Box::pin(mgr.apply_policy_impact_snapshot(
+        vec![],
+        vec![DynamicRangeTarget {
+            addr: MEMBER,
+            prefix_len: 32,
+            peer_group: "ix-members".into(),
+        }],
+    ))
+    .await
+    .unwrap();
+    drop(client);
+    let notice = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(notice) = mgr
+                .session_notify_rx
+                .try_recv()
+                .ok()
+                .filter(|notice| {
+                    matches!(notice, SessionNotification::BackToIdle { session_id, .. } if *session_id == primary)
+                })
+            {
+                break notice;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the ended session publishes its idle notice");
+    until_retention(&real, peer, |_, r| r.stale_routes == 1).await;
+    mgr.config_snapshot_staged = false;
+    mgr.commit_import_retention().await.unwrap();
+    let first = ends.try_recv().expect("commit ends the bound supplier");
+    assert_eq!(first, (peer, primary));
+    assert_eq!(loc_rib_count(&real).await, 0);
+    mgr.handle_session_notification(notice).await;
+
+    let other = Ipv4Addr::new(127, 0, 0, 10);
+    let other_addr = IpAddr::V4(other);
+    let mut other_client = accept_at(&mut mgr, other_addr).await;
+    let other_open = with_route_refresh(restarting_open(MEMBER_ASN), false);
+    establish_with_open(&mut mgr, &mut other_client, other_addr, other_open).await;
+    let candidate = tightened().replace(
+        "[policy.definitions.unrelated]\ndefault_action = \"permit\"",
+        "[policy.definitions.unrelated]\ndefault_action = \"deny\"",
+    );
+    let (tx, rx) = mpsc::channel(16);
+    let (internal, internal_rx) = mpsc::channel(2);
+    mgr.rx = rx;
+    mgr.internal_rx = Some(internal_rx);
+    let actor = tokio::spawn(mgr.run());
+    let failure =
+        crate::config_transaction_control::apply_live_policy_test_transaction_failing_publish(
+            tx,
+            internal,
+            tier_authorized_uds_test_config(&candidate),
+            async {},
+        )
+        .await;
+    assert!(
+        matches!(
+            failure,
+            rustbgpd_api::server::ConfigTransactionApplyError::FullyCompensated(_)
+                | rustbgpd_api::server::ConfigTransactionApplyError::Internal(_)
+                | rustbgpd_api::server::ConfigTransactionApplyError::FailedPrecondition(_)
+        ),
+        "{failure:?}"
+    );
+    assert!(
+        ends.try_recv().is_err(),
+        "a committed retirement must not leave a rollback withdrawal owed"
+    );
+    actor.abort();
+    relay.abort();
+    rib.abort();
+}
+
+#[tokio::test]
 async fn an_undrained_session_uses_the_shared_retention_deadline() {
     for late_capacity in [false, true] {
         Box::pin(blocked_session(late_capacity)).await;

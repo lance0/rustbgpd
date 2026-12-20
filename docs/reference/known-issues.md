@@ -212,8 +212,9 @@ resolved.
     membership changes is still resynced as a whole peer. The evidence is
     work counts and wire content in unit-level tests; no timed run has
     been made.
-  - Whole-family sends of the other families, still in v0.84.0:
-    FlowSpec, BGP-LS and RT-Constrain owed whole still go
+  - FlowSpec recovery now uses [charged cursor steps](rib-lifecycle.md#receiver-falls-behind)
+    for global and VPN rules. Refresh and replay remain whole operations.
+  - BGP-LS and RT-Constrain owed whole still go
     out as one operation per receiver that is not charged against the
     outbound credit, in one RIB turn that grows with the family's table.
 

@@ -163,11 +163,13 @@ pub enum PacedJob {
     /// A shared cohort of an authoritative export-policy batch, refused
     /// before any membership moved.
     AuthoritativeCohort,
+    /// Ordinary grouped unicast route distribution.
+    GroupedDistribution,
 }
 
 impl PacedJob {
     /// Every job label.
-    pub const ALL: [Self; 15] = [
+    pub const ALL: [Self; 16] = [
         Self::VrpValidation,
         Self::FirstGroupBuild,
         Self::PerClientBestBuild,
@@ -183,6 +185,7 @@ impl PacedJob {
         Self::PolicyInventory,
         Self::OwedRows,
         Self::AuthoritativeCohort,
+        Self::GroupedDistribution,
     ];
 
     /// Canonical job label shared by metrics and diagnostics.
@@ -204,6 +207,7 @@ impl PacedJob {
             Self::PolicyInventory => "policy_inventory",
             Self::OwedRows => "owed_rows",
             Self::AuthoritativeCohort => "authoritative_cohort",
+            Self::GroupedDistribution => "grouped_distribution",
         }
     }
 }
@@ -292,11 +296,15 @@ pub enum PacedFallbackCause {
     SmallDeparture,
     /// A page could not acquire outbound queue credit.
     OutboundCredit,
+    /// A shared unicast exact-export probe could not be retained because the
+    /// group's probe cache reached its per-variant profile cap or per-group
+    /// total entry cap.
+    ProbeCacheCap,
 }
 
 impl PacedFallbackCause {
     /// Every bounded fallback cause.
-    pub const ALL: [Self; 38] = [
+    pub const ALL: [Self; 39] = [
         Self::GroupChanged,
         Self::AlreadyDirty,
         Self::ScanRepairLimit,
@@ -335,6 +343,7 @@ impl PacedFallbackCause {
         Self::ExactExport,
         Self::SmallDeparture,
         Self::OutboundCredit,
+        Self::ProbeCacheCap,
     ];
 
     /// Canonical cause label shared by metrics and diagnostics.
@@ -379,6 +388,7 @@ impl PacedFallbackCause {
             Self::ExactExport => "exact_export",
             Self::SmallDeparture => "small_departure",
             Self::OutboundCredit => "outbound_credit",
+            Self::ProbeCacheCap => "probe_cache_cap",
         }
     }
 }

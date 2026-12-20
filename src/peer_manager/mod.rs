@@ -779,7 +779,7 @@ pub(crate) enum InternalCommand {
     /// [`InternalCommand::StageTransactionConfig`].
     RestoreTransactionConfig {
         rollback: TransactionConfigRollbackToken,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<(), String>>,
     },
 }
 
@@ -1080,6 +1080,8 @@ pub struct PeerManager {
     /// family, stage), so a later warning for that scope merges without a
     /// queue scan. The warning carries the total when it is released.
     deferred_warning_crossings: HashMap<(u64, &'static str, &'static str), u64>,
+    #[cfg(test)]
+    pub(super) deferred_notification_scan_visits: usize,
     session_lifecycle_tx: mpsc::Sender<SessionLifecycleNotification>,
     session_lifecycle_rx: mpsc::Receiver<SessionLifecycleNotification>,
     session_notification_event_tx: mpsc::Sender<TransportNotificationEvent>,
@@ -1120,11 +1122,12 @@ pub struct PeerManager {
     /// config transaction. Consumed only by commit; restore/replacement clear
     /// it without retiring series.
     staged_policy_routes_prior: Option<policy::InstalledPolicyRoutesReachability>,
-    /// Import changes a session acknowledged for a forward chain, waiting for
-    /// the outer operation's commit point to end the GR/LLGR retention they
-    /// predate. Inner applies only append; the explicit outer entry drains or
-    /// drops them. A config-staged transaction keeps them past its apply
-    /// commands for the persistence boundary's commit.
+    /// Dynamic members whose import chain this uncommitted outer operation
+    /// changed, plus static members with a captured purge claim. A retirement
+    /// while this set holds its key records rollback exposure; the outer
+    /// commit or rollback drains it and ends every retained record's mark.
+    /// Inner applies only append; a config-staged transaction keeps the set
+    /// past its apply commands for the persistence boundary's commit.
     pending_import_retention: BTreeSet<PeerKey>,
     /// Committed claims whose ordered purge was not confirmed. A retry that
     /// changes nothing collects no new claim, so every later commit also
@@ -2416,6 +2419,8 @@ impl PeerManager {
             deferred_session_notifications: VecDeque::new(),
             deferred_session_notification_counts: HashMap::new(),
             deferred_warning_crossings: HashMap::new(),
+            #[cfg(test)]
+            deferred_notification_scan_visits: 0,
             session_lifecycle_tx,
             session_lifecycle_rx,
             session_notification_event_tx,
@@ -3894,6 +3899,7 @@ impl PeerManager {
                             // this publication. A range-only SIGHUP has no
                             // earlier policy command to collect them.
                             self.discard_pending_import_retention();
+                            self.clear_rollback_marks();
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
                             self.adopt_sighup_catalog(*config, deletions);
@@ -4001,6 +4007,7 @@ impl PeerManager {
                             // A new stage supersedes any earlier staged
                             // transaction that never reached a commit.
                             self.discard_pending_import_retention();
+                            self.clear_rollback_marks();
                             let policy_routes_prior =
                                 self.installed_policy_routes_reachability();
                             let result = match scope {
@@ -4056,11 +4063,12 @@ impl PeerManager {
                             );
                             self.config_snapshot_staged = false;
                             self.staged_policy_routes_prior = None;
-                            // Discard only the uncommitted forward claims.
-                            // A restored session may still owe a replay.
-                            self.discard_pending_import_retention();
+                            // Withdraw only retained routes the ended
+                            // session could have accepted under the
+                            // discarded policy; other forward claims drop.
+                            let result = boxed(|| self.rollback_import_retention()).await;
                             self.metrics.record_policy_generation_loaded();
-                            let _ = reply.send(());
+                            let _ = reply.send(result);
                         }
                         None => {}
                     }

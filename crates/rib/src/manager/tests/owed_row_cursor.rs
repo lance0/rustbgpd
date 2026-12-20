@@ -6,7 +6,7 @@
 use std::collections::BTreeMap;
 
 use super::super::eor_hold::{EorHold, EorTrigger};
-use super::super::outbound_owing::OwedFamily;
+use super::super::outbound_owing::{DrainScope, OwedFamily};
 use super::*;
 use crate::outbound_credit::CHUNK_ROWS;
 
@@ -306,6 +306,253 @@ fn assert_settled(manager: &RibManager, receivers: &[Receiver], rows: &[(u32, u3
         assert!(!manager.dirty_peers.contains(&receiver.peer), "{case}");
     }
     assert_eq!(manager.owed_rows[0].len(), 0, "{case}: the list is freed");
+}
+
+/// Three full pages. Rotate the keys just delivered back to the tail;
+/// no receiver can reach the moving end of the sequence log.
+#[test]
+fn marker_under_churn_has_a_fixed_per_receiver_bound() {
+    for count in [8, 32] {
+        for width in [STEP, STEP + 1] {
+            let (mut manager, mut receivers) = owing(count, 24, CREDIT);
+            manager.owed_rows[0].sort_starting_log();
+            let mut rows: Vec<_> = (0..24).map(|i| (i, 0)).collect();
+            let start = manager.adj_rib_out_commit_stats;
+            for page in 0..6 {
+                for receiver in &mut receivers {
+                    let scans = manager.adj_rib_out_commit_stats.owed_peer_scans;
+                    assert!(manager.owing_drain_step(
+                        receiver.peer,
+                        UNICAST,
+                        DrainScope::All,
+                        CREDIT
+                    ));
+                    assert_eq!(manager.adj_rib_out_commit_stats.owed_peer_scans, scans);
+                    receiver.write();
+                    if receiver.wire.markers != 0 {
+                        assert_eq!(receiver.wire.table.len(), rows.len());
+                        assert_eq!(receiver.wire.rows_after_marker, 0);
+                    }
+                }
+                if receivers.iter().all(|r| r.wire.markers == 1) {
+                    break;
+                }
+                let mut batch = Vec::new();
+                let sent = rows.len().min((page + 1) * STEP);
+                for offset in 0..width.min(sent) {
+                    let row = &mut rows[(page * STEP + offset) % sent];
+                    assert!(receivers[0].wire.table.contains_key(&key(row.0)));
+                    row.1 += 1;
+                    batch.push(*row);
+                }
+                let head = manager.owed_rows[0].head();
+                received(&mut manager, &batch, &[]);
+                assert_eq!(manager.owed_rows[0].head() - head, batch.len() as u64);
+                assert!(manager.owed_rows[0].len() <= rows.len());
+            }
+            let stats = manager.adj_rib_out_commit_stats;
+            assert!(stats.owed_drain_steps - start.owed_drain_steps <= 6 * usize::from(count));
+            assert!(stats.owed_drain_step_rows_max <= STEP);
+            for r in &receivers {
+                assert_eq!(r.wire.markers, 1, "{count} peers, {width} changes per page");
+                assert!(manager.owes(r.peer, V4), "later versions still owed");
+            }
+            drain(&mut manager, &mut receivers);
+            let expected = table(&rows);
+            for r in &receivers {
+                assert_eq!(r.wire.markers, 1);
+                assert_eq!(r.wire.table, expected);
+                assert!(r.wire.rows_after_marker > 0);
+            }
+            assert_eq!(manager.owed_rows[0].len(), 0);
+        }
+    }
+}
+
+/// Move an unsent key behind the anchor on every turn. A sequence
+/// watermark alone would let the marker leave without that key.
+#[test]
+fn marker_under_churn_covers_a_moving_unsent_key() {
+    let (mut manager, mut receivers) = owing(1, 24, CREDIT);
+    manager.owed_rows[0].sort_starting_log();
+    for round in 1..=6 {
+        tick(&mut manager, &mut receivers);
+        let wire = &receivers[0].wire;
+        if wire.markers != 0 {
+            assert_eq!(wire.table.len(), 24);
+            assert_eq!(wire.rows_after_marker, 0);
+            assert_eq!(wire.table[&key(23)], table(&[(23, round - 1)])[&key(23)]);
+            break;
+        }
+        let batch: Vec<_> = (0..8).map(|i| (i, round)).collect();
+        received(&mut manager, &batch, &[]);
+        received(&mut manager, &[(23, round)], &[]);
+    }
+    assert_eq!(receivers[0].wire.markers, 1);
+    drain(&mut manager, &mut receivers);
+    assert_eq!(receivers[0].wire.markers, 1);
+}
+
+/// Start a sweep with every key changed. First admit a partial page,
+/// then refuse a page and finally refuse the marker itself.
+#[test]
+fn marker_under_churn_survives_partial_credit_and_a_full_writer() {
+    let (mut manager, mut receivers) = owing_sized(1, 24, CREDIT, 1);
+    manager.owed_rows[0].sort_starting_log();
+    let peer = receivers[0].peer;
+    for page in 0..3 {
+        tick(&mut manager, &mut receivers);
+        let batch: Vec<_> = (page * 8..page * 8 + 8).map(|i| (i, 1)).collect();
+        received(&mut manager, &batch, &[]);
+    }
+    let before = manager.owing_bytes(peer);
+    let pair = (V4.0 as u16, V4.1 as u8);
+    let first = (pair, Some(key(0).to_string()));
+    assert!(manager.sweep_unread(peer).contains(&first));
+    let charge = crate::outbound_credit::OutboundCharge::new(
+        &manager.outbound_credit_handle(peer),
+        CREDIT - 4,
+    );
+    manager.resync_dirty_peers_bounded();
+    assert!(manager.owing_bytes(peer) > before, "owned sweep range");
+    let unread = manager.sweep_unread(peer);
+    assert!(!unread.contains(&first));
+    assert!(unread.contains(&(pair, Some(key(2).to_string()))));
+    assert!(manager.outbound_channel_full(peer));
+    drop(charge);
+    assert!(!manager.owing_drain_step(peer, UNICAST, DrainScope::All, CREDIT));
+    receivers[0].write();
+    assert_eq!(receivers[0].wire.announced.len(), 24 + 2);
+    received(&mut manager, &[(0, 2)], &[]);
+    for _ in 0..3 {
+        tick(&mut manager, &mut receivers);
+    }
+    assert_eq!(receivers[0].wire.markers, 0);
+    assert!(
+        manager.eor_retry_pending(peer),
+        "the marker, not another walk"
+    );
+    assert!(manager.owes(peer, V4));
+    assert_eq!(manager.owing_bytes(peer), before, "sweep range freed");
+    tick(&mut manager, &mut receivers);
+    assert_eq!(receivers[0].wire.markers, 1);
+    assert_eq!(
+        receivers[0].wire.table,
+        table(&(0..24).map(|i| (i, 1)).collect::<Vec<_>>())
+    );
+    drain(&mut manager, &mut receivers);
+    assert_eq!(receivers[0].wire.table[&key(0)], table(&[(0, 2)])[&key(0)]);
+    assert_eq!(receivers[0].wire.markers, 1);
+    assert_eq!(fallbacks(&manager), 0.0);
+}
+
+/// Another obligation on the same cursor must not inherit coverage from
+/// the first marker. A refresh during that walk consumes even the changes
+/// behind its last key, before the initial marker and then the `BoRR`.
+#[test]
+fn marker_under_churn_does_not_cover_a_new_debt_or_refresh() {
+    let (mut manager, mut receivers) = owing(1, 24, CREDIT);
+    manager.owed_rows[0].sort_starting_log();
+    let peer = receivers[0].peer;
+    for round in 1..=6 {
+        tick(&mut manager, &mut receivers);
+        let batch: Vec<_> = (0..24).map(|i| (i, round)).collect();
+        received(&mut manager, &batch, &[]);
+    }
+    assert_eq!(receivers[0].wire.markers, 1);
+    assert!(manager.owes(peer, V4));
+    manager.owe_eor(peer, V4);
+    for round in 7..=10 {
+        tick(&mut manager, &mut receivers);
+        assert_eq!(receivers[0].wire.markers, 1);
+        let batch: Vec<_> = (0..24).map(|i| (i, round)).collect();
+        received(&mut manager, &batch, &[]);
+    }
+    refresh_request(&mut manager, peer);
+    let receiver = &mut receivers[0];
+    let mut answer = false;
+    while let Ok(update) = receiver.rx.try_recv() {
+        if !update.refresh_markers.is_empty() {
+            assert_eq!(receiver.wire.markers, 2);
+            assert_eq!(
+                receiver.wire.table,
+                table(&(0..24).map(|i| (i, 10)).collect::<Vec<_>>())
+            );
+            answer = true;
+            break;
+        }
+        receiver.wire.apply(&update);
+    }
+    assert!(answer);
+    assert!(!manager.owes(peer, V4));
+    assert_eq!(manager.owed_rows[0].len(), 0);
+}
+
+/// A second selection release logs changes behind the sweep. The old
+/// coverage cannot release the marker ahead of the new inventory.
+#[test]
+fn marker_under_churn_restarts_at_a_second_selection_release() {
+    let waiter = peer_v4(Ipv4Addr::new(192, 0, 2, 83));
+    let (manager, mut receivers) = owing(1, 24, CREDIT);
+    let mut manager = manager.with_selection_deferral(SelectionDeferralConfig {
+        timeout: Duration::from_secs(60),
+        waiters: vec![SelectionDeferralWaiterConfig {
+            peer: waiter.into(),
+            families: vec![V4],
+        }],
+    });
+    manager.owed_rows[0].sort_starting_log();
+    for page in 0..3 {
+        tick(&mut manager, &mut receivers);
+        let batch: Vec<_> = (page * 8..page * 8 + 8).map(|i| (i, 1)).collect();
+        received(&mut manager, &batch, &[]);
+    }
+    tick(&mut manager, &mut receivers);
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer: waiter,
+        session_id: 0,
+        peer_restart_state: false,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: vec![V4],
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+    receivers.push(Receiver {
+        peer: waiter,
+        rx: up_session(&mut manager, waiter, 0),
+        wire: Wire::default(),
+    });
+    assert!(manager.selection_deferred(V4));
+    received(&mut manager, &[(0, 2)], &[]);
+    assert_eq!(receivers[0].wire.markers, 0);
+    manager.expire_selection_deferral();
+    drain_unicast_release(&mut manager);
+    drain(&mut manager, &mut receivers);
+    let rows: Vec<_> = (0..24).map(|i| (i, if i == 0 { 2 } else { 1 })).collect();
+    assert_settled(&manager, &receivers, &rows, "second release");
+}
+
+#[test]
+fn quiet_marker_ignores_a_full_page_pinned_by_another_receiver() {
+    let (mut manager, mut receivers) = owing(1, 1024, CREDIT);
+    let peer = receiver(1);
+    let mut rx = up_session(&mut manager, peer, 0);
+    let mut wire = Wire::default();
+    wire.write(&mut rx);
+    assert_eq!(wire.table.len(), 1024);
+    wire.markers = 0;
+    manager.owe_eor(peer, V4);
+    manager.owe_whole_family(peer, UNICAST);
+    received(&mut manager, &[(1024, 1)], &[]);
+    assert!(manager.owing_drain_step(peer, UNICAST, DrainScope::All, CREDIT));
+    wire.write(&mut rx);
+    assert_eq!(wire.table.len(), 1025);
+    assert_eq!(wire.markers, 1);
+    assert_eq!(manager.owed_rows[0].len(), 1025);
+    drain(&mut manager, &mut receivers);
+    assert_eq!(receivers[0].wire.table, wire.table);
 }
 
 #[test]
@@ -1520,6 +1767,10 @@ fn evict_stalled(stalled: u8) -> (RibManager, Vec<Receiver>, Vec<(u32, u32)>) {
                 assert!(manager.dirty_peers.contains(&receiver.peer));
                 assert!(manager.owed_row_evicted.contains(&receiver.peer));
             }
+            assert_eq!(
+                receivers[0].wire.markers, 1,
+                "reader finished during rotation"
+            );
             let table = (0..8).map(|index| (index, 0)).chain(fresh).collect();
             return (manager, receivers, table);
         }
@@ -1529,6 +1780,18 @@ fn evict_stalled(stalled: u8) -> (RibManager, Vec<Receiver>, Vec<(u32, u32)>) {
         }
     }
     panic!("the stalled receivers were never evicted");
+}
+
+/// Only the stalled receivers still owed a marker at eviction. The
+/// reader's final batch necessarily follows its initial table.
+fn assert_recovered(manager: &RibManager, receivers: &[Receiver], rows: &[(u32, u32)], case: &str) {
+    let reader = &receivers[0];
+    assert_eq!(reader.wire.table, table(rows), "{case}: reader");
+    assert_eq!(reader.wire.markers, 1);
+    assert!(reader.wire.rows_after_marker > 0);
+    assert!(!manager.owes(reader.peer, V4));
+    assert!(!manager.dirty_peers.contains(&reader.peer));
+    assert_settled(manager, &receivers[1..], rows, case);
 }
 
 /// Work count: a receiver the cap evicted is resynced by the resync tick
@@ -1580,7 +1843,7 @@ fn an_ordinary_pass_builds_no_resync_for_an_evicted_receiver() {
         STALLED,
         "one resync a receiver"
     );
-    assert_settled(&manager, &receivers, &expected, "evicted");
+    assert_recovered(&manager, &receivers, &expected, "evicted");
 }
 
 /// The mark of an evicted receiver does not outlive what it stands for. A
@@ -1605,7 +1868,7 @@ fn an_evicted_receivers_mark_ends_with_its_session_or_its_group() {
     drop(latch);
     drain(&mut manager, &mut receivers);
     assert!(manager.owed_row_evicted.is_empty());
-    assert_settled(&manager, &receivers, &expected, "no room at the tick");
+    assert_recovered(&manager, &receivers, &expected, "no room at the tick");
 
     // A flap, and a new session over the old one.
     for flap in [true, false] {
@@ -1627,7 +1890,7 @@ fn an_evicted_receivers_mark_ends_with_its_session_or_its_group() {
         };
         drain(&mut manager, &mut receivers);
         assert!(manager.owed_row_evicted.is_empty());
-        assert_settled(&manager, &receivers, &expected, "new session");
+        assert_recovered(&manager, &receivers, &expected, "new session");
     }
 
     // The channel closes before the tick reaches the receiver.
@@ -1761,7 +2024,7 @@ fn a_tick_resyncs_one_evicted_receiver_whatever_its_budget() {
     );
     drop(charge);
     drain(&mut manager, &mut receivers);
-    assert_settled(&manager, &receivers, &expected, "one a tick");
+    assert_recovered(&manager, &receivers, &expected, "one a tick");
 }
 
 /// The actor loop takes queued input between two evicted receivers'
@@ -1860,7 +2123,7 @@ fn a_deleted_evicted_receiver_leaves_no_mark_and_no_end_of_rib() {
     assert!(manager.eor_pending(gone.peer).is_empty(), "no marker owed");
     drain(&mut manager, &mut receivers);
     assert_eq!(manager.adj_rib_out_commit_stats.resync_builds, builds);
-    assert_settled(&manager, &receivers, &expected, "deleted");
+    assert_recovered(&manager, &receivers, &expected, "deleted");
 }
 
 fn second_path(index: u32, med: u32) -> Route {
@@ -2476,7 +2739,7 @@ fn a_refused_evicted_receiver_leaves_the_tick_at_its_ordinary_interval() {
     for receiver in &mut receivers {
         receiver.write();
     }
-    assert_settled(&manager, &receivers, &expected, "refused, then run");
+    assert_recovered(&manager, &receivers, &expected, "refused, then run");
 }
 
 /// The dirty peer the next resync tick selects first.
@@ -2566,7 +2829,7 @@ fn a_unit_refused_after_its_build_still_ends_the_tick() {
     for receiver in &mut receivers {
         receiver.write();
     }
-    assert_settled(&manager, &receivers, &expected, "refused after its build");
+    assert_recovered(&manager, &receivers, &expected, "refused after its build");
 }
 
 /// A unit refused after its build waits for the ordinary retry, as any
@@ -2619,7 +2882,7 @@ fn a_unit_refused_after_its_build_retries_at_the_ordinary_interval() {
     for receiver in &mut receivers {
         receiver.write();
     }
-    assert_settled(
+    assert_recovered(
         &manager,
         &receivers,
         &expected,

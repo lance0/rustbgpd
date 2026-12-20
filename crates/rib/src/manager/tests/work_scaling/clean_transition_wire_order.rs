@@ -427,6 +427,7 @@ async fn run_with(
 ) -> Run {
     let (tx, mut manager) = manager();
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
+    manager.paced_recompute_for_test = Some(Duration::ZERO);
     let old = super::super::update_groups::community_chain(OLD);
     let new = super::super::update_groups::community_chain(NEW);
     let mut receivers = members(&mut manager, size, true, Some(&old));
@@ -632,7 +633,9 @@ async fn run_with(
                 at_reply = wires.iter().map(|wire| wire.sequence.len()).collect();
                 if let Some(reply) = failed.take_reply() {
                     let _ = reply.send(Ok(
-                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                            prepared_batch: None,
+                        },
                     ));
                 }
                 false
@@ -656,7 +659,10 @@ async fn run_with(
         super::super::distribution_window::drain_primary(&mut manager);
         record_all(&mut wires, &mut receivers, false);
     }
-    if outcome == ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+    if matches!(
+        outcome,
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { .. }
+    ) {
         let (reply, mut response) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements: replacements(&cohort),
@@ -1077,7 +1083,9 @@ async fn an_update_before_a_clean_transition_falls_back_reaches_the_old_group_fi
                     let run = Box::pin(run(size, seam, true, arrival, admit, held_updates())).await;
                     assert_eq!(
                         run.outcome,
-                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                            prepared_batch: None
+                        }
                     );
                     assert_eq!(run.fallback, Some(PacedFallbackCause::Lag));
                     assert_eq!(

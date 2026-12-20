@@ -621,16 +621,22 @@ impl RibManager {
 
     fn recompute_validated_flowspec_inner(&mut self, affected: &HashSet<FlowSpecKey>) {
         let mut changed = self.select_validated_flowspec_keys(affected);
-        if changed.is_empty() {
-            return;
+        if !changed.is_empty() {
+            let peers: Vec<_> = self
+                .outbound_peers
+                .keys()
+                .inspect(|_| self.replacement_checkpoint_at("selection_flowspec", false))
+                .copied()
+                .collect();
+            self.distribute_flowspec_to_peers(&changed, &peers, false, false);
         }
-        let peers: Vec<_> = self
-            .outbound_peers
-            .keys()
-            .inspect(|_| self.replacement_checkpoint_at("selection_flowspec", false))
-            .copied()
-            .collect();
-        self.distribute_flowspec_to_peers(&changed, &peers, false, false);
+        // A receiver joining during the hold may lack even an unchanged
+        // winner. Release enrolled its cursor before selecting these keys.
+        if self.selection_release_staging.is_some() {
+            self.log_owed_flowspec_rows(affected);
+        } else if !changed.is_empty() {
+            self.log_owed_flowspec_rows(&changed);
+        }
         super::super::retire_hash_set(&mut changed, &mut || {
             self.replacement_checkpoint_at("selection_flowspec", false);
         });
@@ -756,10 +762,16 @@ impl RibManager {
         &mut self,
         changed_keys: &HashSet<FlowSpecKey>,
         peers: &[PeerId],
+        last_members: bool,
     ) {
         self.with_selection_readiness(|manager| {
             let withdrawals_only = manager.loc_rib.flowspec_len() == 0;
             manager.distribute_flowspec_to_peers(changed_keys, peers, withdrawals_only, true);
+            // The departure owns the actor until every member page has
+            // run. Publish the keys once, after the last possible refusal.
+            if last_members {
+                manager.log_owed_flowspec_rows(changed_keys);
+            }
         });
     }
 
@@ -877,9 +889,10 @@ impl RibManager {
                 let metrics = self.metrics.clone();
 
                 let loc_rib_len = self.loc_rib.len();
-                let rib_out = self.adj_ribs_out.entry(peer).or_insert_with(|| {
-                    crate::adj_rib_out::AdjRibOut::with_capacity(peer, loc_rib_len)
-                });
+                let rib_out = self
+                    .adj_ribs_out
+                    .entry(peer)
+                    .or_insert_with(|| crate::adj_rib_out::AdjRibOut::with_hint(peer, loc_rib_len));
                 let mut export_tally = crate::update::NeighborPolicyStats::default();
                 let policy_stats = &mut export_tally;
 

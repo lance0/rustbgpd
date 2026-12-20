@@ -2418,6 +2418,24 @@
           "format": "uint32",
           "minimum": 0
         },
+        "max_prefixes_linkstate": {
+          "description": "Maximum unique accepted BGP-LS objects (AFI 16388, SAFI 71)\nbefore `max_prefix_action` applies. Independent of BGP-LS\nVPN. Unset = unlimited.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_prefixes_linkstate_vpn": {
+          "description": "Maximum unique accepted BGP-LS VPN objects (AFI 16388,\nSAFI 72) before `max_prefix_action` applies. The route\ndistinguisher is part of the key. Unset = unlimited.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
         "max_prefixes_out_ipv4_unicast": {
           "description": "Maximum distinct IPv4-unicast prefixes advertised TO this peer\n(ADR-0113). Excess prefixes are withheld without resetting the\nsession. During recovery without a record of sent routes, a\nblocked replacement withdraws the old route. Unset = unlimited.",
           "type": [
@@ -3069,6 +3087,24 @@
         },
         "max_prefixes_l3vpn_ipv6_unicast": {
           "description": "Per-family limit inherited by neighbors in this group. See\nthe neighbor-level `max_prefixes_l3vpn_ipv6_unicast`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_prefixes_linkstate": {
+          "description": "Per-family limit inherited by neighbors in this group. See\nthe neighbor-level `max_prefixes_linkstate`.",
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "minimum": 0
+        },
+        "max_prefixes_linkstate_vpn": {
+          "description": "Per-family limit inherited by neighbors in this group. See\nthe neighbor-level `max_prefixes_linkstate_vpn`.",
           "type": [
             "integer",
             "null"

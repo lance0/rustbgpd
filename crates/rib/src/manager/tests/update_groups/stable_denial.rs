@@ -1,4 +1,7 @@
 //! The clean policy transition preserves stable single-best export denials.
+mod new_denials;
+mod new_permits;
+
 use super::commit_source_retirement::{RS_ASN, drain_retirement, one_prefix_chain};
 use super::*;
 use crate::manager::PolicyFilteredBucket::{Many, One};
@@ -147,8 +150,9 @@ fn envelopes(writer: &mut mpsc::Receiver<OutboundRouteUpdate>) -> Vec<Envelope> 
         let rows = update
             .announce
             .iter()
-            .filter(|route| update.announce_source_exclusion != Some(route.peer))
-            .map(|route| {
+            .enumerate()
+            .filter(|(index, _)| update.announces(*index))
+            .map(|(_, route)| {
                 let tags = route.communities().to_vec();
                 let value = (route.peer, route.next_hop, route.local_pref(), tags);
                 ((route.prefix, route.path_id), value)
@@ -166,16 +170,144 @@ fn discard(writers: &mut [mpsc::Receiver<OutboundRouteUpdate>]) {
     }
 }
 
+/// The fixture parks after each stride. Count the busiest poll, not an
+/// average which could hide a whole-table fallback behind cheap pages.
+async fn peak_work(manager: RibManager) -> [usize; 5] {
+    let mut actor = Box::pin(manager.run_actor());
+    let mut peak = [0; 5];
+    let mut previous = group_work();
+    std::future::poll_fn(|cx| {
+        let result = actor.as_mut().poll(cx);
+        let current = group_work();
+        for (max, stage) in peak.iter_mut().zip([
+            "group_staged_key",
+            "prepared_inventory_slots",
+            "clean_denial_identity_probes",
+            "clean_target_denial_probes",
+            "shared_transition_member_commits",
+        ]) {
+            let visits = current.get(stage).copied().unwrap_or(0)
+                - previous.get(stage).copied().unwrap_or(0);
+            *max = visits.max(*max);
+        }
+        previous = current;
+        result.map(|_| peak)
+    })
+    .await
+}
+
+#[tokio::test]
+async fn stable_denial_work_is_flat_in_members_and_rows() {
+    check_denial_work(policy(OLD, 3, "export"), policy(NEW, 3, "export"), 0, 0).await;
+}
+
+#[tokio::test]
+async fn renamed_denial_work_is_flat_in_members_and_rows() {
+    check_denial_work(policy(OLD, 3, "export"), policy(OLD, 3, "renamed"), 0, 0).await;
+}
+
+async fn counted_replacement(
+    mut manager: RibManager,
+    peers: &[PeerId],
+    new: &PolicyChain,
+) -> (bool, [usize; 5]) {
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    let actor = tokio::spawn(peak_work(manager));
+    let (reply, result) = oneshot::channel();
+    tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: None,
+        peer: peers[0],
+        export_policy: Some(new.clone()),
+        reply,
+    })
+    .await
+    .unwrap();
+    result.await.unwrap().unwrap();
+    let (reply, result) = oneshot::channel();
+    tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: None,
+        replacements: batch_replacements(peers, new),
+        reply,
+    })
+    .await
+    .unwrap();
+    let committed =
+        result.await.unwrap().unwrap() == crate::update::ExportPolicyCohortOutcome::Committed;
+    if !committed {
+        tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+            prepared_batch: None,
+            peer: peers[0],
+            export_policy: Some(new.clone()),
+        })
+        .await
+        .unwrap();
+        let (reply, result) = oneshot::channel();
+        tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: batch_replacements(peers, new),
+            reply,
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.await.unwrap(), Ok(vec![]));
+    }
+    drop(tx);
+    (committed, actor.await.unwrap())
+}
+
+fn check_filter_envelopes(sent: &[Envelope], rename: bool, additions: usize, withdrawals: usize) {
+    if rename {
+        assert!(sent.is_empty(), "rename changed the wire: {sent:?}");
+        return;
+    }
+    let announcements = additions > 0 || withdrawals == 0;
+    assert_eq!(
+        sent.len(),
+        usize::from(announcements) + usize::from(withdrawals > 0)
+    );
+    if announcements {
+        let (announced, withdrawn, _) = &sent[0];
+        if additions == 0 {
+            assert_eq!(announced.len(), 1, "only row 0 changes");
+            assert_eq!(announced[&(Prefix::V4(row(0)), 0)].3, [NEW]);
+        } else {
+            assert_eq!(
+                announced.keys().copied().collect::<Vec<_>>(),
+                new_permits::keys(additions)
+            );
+        }
+        assert!(withdrawn.is_empty());
+    }
+    if withdrawals > 0 {
+        let expected = (8..8 + u32::try_from(withdrawals).unwrap())
+            .map(|i| (Prefix::V4(row(i)), 0))
+            .collect::<BTreeSet<_>>();
+        let (announced, withdrawn, _) = sent.last().unwrap();
+        assert_eq!(withdrawn, &expected);
+        assert!(announced.is_empty());
+    }
+}
+
 /// Count the real commands, as the actor runs them, at two fleet and two table
 /// sizes. If the clean command hands off, continue with the peer manager's
 /// discard and authoritative command, so the fallback's work is counted too.
-#[tokio::test]
-async fn stable_denial_work_is_flat_in_members_and_rows() {
-    let (old, new) = (policy(OLD, 3, "export"), policy(NEW, 3, "export"));
+async fn check_denial_work(
+    old: PolicyChain,
+    new: PolicyChain,
+    additions: usize,
+    withdrawals: usize,
+) {
+    let rename = new.policies[0].name.as_deref() == Some("renamed");
+    let retained = usize::from(withdrawals == 0);
+    let old_denials = retained + additions;
+    let new_denials = retained + withdrawals;
     let mut failed = Vec::new();
     for (members, rows) in [(8, 1024), (8, 4096), (32, 1024), (32, 4096)] {
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&old, members, 0, None, Some(RS_ASN));
+        // Finish the source's deferred registration on the empty table.
+        // Otherwise the actor also builds its initial table during the reload.
+        manager.advance_pending_initial_registration();
         for first in (0..rows).step_by(1024) {
             let page =
                 (first..first + 1024).map(|i| make_route_with_lp(row(i), OVERLAP_SOURCE, 100));
@@ -184,74 +316,55 @@ async fn stable_denial_work_is_flat_in_members_and_rows() {
         }
         assert_eq!(manager.loc_rib.len(), rows as usize);
         let metrics = manager.metrics.clone();
-        let (tx, rx) = mpsc::channel(8);
-        manager.rx = rx;
         let before = group_work();
         crate::manager::reset_distinct_reload_visits();
-        let actor = tokio::spawn(manager.run_actor());
-        let (reply, result) = oneshot::channel();
-        let prepare = RibUpdate::PrepareExportPolicyDestination {
-            preparation: None,
-            peer: peers[0],
-            export_policy: Some(new.clone()),
-            reply,
-        };
-        tx.send(prepare).await.unwrap();
-        result.await.unwrap().unwrap();
-        let (reply, result) = oneshot::channel();
-        let replacements = batch_replacements(&peers, &new);
-        let clean = RibUpdate::ReplacePeerExportPolicies {
-            preparation: None,
-            replacements,
-            reply,
-        };
-        tx.send(clean).await.unwrap();
-        let outcome = result.await.unwrap().unwrap();
-        let committed = outcome == crate::update::ExportPolicyCohortOutcome::Committed;
-        if !committed {
-            let discard = RibUpdate::DiscardPreparedExportPolicyDestination {
-                prepared_batch: None,
-                peer: peers[0],
-                export_policy: Some(new.clone()),
-            };
-            tx.send(discard).await.unwrap();
-            let (reply, result) = oneshot::channel();
-            let replacements = batch_replacements(&peers, &new);
-            let batch = RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-                replacements,
-                reply,
-            };
-            tx.send(batch).await.unwrap();
-            assert_eq!(result.await.unwrap(), Ok(vec![]));
-        }
-        drop(tx);
-        actor.await.unwrap();
+        let (committed, peak) = Box::pin(counted_replacement(manager, &peers, &new)).await;
         let after = group_work();
         let work = |stage: &str| {
             after.get(stage).copied().unwrap_or(0) - before.get(stage).copied().unwrap_or(0)
         };
-        let (loc, destination, _) = crate::manager::distinct_reload_visits();
+        let (loc, destination, reverse) = crate::manager::distinct_reload_visits();
         let handoffs = policy_transition_outcome_total(&metrics, "fallback_handoff");
         let shared = work("clean_denial_identity_probes");
         let targets = work("clean_target_denial_probes");
         let paged = work("first_group_retired_slots");
         let in_turn = work("group_table_retired_rows");
+        let staged = work("group_staged_key");
         println!(
-            "members={members} rows={rows} committed={committed} handoffs={handoffs} \
-             denial_set_reads={loc}+{destination} identity_checks={shared} \
+            "members={members} rows={rows} staged={staged} peak={peak:?} committed={committed} handoffs={handoffs} \
+             denial_set_reads={loc}+{destination} reverse={reverse} identity_checks={shared} \
              history_checks={targets} old_rows_retired_paged={paged} in_turn={in_turn}"
         );
         for writer in &mut writers {
-            let sent = envelopes(writer);
-            assert_eq!(sent.len(), 1);
-            let (announced, withdrawn, _) = &sent[0];
-            assert_eq!(announced.len(), 1, "only row 0 changes");
-            assert_eq!(announced[&(Prefix::V4(row(0)), 0)].3, [NEW]);
-            assert!(withdrawn.is_empty());
+            check_filter_envelopes(&envelopes(writer), rename, additions, withdrawals);
         }
-        // Two shared comparisons per cohort and one history lookup per member.
-        let observed = (committed, loc, destination, shared, targets, paged, in_turn);
-        let expected = (true, 0, 0, 2, members, rows as usize - 1, 0);
+        // Two shared comparisons and one history lookup per old denial per member.
+        let observed = (
+            committed,
+            (loc, destination, reverse),
+            shared,
+            targets,
+            paged,
+            in_turn,
+            staged,
+            peak,
+        );
+        let expected = (
+            true,
+            (0, 0, 0),
+            2 * new_denials,
+            members * old_denials,
+            rows as usize - old_denials,
+            0,
+            rows as usize,
+            [
+                1,
+                1,
+                new_denials,
+                old_denials,
+                if additions + withdrawals == 0 { 8 } else { 1 },
+            ],
+        );
         if observed == expected {
             assert_paced_fallbacks(&metrics, &[]);
             assert_metric(handoffs, 0.0, "handoffs");
@@ -267,10 +380,23 @@ async fn stable_denial_work_is_flat_in_members_and_rows() {
     assert_eq!(failed, [], "(members, rows, observed, expected)");
 }
 
+fn export_count(manager: &RibManager, peer: PeerId, action: &str, label: &str) -> f64 {
+    counter_metric_value(
+        &manager.metrics,
+        "bgp_policy_routes_total",
+        &[
+            ("action", action),
+            ("direction", "export"),
+            ("peer", &peer.addr().to_string()),
+            ("policy", label),
+        ],
+    )
+}
+
 #[test]
 fn stable_denial_keeps_target_history_and_replays_named_counters_after_source_churn() {
     let old = policy(OLD, 3, "export");
-    let new = policy(NEW, 3, "export");
+    let new = policy(NEW, 3, "renamed");
     let (mut manager, peers, _writers) =
         direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
     // Keep a large unchanged denial set beside the row that becomes the
@@ -284,22 +410,10 @@ fn stable_denial_keeps_target_history_and_replays_named_counters_after_source_ch
     changed_source(&mut manager, peers[0], 3);
     changed_source(&mut manager, peers[1], 4);
     let event = manager.next_route_event_id;
-    let counter = |manager: &RibManager, peer: PeerId, action: &str, label: &str| {
-        counter_metric_value(
-            &manager.metrics,
-            "bgp_policy_routes_total",
-            &[
-                ("action", action),
-                ("direction", "export"),
-                ("peer", &peer.addr().to_string()),
-                ("policy", label),
-            ],
-        )
-    };
     let counts = |manager: &RibManager, peer| {
         (
-            counter(manager, peer, "deny", "export"),
-            counter(manager, peer, "permit", "chain_default_permit"),
+            export_count(manager, peer, "deny", "renamed"),
+            export_count(manager, peer, "permit", "chain_default_permit"),
         )
     };
     let before: Vec<_> = peers.iter().map(|&p| counts(&manager, p)).collect();
@@ -358,6 +472,168 @@ fn stable_denial_keeps_target_history_and_replays_named_counters_after_source_ch
         manager.next_route_event_id, event,
         "a stable denial must not repeat its event"
     );
+}
+
+fn named_filter(name: &str, term: &str) -> PolicyChain {
+    let source = format!(
+        "policy {name} {{ term {term} {{ if route.prefix == 198.51.3.0/24 {{ reject }} }} \
+         term rest {{ accept }} }}"
+    );
+    let compiled = rustbgpd_policy::rpol::RpolFile::parse(&source)
+        .unwrap()
+        .compile_policy(name, &[], &mut rustbgpd_policy::sets::SetStore::new())
+        .unwrap();
+    PolicyChain::from_named(vec![rustbgpd_policy::NamedPolicy::from_rpol(
+        name.to_owned(),
+        Arc::new(compiled),
+    )])
+}
+
+/// Use the real acknowledgement and publication point in both directions.
+async fn apply_filter(
+    mut manager: RibManager,
+    peers: &[PeerId],
+    target: &PolicyChain,
+    clean: bool,
+    restore: bool,
+) -> RibManager {
+    use crate::update::{
+        ExportPolicyCohortOutcome, ExportPolicyRestoreOutcome, PeerExportPolicyRestoreReceipt,
+    };
+
+    if clean {
+        prepare_table(&mut manager, peers[0], target);
+    }
+    let (tx, rx) = mpsc::channel(1);
+    manager.rx = rx;
+    let actor = tokio::spawn(manager.run_actor());
+    let replacements = batch_replacements(peers, target);
+    if restore {
+        let receipts = if clean {
+            let (reply, result) = oneshot::channel();
+            tx.send(RibUpdate::RestorePeerExportPolicies {
+                replacements,
+                reply,
+            })
+            .await
+            .unwrap();
+            let ExportPolicyRestoreOutcome::Committed(receipts) = result.await.unwrap().unwrap()
+            else {
+                panic!("a rename must not hand back the restore");
+            };
+            receipts
+        } else {
+            let (reply, result) = oneshot::channel();
+            tx.send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                replacements,
+                reply,
+            })
+            .await
+            .unwrap();
+            result.await.unwrap().unwrap()
+        };
+        assert_eq!(receipts.len(), peers.len());
+        for (receipt, expected) in receipts.iter().zip(peers.iter().rev()) {
+            assert!(
+                matches!(receipt, PeerExportPolicyRestoreReceipt::Restored { peer, .. } if peer == expected)
+            );
+        }
+    } else if clean {
+        let (reply, result) = oneshot::channel();
+        tx.send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: None,
+            replacements,
+            reply,
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            result.await.unwrap().unwrap(),
+            ExportPolicyCohortOutcome::Committed
+        );
+    } else {
+        let (reply, result) = oneshot::channel();
+        tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements,
+            reply,
+        })
+        .await
+        .unwrap();
+        assert_eq!(result.await.unwrap(), Ok(vec![]));
+    }
+    drop(tx);
+    actor.await.unwrap()
+}
+
+#[tokio::test]
+async fn renamed_denial_and_rollback_match_authoritative_exports() {
+    let mut results = Vec::new();
+    for clean in [false, true] {
+        let old = named_filter("prior", "block");
+        let new = named_filter("revised", "exclude");
+        let (mut manager, peers, mut writers) =
+            direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
+        let event = manager.next_route_event_id;
+        let mut observations = Vec::new();
+        for (restore, target, name, term) in [
+            (false, &new, "revised", "exclude"),
+            (true, &old, "prior", "block"),
+        ] {
+            manager = Box::pin(apply_filter(manager, &peers, target, clean, restore)).await;
+            assert_eq!(manager.next_route_event_id, event);
+            let roster = manager.export_roster().load();
+            for (&peer, writer) in peers.iter().zip(&mut writers) {
+                assert_eq!(envelopes(writer), []);
+                let hits = roster.for_peer(peer).unwrap();
+                let terms = hits.term_hit_rows();
+                assert_eq!(terms[0].policy.as_deref(), Some(name));
+                assert_eq!(terms[0].term.as_deref(), Some(term));
+                assert_eq!(terms[0].hits, 1);
+                let (reply, mut result) = oneshot::channel();
+                manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+                    peer,
+                    prefix: Prefix::V4(row(3)),
+                    rd: None,
+                    labeled: false,
+                    source: None,
+                    reply,
+                });
+                let explain = result.try_recv().unwrap().unwrap();
+                assert_eq!(explain.decision, crate::update::ExplainDecision::Deny);
+                assert_eq!(
+                    explain.reasons[0].message,
+                    format!("export policy \"{name}:{term}\" denied this route")
+                );
+                let advertised: BTreeMap<_, _> = manager
+                    .grouped_advertised_routes(peer)
+                    .unwrap()
+                    .into_iter()
+                    .map(|r| ((r.prefix, r.path_id), (r.peer, r.next_hop, r.attributes)))
+                    .collect();
+                assert_eq!(advertised.len(), 11);
+                assert!(!advertised.contains_key(&(Prefix::V4(row(3)), 0)));
+                let history = rejected_identities(&manager, peer);
+                assert_eq!(history.len(), 1);
+                let counts = [
+                    export_count(&manager, peer, "deny", "prior"),
+                    export_count(&manager, peer, "deny", "revised"),
+                    export_count(&manager, peer, "permit", "chain_default_permit"),
+                ];
+                let rounds = if restore { 3.0 } else { 2.0 };
+                assert_eq!(counts, [rounds - 1.0, 1.0, 11.0 * rounds]);
+                observations.push((
+                    advertised,
+                    history,
+                    terms,
+                    hits.evals(),
+                    counts,
+                    manager.export_policy_counters[&peer].snapshot(),
+                ));
+            }
+        }
+        results.push(observations);
+    }
+    assert_eq!(results[0], results[1]);
 }
 
 /// Change routes after preparation, or not at all, then compare a prepared
@@ -471,20 +747,18 @@ fn assert_refused_before_emission(
 }
 
 #[test]
-fn stable_denial_refuses_a_different_key_label_or_target_history() {
+fn stable_denial_refuses_a_different_target_history_even_after_a_rename() {
     let old = policy(OLD, 3, "old");
-    for (name, key, label) in [("key", 4, "old"), ("label", 3, "new")] {
-        assert_refused_before_emission((&old, &policy(NEW, key, label)), name, |_, _| {});
-    }
-    let new = policy(NEW, 3, "old");
+    let new = policy(NEW, 3, "new");
     assert_refused_before_emission((&old, &new), "history", |manager, peers| {
         manager.policy_filtered_routes.remove(&peers[2]);
     });
 }
 
-/// Ordinary UPDATEs change one group's verdict after preparation.
+/// A denied row has no advertised slot to log. The live destination must
+/// supply the label even if it only changed after preparation.
 #[test]
-fn stable_denial_refuses_a_verdict_that_changes_after_preparation() {
+fn renamed_denial_uses_the_deciding_policy_after_preparation() {
     // Both chains deny row 3 in their last policy. Once the row is tagged,
     // each denies it in its own first policy, under another label.
     let chain = |tag, first: &str| {
@@ -505,18 +779,47 @@ fn stable_denial_refuses_a_verdict_that_changes_after_preparation() {
         Ok(()),
         "equal labels before the change"
     );
-    assert_refused_before_emission((&old, &new), "changed label", |manager, _| {
-        tagged_row(manager, 3, vec![TAGS[0]]);
-    });
+    let (mut manager, peers, mut writers) =
+        direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
+    complete_prestage(&mut manager, peers[0], &new);
+    tagged_row(&mut manager, 3, vec![TAGS[0]]);
+    discard(&mut writers);
+    let event = manager.next_route_event_id;
+    assert_eq!(transition(&mut manager, &peers, &new), Ok(()));
+    assert_eq!(manager.next_route_event_id, event);
+    for (&peer, writer) in peers.iter().zip(&mut writers) {
+        assert_metric(
+            export_count(&manager, peer, "deny", "after"),
+            1.0,
+            "new label",
+        );
+        let sent = envelopes(writer);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].0.len(), 1);
+        assert_eq!(sent[0].0[&(Prefix::V4(row(0)), 0)].3, [NEW]);
+        assert!(sent[0].1.is_empty());
+    }
+}
 
+#[test]
+fn new_denial_rechecks_a_verdict_that_changes_after_preparation() {
     // Only the new chain denies a row with the first tag.
     let old = policy(OLD, 3, "export");
     let mut terms = policy(NEW, 3, "export").policies;
     terms[0].policy.entries.insert(0, deny_tagged(TAGS[0]));
     let new = PolicyChain::from_named(terms);
-    assert_refused_before_emission((&old, &new), "new denial", |manager, _| {
-        tagged_row(manager, 5, vec![TAGS[0]]);
-    });
+    let (mut manager, peers, mut writers) =
+        direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
+    prepare_table(&mut manager, peers[0], &new);
+    tagged_row(&mut manager, 5, vec![TAGS[0]]);
+    discard(&mut writers);
+    assert_eq!(transition(&mut manager, &peers, &new), Ok(()));
+    for writer in &mut writers {
+        let sent = envelopes(writer);
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].0[&(Prefix::V4(row(0)), 0)].3, [NEW]);
+        assert_eq!(sent[1].1, BTreeSet::from([(Prefix::V4(row(5)), 0)]));
+    }
 }
 
 /// Crossing the former limit must not force a handoff, even on the return
@@ -749,6 +1052,8 @@ async fn stable_denial_refusal_pages_past_a_closed_writer() {
     for close_writer in [false, true] {
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
+        // Incomplete OLD history still forces an authoritative restamp.
+        manager.policy_filtered_routes.remove(&peers[1]);
         prepare_table(&mut manager, peers[0], &new);
         manager.first_group_build_min_routes = 1;
         let metrics = manager.metrics.clone();
@@ -766,7 +1071,9 @@ async fn stable_denial_refusal_pages_past_a_closed_writer() {
         .unwrap();
         assert_eq!(
             result.await.unwrap().unwrap(),
-            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None
+            }
         );
         assert_metric(
             policy_transition_outcome_total(&metrics, "fallback_handoff"),
@@ -821,11 +1128,13 @@ async fn stable_denial_refusal_pages_past_a_closed_writer() {
 
 #[test]
 fn stable_denial_full_writer_keeps_every_members_policy_history_and_counters() {
-    let old = policy(OLD, 3, "export");
-    let new = policy(NEW, 3, "export");
+    check_full_writer(&policy(OLD, 3, "export"), &policy(NEW, 3, "renamed"));
+}
+
+fn check_full_writer(old: &PolicyChain, new: &PolicyChain) {
     let (mut manager, peers, mut writers) =
-        direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
-    let (source, _) = complete_prestage(&mut manager, peers[0], &new);
+        direct_clean_transition_fixture(old, 4, 12, None, Some(RS_ASN));
+    let (source, _) = complete_prestage(&mut manager, peers[0], new);
     let full = &manager.outbound_peers[peers.last().unwrap()];
     let held = (0..full.capacity())
         .map(|_| full.clone().try_reserve_owned().unwrap())
@@ -844,7 +1153,7 @@ fn stable_denial_full_writer_keeps_every_members_policy_history_and_counters() {
     let before = records(&manager);
     let event = manager.next_route_event_id;
     assert_eq!(
-        transition(&mut manager, &peers, &new),
+        transition(&mut manager, &peers, new),
         Err(PacedFallbackCause::WriterUnavailable)
     );
     assert!(

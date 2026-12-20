@@ -751,9 +751,9 @@ pub(crate) struct PeerSession {
     /// Peer-repeatable inbound warnings on this TCP connection; each class
     /// logs independently at its powers of two.
     inbound_warning_updates: [u64; inbound::InboundWarningClass::COUNT],
-    /// Accepted BGP-LS routes from this peer (RFC 9552 opaque keys). Counted
-    /// toward max-prefix enforcement for the same reason.
-    known_bgpls: HashSet<BgpLsRouteKey>,
+    /// Accepted RFC 9552 keys split by `BgpLsFamily` so each SAFI's
+    /// max-prefix usage is the size of its own set.
+    known_bgpls: [HashSet<BgpLsRouteKey>; 2],
     /// Accepted VPNv4/VPNv6 routes from this peer (RFC 4364 / RFC 4659 keys).
     /// Counted toward max-prefix enforcement for the same reason.
     known_vpn: HashSet<VpnRibRouteKey>,
@@ -1031,7 +1031,7 @@ pub(super) enum MaxPrefixScope {
 }
 
 impl MaxPrefixScope {
-    pub(super) const ALL: [Self; 13] = [
+    pub(super) const ALL: [Self; 5 + PrefixLimitFamily::ALL.len()] = [
         Self::Aggregate,
         Self::Ipv4,
         Self::Ipv6,
@@ -1045,6 +1045,8 @@ impl MaxPrefixScope {
         Self::Family(PrefixLimitFamily::Ipv4Flowspec),
         Self::Family(PrefixLimitFamily::Ipv6Flowspec),
         Self::Family(PrefixLimitFamily::Rtc),
+        Self::Family(PrefixLimitFamily::LinkState),
+        Self::Family(PrefixLimitFamily::LinkStateVpn),
     ];
 
     /// `aggregate` or the canonical family label of the bound.
@@ -1540,22 +1542,13 @@ impl PeerSession {
     /// Read at the disconnect decision only, from accounting that already
     /// exists: the unicast unique-prefix counters, the per-family accepted
     /// sets, their Add-Path-collapsed counts, and [`Self::rib_may_retain`].
-    /// It adds no mirrored count and never runs on the UPDATE path; the one
-    /// scan is BGP-LS, whose keys carry their family and have no separate
-    /// counter. A family neither side stores reports false; rejected-only
+    /// It adds no mirrored count and never runs on the UPDATE path.
+    /// A family neither side stores reports false; rejected-only
     /// identities are not accepted rows, so they do not count here.
     pub(super) fn has_routes_in_family(&self, afi: Afi, safi: Safi) -> bool {
         let accepted = match (afi, safi) {
             (Afi::Ipv4, Safi::Unicast) => self.known_unicast_v4 != 0,
             (Afi::Ipv6, Safi::Unicast) => self.known_unicast_v6 != 0,
-            (Afi::BgpLs, Safi::BgpLs) => self
-                .known_bgpls
-                .iter()
-                .any(|key| key.family == BgpLsFamily::LinkState),
-            (Afi::BgpLs, Safi::BgpLsVpn) => self
-                .known_bgpls
-                .iter()
-                .any(|key| key.family == BgpLsFamily::LinkStateVpn),
             _ => PrefixLimitFamily::ALL
                 .iter()
                 .copied()
@@ -1575,7 +1568,7 @@ impl PeerSession {
             + self.known_prefix_refcounts.len()
             + self.known_flowspec.len()
             + self.known_evpn.len()
-            + self.known_bgpls.len()
+            + self.known_bgpls.iter().map(HashSet::len).sum::<usize>()
             + self.known_vpn.len()
             + self.known_labeled.len()
             + self.known_rtc.len()
@@ -2460,7 +2453,9 @@ impl PeerSession {
         self.unicast_announcement_withheld = false;
         self.known_flowspec.clear();
         self.known_evpn.clear();
-        self.known_bgpls.clear();
+        for keys in &mut self.known_bgpls {
+            keys.clear();
+        }
         self.known_vpn.clear();
         self.known_labeled.clear();
         self.known_rtc.clear();
@@ -2901,7 +2896,7 @@ impl PeerSession {
             known_evpn: HashSet::new(),
             evpn_discard_warned: [false; 256],
             inbound_warning_updates: [0; inbound::InboundWarningClass::COUNT],
-            known_bgpls: HashSet::new(),
+            known_bgpls: Default::default(),
             known_vpn: HashSet::new(),
             known_labeled: HashSet::new(),
             known_rtc: HashSet::new(),

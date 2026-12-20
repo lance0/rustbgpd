@@ -1695,9 +1695,15 @@ separate from control-plane-only families advertising F=1.
 - ORF filters use prefix-list semantics: sequence order, first match wins,
   implicit deny on a non-empty list, permit-all when empty.
 - The initial advertisement for an ORF-negotiated family is gated until the
-  peer's first plain ROUTE-REFRESH or `IMMEDIATE` ORF for that family. `DEFER`
-  installs state without lifting the gate and waits for a later immediate or
-  plain refresh to sweep advertisements and withdrawals. Once the family's
+  peer's first plain ROUTE-REFRESH or `IMMEDIATE` ORF for that family. Valid
+  `DEFER` updates install the filter at once without lifting the gate and hold
+  back only the full resend (a malformed group still resets the installed list
+  and forces a resync even with `DEFER`): route changes in the meantime use the
+  new filter (for single-best receivers when the best path changes; for
+  Add-Path, per-client-best, and resolved-ORR receivers on any candidate update
+  of the prefix), and rustbgpd re-evaluates the remaining prefixes when an
+  `IMMEDIATE` ORF message or a plain `ROUTE-REFRESH` arrives (RFC 5291 section
+  6). Once the family's
   initial End-of-RIB has been sent and no selection hold applies, a registered
   peer's `IMMEDIATE` ORF update answers only the requested family through the
   shared refresh path (without re-sending other families), emitting `BoRR` and
@@ -1901,13 +1907,12 @@ or finite.
 - Capability code 69. Per-family Send/Receive/Both modes.
 - Adj-RIB-In/Out keyed by `(Prefix, u32)` for multi-path storage.
 - Multi-path send: rank picks the `send_max` paths. A unicast path keeps its
-  path ID while it is sent and a new path takes the lowest free ID, so a
-  local path is never renumbered when ranks shift. Received paths are
-  matched to their IDs by source peer, lowest ID first in rank order: when
-  one peer contributes several paths, one leaving can move a survivor to
-  that peer's lowest ID, and two of its paths swapping rank swap their IDs. Each Add-Path update sends its blackholing rows
-  (deferral-exempt or carrying BLACKHOLE) before any ordinary row. VPN and
-  labeled-unicast send still number paths by rank (best=1, ...).
+  path ID while it is sent and a new path takes the lowest free ID, so neither
+  a local path nor a received path (matched by source peer and inbound path ID)
+  is renumbered when ranks shift or a same-peer sibling leaves. Each Add-Path
+  update sends its blackholing rows (deferral-exempt or carrying BLACKHOLE)
+  before any ordinary row. VPN and labeled-unicast send still number paths by
+  rank (best=1, ...).
 - `send_max` caps paths per prefix per peer.
 - Both IPv4 body NLRI and IPv6 MP_REACH/MP_UNREACH supported.
 - A received path identifier carries no preference (§2). Unicast, VPN, and
@@ -1939,6 +1944,10 @@ or finite.
   OpenBGPD check rejects. A scoped link-local (unnumbered) session keeps the MP
   form for all IPv4 routes and withdrawals, because receivers there ignore
   IPv4 body NLRI.
+- When rustbgpd advertises its own address for IPv4 unicast (§5), it uses
+  the local IPv4 socket address on IPv4 transport. `local_ipv6_nexthop`
+  supplies that next hop only on IPv6 transport. An explicit export-policy
+  address still takes precedence.
 - IPv4-unicast reflection with an unchanged IPv6 next hop requires the
   recipient's Extended Next Hop receive capability (§5). Without it, export
   is suppressed rather than sending classic IPv4 NLRI without NEXT_HOP.

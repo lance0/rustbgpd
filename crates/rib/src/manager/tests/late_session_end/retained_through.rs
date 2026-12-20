@@ -15,10 +15,19 @@ const C: u8 = 3;
 const D: u8 = 4;
 
 fn end(manager: &mut RibManager, through: u64) -> RetainedEnd {
+    end_at(manager, through, None)
+}
+
+fn end_at(
+    manager: &mut RibManager,
+    through: u64,
+    before_redial: Option<Arc<crate::update::RetainedRedial>>,
+) -> RetainedEnd {
     let (reply, mut answer) = oneshot::channel();
     manager.handle_update(RibUpdate::EndRetainedThrough {
         peer: peer(),
         through,
+        before_redial,
         reply,
     });
     answer.try_recv().expect("answered in the same turn")
@@ -294,6 +303,73 @@ async fn a_reused_session_id_keeps_what_it_refreshed() {
         assert!(gone(&manager, B), "llgr={llgr}");
         assert!(retained(&manager, A), "llgr={llgr}");
     }
+}
+
+/// A and B start in the same generation. Relearning A removes it from
+/// the old supplier even if it is stale again when commit arrives.
+#[tokio::test(start_paused = true)]
+async fn redial_boundary_survives_repeated_drops_and_an_end_retry() {
+    for llgr in [false, true] {
+        let mut manager = test_manager();
+        peer_up(&mut manager, 1);
+        announce(&mut manager, 1, A);
+        announce(&mut manager, 1, B);
+        retire(&mut manager, 1, llgr);
+        let boundary = Arc::new(crate::update::RetainedRedial::default());
+        assert_eq!(
+            end_at(&mut manager, 1, Some(boundary.clone())),
+            RetainedEnd::Unproven
+        );
+        manager.handle_update(RibUpdate::CaptureRetainedRedial {
+            peer: peer(),
+            session_id: 1,
+            boundary: boundary.clone(),
+        });
+        for prefix in [A, C] {
+            let (gr, families) = if llgr {
+                (vec![], llgr_both())
+            } else {
+                (vec![DUAL_STACK[0]], vec![])
+            };
+            manager.handle_update(reconnect_context(1, gr, families));
+            peer_up(&mut manager, 1);
+            announce(&mut manager, 1, prefix);
+            retire(&mut manager, 1, llgr);
+        }
+        assert_eq!(
+            end_at(&mut manager, 1, Some(boundary.clone())),
+            RetainedEnd::Ended { routes: 1 }
+        );
+        assert_eq!(
+            end_at(&mut manager, 1, Some(boundary)),
+            RetainedEnd::Nothing
+        );
+        assert!(gone(&manager, B));
+        assert!(retained(&manager, A) && retained(&manager, C));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_expired_redial_boundary_cannot_claim_a_later_retention() {
+    let mut manager = test_manager();
+    peer_up(&mut manager, 1);
+    announce(&mut manager, 1, A);
+    retire(&mut manager, 1, false);
+    let boundary = Arc::new(crate::update::RetainedRedial::default());
+    manager.handle_update(RibUpdate::CaptureRetainedRedial {
+        peer: peer(),
+        session_id: 1,
+        boundary: boundary.clone(),
+    });
+    manager.handle_update(reconnect_context(1, vec![DUAL_STACK[0]], vec![]));
+    peer_up(&mut manager, 1);
+    announce(&mut manager, 1, A);
+    retire(&mut manager, 1, false);
+    assert_eq!(
+        end_at(&mut manager, 1, Some(boundary)),
+        RetainedEnd::Nothing
+    );
+    assert!(retained(&manager, A));
 }
 
 /// A VPN route inherited beside unicast ones has no filed supplier, so

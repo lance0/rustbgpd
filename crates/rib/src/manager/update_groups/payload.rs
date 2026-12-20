@@ -9,7 +9,7 @@ use rustbgpd_wire::{ExtendedCommunity, LargeCommunity, PathAttribute, Prefix, Vp
 
 use super::{GroupRibOut, PolicyLabel, RtcMembership};
 use crate::attr_set::AttrSet;
-use crate::fast_hash::{AddrMap, FastMap};
+use crate::fast_hash::{AddrMap, FastMap, FastSet};
 use crate::route::{Route, VpnRibRoute, VpnRibRouteKey};
 
 /// One entry of a shared group staging pass: the new staged route (or a
@@ -500,10 +500,18 @@ pub(in crate::manager) type SharedUnicastPayload = (
     std::sync::Arc<Vec<Option<NextHopAction>>>,
 );
 
+/// Old advertised slab slot (wire order) and the newly denied input identity.
+pub(in crate::manager) type NewDenials = Vec<(u32, crate::manager::PolicyFilteredRouteKey)>;
+
 /// Immutable old-to-new inventory for the strict clean policy-transition
 /// path. The route shells and aligned next-hop decisions are materialized once
 /// for the whole cohort; transport excludes each target's own source.
 pub(in crate::manager) struct CleanPolicyTransitionInventory {
+    /// Old denials now advertised. Only these prefixes leave member history.
+    pub(in crate::manager) newly_permitted: HashSet<Prefix>,
+    pub(super) newly_denied: NewDenials,
+    /// Old advertised keys in slab order, before member exclusions.
+    pub(in crate::manager) withdraw: crate::update::SharedWithdrawals,
     pub(in crate::manager) announce: std::sync::Arc<Vec<Route>>,
     pub(in crate::manager) next_hop_override: std::sync::Arc<Vec<Option<NextHopAction>>>,
     /// The RFC 7947 control rule of each `announce` row (empty: all `0`).
@@ -579,6 +587,8 @@ fn retire_clean_policy_counts(
 /// peer-visible state.
 #[derive(Default)]
 pub(in crate::manager) struct CleanPolicyTransitionInventoryBuilder {
+    pub(super) newly_permitted: HashSet<Prefix>,
+    pub(in crate::manager) newly_denied: NewDenials,
     pub(super) announce: Vec<Route>,
     pub(super) next_hop_override: Vec<Option<NextHopAction>>,
     pub(super) rules: Vec<u32>,
@@ -588,6 +598,16 @@ pub(in crate::manager) struct CleanPolicyTransitionInventoryBuilder {
 }
 
 impl CleanPolicyTransitionInventoryBuilder {
+    pub(super) fn reserve_rows(&mut self, rows: usize, mut checkpoint: impl FnMut()) {
+        checkpoint();
+        self.announce.reserve_exact(rows);
+        checkpoint();
+        self.next_hop_override.reserve_exact(rows);
+        checkpoint();
+        self.rules.reserve_exact(rows);
+        checkpoint();
+    }
+
     pub(in crate::manager) fn retire_with(&mut self, checkpoint: &mut impl FnMut(bool)) {
         checkpoint(true);
         crate::manager::retire_vec(&mut self.announce, &mut || checkpoint(false));
@@ -624,7 +644,22 @@ impl CleanPolicyTransitionInventoryBuilder {
             elapsed_us = started.elapsed().as_micros(),
             "clean policy transition prestaged payload sealed"
         );
+        let mut newly_denied = self.newly_denied;
+        let withdraw = if newly_denied.is_empty() {
+            crate::update::SharedWithdrawals::default()
+        } else {
+            newly_denied.sort_unstable_by_key(|&(slot, _)| slot);
+            // The denial carries the input path ID; single-best exports use zero.
+            let keys: Vec<_> = newly_denied
+                .iter()
+                .map(|(_, key)| (key.prefix, 0))
+                .collect();
+            Arc::new(keys).into()
+        };
         CleanPolicyTransitionInventory {
+            newly_permitted: self.newly_permitted,
+            newly_denied,
+            withdraw,
             announce,
             next_hop_override,
             rules,
@@ -701,15 +736,15 @@ pub(in crate::manager) struct GroupStageOutput {
     /// the old source of a withdraw delta (withdraw → skip/lane
     /// withdraw), or a consumed lane transition's `emit_target`
     /// (member-scoped emission the shared payload does not carry).
-    pub(super) exceptions: HashSet<PeerId>,
+    pub(super) exceptions: FastSet<PeerId>,
     /// Exception members that cannot be expressed as the shared payload minus
     /// their own-sourced announcements and withdrawals, and therefore still
     /// need the full per-member matrix walk.
-    source_exclusion_unsafe: HashSet<PeerId>,
+    source_exclusion_unsafe: FastSet<PeerId>,
     /// Number of shared announcements sourced by each member. This makes the
     /// all-own-source no-op test O(1): emitting an otherwise empty envelope
     /// changes marker ordering even though transport would encode no UPDATE.
-    shared_source_counts: HashMap<PeerId, usize>,
+    shared_source_counts: FastMap<PeerId, usize>,
     /// RS ASNs for which some delta's prior source carried a control-form
     /// community. Recorded by [`Self::build_shared_emit`]; `None` before
     /// that, or when a delta keeps a per-member prior snapshot.

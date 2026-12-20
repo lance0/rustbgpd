@@ -725,14 +725,14 @@ impl RibManager {
                         let mut rib = self
                             .adj_ribs_out
                             .remove(&peer)
-                            .unwrap_or_else(|| AdjRibOut::with_capacity(peer, loc_rib_len));
+                            .unwrap_or_else(|| AdjRibOut::with_hint(peer, loc_rib_len));
                         seed(&mut rib, Some(self));
                         self.adj_ribs_out.insert(peer, rib);
                     } else {
                         seed(
                             self.adj_ribs_out
                                 .entry(peer)
-                                .or_insert_with(|| AdjRibOut::with_capacity(peer, loc_rib_len)),
+                                .or_insert_with(|| AdjRibOut::with_hint(peer, loc_rib_len)),
                             None,
                         );
                     }
@@ -872,6 +872,26 @@ impl RibManager {
                 key.chain = expected.chain;
                 &key == expected
             })
+    }
+
+    pub(in crate::manager) fn deferred_mover_matches_prepared(
+        &self,
+        peer: PeerId,
+        policy: Option<&PolicyChain>,
+    ) -> bool {
+        self.completed_memberless_optional().is_some_and(|gid| {
+            self.group_ribs
+                .get(&gid)
+                .is_some_and(|group| group.export_chain.as_ref() == policy)
+                && self.update_groups.group_key(gid).is_some_and(|expected| {
+                    let input = self.installed_group_classifier_input(peer, policy);
+                    self.group_key_without_chain_id(peer, input, false)
+                        .is_some_and(|mut key| {
+                            key.chain = expected.chain;
+                            &key == expected
+                        })
+                })
+        })
     }
 
     /// The group of a registration whose initial table can be paged. An
@@ -1264,7 +1284,7 @@ impl RibManager {
                 self.update_groups
                     .group_key(gid)
                     .is_some_and(|key| key.per_client_best),
-                self.loc_rib.len(),
+                self.loc_rib.len().min(crate::slab::SEGMENT),
             );
             self.replacement_checkpoint(true);
             group.owns_evpn = self.planned_group_owns_evpn(gid);

@@ -412,6 +412,10 @@ pub(crate) struct CandidateSourceLimits {
     /// by then ([`Self::for_load`]). Nothing removes an entry before the next
     /// accepted reload.
     protected_files: Vec<PathBuf>,
+    /// File identities captured for those protected paths when the config was
+    /// accepted and as credential paths are resolved again for a load. They
+    /// keep a protected file refused under a new name after a rename.
+    protected_identities: Vec<(PathBuf, rustbgpd_policy::datasets::SourceFileIdentity)>,
     /// Running config path, used to refuse adjacent unconfirmed backups.
     config_file: Option<PathBuf>,
     source_file_target: Option<rustbgpd_policy::datasets::SourceFileTarget>,
@@ -436,10 +440,19 @@ impl CandidateSourceLimits {
             ..self.clone()
         };
         for path in &self.credential_files {
-            if let Ok(canonical) = std::path::Path::new(path).canonicalize()
-                && !limits.protected_files.contains(&canonical)
-            {
-                limits.protected_files.push(canonical);
+            if let Ok(canonical) = std::path::Path::new(path).canonicalize() {
+                if !limits.protected_files.contains(&canonical) {
+                    limits.protected_files.push(canonical.clone());
+                }
+                if let Some(identity) =
+                    rustbgpd_policy::datasets::SourceFileIdentity::capture(&canonical)
+                    && !limits
+                        .protected_identities
+                        .iter()
+                        .any(|(path, recorded)| *path == canonical && *recorded == identity)
+                {
+                    limits.protected_identities.push((canonical, identity));
+                }
             }
         }
         limits
@@ -459,6 +472,8 @@ impl CandidateSourceLimits {
                 self.protected_files.push(file.clone());
             }
         }
+        self.protected_identities
+            .clone_from(&accepted.protected_identities);
     }
 
     /// Whether `dir` is, or lies under, a root accepted as a directory.
@@ -493,6 +508,7 @@ impl CandidateSourceLimits {
                     protected_files,
                     config_file,
                 )
+                .with_protected_identities(self.protected_identities.clone())
                 .confined()
                 .snapshot(target.as_ref())
                 .map_err(|error| {
@@ -1316,6 +1332,77 @@ impl Config {
         self.candidate_source_limits_with_prior(None)
     }
 
+    fn candidate_configured_roots(
+        &self,
+        prior: Option<&CandidateSourceLimits>,
+    ) -> BTreeMap<PathBuf, Option<AcceptedSourceRoot>> {
+        let parent = |path: &str| std::path::Path::new(path).parent().map(PathBuf::from);
+        let resolve_root = |path: &std::path::Path| {
+            path.canonicalize()
+                .ok()
+                .map(|canonical| AcceptedSourceRoot {
+                    is_dir: canonical.is_dir(),
+                    canonical,
+                })
+        };
+        let mut configured_roots: BTreeMap<PathBuf, Option<AcceptedSourceRoot>> = BTreeMap::new();
+        for (raw, directory_only) in self
+            .policy
+            .rpol_roots
+            .iter()
+            .map(|root| (PathBuf::from(root), false))
+            .chain(
+                self.policy
+                    .rpol_files
+                    .iter()
+                    .filter_map(|path| parent(path))
+                    .map(|parent| (parent, true)),
+            )
+            .chain(
+                self.policy
+                    .datasets
+                    .values()
+                    .filter_map(|dataset| parent(&dataset.path))
+                    .map(|parent| (parent, true)),
+            )
+        {
+            if configured_roots.contains_key(&raw) {
+                continue;
+            }
+            let current = resolve_root(&raw).filter(|root| !directory_only || root.is_dir);
+            let accepted = if let Some(prior_entry) =
+                prior.and_then(|limits| limits.configured_roots.get(&raw))
+            {
+                match prior_entry {
+                    None => {
+                        if current.is_some() {
+                            tracing::warn!(
+                                configured_root = %raw.display(),
+                                "reload: configured policy root changed on disk without a config change; keeping the previously accepted confinement root"
+                            );
+                        }
+                        None
+                    }
+                    Some(root) if directory_only && !root.is_dir => None,
+                    Some(root) => {
+                        let prior_root = Some(root.clone());
+                        if current != prior_root {
+                            tracing::warn!(
+                                configured_root = %raw.display(),
+                                "reload: configured policy root changed on disk without a config change; keeping the previously accepted confinement root"
+                            );
+                        }
+                        prior_root
+                    }
+                }
+            } else {
+                current
+            };
+            configured_roots.insert(raw, accepted);
+        }
+        configured_roots
+    }
+
     /// Build candidate-source confinement limits for this config. When `prior`
     /// is supplied (a SIGHUP reload over an accepted snapshot), any configured
     /// root path that also appeared in `prior` keeps its previously resolved
@@ -1326,54 +1413,8 @@ impl Config {
         &self,
         prior: Option<&CandidateSourceLimits>,
     ) -> CandidateSourceLimits {
-        let parent = |path: &str| std::path::Path::new(path).parent().map(PathBuf::from);
         let canonical = |path: PathBuf| path.canonicalize().ok();
-        let resolve_root = |path: &std::path::Path| {
-            path.canonicalize()
-                .ok()
-                .map(|canonical| AcceptedSourceRoot {
-                    is_dir: canonical.is_dir(),
-                    canonical,
-                })
-        };
-        let mut configured_roots: BTreeMap<PathBuf, Option<AcceptedSourceRoot>> = BTreeMap::new();
-        for raw in self
-            .policy
-            .rpol_roots
-            .iter()
-            .map(PathBuf::from)
-            .chain(
-                self.policy
-                    .rpol_files
-                    .iter()
-                    .filter_map(|path| parent(path)),
-            )
-            .chain(
-                self.policy
-                    .datasets
-                    .values()
-                    .filter_map(|dataset| parent(&dataset.path)),
-            )
-        {
-            if configured_roots.contains_key(&raw) {
-                continue;
-            }
-            let current = resolve_root(&raw);
-            let accepted = if let Some(prior_entry) =
-                prior.and_then(|limits| limits.configured_roots.get(&raw))
-            {
-                if current.as_ref() != prior_entry.as_ref() {
-                    tracing::warn!(
-                        configured_root = %raw.display(),
-                        "reload: configured policy root changed on disk without a config change; keeping the previously accepted confinement root"
-                    );
-                }
-                prior_entry.clone()
-            } else {
-                current
-            };
-            configured_roots.insert(raw, accepted);
-        }
+        let configured_roots = self.candidate_configured_roots(prior);
         let mut roots = Vec::new();
         let mut root_files = Vec::new();
         for entry in configured_roots.values().flatten() {
@@ -1386,6 +1427,37 @@ impl Config {
                 bucket.push(entry.canonical.clone());
             }
         }
+        let protected_files: Vec<PathBuf> = self
+            .file_path
+            .iter()
+            .cloned()
+            .chain(self.grpc_credential_files().map(PathBuf::from))
+            .filter_map(canonical)
+            .chain(
+                self.source_file_target
+                    .as_ref()
+                    .map(|target| target.path().to_path_buf()),
+            )
+            .collect();
+        let config_files: Vec<PathBuf> = self
+            .file_path
+            .iter()
+            .cloned()
+            .filter_map(canonical)
+            .chain(
+                self.source_file_target
+                    .as_ref()
+                    .map(|target| target.path().to_path_buf()),
+            )
+            .collect();
+        let protected_identities = protected_files
+            .iter()
+            .filter(|path| !config_files.contains(path))
+            .filter_map(|path| {
+                rustbgpd_policy::datasets::SourceFileIdentity::capture(path)
+                    .map(|identity| (path.clone(), identity))
+            })
+            .collect();
         CandidateSourceLimits {
             configured_roots,
             roots,
@@ -1394,18 +1466,8 @@ impl Config {
             source_file_target: self.source_file_target.clone(),
             inventory: std::sync::OnceLock::new(),
             credential_files: self.grpc_credential_files().map(str::to_string).collect(),
-            protected_files: self
-                .file_path
-                .iter()
-                .cloned()
-                .chain(self.grpc_credential_files().map(PathBuf::from))
-                .filter_map(canonical)
-                .chain(
-                    self.source_file_target
-                        .as_ref()
-                        .map(|target| target.path().to_path_buf()),
-                )
-                .collect(),
+            protected_files,
+            protected_identities,
             max_graph_bytes: self.policy.rpol_max_graph_bytes,
         }
     }
@@ -2705,6 +2767,8 @@ fn config_field_impact(field: &str) -> Option<(ConfigFieldImpact, &'static str)>
         | "max_prefixes_ipv4_flowspec"
         | "max_prefixes_ipv6_flowspec"
         | "max_prefixes_rtc"
+        | "max_prefixes_linkstate"
+        | "max_prefixes_linkstate_vpn"
         | "max_prefix_action"
         | "max_prefix_warning_percent"
         | "max_prefixes_out_ipv4_unicast"
@@ -2951,6 +3015,8 @@ pub fn describe_neighbor_changes(old: &Neighbor, new: &Neighbor) -> Vec<FieldCha
     cmp_field!(max_prefixes_ipv4_flowspec);
     cmp_field!(max_prefixes_ipv6_flowspec);
     cmp_field!(max_prefixes_rtc);
+    cmp_field!(max_prefixes_linkstate);
+    cmp_field!(max_prefixes_linkstate_vpn);
     cmp_field!(max_prefix_action);
     cmp_field!(max_prefix_warning_percent);
     cmp_field!(max_prefixes_out_ipv4_unicast);
@@ -3104,6 +3170,8 @@ fn neighbor_runtime_equal(old: &Neighbor, new: &Neighbor) -> bool {
         && old.max_prefixes_ipv4_flowspec == new.max_prefixes_ipv4_flowspec
         && old.max_prefixes_ipv6_flowspec == new.max_prefixes_ipv6_flowspec
         && old.max_prefixes_rtc == new.max_prefixes_rtc
+        && old.max_prefixes_linkstate == new.max_prefixes_linkstate
+        && old.max_prefixes_linkstate_vpn == new.max_prefixes_linkstate_vpn
         && old.max_prefix_action == new.max_prefix_action
         && old.max_prefix_warning_percent == new.max_prefix_warning_percent
         && old.max_prefixes_out_ipv4_unicast == new.max_prefixes_out_ipv4_unicast
@@ -4221,6 +4289,12 @@ impl Config {
             neighbor.max_prefixes_rtc = neighbor
                 .max_prefixes_rtc
                 .or_else(|| group.and_then(|g| g.max_prefixes_rtc));
+            neighbor.max_prefixes_linkstate = neighbor
+                .max_prefixes_linkstate
+                .or_else(|| group.and_then(|g| g.max_prefixes_linkstate));
+            neighbor.max_prefixes_linkstate_vpn = neighbor
+                .max_prefixes_linkstate_vpn
+                .or_else(|| group.and_then(|g| g.max_prefixes_linkstate_vpn));
             neighbor.max_prefix_action = neighbor
                 .max_prefix_action
                 .clone()
@@ -7891,6 +7965,8 @@ pub fn describe_peer_group_changes(
     cmp_field!(max_prefixes_ipv4_flowspec);
     cmp_field!(max_prefixes_ipv6_flowspec);
     cmp_field!(max_prefixes_rtc);
+    cmp_field!(max_prefixes_linkstate);
+    cmp_field!(max_prefixes_linkstate_vpn);
     cmp_field!(max_prefix_action);
     cmp_field!(max_prefix_warning_percent);
     cmp_field!(max_prefixes_out_ipv4_unicast);
@@ -7977,6 +8053,8 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
         max_prefixes_ipv4_flowspec,
         max_prefixes_ipv6_flowspec,
         max_prefixes_rtc,
+        max_prefixes_linkstate,
+        max_prefixes_linkstate_vpn,
         max_prefix_action,
         max_prefix_warning_percent,
         max_prefixes_out_ipv4_unicast,
@@ -8045,6 +8123,8 @@ pub fn copy_peer_group_file_only_fields(target: &mut PeerGroupConfig, source: &P
     target.max_prefixes_ipv4_flowspec = max_prefixes_ipv4_flowspec;
     target.max_prefixes_ipv6_flowspec = max_prefixes_ipv6_flowspec;
     target.max_prefixes_rtc = max_prefixes_rtc;
+    target.max_prefixes_linkstate = max_prefixes_linkstate;
+    target.max_prefixes_linkstate_vpn = max_prefixes_linkstate_vpn;
     target.max_prefix_action = max_prefix_action;
     target.max_prefix_warning_percent = max_prefix_warning_percent;
     target.max_prefixes_out_ipv4_unicast = max_prefixes_out_ipv4_unicast;

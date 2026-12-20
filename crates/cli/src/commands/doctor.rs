@@ -840,13 +840,71 @@ fn collection_check(
     }
 }
 
+/// Administrative state reported by the daemon in the neighbor JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportedAdminState {
+    Enabled,
+    OperatorDisabled,
+    ConfigAdminDown,
+    MaxPrefixLatched,
+    SessionCrashLatched,
+}
+
+fn reported_admin_state(admin_state: Option<&str>) -> Option<ReportedAdminState> {
+    match admin_state? {
+        "enabled" => Some(ReportedAdminState::Enabled),
+        "operator_disabled" => Some(ReportedAdminState::OperatorDisabled),
+        "config_admin_down" => Some(ReportedAdminState::ConfigAdminDown),
+        "max_prefix_latched" => Some(ReportedAdminState::MaxPrefixLatched),
+        "session_crash_latched" => Some(ReportedAdminState::SessionCrashLatched),
+        _ => None,
+    }
+}
+
 /// The latch holding a neighbor down until `rbgp neighbor <id> enable`, if
 /// any, from its JSON admin state.
 fn held_latch(admin_state: Option<&str>) -> Option<&'static str> {
-    match admin_state {
-        Some("session_crash_latched") => Some("latched down after repeated session task crashes"),
-        Some("max_prefix_latched") => Some("latched down after max-prefix shutdown"),
+    match reported_admin_state(admin_state) {
+        Some(ReportedAdminState::SessionCrashLatched) => {
+            Some("latched down after repeated session task crashes")
+        }
+        Some(ReportedAdminState::MaxPrefixLatched) => {
+            Some("latched down after max-prefix shutdown")
+        }
         _ => None,
+    }
+}
+
+fn session_evidence_age(
+    session_evidence: SessionHistoryEvidence,
+    now: u64,
+) -> (CheckStatus, String) {
+    match session_evidence {
+        SessionHistoryEvidence::Retained {
+            last_transition_unix: Some(ts),
+            ..
+        } => {
+            let elapsed = now.saturating_sub(ts);
+            let status = if elapsed >= STUCK_PEER_SECS {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Warn
+            };
+            (status, format!("for {}", output::format_duration(elapsed)))
+        }
+        SessionHistoryEvidence::Retained {
+            last_transition_unix: None,
+            ..
+        } => (
+            CheckStatus::Warn,
+            format!(
+                "for an unknown duration (no transition retained in the bounded {EVENT_HISTORY_LIMIT}-event fleet history)"
+            ),
+        ),
+        SessionHistoryEvidence::Unavailable => (
+            CheckStatus::Warn,
+            "for an unknown duration (session-event history unavailable)".to_string(),
+        ),
     }
 }
 
@@ -870,18 +928,70 @@ fn peer_checks(
     admin_state: Option<&str>,
 ) -> Vec<Check> {
     let mut checks = Vec::new();
-    // A latch holds the neighbor down until an explicit enable, so it is a
-    // stuck peer even when the retained history ends in a disable.
+    // The daemon's reported admin state owns every hold. Its manager-owned
+    // holds and countdowns are filled in even when the session query is stale,
+    // so they lead; a stale row's placeholder state is not printed as fact.
+    // With no reported state, keep the old order: stale first, then history.
+    let reported = reported_admin_state(admin_state);
     let latch = held_latch(admin_state);
-    if stale {
+    let state_suffix = if stale {
+        String::new()
+    } else {
+        format!(" (state {state})")
+    };
+    let state_prefix = if stale {
+        format!("peer {address}")
+    } else {
+        format!("peer {address} in {state}")
+    };
+    let hold = if let Some(remaining) = max_prefix_restart_remaining_millis
+        .filter(|_| matches!(reported, Some(ReportedAdminState::MaxPrefixLatched)))
+    {
+        Some(Check {
+            name: format!("peer.{address}.session"),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "peer {address} is intentionally held down after max-prefix shutdown; automatic restart countdown has {remaining}ms remaining{state_suffix}"
+            ),
+        })
+    } else if let Some(latch) = latch {
+        let (status, since) = session_evidence_age(session_evidence, now);
+        let cause = if last_error.is_empty() {
+            String::new()
+        } else {
+            format!("; last error: {last_error}")
+        };
+        Some(Check {
+            name: format!("peer.{address}.session"),
+            status,
+            detail: format!("{state_prefix} ({latch}) {since}{cause}"),
+        })
+    } else {
+        match reported {
+            Some(ReportedAdminState::OperatorDisabled) => Some(format!(
+                "peer {address} is administratively disabled by operator{state_suffix}"
+            )),
+            Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
+                "peer {address} is administratively disabled by config admin_down{state_suffix}"
+            )),
+            _ => None,
+        }
+        .map(|detail| Check {
+            name: format!("peer.{address}.session"),
+            status: CheckStatus::Ok,
+            detail,
+        })
+    };
+    if let Some(hold) = hold {
+        checks.push(hold);
+    } else if stale {
         checks.push(Check {
             name: format!("peer.{address}.session"),
             status: CheckStatus::Warn,
             detail: format!("peer {address} state read timed out (stale) — session task busy"),
         });
-    } else if let Some(remaining) = max_prefix_restart_remaining_millis
-        // A max-prefix restart cannot lift a crash latch.
-        .filter(|_| admin_state != Some("session_crash_latched"))
+    } else if let Some(remaining) =
+        max_prefix_restart_remaining_millis.filter(|_| reported.is_none())
     {
         checks.push(Check {
             name: format!("peer.{address}.session"),
@@ -899,7 +1009,7 @@ fn peer_checks(
                 output::format_duration(uptime_seconds)
             ),
         });
-    } else if latch.is_none()
+    } else if reported.is_none()
         && matches!(
             session_evidence,
             SessionHistoryEvidence::Retained {
@@ -914,43 +1024,16 @@ fn peer_checks(
             detail: format!("peer {address} administratively disabled (state {state})"),
         });
     } else {
-        let (status, since) = match session_evidence {
-            SessionHistoryEvidence::Retained {
-                last_transition_unix: Some(ts),
-                ..
-            } => {
-                let elapsed = now.saturating_sub(ts);
-                let status = if elapsed >= STUCK_PEER_SECS {
-                    CheckStatus::Fail
-                } else {
-                    CheckStatus::Warn
-                };
-                (status, format!("for {}", output::format_duration(elapsed)))
-            }
-            SessionHistoryEvidence::Retained {
-                last_transition_unix: None,
-                ..
-            } => (
-                CheckStatus::Warn,
-                format!(
-                    "for an unknown duration (no transition retained in the bounded {EVENT_HISTORY_LIMIT}-event fleet history)"
-                ),
-            ),
-            SessionHistoryEvidence::Unavailable => (
-                CheckStatus::Warn,
-                "for an unknown duration (session-event history unavailable)".to_string(),
-            ),
-        };
+        let (status, since) = session_evidence_age(session_evidence, now);
         let cause = if last_error.is_empty() {
             String::new()
         } else {
             format!("; last error: {last_error}")
         };
-        let latch = latch.map_or_else(String::new, |latch| format!(" ({latch})"));
         checks.push(Check {
             name: format!("peer.{address}.session"),
             status,
-            detail: format!("peer {address} in {state}{latch} {since}{cause}"),
+            detail: format!("peer {address} in {state} {since}{cause}"),
         });
     }
     if slow_peer {
@@ -1506,7 +1589,7 @@ fn inbound_prefix_bound_check(
         return None;
     }
     let detail = format!(
-        "peer {identity} is Established eBGP with no effective inbound prefix bound for negotiated families {}; configure the listed key or the aggregate max_prefixes on the neighbor or its peer group",
+        "peer {identity} is Established eBGP with no effective inbound prefix bound for negotiated families {}; configure the listed keys on the neighbor or its peer group. The aggregate max_prefixes is an alternative only outside block mode",
         unbounded.join(", ")
     );
     Some(Check {
@@ -1550,8 +1633,18 @@ fn family_bound_keys(family: &str) -> String {
         | "rtc" => {
             format!("max_prefixes_{family}")
         }
-        // BGP-LS and unrecognised families have no per-family key.
-        _ => "aggregate max_prefixes only".to_string(),
+        _ => linkstate_bound_key(family)
+            .unwrap_or("aggregate max_prefixes only")
+            .to_string(),
+    }
+}
+
+/// BGP-LS and BGP-LS VPN have independent accepted-object limits.
+fn linkstate_bound_key(family: &str) -> Option<&'static str> {
+    match family {
+        "linkstate" => Some("max_prefixes_linkstate"),
+        "linkstate_vpn" => Some("max_prefixes_linkstate_vpn"),
+        _ => None,
     }
 }
 
@@ -1591,6 +1684,135 @@ fn latest_admin_state_by_peer(events: &[serde_json::Value]) -> HashMap<String, R
         map.insert(peer.to_string(), state);
     }
     map
+}
+
+/// Warn when an enabled iBGP neighbor or route-reflector client configures or
+/// negotiates EVPN without an effective EVPN (`max_prefixes_l2vpn_evpn`) or
+/// aggregate (`max_prefixes`) inbound prefix limit.
+fn evpn_inbound_prefix_bound_check(
+    identity: &str,
+    neighbor: &crate::proto::NeighborState,
+    local_asn: Option<u32>,
+    effective_config: Option<&toml::Value>,
+) -> Option<Check> {
+    let config = neighbor.config.as_ref()?;
+    if neighbor.stale
+        || matches!(
+            crate::proto::NeighborAdminState::try_from(neighbor.admin_state),
+            Ok(crate::proto::NeighborAdminState::OperatorDisabled
+                | crate::proto::NeighborAdminState::ConfigAdminDown)
+        )
+    {
+        return None;
+    }
+    let ibgp = match crate::proto::RemoteAsnMode::try_from(config.remote_asn_mode) {
+        Ok(crate::proto::RemoteAsnMode::Internal) => true,
+        Ok(crate::proto::RemoteAsnMode::External) => false,
+        _ => local_asn.is_some_and(|asn| config.remote_asn == asn),
+    };
+    if !ibgp && !neighbor.route_reflector_client {
+        return None;
+    }
+    let negotiates_evpn = neighbor
+        .negotiated_session
+        .as_ref()
+        .is_some_and(|session| session.families.iter().any(|f| f == "l2vpn_evpn"));
+    let configures_evpn = config.families.iter().any(|f| f == "l2vpn_evpn");
+    if !negotiates_evpn && !configures_evpn {
+        return None;
+    }
+    // Aggregate `max_prefixes` counts `known_evpn` alongside every other
+    // counted family, so a finite aggregate limit already protects EVPN.
+    if config.max_prefixes != 0
+        || has_inbound_bound(neighbor, "aggregate")
+        || has_inbound_bound(neighbor, "l2vpn_evpn")
+    {
+        return None;
+    }
+    // An unbound interface-only neighbor has no session actor yet, so the
+    // daemon leaves `inbound_prefix_limits` empty; fall back to the daemon's
+    // effective TOML (neighbor and peer group) instead of false-warning.
+    if output::discovery_state_label(neighbor).is_some_and(|state| state != "bound") {
+        let doc = effective_config?;
+        if effective_config_bounds_unbound_evpn_peer(doc, config) {
+            return None;
+        }
+    }
+    let role = match (ibgp, neighbor.route_reflector_client) {
+        (true, true) => "iBGP route-reflector client",
+        (true, false) => "iBGP",
+        (false, true) => "route-reflector client",
+        (false, false) => unreachable!(),
+    };
+    let evpn_state = if negotiates_evpn {
+        "negotiates l2vpn_evpn"
+    } else {
+        "configures l2vpn_evpn"
+    };
+    let advice = match neighbor.max_prefix_action.as_str() {
+        "block" => {
+            "configure max_prefixes_l2vpn_evpn on the neighbor or its peer group, set above the peer's current EVPN route count (under max_prefix_action = \"block\", net-new EVPN routes above the limit are withheld without teardown; aggregate max_prefixes is rejected in block mode)"
+        }
+        "warning" => {
+            "configure max_prefixes_l2vpn_evpn or aggregate max_prefixes on the neighbor or its peer group, set above the peer's current EVPN route count (max_prefix_action = \"warning\" reports crossings without capping routes; with the default shutdown action, reaching the limit tears down the session)"
+        }
+        _ => {
+            "configure max_prefixes_l2vpn_evpn on the neighbor or its peer group (or aggregate max_prefixes when max_prefix_action is not \"block\"), set above the peer's current EVPN route count — with the default shutdown action, reaching the limit or applying a per-family limit below current usage tears down the session"
+        }
+    };
+    Some(Check {
+        name: format!("peer.{identity}.evpn_prefix_bound"),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "peer {identity} is {role} and {evpn_state} with no effective inbound EVPN prefix limit; {advice}"
+        ),
+    })
+}
+
+fn effective_config_bounds_unbound_evpn_peer(
+    document: &toml::Value,
+    config: &crate::proto::NeighborConfig,
+) -> bool {
+    // A configured `0` is a valid finite limit (`count > 0` triggers on the
+    // first route), not "unlimited".
+    let finite_u32 = |table: &toml::Value, key: &str| {
+        table
+            .get(key)
+            .and_then(toml::Value::as_integer)
+            .is_some_and(|v| u32::try_from(v).is_ok())
+    };
+    let group_table = |name: &str| {
+        (!name.is_empty())
+            .then(|| {
+                document
+                    .get("peer_groups")
+                    .and_then(|groups| groups.get(name))
+            })
+            .flatten()
+    };
+    let row = document
+        .get("neighbors")
+        .and_then(toml::Value::as_array)
+        .and_then(|rows| {
+            rows.iter().find(|row| {
+                row.get("interface").and_then(toml::Value::as_str)
+                    == Some(config.interface.as_str())
+                    && row
+                        .get("address")
+                        .and_then(toml::Value::as_str)
+                        .unwrap_or_default()
+                        .is_empty()
+            })
+        });
+    let group = row
+        .and_then(|row| row.get("peer_group").and_then(toml::Value::as_str))
+        .and_then(group_table)
+        .or_else(|| group_table(&config.peer_group));
+    let has_limit = |key: &str| {
+        row.is_some_and(|row| finite_u32(row, key))
+            || group.is_some_and(|group| finite_u32(group, key))
+    };
+    has_limit("max_prefixes_l2vpn_evpn") || has_limit("max_prefixes")
 }
 
 /// What doctor knows about interface-only neighbor discovery (ADR-0142).
@@ -1679,9 +1901,22 @@ fn interface_only_checks(
     let name = |what: &str| format!("interface_only.{interface}.{what}");
     let mut checks = Vec::new();
     let unbound = discovery != "bound";
-    let restart = max_prefix_restart_remaining_millis
-        .filter(|_| unbound && admin_state != Some("session_crash_latched"));
+    let reported = reported_admin_state(admin_state);
+    let restart = max_prefix_restart_remaining_millis.filter(|_| {
+        unbound && matches!(reported, Some(ReportedAdminState::MaxPrefixLatched) | None)
+    });
     let latch = held_latch(admin_state).filter(|_| unbound);
+    let disabled_detail = unbound
+        .then(|| match reported {
+            Some(ReportedAdminState::OperatorDisabled) => Some(format!(
+                "interface-only neighbor on {interface} is administratively disabled by operator"
+            )),
+            Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
+                "interface-only neighbor on {interface} is administratively disabled by config admin_down"
+            )),
+            _ => None,
+        })
+        .flatten();
     if let Some(remaining) = restart {
         checks.push(Check {
             name: name("session"),
@@ -1705,12 +1940,23 @@ fn interface_only_checks(
             ),
             None => (CheckStatus::Warn, "for an unknown duration".to_string()),
         };
+        let cause = if last_error.is_empty() {
+            String::new()
+        } else {
+            format!("; last error: {}", redact_text(last_error))
+        };
         checks.push(Check {
             name: name("session"),
             status,
             detail: format!(
-                "interface-only neighbor on {interface} is {latch} {since}; it stays down, even once a peer is discovered. Once a peer address is bound on the link, `rbgp neighbor {interface} enable` clears it"
+                "interface-only neighbor on {interface} is {latch} {since}{cause}; it stays down, even once a peer is discovered. Once a peer address is bound on the link, `rbgp neighbor {interface} enable` clears it"
             ),
+        });
+    } else if let Some(detail) = disabled_detail {
+        checks.push(Check {
+            name: name("session"),
+            status: CheckStatus::Ok,
+            detail,
         });
     }
     // An address was learned and admission turned it away: discovery itself
@@ -1754,13 +2000,13 @@ fn interface_only_checks(
         )),
         "link_down" => Some((
             CheckStatus::Warn,
-            if latch.is_some() || restart.is_some() {
+            if matches!(reported, Some(ReportedAdminState::Enabled)) {
                 format!(
-                    "interface-only neighbor on {interface}: the link is down (carrier or admin)"
+                    "interface-only neighbor on {interface}: the link is down (carrier or admin); the session starts when it comes up"
                 )
             } else {
                 format!(
-                    "interface-only neighbor on {interface}: the link is down (carrier or admin); the session starts when it comes up"
+                    "interface-only neighbor on {interface}: the link is down (carrier or admin)"
                 )
             },
         )),
@@ -2042,6 +2288,17 @@ fn gtsm_advisory_check(
     inventory: Option<&GtsmInventory>,
     admin_enabled: Option<&AdminEnabledInventory>,
 ) -> Option<Check> {
+    let held = match reported_admin_state(record.support.admin_state) {
+        Some(ReportedAdminState::Enabled) => false,
+        Some(_) => true,
+        None => matches!(
+            session_evidence,
+            SessionHistoryEvidence::Retained {
+                latest_admin_state: Some(RetainedAdminState::Disabled),
+                ..
+            }
+        ),
+    };
     if record.support.stale
         || record.support.state == "Established"
         || record
@@ -2050,13 +2307,7 @@ fn gtsm_advisory_check(
             .is_some_and(|state| state != "bound")
         || record.support.flap_count != 0
         || record.max_prefix_restart_remaining_millis.is_some()
-        || matches!(
-            session_evidence,
-            SessionHistoryEvidence::Retained {
-                latest_admin_state: Some(RetainedAdminState::Disabled),
-                ..
-            }
-        )
+        || held
     {
         return None;
     }
@@ -3466,12 +3717,22 @@ fn detect_run_context() -> &'static str {
 /// mount namespace and effective user and group; without one (first deploy)
 /// host paths are judged on mode alone.
 fn credential_file_checks(document: &toml::Value, process: Option<LocalProcess>) -> Vec<Check> {
-    use crate::credential_file::{CredentialKind, Verdict, assess};
-
     let daemon = process.and_then(|process| {
         let status = process.read_file("status")?;
         parse_proc_status_identity(&status)
     });
+    credential_file_checks_resolved(document, daemon, |path| match process {
+        Some(process) => process_config_path(process.pid, path),
+        None => path.to_path_buf(),
+    })
+}
+
+fn credential_file_checks_resolved(
+    document: &toml::Value,
+    daemon: Option<crate::credential_file::DaemonIdentity>,
+    resolve: impl Fn(&Path) -> PathBuf,
+) -> Vec<Check> {
+    use crate::credential_file::{CredentialKind, Verdict, assess};
     let telemetry = document.get("global").and_then(|g| g.get("telemetry"));
     let mut checks = Vec::new();
     let mut sources = Vec::new();
@@ -3529,18 +3790,19 @@ fn credential_file_checks(document: &toml::Value, process: Option<LocalProcess>)
             let Some(configured) = table.get(field).and_then(toml::Value::as_str) else {
                 continue;
             };
-            let path = match process {
-                Some(process) => process_config_path(process.pid, Path::new(configured)),
-                None => PathBuf::from(configured),
-            };
+            let path = resolve(Path::new(configured));
             let name = format!("credentials.{listener}.{field}");
+            // Metadata and the ACL are both read from the daemon's resolved
+            // path, but a replacement between metadata and getxattr can still
+            // swap them: doctor is a diagnostic; the daemon judges its opened
+            // handle.
             let (status, detail) = match fs::metadata(&path) {
                 Err(error) => (
                     CheckStatus::Warn,
                     format!("{label} file {configured} could not be inspected: {error}"),
                 ),
                 Ok(metadata) => {
-                    match assess(Path::new(configured), label, kind, &metadata, daemon) {
+                    match assess(Path::new(configured), &path, label, kind, &metadata, daemon) {
                         Verdict::Accept => (
                             CheckStatus::Ok,
                             format!("{label} file {configured} passes the daemon's file checks"),
@@ -5072,6 +5334,12 @@ async fn run_with_deadlines(
                                 &n.inbound_prefix_limits,
                             ))
                             .chain(inbound_prefix_bound_check(&identity, n, local_asn))
+                            .chain(evpn_inbound_prefix_bound_check(
+                                &identity,
+                                n,
+                                local_asn,
+                                effective_config.as_ref(),
+                            ))
                             .chain(if rib_partial {
                                 None
                             } else {
@@ -6030,6 +6298,32 @@ address = "192.0.2.1"
     }
 
     #[test]
+    fn gtsm_advisory_trusts_reported_enabled_over_retained_disable() {
+        let metric = admin_metric("192.0.2.1", "", 1);
+        let inventory = gtsm_inventory(&toml::from_str(gtsm_config()).unwrap());
+        let admin_enabled = admin_enabled_inventory(&metric).unwrap();
+        let disabled =
+            retained_session_evidence_with_admin(None, None, Some(RetainedAdminState::Disabled));
+        let mut record = gtsm_record("192.0.2.1", "");
+        record.support.admin_state = Some("enabled");
+        let check = gtsm_advisory_check(&record, disabled, Some(&inventory), Some(&admin_enabled))
+            .expect("reported enabled must not be masked by an old peer_disabled event");
+        assert_eq!(check.name, "peer.192.0.2.1.ttl_security");
+
+        let mut unspecified = gtsm_record("192.0.2.1", "");
+        unspecified.support.admin_state = None;
+        assert!(
+            gtsm_advisory_check(
+                &unspecified,
+                disabled,
+                Some(&inventory),
+                Some(&admin_enabled),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn gtsm_advisory_requires_unique_authoritative_admin_metric() {
         let record = gtsm_record("192.0.2.1", "");
         let history = SessionHistoryEvidence::Unavailable;
@@ -6587,6 +6881,325 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         }
     }
 
+    #[test]
+    fn reported_holds_outrank_a_stale_session_read() {
+        let now = 1_000_000;
+        let error = "session task crashed at unix time 1, 3 times in 10 minutes";
+        let diagnose = |admin_state, countdown, evidence| {
+            peer_checks(
+                "10.0.0.2",
+                "10.0.0.2",
+                "Idle",
+                true,
+                countdown,
+                false,
+                "",
+                0,
+                0,
+                evidence,
+                now,
+                error,
+                Some(admin_state),
+            )
+        };
+
+        let restart = diagnose(
+            "max_prefix_latched",
+            Some(30_000),
+            retained_session_evidence_with_admin(Some(now - 5), None, None),
+        );
+        assert_eq!(restart.len(), 1, "{restart:?}");
+        assert_eq!(restart[0].status, CheckStatus::Warn);
+        assert!(
+            restart[0].detail.contains("intentionally held down"),
+            "{}",
+            restart[0].detail
+        );
+        assert!(
+            restart[0].detail.contains("30000ms remaining"),
+            "{}",
+            restart[0].detail
+        );
+
+        let max_prefix = diagnose(
+            "max_prefix_latched",
+            None,
+            retained_session_evidence_with_admin(Some(now - 5), None, None),
+        );
+        assert_eq!(max_prefix.len(), 1, "{max_prefix:?}");
+        assert_eq!(max_prefix[0].status, CheckStatus::Warn);
+        assert!(
+            max_prefix[0]
+                .detail
+                .contains("latched down after max-prefix shutdown"),
+            "{}",
+            max_prefix[0].detail
+        );
+
+        let crash = diagnose(
+            "session_crash_latched",
+            None,
+            retained_session_evidence_with_admin(Some(1), None, None),
+        );
+        assert_eq!(crash.len(), 1, "{crash:?}");
+        assert_eq!(crash[0].status, CheckStatus::Fail);
+        assert!(
+            crash[0]
+                .detail
+                .contains("latched down after repeated session task crashes"),
+            "{}",
+            crash[0].detail
+        );
+        assert!(crash[0].detail.contains(error), "{}", crash[0].detail);
+
+        for (admin_state, want) in [
+            ("operator_disabled", "administratively disabled by operator"),
+            (
+                "config_admin_down",
+                "administratively disabled by config admin_down",
+            ),
+        ] {
+            let checks = diagnose(
+                admin_state,
+                None,
+                retained_session_evidence_with_admin(Some(1), None, None),
+            );
+            assert_eq!(checks.len(), 1, "{admin_state}: {checks:?}");
+            assert_eq!(checks[0].status, CheckStatus::Ok, "{admin_state}");
+            assert!(
+                checks[0].detail.contains(want),
+                "{admin_state}: {}",
+                checks[0].detail
+            );
+        }
+
+        for (admin_state, countdown) in [
+            ("max_prefix_latched", Some(30_000)),
+            ("max_prefix_latched", None),
+            ("session_crash_latched", None),
+            ("operator_disabled", None),
+            ("config_admin_down", None),
+        ] {
+            let checks = diagnose(
+                admin_state,
+                countdown,
+                retained_session_evidence_with_admin(Some(1), None, None),
+            );
+            assert_eq!(checks.len(), 1, "{admin_state}: {checks:?}");
+            assert!(
+                !checks[0].detail.contains(" state read timed out (stale)"),
+                "{admin_state}: {}",
+                checks[0].detail
+            );
+            assert!(
+                !checks[0].detail.contains("Idle"),
+                "{admin_state}: stale placeholder state printed: {}",
+                checks[0].detail
+            );
+        }
+
+        let enabled = diagnose(
+            "enabled",
+            None,
+            retained_session_evidence_with_admin(Some(1), None, None),
+        );
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].status, CheckStatus::Warn);
+        assert!(
+            enabled[0]
+                .detail
+                .contains("state read timed out (stale) — session task busy"),
+            "{}",
+            enabled[0].detail
+        );
+
+        for (admin_state, countdown) in [(None, None), (None, Some(30_000))] {
+            let checks = peer_checks(
+                "10.0.0.2",
+                "10.0.0.2",
+                "Idle",
+                true,
+                countdown,
+                false,
+                "",
+                0,
+                0,
+                retained_session_evidence_with_admin(
+                    Some(1),
+                    None,
+                    Some(RetainedAdminState::Disabled),
+                ),
+                now,
+                error,
+                admin_state,
+            );
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].status, CheckStatus::Warn);
+            assert!(
+                checks[0]
+                    .detail
+                    .contains("state read timed out (stale) — session task busy"),
+                "{admin_state:?} {countdown:?}: {}",
+                checks[0].detail
+            );
+        }
+    }
+
+    #[test]
+    fn reported_admin_state_owns_every_hold_without_history() {
+        let histories = [
+            SessionHistoryEvidence::Unavailable,
+            retained_session_evidence_with_admin(None, None, None),
+            retained_session_evidence_with_admin(Some(1), None, Some(RetainedAdminState::Enabled)),
+        ];
+        let latch_details = [
+            (
+                "operator_disabled",
+                Some("administratively disabled by operator"),
+                None,
+            ),
+            (
+                "config_admin_down",
+                Some("administratively disabled by config admin_down"),
+                None,
+            ),
+            (
+                "max_prefix_latched",
+                None,
+                Some("latched down after max-prefix shutdown"),
+            ),
+            (
+                "session_crash_latched",
+                None,
+                Some("latched down after repeated session task crashes"),
+            ),
+        ];
+        for (admin_state, disabled_detail, latch_detail) in latch_details {
+            for (index, evidence) in histories.into_iter().enumerate() {
+                let checks = peer_checks(
+                    "10.0.0.2",
+                    "10.0.0.2",
+                    "Idle",
+                    false,
+                    None,
+                    false,
+                    "",
+                    0,
+                    0,
+                    evidence,
+                    1_000_000,
+                    "last error",
+                    Some(admin_state),
+                );
+                let session = &checks[0];
+                assert_eq!(session.name, "peer.10.0.0.2.session");
+                if let Some(detail) = disabled_detail {
+                    assert_eq!(session.status, CheckStatus::Ok, "{admin_state} #{index}");
+                    assert!(
+                        session.detail.contains(detail),
+                        "{admin_state} #{index}: {}",
+                        session.detail
+                    );
+                } else {
+                    let latch = latch_detail.unwrap();
+                    assert_ne!(session.status, CheckStatus::Ok, "{admin_state} #{index}");
+                    assert!(
+                        session.detail.contains(latch),
+                        "{admin_state} #{index}: {}",
+                        session.detail
+                    );
+                    assert!(
+                        !session.detail.contains("administratively disabled"),
+                        "{admin_state} #{index}: {}",
+                        session.detail
+                    );
+                }
+            }
+        }
+
+        for (evidence, want_status, want_detail) in [
+            (
+                SessionHistoryEvidence::Unavailable,
+                CheckStatus::Warn,
+                "session-event history unavailable",
+            ),
+            (
+                retained_session_evidence_with_admin(
+                    Some(1),
+                    None,
+                    Some(RetainedAdminState::Disabled),
+                ),
+                CheckStatus::Fail,
+                "peer 10.0.0.2 in Idle for 11d 13h",
+            ),
+        ] {
+            let checks = peer_checks(
+                "10.0.0.2",
+                "10.0.0.2",
+                "Idle",
+                false,
+                None,
+                false,
+                "",
+                0,
+                0,
+                evidence,
+                1_000_000,
+                "",
+                Some("enabled"),
+            );
+            assert_eq!(checks[0].status, want_status);
+            assert!(
+                checks[0].detail.contains(want_detail),
+                "{}",
+                checks[0].detail
+            );
+            assert!(!checks[0].detail.contains("administratively disabled"));
+        }
+    }
+
+    #[test]
+    fn unspecified_admin_state_falls_back_to_history() {
+        let disabled = peer_checks(
+            "10.0.0.2",
+            "10.0.0.2",
+            "Idle",
+            false,
+            None,
+            false,
+            "",
+            0,
+            0,
+            retained_session_evidence_with_admin(Some(1), None, Some(RetainedAdminState::Disabled)),
+            1_000_000,
+            "",
+            None,
+        );
+        assert_eq!(disabled[0].status, CheckStatus::Ok);
+        assert_eq!(
+            disabled[0].detail,
+            "peer 10.0.0.2 administratively disabled (state Idle)"
+        );
+
+        let enabled = peer_checks(
+            "10.0.0.2",
+            "10.0.0.2",
+            "Idle",
+            false,
+            None,
+            false,
+            "",
+            0,
+            0,
+            retained_session_evidence_with_admin(Some(1), None, Some(RetainedAdminState::Enabled)),
+            1_000_000,
+            "",
+            None,
+        );
+        assert_eq!(enabled[0].status, CheckStatus::Fail);
+        assert!(!enabled[0].detail.contains("administratively disabled"));
+    }
+
     /// Load-bearing blocking predicate and scope proof: removing the
     /// `blocking` filter drops the first check; broadening it to every row
     /// creates checks for eth1. Replacing the scoped identity with the bare
@@ -6715,8 +7328,8 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
             "peer fe80::1%eth0 is Established eBGP with no effective inbound prefix bound for \
              negotiated families ipv4_unicast (max_prefixes_ipv4_unicast or \
              max_prefixes_received_ipv4_unicast), ipv6_unicast (max_prefixes_ipv6_unicast or \
-             max_prefixes_received_ipv6_unicast); configure the listed key or the aggregate \
-             max_prefixes on the neighbor or its peer group"
+             max_prefixes_received_ipv6_unicast); configure the listed keys on the neighbor or \
+             its peer group. The aggregate max_prefixes is an alternative only outside block mode"
         );
         // An Established session always negotiates a family; a row with none
         // has no family to bound.
@@ -6894,16 +7507,25 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
     }
 
     #[test]
-    fn inbound_prefix_bound_warns_on_linkstate_without_aggregate() {
-        // BGP-LS has no per-family key; only the aggregate covers it.
-        let detail = bound_warning(&bound_peer(
-            &["ipv4_unicast", "linkstate"],
-            &[("ipv4_unicast", "accepted")],
-        ))
-        .expect("the negotiated BGP-LS family is unbounded");
-        assert!(
-            detail.contains("negotiated families linkstate (aggregate max_prefixes only);"),
-            "{detail}"
+    fn inbound_prefix_bound_names_the_unbounded_linkstate_safi() {
+        let families = ["linkstate", "linkstate_vpn"];
+        for (missing, bounded) in [(families[0], families[1]), (families[1], families[0])] {
+            let detail = bound_warning(&bound_peer(&families, &[(bounded, "accepted")]))
+                .expect("each SAFI needs its own bound in block mode");
+            assert!(
+                detail.contains(&format!(
+                    "negotiated families {missing} (max_prefixes_{missing});"
+                )),
+                "{detail}"
+            );
+            assert!(detail.contains("only outside block mode"), "{detail}");
+        }
+        assert_eq!(
+            bound_warning(&bound_peer(
+                &families,
+                &[("linkstate", "accepted"), ("linkstate_vpn", "accepted")]
+            )),
+            None
         );
     }
 
@@ -7099,6 +7721,22 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         assert_eq!(waiting[0].name, "interface_only.swp1.session");
         assert_eq!(waiting[0].status, CheckStatus::Warn, "{waiting:?}");
         assert!(waiting[0].detail.contains("repeated session task crashes"));
+        let secret = interface_only_checks(
+            "swp1",
+            "awaiting_discovery",
+            "token=must-not-escape",
+            Some("session_crash_latched"),
+            None,
+            Some(1_000),
+            &quiet,
+            2_000,
+        );
+        let session = secret
+            .iter()
+            .find(|check| check.name == "interface_only.swp1.session")
+            .unwrap_or_else(|| panic!("no latch check: {secret:?}"));
+        assert!(session.detail.contains("[REDACTED]"), "{session:?}");
+        assert!(!session.detail.contains("must-not-escape"), "{session:?}");
         assert!(
             latched("bound", "max_prefix_latched", Some(1_000))
                 .iter()
@@ -7112,6 +7750,126 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                 .detail
                 .contains("the session starts when it comes up")
         );
+    }
+
+    #[test]
+    fn interface_only_admin_holds_name_the_state_and_suppress_the_link_promise() {
+        let quiet = unnumbered_evidence(None);
+        for (admin_state, error, want_status, want_text) in [
+            (
+                "operator_disabled",
+                "",
+                CheckStatus::Ok,
+                "administratively disabled by operator",
+            ),
+            (
+                "config_admin_down",
+                "",
+                CheckStatus::Ok,
+                "administratively disabled by config admin_down",
+            ),
+            (
+                "max_prefix_latched",
+                "max prefix exceeded",
+                CheckStatus::Fail,
+                "latched down after max-prefix shutdown",
+            ),
+            (
+                "session_crash_latched",
+                "session task crashed",
+                CheckStatus::Fail,
+                "latched down after repeated session task crashes",
+            ),
+        ] {
+            for discovery in ["link_down", "awaiting_discovery"] {
+                let checks = interface_only_checks(
+                    "swp1",
+                    discovery,
+                    error,
+                    Some(admin_state),
+                    None,
+                    Some(1_000),
+                    &quiet,
+                    2_000,
+                );
+                let session = checks
+                    .iter()
+                    .find(|check| check.name == "interface_only.swp1.session")
+                    .unwrap_or_else(|| {
+                        panic!("{admin_state} {discovery}: no session check: {checks:?}")
+                    });
+                assert_eq!(
+                    session.status, want_status,
+                    "{admin_state} {discovery}: {session:?}"
+                );
+                assert!(
+                    session.detail.contains(want_text),
+                    "{admin_state} {discovery}: {}",
+                    session.detail
+                );
+                assert!(
+                    checks
+                        .iter()
+                        .all(|check| !check.detail.contains("the session starts when it comes up")),
+                    "{admin_state} {discovery}: {checks:?}"
+                );
+            }
+        }
+
+        // An older daemon or an unknown reported state does not promise a
+        // start on link-up; only reported `enabled` does.
+        for admin_state in [None, Some("some_future_state")] {
+            let unspecified = interface_only_checks(
+                "swp1",
+                "link_down",
+                "",
+                admin_state,
+                None,
+                Some(1_000),
+                &quiet,
+                2_000,
+            );
+            let discovery = unspecified
+                .iter()
+                .find(|check| check.name == "interface_only.swp1.discovery")
+                .unwrap_or_else(|| panic!("{admin_state:?}: {unspecified:?}"));
+            assert_eq!(discovery.status, CheckStatus::Warn);
+            assert!(
+                discovery
+                    .detail
+                    .contains("the link is down (carrier or admin)"),
+                "{admin_state:?}: {}",
+                discovery.detail
+            );
+            assert!(
+                !discovery
+                    .detail
+                    .contains("the session starts when it comes up"),
+                "{admin_state:?}: {}",
+                discovery.detail
+            );
+        }
+
+        // A bound interface-only neighbor is checked as a peer: the
+        // interface-only session check must not duplicate that hold.
+        for admin_state in ["operator_disabled", "config_admin_down"] {
+            let bound = interface_only_checks(
+                "swp1",
+                "bound",
+                "",
+                Some(admin_state),
+                None,
+                Some(1_000),
+                &quiet,
+                2_000,
+            );
+            assert!(
+                bound
+                    .iter()
+                    .all(|check| check.name != "interface_only.swp1.session"),
+                "{admin_state}: {bound:?}"
+            );
+        }
     }
 
     /// A max-prefix restart countdown is a timed hold, as for any peer: it
@@ -9148,6 +9906,73 @@ paths = ["x"]
         ))
         .unwrap();
         assert!(credential_file_checks(&disabled, None).is_empty());
+    }
+
+    /// The doctor's resolved path supplies the metadata and the ACL; the
+    /// configured path is only the message. Simulated ACL paths stand in for a
+    /// root-owned 0440 systemd credential the test user cannot create.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn credential_file_checks_read_the_service_acl_from_the_daemon_view() {
+        use crate::credential_file::{DaemonIdentity, set_service_credential_paths_for_test};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = private_tempdir();
+        let configured = dir.path().join("configured-token");
+        let resolved = dir.path().join("daemon-token");
+        for path in [&configured, &resolved] {
+            fs::write(path, b"x\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let configured_text = configured.display().to_string();
+        let document: toml::Value = toml::from_str(&format!(
+            "[global.telemetry.grpc_uds]\ntoken_file = {configured_text:?}\n"
+        ))
+        .unwrap();
+        let resolve = |path: &Path| {
+            if path == configured.as_path() {
+                resolved.clone()
+            } else {
+                path.to_path_buf()
+            }
+        };
+        let status = |checks: Vec<Check>| {
+            assert_eq!(checks.len(), 1);
+            checks.into_iter().next().unwrap()
+        };
+
+        // The daemon's view has the exact ACL; the doctor's own path does not.
+        set_service_credential_paths_for_test(vec![resolved.clone()]);
+        let daemon_view = status(credential_file_checks_resolved(
+            &document,
+            Some(DaemonIdentity::current()),
+            resolve,
+        ));
+        // Only the doctor's own path has it; the daemon's view must win.
+        set_service_credential_paths_for_test(vec![configured.clone()]);
+        let doctor_view = status(credential_file_checks_resolved(
+            &document,
+            Some(DaemonIdentity::current()),
+            resolve,
+        ));
+        set_service_credential_paths_for_test(Vec::new());
+        assert_eq!(
+            (daemon_view.status, doctor_view.status),
+            (CheckStatus::Ok, CheckStatus::Warn),
+            "daemon: {}; doctor: {}",
+            daemon_view.detail,
+            doctor_view.detail
+        );
+        assert!(
+            daemon_view.detail.contains(&configured_text),
+            "{}",
+            daemon_view.detail
+        );
+        assert!(
+            doctor_view.detail.contains(&configured_text),
+            "{}",
+            doctor_view.detail
+        );
     }
 
     #[test]
@@ -11853,10 +12678,22 @@ paths = ["x"]
         let mut refused = interface_only("swp3", "", 1, D::AwaitingDiscovery);
         refused.last_error =
             "bmp_identity_conflict: learned address fe80::2 refused, held by swp1".to_string();
+        let mut held_operator = interface_only("swp4", "fe80::4", 1, D::Bound);
+        held_operator.admin_state =
+            rustbgpd_api::proto::NeighborAdminState::OperatorDisabled as i32;
+        let mut held_config = interface_only("swp5", "fe80::5", 1, D::Bound);
+        held_config.admin_state = rustbgpd_api::proto::NeighborAdminState::ConfigAdminDown as i32;
+        let mut held_crash = interface_only("swp6", "", 1, D::AwaitingDiscovery);
+        held_crash.admin_state =
+            rustbgpd_api::proto::NeighborAdminState::SessionCrashLatched as i32;
+        held_crash.last_error = "token=must-not-escape".to_string();
         *server.state.list_neighbors_response.lock().await = vec![
             excluded,
             interface_only("swp2", "", 1, D::AwaitingDiscovery),
             refused,
+            held_operator,
+            held_config,
+            held_crash,
         ];
         let connection = connect(&server.addr, None).await;
         let dir = private_tempdir();
@@ -11911,6 +12748,31 @@ paths = ["x"]
             !names.contains(&"interface_only.swp3.discovery"),
             "{names:?}"
         );
+        // A bound interface-only neighbor held by the operator or config gets
+        // one session check: the per-peer one.
+        for (interface, peer) in [("swp4", "fe80::4%swp4"), ("swp5", "fe80::5%swp5")] {
+            let session = format!("peer.{peer}.session");
+            assert_eq!(
+                names.iter().filter(|&&name| name == session).count(),
+                1,
+                "{interface}: {names:?}"
+            );
+            assert!(
+                !names.contains(&format!("interface_only.{interface}.session").as_str()),
+                "{interface}: {names:?}"
+            );
+        }
+        let crash = manifest["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "interface_only.swp6.session")
+            .unwrap_or_else(|| panic!("no crash latch check: {names:?}"));
+        let detail = crash["detail"].as_str().unwrap();
+        assert!(detail.contains("[REDACTED]"), "{detail}");
+        assert!(detail.contains("repeated session task crashes"), "{detail}");
+        assert!(!detail.contains("must-not-escape"), "{detail}");
+        assert!(!find(&files, "manifest.json").contains("must-not-escape"));
     }
 
     #[tokio::test]
@@ -13115,6 +13977,391 @@ paths = ["x"]
             server.state.config_status_calls.load(Ordering::SeqCst),
             0,
             "plain doctor issues no transaction status RPC"
+        );
+    }
+
+    #[test]
+    fn evpn_inbound_prefix_bound_unit_matrix() {
+        let evpn_peer = |remote_asn: u32,
+                         rr_client: bool,
+                         configured: &[&str],
+                         negotiated: Option<&[&str]>,
+                         bounds: &[(&str, &str)]| {
+            crate::proto::NeighborState {
+                config: Some(crate::proto::NeighborConfig {
+                    remote_asn,
+                    families: configured.iter().map(ToString::to_string).collect(),
+                    ..Default::default()
+                }),
+                route_reflector_client: rr_client,
+                state: if negotiated.is_some() {
+                    crate::proto::SessionState::Established as i32
+                } else {
+                    crate::proto::SessionState::Active as i32
+                },
+                negotiated_session: negotiated.map(|families| {
+                    crate::proto::NegotiatedSessionState {
+                        families: families.iter().map(ToString::to_string).collect(),
+                        ..Default::default()
+                    }
+                }),
+                inbound_prefix_limits: bounds
+                    .iter()
+                    .map(|(family, stage)| crate::proto::InboundPrefixLimitState {
+                        family: (*family).to_string(),
+                        stage: (*stage).to_string(),
+                        limit: 500,
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }
+        };
+
+        // 1. eBGP non-client with EVPN -> excluded (covered by `inbound_prefix_bound`).
+        let ebgp = evpn_peer(65002, false, &["l2vpn_evpn"], Some(&["l2vpn_evpn"]), &[]);
+        assert!(evpn_inbound_prefix_bound_check("10.0.0.2", &ebgp, Some(65001), None).is_none());
+
+        // 2. iBGP negotiating EVPN without limit -> warns.
+        let ibgp_neg = evpn_peer(65001, false, &["l2vpn_evpn"], Some(&["l2vpn_evpn"]), &[]);
+        let check =
+            evpn_inbound_prefix_bound_check("10.0.0.3", &ibgp_neg, Some(65001), None).unwrap();
+        assert_eq!(check.name, "peer.10.0.0.3.evpn_prefix_bound");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("iBGP"), "{}", check.detail);
+        assert!(
+            check.detail.contains("negotiates l2vpn_evpn"),
+            "{}",
+            check.detail
+        );
+        assert!(
+            check.detail.contains("max_prefixes_l2vpn_evpn"),
+            "{}",
+            check.detail
+        );
+
+        // 2b. `remote_asn = "internal"` configuring EVPN while Active -> warns.
+        let mut internal_cfg = evpn_peer(0, false, &["l2vpn_evpn"], None, &[]);
+        internal_cfg.config.as_mut().unwrap().remote_asn_mode =
+            crate::proto::RemoteAsnMode::Internal as i32;
+        let check = evpn_inbound_prefix_bound_check("10.0.0.4", &internal_cfg, None, None).unwrap();
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check.detail.contains("configures l2vpn_evpn"),
+            "{}",
+            check.detail
+        );
+
+        // 3. Route-reflector client (even when local_asn is unknown) -> warns.
+        let rr_client = evpn_peer(65001, true, &["l2vpn_evpn"], Some(&["l2vpn_evpn"]), &[]);
+        let check = evpn_inbound_prefix_bound_check("10.0.0.5", &rr_client, None, None).unwrap();
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check.detail.contains("route-reflector client"),
+            "{}",
+            check.detail
+        );
+
+        // 4. EVPN off -> no warning.
+        let evpn_off = evpn_peer(65001, true, &["ipv4_unicast"], Some(&["ipv4_unicast"]), &[]);
+        assert!(
+            evpn_inbound_prefix_bound_check("10.0.0.6", &evpn_off, Some(65001), None).is_none()
+        );
+
+        // 5. Direct EVPN limit (`l2vpn_evpn` scope) -> protected, no warning.
+        let direct_limit = evpn_peer(
+            65001,
+            true,
+            &["l2vpn_evpn"],
+            Some(&["l2vpn_evpn"]),
+            &[("l2vpn_evpn", "accepted")],
+        );
+        assert!(
+            evpn_inbound_prefix_bound_check("10.0.0.7", &direct_limit, Some(65001), None).is_none()
+        );
+
+        // 6. Aggregate limit only (`config.max_prefixes` or `"aggregate"` scope) -> protected.
+        let mut agg_cfg = ibgp_neg.clone();
+        agg_cfg.config.as_mut().unwrap().max_prefixes = 10_000;
+        assert!(evpn_inbound_prefix_bound_check("10.0.0.8", &agg_cfg, Some(65001), None).is_none());
+        let agg_scope = evpn_peer(
+            65001,
+            true,
+            &["l2vpn_evpn"],
+            Some(&["l2vpn_evpn"]),
+            &[("aggregate", "accepted")],
+        );
+        assert!(
+            evpn_inbound_prefix_bound_check("10.0.0.9", &agg_scope, Some(65001), None).is_none()
+        );
+
+        // Unrelated family limit only (`ipv4_unicast`) does not protect EVPN.
+        let v4_only = evpn_peer(
+            65001,
+            false,
+            &["ipv4_unicast", "l2vpn_evpn"],
+            Some(&["ipv4_unicast", "l2vpn_evpn"]),
+            &[("ipv4_unicast", "accepted")],
+        );
+        assert!(
+            evpn_inbound_prefix_bound_check("10.0.0.10", &v4_only, Some(65001), None).is_some()
+        );
+
+        // Stale snapshot is excluded.
+        let mut stale = ibgp_neg.clone();
+        stale.stale = true;
+        assert!(evpn_inbound_prefix_bound_check("10.0.0.11", &stale, Some(65001), None).is_none());
+
+        // Administratively disabled peers (operator-disabled or config admin_down) are skipped.
+        for admin_state in [
+            crate::proto::NeighborAdminState::OperatorDisabled as i32,
+            crate::proto::NeighborAdminState::ConfigAdminDown as i32,
+        ] {
+            let mut disabled = ibgp_neg.clone();
+            disabled.admin_state = admin_state;
+            assert!(
+                evpn_inbound_prefix_bound_check("10.0.0.12", &disabled, Some(65001), None)
+                    .is_none(),
+                "admin_state {admin_state} must be skipped"
+            );
+        }
+
+        // Latched-down peers are not administratively disabled and still warn.
+        let mut crashed = ibgp_neg.clone();
+        crashed.admin_state = crate::proto::NeighborAdminState::SessionCrashLatched as i32;
+        assert!(
+            evpn_inbound_prefix_bound_check("10.0.0.13", &crashed, Some(65001), None).is_some()
+        );
+
+        // Advice text checks across max_prefix_action modes.
+        for action in ["", "shutdown", "restart"] {
+            let mut peer = ibgp_neg.clone();
+            peer.max_prefix_action = action.to_string();
+            let check =
+                evpn_inbound_prefix_bound_check("10.0.0.14", &peer, Some(65001), None).unwrap();
+            assert!(
+                check.detail.contains("tears down the session"),
+                "action={action:?}: {}",
+                check.detail
+            );
+            assert!(
+                check.detail.contains("current EVPN route count"),
+                "action={action:?}: {}",
+                check.detail
+            );
+            assert!(
+                check.detail.contains("not \"block\""),
+                "action={action:?}: {}",
+                check.detail
+            );
+        }
+
+        let mut block_peer = ibgp_neg.clone();
+        block_peer.max_prefix_action = "block".to_string();
+        let block_check =
+            evpn_inbound_prefix_bound_check("10.0.0.15", &block_peer, Some(65001), None).unwrap();
+        assert!(
+            block_check.detail.contains("max_prefixes_l2vpn_evpn"),
+            "{}",
+            block_check.detail
+        );
+        assert!(
+            block_check.detail.contains("current EVPN route count"),
+            "{}",
+            block_check.detail
+        );
+        assert!(
+            !block_check
+                .detail
+                .contains("configure max_prefixes_l2vpn_evpn or")
+                && block_check
+                    .detail
+                    .contains("aggregate max_prefixes is rejected in block mode"),
+            "{}",
+            block_check.detail
+        );
+
+        let mut warn_peer = ibgp_neg;
+        warn_peer.max_prefix_action = "warning".to_string();
+        let warn_check =
+            evpn_inbound_prefix_bound_check("10.0.0.16", &warn_peer, Some(65001), None).unwrap();
+        assert!(
+            warn_check.detail.contains("without capping routes"),
+            "{}",
+            warn_check.detail
+        );
+        assert!(
+            warn_check.detail.contains("tears down the session"),
+            "{}",
+            warn_check.detail
+        );
+    }
+
+    #[test]
+    fn evpn_inbound_prefix_bound_unbound_interface_only_checks_effective_config_and_group() {
+        let doc: toml::Value = toml::from_str(
+            "[peer_groups.evpn-bounded]\nmax_prefixes_l2vpn_evpn = 5000\n\
+             [peer_groups.evpn-zero]\nmax_prefixes_l2vpn_evpn = 0\n\
+             [peer_groups.evpn-unbounded]\n\
+             [[neighbors]]\ninterface = \"eth0\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\npeer_group = \"evpn-bounded\"\n\
+             [[neighbors]]\ninterface = \"eth1\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\npeer_group = \"evpn-unbounded\"\n\
+             [[neighbors]]\ninterface = \"eth2\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\nmax_prefixes_l2vpn_evpn = 1000\n\
+             [[neighbors]]\ninterface = \"eth3\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\nmax_prefixes_l2vpn_evpn = 0\n\
+             [[neighbors]]\ninterface = \"eth4\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\npeer_group = \"evpn-zero\"\n\
+             [[neighbors]]\ninterface = \"eth5\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\nmax_prefixes = 0\n",
+        )
+        .unwrap();
+        let unbound = |iface: &str, group: &str| crate::proto::NeighborState {
+            config: Some(crate::proto::NeighborConfig {
+                interface: iface.to_string(),
+                remote_asn: 65001,
+                peer_group: group.to_string(),
+                families: vec!["l2vpn_evpn".to_string()],
+                ..Default::default()
+            }),
+            discovery_state: crate::proto::NeighborDiscoveryState::AwaitingDiscovery as i32,
+            state: crate::proto::SessionState::Idle as i32,
+            ..Default::default()
+        };
+
+        // Group-inherited limit on unbound interface-only peer -> no warning.
+        assert!(
+            evpn_inbound_prefix_bound_check(
+                "eth0",
+                &unbound("eth0", "evpn-bounded"),
+                Some(65001),
+                Some(&doc),
+            )
+            .is_none()
+        );
+        // Direct limit on unbound interface-only peer -> no warning.
+        assert!(
+            evpn_inbound_prefix_bound_check("eth2", &unbound("eth2", ""), Some(65001), Some(&doc))
+                .is_none()
+        );
+        // Zero-valued direct/inherited EVPN or aggregate limit is still finite -> no warning.
+        assert!(
+            evpn_inbound_prefix_bound_check("eth3", &unbound("eth3", ""), Some(65001), Some(&doc))
+                .is_none()
+        );
+        assert!(
+            evpn_inbound_prefix_bound_check(
+                "eth4",
+                &unbound("eth4", "evpn-zero"),
+                Some(65001),
+                Some(&doc),
+            )
+            .is_none()
+        );
+        assert!(
+            evpn_inbound_prefix_bound_check("eth5", &unbound("eth5", ""), Some(65001), Some(&doc))
+                .is_none()
+        );
+        // Unbounded group on unbound interface-only peer -> warns.
+        let check = evpn_inbound_prefix_bound_check(
+            "eth1",
+            &unbound("eth1", "evpn-unbounded"),
+            Some(65001),
+            Some(&doc),
+        )
+        .unwrap();
+        assert_eq!(check.name, "peer.eth1.evpn_prefix_bound");
+        assert_eq!(check.status, CheckStatus::Warn);
+        // Missing effective config on unbound interface-only peer -> skips rather than false-warn.
+        assert!(
+            evpn_inbound_prefix_bound_check(
+                "eth1",
+                &unbound("eth1", "evpn-unbounded"),
+                Some(65001),
+                None,
+            )
+            .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn doctor_warns_on_unbounded_ibgp_and_rr_client_evpn_peers_end_to_end() {
+        let server = spawn_mock_server(None).await;
+        let state_dir = private_tempdir();
+        *server.state.config_effective_toml.lock().await = Some(format!(
+            "[global]\nasn = 65001\nruntime_state_dir = \"{}\"\n\
+             [peer_groups.evpn-limited]\nmax_prefixes_l2vpn_evpn = 5000\n\
+             [[neighbors]]\naddress = \"192.0.2.10\"\nremote_asn = 65001\nfamilies = [\"l2vpn_evpn\"]\n\
+             [[neighbors]]\naddress = \"192.0.2.11\"\nremote_asn = 65001\nroute_reflector_client = true\nfamilies = [\"l2vpn_evpn\"]\n\
+             [[neighbors]]\naddress = \"192.0.2.12\"\nremote_asn = 65001\npeer_group = \"evpn-limited\"\nfamilies = [\"l2vpn_evpn\"]\n\
+             [[neighbors]]\naddress = \"192.0.2.13\"\nremote_asn = 65001\nmax_prefixes = 2000\nfamilies = [\"l2vpn_evpn\"]\n\
+             [[neighbors]]\naddress = \"192.0.2.14\"\nremote_asn = 65002\nfamilies = [\"l2vpn_evpn\"]\n\
+             [[neighbors]]\naddress = \"192.0.2.15\"\nremote_asn = 65001\nfamilies = [\"ipv4_unicast\"]\n",
+            state_dir.path().display()
+        ));
+
+        let make_peer = |addr: &str, asn: u32, rr: bool, fams: &[&str]| {
+            let mut p = neighbor(
+                addr,
+                rustbgpd_api::proto::SessionState::Established as i32,
+                0,
+                "",
+            );
+            p.update_group = "group:1".to_string();
+            p.route_reflector_client = rr;
+            let cfg = p.config.as_mut().unwrap();
+            cfg.remote_asn = asn;
+            cfg.families = fams.iter().map(ToString::to_string).collect();
+            p.negotiated_session = Some(rustbgpd_api::proto::NegotiatedSessionState {
+                families: fams.iter().map(ToString::to_string).collect(),
+                ..Default::default()
+            });
+            p
+        };
+
+        // 192.0.2.10: unbounded iBGP EVPN -> warn
+        let p_ibgp = make_peer("192.0.2.10", 65001, false, &["l2vpn_evpn"]);
+        // 192.0.2.11: unbounded RR-client EVPN -> warn
+        let p_rr = make_peer("192.0.2.11", 65001, true, &["l2vpn_evpn"]);
+        // 192.0.2.12: iBGP EVPN with peer-group inherited max_prefixes_l2vpn_evpn -> ok
+        let mut p_group = make_peer("192.0.2.12", 65001, false, &["l2vpn_evpn"]);
+        p_group.config.as_mut().unwrap().peer_group = "evpn-limited".to_string();
+        p_group.inbound_prefix_limits = vec![rustbgpd_api::proto::InboundPrefixLimitState {
+            family: "l2vpn_evpn".to_string(),
+            stage: "accepted".to_string(),
+            limit: 5000,
+            ..Default::default()
+        }];
+        // 192.0.2.13: iBGP EVPN with aggregate max_prefixes only -> ok
+        let mut p_agg = make_peer("192.0.2.13", 65001, false, &["l2vpn_evpn"]);
+        p_agg.config.as_mut().unwrap().max_prefixes = 2000;
+        // 192.0.2.14: eBGP EVPN -> not warned by evpn_prefix_bound (covered by inbound_prefix_bound)
+        let p_ebgp = make_peer("192.0.2.14", 65002, false, &["l2vpn_evpn"]);
+        // 192.0.2.15: iBGP without EVPN -> ok
+        let p_no_evpn = make_peer("192.0.2.15", 65001, false, &["ipv4_unicast"]);
+        // 192.0.2.16: administratively disabled iBGP EVPN -> skipped
+        let mut p_disabled = make_peer("192.0.2.16", 65001, false, &["l2vpn_evpn"]);
+        p_disabled.admin_state = rustbgpd_api::proto::NeighborAdminState::ConfigAdminDown as i32;
+
+        *server.state.list_neighbors_response.lock().await =
+            vec![p_ibgp, p_rr, p_group, p_agg, p_ebgp, p_no_evpn, p_disabled];
+
+        let output_dir = private_tempdir();
+        let (code, manifest) =
+            run_doctor(&server.addr, &output_dir.path().join("bundle.tar.gz"), None).await;
+
+        assert_eq!(code, 0, "EVPN prefix-bound warnings are advisory");
+        for identity in ["192.0.2.10", "192.0.2.11"] {
+            let check = manifest_check(&manifest, &format!("peer.{identity}.evpn_prefix_bound"));
+            assert_eq!(check["status"], "warn");
+            assert!(check["detail"].as_str().unwrap().contains(identity));
+        }
+        assert_eq!(
+            manifest["checks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|check| check["name"]
+                    .as_str()
+                    .unwrap()
+                    .ends_with(".evpn_prefix_bound"))
+                .count(),
+            2
         );
     }
 }

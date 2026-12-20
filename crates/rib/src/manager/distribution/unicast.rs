@@ -239,10 +239,15 @@ enum Revalidation<T> {
 /// Keep a batch's verdicts only when the session validated against the very
 /// table the RIB holds (or neither has one). Any other combination, including
 /// a session table the RIB has not installed yet, yields the RIB's verdict.
-fn revalidation<T>(ours: Option<&Arc<T>>, sessions: Option<&Arc<T>>) -> Revalidation<T> {
+fn revalidation<T>(
+    ours: Option<&Arc<T>>,
+    sessions: Option<&std::sync::Weak<T>>,
+) -> Revalidation<T> {
     match (ours, sessions) {
         (None, None) => Revalidation::Keep,
-        (Some(ours), Some(sessions)) if Arc::ptr_eq(ours, sessions) => Revalidation::Keep,
+        (Some(ours), Some(sessions)) if std::ptr::eq(Arc::as_ptr(ours), sessions.as_ptr()) => {
+            Revalidation::Keep
+        }
         (ours, _) => Revalidation::With(ours.map(Arc::clone)),
     }
 }
@@ -1770,18 +1775,24 @@ impl RibManager {
         // the ranked multipath top-N — the single-best (path_id 0) diff
         // below would not describe it, so the diff is skipped with a
         // pointer at the per-candidate view.
-        if source.is_some() {
+        if let Some(source) = source {
             let existing = rib_out.and_then(|out| out.get(&prefix, explain.path_id));
-            let in_sync = existing.is_some_and(|existing| {
-                unicast_routes_equal_for_profile(
-                    existing,
-                    rib_out.and_then(|out| out.next_hop_override(&prefix, explain.path_id)),
-                    &post_policy_candidate,
-                    post_policy_action.as_ref(),
-                    target_is_ebgp,
-                    snapshot,
-                )
-            });
+            let source_matches = source.peer == LOCAL_PEER
+                || explain.path_id == 0
+                || rib_out.is_some_and(|out| {
+                    out.received_export_source(&prefix, explain.path_id) == source.path_id
+                });
+            let in_sync = source_matches
+                && existing.is_some_and(|existing| {
+                    unicast_routes_equal_for_profile(
+                        existing,
+                        rib_out.and_then(|out| out.next_hop_override(&prefix, explain.path_id)),
+                        &post_policy_candidate,
+                        post_policy_action.as_ref(),
+                        target_is_ebgp,
+                        snapshot,
+                    )
+                });
             explain.already_advertised = in_sync;
             if in_sync {
                 gate(
@@ -1907,6 +1918,36 @@ impl RibManager {
             snapshot,
             &mut explain.gates,
         ));
+        // An Add-Path rejection recorded under a prior wire key can be missed
+        // by key lookup once the wire empties and the candidate plans a fresh
+        // key; probe the post-policy wire form directly against the session
+        // encoder snapshot.
+        if source.is_some()
+            && explain.decision == ExplainDecision::Advertise
+            && !exact_exportable(
+                snapshot,
+                best,
+                &post_policy_candidate,
+                None,
+                post_policy_action.as_ref(),
+            )
+        {
+            let detail = "the active session's exact wire encoder rejected this post-policy route"
+                .to_string();
+            explain.decision = ExplainDecision::Deny;
+            explain.already_advertised = false;
+            explain.reasons = vec![ExplainReason {
+                code: "exact_export_rejected",
+                message: detail.clone(),
+            }];
+            gate(
+                &mut explain.gates,
+                "exact_export",
+                "exact_export_rejected",
+                Stop,
+                detail,
+            );
+        }
         explain
     }
 
@@ -2026,7 +2067,7 @@ impl RibManager {
         &mut self,
         peer: PeerId,
         announced: Vec<crate::route::Route>,
-        validated_with: Option<&rustbgpd_rpki::ValidationSnapshot>,
+        validated_with: Option<&crate::update::ValidationProvenance>,
     ) {
         let active_refresh = self
             .refresh_in_progress
@@ -2035,8 +2076,9 @@ impl RibManager {
             .unwrap_or_default();
         // The session computed each verdict from the same received path,
         // session context and eBGP/iBGP rule, so re-validate only when it
-        // did not use the RIB's own table. The message holds the session's
-        // tables, so a pointer match cannot be a reused allocation.
+        // did not use the RIB's own table. The message holds weak references
+        // to the session's tables, which keep their allocations from being
+        // reused, so a pointer match cannot be a different table.
         let vrp = revalidation(
             self.vrp_table.as_ref(),
             validated_with.and_then(|v| v.vrp_table.as_ref()),
@@ -3348,8 +3390,7 @@ impl RibManager {
         if changed {
             checkpoint();
             result.record_local_source(best, modified.path_id);
-            result.next_hop_override.push(nh_action);
-            result.announce.push(modified);
+            result.push_unicast(modified, nh_action, None);
         }
 
         // Clean up any stale multi-path entries if this prefix was previously
@@ -3641,8 +3682,7 @@ impl RibManager {
         if changed {
             checkpoint();
             result.record_local_source(best, modified.path_id);
-            result.next_hop_override.push(nh_action);
-            result.announce.push(modified);
+            result.push_unicast(modified, nh_action, None);
         }
 
         // Clean up any stale multi-path entries if this prefix was
@@ -3691,8 +3731,7 @@ pub(in crate::manager) fn lease_rejection(
 /// in-place replacement where it can:
 ///
 /// - a path already on the wire keeps its key: a local injection by its
-///   source path ID, a received path by its source peer (several paths of
-///   one peer take that peer's keys lowest first, in rank order);
+///   source path ID, a received path by its source peer and inbound path ID;
 /// - a path that newly blackholes (deferral-exempt, or carrying BLACKHOLE
 ///   after export policy; local or received) first takes over a departing
 ///   blackhole row's key, so one blackhole replaces another in place; then
@@ -3723,7 +3762,7 @@ pub(in crate::manager) fn lease_rejection(
 pub(in crate::manager) struct AddPathKeys {
     /// Local rows, sorted by source path ID.
     local_held: smallvec::SmallVec<[HeldLocalKey; 4]>,
-    /// Received rows outside a hold, sorted by (peer, key).
+    /// Received rows outside a hold, sorted by (peer, inbound path ID, key).
     peer_held: smallvec::SmallVec<[HeldPeerKey; 4]>,
     /// Keys whose row is leaving, each pool sorted ascending and consumed
     /// from `*_next`: blackhole rows whose intent left, then other rows.
@@ -3761,10 +3800,13 @@ pub(in crate::manager) struct AddPathKeys {
     hold: bool,
 }
 
-/// A received row on the wire, by its source peer.
+/// A received row on the wire, by its source peer and inbound path ID.
 #[derive(Clone, Copy)]
 struct HeldPeerKey {
     peer: PeerId,
+    /// Inbound path ID of the source route holding this wire key (`0` when
+    /// inbound ID is 0 or not recorded).
+    source_path_id: u32,
     key: u32,
     /// The row carries BLACKHOLE.
     blackholing: bool,
@@ -3819,7 +3861,7 @@ impl AddPathKeys {
         let local = if hold { ribs.get(&LOCAL_PEER) } else { None };
         // One prefix-index probe; a stored row's path ID is its key, and
         // only a local row needs its provenance looked up.
-        for route in rib_out.iter_prefix(prefix) {
+        for (route, received_source) in rib_out.iter_prefix_with_received_source(prefix) {
             checkpoint();
             let path_id = route.path_id;
             keys.occupied.push(path_id);
@@ -3854,6 +3896,7 @@ impl AddPathKeys {
             } else if route.peer != LOCAL_PEER {
                 keys.peer_held.push(HeldPeerKey {
                     peer: route.peer,
+                    source_path_id: received_source,
                     key: path_id,
                     blackholing: carries_blackhole,
                     taken: false,
@@ -3864,7 +3907,7 @@ impl AddPathKeys {
         }
         keys.local_held.sort_unstable_by_key(|held| held.source);
         keys.peer_held
-            .sort_unstable_by_key(|held| (held.peer, held.key));
+            .sort_unstable_by_key(|held| (held.peer, held.source_path_id, held.key));
         keys
     }
 
@@ -3956,7 +3999,7 @@ impl AddPathKeys {
 
     /// The key a staged path keeps, called in rank order before
     /// [`Self::assign_changed`]: a local path's row by source path ID, a
-    /// received path's peer's lowest untaken row. `Err` carries the path's
+    /// received path by peer and inbound path ID. `Err` carries the path's
     /// own row's key when it changed class, `None` when it holds no row; its
     /// key is planned once every staged path has been seen.
     pub(in crate::manager) fn keep(
@@ -3970,16 +4013,9 @@ impl AddPathKeys {
             self.local_held[at].taken = true;
             (self.local_held[at].key, self.local_held[at].blackholing)
         } else {
-            // A peer's rows are taken lowest first, so its taken rows lead
-            // its run.
-            let first = self
-                .peer_held
-                .partition_point(|held| held.peer < route.peer);
-            let run = self.peer_held[first..].partition_point(|held| held.peer == route.peer);
-            let at = first + self.peer_held[first..first + run].partition_point(|held| held.taken);
-            if at == first + run {
-                return Err(None);
-            }
+            let at = self
+                .held_peer(route.peer, route.path_id, blackholing)
+                .ok_or(None)?;
             self.peer_held[at].taken = true;
             (self.peer_held[at].key, self.peer_held[at].blackholing)
         };
@@ -4122,6 +4158,20 @@ impl AddPathKeys {
         );
     }
 
+    /// The received row `(peer, source)` holds.
+    fn held_peer(&self, peer: PeerId, source: u32, blackholing: bool) -> Option<usize> {
+        let first = self
+            .peer_held
+            .partition_point(|held| (held.peer, held.source_path_id) < (peer, source));
+        let run = self.peer_held[first..]
+            .iter()
+            .take_while(|held| held.peer == peer && held.source_path_id == source)
+            .count();
+        (first..first + run)
+            .find(|&at| !self.peer_held[at].taken && self.peer_held[at].blackholing == blackholing)
+            .or_else(|| (first..first + run).find(|&at| !self.peer_held[at].taken))
+    }
+
     /// The local row `source` holds. During a hold one source may hold two
     /// rows, its RTBH row and the frozen ordinary row it left: prefer the
     /// row of its current class.
@@ -4257,9 +4307,14 @@ fn stage_multipath_row(
     out: &mut UnicastDistributionResult,
     checkpoint: &mut impl FnMut(),
 ) {
+    let received_source =
+        (candidate.peer != LOCAL_PEER && modified.path_id != 0).then_some(candidate.path_id);
     let changed = force
         || rib_out.local_export_source(prefix, modified.path_id)
             != crate::adj_rib_out::LocalExportSource::from_route(candidate)
+        || received_source.is_some_and(|source| {
+            rib_out.received_export_source(prefix, modified.path_id) != source
+        })
         || rib_out
             .get(prefix, modified.path_id)
             .is_none_or(|existing| {
@@ -4275,8 +4330,7 @@ fn stage_multipath_row(
     if changed {
         checkpoint();
         out.record_local_source(candidate, modified.path_id);
-        out.next_hop_override.push(nh_action);
-        out.announce.push(modified);
+        out.push_unicast(modified, nh_action, received_source);
     }
 }
 
@@ -4480,8 +4534,7 @@ impl PcbWalk {
         if changed {
             checkpoint();
             out.record_local_source(candidate, modified.path_id);
-            out.next_hop_override.push(nh_action);
-            out.announce.push(modified);
+            out.push_unicast(modified, nh_action, None);
         }
         false
     }

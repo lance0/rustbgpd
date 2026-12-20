@@ -738,7 +738,7 @@ impl LazyRibBudget {
 }
 
 /// The producer whose FIFO must precede a selective withdrawal.
-enum DynamicImportOwner {
+enum RetainedImportOwner {
     Session(tokio::sync::mpsc::Sender<rustbgpd_transport::PeerCommand>),
     Retired(rustbgpd_transport::handle::RibRegistrationState),
 }
@@ -2401,8 +2401,18 @@ impl PeerManager {
         debug_assert!(self.import_retention_scope.is_some());
         self.import_retention_scope = None;
         if !committed {
-            self.discard_pending_import_retention();
-            return Ok(());
+            if self.config_snapshot_staged {
+                // The transaction owner restores the prior snapshot and
+                // settles its exposed retained members after that restore.
+                self.discard_pending_import_retention();
+                return Ok(());
+            }
+            return self.rollback_import_retention().await.map_err(|message| {
+                PolicySnapshotFailure::ambiguous_code(
+                    RuntimeConfigPolicyFailureCode::RollbackPendingDebt,
+                    message,
+                )
+            });
         }
         if self.config_snapshot_staged {
             // The config transaction owns the next persistence boundary; its
@@ -2429,8 +2439,8 @@ impl PeerManager {
             return;
         }
         self.pending_import_retention.remove(peer_key);
-        if self.collect_dynamic_import_claim(peer_key) {
-            // The dynamic batch needs the RIB's reply, not just admission
+        if self.collect_retained_import_claim(peer_key) {
+            // The selective withdrawal needs the RIB's reply, not just admission
             // to the session FIFO. It shares the fan-out's RIB deadline.
             return;
         }
@@ -2464,10 +2474,11 @@ impl PeerManager {
     /// generation and durable transaction failures fence for restart.
     pub(super) async fn commit_import_retention(&mut self) -> Result<(), PolicySnapshotFailure> {
         let mut claims = std::mem::take(&mut self.pending_import_retention);
+        self.clear_rollback_marks();
         claims.extend(self.outstanding_import_retention.iter().cloned());
-        claims.retain(|key| !self.collect_dynamic_import_claim(key));
+        claims.retain(|key| !self.collect_retained_import_claim(key));
         let mut failures = Vec::new();
-        self.retry_dynamic_imports(&mut LazyRibBudget::default(), &mut failures)
+        self.retry_retained_imports(&mut LazyRibBudget::default(), &mut failures)
             .await;
         let mut unconfirmed: Vec<_> = failures
             .into_iter()
@@ -2498,16 +2509,27 @@ impl PeerManager {
     /// Decide under the session's replay lock. If commit wins, the session
     /// withholds GR on a later drop. Otherwise the bound supplier may be
     /// this actor (idle notice still queued) or its retired predecessor.
-    fn collect_dynamic_import_claim(&mut self, key: &PeerKey) -> bool {
-        let Some(managed) = self.peers.get(key).filter(|m| m.is_dynamic) else {
+    fn collect_retained_import_claim(&mut self, key: &PeerKey) -> bool {
+        let Some(managed) = self.peers.get(key) else {
             return false;
         };
-        if let Some(through) = managed.handle().commit_import_retention_claim() {
+        let through = if managed.is_dynamic {
+            managed.handle().commit_import_retention_claim()
+        } else {
+            // A static takeover can inherit a bound claim or bind the old
+            // supplier itself before Established. Only a retired supplier
+            // can bypass the session's own ordered purge.
+            let Some(through) = managed.handle().take_inherited_import_supplier() else {
+                return false;
+            };
+            Some(through)
+        };
+        if let Some(through) = through {
             let peer = managed
                 .transport_config
                 .rib_peer
                 .get()
-                .expect("a retained dynamic connection has a resolved RIB identity");
+                .expect("a retained connection has a resolved RIB identity");
             self.retention
                 .pending_imports
                 .insert(key.clone(), (peer, through));
@@ -2521,7 +2543,7 @@ impl PeerManager {
     /// retrying it here would turn a known partial into a restart.
     pub(super) async fn settle_snapshot_imports(&mut self) -> Result<(), String> {
         let mut failures = Vec::new();
-        self.settle_dynamic_imports(&mut LazyRibBudget::default(), &mut failures)
+        self.settle_retained_imports(&mut LazyRibBudget::default(), &mut failures)
             .await;
         if failures.is_empty() {
             return Ok(());
@@ -2585,34 +2607,39 @@ impl PeerManager {
         }
     }
 
-    async fn retry_dynamic_imports(
+    async fn retry_retained_imports(
         &mut self,
         budget: &mut LazyRibBudget,
         failures: &mut Vec<(PeerKey, String)>,
     ) -> usize {
         self.take_dynamic_import_retries(ImportRetry::Unconfirmed);
-        self.settle_dynamic_imports(budget, failures).await
+        self.settle_retained_imports(budget, failures).await
     }
 
     /// Also report whether the live external honor fan-out already
     /// counted this address, even if a reconnect now owns it.
-    fn dynamic_import_owner(
+    fn retained_import_owner(
         &mut self,
         key: &PeerKey,
         peer: PeerId,
         through: u64,
-    ) -> Option<(DynamicImportOwner, bool)> {
+    ) -> Option<(RetainedImportOwner, bool)> {
         let live = self.peers.get(key);
         let counted = live.is_some_and(|p| p.remote_asn != self.local_asn);
-        if let Some(primary) = live.filter(|m| {
-            m.is_dynamic
-                && m.session_id() == through
-                && m.transport_config.rib_peer.get() == Some(peer)
-        }) {
+        let matching = live.filter(|m| m.transport_config.rib_peer.get() == Some(peer));
+        if let Some(successor) = matching.filter(|m| !m.is_dynamic) {
+            // Static takeovers inherit the stopped supplier's delivery gate.
+            // The successor's own FIFO cannot acknowledge its predecessor's ID.
+            return Some((
+                RetainedImportOwner::Retired(successor.handle().rib_registration_state()),
+                counted,
+            ));
+        }
+        if let Some(primary) = matching.filter(|m| m.session_id() == through) {
             // delivered() only covers a tail handed off at task exit.
             // Before then, the actor's own FIFO can still hold the GR.
             return Some((
-                DynamicImportOwner::Session(primary.handle().commands_sender()),
+                RetainedImportOwner::Session(primary.handle().commands_sender()),
                 counted,
             ));
         }
@@ -2624,7 +2651,7 @@ impl PeerManager {
             retained.check_at = Some(tokio::time::Instant::now());
         }
         Some((
-            DynamicImportOwner::Retired(retained.retired.0.clone()),
+            RetainedImportOwner::Retired(retained.retired.0.clone()),
             counted,
         ))
     }
@@ -2632,7 +2659,7 @@ impl PeerManager {
     /// The address may now have a new speaker, and even the same speaker
     /// may have restarted again. Wait for its current teardown tail, but
     /// end only suppliers up to the registration captured by the edit.
-    async fn settle_dynamic_imports(
+    async fn settle_retained_imports(
         &mut self,
         budget: &mut LazyRibBudget,
         failures: &mut Vec<(PeerKey, String)>,
@@ -2649,7 +2676,7 @@ impl PeerManager {
         let mut additional = 0;
         let mut ends = Vec::with_capacity(claims.len());
         for (key, (peer, through)) in claims {
-            let Some((owner, counted)) = self.dynamic_import_owner(&key, peer, through) else {
+            let Some((owner, counted)) = self.retained_import_owner(&key, peer, through) else {
                 continue;
             };
             additional += usize::from(!counted);
@@ -2658,7 +2685,7 @@ impl PeerManager {
                 let end = async {
                     let (reply, answer) = oneshot::channel();
                     match owner {
-                        DynamicImportOwner::Session(commands) => {
+                        RetainedImportOwner::Session(commands) => {
                             // timeout_at polls ready work before its timer.
                             // A slot can also free while this batch is suspended.
                             if tokio::time::Instant::now() >= deadline {
@@ -2676,7 +2703,7 @@ impl PeerManager {
                                 reply,
                             });
                         }
-                        DynamicImportOwner::Retired(registration) => {
+                        RetainedImportOwner::Retired(registration) => {
                             registration.delivered().await;
                             admit_rib_command_before(
                                 rib_tx,
@@ -2684,6 +2711,7 @@ impl PeerManager {
                                 RibUpdate::EndRetainedThrough {
                                     peer,
                                     through,
+                                    before_redial: None,
                                     reply,
                                 },
                             )
@@ -2750,6 +2778,9 @@ impl PeerManager {
     ) -> Result<(), rustbgpd_transport::PeerCommandError> {
         let settled = self.end_import_changed_retention_claim(peer_key).await;
         if settled.is_ok() {
+            if let Some(peer) = self.peers.get(peer_key) {
+                peer.handle().retained_connection_state().settle_redial();
+            }
             self.outstanding_import_retention.remove(peer_key);
         } else {
             self.outstanding_import_retention.insert(peer_key.clone());
@@ -2757,10 +2788,64 @@ impl PeerManager {
         settled
     }
 
+    /// After a transaction rollback restored the prior config, withdraw only
+    /// the retained dynamic routes whose session could have accepted the
+    /// discarded policy. Members that were already down before the change
+    /// drop their forward claim and keep their rows and deadline. Older
+    /// committed retries stay outstanding.
+    pub(super) async fn rollback_import_retention(&mut self) -> Result<(), String> {
+        for key in &self.pending_import_retention {
+            if !self.outstanding_import_retention.contains(key)
+                && let Some(peer) = self.peers.get(key)
+            {
+                peer.handle().retained_connection_state().settle_redial();
+            }
+        }
+        self.pending_import_retention.clear();
+        self.retention.claim_on_retirement.clear();
+        let mut forward = std::mem::take(&mut self.retention.pending_imports);
+        let mut exposed = std::collections::BTreeMap::new();
+        for (key, retained) in &self.retained_dynamic {
+            if !retained.rollback_purge || !retained.theirs {
+                continue;
+            }
+            let claim = retained.slot.get().zip(retained.last_session);
+            forward.remove(key);
+            let Some(claim) = claim else {
+                continue;
+            };
+            exposed.insert(key.clone(), claim);
+        }
+        self.clear_rollback_marks();
+        self.retention.pending_imports = exposed;
+        if self.retention.pending_imports.is_empty() {
+            return Ok(());
+        }
+        let mut failures = Vec::new();
+        self.settle_retained_imports(&mut LazyRibBudget::default(), &mut failures)
+            .await;
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures
+                .into_iter()
+                .map(|(peer, reason)| format!("{peer}: {reason}"))
+                .collect::<Vec<_>>()
+                .join("; "))
+        }
+    }
+
     /// The transaction never committed. Drop its forward claims here; the
     /// actors settle the restore separately, including any replay still due.
     /// Outstanding claims from earlier committed transactions stay owed.
     pub(super) fn discard_pending_import_retention(&mut self) {
+        for key in &self.pending_import_retention {
+            if !self.outstanding_import_retention.contains(key)
+                && let Some(peer) = self.peers.get(key)
+            {
+                peer.handle().retained_connection_state().settle_redial();
+            }
+        }
         self.pending_import_retention.clear();
         self.retention.pending_imports.clear();
         self.retention.claim_on_retirement.clear();
@@ -2783,13 +2868,20 @@ impl PeerManager {
         let commands = managed.handle().commands_sender();
         let (reply_tx, reply_rx) = oneshot::channel();
         let round_trip = async move {
+            use rustbgpd_transport::PeerCommandError;
             commands
                 .send(rustbgpd_transport::PeerCommand::PurgeImportRetention { reply: reply_tx })
                 .await
-                .map_err(|_| rustbgpd_transport::PeerCommandError::SessionExited)?;
-            reply_rx
-                .await
-                .map_err(|_| rustbgpd_transport::PeerCommandError::ReplyDropped)?
+                .map_err(|_| PeerCommandError::SessionExited)?;
+            let lost = |_| PeerCommandError::ReplyDropped;
+            if let Some(receipt) = reply_rx.await.map_err(lost)??
+                && receipt.await.map_err(lost)? == rustbgpd_rib::RetainedEnd::Unproven
+            {
+                return Err(PeerCommandError::CommandFailed(
+                    "retained route supplier unproven".to_owned(),
+                ));
+            }
+            Ok(())
         };
         let result = match self
             .hot_apply_session_policy(round_trip, "purge_import_retention")
@@ -2817,19 +2909,27 @@ impl PeerManager {
     /// failed transaction drops the claim with its scope instead of purging
     /// rows the restore put back.
     ///
-    /// Include an Established install until replay settles. A disconnect
-    /// before the commit binds a retention; after commit the session owns
-    /// the decision at disconnect.
+    /// Every changed dynamic member belongs here until the outer commit or
+    /// rollback, whether or not its replay has settled: a retirement during
+    /// the uncommitted change decides rollback exposure from this membership.
+    /// Static members keep recording only a captured claim.
     pub(super) fn record_import_retention(&mut self, claimed: bool, peer_key: &PeerKey) {
         if !claimed {
             return;
         }
-        if self
-            .peers
-            .get(peer_key)
-            .is_some_and(|managed| managed.handle().capture_import_retention_claim())
-        {
+        let tracked = self.peers.get(peer_key).is_some_and(|managed| {
+            managed.is_dynamic || managed.handle().capture_import_retention_claim()
+        });
+        if tracked {
             self.pending_import_retention.insert(peer_key.clone());
+        }
+    }
+
+    /// End rollback exposure for every retained record. The enclosing commit
+    /// or rollback, or a superseded stage, owns this boundary.
+    pub(super) fn clear_rollback_marks(&mut self) {
+        for retained in self.retained_dynamic.values_mut() {
+            retained.rollback_purge = false;
         }
     }
 
@@ -4467,18 +4567,25 @@ impl PeerManager {
                 }
                 outcome
             }
-            Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply) => {
+            Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { prepared_batch }) => {
                 phase_timings.authoritative_fallback = true;
-                // Keep the initial handoff's ordered discard. After a cut
-                // the destination is live: settle only the suffix's proof,
-                // once, even if the authoritative batch then fails.
-                if let Some(id) = prepared_id.take() {
-                    self.discard_prepared_export_destination(
-                        targets[start],
-                        (start != 0).then_some(id),
-                    )
-                    .await;
-                }
+                let settle_after = if let Some(batch) = prepared_batch {
+                    prepared_id = None;
+                    Some(batch)
+                } else {
+                    // Keep the initial handoff's ordered discard when the RIB
+                    // did not hand a prepared destination forward. After a cut
+                    // the destination is live: settle only the suffix's proof,
+                    // once, even if the authoritative batch then fails.
+                    if let Some(id) = prepared_id.take() {
+                        self.discard_prepared_export_destination(
+                            targets[start],
+                            (start != 0).then_some(id),
+                        )
+                        .await;
+                    }
+                    None
+                };
                 // A refused promotion still bounds each synchronous RIB
                 // command. The session legs have already run exactly once.
                 let width = if remainder {
@@ -4500,6 +4607,10 @@ impl PeerManager {
                     if result.is_err() {
                         break;
                     }
+                }
+                if let Some(batch) = settle_after {
+                    self.discard_prepared_export_destination(targets[start], Some(batch))
+                        .await;
                 }
                 result
             }
@@ -4864,7 +4975,11 @@ impl PeerManager {
         promoted: bool,
     ) -> Result<ExportPolicyCohortOutcome, String> {
         use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
-        let handoff = Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply);
+        let handoff = Ok(
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None,
+            },
+        );
         let Some(id) = preparation else {
             self.metrics.record_rib_paced_fallback(
                 PacedJob::DestinationPrestage,
@@ -8538,6 +8653,8 @@ impl PeerManager {
             max_prefixes_ipv4_flowspec: None,
             max_prefixes_ipv6_flowspec: None,
             max_prefixes_rtc: None,
+            max_prefixes_linkstate: None,
+            max_prefixes_linkstate_vpn: None,
             max_prefix_action: None,
             max_prefix_warning_percent: None,
             max_prefixes_out_ipv4_unicast: None,
@@ -8682,7 +8799,7 @@ impl PeerManager {
         if self.import_retention_scope.is_some() || self.config_snapshot_staged {
             return 0;
         }
-        self.retry_dynamic_imports(budget, failures).await
+        self.retry_retained_imports(budget, failures).await
     }
 
     /// This fan-out and [`Self::set_honor_blackhole`] open no

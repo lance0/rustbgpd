@@ -84,8 +84,14 @@ mod scripted_socket;
 mod vlan_tunnel;
 
 pub use links::{read_addresses, read_links};
+#[cfg(test)]
+pub(crate) use managed_netdev::settle_svd_tunnel_add;
 #[cfg(debug_assertions)]
 pub use request::FdbRequestCounts;
+#[cfg(test)]
+pub(crate) use request::LOOKUP_TIMEOUT;
+#[cfg(test)]
+pub(crate) use vlan_tunnel::run_port_vlan_dump;
 
 type ObservationDropHook = Arc<dyn Fn(&'static str) + Send + Sync + 'static>;
 

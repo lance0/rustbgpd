@@ -3,7 +3,7 @@
 This changelog covers the independently versioned `rustbgpd-rpki` crate.
 Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 
-## 0.12.0 - 2026-12-19
+## 0.12.0 - 2026-12-20
 
 - **Breaking:** validation methods now use wire 0.30 types, including
   `Prefix` and `RpkiValidation`. Upgrade direct `rustbgpd-wire` dependencies
@@ -11,6 +11,8 @@ Daemon and workspace changes remain in the repository-level `CHANGELOG.md`.
 - On an empty serial update for an existing cache, `VrpManager` advances
   the accepted epoch and expiry without rebuilding the VRP and ASPA tables.
   As before, the first accepted table publishes even if it is empty.
+- `RtrClient::with_record_limit_observer` reports each session refused for
+  exceeding a record limit. `RecordLimitKind` names the limit.
 
 - `VrpTable::validate` and `VrpTable::validate_origin` now refuse to match an
   AS0 VRP against origin AS `0` (RFC 6811 §2), returning `Invalid` whenever a

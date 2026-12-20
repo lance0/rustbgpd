@@ -884,7 +884,18 @@ credential paths. Symlinks are followed and their target is judged.
 | Readable or writable by a group other than the daemon's | `token_file`; listener and dial-out `tls_key_file` | Accepted with a warning |
 
 Mode `0600` owned by the daemon user, or `0640` owned by `root:<daemon group>`
-(the packaged config pattern, `root:rustbgpd`), passes silently. A warning
+(the packaged config pattern, `root:rustbgpd`), passes silently. On Linux, the
+single ACL exception is a root-owned mode `0440` secret whose
+`system.posix_acl_access` contains exactly the read-only entry for the daemon's
+uid (the pattern systemd `LoadCredential=` uses under `DynamicUser=`); it
+passes silently as an exception to the mode and owner rules above. This is not
+a general ACL check: a file that already passes those rules is accepted without
+reading its ACL, and a file that fails them with any other ACL (including any
+extra user or group entry or write permission) still warns. Container secret
+defaults (Kubernetes secret volumes
+commonly mount files as 0644 root-owned, and Docker Swarm secrets as 0444) are
+readable by every user inside the container, so they warn but are accepted;
+prefer a daemon-owned 0600 copy or 0640 owned by `root:<daemon group>`. A warning
 names the file, its mode and owner, and the remedy. Listener warnings are
 logged once per load or reload as `grpc_credential_file_permissions`, never per
 request, and count toward `--check --strict`, which exits 1 on a warning.
@@ -893,9 +904,8 @@ checks `credentials.gnmi_dialout.targets[i].<field>`. Dial-out permission
 warnings are reported by doctor and connection reads; they do not count toward
 `--check --strict`. Certificates, CA bundles and CRLs are public and are
 checked for regular-file type, world-writable mode, and size.
-Warnings rather than refusals
-keep existing deployments that mount a shared token, such as the lab and
-Compose examples, running while they are tightened.
+Warnings rather than refusals keep existing deployments that mount a shared
+token, such as container secret defaults, running while they are tightened.
 
 **ADR-0064 principals:** `principal` gives `grpc_authz` records a stable
 operator-controlled identity, and it is
@@ -1093,6 +1103,8 @@ complete atomic block. There is no probe or automatic legacy fallback.
 | `max_prefixes_ipv4_flowspec` | u32 | no | -- | IPv4 `FlowSpec` (AFI 1/SAFI 133) sibling of `max_prefixes_l3vpn_ipv4_unicast` |
 | `max_prefixes_ipv6_flowspec` | u32 | no | -- | IPv6 `FlowSpec` (AFI 2/SAFI 133) sibling of `max_prefixes_l3vpn_ipv4_unicast` |
 | `max_prefixes_rtc` | u32 | no | -- | RT-Constrain (AFI 1/SAFI 132) sibling of `max_prefixes_l3vpn_ipv4_unicast` |
+| `max_prefixes_linkstate` | u32 | no | -- | Maximum distinct accepted BGP-LS objects (AFI 16388/SAFI 71). Inherits from the peer group. In `block` mode set each negotiated family's limit separately; the aggregate is not allowed |
+| `max_prefixes_linkstate_vpn` | u32 | no | -- | Maximum distinct accepted BGP-LS VPN objects (AFI 16388/SAFI 72), including the route distinguisher in each key. Inherits from the peer group and is independent of `max_prefixes_linkstate` |
 | `max_prefix_action`    | string   | no       | `"shutdown"` | What a crossed max-prefix bound does. `"shutdown"`: Cease/1 teardown and latch (plus the optional `max_prefix_restart_seconds` timed restart). `"block"`: net-new prefixes beyond a full bound are withheld (never installed; the episode is counted once in `bgp_max_prefix_blocked_total`) while the session stays Established; a prefix already accepted still takes attribute changes and new Add-Path identities. Usage falling below the bound, removing the bound, or leaving `block` ends the episode and requests one route refresh so the peer replays what was withheld. Without negotiated route refresh, peer reannouncement or a session reset is required. `"warning"`: warn once per crossing at the bound and keep accepting. `block` applies to the per-family bounds (unicast and the non-unicast `max_prefixes_<family>` keys) and requires the aggregate `max_prefixes` to be unset; `block` and `warning` exclude `max_prefix_restart_seconds`. Inherits from the peer group (ADR-0108 amendment) |
 | `max_prefix_warning_percent` | u8 | no      | --      | Warning threshold as a percentage (1..=100) of every finite max-prefix bound, independent of `max_prefix_action`. Crossing it (usage ≥ percent of the bound) emits one warn log line, one `max_prefix_warning` session event, and one `bgp_max_prefix_warning_total` increment; the latch re-arms when usage falls back under the threshold. Never a teardown. Inherits from the peer group |
 | `max_prefixes_out_ipv4_unicast` | non-zero u32 | no | -- | Maximum distinct IPv4-unicast prefixes advertised **to** this peer (ADR-0113). Excess prefixes are withheld while the session stays Established; no NOTIFICATION is sent. Counts prefixes, not paths: every Add-Path identity for one NLRI shares a slot |
@@ -2343,12 +2355,13 @@ description = "ipv6-peer"
 `"ipv6_unicast"` are configured for a neighbor, rustbgpd automatically
 advertises the Extended Next Hop capability. If negotiated, IPv4 unicast
 routes may be exchanged via `MP_REACH_NLRI` / `MP_UNREACH_NLRI` using an
-IPv6 next hop. For eBGP exports, next-hop self and injected next-hop-self
-routes, `local_ipv6_nexthop` (if configured) is used as the IPv6 self
-next-hop; otherwise the local IPv6 socket address is used when available.
-With neither, IPv4 unicast routes are still sent, in the body NLRI with the
-local IPv4 address as `NEXT_HOP`, except on a scoped link-local session; a
-reload that sets `local_ipv6_nexthop` moves them to the IPv6 next hop.
+IPv6 next hop. When rustbgpd advertises its own address (ordinary eBGP,
+next-hop self or injected self routes), IPv4 transport uses the local IPv4
+socket address in classic `NEXT_HOP`, even if `local_ipv6_nexthop` is set.
+IPv6 transport, including unnumbered sessions, uses `local_ipv6_nexthop`
+when configured, otherwise the local IPv6 socket address. To advertise a
+specific IPv6 next hop for IPv4 routes over IPv4 transport, set it explicitly
+with `set_next_hop` in export policy.
 
 Without Extended Next Hop, an IPv6-transport session has no local IPv4
 address. An IPv4 unicast route that needs one (the eBGP rewrite, next-hop
@@ -2361,7 +2374,7 @@ sent. Other families are unaffected. `rustbgpd --check` warns about eBGP
 neighbors on IPv6 transport that carry `ipv4_unicast`, conditionally, since
 only the peer's OPEN shows whether Extended Next Hop is negotiated.
 
-An eBGP session with neither (for example IPv6 unicast
+An eBGP session without a usable IPv6 next hop (for example IPv6 unicast
 over IPv4 transport) withholds the IPv6 unicast family from export until a
 reload supplies `local_ipv6_nexthop`, which restores the family without a
 session reset. It logs one WARN and counts the session in
@@ -3085,11 +3098,11 @@ unlimited, and present non-zero is active with that finite limit.
 distributes multiple candidate paths per prefix to this peer, sorted by
 best-path preference. Rank picks which `send_max` paths are sent; a path
 keeps its path ID while it is sent, and a new path takes the lowest free ID,
-so path ID 1 is not necessarily the best path. Received paths keep their
-source peer's IDs, lowest first in rank order, so when one peer contributes
-several paths, one leaving can move a survivor to that peer's lowest ID and
-two of its paths swapping rank swap their IDs. Split horizon, iBGP
-suppression, and per-candidate export policy are evaluated for each path.
+so path ID 1 is not necessarily the best path. Local paths match by injection
+path ID and received paths match by source peer and inbound path ID, so
+rank swaps or a same-peer sibling leaving do not renumber surviving paths.
+Split horizon, iBGP suppression, and per-candidate export policy are evaluated
+for each path.
 
 Both IPv4 and IPv6 unicast are supported. See [ADR-0033](../adr/0033-add-path.md).
 
@@ -3356,8 +3369,13 @@ view. A filter received while the session is waiting for its outbound sender
 applies to that first advertisement. ORF entries follow prefix-list semantics.
 The first matching entry in sequence order wins. A non-empty list denies a
 prefix with no match. An empty or removed list permits all prefixes.
-`DEFER` installs the filter state but waits for a later immediate or
-plain ROUTE-REFRESH to sweep advertisements and withdrawals.
+Valid `DEFER` updates install the filter at once and hold back only the full
+resend (a malformed group still resets the installed list and forces a resync
+even with `DEFER`). Route changes in the meantime use the new filter: for
+single-best receivers when the best path changes, and for Add-Path,
+per-client-best, and resolved-ORR receivers on any candidate update of the
+prefix. As receiver, rustbgpd re-evaluates the remaining prefixes when an
+`IMMEDIATE` ORF message or a plain `ROUTE-REFRESH` arrives (RFC 5291 section 6).
 
 Each peer and AFI/SAFI can retain at most **4,096 Address-Prefix ORF entries**,
 including entries accumulated across `DEFER` updates. Replacing an existing
@@ -3473,14 +3491,95 @@ FlowSpec routes pass through the same policy engine as unicast routes:
 import/export policy, iBGP split-horizon, and route reflector rules all
 apply. See [ADR-0035](../adr/0035-flowspec.md).
 
-Received FlowSpec rules are unbounded unless the neighbor sets
-`max_prefixes_ipv4_flowspec` or `max_prefixes_ipv6_flowspec`; set them for a
-FlowSpec peer that is not fully trusted. The bounds count rules, not bytes.
-Each rule refers to at most one UPDATE's path attributes (under 64 KiB with
-Extended Messages, plus what import or export policy adds), and rules with
-equal attributes share one copy. The rule bound therefore also limits the
-attribute memory that peer's rules can hold in the Adj-RIB-In, the Loc-RIB and
-each neighbor's Adj-RIB-Out.
+#### Limits and memory growth
+
+Received FlowSpec rules are unbounded unless the neighbor configures an
+enforcing limit with `max_prefixes_ipv4_flowspec`, `max_prefixes_ipv6_flowspec`,
+or the aggregate `max_prefixes`; set them for a FlowSpec peer that is not fully
+trusted. Whether a limit actually bounds received rules depends on
+`max_prefix_action`:
+
+- `"shutdown"` (default) enforces both per-family and aggregate limits by
+  tearing down the session when exceeded (with optional timed restart when
+  `max_prefix_restart_seconds` is set).
+- `"block"` enforces per-family limits only (configuration validation rejects
+  combining `"block"` with the aggregate `max_prefixes`) by withholding net-new
+  rules above the limit while keeping the session up.
+- `"warning"` only logs and counts threshold crossings; it does not bound
+  received rules and continues accepting rules indefinitely.
+
+The bounds count rules, not bytes. Each rule refers to at most one UPDATE's
+path attributes (under 64 KiB with Extended Messages, plus what import or
+export policy adds), and received rules with equal attributes share one
+interned copy across peers and families.
+
+Because a FlowSpec rule is a variable-length list of match components (with
+numeric and bitmask components each holding a list of operator terms, while
+prefix components are stored inline), FlowSpec memory does not scale only with
+rule count: rule match payloads are cloned by value into each table key and
+route value rather than reference-counted, whereas path attributes are
+reference-counted.
+
+- **Per rule (received or injected):**
+  - Every stored map entry (`Adj-RIB-In`, `Loc-RIB`, and `Adj-RIB-Out`) holds
+    the rule's components and operator terms in both its map key and its route
+    value.
+  - Received FlowSpec does not negotiate Add-Path, so each advertising peer
+    contributes at most one path per distinct rule. For each peer-received rule,
+    memory grows with the number of advertising peers times the rule's
+    components and operator terms: one accepted-rule key in the sending
+    session's prefix-limit tracking set, one `Adj-RIB-In` entry per advertising
+    peer, and one `Loc-RIB` entry per distinct selected rule across all peers.
+  - Path attributes grow with the number of distinct received attribute sets
+    across the daemon (interned and shared across `Adj-RIB-In`, `Loc-RIB`, and
+    unmodified exports). If import policy rewrites `AS_PATH`, the route also
+    keeps a shared reference to the received `AS_PATH`. Locally API-injected
+    rules (global or VPN FlowSpec) occupy local `Adj-RIB-In` and `Loc-RIB` the
+    same way, add an ownership-index entry when leased, and keep one attribute
+    allocation per injected rule (shared across local `Adj-RIB-In`, `Loc-RIB`,
+    and unmodified exports for that rule).
+  - When `[flowspec] validation = "rfc9117"` is enabled, each distinct global
+    (SAFI 133) rule adds one candidate-index key, one candidate record per
+    advertising source referencing the shared attributes, and — if the rule has
+    a destination-prefix component — one rule copy in the destination-prefix
+    index. VPN FlowSpec (SAFI 134) rules do not enter this index.
+  - Transient per-source sets also retain rule keys while active: locally added
+    `LLGR_STALE` tags during LLGR retention and stale-key sets during an
+    Enhanced Route Refresh.
+
+- **Per receiving peer:**
+  - FlowSpec does not use shared update-group outbound tables (update groups
+    cover unicast, VPN, and EVPN only); every receiving peer that negotiates a
+    FlowSpec family maintains its own `Adj-RIB-Out` map for FlowSpec.
+  - Advertised FlowSpec state therefore grows proportionally to **advertised
+    rules × receiving peers × rule complexity (components and operator
+    terms)**, with each receiving peer holding its own `Adj-RIB-Out` key and
+    value copies of every rule advertised to it.
+  - Unmodified exports share the `Loc-RIB` path-attribute allocation across all
+    receiving peers. When export policy modifies attributes, modified attribute
+    sets are memoized only within a single pass — per `(source attribute set,
+    export modification)` — and are not shared across passes. A shared live
+    distribution pass shares one modified attribute allocation across peers
+    that produce the same modification, whereas separate passes (such as
+    separate per-peer initial dumps, refreshes, or resyncs) create separate
+    modified allocations that remain retained in each receiving peer's
+    `Adj-RIB-Out` until replaced or withdrawn.
+  - In-flight announcements and withdrawals queued between the RIB and a
+    receiving session also hold owned copies of each rule until the session
+    writes and drops the envelope. Incremental updates are gated per peer by
+    the weighted outbound row-credit admission threshold
+    ([ADR-0145](../adr/0145-flowspec-outbound-credit.md)): a rule whose
+    component and operator-list vector capacities total up to 128 heap bytes
+    (`H <= 128`) costs one credit unit (so additional terms within that
+    threshold cost no extra credit), and larger rules cost
+    `ceil((80 + H) / 128)` units. Because credit is checked before admitting a
+    pass, a peer still under its credit admits the entire next pass, and
+    envelopes admitted while fewer peers were registered (under a higher
+    per-peer share) remain charged until drained, so queued memory can exceed
+    the nominal per-peer share by up to one oversize pass plus that retained
+    excess. Whole-table operations (initial dumps, refreshes, and resyncs) are
+    bounded to one live operation per peer rather than charged against row
+    credit.
 
 ### Per-neighbor policy
 
@@ -3859,10 +3958,10 @@ third of the total. Records are counted as each transfer is received:
   - two in the handoff from the RPKI manager, when the queue to route
     selection or to session revalidation is full.
 
-  That bound does not cover received routes still waiting to be applied, for
-  example in a session's backlog behind busy route selection. Each such batch
-  keeps the tables it was validated against until it is applied, so a replaced
-  table can stay in memory that long.
+  Received routes still waiting to be applied, for example in a session's
+  backlog behind busy route selection, keep only the identity of the tables
+  they were validated against. They do not extend a replaced table's life;
+  if the current table differs, they are revalidated against it.
 
   Each table travels with a list of the entries that changed. No such list is larger than `max_records_total`. From the
   handoff on, each is also no larger than its own table, and a larger one
@@ -4694,7 +4793,7 @@ neighbor ASN as unknown. Such a peer can claim any first ASN in AS4_PATH, and
 ASPA can still return `"valid"` for that path. Routes learned over iBGP
 always present `aspa = "unknown"` to import policy and keep that state across
 ASPA cache revalidation, following
-`draft-ietf-sidrops-aspa-verification-33` §6.2, which makes the procedures
+`draft-ietf-sidrops-aspa-verification-34` §6.2, which makes the procedures
 not applicable to internal sessions.
 
 ### Route modifications (set actions)
@@ -6769,7 +6868,10 @@ matches an `[[evpn_ip_vrfs]].l3vxlan_device`, the managed `vni`, `local`, and
 
 rustbgpd preserves foreign links. A same-name bridge, VXLAN, VLAN upper, VRF,
 SVD VXLAN, or L3VXLAN without the exact ownership stamp is reported
-`foreign-present` and is not modified. A link with the expected stamp plus any
+`foreign-present` and is not modified. If a create request times out or loses
+its reply after the kernel creates the link without a stamp, later passes
+report it `foreign-present` without adopting, stamping, or deleting it, and the
+operator must remove that unstamped link out of band. A link with the expected stamp plus any
 other rustbgpd stamp, a wrong owner stamp, a stamp/name mismatch, or
 protected-attribute drift is reported `owned-unsafe` and is not repaired or
 deleted by v1. A
