@@ -337,12 +337,13 @@ read -r t_eval t_acc t_rej t_mod <<<"$(echo "$test_json" \
     | jq -r '"\(.routes_evaluated) \(.accepted) \(.rejected) \(.modified)"')"
 # src's post-policy Adj-RIB-In holds 7 routes across both families
 # (203.0.113.0/24 was denied on import): 5 v4 + 2 v6. The candidate
-# accepts all 7 and modifies 4: the two customer routes to LP 500
-# plus the two partner twins (family-branched LP + community).
-if [ "$t_eval" = "7" ] && [ "$t_acc" = "7" ] && [ "$t_rej" = "0" ] && [ "$t_mod" = "4" ]; then
-    ok "dry-run counts: evaluated=7 accepted=7 rejected=0 modified=4 (v4 + v6 snapshot)"
+# accepts all 7 and modifies 2: the two customer routes go to LP 500.
+# The two partner twins match too, but the import policy already gave
+# them the same LP and community, so nothing changes.
+if [ "$t_eval" = "7" ] && [ "$t_acc" = "7" ] && [ "$t_rej" = "0" ] && [ "$t_mod" = "2" ]; then
+    ok "dry-run counts: evaluated=7 accepted=7 rejected=0 modified=2 (v4 + v6 snapshot)"
 else
-    fail "dry-run counts: evaluated=$t_eval accepted=$t_acc rejected=$t_rej modified=$t_mod (expected 7/7/0/4)"
+    fail "dry-run counts: evaluated=$t_eval accepted=$t_acc rejected=$t_rej modified=$t_mod (expected 7/7/0/2)"
     echo "$test_json" | jq . >&2 || true
 fi
 

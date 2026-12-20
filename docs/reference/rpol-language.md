@@ -91,11 +91,12 @@ boundaries; each finding carries its error message.
   `done` is a verdict only at the start of a statement. You can still
   name a policy, term or parameter `done`.
 - **Literals** are single tokens, longest-match:
-  - Prefix: `10.0.0.0/8`, `2001:db8::/32`. Host bits set beyond the
-    prefix length are a compile error (not silently masked). IPv6
-    literals must use the compressed `::` form — all-numeric
-    full-form IPv6 is ambiguous with community literals.
-  - IP address: `192.0.2.1`, `2001:db8::1`.
+  - Prefix: `10.0.0.0/8`, `2001:db8::/32`,
+    `2001:1:2:3:4:5:6:7/128`. Host bits set beyond the prefix length are
+    a compile error (not silently masked). IPv6 prefixes and addresses
+    accept both the compressed `::` form and the full eight-group form.
+  - IP address: `192.0.2.1`, `2001:db8::1`,
+    `2001:1:2:3:4:5:6:7`.
   - Standard community: `65000:100` (both parts u16), or a well-known
     name: `NO_EXPORT`, `NO_ADVERTISE`, `NO_EXPORT_SUBCONFED`,
     `BLACKHOLE`, `GRACEFUL_SHUTDOWN`.
@@ -3776,10 +3777,9 @@ either order). No
 mutable state of any kind — `let` bindings are immutable, and reads never
 observe staged `set` writes (read-back would break memoization and
 needs its own ADR). EVPN route type takes only an integer literal
-(no parameters — the value is wire-encoded u8). Full-form all-numeric
-IPv6 literals (use `::` compression). These are scope decisions, not
-parser accidents; each has an error message steering to the
-supported form.
+(no parameters — the value is wire-encoded u8). These are scope decisions,
+not parser accidents; each has an error message steering to the supported
+form.
 
 The ADR-0103 v2 extension program is **complete**: u32
 arithmetic, `let` bindings, bounded loops, pure functions, modules

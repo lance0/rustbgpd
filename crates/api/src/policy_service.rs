@@ -2789,7 +2789,11 @@ fn run_test_policy_page(
         let result = chain.evaluate_recording_hits(&ctx, hits);
         if result.action == PolicyAction::Permit {
             response.accepted += 1;
-            if !result.modifications.is_empty() {
+            if route_export_changed(
+                route,
+                &rustbgpd_policy::RouteModifications::default(),
+                &result.modifications,
+            ) {
                 response.modified += 1;
                 if response.diffs.len() < scope.show_changes {
                     response.diffs.push(proto::TestPolicyDiff {
@@ -3044,9 +3048,7 @@ fn run_compare_policy_page(
                 &mut response.newly_accepted_routes,
             ),
             (PolicyAction::Permit, PolicyAction::Permit)
-                if before.modifications != after.modifications
-                    && exported_attributes(route, &before.modifications)
-                        != exported_attributes(route, &after.modifications) =>
+                if route_export_changed(route, &before.modifications, &after.modifications) =>
             {
                 (
                     &mut response.attributes_changed,
@@ -3097,54 +3099,196 @@ fn render_test_policy_term_hits(
         .collect()
 }
 
-/// Render one modified route's attribute changes as human-readable
-/// before/after lines (the `TestPolicyDiff.changes` contract).
+/// Whether `after` leaves the route with different exported attributes or
+/// next hop than `before`, using the same canonical comparison as
+/// `ComparePolicy`: attribute and community-set order, duplicate writes and a
+/// next-hop rewrite to the route's own next hop do not count.
+fn route_export_changed(
+    route: &rustbgpd_rib::Route,
+    before: &rustbgpd_policy::RouteModifications,
+    after: &rustbgpd_policy::RouteModifications,
+) -> bool {
+    before != after && exported_attributes(route, before) != exported_attributes(route, after)
+}
+
+/// Values of one community attribute kind from an `exported_attributes`
+/// canonical attribute list.
+fn exported_attribute_values<T: Copy>(
+    attributes: &[rustbgpd_wire::PathAttribute],
+    extract: for<'a> fn(&'a rustbgpd_wire::PathAttribute) -> Option<&'a [T]>,
+) -> Vec<T> {
+    attributes
+        .iter()
+        .filter_map(extract)
+        .flatten()
+        .copied()
+        .collect()
+}
+
+/// Append only the additions and removals that changed the canonical set.
+fn append_effective_community_delta<T: Copy + Eq + std::hash::Hash>(
+    changes: &mut Vec<String>,
+    label: &str,
+    before: &[T],
+    after: &[T],
+    add: &[T],
+    remove: &[T],
+    render: impl Fn(T) -> String,
+) {
+    let before_set: std::collections::HashSet<T> = before.iter().copied().collect();
+    let after_set: std::collections::HashSet<T> = after.iter().copied().collect();
+    let mut reported = std::collections::HashSet::new();
+    for value in add {
+        if after_set.contains(value) && !before_set.contains(value) && reported.insert(*value) {
+            changes.push(format!("{label} + {}", render(*value)));
+        }
+    }
+    let mut reported = std::collections::HashSet::new();
+    for value in remove {
+        if before_set.contains(value) && !after_set.contains(value) && reported.insert(*value) {
+            changes.push(format!("{label} - {}", render(*value)));
+        }
+    }
+}
+
+/// Extended communities compare by logical Route Target/Origin identity when
+/// modified, so a removed value can carry a different encoding than the one
+/// stored on the route. Report the raw value that actually left the route.
+fn append_effective_extended_community_delta(
+    changes: &mut Vec<String>,
+    before: &[rustbgpd_wire::ExtendedCommunity],
+    after: &[rustbgpd_wire::ExtendedCommunity],
+    add: &[rustbgpd_wire::ExtendedCommunity],
+    remove: &[rustbgpd_wire::ExtendedCommunity],
+) {
+    let before_set: std::collections::HashSet<u64> =
+        before.iter().map(|value| value.as_u64()).collect();
+    let after_set: std::collections::HashSet<u64> =
+        after.iter().map(|value| value.as_u64()).collect();
+    let mut reported = std::collections::HashSet::new();
+    for value in add {
+        let raw = value.as_u64();
+        if after_set.contains(&raw) && !before_set.contains(&raw) && reported.insert(raw) {
+            changes.push(format!("extended_communities + 0x{raw:016x}"));
+        }
+    }
+    let mut pending: std::collections::HashSet<u64> = before_set
+        .iter()
+        .copied()
+        .filter(|raw| !after_set.contains(raw))
+        .collect();
+    let mut reported = std::collections::HashSet::new();
+    for value in remove {
+        let raw = value.as_u64();
+        if pending.remove(&raw) && reported.insert(raw) {
+            changes.push(format!("extended_communities - 0x{raw:016x}"));
+        }
+    }
+    let mut leftover: Vec<u64> = pending.into_iter().collect();
+    leftover.sort_unstable();
+    for raw in leftover {
+        changes.push(format!("extended_communities - 0x{raw:016x}"));
+    }
+}
+
+/// Render one modified route's effective attribute changes as human-readable
+/// before/after lines (the `TestPolicyDiff.changes` contract). Writes that
+/// leave the canonical attributes or next hop unchanged are omitted.
 fn render_modification_changes(
     route: &rustbgpd_rib::Route,
     mods: &rustbgpd_policy::RouteModifications,
 ) -> Vec<String> {
+    use rustbgpd_wire::PathAttribute;
+
+    let (before_attributes, before_next_hop) =
+        exported_attributes(route, &rustbgpd_policy::RouteModifications::default());
+    let (after_attributes, after_next_hop) = exported_attributes(route, mods);
+    if before_attributes == after_attributes && before_next_hop == after_next_hop {
+        return Vec::new();
+    }
+
     let fmt_community = |value: u32| format!("{}:{}", value >> 16, value & 0xFFFF);
     let fmt_opt = |value: Option<u32>| value.map_or_else(|| "unset".to_string(), |v| v.to_string());
     let mut changes = Vec::new();
     if let Some(after) = mods.set_local_pref {
-        changes.push(format!(
-            "local_pref {} -> {after}",
-            fmt_opt(route.local_pref_attr())
-        ));
+        let before = route.local_pref_attr();
+        if before != Some(after) {
+            changes.push(format!("local_pref {} -> {after}", fmt_opt(before)));
+        }
     }
     if let Some(after) = mods.set_med {
-        changes.push(format!("med {} -> {after}", fmt_opt(route.med_attr())));
+        let before = route.med_attr();
+        if before != Some(after) {
+            changes.push(format!("med {} -> {after}", fmt_opt(before)));
+        }
     }
-    if let Some(next_hop) = mods.set_next_hop.as_ref() {
+    if let Some(next_hop) = mods
+        .set_next_hop
+        .as_ref()
+        .filter(|_| before_next_hop != after_next_hop)
+    {
         let after = match next_hop {
             rustbgpd_policy::NextHopAction::Self_ => "self".to_string(),
             rustbgpd_policy::NextHopAction::Specific(addr) => addr.to_string(),
         };
         changes.push(format!("next_hop {} -> {after}", route.next_hop));
     }
-    for value in &mods.communities_add {
-        changes.push(format!("communities + {}", fmt_community(*value)));
-    }
-    for value in &mods.communities_remove {
-        changes.push(format!("communities - {}", fmt_community(*value)));
-    }
-    for lc in &mods.large_communities_add {
-        changes.push(format!("large_communities + {lc}"));
-    }
-    for lc in &mods.large_communities_remove {
-        changes.push(format!("large_communities - {lc}"));
-    }
-    for ec in &mods.extended_communities_add {
-        changes.push(format!("extended_communities + 0x{:016x}", ec.as_u64()));
-    }
-    for ec in &mods.extended_communities_remove {
-        changes.push(format!("extended_communities - 0x{:016x}", ec.as_u64()));
-    }
-    // One line per prepend, in the order they run (each later one lands
-    // to the left); evaluation has resolved every computed operand.
-    for prepend in &mods.as_path_prepend {
-        if let rustbgpd_policy::PrependAsn::Asn(asn) = prepend.asn {
-            changes.push(format!("as_path prepend {asn} x{}", prepend.count));
+    let before_communities =
+        exported_attribute_values(&before_attributes, PathAttribute::communities);
+    let after_communities =
+        exported_attribute_values(&after_attributes, PathAttribute::communities);
+    append_effective_community_delta(
+        &mut changes,
+        "communities",
+        &before_communities,
+        &after_communities,
+        &mods.communities_add,
+        &mods.communities_remove,
+        fmt_community,
+    );
+    let before_large =
+        exported_attribute_values(&before_attributes, PathAttribute::large_communities);
+    let after_large =
+        exported_attribute_values(&after_attributes, PathAttribute::large_communities);
+    append_effective_community_delta(
+        &mut changes,
+        "large_communities",
+        &before_large,
+        &after_large,
+        &mods.large_communities_add,
+        &mods.large_communities_remove,
+        |value| value.to_string(),
+    );
+    let before_extended =
+        exported_attribute_values(&before_attributes, PathAttribute::extended_communities);
+    let after_extended =
+        exported_attribute_values(&after_attributes, PathAttribute::extended_communities);
+    append_effective_extended_community_delta(
+        &mut changes,
+        &before_extended,
+        &after_extended,
+        &mods.extended_communities_add,
+        &mods.extended_communities_remove,
+    );
+    let before_as_path = before_attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            PathAttribute::AsPath(path) => Some(path),
+            _ => None,
+        });
+    let after_as_path = after_attributes
+        .iter()
+        .find_map(|attribute| match attribute {
+            PathAttribute::AsPath(path) => Some(path),
+            _ => None,
+        });
+    if before_as_path != after_as_path {
+        // One line per prepend, in the order they run (each later one lands
+        // to the left); evaluation has resolved every computed operand.
+        for prepend in &mods.as_path_prepend {
+            if let rustbgpd_policy::PrependAsn::Asn(asn) = prepend.asn {
+                changes.push(format!("as_path prepend {asn} x{}", prepend.count));
+            }
         }
     }
     changes
@@ -5296,6 +5440,147 @@ policy customer-in(peer_lp: u32) {
         assert_eq!(resp.diffs[0].prefix, "10.10.1.0");
         assert_eq!(resp.diffs[0].prefix_length, 24);
         assert_eq!(resp.diffs[0].changes, vec!["local_pref unset -> 200"]);
+    }
+
+    fn test_route_with_attributes(
+        prefix: &str,
+        len: u8,
+        attributes: Vec<rustbgpd_wire::PathAttribute>,
+    ) -> rustbgpd_rib::Route {
+        let mut route = test_route(prefix, len);
+        route.attributes = AttrSet::new(attributes);
+        route
+    }
+
+    async fn run_test_policy_candidate(
+        routes: Vec<rustbgpd_rib::Route>,
+        source: &str,
+        policy: &str,
+        show_changes: u32,
+    ) -> proto::TestPolicyResponse {
+        let svc = test_policy_service(routes);
+        PolicyServiceRpc::test_policy(
+            &svc,
+            Request::new(proto::TestPolicyRequest {
+                rpol_source: source.to_string(),
+                policy: policy.to_string(),
+                direction: "import".to_string(),
+                show_changes,
+                ..Default::default()
+            }),
+        )
+        .await
+        .expect("dry run succeeds")
+        .into_inner()
+    }
+
+    /// A write that leaves the effective attribute or next hop unchanged is
+    /// not a modification and produces no diff sample.
+    #[tokio::test]
+    async fn test_policy_ignores_writes_that_do_not_change_the_route() {
+        let route = test_route_with_attributes(
+            "203.0.113.0",
+            24,
+            vec![
+                rustbgpd_wire::PathAttribute::LocalPref(100),
+                rustbgpd_wire::PathAttribute::Med(5),
+                rustbgpd_wire::PathAttribute::Communities(vec![(65000 << 16) | 1]),
+            ],
+        );
+        for source in [
+            "policy p { term t { set med 5; accept } }",
+            "policy p { term t { set local-pref 100; accept } }",
+            "policy p { term t { add community 65000:1; accept } }",
+            "policy p { term t { remove community 65000:2; accept } }",
+            "policy p { term t { set next-hop 10.0.0.9; accept } }",
+        ] {
+            let response = run_test_policy_candidate(vec![route.clone()], source, "p", 10).await;
+            assert_eq!(
+                (response.accepted, response.modified),
+                (1, 0),
+                "{source}: {:?}",
+                response.diffs
+            );
+            assert!(response.diffs.is_empty(), "{source}: {:?}", response.diffs);
+        }
+
+        let mut local = test_route("203.0.114.0", 24);
+        local.origin_type = rustbgpd_rib::RouteOrigin::Local;
+        local.next_hop = std::net::IpAddr::V4(std::net::Ipv4Addr::UNSPECIFIED);
+        let response = run_test_policy_candidate(
+            vec![local],
+            "policy p { term t { set next-hop self; accept } }",
+            "p",
+            10,
+        )
+        .await;
+        assert_eq!((response.accepted, response.modified), (1, 0));
+        assert!(response.diffs.is_empty(), "{:?}", response.diffs);
+    }
+
+    /// A mixed policy reports and renders only the writes that change the
+    /// route; no-op local preference, next hop and community writes disappear.
+    #[tokio::test]
+    async fn test_policy_mixed_changes_report_only_real_differences() {
+        let route = test_route_with_attributes(
+            "203.0.113.0",
+            24,
+            vec![
+                rustbgpd_wire::PathAttribute::LocalPref(100),
+                rustbgpd_wire::PathAttribute::Med(5),
+                rustbgpd_wire::PathAttribute::Communities(vec![
+                    (65000 << 16) | 1,
+                    (65000 << 16) | 4,
+                ]),
+            ],
+        );
+        let source = r"
+policy mixed {
+    term t {
+        set local-pref 100;
+        set med 7;
+        set next-hop 10.0.0.9;
+        add community 65000:1;
+        remove community 65000:2;
+        add community 65000:3;
+        remove community 65000:4;
+        accept
+    }
+}
+";
+        let response = run_test_policy_candidate(vec![route], source, "mixed", 10).await;
+        assert_eq!((response.accepted, response.modified), (1, 1));
+        assert_eq!(response.diffs.len(), 1);
+        assert_eq!(
+            response.diffs[0].changes,
+            vec![
+                "med 5 -> 7",
+                "communities + 65000:3",
+                "communities - 65000:4",
+            ]
+        );
+    }
+
+    /// A route whose policy writes nothing effective does not consume a
+    /// `show_changes` slot ahead of a later real change.
+    #[tokio::test]
+    async fn test_policy_noop_route_does_not_consume_change_sample() {
+        let unchanged =
+            test_route_with_attributes("10.10.1.0", 24, vec![rustbgpd_wire::PathAttribute::Med(5)]);
+        let changed =
+            test_route_with_attributes("10.10.2.0", 24, vec![rustbgpd_wire::PathAttribute::Med(5)]);
+        let source = r"
+prefix-set unchanged { 10.10.1.0/24 }
+policy p {
+    term noop { if route.prefix in unchanged { set med 5; accept } }
+    term real { set med 7; accept }
+}
+";
+        let response = run_test_policy_candidate(vec![changed, unchanged], source, "p", 1).await;
+        assert_eq!((response.accepted, response.modified), (2, 1));
+        assert_eq!(response.diffs.len(), 1);
+        assert_eq!(response.diffs[0].prefix, "10.10.2.0");
+        assert_eq!(response.diffs[0].changes, vec!["med 5 -> 7"]);
     }
 
     /// Diff and rejected samples name a link-local source as a bare address
