@@ -514,25 +514,14 @@ pub(crate) struct PeerSession {
     /// this timer fires after the connect-retry interval to avoid a hot
     /// reconnect loop (e.g., persistent OPEN validation failures).
     reconnect_timer: Option<Pin<Box<Sleep>>>,
-    /// Consecutive falls to Idle caused by a NOTIFICATION (sent or received,
-    /// including OPEN exchanges that end in one). Together with
-    /// `tcp_loss_idle_failures` it doubles the deferred reconnect wait up to
-    /// `MAX_NOTIFICATION_IDLE_BACKOFF_SECS`; on its own it decides the
-    /// inbound hold. Cleared, with that count, by an explicit operator start
-    /// in Idle, an administrative reset, or a session that stays Established
-    /// for `HEALTHY_ESTABLISHED`.
+    /// NOTIFICATION errors in the reconnect streak. Only these count toward
+    /// the inbound hold and carry into an inbound replacement session.
     notification_idle_failures: u32,
-    /// Falls to Idle in the same streak caused by a peer-side TCP loss
-    /// without a NOTIFICATION. They lengthen the wait but never arm the
-    /// inbound hold, so inbound-only and restarting peers are not refused.
-    /// Not carried into an inbound replacement session.
-    tcp_loss_idle_failures: u32,
-    /// The FSM batch being executed tore the session down with a
-    /// NOTIFICATION or followed a peer-side TCP loss. Read when that batch
-    /// falls to Idle to pick the wait.
-    batch_escalates_reconnect: bool,
-    /// The escalating batch was a peer-side TCP loss, not a NOTIFICATION.
-    batch_peer_tcp_loss: bool,
+    /// Peer TCP losses and received Cease/2, /3 and /5 lengthen our own
+    /// retry wait without adding to the inbound hold.
+    outbound_only_failures: u32,
+    /// How this FSM batch changes the streak if it falls to Idle.
+    batch_reconnect: fsm::Reconnect,
     /// A local Cease/8 went out outside the FSM, or an automated recovery
     /// reset is driving `Event::AdministrativeReset`, so the teardown batch
     /// counts as a sent NOTIFICATION. Taken by that batch.
@@ -2829,9 +2818,8 @@ impl PeerSession {
             stop_requested: false,
             reconnect_timer: None,
             notification_idle_failures: 0,
-            tcp_loss_idle_failures: 0,
-            batch_escalates_reconnect: false,
-            batch_peer_tcp_loss: false,
+            outbound_only_failures: 0,
+            batch_reconnect: fsm::Reconnect::Base,
             local_notification_teardown: false,
             peer_tcp_loss: false,
             collision_hold: if session_identity.role == SessionRole::InboundCandidate {

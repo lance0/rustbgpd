@@ -780,6 +780,115 @@ async fn session_state_of(
     .expect("session reached the expected state")
 }
 
+async fn notify_real_primary(
+    mgr: &PeerManager,
+    listener: &TcpListener,
+    (code, subcode): (rustbgpd_wire::notification::NotificationCode, u8),
+) -> u64 {
+    use super::collision::{read_bgp_message, send_bgp_message};
+
+    let (mut stream, _) = tokio::time::timeout(Duration::from_secs(5), listener.accept())
+        .await
+        .expect("automatic redial")
+        .unwrap();
+    if subcode == 5 {
+        assert!(matches!(
+            read_bgp_message(&mut stream, &mut BytesMut::new()).await,
+            Message::Open(_)
+        ));
+    } else {
+        establish_real_session(mgr, &mut stream).await;
+    }
+    let notification = rustbgpd_wire::NotificationMessage::new(code, subcode, bytes::Bytes::new());
+    send_bgp_message(&mut stream, &Message::Notification(notification)).await;
+    let idle = session_state_where(mgr, |s| s.fsm_state == SessionState::Idle).await;
+    assert!(idle.reconnect_in_secs > 0);
+    assert!(idle.last_error.starts_with(&format!(
+        "received NOTIFICATION {}/{subcode} ",
+        code.as_u8()
+    )));
+    idle.reconnect_in_secs
+}
+
+/// Drive the real redial timer between NOTIFICATIONs. Before the last wait
+/// expires, the first inbound attempt must get an OPEN unless an error loop
+/// still holds the peer. A 6/5 can arrive before the peer even sends OPEN.
+#[tokio::test]
+async fn received_cease_backoff_controls_the_first_inbound_connection() {
+    use super::collision::read_bgp_message;
+    use rustbgpd_wire::notification::NotificationCode;
+
+    let error = (NotificationCode::UpdateMessage, 9);
+    for (prior_errors, cause, repeats, held) in [
+        (0, (NotificationCode::Cease, 3), 10, false),
+        (0, (NotificationCode::Cease, 4), 10, false),
+        (0, (NotificationCode::Cease, 5), 10, false),
+        (2, (NotificationCode::Cease, 2), 1, false),
+        (2, (NotificationCode::Cease, 3), 1, false),
+        (2, (NotificationCode::Cease, 4), 1, false),
+        (2, (NotificationCode::Cease, 6), 1, false),
+        (2, (NotificationCode::Cease, 5), 1, true),
+        (0, (NotificationCode::Cease, 1), 10, true),
+        (0, error, 10, true),
+    ] {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let remote = listener.local_addr().unwrap();
+        let mut mgr = test_peer_manager();
+        let _ = mgr.allocate_session_id();
+        let _rib = spawn_real_primary(&mut mgr, remote);
+        let peer = key(remote.ip());
+        mgr.peers[&peer].handle().start().await.unwrap();
+        for i in 0..prior_errors + repeats - 1 {
+            let next = if i < prior_errors { error } else { cause };
+            let wait = notify_real_primary(&mgr, &listener, next).await;
+            // Only skip the wait, not the socket I/O or the OPEN handshake.
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_secs(wait + 1)).await;
+            tokio::time::resume();
+        }
+        let wait = notify_real_primary(&mgr, &listener, cause).await;
+        let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
+        let addr = server.peer_addr().unwrap();
+        mgr.handle_inbound(server, addr, None, None).await;
+        let managed = &mgr.peers[&peer];
+        assert_eq!(
+            managed.session_id() == 1,
+            held,
+            "{prior_errors} errors then {cause:?}"
+        );
+        if held {
+            assert_eq!(client.read(&mut [0]).await.unwrap(), 0);
+            if repeats == 10 {
+                assert!((225..=300).contains(&wait));
+            }
+        } else {
+            assert!(wait <= if cause.1 == 4 { 1 } else { 60 });
+            assert!(matches!(
+                read_bgp_message(&mut client, &mut BytesMut::new()).await,
+                Message::Open(_)
+            ));
+            assert_eq!(
+                managed
+                    .handle()
+                    .query_state()
+                    .await
+                    .unwrap()
+                    .notification_idle_failures,
+                0
+            );
+        }
+        mgr.peers
+            .remove(&peer)
+            .unwrap()
+            .into_parts()
+            .0
+            .shutdown()
+            .await
+            .unwrap()
+            .unwrap();
+    }
+}
+
 /// Send Cease/2 with an RFC 9003 communication that needs sanitizing, then
 /// read to EOF: the session has processed the NOTIFICATION and closed TCP.
 async fn send_shutdown_and_wait_for_close(stream: &mut TcpStream) {

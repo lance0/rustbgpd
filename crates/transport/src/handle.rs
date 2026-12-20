@@ -712,7 +712,7 @@ pub enum PeerCommand {
     /// inbound connection. The previous session's NOTIFICATION streak carries
     /// over, so a neighbor that keeps reconnecting inbound still escalates.
     StartInbound {
-        /// The replaced session's consecutive NOTIFICATION teardowns.
+        /// The replaced session's NOTIFICATION error count.
         notification_idle_failures: u32,
     },
     /// Tear down the session for good (`ManualStop`): a disable or a
@@ -1536,8 +1536,9 @@ pub struct PeerSessionState {
     /// Seconds until the next automatic reconnect attempt while the session
     /// waits in Idle after an unplanned teardown (0 when none is pending).
     pub reconnect_in_secs: u64,
-    /// Consecutive NOTIFICATION teardowns in the current reconnect-backoff
-    /// streak. Each one doubles the deferred reconnect wait.
+    /// NOTIFICATION errors that count toward the inbound hold in the current
+    /// reconnect streak. Excludes received Cease/2–7 and /10, including
+    /// those wrapped in Hard Reset.
     pub notification_idle_failures: u32,
     /// Human-readable description of the last error (empty if none).
     pub last_error: String,

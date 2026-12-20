@@ -4263,25 +4263,34 @@ records for a later outage.
 
    `Idle` with a `Reconnect In` row in `rbgp neighbor <addr>` means the
    daemon is waiting out the deferred reconnect that follows an unplanned
-   teardown. Each consecutive NOTIFICATION teardown (sent or received,
-   including an OPEN exchange that ends in one, such as an ASN mismatch or
-   a repeated hold-timer expiry, as well as automated EVPN recovery resets
-   on provenance exhaustion), and each time the peer drops TCP without a
-   NOTIFICATION in `OpenConfirm` or `Established`, doubles that wait, starting from
-   `connect_retry_secs` (default 5 s) and capped at 300 s. The wait is also
-   `reconnect_in_seconds` in the JSON output and in `NeighborState`. The API
-   field is absent on older daemons, while JSON omits it when absent or zero.
-   The wait covers both directions for NOTIFICATION teardowns. From the
-   second NOTIFICATION teardown in the streak, an inbound connection from the neighbor during the wait is
-   closed without an OPEN and counted as
+   teardown. The wait is also `reconnect_in_seconds` in the JSON output and
+   in `NeighborState`. The API field is absent on older daemons, while JSON
+   omits it when absent or zero.
+
+   The first retry starts at `connect_retry_secs` (default 5 s). Repeated
+   NOTIFICATION errors double the wait up to 300 s. Examples include an ASN
+   mismatch during OPEN, hold-timer expiry and automated EVPN recovery resets
+   on provenance exhaustion. A peer dropping TCP without a NOTIFICATION in
+   `OpenConfirm` or `Established` also lengthens the wait, but doesn't count
+   toward the inbound hold.
+
+   For a Cease from the peer, check the subcode. For Hard Reset (6/9), use
+   the enclosed cause.
+
+   | Received Cease | Next retry and inbound connections |
+   |---|---|
+   | Administrative Reset (6/4), Other Configuration Change (6/6) | Start over at the base interval. Accept inbound immediately. |
+   | Administrative Shutdown (6/2), Peer De-configured (6/3) | Clear prior errors. Double the outbound wait up to 60 s on repeated failures. Accept inbound immediately. |
+   | Connection Rejected (6/5) | Double the outbound wait up to 60 s. Keep any prior error count without adding to it. |
+   | Collision Resolution (6/7), BFD Down (6/10) | Use the base interval without changing either count. |
+   | Prefix limit (6/1), Out of Resources (6/8), unknown or malformed Hard Reset | Count as an error, with the usual 300 s cap. |
+
+   From the second error in the streak, the daemon closes inbound connections
+   during the wait without sending an OPEN. It increments
    `bgp_inbound_connections_dropped_total{reason="notification_backoff"}`,
-   with a throttled log line naming the streak and the remaining wait; a
-   pending collision candidate is dropped instead of promoted. After the
-   first teardown an inbound connection is still accepted at once, and the
-   session that replaces the waiting one keeps its streak, so a neighbor that
-   always reconnects to us escalates the same way. TCP drops lengthen the
-   wait but never hold inbound connections, so a neighbor we cannot dial, or
-   one restarting with graceful restart, is not refused.
+   logs the count and remaining wait at a limited rate, and drops a pending
+   collision candidate instead of promoting it. An accepted inbound connection
+   inherits only the error count, not the outbound-only retries.
    The streak clears after the session stays Established for five minutes, on
    `rbgp neighbor <addr> enable` while the session is in Idle, or on an
    operator administrative reset (`rbgp neighbor <addr> reset`). In `Connect` or `Active`, a refused dial gets two

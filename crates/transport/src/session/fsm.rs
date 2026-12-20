@@ -9,6 +9,19 @@ use crate::link::{LinkDown, LinkSnapshot};
 use rustbgpd_rib::update::ExactExportErrorCode;
 use rustbgpd_telemetry::reason_labels::ExactExportReason;
 
+/// RFC 8538 §3.2 wraps exactly one cause. A short envelope has no cause.
+fn hard_reset_cause(
+    notification: &rustbgpd_wire::NotificationMessage,
+) -> Option<(NotificationCode, u8)> {
+    if notification.code == NotificationCode::Cease
+        && notification.subcode == cease_subcode::HARD_RESET
+        && let [code, subcode, ..] = notification.data.as_ref()
+    {
+        return Some((NotificationCode::from_u8(*code), *subcode));
+    }
+    None
+}
+
 pub(super) fn notification_description(
     notification: &rustbgpd_wire::NotificationMessage,
 ) -> String {
@@ -26,13 +39,8 @@ pub(super) fn notification_description(
         }
         description => description.to_string(),
     };
-    if notification.code == NotificationCode::Cease
-        && notification.subcode == cease_subcode::HARD_RESET
-        && notification.data.len() >= 2
-    {
-        let inner_code = NotificationCode::from_u8(notification.data[0]);
-        let inner_subcode = notification.data[1];
-        return format!("Hard Reset: {}", describe(inner_code, inner_subcode));
+    if let Some((code, subcode)) = hard_reset_cause(notification) {
+        return format!("Hard Reset: {}", describe(code, subcode));
     }
     describe(notification.code, notification.subcode)
 }
@@ -50,9 +58,43 @@ fn sanitized_notification_reason(reason: &str) -> String {
     sanitized
 }
 
-/// Upper bound for the escalated Idle reconnect wait after consecutive
-/// NOTIFICATION failures. Matches the FSM's Connect/Active retry cap.
-pub(super) const MAX_NOTIFICATION_IDLE_BACKOFF_SECS: u32 = 300;
+/// Matches the FSM's Connect/Active retry cap.
+const MAX_IDLE_BACKOFF_SECS: u32 = 300;
+/// RFC 4486 §4 recommends damping even when the peer is being configured.
+const MAX_ADMIN_BACKOFF_SECS: u32 = 60;
+
+/// Only an error advances the streak that can hold inbound connections.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Reconnect {
+    Base,
+    Error,
+    TcpLoss,
+    Reset,
+    Shutdown,
+    Rejected,
+}
+
+impl Reconnect {
+    fn received(notification: &rustbgpd_wire::NotificationMessage) -> Self {
+        let (code, subcode) =
+            hard_reset_cause(notification).unwrap_or((notification.code, notification.subcode));
+        if code != NotificationCode::Cease {
+            return Self::Error;
+        }
+        match subcode {
+            cease_subcode::ADMINISTRATIVE_RESET | cease_subcode::OTHER_CONFIGURATION_CHANGE => {
+                Self::Reset
+            }
+            cease_subcode::ADMINISTRATIVE_SHUTDOWN | cease_subcode::PEER_DECONFIGURED => {
+                Self::Shutdown
+            }
+            cease_subcode::CONNECTION_REJECTED => Self::Rejected,
+            cease_subcode::CONNECTION_COLLISION_RESOLUTION | cease_subcode::BFD_DOWN => Self::Base,
+            // Prefix limit, resource exhaustion, unknown or malformed cause.
+            _ => Self::Error,
+        }
+    }
+}
 
 /// An Established session that lasts this long clears the NOTIFICATION
 /// failure streak. It equals the longest escalated wait, so a peer that stays
@@ -223,48 +265,65 @@ impl PeerSession {
         self.drive_fsm(Event::HoldTimerExpires).await;
     }
 
-    /// Deferred reconnect wait for the fall to Idle being executed.
-    ///
-    /// A NOTIFICATION teardown, or a peer-side TCP loss without one after
-    /// the connection came up, doubles `connect_retry_secs` for each
-    /// consecutive such failure, capped at `MAX_NOTIFICATION_IDLE_BACKOFF_SECS`
-    /// and never below the configured interval. Every other fall to Idle keeps
-    /// the configured interval and leaves the streak untouched. The caller
-    /// jitters the wait.
-    fn idle_reconnect_delay_secs(&mut self) -> u32 {
-        let base = self.config.peer.connect_retry_secs;
-        if !self.batch_escalates_reconnect {
-            return base;
+    /// Classify once, before the actions run. The outer NOTIFICATION still
+    /// determines GR retention, the down reason and the operator's last error.
+    fn reconnect_for_batch(
+        &mut self,
+        event: &Event,
+        reason: Option<SessionDownReason>,
+    ) -> Reconnect {
+        let local = reason.is_some() && std::mem::take(&mut self.local_notification_teardown);
+        let tcp_loss = reason.is_some() && std::mem::take(&mut self.peer_tcp_loss);
+        match event {
+            Event::ManualStop { .. } => Reconnect::Base,
+            // Automated recovery also drives AdministrativeReset, but latches
+            // a local NOTIFICATION. Only an operator reset clears the streak.
+            Event::AdministrativeReset { .. } if !local => {
+                self.clear_reconnect_streak();
+                Reconnect::Base
+            }
+            Event::NotificationReceived(notification) => Reconnect::received(notification),
+            // A local Cease/8 outside the FSM wins over a simultaneous TCP loss.
+            _ if local || reason == Some(SessionDownReason::LocalNotification) => Reconnect::Error,
+            _ if tcp_loss => Reconnect::TcpLoss,
+            _ => Reconnect::Base,
         }
-        let shift = self
-            .notification_idle_failures
-            .saturating_add(self.tcp_loss_idle_failures)
-            .min(31);
-        let count = if self.batch_peer_tcp_loss {
-            &mut self.tcp_loss_idle_failures
-        } else {
-            &mut self.notification_idle_failures
-        };
-        *count = count.saturating_add(1);
-        base.saturating_mul(1u32.checked_shl(shift).unwrap_or(u32::MAX))
-            .min(MAX_NOTIFICATION_IDLE_BACKOFF_SECS)
-            .max(base)
     }
 
-    /// Take both latches that make a TCP-failure batch escalate the
-    /// reconnect streak: a local Cease/8 and a peer-side TCP loss. The
-    /// Cease/8 wins, so the batch counts as a NOTIFICATION.
-    fn take_reconnect_latches(&mut self) -> bool {
-        let notification = std::mem::take(&mut self.local_notification_teardown);
-        let tcp_loss = std::mem::take(&mut self.peer_tcp_loss);
-        self.batch_peer_tcp_loss = tcp_loss && !notification;
-        notification || tcp_loss
+    /// Both counts lengthen our next dial delay. The cap depends on the
+    /// current failure, not the earlier ones. The caller jitters the wait.
+    fn idle_reconnect_delay_secs(&mut self) -> u32 {
+        let base = self.config.peer.connect_retry_secs;
+        let cap = match self.batch_reconnect {
+            Reconnect::Base => return base,
+            Reconnect::Reset => {
+                self.clear_reconnect_streak();
+                return base;
+            }
+            Reconnect::Shutdown => {
+                self.notification_idle_failures = 0;
+                MAX_ADMIN_BACKOFF_SECS
+            }
+            Reconnect::Rejected => MAX_ADMIN_BACKOFF_SECS,
+            Reconnect::Error | Reconnect::TcpLoss => MAX_IDLE_BACKOFF_SECS,
+        };
+        let shift = self
+            .notification_idle_failures
+            .saturating_add(self.outbound_only_failures)
+            .min(31);
+        let count = if self.batch_reconnect == Reconnect::Error {
+            &mut self.notification_idle_failures
+        } else {
+            &mut self.outbound_only_failures
+        };
+        *count = count.saturating_add(1);
+        base.saturating_mul(1u32 << shift).min(cap).max(base)
     }
 
     /// Forget the reconnect backoff streak, both counts.
     pub(super) fn clear_reconnect_streak(&mut self) {
         self.notification_idle_failures = 0;
-        self.tcp_loss_idle_failures = 0;
+        self.outbound_only_failures = 0;
     }
 
     pub(super) fn log_notification(
@@ -1018,33 +1077,7 @@ impl PeerSession {
                 self.session_telemetry_metric_lease
                     .latch_down_reason(reason);
             }
-            // A local Cease/8, an automated recovery reset, or a peer-side TCP
-            // loss ends in this batch.
-            let latched = down_reason.is_some() && self.take_reconnect_latches();
-            let automated_admin_reset = latched
-                && !self.batch_peer_tcp_loss
-                && matches!(event, Event::AdministrativeReset { .. });
-            // Operator-driven teardowns never count toward the NOTIFICATION
-            // reconnect backoff; an operator administrative reset also clears
-            // it. An automated recovery reset drives `Event::AdministrativeReset`
-            // with `local_notification_teardown` latched so it keeps and
-            // escalates the streak instead.
-            if matches!(event, Event::AdministrativeReset { .. }) && !automated_admin_reset {
-                self.clear_reconnect_streak();
-            }
-            self.batch_escalates_reconnect = (latched
-                || matches!(
-                    down_reason,
-                    Some(
-                        SessionDownReason::RemoteNotification
-                            | SessionDownReason::LocalNotification
-                    )
-                ))
-                && (automated_admin_reset
-                    || !matches!(
-                        event,
-                        Event::AdministrativeReset { .. } | Event::ManualStop { .. }
-                    ));
+            self.batch_reconnect = self.reconnect_for_batch(&event, down_reason);
             let follow_up = self
                 .execute_actions_with_open_detail(actions, open_detail.as_deref())
                 .await;
@@ -1492,7 +1525,7 @@ impl PeerSession {
                             peer = %self.peer_label,
                             delay_secs = delay,
                             notification_failures = self.notification_idle_failures,
-                            tcp_loss_failures = self.tcp_loss_idle_failures,
+                            outbound_only_failures = self.outbound_only_failures,
                             "scheduling reconnect"
                         );
                         self.reconnect_timer = Some(Box::pin(tokio::time::sleep(
