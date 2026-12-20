@@ -1040,18 +1040,21 @@ impl SessionExportProfile {
     }
 
     /// Resolve the local wire next hop for RTC (`MP_REACH_NLRI`, SAFI 132).
-    /// Receivers accept a bare link-local next hop only for unicast even when
-    /// the link-local capability is negotiated, so never emit a link-local
-    /// address here: fall back to a valid configured `local_ipv6_nexthop`,
-    /// otherwise the 4-octet router ID.
+    /// Receivers reject a loopback next hop, and accept a bare link-local one
+    /// only for unicast even when the link-local capability is negotiated. So
+    /// the session address is used only if it is a valid next hop. Otherwise an
+    /// IPv6 session falls back to a valid configured `local_ipv6_nexthop`, and
+    /// every session to the 4-octet router ID.
     fn local_rtc_next_hop(&self) -> IpAddr {
         match self.local_addr {
-            Some(IpAddr::V6(v6)) if is_ipv6_link_local(&v6) => self
-                .configured_local_ipv6_nexthop
+            Some(IpAddr::V6(v6)) => Some(v6)
                 .filter(rustbgpd_wire::is_valid_ipv6_nexthop)
+                .or(self
+                    .configured_local_ipv6_nexthop
+                    .filter(rustbgpd_wire::is_valid_ipv6_nexthop))
                 .map_or(IpAddr::V4(self.local_router_id), IpAddr::V6),
-            Some(addr) => addr,
-            None => IpAddr::V4(self.local_router_id),
+            Some(IpAddr::V4(v4)) if !v4.is_loopback() => IpAddr::V4(v4),
+            _ => IpAddr::V4(self.local_router_id),
         }
     }
 

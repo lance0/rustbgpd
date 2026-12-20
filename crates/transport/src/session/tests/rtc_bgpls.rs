@@ -535,7 +535,8 @@ async fn denied_bgpls_replacements_reconcile_exact_refresh_identity_for_both_saf
 async fn send_route_update_emits_rtc_reach_and_unreach() {
     let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
     let (client, mut server) = connected_stream_pair().await;
-    let session_local_ip = client.local_addr().unwrap().ip();
+    // The test socket is on loopback, which is never a valid next hop.
+    let session_local_ip: IpAddr = "192.0.2.10".parse().unwrap();
     session.test_install_stream(client);
     let mut negotiated = negotiated_session(65002, false);
     negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::RtConstrain)];
@@ -557,6 +558,9 @@ async fn send_route_update_emits_rtc_reach_and_unreach() {
         is_llgr_stale: false,
         path_id: 0,
     };
+    let profile =
+        SessionExportProfile::capture(&session).with_test_local_addr(Some(session_local_ip));
+    let snapshot = session.export_encoder.publish(profile);
     session.send_route_update(OutboundRouteUpdate {
         announce_rules: Arc::default(),
         announce_rule_exclusion: None,
@@ -565,7 +569,7 @@ async fn send_route_update_emits_rtc_reach_and_unreach() {
         shared_withdraw: SharedWithdrawals::default(),
         exempt_announce: 0,
         replay: None,
-        exact_export_snapshot: Some(session.publish_export_profile()),
+        exact_export_snapshot: Some(snapshot),
         announce_source_exclusion: None,
         otc_blocked: vec![],
         announce: vec![].into(),
@@ -739,17 +743,21 @@ async fn emit_rr_rtc_update(
     } else {
         connected_stream_pair().await
     };
-    let local_ip = local_addr_override.unwrap_or_else(|| client.local_addr().unwrap().ip());
+    // The test socket is on loopback, which is never a valid next hop.
+    let local_ip = local_addr_override.unwrap_or_else(|| {
+        let addr = if ipv6_transport {
+            "2001:db8::10"
+        } else {
+            "192.0.2.10"
+        };
+        addr.parse().unwrap()
+    });
     session.test_install_stream(client);
     let mut negotiated = negotiated_session(65000, false);
     negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::RtConstrain)];
     session.negotiated = Some(Arc::new(negotiated));
-    let snapshot = if let Some(addr) = local_addr_override {
-        let profile = SessionExportProfile::capture(&session).with_test_local_addr(Some(addr));
-        session.export_encoder.publish(profile)
-    } else {
-        session.publish_export_profile()
-    };
+    let profile = SessionExportProfile::capture(&session).with_test_local_addr(Some(local_ip));
+    let snapshot = session.export_encoder.publish(profile);
     session.send_route_update(OutboundRouteUpdate {
         exact_export_snapshot: Some(snapshot),
         rtc_announce: vec![route],
@@ -995,20 +1003,21 @@ async fn rtc_client_receives_local_ipv6_next_hop_on_ipv6_session() {
     assert_eq!(mp.link_local_next_hop, None);
     assert_eq!(mp.rtc_announced, vec![local_nlri]);
 
-    // Link-local IPv6 session without link-local capability avoids emitting
-    // a bare fe80:: next hop that peers treat as withdraw, falling back to
-    // the configured global IPv6 next hop or the 4-octet router ID.
-    let ll_v6 = IpAddr::V6("fe80::1".parse().unwrap());
-    let (msg, _) = emit_rr_rtc_update(
-        true,
-        true,
-        Some(ll_v6),
-        make_ibgp_rtc_route(local_nlri, source_id, source_nh, vec![]),
-    )
-    .await;
-    let (origs, _, mp) = parse_rr_mp_fields(&msg);
-    assert_eq!(origs, vec![rr_id]);
-    assert_eq!(mp.next_hop, IpAddr::V4(rr_id));
+    // Receivers treat a link-local or loopback next hop as a withdraw, so the
+    // router ID is used instead.
+    for invalid in ["fe80::1", "::1", "127.0.0.1"] {
+        let invalid: IpAddr = invalid.parse().unwrap();
+        let (msg, _) = emit_rr_rtc_update(
+            true,
+            invalid.is_ipv6(),
+            Some(invalid),
+            make_ibgp_rtc_route(local_nlri, source_id, source_nh, vec![]),
+        )
+        .await;
+        let (origs, _, mp) = parse_rr_mp_fields(&msg);
+        assert_eq!(origs, vec![rr_id], "{invalid}");
+        assert_eq!(mp.next_hop, IpAddr::V4(rr_id), "{invalid}");
+    }
 }
 
 fn make_local_default_rtc_route(rr_id: Ipv4Addr) -> rustbgpd_rib::RtcRibRoute {
