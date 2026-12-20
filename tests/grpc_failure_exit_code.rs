@@ -2551,6 +2551,35 @@ fn bgp_listener_single_family_bind_failure_degrades_and_serves() {
     TcpStream::connect(("::1", bgp_port))
         .expect("inbound IPv6 BGP connection must establish on the surviving family");
 
+    // A successful IPv4 connect would reach `occupied`, not rustbgpd.
+    daemon.wait_for_log_line("rustbgpd ready:");
+    let output = rbgp_command(&format!("http://127.0.0.1:{grpc_port}"))
+        .arg("--token-file")
+        .arg(temp.path().join("grpc-token"))
+        .args(["--json", "doctor", "--output"])
+        .arg(temp.path().join("doctor.tar.gz"))
+        .output()
+        .unwrap();
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)));
+    let check = report["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["name"] == "bgp.listener")
+        .expect("doctor must report the listener");
+    assert_eq!(check["status"], "warn", "{check}");
+    let detail = check["detail"].as_str().unwrap();
+    assert!(detail.contains(&format!("0.0.0.0:{bgp_port}")), "{detail}");
+    assert!(detail.contains("IPv4 may be unavailable"), "{detail}");
+    assert!(detail.contains("wildcard bound at startup"), "{detail}");
+    assert!(detail.contains("current owner unverified"), "{detail}");
+    assert!(
+        detail.contains(&format!("[::1]:{bgp_port} reachable")),
+        "{detail}"
+    );
+    assert!(!detail.contains(&format!("127.0.0.1:{bgp_port} reachable")));
+
     let sigterm = Command::new("kill")
         .args(["-TERM", &daemon.child.id().to_string()])
         .status()

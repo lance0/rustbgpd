@@ -1,5 +1,7 @@
 //! Load-bearing enrollment for the IRR-scale BMP buffer receipt.
 
+mod support;
+
 fn run(command: &mut std::process::Command, what: &str) -> String {
     let output = command
         .output()
@@ -96,7 +98,7 @@ fn bmp_buffer_runner_and_generator_pin_the_canonical_shape() {
         "missing renderer at {}",
         renderer.display()
     );
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = support::private_tempdir();
     run(
         std::process::Command::new("python3")
             .args([

@@ -722,8 +722,15 @@ uses `local-operator`. Without a token, that implicit identity uses
 | `token_file` | string | no       | --      | Optional bearer token file for listener auth; see [credential file permissions](#grpc-credential-file-permissions) |
 | `principal`  | string | no       | --      | Stable ADR-0064 audit principal label for this UDS listener |
 
-At bind time the daemon verifies the parent directory and its ancestors;
-unsafe paths fail gRPC startup. Missing directories are created owner-only.
+On Linux, `rustbgpd --check` inspects existing socket directories without
+creating them. Run it on the daemon host as the service user. An ownership
+mismatch or inaccessible path produces a note even with `--strict`. The check
+continues past ownership mismatches and rejects unsafe modes regardless of
+owner. For a private directory with group or world write access,
+run `chmod go-w` on the named directory. Do not change shared directories
+such as `/tmp`.
+At startup the daemon checks the path again and creates missing directories
+owner-only. Unsafe paths fail gRPC startup.
 The immediate parent must belong to the daemon's effective UID, allow it
 read/write/search access, and have no group/world write bits. Ancestors must
 be root- or effective-UID-owned, with group/world write allowed only for
@@ -4942,7 +4949,10 @@ export policy whose `set_next_hop = "self"` can reach one of those families at
 startup, SIGHUP or API commit, and policy evaluation and explain omit `"self"`
 on those routes. An explicit IP address (`set_next_hop = "<ip>"`) remains
 accepted and applied on RTC and BGP-LS export because those families carry no
-label binding; in `.rpol`, a `set next-hop self` term guarded with
+label binding, except that non-default local-AS RTC memberships advertised to
+an iBGP route-reflector client ignore it on the wire and use the session
+address ([fallback on link-local sessions](rfc-notes.md)); in
+`.rpol`, a `set next-hop self` term guarded with
 `route.family == ipv4-unicast` or `route.family == ipv6-unicast` stays legal on
 a peer that also carries RTC or BGP-LS.
 

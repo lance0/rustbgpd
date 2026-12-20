@@ -124,6 +124,9 @@ message GlobalState {
   // generation (initial load, SIGHUP, or config transaction). Zero until
   // the first generation is accepted; rejected loads do not advance it.
   int64 policy_generation_loaded_timestamp_seconds = 6;
+  // BGP sockets bound at startup (IPv4:port or [IPv6]:port). This is not
+  // a liveness probe. Empty means the daemon reported no bind information.
+  repeated string bound_listeners = 7;
 }
 
 // ---------------------------------------------------------------------------
