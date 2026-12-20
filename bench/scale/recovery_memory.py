@@ -321,6 +321,10 @@ HARNESS_DRAINED_WITHDRAWALS = "update.unicast_withdrawals().count()"
 CONTROL_DRAINED_WITHDRAWALS = "update.withdraw.len()"
 SUPERSEDES_FIELD = "        supersedes: Option<"
 HARNESS_SUPERSEDES = re.compile(r"^[ \t]*supersedes: None,\n", re.M)
+ADD_PATH_SEND_MAX_FIELD = "        add_path_send_max: u32,\n"
+HARNESS_ADD_PATH_FAMILIES = re.compile(
+    r"^(?P<indent>[ \t]*)add_path_send_families: Vec::new\(\),\n", re.M
+)
 PEER_ID_IMPORT = re.compile(r"^[ \t]*use rustbgpd_rib::PeerId;\n", re.M)
 PEER_ID_FROM_ADDR = "PeerId::from_addr("
 PEER_ID_ADDR = "peer.addr()"
@@ -411,7 +415,9 @@ def derive_control_api(tree: Path) -> None:
     its own vector, so the harness reads only that vector there. A control
     whose `PeerUp` predates the superseded-session field drops
     `supersedes: None`: `None` is the collision handling, the only one such a
-    control has.
+    control has. A control whose `PeerUp` still carries the scalar
+    `add_path_send_max` field gets `add_path_send_max: 0`: the harness
+    negotiates no Add-Path families there.
     """
     update = (tree / "crates/rib/src/update.rs").read_text(encoding="utf-8")
     require(update.count(REEVALUATE_VARIANT) == 1, "unexpected export re-evaluation request")
@@ -445,6 +451,19 @@ def derive_control_api(tree: Path) -> None:
                     for source in (text, main)),
                 "a historical control cannot name a superseded session")
         text, main = HARNESS_SUPERSEDES.sub("", text), HARNESS_SUPERSEDES.sub("", main)
+    if ADD_PATH_SEND_MAX_FIELD in update:
+        def add_scalar_limit(source: str) -> str:
+            require("add_path_send_max" not in source,
+                    "a historical control cannot name a per-family Add-Path limit")
+            anchors = HARNESS_ADD_PATH_FAMILIES.findall(source)
+            require(source.count("RibUpdate::PeerUp {") == len(anchors) > 0,
+                    "a historical control cannot set a missing Add-Path limit anchor")
+            return HARNESS_ADD_PATH_FAMILIES.sub(
+                lambda match: (match.group(0)
+                               + match.group("indent") + "add_path_send_max: 0,\n"),
+                source,
+            )
+        text, main = add_scalar_limit(text), add_scalar_limit(main)
     changes = [(harness, text), (entrypoint, main)]
     lib = (tree / "crates/rib/src/lib.rs").read_text(encoding="utf-8")
     if not exports_peer_id(lib):

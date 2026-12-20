@@ -24,7 +24,6 @@ fn peer_up(manager: &mut RibManager, peer: PeerId, session_id: u64) {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -436,7 +435,6 @@ fn eorr_fixture(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: if private { vec![v4] } else { vec![] },
         negotiated_llgr_families: vec![],
     });

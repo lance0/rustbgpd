@@ -126,7 +126,6 @@ async fn partial_communities_enforce_no_export_and_no_advertise() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -324,7 +323,6 @@ async fn partial_community_attributes_survive_policy_update_group_and_wire_encod
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -432,7 +430,6 @@ fn dual_stack_add_path_peer_up(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: dual_stack_sendable().into_iter().zip(limits).collect(),
-        add_path_send_max: limits[0].min(limits[1]),
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     }
@@ -590,7 +587,6 @@ async fn refresh_peer_outbound_replays_only_the_target_exportable_inventory() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -813,7 +809,6 @@ async fn no_advertise_precedes_policy_for_grouped_and_private_single_best() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -1032,7 +1027,6 @@ async fn otc_is_rejected_before_grouped_and_private_adj_rib_out_commit() {
             per_client_best,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -1294,7 +1288,6 @@ async fn otc_is_rejected_before_grouped_and_private_adj_rib_out_commit() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -1352,7 +1345,6 @@ async fn assert_otc_backpressure_dedup(per_client_best: bool) {
         per_client_best,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -1459,7 +1451,6 @@ async fn grouped_otc_source_withdraw_clears_pending_diagnostic_before_recovery()
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -1590,7 +1581,6 @@ fn paths_limit_applies_only_to_the_listed_send_families() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![((Afi::Ipv4, Safi::Unicast), 8)],
-        add_path_send_max: 8,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -1627,7 +1617,6 @@ fn paths_limit_survives_collision_failback() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: dual_stack_sendable().into_iter().zip(limits).collect(),
-        add_path_send_max: 8,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     };
@@ -1737,7 +1726,6 @@ async fn paths_limit_drives_dual_stack_initial_churn_withdraw_and_refresh() {
             ((Afi::Ipv4, Safi::Unicast), 1),
             ((Afi::Ipv6, Safi::Unicast), 2),
         ],
-        add_path_send_max: 1,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -1948,7 +1936,6 @@ async fn multi_chunk_flood_coalesces_into_one_outbound_batch() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2510,7 +2497,6 @@ async fn peer_up_triggers_initial_table_dump() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2550,7 +2536,6 @@ async fn route_change_distributes_to_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2606,7 +2591,6 @@ async fn single_best_send_normalizes_path_id_to_zero() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2669,7 +2653,6 @@ async fn split_horizon_prevents_echo() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2817,7 +2800,6 @@ async fn ibgp_route_not_sent_to_ibgp_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2874,7 +2856,6 @@ async fn ibgp_route_sent_to_ebgp_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2935,7 +2916,6 @@ async fn ebgp_route_sent_to_ibgp_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2983,7 +2963,6 @@ async fn ibgp_split_horizon_withdraw_on_best_change() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3078,7 +3057,6 @@ async fn local_route_sent_to_ibgp_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3177,7 +3155,6 @@ async fn local_route_in_initial_table_to_ibgp_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3219,7 +3196,6 @@ async fn peer_down_cleans_up_outbound() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3264,7 +3240,6 @@ async fn inject_route_enters_loc_rib_and_distributes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3347,7 +3322,6 @@ async fn withdraw_injected_removes_and_distributes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3440,7 +3414,6 @@ async fn distribute_changes_filters_unsendable_families() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3570,7 +3543,6 @@ async fn send_initial_table_filters_unsendable_families() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3658,7 +3630,6 @@ async fn dual_stack_peer_receives_both_families() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3673,10 +3644,6 @@ async fn dual_stack_peer_receives_both_families() {
     handle.await.unwrap();
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario keeps its registrations and assertions together"
-)]
 #[tokio::test]
 async fn rr_client_route_reflected_to_all_ibgp() {
     // When RR receives a route from a client, it should reflect to all
@@ -3707,7 +3674,6 @@ async fn rr_client_route_reflected_to_all_ibgp() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3731,7 +3697,6 @@ async fn rr_client_route_reflected_to_all_ibgp() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3756,7 +3721,6 @@ async fn rr_client_route_reflected_to_all_ibgp() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3797,10 +3761,6 @@ async fn rr_client_route_reflected_to_all_ibgp() {
     handle.await.unwrap();
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "one scenario keeps its registrations and assertions together"
-)]
 #[tokio::test]
 async fn rr_nonclient_route_reflected_to_clients_only() {
     // Route from non-client → reflect to clients only (not non-clients).
@@ -3830,7 +3790,6 @@ async fn rr_nonclient_route_reflected_to_clients_only() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3854,7 +3813,6 @@ async fn rr_nonclient_route_reflected_to_clients_only() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3879,7 +3837,6 @@ async fn rr_nonclient_route_reflected_to_clients_only() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3949,7 +3906,6 @@ async fn non_rr_ibgp_split_horizon_unchanged() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -4012,7 +3968,6 @@ async fn rr_ebgp_route_to_all_ibgp() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -4075,7 +4030,6 @@ async fn rr_local_route_to_all_ibgp() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -4149,7 +4103,6 @@ async fn link_local_only_next_hop_change_is_re_advertised() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -4240,7 +4193,6 @@ async fn link_local_next_hop_scope_change_is_re_advertised() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -4337,7 +4289,6 @@ async fn otc_tagged_unicast_is_advertised_toward_customer_and_route_server_clien
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -4461,7 +4412,6 @@ async fn local_unicast_inject_outcome_tracks_local_adj_rib_in() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -4628,7 +4578,6 @@ async fn ebgp_target_up(tx: &mpsc::Sender<RibUpdate>) -> mpsc::Receiver<Outbound
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })

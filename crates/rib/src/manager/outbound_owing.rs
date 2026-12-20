@@ -2540,7 +2540,7 @@ impl RibManager {
     /// How many keys of `family` one step toward `peer` takes: the FIFO
     /// batch is fitted before unordered staging, and an unbounded Add-Path
     /// key takes a credit window by itself.
-    fn owing_step_keys(&self, peer: PeerId, family: OwedFamily, budget: usize) -> usize {
+    pub(super) fn owing_step_keys(&self, peer: PeerId, family: OwedFamily, budget: usize) -> usize {
         let add_path = match family {
             OwedFamily::IPV4_LABELED | OwedFamily::IPV6_LABELED => {
                 self.peer_labeled_add_path_send(peer)
@@ -4137,8 +4137,8 @@ impl RibManager {
 
     /// The most rows one key of `families` can stage toward `peer`: a
     /// withdrawal and an announcement per path, at the largest effective
-    /// Add-Path cap among the families. Families without an exact limit
-    /// use the registration scalar. `None` for send-all, whose paths per key are unbounded.
+    /// Add-Path cap among the families. A family without an exact limit has
+    /// no Add-Path send and one path. `None` for send-all, whose paths per key are unbounded.
     pub(super) fn owing_rows_per_key(
         &self,
         peer: PeerId,
@@ -4148,7 +4148,6 @@ impl RibManager {
         if !add_path {
             return Some(2);
         }
-        let scalar = self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
         let limits = self.peer_add_path_send_limits.get(&peer);
         let cap = families
             .iter()
@@ -4156,10 +4155,10 @@ impl RibManager {
                 limits
                     .and_then(|limits| limits.get(family))
                     .copied()
-                    .unwrap_or(scalar)
+                    .unwrap_or(0)
             })
             .max()
-            .unwrap_or(scalar);
+            .unwrap_or(0);
         (cap != u32::MAX)
             .then(|| usize::try_from(cap).ok())
             .flatten()

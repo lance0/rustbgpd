@@ -217,7 +217,6 @@ fn peer_up_with(
     if let RibUpdate::PeerUp {
         export_policy: policy,
         add_path_send_families,
-        add_path_send_max,
         ..
     } = &mut update
     {
@@ -225,7 +224,6 @@ fn peer_up_with(
         if add_path != 0 {
             *add_path_send_families = add_path_limits(families.to_vec(), add_path);
         }
-        *add_path_send_max = add_path;
     }
     (update, rx)
 }

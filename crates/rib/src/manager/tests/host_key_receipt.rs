@@ -73,7 +73,6 @@ fn register(
         add_path_send_families: add_path_send_limit
             .map(|limit| vec![(FAMILY, limit)])
             .unwrap_or_default(),
-        add_path_send_max: add_path_send_limit.unwrap_or(0),
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -155,7 +154,6 @@ fn connect_waiter(manager: &mut RibManager) {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });

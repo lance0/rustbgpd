@@ -234,7 +234,6 @@ async fn rtc_no_advertise_withdraws_exact_prior_and_recovers() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -516,7 +515,6 @@ async fn default_rtc_not_originated_to_non_rtc_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1418,7 +1416,6 @@ async fn non_rtc_peer_reflection_unchanged() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1886,7 +1883,6 @@ async fn families_peer_up(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2589,7 +2585,6 @@ async fn rtc_eor_hold_restarts_with_replacement_session() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2862,7 +2857,6 @@ async fn rtc_eor_completing_selection_deferral_sends_vpn_routes_before_eor() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3070,7 +3064,6 @@ async fn vpn_rr_client_up(
     if let RibUpdate::PeerUp {
         route_reflector_client,
         sendable_families,
-        add_path_send_max,
         add_path_send_families,
         export_policy: peer_export,
         ..
@@ -3086,7 +3079,6 @@ async fn vpn_rr_client_up(
             // Negotiating Add-Path send on IPv4 unicast disqualifies the peer
             // from update-group membership while keeping VPNv4 on the private
             // single-best export and explain ladder.
-            *add_path_send_max = 4;
             *add_path_send_families = vec![((Afi::Ipv4, Safi::Unicast), 4)];
         }
         *peer_export = Some(export_policy);
@@ -3655,7 +3647,6 @@ async fn rtc_rr_client_up_with_export(
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })

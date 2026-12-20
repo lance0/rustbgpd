@@ -106,7 +106,6 @@ async fn multipath_send_advertises_multiple_routes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -183,7 +182,6 @@ async fn same_peer_add_path_rank_is_stable_across_order_and_replacement() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -344,7 +342,6 @@ async fn no_advertise_candidate_is_withdrawn_and_its_add_path_sibling_keeps_its_
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -523,7 +520,6 @@ async fn multipath_send_respects_send_max() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -577,7 +573,6 @@ async fn multipath_send_split_horizon() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -677,7 +672,6 @@ fn multipath_initial_dump_split_horizon_after_deferred_registration() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -755,7 +749,6 @@ async fn multipath_withdrawal_on_candidate_removal() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -900,7 +893,6 @@ async fn single_best_peer_unaffected_by_multipath_config() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -952,7 +944,6 @@ async fn multipath_peer_down_cleans_up_state() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1007,7 +998,6 @@ async fn multipath_peer_down_cleans_up_state() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1052,7 +1042,6 @@ async fn multipath_send_incremental_route_addition() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1187,7 +1176,6 @@ async fn multipath_send_mixed_peers_single_and_multi() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1211,7 +1199,6 @@ async fn multipath_send_mixed_peers_single_and_multi() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1312,7 +1299,6 @@ async fn multipath_send_ipv6_advertises_multiple_routes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits([(Afi::Ipv6, Safi::Unicast)], 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1408,7 +1394,6 @@ async fn multipath_send_partial_negotiation_ipv4_only() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::Unicast)], 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1513,7 +1498,6 @@ async fn multipath_send_partial_negotiation_ipv6_only() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits([(Afi::Ipv6, Safi::Unicast)], 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1622,7 +1606,6 @@ async fn route_refresh_partial_negotiation_respects_family_mode() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::Unicast)], 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1742,7 +1725,6 @@ async fn multipath_send_max_one_uses_path_id_one() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 1),
-        add_path_send_max: 1,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1835,7 +1817,6 @@ async fn multipath_policy_filtered_events_for_denied_candidates() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), 5),
-        add_path_send_max: 5,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2532,7 +2513,6 @@ fn setup_repro_manager(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: add_path_limits(ipv4_sendable(), 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -2816,7 +2796,6 @@ fn received_add_path_source_id_commits_only_on_writer_success() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: add_path_limits(ipv4_sendable(), 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });

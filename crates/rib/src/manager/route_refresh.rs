@@ -1440,7 +1440,6 @@ impl RibManager {
         let target_peer_asn = self.peer_asn.get(&peer).copied();
         let target_peer_group = self.peer_group.get(&peer).map(String::as_str);
         let cluster_id = self.cluster_id;
-        let peer_add_path_send_max = self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
         let peer_add_path_send_limits = self
             .peer_add_path_send_limits
             .get(&peer)
@@ -1502,10 +1501,7 @@ impl RibManager {
                 .filter(|p| prefix_family(p) == family)
                 .collect();
             let family_add_path_send_max = if peer_add_path_send_families.contains(&family) {
-                peer_add_path_send_limits
-                    .get(&family)
-                    .copied()
-                    .unwrap_or(peer_add_path_send_max)
+                peer_add_path_send_limits.get(&family).copied().unwrap_or(0)
             } else {
                 0
             };
@@ -1767,17 +1763,7 @@ impl RibManager {
                     .collect();
                 // An Add-Path-send refresh re-emits the staged top-N, which
                 // draws from every Adj-RIB-In identity of the family.
-                if peer_add_path_send_max > 0
-                    && peer_add_path_send_families
-                        .iter()
-                        .inspect(|_| {
-                            super::replacement_readiness_checkpoint(
-                                &self.replacement_readiness,
-                                false,
-                            );
-                        })
-                        .any(|(_, safi)| *safi == Safi::MplsVpn)
-                {
+                if self.add_path_send_max_for_family(peer, family) > 0 {
                     for rib in self.ribs.values() {
                         super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
                         vpn_keys.extend(
@@ -1807,7 +1793,6 @@ impl RibManager {
                         sendable: sendable.as_ref(),
                         llgr: llgr.as_ref(),
                         orr_ctx,
-                        add_path_send_max: peer_add_path_send_max,
                         add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
                         add_path_send_families: &peer_add_path_send_families,
                         export_pol: export_pol.as_ref(),
@@ -1855,14 +1840,7 @@ impl RibManager {
                 .collect();
             // An Add-Path-send refresh re-emits the staged top-N, which
             // draws from every Adj-RIB-In identity of the family.
-            if peer_add_path_send_max > 0
-                && peer_add_path_send_families
-                    .iter()
-                    .inspect(|_| {
-                        super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
-                    })
-                    .any(|(_, safi)| *safi == Safi::LabeledUnicast)
-            {
+            if self.add_path_send_max_for_family(peer, family) > 0 {
                 for rib in self.ribs.values() {
                     super::replacement_readiness_checkpoint(&self.replacement_readiness, false);
                     labeled_keys.extend(
@@ -1892,7 +1870,6 @@ impl RibManager {
                     sendable: sendable.as_ref(),
                     llgr: llgr.as_ref(),
                     orr_ctx,
-                    add_path_send_max: peer_add_path_send_max,
                     add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
                     add_path_send_families: &peer_add_path_send_families,
                     export_pol: export_pol.as_ref(),
@@ -2079,7 +2056,7 @@ impl RibManager {
                     peer_add_path_send_limits
                         .get(&prefix_family)
                         .copied()
-                        .unwrap_or(peer_add_path_send_max)
+                        .unwrap_or(0)
                 } else {
                     0
                 };

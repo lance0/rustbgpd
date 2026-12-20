@@ -187,7 +187,6 @@ fn handoff(name: &str, updates: &[RibUpdate]) -> Handoff {
         .filter(|update| matches!(update, RibUpdate::PeerUp { .. }))
         .count();
     let Some(RibUpdate::PeerUp {
-        add_path_send_max,
         add_path_send_families,
         sendable_families,
         ..
@@ -196,11 +195,12 @@ fn handoff(name: &str, updates: &[RibUpdate]) -> Handoff {
         panic!("RESULT [{name}]: PeerUp is not the last message");
     };
     assert_eq!(ups, 1, "RESULT [{name}]: more than one PeerUp");
-    let handoff = Handoff::of(
-        *add_path_send_max,
-        sendable_families,
-        add_path_send_families,
-    );
+    let seed = add_path_send_families
+        .iter()
+        .map(|(_, limit)| *limit)
+        .min()
+        .unwrap_or(0);
+    let handoff = Handoff::of(seed, sendable_families, add_path_send_families);
     println!(
         "RESULT: [{name}] PeerUp is message {0} of {0}: {handoff:?}",
         updates.len()
