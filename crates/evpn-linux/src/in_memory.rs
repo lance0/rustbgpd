@@ -114,6 +114,9 @@ struct State {
     route_lookups: Vec<EvpnIpPrefixValue>,
     snapshot_gate: Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>,
     probes: InstanceProbes,
+    /// Per-VNI override for whether the fake probe resolves a VXLAN
+    /// target. Absent means the fake's bridge/VXLAN target is present.
+    probe_target_resolved: BTreeMap<EvpnInstanceId, bool>,
     /// Failure injection — popped FIFO. Each entry is consumed once
     /// per matching `apply` call; once the queue empties, applies
     /// succeed normally. Tests use this to validate the actor's
@@ -379,6 +382,7 @@ impl InMemoryDataplane {
                 route_lookups: Vec::new(),
                 snapshot_gate: None,
                 probes: InstanceProbes::new(),
+                probe_target_resolved: BTreeMap::new(),
                 failures: VecDeque::new(),
                 apply_count: 0,
                 bum_port_flags: std::collections::BTreeMap::new(),
@@ -481,12 +485,20 @@ impl Default for InMemoryDataplane {
 impl Dataplane for InMemoryDataplane {
     fn probe(
         &mut self,
-        _instances: &EvpnInstanceTable,
+        instances: &EvpnInstanceTable,
     ) -> impl Future<Output = Result<InstanceProbes, crate::ProbeError>> + Send {
         let mut state = self.state.lock().expect("poisoned");
         let failed = state.probe_dump_failures > 0;
         state.probe_dump_failures = state.probe_dump_failures.saturating_sub(1);
-        let probes = state.probes.clone();
+        let mut probes = state.probes.clone();
+        let overrides = state.probe_target_resolved.clone();
+        let existing_vnis: Vec<_> = probes.iter().map(|(vni, _)| vni).collect();
+        for vni in existing_vnis {
+            probes.set_target_resolved(vni, overrides.get(&vni).copied().unwrap_or(true));
+        }
+        for inst in instances.iter() {
+            probes.set_target_resolved(inst.id, overrides.get(&inst.id).copied().unwrap_or(true));
+        }
         drop(state);
         async move {
             if failed {
@@ -2670,8 +2682,8 @@ impl InMemoryHandle {
         self.state
             .lock()
             .expect("poisoned")
-            .probes
-            .set_target_resolved(vni, resolved);
+            .probe_target_resolved
+            .insert(vni, resolved);
     }
 
     /// Pause one snapshot after it captures the kernel view. The caller waits

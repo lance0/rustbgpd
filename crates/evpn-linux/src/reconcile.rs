@@ -2883,6 +2883,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             &snapshot,
             intent.remote_macs.as_ref(),
             intent.instances.as_ref(),
+            &probes,
             !failed.is_empty(),
             &unconfirmed,
         )
@@ -6988,12 +6989,17 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
     /// passed and this pass converged, the adopted rows that no route claimed.
     /// The first unanswered call ends the pass for all of them, and its VNI
     /// goes last in the next one, so that a silent device can't block the rest.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "leftover cleanup keeps the pass snapshot, intent, and probe evidence explicit"
+    )]
     async fn remove_leftover_fdb(
         &mut self,
         stale_rows: Vec<(FdbVlanKey, u32)>,
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
+        probes: &InstanceProbes,
         pass_had_failures: bool,
         unconfirmed: &BTreeSet<FdbVlanKey>,
     ) {
@@ -7025,7 +7031,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             let stopped = self.remove_stale_rows(vni, &stale_rows).await
                 || reap
                     && (self
-                        .reap_adopted_flood(vni, snapshot, desired, instances, unconfirmed)
+                        .reap_adopted_flood(vni, snapshot, desired, instances, probes, unconfirmed)
                         .await
                         || self
                             .reap_adopted_fdb(vni, snapshot, desired, instances, unconfirmed)
@@ -7186,6 +7192,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
         snapshot: &KernelSnapshot,
         desired: &RemoteMacTable,
         instances: &EvpnInstanceTable,
+        probes: &InstanceProbes,
         unconfirmed: &BTreeSet<FdbVlanKey>,
     ) -> bool {
         let candidates: Vec<_> = self
@@ -7212,6 +7219,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                 self.state.adopted_flood.remove(&(vni, dst));
                 continue;
             }
+            if !probes.target_resolved(vni) {
+                continue;
+            }
             let op = DataplaneOp::RemoveFloodFdb { vni, dst };
             match self.dataplane.apply(&op).await {
                 Ok(()) => {
@@ -7231,7 +7241,9 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
                     return true;
                 }
                 Err(DataplaneError::LinkNotFound { .. }) => {
-                    self.state.adopted_flood.remove(&(vni, dst));
+                    // The target vanished after the probe. Keep the adopted
+                    // receipt so a later pass retries once the probe resolves
+                    // the target again.
                 }
                 Err(e) => {
                     tracing::warn!(
