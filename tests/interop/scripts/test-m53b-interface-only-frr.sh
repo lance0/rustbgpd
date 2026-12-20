@@ -145,14 +145,13 @@ send_ra() {
 }
 
 capture_ra_count() {
-    jq -s --arg src "$LL2" '[.[] | select(.type == "RA" and .src == $src)] | length' "$WORK/capture.jsonl"
+    complete_jsonl <"$WORK/capture.jsonl" | jq -s --arg src "$LL2" '[.[] | select(.type == "RA" and .src == $src)] | length'
 }
 
 ra_count() {
     local source=$1 lifetime=$2
-    jq -s --arg src "$source" --argjson lifetime "$lifetime" '
-        [.[] | select(.type == "RA" and .src == $src and .lifetime == $lifetime)] | length' \
-        "$WORK/capture.jsonl"
+    complete_jsonl <"$WORK/capture.jsonl" | jq -s --arg src "$source" --argjson lifetime "$lifetime" '
+        [.[] | select(.type == "RA" and .src == $src and .lifetime == $lifetime)] | length'
 }
 
 wait_ra_count() {
@@ -167,9 +166,9 @@ wait_ra_count() {
 assert_solicited_recovery() {
     local recovery_ns=$1 quiet_count=$2
     for _ in $(seq 1 100); do
-        if jq -s -e --arg mode packets --argjson recovery "$recovery_ns" --arg ll "$LL2" \
+        if complete_jsonl <"$WORK/capture.jsonl" | jq -s -e --arg mode packets --argjson recovery "$recovery_ns" --arg ll "$LL2" \
             --arg own "$LOCAL_LL2" --argjson before "$quiet_count" \
-            -f "$SCRIPT_DIR/m53b-next-hop.jq" "$WORK/capture.jsonl" >/dev/null 2>&1; then
+            -f "$SCRIPT_DIR/m53b-next-hop.jq" >/dev/null 2>&1; then
             ok "restored link sent RS; FRR replied before its unsolicited RA interval"
             return 0
         fi
@@ -186,7 +185,7 @@ neighbors() { grpcurl_call "$GRPC_ADDR" rustbgpd.v1.NeighborService/ListNeighbor
 received() { grpcurl_call "$GRPC_ADDR" rustbgpd.v1.RibService/ListReceivedRoutes; }
 fib() { grpcurl_call "$GRPC_ADDR" rustbgpd.v1.RibService/ListFibRoutes; }
 route() { docker exec "$RUSTBGPD" ip route show table "$TABLE_ID" exact "$PREFIX"; }
-daemon_events() { docker exec "$RUSTBGPD" cat /tmp/m53b-rustbgpd.log | sed -n '/^{/p'; }
+daemon_events() { docker exec "$RUSTBGPD" cat /tmp/m53b-rustbgpd.log | sed -n '/^{/p' | complete_jsonl; }
 
 event_count() {
     local message=$1 interface=$2
@@ -574,9 +573,8 @@ if ! wait_ra_count "$ROGUE_LL" 60 "$rogue_ra_before" \
     || ! wait_event "unnumbered: a second router advertises on an interface-only link" eth2 "$ROGUE_LL" "$conflict_before"; then
     fail "third-source RA did not produce a conflict on bound eth2"; exit 1
 fi
-rogue_ra_ns=$(jq -s --arg source "$ROGUE_LL" '
-    [.[] | select(.type == "RA" and .src == $source and .lifetime == 60)] | last | .ns' \
-    "$WORK/capture.jsonl")
+rogue_ra_ns=$(complete_jsonl <"$WORK/capture.jsonl" | jq -s --arg source "$ROGUE_LL" '
+    [.[] | select(.type == "RA" and .src == $source and .lifetime == 60)] | last | .ns')
 if [ "$(event_count_address "unnumbered: peer address learned" eth2 "$ROGUE_LL")" -le "$rogue_learned_before" ]; then
     fail "third RA source was not learned as a candidate"; exit 1
 fi

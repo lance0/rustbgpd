@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Offline proof for the shared command-polling helper.
+# Offline proof for the shared polling helpers.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -52,5 +52,17 @@ if wait_until 0 1 predicate 'two words' '' "$literal_arg"; then
 fi
 [ "$calls" -eq 0 ] && [ "${#delays[@]}" -eq 0 ]
 [ "$(wait_until 1 1 printf '%s' 'predicate output')" = 'predicate output' ]
+
+# A live poll must see only newline-terminated records, even if the tail parses.
+row='{"epoch":7}'
+[ "$(printf '%s\n{"event":"sen' "$row" | complete_jsonl)" = "$row" ]
+[ "$(printf '%s\n%s' "$row" "$row" | complete_jsonl)" = "$row" ]
+if output=$(printf '%s\n{"event":"sen\n' "$row" | complete_jsonl 2>/dev/null); then
+    echo 'accepted a malformed complete record' >&2
+    exit 1
+fi
+[ -z "$output" ]
+[ "$(complete_jsonl </dev/null | jq -rs 'last | .epoch // 0')" = 0 ]
+[ "$(complete_jsonl </dev/null | jq -cs 'last // {}')" = '{}' ]
 
 echo 'shared wait helper: PASS'

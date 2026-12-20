@@ -108,7 +108,7 @@ sleep 5
 docker kill --signal=INT "$CAP" >/dev/null
 timeout 15 docker wait "$CAP" >/dev/null
 docker cp "$CAP:/tmp/bgp.pcapng" "$ARTIFACT_DIR/bgp.pcapng"
-docker cp "$SINK:/tmp/bmp-raw-11019.jsonl" "$ARTIFACT_DIR/bmp.jsonl"
+docker exec "$SINK" cat /tmp/bmp-raw-11019.jsonl | complete_jsonl >"$ARTIFACT_DIR/bmp.jsonl"
 docker cp "$RUSTBGPD:/tmp/rustbgpd-bmp-passive.log" "$ARTIFACT_DIR/rustbgpd.log"
 tshark -r "$ARTIFACT_DIR/bgp.pcapng" \
     -Y 'bgp.type == 2 && bgp.withdrawn_prefix && (ip.src == 10.0.0.2 || ip.src == 10.0.1.2) && !tcp.analysis.retransmission' \

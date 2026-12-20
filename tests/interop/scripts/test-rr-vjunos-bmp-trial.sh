@@ -211,14 +211,8 @@ docker cp "$ARTIFACT_DIR/main-equal.toml" "$MAIN:/tmp/config.toml"
 
 sink_ready() { docker exec "$SINK" sh -c 'grep -q "listening on :11019" /tmp/sink.log && grep -q "listening on :11020" /tmp/sink.log'; }
 collector_ready() {
-    docker exec "$SINK" python3 -c '
-import json, pathlib, sys
-try:
-    rows = [json.loads(line) for line in pathlib.Path("/tmp/bmp-raw-" + sys.argv[1] + ".jsonl").read_text().splitlines()]
-    sys.exit(0 if any(row["conn"] == int(sys.argv[2]) and row["type"] == 4 for row in rows) else 1)
-except (OSError, ValueError):
-    sys.exit(1)
-' "$1" "$2"
+    docker exec "$SINK" cat "/tmp/bmp-raw-$1.jsonl" 2>/dev/null | complete_jsonl \
+        | jq -se --argjson conn "$2" 'any(.[]; .conn == $conn and .type == 4)' >/dev/null
 }
 peer_state() {
     local node=$1 peer=$2 expected=$3 status=0
@@ -289,7 +283,8 @@ wait_until 30 1 collector_ready 11020 0
 log "Waiting up to 20 minutes for the $INCUMBENT incumbent to boot and open BMP"
 wait_until 1200 1 collector_ready 11019 0 || { echo "$INCUMBENT sent no BMP Initiation on 11019" >&2; exit 1; }
 date -u +%FT%TZ > "$ARTIFACT_DIR/incumbent-booted.utc"
-python3 "$CHECKER" initiation <(docker exec "$SINK" cat /tmp/bmp-raw-11019.jsonl) > "$ARTIFACT_DIR/incumbent-initiation.json"
+docker exec "$SINK" cat /tmp/bmp-raw-11019.jsonl | complete_jsonl \
+    | python3 "$CHECKER" initiation /dev/stdin > "$ARTIFACT_DIR/incumbent-initiation.json"
 for node in "${CLIENTS[@]}"; do
     docker exec -d "$node" sh -c 'exec gobgpd -f /tmp/config.toml >/tmp/daemon.log 2>&1'
 done
@@ -308,8 +303,8 @@ if [ "$MODE" = probe ]; then
     sleep "$CAPTURE_SECONDS"
     mkdir "$ARTIFACT_DIR/probe"
     out=$ARTIFACT_DIR/probe
-    docker cp "$SINK:/tmp/bmp-raw-11019.jsonl" "$out/incumbent.jsonl"
-    docker cp "$SINK:/tmp/bmp-raw-11020.jsonl" "$out/main.jsonl"
+    docker exec "$SINK" cat /tmp/bmp-raw-11019.jsonl | complete_jsonl >"$out/incumbent.jsonl"
+    docker exec "$SINK" cat /tmp/bmp-raw-11020.jsonl | complete_jsonl >"$out/main.jsonl"
     conn=$(latest_connection "$out/incumbent.jsonl")
     python3 "$CAPTURE" summary "$out/incumbent.jsonl" "$OBSERVER_IP" "$conn" "$out/incumbent.bmp" > "$out/incumbent-summary.json"
     python3 "$CAPTURE" summary "$out/main.jsonl" "$OBSERVER_IP" 0 "$out/main.bmp" > "$out/main-summary.json"
@@ -336,8 +331,8 @@ fi
 
 convert_phase() {
     local phase=$1 connection=$2 cluster=$3 generation=$4 state=${5:-baseline} incumbent_conn
-    docker cp "$SINK:/tmp/bmp-raw-11019.jsonl" "$ARTIFACT_DIR/$phase/incumbent.jsonl" &&
-    docker cp "$SINK:/tmp/bmp-raw-11020.jsonl" "$ARTIFACT_DIR/$phase/main.jsonl" &&
+    docker exec "$SINK" cat /tmp/bmp-raw-11019.jsonl | complete_jsonl >"$ARTIFACT_DIR/$phase/incumbent.jsonl" &&
+    docker exec "$SINK" cat /tmp/bmp-raw-11020.jsonl | complete_jsonl >"$ARTIFACT_DIR/$phase/main.jsonl" &&
     incumbent_conn=$(latest_connection "$ARTIFACT_DIR/$phase/incumbent.jsonl") &&
     python3 "$CAPTURE" capture "$ARTIFACT_DIR/$phase/incumbent.jsonl" "$incumbent_conn" "$OBSERVER_IP" "$ARTIFACT_DIR/$phase/incumbent.bmp" > "$ARTIFACT_DIR/$phase/incumbent-capture.json" &&
     python3 "$CAPTURE" capture "$ARTIFACT_DIR/$phase/main.jsonl" "$connection" "$OBSERVER_IP" "$ARTIFACT_DIR/$phase/main.bmp" > "$ARTIFACT_DIR/$phase/main-capture.json" &&

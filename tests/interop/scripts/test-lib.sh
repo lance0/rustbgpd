@@ -226,6 +226,12 @@ start_rustbgpd() {
     return 1
 }
 
+# A live writer may still be appending the last line. Validate each complete
+# record but pass its original bytes through for capture files and timestamps.
+complete_jsonl() {
+    jq -Rrs 'split("\n")[:-1] | map(fromjson as $_ | .)[]'
+}
+
 # Poll a command, keeping its arguments and output intact. Callers own diagnostics.
 # Usage: wait_until <attempts> <interval-seconds> <command> [args...]
 # The interval is slept after each failed attempt; command runtime is additional.
