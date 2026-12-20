@@ -545,7 +545,6 @@ pub(in crate::manager) fn registration_with_sender(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     }
@@ -1483,7 +1482,6 @@ async fn orr_client_peer_up_with_policy(
         route_reflector_client: true,
         orr_vantage: vantage,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1702,7 +1700,6 @@ async fn rtc_peer_up(
         route_reflector_client: rr_client,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1748,7 +1745,6 @@ async fn vpn_rtc_peer_up(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1905,7 +1901,6 @@ async fn llgr_gate_peer_up(
         route_reflector_client: !is_ebgp,
         orr_vantage: None,
         add_path_send_families: add_path.into_iter().collect(),
-        add_path_send_max: add_path.map_or(0, |(_, max)| max),
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: llgr_families,
     })

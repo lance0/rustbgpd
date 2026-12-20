@@ -77,7 +77,6 @@ async fn selection_deferral_hides_bgpls_topology_until_family_release() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1304,7 +1303,6 @@ async fn orr_client_initial_dump_gets_vantage_best() {
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_b()),
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1613,7 +1611,6 @@ async fn no_advertise_orr_winner_is_withdrawn_without_runner_up_fallback() {
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_b()),
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -1816,7 +1813,6 @@ async fn split_horizon_and_rr_suppression_apply_before_orr_ranking() {
         route_reflector_client: false,
         orr_vantage: Some(vantage_at_node_b()),
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1900,7 +1896,6 @@ async fn orr_with_addpath_send_ranks_by_vantage_cost() {
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_b()),
         add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1978,7 +1973,6 @@ async fn vpn_orr_peer_up(
         route_reflector_client,
         orr_vantage: vantage,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2086,7 +2080,6 @@ async fn vpn_orr_addpath_ranking_uses_vantage_costs() {
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_a()),
         add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::MplsVpn)], 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2340,7 +2333,6 @@ async fn vpn_orr_rtc_filter_applies_to_vantage_winner() {
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_b()),
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2471,7 +2463,6 @@ async fn vpn_orr_initial_dump_gets_vantage_best() {
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_b()),
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2908,7 +2899,6 @@ impl OrrClientBurst {
             route_reflector_client: true,
             orr_vantage: Some(vantage_at_node_a()),
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });
@@ -3147,7 +3137,6 @@ fn orr_vantage_bind_pays_owed_rebuild_before_binding_new_peer() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         },
@@ -3597,7 +3586,6 @@ fn orr_client_non_best_change_behind_a_row_cursor_is_revisited() {
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_b()),
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -3740,7 +3728,6 @@ fn setup_orr_pacing_manager(
             route_reflector_client: true,
             orr_vantage: vantage,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });
@@ -4274,7 +4261,6 @@ async fn orr_paced_resync_skips_full_client_without_spinning_and_recovers() {
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_a()),
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -4436,7 +4422,6 @@ async fn orr_paced_resync_with_owed_eor_never_sends_eor_before_its_routes() {
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_a()),
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -4616,7 +4601,6 @@ async fn orr_full_client_failed_withdrawal_repairs_under_continuous_unrelated_ch
         route_reflector_client: true,
         orr_vantage: Some(vantage_at_node_a()),
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })

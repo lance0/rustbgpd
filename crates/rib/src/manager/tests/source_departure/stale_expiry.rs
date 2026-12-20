@@ -1087,14 +1087,12 @@ fn alternate_expiry(rows: u32) -> (bool, [KeyEvents; 2]) {
     let mut up = test_peer_up(peer_v4(Ipv4Addr::new(192, 0, 2, 200)), 1, tx);
     let RibUpdate::PeerUp {
         add_path_send_families,
-        add_path_send_max,
         ..
     } = &mut up
     else {
         unreachable!()
     };
     *add_path_send_families = add_path_limits(ipv4_sendable(), 2);
-    *add_path_send_max = 2;
     m.handle_update(up);
     seed(&mut m, Shape::Grouped, rows);
     let alternates = (0..rows)

@@ -49,7 +49,6 @@ fn family_of(prefix: &Prefix) -> Family {
 struct Case {
     name: &'static str,
     sendable: Vec<Family>,
-    seed: u32,
     limits: Vec<(Family, u32)>,
     /// Families that must get a marker, with the paths per prefix the
     /// receiver must hold (0 for a withheld family).
@@ -57,11 +56,10 @@ struct Case {
 }
 
 impl Case {
-    fn dual(name: &'static str, seed: u32, v4: u32, v6: u32) -> Self {
+    fn dual(name: &'static str, _seed: u32, v4: u32, v6: u32) -> Self {
         Self {
             name,
             sendable: dual_stack_sendable(),
-            seed,
             limits: vec![(V4, v4), (V6, v6)],
             expect: vec![(V4, v4 as usize), (V6, v6 as usize)],
         }
@@ -102,7 +100,6 @@ impl Case {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: self.limits.clone(),
-            add_path_send_max: self.seed,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         }
@@ -729,7 +726,6 @@ async fn control_no_add_path() {
     let case = Case {
         name: "NOADDPATH",
         sendable: dual_stack_sendable(),
-        seed: 0,
         limits: vec![],
         expect: vec![(V4, 1), (V6, 1)],
     };
@@ -1263,7 +1259,6 @@ async fn an_rt_membership_hold_keeps_the_vpn_limit() {
         let case = Case {
             name: "RTC",
             sendable: vec![V4, VPN, RTC],
-            seed: 1,
             limits: vec![(V4, 1), (VPN, 2)],
             expect: vec![(V4, 1), (RTC, 0)],
         };
@@ -1450,7 +1445,6 @@ async fn every_family_on_a_mixed_session_uses_its_own_limit() {
         let case = Case {
             name: "MIXED",
             sendable: FAMILIES.to_vec(),
-            seed: 1,
             limits: vec![(V4, v4), (V6, v6), (VPN, vpn), (LABELED, labeled)],
             expect: vec![
                 (V4, paths(v4)),

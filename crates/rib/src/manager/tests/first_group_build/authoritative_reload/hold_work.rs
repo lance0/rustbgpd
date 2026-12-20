@@ -239,7 +239,7 @@ async fn run_case(members: u8, rows: u16) {
     );
     assert!(
         turns[first_late].2,
-        "late input overtook the queued session event"
+        "session event overtook the queued late input"
     );
     let first_session_gone = turns
         .iter()

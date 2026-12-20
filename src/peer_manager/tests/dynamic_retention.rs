@@ -188,7 +188,6 @@ fn session(
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: if orf { vec![FAMILY] } else { vec![] },
             negotiated_llgr_families: vec![],
         },

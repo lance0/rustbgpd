@@ -257,7 +257,6 @@ fn evpn_advertised_scope_is_destination_and_mutation_version_tracks_commit() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
         per_client_best: false,

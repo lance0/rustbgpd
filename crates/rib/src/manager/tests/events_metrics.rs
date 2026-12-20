@@ -1136,7 +1136,6 @@ fn peer_up_initializes_every_adj_rib_out_family_series() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: Vec::new(),
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         },
@@ -1592,7 +1591,6 @@ async fn adj_rib_out_gauge_tracks_advertised() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1716,7 +1714,6 @@ async fn query_advertised_count() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
