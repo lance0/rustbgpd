@@ -1284,6 +1284,85 @@ async fn range_setting_reload_keeps_dead_lettered_intent() {
 }
 
 #[tokio::test]
+async fn nested_range_does_not_inherit_dead_lettered_intent() {
+    let mut mgr = dynamic_test_manager();
+    let (peer_addr, client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, peer_addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, peer_addr).await;
+    drop(client_stream);
+
+    mgr.add_dynamic_range(
+        "127.0.0.0/24".to_string(),
+        "ix-members".to_string(),
+        0,
+        None,
+    )
+    .unwrap();
+    let (_peer_addr, next_client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    assert_no_dead_lettered_intent(&mgr, peer_addr);
+    assert_eq!(
+        mgr.peers[&key(peer_addr)]
+            .accepted_dynamic_range
+            .as_ref()
+            .map(|range| range.prefix_len),
+        Some(24)
+    );
+    drop(next_client_stream);
+}
+
+#[tokio::test]
+async fn reload_moving_range_to_another_group_does_not_inherit_dead_lettered_intent() {
+    let mut mgr = dynamic_test_manager();
+    let (peer_addr, client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, peer_addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, peer_addr).await;
+    drop(client_stream);
+
+    let mut reloaded = mgr.current_config.clone();
+    let other = reloaded.peer_groups["ix-members"].clone();
+    reloaded.peer_groups.insert("other".to_string(), other);
+    reloaded.dynamic_neighbors[0].peer_group = "other".to_string();
+    mgr.replace_current_config(reloaded);
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+
+    let (_peer_addr, next_client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    assert_no_dead_lettered_intent(&mgr, peer_addr);
+    assert_eq!(
+        mgr.peers[&key(peer_addr)]
+            .accepted_dynamic_range
+            .as_ref()
+            .map(|range| range.peer_group.as_str()),
+        Some("other")
+    );
+    assert_eq!(
+        mgr.peers[&key(peer_addr)].peer_group.as_deref(),
+        Some("other")
+    );
+    drop(next_client_stream);
+}
+
+#[tokio::test]
+async fn all_peers_gshut_clear_reaches_a_held_entry_across_range_replacement() {
+    let mut mgr = dynamic_test_manager();
+    let (peer_addr, client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, peer_addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, peer_addr).await;
+    drop(client_stream);
+
+    mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
+    mgr.set_graceful_shutdown(None, false).await.unwrap();
+    mgr.add_dynamic_range("127.0.0.0/8".to_string(), "ix-members".to_string(), 0, None)
+        .unwrap();
+    let (_peer_addr, next_client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    let managed = mgr.peers.get(&key(peer_addr)).expect("re-established peer");
+    assert!(!managed.advertise_graceful_shutdown);
+    assert!(managed.pending_refresh);
+    assert!(managed.pending_export_apply);
+    assert!(!mgr.dead_lettered_pending.contains_key(&peer_addr));
+    drop(next_client_stream);
+}
+
+#[tokio::test]
 async fn staged_range_removal_rollback_keeps_dead_lettered_intent() {
     let mut mgr = dynamic_test_manager();
     let (peer_addr, client_stream) = accept_loopback_dynamic(&mut mgr).await;

@@ -678,7 +678,13 @@ impl PeerManager {
                 };
                 let import_policy = cfg.import_policy.clone();
                 let export_policy = cfg.export_policy.clone();
-                let advertise_graceful_shutdown = self.dead_lettered_graceful_shutdown(peer_ip);
+                let advertise_graceful_shutdown = self
+                    .dead_lettered_pending
+                    .get(&peer_ip)
+                    .is_some_and(|pending| {
+                        pending.graceful_shutdown
+                            && pending.applies_to(Some(&accepted_dynamic_range), remote_asn)
+                    });
                 let tcp_ao_protected = tcp_ao_info.is_some();
                 if tcp_ao_protected != accepted_tcp_ao_keyring.is_some() {
                     warn!(

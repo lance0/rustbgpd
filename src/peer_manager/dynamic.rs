@@ -123,31 +123,18 @@ pub(super) struct DeadLetteredPending {
 
 impl DeadLetteredPending {
     /// Stored intent belongs to the range that accepted the retired peer.
-    /// A replacement range that does not admit the same effective prefix,
-    /// peer group, and configured ASN must not inherit it. Keeping the range
-    /// key here avoids clearing side-table state from every range-removal
-    /// path, including staged transactions that can still roll back.
-    pub(super) fn admitted_by(&self, ranges: &[DynamicRange]) -> bool {
-        self.accepted_range.as_ref().is_some_and(|accepted| {
-            ranges
-                .iter()
-                .any(|range| range_admits(range, accepted, self.remote_asn))
-        })
+    /// A different range that accepts the next connection must not inherit
+    /// it. Comparing with that connection's accepted range and configured
+    /// ASN avoids clearing side-table state from every range-removal path,
+    /// including staged transactions that can still roll back.
+    pub(super) fn applies_to(
+        &self,
+        accepted_range: Option<&AcceptedDynamicRange>,
+        configured_asn: u32,
+    ) -> bool {
+        self.accepted_range.as_ref() == accepted_range
+            && (configured_asn == 0 || configured_asn == self.remote_asn)
     }
-}
-
-fn range_admits(range: &DynamicRange, accepted: &AcceptedDynamicRange, remote_asn: u32) -> bool {
-    // `accepted` is masked via `effective_prefix` (see
-    // `accepted_attribution`), but `DynamicRange` keeps the raw
-    // configured addr/len. Normalize the range side the same way the
-    // live-policy targeter and the dynamic-range matchers do, so a
-    // host-bit-bearing prefix (`192.0.2.5/24`) still matches its masked
-    // attribution (`192.0.2.0/24`) and isn't wrongly reaped on rollback.
-    let (range_addr, range_len) = crate::config::effective_prefix(range.addr, range.prefix_len);
-    range_addr == accepted.addr
-        && range_len == accepted.prefix_len
-        && range.peer_group == accepted.peer_group
-        && (range.remote_asn == 0 || range.remote_asn == remote_asn)
 }
 
 impl PeerManager {
@@ -490,17 +477,20 @@ impl PeerManager {
         accepted: &AcceptedDynamicRange,
         remote_asn: u32,
     ) -> bool {
-        self.dynamic_ranges
-            .iter()
-            .any(|range| range_admits(range, accepted, remote_asn))
-    }
-
-    pub(super) fn dead_lettered_graceful_shutdown(&self, peer_addr: IpAddr) -> bool {
-        self.dead_lettered_pending
-            .get(&peer_addr)
-            .is_some_and(|pending| {
-                pending.graceful_shutdown && pending.admitted_by(&self.dynamic_ranges)
-            })
+        self.dynamic_ranges.iter().any(|range| {
+            // `accepted` is masked via `effective_prefix` (see
+            // `accepted_attribution`), but `DynamicRange` keeps the raw
+            // configured addr/len. Normalize the range side the same way the
+            // live-policy targeter and the dynamic-range matchers do, so a
+            // host-bit-bearing prefix (`192.0.2.5/24`) still matches its masked
+            // attribution (`192.0.2.0/24`) and isn't wrongly reaped on rollback.
+            let (range_addr, range_len) =
+                crate::config::effective_prefix(range.addr, range.prefix_len);
+            range_addr == accepted.addr
+                && range_len == accepted.prefix_len
+                && range.peer_group == accepted.peer_group
+                && (range.remote_asn == 0 || range.remote_asn == remote_asn)
+        })
     }
 
     pub(super) fn reconcile_stale_dynamic_max_prefix_restarts(&mut self) {
@@ -709,12 +699,15 @@ impl PeerManager {
         };
         self.dead_lettered_pending_order
             .retain(|candidate| *candidate != peer_addr);
-        if !prev.admitted_by(&self.dynamic_ranges) {
-            return;
-        }
         let Some(peer_key) = self.unique_peer_key_for_address(peer_addr) else {
             return;
         };
+        let Some(managed) = self.peers.get(&peer_key) else {
+            return;
+        };
+        if !prev.applies_to(managed.accepted_dynamic_range.as_ref(), managed.remote_asn) {
+            return;
+        }
         if let Some(peer) = self.peers.get(&peer_key) {
             peer.handle()
                 .set_desired_graceful_shutdown(prev.graceful_shutdown);
