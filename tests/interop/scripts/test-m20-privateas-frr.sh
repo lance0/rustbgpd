@@ -113,7 +113,7 @@ test_source_routes_received() {
     routes=$(grpc_list_received)
 
     for prefix in "192.168.1.0" "192.168.2.0"; do
-        if echo "$routes" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$routes"; then
             ok "Prefix $prefix received from source"
         else
             fail "Prefix $prefix missing from source"

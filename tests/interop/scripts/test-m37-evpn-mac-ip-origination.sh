@@ -72,7 +72,7 @@ frr_vtysh_strict() {
 frr_has_mac_only() {
     local mac=${1:?}
     frr_vtysh "show bgp l2vpn evpn route type macip" \
-        | grep -qiE "\[2\]:\[[^]]*\]:(\[[^]]*\]:)?\[48\]:\[$mac\]([[:space:]]|$)"
+        | grep -iE "\[2\]:\[[^]]*\]:(\[[^]]*\]:)?\[48\]:\[$mac\]([[:space:]]|$)" >/dev/null
 }
 
 # Returns 0 if FRR sees a MAC+IP Type 2 for `$mac` carrying `$ip`.
@@ -80,7 +80,7 @@ frr_has_mac_ip() {
     local mac=${1:?}
     local ip=${2:?}
     frr_vtysh "show bgp l2vpn evpn route type macip" \
-        | grep -qiE "\[2\]:\[[^]]*\]:(\[[^]]*\]:)?\[48\]:\[$mac\]:\[(32|128)\]:\[$ip\]"
+        | grep -iE "\[2\]:\[[^]]*\]:(\[[^]]*\]:)?\[48\]:\[$mac\]:\[(32|128)\]:\[$ip\]" >/dev/null
 }
 
 # Absence checks succeed only when the FRR query itself succeeded AND the
@@ -91,7 +91,7 @@ frr_mac_only_absent() {
     local out
     out=$(frr_vtysh_strict "show bgp l2vpn evpn route type macip") || return 1
     ! echo "$out" \
-        | grep -qiE "\[2\]:\[[^]]*\]:(\[[^]]*\]:)?\[48\]:\[$mac\]([[:space:]]|$)"
+        | grep -iE "\[2\]:\[[^]]*\]:(\[[^]]*\]:)?\[48\]:\[$mac\]([[:space:]]|$)" >/dev/null
 }
 
 frr_mac_ip_absent() {
@@ -100,14 +100,14 @@ frr_mac_ip_absent() {
     local out
     out=$(frr_vtysh_strict "show bgp l2vpn evpn route type macip") || return 1
     ! echo "$out" \
-        | grep -qiE "\[2\]:\[[^]]*\]:(\[[^]]*\]:)?\[48\]:\[$mac\]:\[(32|128)\]:\[$ip\]"
+        | grep -iE "\[2\]:\[[^]]*\]:(\[[^]]*\]:)?\[48\]:\[$mac\]:\[(32|128)\]:\[$ip\]" >/dev/null
 }
 
 # Returns 0 once FRR sees rustbgpd's startup Type 3 IMET, which is a
 # cheap proxy that the EVPN instance and originator loop are Ready.
 frr_has_type3() {
     frr_vtysh "show bgp l2vpn evpn route type multicast" \
-        | grep -qF "[3]:[0]:[32]:[$RUSTBGPD_IP]"
+        | grep -F "[3]:[0]:[32]:[$RUSTBGPD_IP]" >/dev/null
 }
 
 rb_fdb_add() {

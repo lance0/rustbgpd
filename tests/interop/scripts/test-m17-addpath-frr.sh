@@ -76,7 +76,7 @@ test_received_routes() {
     local routes_a
     routes_a=$(grpc_list_received_for_peer "10.0.0.2")
     for prefix in "192.168.10.0" "192.168.1.0"; do
-        if echo "$routes_a" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$routes_a"; then
             ok "FRR-A: $prefix present"
         else
             fail "FRR-A: $prefix missing"
@@ -87,7 +87,7 @@ test_received_routes() {
     local routes_b
     routes_b=$(grpc_list_received_for_peer "10.0.1.2")
     for prefix in "192.168.10.0" "192.168.2.0"; do
-        if echo "$routes_b" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$routes_b"; then
             ok "FRR-B: $prefix present"
         else
             fail "FRR-B: $prefix missing"
@@ -169,7 +169,7 @@ test_unique_prefixes() {
     advertised=$(grpc_list_advertised "10.0.2.2")
 
     for prefix in "192.168.1.0" "192.168.2.0"; do
-        if echo "$advertised" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$advertised"; then
             ok "$prefix/24 advertised to client"
         else
             fail "$prefix/24 missing from client advertisements"

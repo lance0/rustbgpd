@@ -139,17 +139,17 @@ for node in "$PE_A" "$PE_C"; do
     es_out=""
     for _ in $(seq 1 30); do
         es_out=$(docker exec "$node" vtysh -c "show evpn es" 2>/dev/null || true)
-        if echo "$es_out" | grep -qE "$local_es_re"; then
+        if grep -qE "$local_es_re" <<<"$es_out"; then
             break
         fi
         sleep 2
     done
-    if echo "$es_out" | grep -qE "$local_es_re"; then
+    if grep -qE "$local_es_re" <<<"$es_out"; then
         ok "$node has local ES1"
     else
         fail "$node missing local ES1 (need the 'L' flag, not a reflected 'R')"
         echo "--- $node show evpn es ---" >&2
-        echo "$es_out" | head -20 >&2
+        head -20 <<<"$es_out" >&2
     fi
 done
 

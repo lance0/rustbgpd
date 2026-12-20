@@ -43,7 +43,7 @@ not() { ! "$@"; }
 
 frr_has_type5() {
     frr_vtysh "show bgp l2vpn evpn route type prefix json" \
-        | grep -q "\\[5\\]:\\[0\\]:\\[$TARGET_PLEN\\]:\\[$TARGET_HOST\\]"
+        | grep "\\[5\\]:\\[0\\]:\\[$TARGET_PLEN\\]:\\[$TARGET_HOST\\]" >/dev/null
 }
 
 frr_type5_detail_has_gateway() {
@@ -72,7 +72,7 @@ frr_type5_detail_has_gateway() {
 
 frr_has_gateway_type2() {
     frr_vtysh "show bgp l2vpn evpn route type macip" \
-        | grep -qiE "\\[2\\]:\\[[^]]*\\]:(\\[[^]]*\\]:)?\\[48\\]:\\[$GATEWAY_MAC\\]:\\[32\\]:\\[$GATEWAY_IP\\]"
+        | grep -iE "\\[2\\]:\\[[^]]*\\]:(\\[[^]]*\\]:)?\\[48\\]:\\[$GATEWAY_MAC\\]:\\[32\\]:\\[$GATEWAY_IP\\]" >/dev/null
 }
 
 frr_vrf_route_installed() {
