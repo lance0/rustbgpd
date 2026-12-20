@@ -5279,6 +5279,7 @@ impl RibManager {
             self.peer_orr_vantage.contains_key(&peer)
                 && self.dirty_unit_due(peer)
                 && !self.outbound_operation_live(peer)
+                && self.peer_export_encoders.contains_key(&peer)
                 && self
                     .outbound_peers
                     .get(&peer)
