@@ -145,58 +145,65 @@ fn drain_optional_retirement(manager: &mut RibManager) -> usize {
     pages
 }
 
-fn finish_clean_sync(manager: &mut RibManager) {
-    let mut pending = manager
-        .pending_clean_policy_transition
-        .take()
-        .expect("pending clean transition");
-    loop {
-        match manager.advance_clean_policy_transition(pending) {
-            crate::manager::distribution::CleanPolicyTransitionAdvance::Continue(next) => {
-                pending = next;
-            }
-            crate::manager::distribution::CleanPolicyTransitionAdvance::Committed(mut done) => {
-                let shared = done.member_count() - done.deferred.len();
-                if shared != 0
-                    && let Some(id) = done.preparation.map(CohortPreparation::id)
-                {
-                    manager.prepared_clean_batch.take_if(|owner| *owner == id);
-                }
-                let reply = done.take_reply();
-                done.retire_inputs(manager);
-                if let Some(reply) = reply {
-                    let _ = reply.send(Ok(ExportPolicyCohortOutcome::Committed));
-                }
-                return;
-            }
-            crate::manager::distribution::CleanPolicyTransitionAdvance::Fallback(mut failed, _) => {
-                let cleanup = failed.discard_uncommitted_transition(manager);
-                let prepared_batch = cleanup
-                    .is_ok()
-                    .then(|| {
-                        failed.preparation.map(CohortPreparation::id).filter(|id| {
-                            manager.prepared_clean_batch == Some(*id)
-                                && manager.completed_memberless_optional().is_some()
-                        })
-                    })
-                    .flatten();
-                let reply = failed.take_reply();
-                drop(failed);
-                if let Some(reply) = reply
-                    && let Err(Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
-                        prepared_batch: Some(batch),
-                    })) = reply.send(cleanup.map(|()| {
-                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
-                            prepared_batch,
-                        }
-                    }))
-                {
-                    manager.settle_prepared_clean_batch(batch);
-                }
-                return;
-            }
+fn run_clean_to_completion(
+    mut manager: RibManager,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = RibManager>>> {
+    Box::pin(async move {
+        let (tx, rx) = mpsc::channel(1);
+        manager.rx = rx;
+        drop(tx);
+        Box::pin(manager.run_actor()).await
+    })
+}
+
+type HandedBackFixture = (
+    RibManager,
+    Vec<PeerId>,
+    Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+    usize,
+);
+
+/// Set up a fixture whose `Prepare(batch_id)` + `Clean(Initial(batch_id))` just
+/// fell back through the real actor and handed back `prepared_batch: Some(batch_id)`.
+fn setup_handed_back<'a>(
+    old: &'a PolicyChain,
+    new: &'a PolicyChain,
+    batch_id: NonZeroU64,
+    rows: u32,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = HandedBackFixture> + 'a>> {
+    Box::pin(async move {
+        let (mut manager, peers, mut writers) =
+            direct_clean_transition_fixture(old, 4, 0, None, None);
+        populate_rows(&mut manager, &mut writers, rows);
+        settle_fixture_startup(&mut manager);
+        let (reply, mut prep_rx) = oneshot::channel();
+        manager.prepare_export_policy_destination(Some(batch_id), peers[0], Some(new), reply);
+        while manager.pending_destination_prestage.is_some() {
+            manager.advance_destination_prestage();
         }
-    }
+        assert_eq!(
+            prep_rx.try_recv().unwrap(),
+            Ok(DestinationPreparation::InventoryRejected)
+        );
+        let gid = manager.prepared_destination.expect("prepared destination");
+        let (reply, mut clean_rx) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+            preparation: Some(CohortPreparation::Initial(batch_id)),
+            replacements: batch_replacements(&peers, new),
+            reply,
+        });
+        let manager = run_clean_to_completion(manager).await;
+        assert_eq!(
+            clean_rx.try_recv().unwrap().unwrap(),
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: Some(batch_id),
+            }
+        );
+        assert_eq!(manager.prepared_destination, Some(gid));
+        assert_eq!(manager.prepared_clean_batch, Some(batch_id));
+        assert_no_live_inventory_logs(&manager);
+        (manager, peers, writers, gid)
+    })
 }
 
 /// 1. Changed denial with a 10-term export filter at K=8 and K=32 and two table
@@ -469,6 +476,7 @@ async fn churn_between_prepare_and_fallback_and_in_seam_matches_authoritative() 
         let (mut cand, cand_peers, mut cand_writers) =
             direct_clean_transition_fixture(&old, members, 0, None, None);
         let mut cand_views = populate_rows(&mut cand, &mut cand_writers, rows);
+        settle_fixture_startup(&mut cand);
         let before = group_work();
 
         let (reply, mut prepared) = oneshot::channel();
@@ -565,9 +573,9 @@ async fn churn_between_prepare_and_fallback_and_in_seam_matches_authoritative() 
             "sealed destination must hold pre-seam state before fallback"
         );
 
-        // Finish Clean -> falls back due to full writer, staging owed seam keys
-        // into the kept memberless destination.
-        finish_clean_sync(&mut cand);
+        // Finish Clean through the real actor -> falls back due to full writer,
+        // staging owed seam keys into the kept memberless destination.
+        cand = run_clean_to_completion(cand).await;
         assert_eq!(
             clean_rx.try_recv().unwrap().unwrap(),
             ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
@@ -689,44 +697,10 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
     let new = ten_term_filter(4, 0xFDE8_2101);
     let batch_id = NonZeroU64::new(404).unwrap();
 
-    // Helper: set up a fixture whose Prepare(batch_id) + Clean(Initial(batch_id))
-    // just fell back and handed back `prepared_batch: Some(batch_id)`.
-    let setup_handed_back = |rows: u32| {
-        let (mut manager, peers, mut writers) =
-            direct_clean_transition_fixture(&old, 4, 0, None, None);
-        populate_rows(&mut manager, &mut writers, rows);
-        let (reply, mut prep_rx) = oneshot::channel();
-        manager.prepare_export_policy_destination(Some(batch_id), peers[0], Some(&new), reply);
-        while manager.pending_destination_prestage.is_some() {
-            manager.advance_destination_prestage();
-        }
-        assert_eq!(
-            prep_rx.try_recv().unwrap(),
-            Ok(DestinationPreparation::InventoryRejected)
-        );
-        let gid = manager.prepared_destination.expect("prepared destination");
-        let (reply, mut clean_rx) = oneshot::channel();
-        manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
-            preparation: Some(CohortPreparation::Initial(batch_id)),
-            replacements: batch_replacements(&peers, &new),
-            reply,
-        });
-        finish_clean_sync(&mut manager);
-        assert_eq!(
-            clean_rx.try_recv().unwrap().unwrap(),
-            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
-                prepared_batch: Some(batch_id),
-            }
-        );
-        assert_eq!(manager.prepared_destination, Some(gid));
-        assert_eq!(manager.prepared_clean_batch, Some(batch_id));
-        assert_no_live_inventory_logs(&manager);
-        (manager, peers, writers, gid)
-    };
-
     // 4a. Normal end + idempotent second settlement (no double release).
     {
-        let (mut manager, peers, _writers, gid) = setup_handed_back(128);
+        let (mut manager, peers, _writers, gid) =
+            setup_handed_back(&old, &new, batch_id, 128).await;
         let (reply, mut auth_rx) = oneshot::channel();
         manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
             replacements: batch_replacements(&peers, &new),
@@ -782,13 +756,15 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
         assert!(manager.first_group_slot_available());
     }
 
-    // 4c. Timeout: Clean precommit ownership budget expires, caller drops reply.
+    // 4c. Timeout: Clean precommit ownership budget expires, caller drops reply,
+    // and the real actor settles and retires the prepared table in pages.
     {
         let tag_old = one_prefix_chain(0xFDE8_2101);
         let tag_new = one_prefix_chain(0xFDE8_2102);
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&tag_old, 4, 0, None, None);
         populate_rows(&mut manager, &mut writers, 128);
+        settle_fixture_startup(&mut manager);
         let (reply, mut prep_rx) = oneshot::channel();
         manager.prepare_export_policy_destination(Some(batch_id), peers[0], Some(&tag_new), reply);
         while manager.pending_destination_prestage.is_some() {
@@ -806,18 +782,24 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
         });
         tokio::time::advance(crate::manager::MAX_PRECOMMIT_POLICY_TRANSITION_OWNERSHIP).await;
         drop(clean_rx);
-        finish_clean_sync(&mut manager);
-        assert!(manager.optional_destination_retirement_active());
-        drain_optional_retirement(&mut manager);
+        let before = group_work();
+        let manager = run_clean_to_completion(manager).await;
+        let after = group_work();
+        assert!(
+            work_delta(&before, &after, "optional_retirement_pages") >= 1,
+            "timed-out closed reply must retire the kept table in pages through the real actor"
+        );
         assert!(manager.prepared_destination.is_none());
         assert!(manager.prepared_clean_batch.is_none());
+        assert!(!manager.optional_destination_retirement_active());
         assert_no_memberless_groups(&manager);
         assert!(manager.first_group_slot_available());
     }
 
     // 4d. Rollback before adoption: exact-id settlement retires once; second settle is a no-op.
     {
-        let (mut manager, peers, _writers, _gid) = setup_handed_back(2048);
+        let (mut manager, peers, _writers, _gid) =
+            setup_handed_back(&old, &new, batch_id, 2048).await;
         manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
             peer: peers[0],
             export_policy: Some(new.clone()),
@@ -840,7 +822,8 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
 
     // 4e-i. Cold client adopts the kept prepared table; late settle leaves live group intact.
     {
-        let (mut manager, peers, _writers, gid) = setup_handed_back(128);
+        let (mut manager, peers, _writers, gid) =
+            setup_handed_back(&old, &new, batch_id, 128).await;
         let cold = peer_v4(Ipv4Addr::new(10, 42, 0, 200));
         let (cold_tx, _cold_rx) = mpsc::channel(8);
         let before = group_work();
@@ -879,7 +862,8 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
     // 4e-ii. Unrelated cold client evicts the kept table via claim_registration_slot;
     // late settle is a no-op and does not disturb the evictor.
     {
-        let (mut manager, peers, _writers, gid) = setup_handed_back(128);
+        let (mut manager, peers, _writers, gid) =
+            setup_handed_back(&old, &new, batch_id, 128).await;
         manager.first_group_build_min_routes = 1;
         let evictor = peer_v4(Ipv4Addr::new(10, 42, 0, 201));
         let other_policy = ten_term_filter(9, 0xFDE8_2199);
@@ -918,7 +902,8 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
 
     // 4f. All cohort peers disappear before authoritative; post-apply settle retires table.
     {
-        let (mut manager, peers, _writers, gid) = setup_handed_back(128);
+        let (mut manager, peers, _writers, gid) =
+            setup_handed_back(&old, &new, batch_id, 128).await;
         for &peer in &peers {
             manager.handle_update(RibUpdate::PeerDown {
                 peer,
@@ -947,7 +932,7 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
 
     // 4g. Shutdown (`BeginClose`) retires an unclaimed handed-back table cleanly.
     {
-        let (manager, _peers, _writers, _gid) = setup_handed_back(2048);
+        let (manager, _peers, _writers, _gid) = setup_handed_back(&old, &new, batch_id, 2048).await;
         let end = run_shutdown(manager, ShutdownSignal::BeginClose, vec![]);
         assert!(end.manager.prepared_destination.is_none());
         assert!(end.manager.prepared_clean_batch.is_none());
@@ -980,7 +965,7 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
             }
         }
         tokio::time::advance(crate::manager::MAX_PRECOMMIT_POLICY_TRANSITION_OWNERSHIP).await;
-        finish_clean_sync(&mut manager);
+        let manager = run_clean_to_completion(manager).await;
         assert_eq!(
             clean_rx.try_recv().unwrap().unwrap(),
             ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
@@ -1014,6 +999,7 @@ async fn wrong_or_old_batch_id_never_uses_prepared_table() {
         let (mut manager, peers, mut writers) =
             direct_clean_transition_fixture(&old, 8, 0, None, None);
         populate_rows(&mut manager, &mut writers, 1024);
+        settle_fixture_startup(&mut manager);
 
         let (reply, mut prep_rx) = oneshot::channel();
         manager.prepare_export_policy_destination(Some(first_id), peers[0], Some(&new), reply);
@@ -1046,7 +1032,7 @@ async fn wrong_or_old_batch_id_never_uses_prepared_table() {
             replacements: batch_replacements(&peers, &new),
             reply,
         });
-        finish_clean_sync(&mut manager);
+        let mut manager = run_clean_to_completion(manager).await;
         assert_eq!(
             clean_rx.try_recv().unwrap().unwrap(),
             ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
@@ -1097,7 +1083,7 @@ async fn wrong_or_old_batch_id_never_uses_prepared_table() {
             replacements: batch_replacements(&peers, &new),
             reply,
         });
-        finish_clean_sync(&mut manager);
+        let mut manager = run_clean_to_completion(manager).await;
         assert_eq!(
             clean_rx.try_recv().unwrap().unwrap(),
             ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {

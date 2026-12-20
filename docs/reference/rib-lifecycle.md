@@ -1053,16 +1053,12 @@ changed sessions to the RIB, which moves them by one of three paths.
   [`distribution/mod.rs`](../../crates/rib/src/manager/distribution/mod.rs)):
   - Peers outside the two groups get the change at once. Members of the two
     groups get it after the last commit envelope, or before the reply if the
-    transition falls back. When a clean transition with a keyed preparation
-    falls back before commit, the RIB drops its prestaged inventory proof and
-    change logs, stages any owed seam keys into the kept memberless destination
-    table, and hands that completed table's batch ID forward
-    (`RequiresAuthoritativePerPeerApply { prepared_batch }`) instead of
-    discarding the table; the peer manager settles the batch ID once the
-    authoritative fallback and any paced walk finish (or the RIB retires the
-    table in pages if the reply closes, another registration evicts it, or
-    shutdown begins). A partial table built inside the clean transition, or a
-    table belonging to a different batch ID, is never handed over.
+    transition falls back. When a transition with a prepared destination falls
+    back before commit, the RIB drops its transition proof and logs, applies
+    any owed updates to the kept table, and hands that table's batch ID to the
+    fallback path to settle once; a closed reply, an evicting client, or
+    shutdown retires it in pages. Partial tables and mismatched batch IDs are
+    discarded instead.
   - At most 1,024 prefixes can be owed to the two groups this way. An UPDATE
     that does not fit closes the lane for the rest of the transition,
     counted as
@@ -1113,11 +1109,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   the destination. Inventory comparison, membership and outbound commit
   still run together, and the batch replies after that work finishes.
   An occupied destination already has its table, and an authoritative batch
-  (or the paced per-member walk when the batch hands all members back, such as
-  a next-hop-only policy change) adopts a completed memberless destination
-  table handed over from a clean fallback instead of rebuilding it. If another
-  cohort finishes its initial replay while the batch waits for a joining peer's
-  table, the batch reuses that table and builds only the missing destinations.
+  (or its paced per-member walk when the batch hands all members back, such as
+  a next-hop-only change) adopts a prepared table handed over from a clean
+  fallback instead of rebuilding it. If another cohort finishes its initial
+  replay while the batch waits for a joining peer's table, the batch reuses
+  that table and builds only the missing destinations.
   Below 10,000 winners, and
   for larger or more complex policies or batches spanning multiple groups,
   one turn builds any missing destination table, compares the tables and
