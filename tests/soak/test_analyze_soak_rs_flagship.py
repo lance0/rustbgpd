@@ -4,6 +4,7 @@
 import csv
 import hashlib
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -11,10 +12,12 @@ import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from unittest import mock
 
 HERE = Path(__file__).parent
 sys.path.insert(0, str(HERE))
 import management_plane_load as load  # noqa: E402
+import rs_flowspec_cycle as flowspec  # noqa: E402
 
 ANALYZER = HERE / "analyze-soak-rs-flagship.py"
 ANALYZER_SPEC = importlib.util.spec_from_file_location("rs_soak_analyzer", ANALYZER)
@@ -80,7 +83,7 @@ def trip_block(n, start, restart_sec=20, exceeded=None, holddown=None):
     ]
 
 
-def smoke_cycles(reload4=(200, 205)):
+def smoke_cycles(reload4=(200, 205), *, neighbor_churn=False):
     """`reload4` is the (issued, complete) elapsed pair for the last reload;
     the smoke fixture's monotonic clock equals its wall-clock elapsed, so a
     pair around a management slot puts that slot inside the reload window."""
@@ -89,6 +92,11 @@ def smoke_cycles(reload4=(200, 205)):
                           (4, reload4)):
         lines.append(cline(at, f"reload {r} issued"))
         lines.append(cline(done, f"reload {r} complete"))
+        if neighbor_churn:
+            for phase in ("flowspec created", "flowspec selected", "flowspec deleted",
+                          "flowspec empty", "admitted", "retained", "restarting",
+                          "rejoined", "removed"):
+                lines.append(cline(done, f"churn {r} {phase}"))
     lines += trip_block(1, 60)
     lines += trip_block(2, 150)
     return lines
@@ -233,6 +241,10 @@ def management_jsonl(meta, *, missing_operation=None, early=False,
             "peer_count": meta["peers"],
             "route_prefix": meta["management_route_prefix"],
         })
+    if meta.get("neighbor_churn"):
+        records[0]["neighbor_churn"] = True
+        if terminal:
+            records[-1]["neighbor_churn"] = True
     raw = b"".join(
         (json.dumps(record, separators=(",", ":")) + "\n").encode()
         for record in records
@@ -372,6 +384,62 @@ class RsFlagshipAnalyzerContracts(unittest.TestCase):
         self.assertFalse(payload["slope_window_evaluated"])
         self.assertIn("not evaluated",
                       payload["gates"]["rss_late_slope_per_hour"]["note"])
+
+    def test_each_reload_requires_one_complete_churn_cycle_in_order(self):
+        meta = smoke_meta(neighbor_churn=True)
+        lines = smoke_cycles(neighbor_churn=True)
+        result, payload = run_analyzer(smoke_rows(), lines, meta)
+        self.assertEqual(result.returncode, 0, (result.stderr, payload))
+        self.assertTrue(payload["gates"]["neighbor_churn"]["pass"])
+        for phase in ("flowspec empty", "restarting", "rejoined", "removed"):
+            i = next(i for i, line in enumerate(lines) if line.endswith(f"churn 2 {phase}"))
+            for change, replacement in (
+                ("missing", []), ("duplicate", [lines[i], lines[i]]),
+                ("wrong round", [lines[i].replace("churn 2 ", "churn 3 ")]),
+            ):
+                with self.subTest(phase=phase, change=change):
+                    broken = lines[:i] + replacement + lines[i + 1:]
+                    result, payload = run_analyzer(smoke_rows(), broken, meta)
+                    self.assertEqual(result.returncode, 1, result.stderr)
+                    self.assert_only_failure(payload, "neighbor_churn")
+        late = lines.copy()
+        # All steps present in the same order, but after the next reload started.
+        issued = late.pop(late.index(cline(55, "reload 2 issued")))
+        late.insert(late.index(cline(45, "churn 1 removed")), issued)
+        for broken in (smoke_cycles(), late):
+            result, payload = run_analyzer(smoke_rows(), broken, meta)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assert_only_failure(payload, "neighbor_churn")
+
+    def test_churn_does_not_waive_static_flaps_or_roster_checks(self):
+        meta = smoke_meta(neighbor_churn=True)
+        cycles = smoke_cycles(neighbor_churn=True)
+        rows = smoke_rows()
+        rows[-1]["flaps_total"] = "3"
+        _, payload = run_analyzer(rows, cycles, meta)
+        self.assert_only_failure(payload, "flap_budget")
+        result, _ = run_analyzer(smoke_rows(), cycles, meta, management=management_jsonl(smoke_meta()))
+        self.assertEqual(result.returncode, 1)
+
+    def test_controller_rejects_surviving_local_or_selected_rule(self):
+        row = {"selected": True, "pending": False, "route": {
+            "peer_address": "0.0.0.0", "afi_safi": "ipv4_flowspec",
+            "actions": ["drop"], "components": ["dest=203.0.113.7/32"],
+        }}
+        for local, selected in (([row], []), ([], [row["route"]]), ([], [])):
+            responses = [{"ok": True, "outcome": "created"}, [row],
+                         {"ok": True, "outcome": "deleted"}, local, selected]
+            with self.subTest(local=local, selected=selected), mock.patch(
+                "subprocess.check_output", side_effect=map(json.dumps, responses)
+            ), mock.patch("sys.stdout", new_callable=io.StringIO) as out:
+                if local or selected:
+                    with self.assertRaisesRegex(ValueError, "rules after deletion"):
+                        flowspec.cycle("rbgp", "unix:///test.sock")
+                    self.assertNotIn("empty", out.getvalue())
+                else:
+                    flowspec.cycle("rbgp", "unix:///test.sock")
+                    self.assertEqual(out.getvalue().splitlines(),
+                                     ["created", "selected", "deleted", "empty"])
 
     def test_session_dip_outside_trip_window_fails(self):
         rows = smoke_rows()
