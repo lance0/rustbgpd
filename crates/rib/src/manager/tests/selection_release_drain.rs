@@ -1313,3 +1313,48 @@ fn mid_release_join_skips_a_buffered_group_withdrawal_and_recovers_uncaptured_so
         assert_eq!(wire.markers, 1);
     }
 }
+
+/// An End-of-RIB dispatched on the owed-intake path that queues a paced
+/// unicast selection release must hand off before the first release step
+/// enrolls peers or runs selection.
+#[tokio::test]
+async fn owed_resume_hands_off_before_unicast_release_step() {
+    use crate::manager::selection_deferral::UnicastReleases;
+
+    let (mut manager, _receivers) = held(2, 32);
+    let (tx, rx) = mpsc::channel(4);
+    manager.rx = rx;
+    manager.flush_poll_budget = Duration::MAX;
+    manager.after_owed_cut().await;
+
+    tx.try_send(RibUpdate::EndOfRib {
+        peer: peer_v4(WAITER),
+        session_id: u64::from(WAITER.octets()[3]),
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    })
+    .unwrap();
+
+    let mut actor = Box::pin(manager.run_actor());
+    let mut cx = Context::from_waker(Waker::noop());
+    UnicastReleases::start_step_capture();
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(tx.capacity(), 4, "End-of-RIB dispatched");
+    assert_eq!(
+        UnicastReleases::take_step_capture(),
+        Vec::<usize>::new(),
+        "unicast release step must not share the End-of-RIB owed-intake poll"
+    );
+
+    UnicastReleases::start_step_capture();
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    let poll2_steps: usize = UnicastReleases::take_step_capture().into_iter().sum();
+    assert!(
+        poll2_steps > 0,
+        "unicast release must advance on the following poll"
+    );
+
+    drop(tx);
+    let manager = actor.await;
+    assert_eq!(manager.loc_rib.len(), 32);
+}

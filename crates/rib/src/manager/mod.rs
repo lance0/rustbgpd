@@ -9254,8 +9254,15 @@ impl RibManager {
         loop {
             if self.service_due() {
                 let next = tokio::time::Instant::now() + FLUSH_POLL_BUDGET;
-                if self.offer_paced_service() {
-                    self.service_deadline = Some(next);
+                match self.offer_paced_service_with_run(&mut primary_run) {
+                    service_opportunity::PacedService::CaughtUp => {
+                        self.service_deadline = Some(next);
+                    }
+                    service_opportunity::PacedService::MoreWork => {}
+                    service_opportunity::PacedService::YieldForExpiry => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                 }
             }
             // Service can arm a stale sweep before the normal timer arms,
@@ -9553,6 +9560,15 @@ impl RibManager {
                 && (self.first_group_pending_writer().is_some()
                     || self.optional_destination_retirement_active());
             let mut first_group_turn = deferred_intent.is_some() || sealed_owner;
+            if !first_group_turn
+                && (self.validation_walk_runnable()
+                    || self.flowspec_validation_runnable()
+                    || self.dampening_history.retirement_pending())
+                && primary_run.take_owed_run(&self)
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
             let maintenance_progress = if first_group_turn {
                 false
             } else {
@@ -9826,6 +9842,14 @@ impl RibManager {
             // Let the normal admission paths run between pages. A busy
             // route batch bypasses select, so give the next page priority
             // again after one iteration.
+            if !served_attr_gc
+                && has_attr_gc_timer
+                && attr_gc_sleep.deadline() <= now
+                && primary_run.take_owed_run(&self)
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
             if !std::mem::take(&mut served_attr_gc)
                 && has_attr_gc_timer
                 && attr_gc_sleep.deadline() <= now
@@ -9895,6 +9919,10 @@ impl RibManager {
                 continue;
             }
             if marker_due {
+                if primary_run.take_owed_run(&self) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 let pass_open = self.traced(PostCommitWork::ResyncTick, |manager| {
                     manager.with_resync_readiness(|manager| {
                         if retry_due {
@@ -9971,6 +9999,10 @@ impl RibManager {
             }
 
             if self.validation_walk.is_none() && self.unicast_release_runnable() {
+                if primary_run.take_owed_run(&self) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 if (release_primary_due || self.marker_waits_for_distribution())
                     && self.drain_ready_updates().await
                 {
@@ -10184,6 +10216,10 @@ impl RibManager {
                 }
             }
 
+            if self.rx.is_closed() && primary_run.take_owed_run(&self) {
+                tokio::task::yield_now().await;
+                continue;
+            }
             if resync_due && !self.rx.is_closed() {
                 // The ordinary tick owns the retry lanes. Recheck the timer
                 // rather than admitting more input through select.

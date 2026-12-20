@@ -726,6 +726,90 @@ fn owed_resume_hands_off_before_a_service_gr_sweep() {
     assert!(rt.block_on(actor).loc_rib.is_empty());
 }
 
+/// An owed-intake dispatch that crosses both the service deadline and an
+/// active refresh-window deadline must hand off before paced service sweeps
+/// stale routes, while preserving the captured cutoff so a route arriving
+/// during the yield cannot enlarge it.
+#[test]
+fn owed_resume_hands_off_before_a_service_refresh_sweep() {
+    use crate::manager::slice_timing::checkpoints;
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    let _clock = rt.enter();
+    let (tx, rx) = mpsc::channel(4);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.flush_poll_budget = Duration::MAX;
+    let _source = connect_peer(&mut manager, SOURCE, 1, false, false);
+    let mut receiver = connect_peer(&mut manager, Ipv4Addr::new(10, 9, 0, 1), 1, false, false);
+    while receiver.try_recv().is_ok() {}
+    manager.handle_update(received(SOURCE, 1, vec![make_route(followed(), SOURCE)]));
+    drain_route_chunks(&mut manager);
+    let initial = delivered(receiver.try_recv().expect("initial announcement sent"));
+    assert_eq!(initial.announce.len(), 1);
+    assert!(receiver.try_recv().is_err());
+    manager.handle_update(RibUpdate::BeginRouteRefresh {
+        session_id: 1,
+        peer: source(),
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    rt.block_on(manager.after_owed_cut());
+    let advance =
+        crate::ERR_REFRESH_TIMEOUT.max(super::super::FLUSH_POLL_BUDGET) + Duration::from_secs(1);
+    manager.test_primary_update_hook = Some(Arc::new(move |update| {
+        if matches!(update, RibUpdate::PeerUp { .. }) {
+            tokio::runtime::Handle::current().block_on(tokio::time::advance(advance));
+        }
+    }));
+    let (out, _other) = mpsc::channel(16);
+    tx.try_send(super::lifecycle::test_peer_up(
+        peer_v4(Ipv4Addr::new(10, 9, 0, 2)),
+        1,
+        out,
+    ))
+    .unwrap();
+    let mut actor = Box::pin(manager.run_actor());
+    let mut cx = Context::from_waker(Waker::noop());
+    let sweep_before = checkpoints().get("eorr_sweep").copied().unwrap_or(0);
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(tx.capacity(), 4, "unrelated PeerUp dispatched");
+    assert_eq!(
+        checkpoints().get("eorr_sweep").copied().unwrap_or(0),
+        sweep_before,
+        "refresh sweep must not share the owed-intake dispatch poll"
+    );
+    assert!(
+        receiver.try_recv().is_err(),
+        "no refresh withdrawal may be emitted on the dispatch poll"
+    );
+    // Queue a post-deadline refresh of the same prefix before poll 2: the
+    // preserved cutoff must keep the sweep ahead of this late arrival so the
+    // unreplaced route is still withdrawn first.
+    tx.try_send(received(SOURCE, 1, vec![make_route(followed(), SOURCE)]))
+        .unwrap();
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert!(
+        checkpoints().get("eorr_sweep").copied().unwrap_or(0) > sweep_before,
+        "refresh sweep must run on the following poll"
+    );
+    let first = delivered(
+        receiver
+            .try_recv()
+            .expect("refresh sweep must emit withdrawal before late refresh"),
+    );
+    assert_eq!(
+        first.unicast_withdrawals().copied().collect::<Vec<_>>(),
+        vec![(Prefix::V4(followed()), 0)],
+        "captured cutoff must withdraw the unreplaced route before admitting the late update"
+    );
+    drop(tx);
+    let _ = rt.block_on(actor);
+}
+
 /// A reconnect re-arms the stale timer at zero. The queued read belongs
 /// to that timer's cutoff, but not to the reconnect's poll.
 #[tokio::test(start_paused = true)]

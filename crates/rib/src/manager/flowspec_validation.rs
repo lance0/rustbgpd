@@ -791,6 +791,19 @@ impl RibManager {
         processed
     }
 
+    pub(super) fn flowspec_validation_runnable(&self) -> bool {
+        self.flowspec_validation.local_as.is_some()
+            && self.pending_route_batches.is_empty()
+            && (self.flowspec_validation.active.is_some()
+                || self
+                    .flowspec_validation
+                    .queues
+                    .iter()
+                    .any(|q| !q.is_empty())
+                || self.flowspec_validation.dependency.is_some()
+                || !self.flowspec_validation.changes.is_empty())
+    }
+
     /// Advance at most one bounded candidate walk. Peers with no applicable
     /// routes also consume a visit so an empty fleet cannot create a long unit.
     pub(super) fn process_flowspec_validation_chunk(&mut self) -> bool {

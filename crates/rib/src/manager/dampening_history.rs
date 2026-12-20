@@ -425,6 +425,10 @@ impl DampeningHistoryState {
         processed
     }
 
+    pub(super) fn retirement_pending(&self) -> bool {
+        self.owner_retirement_pending || self.history.as_ref().is_some_and(|h| h.retirement_pending)
+    }
+
     /// Retired owners continue consuming credits until every node is removed.
     /// No current-source penalty is evicted to admit a different source.
     pub(super) fn retire(&mut self, budget: usize) -> usize {
