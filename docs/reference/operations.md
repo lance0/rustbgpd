@@ -1961,9 +1961,12 @@ sessions that ended and entered the fresh-snapshot reconnect path; failed dials
 do not increment it. A connected target whose `gnmi_dialout_queue_depth`
 stays elevated or whose `time() - gnmi_dialout_last_publish_timestamp_seconds`
 keeps growing is not making healthy publish progress even if its connection
-gauge remains 1. The timestamp records a response handed to the local gRPC
-transport, not a collector acknowledgement; `PublishResponse` remains reserved
-and no remote-apply acknowledgement exists. Every (re)connection restarts the subscription, so the
+gauge remains 1. Publish establishment is bounded, HTTP/2 keepalive is
+enabled, and a session whose queued subscription data makes no outbound
+progress is torn down and reconnected. The timestamp records a response
+handed to the local gRPC transport, not a collector acknowledgement;
+`PublishResponse` remains reserved and no remote-apply acknowledgement
+exists. Every (re)connection restarts the subscription, so the
 collector resyncs from a fresh initial snapshot + `sync_response` — the
 disconnect window is not replayed (same contract as a dial-in Subscribe
 reconnect; BMP, Prometheus, and the daemon logs are the durable record).

@@ -23,7 +23,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::Duration;
 
@@ -41,6 +41,14 @@ use crate::gnmi_service::{SubscribeQueueProbe, validate_stream_subscription_list
 /// How long a single connection attempt may sit in TCP/TLS/HTTP-2
 /// establishment before it counts as failed and enters backoff.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// HTTP/2 PING cadence for a live dial-out connection.
+const HTTP2_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(30);
+/// Time to wait for the PONG before treating the connection as dead.
+const HTTP2_KEEPALIVE_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long queued subscription data may make no outbound progress before
+/// the session is torn down and reconnected. This catches a collector that
+/// answers keepalive PINGs while withholding flow-control credit.
+const QUEUED_DATA_STALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Queue-depth sampling stays independent of transport polling, so a collector
 /// that stops reading cannot leave the gauge at its last healthy value.
 const QUEUE_OBSERVATION_INTERVAL: Duration = Duration::from_millis(250);
@@ -521,6 +529,33 @@ fn refresh_queue_depth(metrics: &BgpMetrics, target: &str, probe: &SubscribeQueu
     metrics.set_gnmi_dialout_queue_depth(target, subscription_queue_depth(probe));
 }
 
+/// Track whether queued subscription data has stopped advancing toward the
+/// transport. `progress` counts responses handed to the outbound stream; a
+/// non-zero queue with no progress change past the deadline means the
+/// collector is withholding flow-control credit.
+fn queued_data_stalled(
+    probe: &SubscribeQueueProbe,
+    progress: &AtomicU64,
+    observed_progress: &mut u64,
+    stall_deadline: &mut Option<tokio::time::Instant>,
+) -> bool {
+    let queued = subscription_queue_depth(probe);
+    let current = progress.load(Ordering::Relaxed);
+    let stalled = if queued == 0 {
+        *stall_deadline = None;
+        false
+    } else if current == *observed_progress {
+        let deadline = *stall_deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + QUEUED_DATA_STALL_TIMEOUT);
+        tokio::time::Instant::now() >= deadline
+    } else {
+        *stall_deadline = None;
+        false
+    };
+    *observed_progress = current;
+    stalled
+}
+
 /// Test-only hold on the outbound stream's per-response metric writes, keyed by
 /// target so parallel tests never trip it. While armed for a target, the first
 /// response poll reports its entry, waits for release, and drops its `entered`
@@ -557,6 +592,10 @@ fn outbound_poll_gate(target: &str) -> Option<std::sync::mpsc::Sender<()>> {
 /// Dial the collector, run one Publish session to completion, and report
 /// how it ended. `Ok(())` means the stream was established (the gauge was
 /// raised) and later ended; the caller decides reconnect pacing.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one session function wires establishment, keepalive, progress watchdog and stream teardown together"
+)]
 async fn publish_session(
     service: &GnmiService,
     series: &TargetSeries,
@@ -580,8 +619,10 @@ async fn publish_session(
     let dequeue_probe = queue_probe.clone();
     // How the subscription ended, read once the outbound stream finishes.
     let published = Arc::new(AtomicBool::new(false));
+    let outbound_progress = Arc::new(AtomicU64::new(0));
     let failure = Arc::new(Mutex::new(None::<tonic::Status>));
     let (published_flag, failure_slot) = (Arc::clone(&published), Arc::clone(&failure));
+    let progress_flag = Arc::clone(&outbound_progress);
     let outbound = subscription.responses.map_while(move |item| match item {
         Ok(response) => {
             #[cfg(test)]
@@ -591,6 +632,7 @@ async fn publish_session(
                 metrics.record_gnmi_dialout_publish(target);
             });
             published_flag.store(true, Ordering::Relaxed);
+            progress_flag.fetch_add(1, Ordering::Relaxed);
             Some(response)
         }
         Err(status) => {
@@ -619,9 +661,14 @@ async fn publish_session(
         None::<gnmi::SubscribeResponse>
     })));
 
-    let mut inbound = client
-        .publish(outbound)
+    let mut inbound = tokio::time::timeout(CONNECT_TIMEOUT, client.publish(outbound))
         .await
+        .map_err(|_| {
+            SessionError::Connect(format!(
+                "Publish did not establish within {}s",
+                CONNECT_TIMEOUT.as_secs()
+            ))
+        })?
         .map_err(|status| SessionError::Connect(status.message().to_string()))?
         .into_inner();
 
@@ -659,10 +706,29 @@ async fn publish_session(
         }),
         None => Ok(()),
     };
+    let mut observed_progress = 0_u64;
+    let mut stall_deadline: Option<tokio::time::Instant> = None;
     loop {
         tokio::select! {
             _ = queue_observation.tick() => {
                 series.write(|metrics, name| refresh_queue_depth(metrics, name, &queue_probe));
+                if queued_data_stalled(
+                    &queue_probe,
+                    &outbound_progress,
+                    &mut observed_progress,
+                    &mut stall_deadline,
+                ) {
+                    debug!(
+                        target = %target.name,
+                        "gNMI dial-out queued data made no progress; reconnecting"
+                    );
+                    return Err(SessionError::Ended {
+                        status: tonic::Status::deadline_exceeded(
+                            "queued dial-out data made no progress",
+                        ),
+                        published: published.load(Ordering::Relaxed),
+                    });
+                }
             }
             _ = &mut ended_rx => {
                 debug!(
@@ -692,7 +758,10 @@ async fn connect(
 ) -> Result<Channel, String> {
     let mut endpoint = Endpoint::from_shared(target.endpoint.clone())
         .map_err(|e| format!("invalid endpoint {}: {e}", target.endpoint))?
-        .connect_timeout(CONNECT_TIMEOUT);
+        .connect_timeout(CONNECT_TIMEOUT)
+        .http2_keep_alive_interval(HTTP2_KEEPALIVE_INTERVAL)
+        .keep_alive_timeout(HTTP2_KEEPALIVE_TIMEOUT)
+        .keep_alive_while_idle(true);
     if let Some(tls) = &target.tls {
         let tls_files = tls.clone();
         let config = tokio::task::spawn_blocking(move || {
@@ -1433,6 +1502,159 @@ mod tests {
         let _ = rx.recv().await;
         refresh_queue_depth(&metrics, "collector-queue", &probe);
         assert_eq!(queue_depth_value(&metrics, "collector-queue"), Some(0));
+    }
+
+    #[derive(Clone)]
+    struct HeaderStallCollector {
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl GnmiDialout for HeaderStallCollector {
+        type PublishStream =
+            Pin<Box<dyn Stream<Item = Result<PublishResponse, Status>> + Send + 'static>>;
+
+        async fn publish(
+            &self,
+            _request: Request<Streaming<gnmi::SubscribeResponse>>,
+        ) -> Result<Response<Self::PublishStream>, Status> {
+            if self
+                .attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                return std::future::pending().await;
+            }
+            Ok(Response::new(Box::pin(futures::stream::pending())))
+        }
+    }
+
+    #[derive(Clone)]
+    struct NonReadingCollector {
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl GnmiDialout for NonReadingCollector {
+        type PublishStream =
+            Pin<Box<dyn Stream<Item = Result<PublishResponse, Status>> + Send + 'static>>;
+
+        async fn publish(
+            &self,
+            request: Request<Streaming<gnmi::SubscribeResponse>>,
+        ) -> Result<Response<Self::PublishStream>, Status> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let inbound = request.into_inner();
+            let stream = futures::stream::unfold(
+                inbound,
+                |inbound: Streaming<gnmi::SubscribeResponse>| async move {
+                    let _held = inbound;
+                    std::future::pending::<
+                        Option<(
+                            Result<PublishResponse, Status>,
+                            Streaming<gnmi::SubscribeResponse>,
+                        )>,
+                    >()
+                    .await
+                },
+            );
+            Ok(Response::new(Box::pin(stream)))
+        }
+    }
+
+    async fn advance_until_attempts(
+        attempts: &std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        target: usize,
+        steps: usize,
+        step: Duration,
+    ) -> usize {
+        for _ in 0..steps {
+            let now = attempts.load(std::sync::atomic::Ordering::SeqCst);
+            if now >= target {
+                return now;
+            }
+            tokio::time::advance(step).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+        }
+        attempts.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn withheld_publish_headers_reconnect() {
+        let (reservation, addr) = reserve_port(None);
+        let listener = reservation.listen(1024).expect("serve collector");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let collector = HeaderStallCollector {
+            attempts: attempts.clone(),
+        };
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(GnmiDialoutServer::new(collector))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let mut manager = DialoutManager::new(test_service(), BgpMetrics::new());
+        manager.apply(&[test_target("header-stall", addr)]);
+        assert_eq!(
+            advance_until_attempts(&attempts, 1, 100, Duration::from_millis(10)).await,
+            1,
+            "the collector never saw the first Publish"
+        );
+        assert_eq!(
+            advance_until_attempts(&attempts, 2, 150, Duration::from_millis(100)).await,
+            2,
+            "the client did not reconnect after Publish establishment stalled"
+        );
+
+        manager.apply(&[]);
+        server.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn exhausted_receive_window_reconnects() {
+        let (reservation, addr) = reserve_port(None);
+        let listener = reservation.listen(1024).expect("serve collector");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let collector = NonReadingCollector {
+            attempts: attempts.clone(),
+        };
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .initial_stream_window_size(Some(16))
+                .initial_connection_window_size(Some(16))
+                .add_service(GnmiDialoutServer::new(collector))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+
+        let mut target = test_target("window-stall", addr);
+        target.backoff_initial = Duration::from_millis(1);
+        target.backoff_max = Duration::from_millis(1);
+        target.subscriptions = build_subscription_list(
+            &[GLOBAL_AS_PATH.to_string()],
+            DialoutMode::Sample,
+            Duration::from_secs(1),
+        )
+        .expect("valid subscription");
+        let mut manager = DialoutManager::new(test_service(), BgpMetrics::new());
+        manager.apply(&[target]);
+        assert_eq!(
+            advance_until_attempts(&attempts, 1, 100, Duration::from_millis(10)).await,
+            1,
+            "the collector never saw the first Publish"
+        );
+        assert_eq!(
+            advance_until_attempts(&attempts, 2, 400, Duration::from_millis(100)).await,
+            2,
+            "the client did not reconnect after queued data made no progress"
+        );
+
+        manager.apply(&[]);
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread")]
