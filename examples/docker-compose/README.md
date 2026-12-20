@@ -3,6 +3,10 @@
 Spins up rustbgpd (AS 65001) peered with FRR (AS 65002) over a shared
 bridge network. FRR advertises 4 IPv4 and 3 IPv6 sample prefixes.
 
+This example peers with its own FRR container, so follow the
+[host-network recipe](../../docs/how-to/deployment.md#host-networking-and-privileged-bgp-ports)
+for a real router on the same link instead of copying this example.
+
 ## Start
 
 Run these commands from `examples/docker-compose/`.
