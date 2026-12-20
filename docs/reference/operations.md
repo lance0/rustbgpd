@@ -4308,7 +4308,9 @@ records for a later outage.
    - **Router ID collision:** Two speakers with the same router ID
    - **Hold timer zero vs non-zero:** One side sends hold_time=0, the other expects keepalives
    - **Capability mismatch:** Check address family negotiation in OPEN logs
-   - **MD5 mismatch:** TCP RST with no BGP-level error; check both sides' passwords
+   - **MD5 mismatch:** Linux TCP-MD5 silently drops mismatched segments, so the
+     session stays in `Connect` with no BGP NOTIFICATION or TCP RST; check both
+     sides' passwords and kernel `TcpExtTCPMD5Failure` (`nstat -az TcpExtTCPMD5Failure`)
    - **TTL security:** Both GTSM speakers must transmit TTL / Hop Limit 255.
      With `ttl_security_hops = N`, rustbgpd accepts packets at or above
      `255 - (N - 1)` (`256 - N`); the knob changes only this receive floor and

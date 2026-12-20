@@ -2478,8 +2478,8 @@ fn parse_numeric_value(s: &str, label: &str, max: u64) -> Result<Vec<NumericMatc
 /// Parse a bitmask operator expression into one or more `BitmaskMatch` terms.
 ///
 /// Supports comma-separated OR terms and `&`-separated AND terms. Each term is
-/// parsed as a decimal or hex (with `0x` prefix) integer. The parser accepts the
-/// subset emitted by `format_bitmask_ops()` and preserves AND chaining.
+/// a decimal or hex mask. Bare masks retain the historical all-bits test;
+/// `format_bitmask_ops` always spells out the RFC 8955 §4.2.1.2 M bit.
 fn parse_bitmask_value(s: &str, label: &str) -> Result<Vec<BitmaskMatch>, Status> {
     let terms = split_match_terms(s, label)?;
     let len = terms.len();
@@ -2493,18 +2493,23 @@ fn parse_bitmask_value(s: &str, label: &str) -> Result<Vec<BitmaskMatch>, Status
         } else {
             false
         };
-        if let Some(rest) = trimmed.strip_suffix("/match") {
-            trimmed = rest.trim_end();
-        }
-        let value: u16 = if let Some(hex) = trimmed
-            .strip_prefix("0x")
-            .or_else(|| trimmed.strip_prefix("0X"))
-        {
+        let (mask, match_bit) = match trimmed.split_once('/') {
+            None => (trimmed, true),
+            Some((mask, "match")) => (mask.trim_end(), true),
+            Some((mask, "any")) => (mask.trim_end(), false),
+            Some(_) => {
+                return Err(Status::invalid_argument(format!(
+                    "{label}: expected at most one /any or /match suffix in {token:?}"
+                )));
+            }
+        };
+        let hex = mask.strip_prefix("0x").or_else(|| mask.strip_prefix("0X"));
+        let value: u16 = if let Some(hex) = hex {
             u16::from_str_radix(hex, 16).map_err(|e| {
                 Status::invalid_argument(format!("{label}: invalid hex value {token:?}: {e}"))
             })?
         } else {
-            trimmed.parse().map_err(|e| {
+            mask.parse().map_err(|e| {
                 Status::invalid_argument(format!("{label}: invalid value {token:?}: {e}"))
             })?
         };
@@ -2512,7 +2517,7 @@ fn parse_bitmask_value(s: &str, label: &str) -> Result<Vec<BitmaskMatch>, Status
             end_of_list: idx + 1 == len,
             and_bit,
             not_bit,
-            match_bit: true,
+            match_bit,
             value,
         });
     }
@@ -5105,6 +5110,42 @@ mod tests {
     }
 
     #[test]
+    fn bitmask_suffix_selects_the_wire_match_bit_per_term() {
+        for (kind, mask) in [(9_u8, 0x12_u8), (12, 0x06)] {
+            for (suffix, operator) in [("", 0x81), ("/match", 0x81), ("/any", 0x80)] {
+                let component = proto::FlowSpecComponent {
+                    r#type: kind.into(),
+                    value: format!("{mask}{suffix}"),
+                    ..Default::default()
+                };
+                let components = parse_flowspec_components(&[component], Afi::Ipv4).unwrap();
+                let mut encoded = Vec::new();
+                rustbgpd_wire::flowspec::try_encode_flowspec_nlri(
+                    &[FlowSpecRule { components }],
+                    &mut encoded,
+                    Afi::Ipv4,
+                )
+                .unwrap();
+                assert_eq!(encoded, [3, kind, operator, mask], "{suffix}");
+            }
+        }
+    }
+
+    #[test]
+    fn bitmask_rejects_multiple_suffixes_and_identifies_the_term() {
+        for term in [
+            "0x12/any/match",
+            "0x12/match/any",
+            "!0x12/any/any",
+            "18/match/match",
+        ] {
+            let err = parse_bitmask_value(&format!("0x04 & {term}"), "tcp_flags").unwrap_err();
+            assert_eq!(err.code(), tonic::Code::InvalidArgument);
+            assert!(err.message().contains(term), "{err}");
+        }
+    }
+
+    #[test]
     fn parse_flowspec_components_rejects_offset_on_non_prefix() {
         let err = parse_flowspec_components(
             &[proto::FlowSpecComponent {
@@ -6201,10 +6242,6 @@ mod tests {
     /// holds a managed-peer roster, as the daemon's does: `0.0.0.0` names the
     /// synthetic local peer, which no roster lists.
     #[tokio::test]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one real RIB fixture covers local injection outcomes against a registered remote competitor"
-    )]
     async fn flowspec_injection_reports_local_outcomes_and_reconciles() {
         use proto::rib_service_server::RibService as _;
 
@@ -6239,63 +6276,9 @@ mod tests {
 
         // A received rule with the same key and a higher LOCAL_PREF now owns
         // Loc-RIB, so a local replacement no longer changes selection.
-        let source = PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
         let components = parse_flowspec_components(&flowspec_rule_components(), Afi::Ipv4)
             .expect("valid test rule");
-        let (outbound_tx, _outbound_rx) = mpsc::channel(1);
-        rib_tx
-            .send(RibUpdate::PeerUp {
-                supersedes: None,
-                peer: source,
-                session_id: 0,
-                peer_asn: 65001,
-                peer_router_id: Ipv4Addr::UNSPECIFIED,
-                outbound_tx,
-                export_policy: None,
-                sendable_families: vec![],
-                is_ebgp: false,
-                route_reflector_client: false,
-                orr_vantage: None,
-                per_client_best: false,
-                interpret_rfc1997: true,
-                add_path_send_families: vec![],
-                negotiated_orf_recv: vec![],
-                negotiated_llgr_families: vec![],
-            })
-            .await
-            .unwrap();
-        rib_tx
-            .send(RibUpdate::RoutesReceived {
-                session_id: 0,
-                peer: source,
-                announced: vec![],
-                withdrawn: vec![],
-                flowspec_announced: vec![FlowSpecRoute {
-                    rule: FlowSpecRule { components },
-                    afi: Afi::Ipv4,
-                    rd: None,
-                    peer: source,
-                    attributes: AttrSet::new(vec![
-                        PathAttribute::Origin(Origin::Igp),
-                        PathAttribute::AsPath(AsPath { segments: vec![] }),
-                        PathAttribute::LocalPref(200),
-                        PathAttribute::ExtendedCommunities(rate_ec(5000.0)),
-                    ]),
-                    received_at: std::time::Instant::now(),
-                    origin_type: RouteOrigin::Ibgp,
-                    peer_router_id: Ipv4Addr::new(10, 0, 0, 1),
-                    is_stale: false,
-                    is_llgr_stale: false,
-                    path_id: 0,
-                    received_as_path: None,
-                }],
-                flowspec_withdrawn: vec![],
-                evpn_announced: vec![],
-                evpn_withdrawn: vec![],
-                validated_with: None,
-            })
-            .await
-            .unwrap();
+        let source = receive_flowspec(&rib_tx, FlowSpecRule { components }).await;
         assert_eq!(
             add_rate(&svc, 2000.0).await,
             proto::FlowSpecInjectOutcome::Replaced
@@ -6334,6 +6317,125 @@ mod tests {
 
         drop((svc, rib, rib_tx));
         manager_task.await.unwrap();
+    }
+
+    async fn receive_flowspec(rib_tx: &mpsc::Sender<RibUpdate>, rule: FlowSpecRule) -> PeerId {
+        let source = PeerId::from_addr(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)));
+        let (outbound_tx, _outbound_rx) = mpsc::channel(1);
+        rib_tx
+            .send(RibUpdate::PeerUp {
+                supersedes: None,
+                peer: source,
+                session_id: 0,
+                peer_asn: 65001,
+                peer_router_id: Ipv4Addr::UNSPECIFIED,
+                outbound_tx,
+                export_policy: None,
+                sendable_families: vec![],
+                is_ebgp: false,
+                route_reflector_client: false,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: vec![],
+                negotiated_orf_recv: vec![],
+                negotiated_llgr_families: vec![],
+            })
+            .await
+            .unwrap();
+        rib_tx
+            .send(RibUpdate::RoutesReceived {
+                session_id: 0,
+                peer: source,
+                announced: vec![],
+                withdrawn: vec![],
+                flowspec_announced: vec![FlowSpecRoute {
+                    rule,
+                    afi: Afi::Ipv4,
+                    rd: None,
+                    peer: source,
+                    attributes: AttrSet::new(vec![
+                        PathAttribute::Origin(Origin::Igp),
+                        PathAttribute::AsPath(AsPath { segments: vec![] }),
+                        PathAttribute::LocalPref(200),
+                        PathAttribute::ExtendedCommunities(rate_ec(5000.0)),
+                    ]),
+                    received_at: std::time::Instant::now(),
+                    origin_type: RouteOrigin::Ibgp,
+                    peer_router_id: Ipv4Addr::new(10, 0, 0, 1),
+                    is_stale: false,
+                    is_llgr_stale: false,
+                    path_id: 0,
+                    received_as_path: None,
+                }],
+                flowspec_withdrawn: vec![],
+                evpn_announced: vec![],
+                evpn_withdrawn: vec![],
+                validated_with: None,
+            })
+            .await
+            .unwrap();
+        source
+    }
+
+    #[tokio::test]
+    async fn received_bitmasks_keep_their_nlri_when_listed_and_added() {
+        use proto::rib_service_server::RibService as _;
+        use rustbgpd_wire::flowspec::{decode_flowspec_nlri, try_encode_flowspec_nlri};
+
+        for nlri in [
+            &[3, 9, 0x80, 0x12][..],
+            &[3, 9, 0x82, 0x12],
+            &[3, 12, 0x80, 0x06],
+            &[3, 12, 0x82, 0x06],
+            // Any SYN/ACK and not all FIN/RST, or either PSH/URG.
+            &[7, 9, 0, 0x12, 0x43, 0x05, 0x80, 0x28],
+        ] {
+            let rig = GuardedRig::start();
+            let rule = decode_flowspec_nlri(nlri, Afi::Ipv4).unwrap().remove(0);
+            let source = receive_flowspec(&rig.rib_tx, rule).await;
+            let (rib, _roster) = rib_service_with_roster(rig.rib_tx.clone());
+            let mut listed = rib
+                .list_flow_spec_routes(Request::new(proto::ListFlowSpecRequest {
+                    received_peer_address: source.to_string(),
+                    ..Default::default()
+                }))
+                .await
+                .unwrap()
+                .into_inner();
+            let row = listed.received_routes.remove(0).route.unwrap();
+            rig.svc
+                .add_flow_spec(Request::new(proto::AddFlowSpecRequest {
+                    afi_safi: row.afi_safi,
+                    components: row.components,
+                    actions: row.actions,
+                    ..Default::default()
+                }))
+                .await
+                .unwrap();
+
+            // Inspect the injected candidate, not the still-selected peer rule.
+            let (reply, rx) = oneshot::channel();
+            rig.rib_tx
+                .send(RibUpdate::QueryReceivedFlowSpecRoutes {
+                    peer: PeerId::from_addr(LOCAL_PEER),
+                    filter: None,
+                    reply,
+                })
+                .await
+                .unwrap();
+            let local = rx.await.unwrap();
+            let mut encoded = Vec::new();
+            try_encode_flowspec_nlri(
+                std::slice::from_ref(&local[0].route.rule),
+                &mut encoded,
+                Afi::Ipv4,
+            )
+            .unwrap();
+            assert_eq!(encoded, nlri);
+            drop(rib);
+            rig.stop().await;
+        }
     }
 
     async fn add_port_rule(svc: &InjectionService, family: proto::AddressFamily, port: u32) {

@@ -6,7 +6,10 @@
 //! attachments) are reported for `.rpol` hand-translation, never
 //! guessed at.
 
-use super::{GENERIC_GUIDANCE, Group, Model, Neighbor, RPOL_GUIDANCE, Skip};
+use super::{
+    FamilyLimit, GENERIC_GUIDANCE, Group, LimitNote, MaxPrefixAction, Model, Neighbor,
+    RPOL_GUIDANCE, Skip,
+};
 
 /// Top-level daemon boilerplate with no BGP-structural content.
 const BENIGN_TOP: &[&str] = &[
@@ -221,6 +224,22 @@ pub fn parse(input: &str) -> Model {
         if neighbor.hold_time.is_none() && group.and_then(|g| g.hold_time).is_none() {
             neighbor.hold_time = default_hold;
         }
+        if !default_ipv4
+            && neighbor.families.is_empty()
+            && !inherits_families
+            && neighbor.address.parse::<std::net::IpAddr>().is_ok()
+            && neighbor
+                .remote_asn
+                .or_else(|| group.and_then(|g| g.remote_asn))
+                .is_some()
+        {
+            model.warnings.push(format!(
+                "neighbor {}: `no bgp default ipv4-unicast` leaves no address family active in \
+                 FRR, but rustbgpd enables default families when `families` is omitted — activate \
+                 the intended families or remove the neighbor by hand",
+                neighbor.address
+            ));
+        }
     }
     model
 }
@@ -354,11 +373,9 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
             Some(Af::V6) => entry(model, &peer, line).family("ipv6_unicast"),
             _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
         },
-        ["maximum-prefix", limit, ..] => match (af, limit.parse::<u32>()) {
-            (Some(Af::V4), Ok(limit)) => entry(model, &peer, line).max_prefixes(limit, false),
-            (Some(Af::V6), Ok(limit)) => entry(model, &peer, line).max_prefixes(limit, true),
-            _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
-        },
+        ["maximum-prefix", limit, rest @ ..] => {
+            apply_maximum_prefix(model, line, text, &peer, af, limit, rest);
+        }
         [
             "route-map" | "prefix-list" | "filter-list" | "distribute-list" | "unsuppress-map",
             ..,
@@ -367,6 +384,60 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
         }
         _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
     }
+}
+
+/// Translate `neighbor <peer> maximum-prefix <limit> [rest...]` for v4/v6 AFs.
+fn apply_maximum_prefix(
+    model: &mut Model,
+    line: usize,
+    text: &str,
+    peer: &str,
+    af: Option<&Af>,
+    limit: &str,
+    rest: &[&str],
+) {
+    let (Some(Af::V4 | Af::V6), Ok(limit)) = (af, limit.parse::<u32>()) else {
+        skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
+        return;
+    };
+    let ipv6 = matches!(af, Some(Af::V6));
+    let (action, note) = match rest {
+        // Bare `maximum-prefix <N>` in FRR inherits `warning-only` from the
+        // same address family on a peer group when present, defaulting to
+        // shutdown otherwise.
+        [] => (None, None),
+        ["warning-only"] => (Some(MaxPrefixAction::Warning), None),
+        other => {
+            let has_warning_only = other.contains(&"warning-only");
+            let has_restart = other.contains(&"restart");
+            let dropped_vec: Vec<&str> = other
+                .iter()
+                .copied()
+                .filter(|token| !has_warning_only || *token != "warning-only")
+                .collect();
+            let dropped = if dropped_vec.is_empty() {
+                other.join(" ")
+            } else {
+                dropped_vec.join(" ")
+            };
+            let action = if has_warning_only {
+                Some(MaxPrefixAction::Warning)
+            } else if has_restart {
+                Some(MaxPrefixAction::Shutdown)
+            } else {
+                None
+            };
+            (action, Some(LimitNote::FrrExtraOptions { line, dropped }))
+        }
+    };
+    entry(model, peer, line).set_family_limit(
+        ipv6,
+        FamilyLimit {
+            limit,
+            action,
+            note,
+        },
+    );
 }
 
 /// Where a `neighbor <peer>` attribute lands: the group of that name if
@@ -435,16 +506,10 @@ impl Entry<'_> {
             Entry::Neighbor(n) => n.families.push(family.to_owned()),
         }
     }
-    fn max_prefixes(self, limit: u32, ipv6: bool) {
+    fn set_family_limit(self, ipv6: bool, limit: FamilyLimit) {
         let (v4, v6) = match self {
-            Entry::Group(g) => (
-                &mut g.max_prefixes_ipv4_unicast,
-                &mut g.max_prefixes_ipv6_unicast,
-            ),
-            Entry::Neighbor(n) => (
-                &mut n.max_prefixes_ipv4_unicast,
-                &mut n.max_prefixes_ipv6_unicast,
-            ),
+            Entry::Group(g) => (&mut g.ipv4_limit, &mut g.ipv6_limit),
+            Entry::Neighbor(n) => (&mut n.ipv4_limit, &mut n.ipv6_limit),
         };
         if ipv6 {
             *v6 = Some(limit);

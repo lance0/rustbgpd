@@ -37,13 +37,28 @@ rbgp diff advertised --neighbor 198.51.100.2 --against bird-member.ndjson
 
 The importer covers local AS, router-id, neighbors (address, remote AS,
 description), peer groups, address families, hold timers, max-prefix
-limits, and administrative-down state: BIRD `disabled`, FRR
+limits and closest actions (BIRD `block`/`warn`/`disable` and FRR
+`warning-only`; BIRD `restart`, other trailing limit options, and
+conflicting per-family actions emit a review warning), and
+administrative-down state: BIRD `disabled`, FRR
 `neighbor X shutdown [message ...]` and GoBGP `admin-down` become
 [`admin_down`](../reference/configuration.md#administrative-down-admin_down). MD5/auth presence is flagged but secrets are never imported. BIRD
 filters, FRR route-maps/prefix-lists, and GoBGP policy-definitions are
 deliberately not translated — a wrong mechanical policy translation would
 be worse than the honest list; the sections below are the hand-translation
 map for exactly those stanzas.
+
+Two max-prefix behavior differences apply after import. BIRD's `block`
+action stays blocked until the limit is reset, whereas rustbgpd's `block`
+resumes accepting routes once the count falls below the limit; BIRD's
+`warn` fires on the route after the limit, whereas rustbgpd warns when the
+limit is reached. FRR emits an early warning at 75 percent by default,
+whereas rustbgpd does not unless you set `max_prefix_warning_percent`.
+
+GoBGP FlowSpec families are outside the importer's unicast subset. Add
+them manually and [check negotiation and export](../explanation/use-cases.md#1-ddos-mitigation-flowspec--rtbh)
+before cutover. A clean config check cannot tell you which families a peer
+will negotiate.
 
 Because no policy is translated, the emitted `[global]` sets
 `ebgp_requires_policy = true` (ADR-0112) — a knob the source config did not
@@ -321,8 +336,9 @@ Prerequisites and limitations:
   config change needed, but it reflects the table *now*, not what was
   actually sent. If the incumbent has `export table on` (an Adj-RIB-Out
   kept per protocol, at ~one table's memory cost per member), capture
-  that instead (`show route export table <member-channel> all`) for a
-  true sent-view; the converter accepts both (same text format).
+  that instead (`show route export table <member-protocol>.ipv4 all`, or
+  `.ipv6` for IPv6) for a true sent-view; the converter accepts both
+  (same text format).
 - The view is pre-encoding: locally-originated routes carry no
   `BGP.as_path` / `BGP.next_hop` / `BGP.origin` — those fields are
   omitted, never fabricated. A transparent route server neither prepends
@@ -610,6 +626,43 @@ snapshots, daemon versions/configurations, and report for qualification.
 
 8. Cut member sessions in small batches. Keep the incumbent read-only during the
    first batch so advertised-view diffs remain available.
+
+### Rolling back a batch
+
+Prepare this before the cutover: add the `shadow-receive-only` policy from the
+[shadow pilot](route-server-shadow-pilot.md#the-shadow-config) to the
+production config and reload. The command in step 2 attaches an existing policy
+and fails if there is none with that name.
+
+While the incumbent still holds Established sessions for the batch (step 8),
+return the members in this order, so that they always have a path:
+
+1. **Re-enable export on the incumbent** for the batch members. For BIRD, restore
+   `export` on those protocols and run `birdc configure`. Confirm that each
+   member receives the incumbent's routes before you change `rustbgpd`.
+2. **Stop advertising from `rustbgpd`.** There are two ways:
+   - **Keep the session, send nothing.** Both BGP sessions stay up, so diffs and
+     `rbgp doctor` remain available:
+
+     ```bash
+     rbgp policy chain set-export --neighbor <member> shadow-receive-only
+     ```
+
+   - **Take the session down:**
+
+     ```bash
+     rbgp neighbor <member> disable --reason "rollback to incumbent"
+     ```
+
+     This lasts only until the daemon restarts. To keep the member down, also
+     set `admin_down = true` on the neighbor in the config and reload.
+3. **Verify.** `rbgp rib sent <member>` is empty, or `rbgp summary` shows
+   `Idle (Admin)` after `disable`. The member still holds its full route count
+   from the incumbent, and that session has not flapped.
+
+Once the cause is fixed, restore the member's export chain, or remove
+`admin_down`, reload, and run `rbgp neighbor <member> enable` if it is still
+disabled.
 
 [openbgpd-bgpctl-out]: https://man.openbsd.org/OpenBSD-7.7/bgpctl.8#out
 [openbgpd-dump]: https://man.openbsd.org/OpenBSD-7.7/bgpd.conf.5#dump
