@@ -6867,11 +6867,17 @@ async fn run<T>(
         Some(local_forwarding_state.clone()),
     );
     // Command sender for runtime `[[fib_tables]]` hot-swap (SIGHUP reload now;
-    // gRPC CRUD later). `Some` iff the FIB reconciler actually spawned at
-    // startup (≥1 table, Linux, netlink ok).
-    let fib_cmd_tx = fib_runtime_handle
-        .as_ref()
-        .map(fib_runtime::FibRuntimeHandle::command_sender);
+    // gRPC CRUD later). `Some` iff the FIB reconciler actually spawned for a
+    // non-empty startup table set (a recovery-only worker for a crashed N->0
+    // transition preserves the existing "empty startup config requires restart"
+    // rule).
+    let fib_cmd_tx = (!config.fib_tables.is_empty())
+        .then(|| {
+            fib_runtime_handle
+                .as_ref()
+                .map(fib_runtime::FibRuntimeHandle::command_sender)
+        })
+        .flatten();
 
     // Spawn the BFD actor (single-hop and multihop async, ADR-0067). Runs the sessions in the
     // PeerManager-owned desired set, publishes their state, and emits state
