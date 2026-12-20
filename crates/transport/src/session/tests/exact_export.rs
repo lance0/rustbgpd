@@ -2,23 +2,39 @@ use super::*;
 use rustbgpd_rib::AttrSet;
 
 #[tokio::test]
-async fn typed_probe_builds_once_per_uniform_run_and_checks_every_row() {
+async fn typed_probe_builds_once_per_wire_shape_across_interleaved_sources() {
     use super::outbound::{SLICE_PROBE, SliceProbePoint};
     use rustbgpd_rib::{ExactExportCandidate as Candidate, ExactExportSnapshot};
 
-    let (session, _rib) = make_test_session_with_rib(65001, 65002);
+    let (mut session, _rib) = make_test_session_with_rib(65001, 65001);
+    session.config.cluster_id = Some(Ipv4Addr::new(10, 0, 0, 1));
     let profile = session.publish_export_profile();
     let evpn = make_smet_route(2);
     let vpn = make_vpn_rib_route(100);
-    for count in [8_u8, 32] {
-        let mut evpns = vec![evpn.clone(); usize::from(count)];
-        let mut vpns = vec![vpn.clone(); usize::from(count)];
-        for ((route, vpn), index) in evpns.iter_mut().zip(&mut vpns).zip(0..count) {
-            let EvpnRoute::Smet(smet) = &mut route.route else {
-                unreachable!()
-            };
-            smet.originator_ip = Ipv4Addr::new(192, 0, 2, index).into();
-            vpn.nlri.prefix = VpnPrefix::v4(Ipv4Addr::new(10, 0, index, 0), 24).unwrap();
+    let builds = [(1, 8), (1, 32), (8, 4), (64, 4), (150, 4)].map(|(sources, rounds)| {
+        let mut evpns = Vec::new();
+        let mut vpns = Vec::new();
+        for round in 0..rounds {
+            for source in 1..=sources {
+                let id = Ipv4Addr::new(192, 0, 2, source);
+                let mut route = evpn.clone();
+                let mut path = vpn.clone();
+                route.origin_type = rustbgpd_rib::RouteOrigin::Ibgp;
+                path.origin_type = rustbgpd_rib::RouteOrigin::Ibgp;
+                route.peer_router_id = id;
+                path.peer_router_id = id;
+                route.peer = PeerId::from_ipv4(id);
+                path.peer = route.peer;
+                route.next_hop = id.into();
+                path.next_hop = id.into();
+                let EvpnRoute::Smet(smet) = &mut route.route else {
+                    unreachable!()
+                };
+                smet.originator_ip = Ipv4Addr::new(10, 0, source, round).into();
+                path.nlri.prefix = VpnPrefix::v4(Ipv4Addr::new(10, source, round, 0), 24).unwrap();
+                evpns.push(route);
+                vpns.push(path);
+            }
         }
         let candidates = evpns
             .iter()
@@ -40,10 +56,15 @@ async fn typed_probe_builds_once_per_uniform_run_and_checks_every_row() {
         });
         SLICE_PROBE.replace(None);
         assert_eq!(results.len(), candidates.len());
-        assert!(results.iter().all(Result::is_ok));
         assert_eq!(checkpoints - fixed, candidates.len());
-        assert_eq!(prepares.get(), 2);
-    }
+        for (row, result) in candidates.into_iter().zip(results) {
+            let scalar = ExactExportSnapshot::probe_announcement(profile.as_ref(), row);
+            assert!(scalar.is_ok());
+            assert_eq!(result, scalar);
+        }
+        prepares.get()
+    });
+    assert_eq!(builds, [2; 5], "one full check per family");
 }
 
 #[tokio::test]
@@ -65,13 +86,37 @@ async fn typed_probe_checks_vpnv6_scope_even_with_add_path() {
     vpn.link_local_next_hop = Some("fe80::1".parse().unwrap());
     let mut path = vpn.clone();
     path.path_id = 123;
+    path.peer_router_id = Ipv4Addr::new(192, 0, 2, 99);
+    path.next_hop = "2001:db8::2".parse().unwrap();
     let mut missing = path.clone();
     missing.next_hop = Ipv6Addr::UNSPECIFIED.into();
-    let batch = [&vpn, &path, &missing, &path].map(Candidate::Vpn);
+    let mut wrong_family = path.clone();
+    wrong_family.next_hop = Ipv4Addr::LOCALHOST.into();
+    let batch = [&vpn, &path, &missing, &wrong_family, &path].map(Candidate::Vpn);
     let scalar = batch.map(|row| ExactExportSnapshot::probe_announcement(profile.as_ref(), row));
     assert!(scalar[0].is_ok());
+    assert_eq!(scalar[0], scalar[1]);
     assert!(scalar[2].is_err());
+    assert!(scalar[3].is_err());
     assert_eq!(profile.probe_announcements(&batch), scalar);
+
+    configure_scoped_link_local_peer(&mut session);
+    let scoped = session.publish_export_profile();
+    let mut local = missing.clone();
+    local.next_hop_scope = session.link_local_next_hop_scope.clone().map(Box::new);
+    let rows = [&local, &missing, &local].map(Candidate::Vpn);
+    let expected = rows.map(|row| ExactExportSnapshot::probe_announcement(scoped.as_ref(), row));
+    assert!(expected[0].is_ok());
+    assert!(expected[1].is_err());
+    assert_eq!(scoped.probe_announcements(&rows), expected);
+
+    let mut without_companion = local.clone();
+    without_companion.link_local_next_hop = None;
+    let rows = [&local, &without_companion].map(Candidate::Vpn);
+    let expected = rows.map(|row| ExactExportSnapshot::probe_announcement(scoped.as_ref(), row));
+    assert!(expected[0].is_ok());
+    assert!(expected[1].is_err());
+    assert_eq!(scoped.probe_announcements(&rows), expected);
 }
 
 #[tokio::test]
@@ -91,6 +136,16 @@ async fn typed_probe_rechecks_nlri_and_export_inputs_after_a_hit() {
         unreachable!()
     };
     smet.group_ip = None;
+    // Swap address widths without changing the total. The source and group
+    // now disagree, so even a hit on the new source's framing must fail.
+    let mut malformed = evpn.clone();
+    malformed.peer_router_id = Ipv4Addr::new(192, 0, 2, 99);
+    malformed.next_hop = malformed.peer_router_id.into();
+    let EvpnRoute::Smet(smet) = &mut malformed.route else {
+        unreachable!()
+    };
+    smet.group_ip = Some("239.0.0.1".parse().unwrap());
+    smet.originator_ip = "2001:db8::1".parse().unwrap();
     let mut stale = evpn.clone();
     stale.is_llgr_stale = true;
     let mut v6 = evpn.clone();
@@ -101,28 +156,31 @@ async fn typed_probe_rechecks_nlri_and_export_inputs_after_a_hit() {
     other.nlri.labels[0] = MplsLabelEntry::try_new(200, 0, true).unwrap();
     let mut broken = vpn.clone();
     broken.nlri.labels[0].bottom_of_stack = false;
+    broken.peer_router_id = malformed.peer_router_id;
+    broken.next_hop = malformed.next_hop;
     let mut multiple = vpn.clone();
     multiple.nlri.labels.push(vpn.nlri.labels[0]);
     let mut wrong_hop = vpn.clone();
     wrong_hop.next_hop = v6.next_hop;
     let mut distinct = vpn.clone();
     distinct.attributes = AttrSet::new(vec![PathAttribute::Origin(Origin::Igp)]);
-    let candidates = [&evpn, &evpn, &invalid, &evpn, &changed, &stale, &evpn, &v6]
-        .map(Candidate::Evpn)
-        .into_iter()
-        .chain(
-            [
-                &vpn, &vpn, &broken, &vpn, &multiple, &vpn, &wrong_hop, &vpn, &distinct, &vpn,
-                &other,
-            ]
-            .map(Candidate::Vpn),
-        )
-        .collect::<Vec<_>>();
+    let candidates = [
+        &evpn, &evpn, &malformed, &invalid, &evpn, &changed, &evpn, &stale, &evpn, &v6,
+    ]
+    .map(Candidate::Evpn)
+    .into_iter()
+    .chain(
+        [
+            &vpn, &vpn, &broken, &vpn, &multiple, &vpn, &wrong_hop, &vpn, &distinct, &vpn, &other,
+        ]
+        .map(Candidate::Vpn),
+    )
+    .collect::<Vec<_>>();
     let expected = candidates
         .iter()
         .map(|&row| ExactExportSnapshot::probe_announcement(profile.as_ref(), row))
         .collect::<Vec<_>>();
-    assert_eq!(expected.iter().filter(|r| r.is_err()).count(), 4);
+    assert_eq!(expected.iter().filter(|r| r.is_err()).count(), 5);
     assert_eq!(profile.probe_announcements(&candidates), expected);
 }
 

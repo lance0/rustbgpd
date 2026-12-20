@@ -414,8 +414,9 @@ pub(super) fn clean_inventory(group: &GroupRibOut) -> bool {
 }
 
 /// A single-best group's denial has no advertised slot or inventory-log row.
-/// Compare the live identities and labels both before prestaging and again
-/// under the fence. Never walk a sparse table just because few denials remain.
+/// Compare live identities before prestaging and again under the fence.
+/// Labels are not part of the member's denial history. Commit accounts for
+/// each denial under the destination's current label, less own-source rows.
 fn stable_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static str> {
     // One short proof per cohort. The other table is only probed by key.
     // Count ordered entries or physical hash buckets, including empty ones.
@@ -455,14 +456,14 @@ fn stable_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static s
         if paths.capacity() > PATH_CAPACITY_LIMIT {
             return Err("denial path bucket exceeds scan limit");
         }
-        let (key, label) = paths.iter().next().expect("one denial identity");
+        let (key, _) = paths.iter().next().expect("one denial identity");
         #[cfg(test)]
         super::super::slice_timing::record_work("clean_denial_identity_probes", 1);
         if !lookup
             .get(prefix)
-            .is_some_and(|other| other.len() == 1 && other.get(key) == Some(label))
+            .is_some_and(|other| other.len() == 1 && other.get(key).is_some())
         {
-            return Err("denial identity or policy label differs");
+            return Err("denial identity differs");
         }
     }
     Ok(())

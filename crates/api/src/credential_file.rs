@@ -14,6 +14,11 @@
 //! daemon user and `0640 root:<daemon group>` (the packaged config pattern)
 //! pass silently. Certificates, CA bundles and CRLs are public.
 //!
+//! On Linux, a root-owned mode `0440` credential whose `system.posix_acl_access`
+//! entry grants read only to the daemon's uid (systemd `LoadCredential=` under
+//! `DynamicUser=`) is accepted silently: the apparent group read bit is that
+//! ACL's mask, not a grant to the owning group.
+//!
 //! The runtime state directory rule lives here too, for the same reason: the
 //! daemon refuses to start on a directory that fails it, and `rbgp doctor`
 //! applies it as `state_dir.writable`.
@@ -84,17 +89,31 @@ pub enum Verdict {
     Refuse(String),
 }
 
-/// Judge a credential file from the metadata of its final target. With no
-/// `daemon` identity (an offline doctor run) only the mode is judged.
+/// Judge a credential file from `metadata` taken from `inspect_path`, the
+/// daemon's view, while naming `path` in messages. With no `daemon` identity
+/// (an offline doctor run) only the mode is judged.
 #[must_use]
 pub fn assess(
     path: &Path,
+    inspect_path: &Path,
     label: &str,
     kind: CredentialKind,
     metadata: &Metadata,
     daemon: Option<DaemonIdentity>,
 ) -> Verdict {
-    let path = path.display();
+    assess_inner(path, inspect_path, label, kind, metadata, daemon, None)
+}
+
+fn assess_inner(
+    display_path: &Path,
+    inspect_path: &Path,
+    label: &str,
+    kind: CredentialKind,
+    metadata: &Metadata,
+    daemon: Option<DaemonIdentity>,
+    file: Option<&File>,
+) -> Verdict {
+    let path = display_path.display();
     if !metadata.is_file() {
         return Verdict::Refuse(format!(
             "{label} file {path} is not a regular file (after following symlinks)"
@@ -132,6 +151,13 @@ pub fn assess(
                 daemon.gid
             ));
         }
+        if problems.is_empty() {
+            return Verdict::Accept;
+        }
+        #[cfg(target_os = "linux")]
+        if is_service_credential(file, inspect_path, metadata, daemon) {
+            return Verdict::Accept;
+        }
     }
     if problems.is_empty() {
         return Verdict::Accept;
@@ -150,6 +176,68 @@ pub fn assess(
          `chmod 600` owned by the daemon user, or mode 0640 owned by root:{group}",
         problems.join(" and ")
     ))
+}
+
+#[cfg(target_os = "linux")]
+fn service_credential_permissions(
+    owner: u32,
+    mode: u32,
+    regular: bool,
+    acl: &[u8],
+    uid: u32,
+) -> bool {
+    let mut expected = [
+        2, 0, 0, 0, // POSIX ACL version 2
+        1, 0, 4, 0, 255, 255, 255, 255, // owner: read
+        2, 0, 4, 0, 0, 0, 0, 0, // named service user: read
+        4, 0, 0, 0, 255, 255, 255, 255, // owning group: none
+        16, 0, 4, 0, 255, 255, 255, 255, // mask: read
+        32, 0, 0, 0, 255, 255, 255, 255, // other: none
+    ];
+    expected[16..20].copy_from_slice(&uid.to_le_bytes());
+    owner == 0 && mode & 0o7777 == 0o440 && regular && acl == expected
+}
+
+#[cfg(all(test, target_os = "linux"))]
+thread_local! {
+    static SERVICE_CREDENTIAL_PATHS: std::cell::RefCell<Vec<PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// TEST ONLY: a root-owned 0440 ACL cannot be created below root; tests
+/// nominate the resolved path whose service-credential ACL should be read.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) fn set_service_credential_paths_for_test(paths: Vec<PathBuf>) {
+    SERVICE_CREDENTIAL_PATHS.with(|slot| *slot.borrow_mut() = paths);
+}
+
+#[cfg(target_os = "linux")]
+fn is_service_credential(
+    file: Option<&File>,
+    path: &Path,
+    metadata: &Metadata,
+    daemon: DaemonIdentity,
+) -> bool {
+    #[cfg(test)]
+    if SERVICE_CREDENTIAL_PATHS.with(|slot| slot.borrow().iter().any(|candidate| candidate == path))
+    {
+        return true;
+    }
+    let mut acl = [0u8; 44];
+    let read = match file {
+        Some(file) => rustix::fs::fgetxattr(file, c"system.posix_acl_access", &mut acl),
+        None => rustix::fs::getxattr(path, c"system.posix_acl_access", &mut acl),
+    };
+    read.is_ok_and(|len| {
+        len == acl.len()
+            && service_credential_permissions(
+                metadata.uid(),
+                metadata.mode(),
+                metadata.is_file(),
+                &acl,
+                daemon.uid,
+            )
+    })
 }
 
 /// Open a credential file for reading after judging what the opened handle
@@ -174,7 +262,15 @@ pub fn open_credential(
     let metadata = file
         .metadata()
         .map_err(|e| format!("failed to inspect {label} file {}: {e}", path.display()))?;
-    match assess(path, label, kind, &metadata, Some(daemon)) {
+    match assess_inner(
+        path,
+        path,
+        label,
+        kind,
+        &metadata,
+        Some(daemon),
+        Some(&file),
+    ) {
         Verdict::Accept => Ok((file, None)),
         Verdict::Warn(warning) => Ok((file, Some(warning))),
         Verdict::Refuse(reason) => Err(reason),
@@ -458,6 +554,79 @@ mod tests {
                 "{got:?}"
             );
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_read_only_acl_is_accepted_but_wider_acl_is_not() {
+        let acl = [
+            2, 0, 0, 0, 1, 0, 4, 0, 255, 255, 255, 255, 2, 0, 4, 0, 232, 3, 0, 0, 4, 0, 0, 0, 255,
+            255, 255, 255, 16, 0, 4, 0, 255, 255, 255, 255, 32, 0, 0, 0, 255, 255, 255, 255,
+        ];
+        assert!(service_credential_permissions(
+            0, 0o100_440, true, &acl, 1000
+        ));
+        // An extra user or group entry, or any other ACL change, is wider.
+        let mut extra_user = acl.to_vec();
+        extra_user.extend_from_slice(&[2, 0, 4, 0, 233, 3, 0, 0]);
+        let mut extra_group = acl.to_vec();
+        extra_group.extend_from_slice(&[8, 0, 4, 0, 1, 0, 0, 0]);
+        let mut write_entry = acl;
+        write_entry[6] = 6;
+        let mut wrong_owner = acl;
+        wrong_owner[16..20].copy_from_slice(&1001u32.to_le_bytes());
+        for (owner, mode, regular, candidate, uid) in [
+            (1000, 0o440, true, &acl[..], 1000),
+            (0, 0o640, true, &acl[..], 1000),
+            (0, 0o444, true, &acl[..], 1000),
+            (0, 0o460, true, &acl[..], 1000),
+            (0, 0o440, false, &acl[..], 1000),
+            (0, 0o440, true, &extra_user[..], 1000),
+            (0, 0o440, true, &extra_group[..], 1000),
+            (0, 0o440, true, &write_entry[..], 1000),
+            (0, 0o440, true, &wrong_owner[..], 1000),
+            (0, 0o440, true, &acl[..], 1001),
+            (0, 0o440, true, &[][..], 1000),
+        ] {
+            assert!(
+                !service_credential_permissions(owner, mode, regular, candidate, uid),
+                "owner {owner} mode {mode:04o} regular {regular} uid {uid}"
+            );
+        }
+    }
+
+    /// The service-credential ACL is read from the inspection path, while the
+    /// configured path is only named in the warning.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn service_acl_is_read_from_the_inspection_path() {
+        let configured = file_with_mode(0o644);
+        let inspect = file_with_mode(0o644);
+        let metadata = std::fs::metadata(inspect.path()).unwrap();
+        let daemon = me();
+        let judge = || {
+            assess(
+                configured.path(),
+                inspect.path(),
+                "token",
+                CredentialKind::Secret,
+                &metadata,
+                Some(daemon),
+            )
+        };
+
+        set_service_credential_paths_for_test(vec![inspect.path().to_path_buf()]);
+        assert_eq!(judge(), Verdict::Accept);
+
+        set_service_credential_paths_for_test(vec![configured.path().to_path_buf()]);
+        let Verdict::Warn(message) = judge() else {
+            panic!("configured path's ACL must not be read");
+        };
+        assert!(
+            message.contains(&configured.path().display().to_string()),
+            "{message}"
+        );
+        set_service_credential_paths_for_test(Vec::new());
     }
 
     /// Load-bearing: following the symlink judges its target, and a

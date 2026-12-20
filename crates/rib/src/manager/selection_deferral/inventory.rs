@@ -55,6 +55,10 @@ impl RibManager {
             initial: [Some(Source::Deferred), overflow.then_some(Source::Frozen)],
             // Every input with a unicast route has an announcer epoch. A retired
             // epoch is a charged miss. Peers added later publish through ingest.
+            // Even without ledger overflow, the announcer source is required:
+            // routes present before the family armed, and routes retired or
+            // admitted before a re-arm, are absent from `Source::Deferred` yet
+            // must be staged into groups founded or joined during the hold.
             epochs: 1..=self.unicast_prefix_peers.next_epoch,
             // At most one Copy entry per live source at the captured epoch,
             // plus the deferred and frozen tables. No growth or per-source

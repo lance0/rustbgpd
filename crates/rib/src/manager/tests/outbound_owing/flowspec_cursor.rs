@@ -894,3 +894,211 @@ fn weighted_cursor_finishes_the_rule_that_reaches_or_crosses_credit() {
         }
     }
 }
+
+#[test]
+fn flowspec_marker_under_churn() {
+    for family in FAMILIES {
+        for width in [16, 17, 32] {
+            let (mut manager, mut receiver) = start_owed(family, 32, 16);
+            for list in manager.owed_flowspec_rows.as_mut() {
+                list.sort_starting_log();
+            }
+            let rows = super::super::churn_until_marker(all(32), 16, width, |batch| {
+                if !batch.is_empty() {
+                    send(
+                        &mut manager,
+                        batch.iter().map(|&(i, v)| rule(family, i, v)).collect(),
+                        vec![],
+                    );
+                }
+                tick(&mut manager, &mut receiver);
+                let wire = &receiver.wire;
+                (wire.markers, wire.table.len(), wire.rows_after_marker)
+            });
+            drain(&mut manager, &mut receiver);
+            assert_eq!(receiver.wire.table, table(family, &rows));
+            assert_eq!(receiver.wire.markers, 1);
+            assert_eq!((receiver.wire.uncharged, receiver.wire.latched), (0, 0));
+            assert_eq!(receiver.wire.envelope_rows_max, 16);
+            assert!(!manager.owes(receiver.peer, family));
+        }
+    }
+}
+
+#[test]
+fn weighted_marker_under_churn() {
+    let family = FAMILIES[0];
+    let mut manager = cursor_manager(11);
+    let mut receiver = connect(&mut manager, 1, family);
+    let credit = manager.outbound_credit_handle(receiver.peer);
+    let hold = OutboundCharge::new(&credit, 11);
+    let weighted = |i, v| {
+        let mut route = super::credit_rule(family.1, u8::try_from(i).unwrap(), 32);
+        route.attributes = rule(family, i, v).attributes;
+        route
+    };
+    send(
+        &mut manager,
+        (0..10).map(|i| weighted(i, 0)).collect(),
+        vec![],
+    );
+    drop(hold);
+    manager.owe_eor(receiver.peer, family);
+    let rows = super::super::churn_until_marker(all(10), 2, 10, |batch| {
+        if !batch.is_empty() {
+            send(
+                &mut manager,
+                batch.iter().map(|&(i, v)| weighted(i, v)).collect(),
+                vec![],
+            );
+        }
+        manager.resync_dirty_peers_bounded();
+        assert_eq!(credit.units(), 12, "two complete six-unit rules");
+        receiver.write();
+        let wire = &receiver.wire;
+        (wire.markers, wire.table.len(), wire.rows_after_marker)
+    });
+    drain(&mut manager, &mut receiver);
+    let expected: Table = rows
+        .into_iter()
+        .map(|(i, v)| {
+            let r = weighted(i, v);
+            (r.selection_key(), r.attributes)
+        })
+        .collect();
+    assert_eq!(receiver.wire.table, expected);
+    assert_eq!(receiver.wire.markers, 1);
+}
+
+/// The second page crosses the original head. The next two pages
+/// visit the first sixteen keys even though every rule keeps moving.
+fn mid_sweep(family: (Afi, Safi)) -> (RibManager, Receiver) {
+    let (mut manager, mut receiver) = start_owed(family, 40, 8);
+    for list in manager.owed_flowspec_rows.as_mut() {
+        list.sort_starting_log();
+    }
+    tick(&mut manager, &mut receiver);
+    for version in 1..=3 {
+        for i in 0..40 {
+            send(&mut manager, vec![rule(family, i, version)], vec![]);
+        }
+        tick(&mut manager, &mut receiver);
+    }
+    assert_eq!(receiver.wire.markers, 0);
+    assert!(receiver.wire.table.len() >= 16 && receiver.wire.table.len() < 40);
+    (manager, receiver)
+}
+
+#[test]
+fn marker_under_churn_flap_during_key_sweep_drops_session() {
+    for family in FAMILIES {
+        let (mut manager, receiver) = mid_sweep(family);
+        let peer = receiver.peer;
+        drop(receiver);
+        manager.handle_update(RibUpdate::PeerDown {
+            peer,
+            session_id: 0,
+        });
+        assert!(!manager.owes(peer, family), "{family:?}: debt dropped");
+        assert!(
+            manager
+                .owed_flowspec_rows
+                .iter()
+                .all(|rows| rows.len() == 0),
+            "{family:?}"
+        );
+        assert!(manager.owing(peer).is_none(), "{family:?}");
+        let mut rx = super::up_session(&mut manager, peer, 1, vec![family], 4096);
+        let mut wire = Wire::new(family);
+        for _ in 0..64 {
+            wire.write(&mut rx);
+            if wire.markers >= 1 && !manager.resync_tick_pending() {
+                break;
+            }
+            manager.resync_dirty_peers_bounded();
+        }
+        let expected = table(family, &(0..40).map(|i| (i, 3)).collect::<Vec<_>>());
+        assert_eq!(wire.table, expected, "{family:?}: exact initial table");
+        assert_eq!(wire.markers, 1, "{family:?}: one End-of-RIB");
+        assert_eq!(wire.rows_after_marker, 0, "{family:?}");
+        assert!(!manager.owes(peer, family), "{family:?}");
+        assert!(!manager.dirty_peers.contains(&peer), "{family:?}");
+        assert!(manager.owing(peer).is_none(), "{family:?}");
+    }
+}
+
+#[test]
+fn marker_under_churn_reload_during_key_sweep_withdraws_only_delivered() {
+    use rustbgpd_policy::{Policy, PolicyAction, PolicyChain};
+
+    for family in FAMILIES {
+        let (mut manager, mut receiver) = mid_sweep(family);
+        let delivered = receiver.wire.table.len();
+        let announced = receiver.wire.announced.len();
+        let (reply, mut result) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPolicy {
+            peer: receiver.peer,
+            expected_registration: None,
+            export_policy: Some(PolicyChain::new(vec![Policy {
+                entries: vec![],
+                default_action: PolicyAction::Deny,
+            }])),
+            reply,
+        });
+        result.try_recv().unwrap().unwrap();
+        drain(&mut manager, &mut receiver);
+        assert_eq!(receiver.wire.announced.len(), announced, "{family:?}");
+        assert_eq!(receiver.wire.withdrawn.len(), delivered, "{family:?}");
+        assert!(receiver.wire.table.is_empty(), "{family:?}");
+        assert_eq!(receiver.wire.markers, 1, "{family:?}");
+        assert_eq!(receiver.wire.rows_after_marker, 0, "{family:?}");
+        assert!(manager.owing(receiver.peer).is_none(), "{family:?}");
+        assert!(
+            manager
+                .owed_flowspec_rows
+                .iter()
+                .all(|rows| rows.len() == 0),
+            "{family:?}"
+        );
+    }
+}
+
+#[test]
+fn marker_under_churn_cap_eviction_during_key_sweep_recovers() {
+    for family in FAMILIES {
+        let (mut manager, mut receiver) = mid_sweep(family);
+        let peer = receiver.peer;
+        let credit = manager.outbound_credit_handle(peer);
+        let hold = OutboundCharge::new(&credit, 8);
+        let mut evicted = false;
+        for batch in 0..16u32 {
+            let start = 10_000 + batch * 512;
+            let routes: Vec<_> = (start..start + 512)
+                .map(|index| rule(family, index, 0))
+                .collect();
+            let withdrawn: Vec<_> = routes.iter().map(FlowSpecRoute::selection_key).collect();
+            send(&mut manager, routes, vec![]);
+            send(&mut manager, vec![], withdrawn);
+            if manager.owed_row_evicted.contains(&peer) {
+                evicted = true;
+                break;
+            }
+        }
+        assert!(evicted, "{family:?}: no cap eviction during key sweep");
+        assert_paced_fallbacks(&manager.metrics, &[("owed_rows", "owed_row_cap", 1.0)]);
+        drop(hold);
+        drain(&mut manager, &mut receiver);
+        let expected = table(family, &(0..40).map(|i| (i, 3)).collect::<Vec<_>>());
+        assert_eq!(receiver.wire.table, expected, "{family:?}");
+        assert_eq!(receiver.wire.markers, 1, "{family:?}");
+        assert_eq!(receiver.wire.rows_after_marker, 0, "{family:?}");
+        assert!(!manager.owed_row_evicted.contains(&peer), "{family:?}");
+        assert!(
+            manager
+                .owed_flowspec_rows
+                .iter()
+                .all(|rows| rows.len() == 0),
+            "{family:?}"
+        );
+    }
+}
