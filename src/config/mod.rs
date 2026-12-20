@@ -99,6 +99,7 @@ struct DatasetLoadSummary {
 #[derive(Default)]
 pub(crate) struct StagedDatasetCommit {
     updates: Vec<StagedDatasetUpdate>,
+    failures: Vec<StagedDatasetFailure>,
 }
 
 /// An unpublished dataset generation, with every rollback pin captured
@@ -123,20 +124,19 @@ struct DatasetPrior {
     content_changed: bool,
 }
 
-enum StagedDatasetUpdate {
-    Refresh {
-        handle: Arc<rustbgpd_policy::datasets::DatasetHandle>,
-        data: rustbgpd_policy::datasets::DatasetData,
-    },
-    Failure {
-        handle: Arc<rustbgpd_policy::datasets::DatasetHandle>,
-        reason: String,
-    },
+struct StagedDatasetUpdate {
+    handle: Arc<rustbgpd_policy::datasets::DatasetHandle>,
+    data: rustbgpd_policy::datasets::DatasetData,
+}
+
+struct StagedDatasetFailure {
+    handle: Arc<rustbgpd_policy::datasets::DatasetHandle>,
+    reason: String,
 }
 
 impl StagedDatasetCommit {
     pub(crate) fn is_empty(&self) -> bool {
-        self.updates.is_empty()
+        self.updates.is_empty() && self.failures.is_empty()
     }
 
     pub(crate) fn prepare_generation(
@@ -147,31 +147,27 @@ impl StagedDatasetCommit {
         // Every staged update targets a live handle the candidate keeps;
         // a handle the candidate adds carries its own loaded content and
         // one it drops is left untouched for the retained prior config.
-        debug_assert!(self.updates.iter().all(|update| {
-            let handle = match update {
-                StagedDatasetUpdate::Refresh { handle, .. }
-                | StagedDatasetUpdate::Failure { handle, .. } => handle,
-            };
-            prior
-                .policy
-                .dataset_bindings
-                .get(handle.name())
-                .zip(candidate.policy.dataset_bindings.get(handle.name()))
-                .is_some_and(|(live, next)| Arc::ptr_eq(live, handle) && Arc::ptr_eq(next, handle))
-        }));
+        debug_assert!(
+            self.updates
+                .iter()
+                .map(|update| &update.handle)
+                .chain(self.failures.iter().map(|failure| &failure.handle))
+                .all(|handle| {
+                    prior
+                        .policy
+                        .dataset_bindings
+                        .get(handle.name())
+                        .zip(candidate.policy.dataset_bindings.get(handle.name()))
+                        .is_some_and(|(live, next)| {
+                            Arc::ptr_eq(live, handle) && Arc::ptr_eq(next, handle)
+                        })
+                })
+        );
         let mut priors = Vec::with_capacity(self.updates.len());
         for update in &self.updates {
-            let (handle, data) = match update {
-                StagedDatasetUpdate::Refresh { handle, data } => (handle, data),
-                StagedDatasetUpdate::Failure { handle, reason } => {
-                    return Err(format!(
-                        "dataset {} failed to load: {reason}",
-                        handle.name()
-                    ));
-                }
-            };
+            let handle = &update.handle;
             let snapshot = handle.pin();
-            let content_changed = snapshot.data != *data;
+            let content_changed = snapshot.data != update.data;
             let prior = DatasetPrior {
                 handle: Arc::clone(handle),
                 snapshot,
@@ -181,6 +177,17 @@ impl StagedDatasetCommit {
             prior.validate_generation_headroom()?;
             priors.push(prior);
         }
+        if let Some(first) = self.failures.first() {
+            let error = format!(
+                "dataset {} failed to load: {}",
+                first.handle.name(),
+                first.reason
+            );
+            for failure in &self.failures {
+                failure.handle.record_error(failure.reason.clone());
+            }
+            return Err(error);
+        }
         Ok(PreparedDatasetGeneration {
             commit: self,
             rollback: DatasetRollback { priors },
@@ -189,24 +196,12 @@ impl StagedDatasetCommit {
 
     pub(crate) fn commit(self) {
         for update in self.updates {
-            match update {
-                StagedDatasetUpdate::Refresh { handle, data } => {
-                    if let Some(generation) = handle.refresh(data) {
-                        tracing::info!(
-                            dataset = %handle.name(),
-                            %generation,
-                            "dataset content swapped; scoped peer refresh follows"
-                        );
-                    }
-                }
-                StagedDatasetUpdate::Failure { handle, reason } => {
-                    tracing::warn!(
-                        dataset = %handle.name(),
-                        error = %reason,
-                        "dataset refresh failed; retaining prior snapshot"
-                    );
-                    handle.record_error(reason);
-                }
+            if let Some(generation) = update.handle.refresh(update.data) {
+                tracing::info!(
+                    dataset = %update.handle.name(),
+                    %generation,
+                    "dataset content swapped; scoped peer refresh follows"
+                );
             }
         }
     }
@@ -1666,6 +1661,7 @@ impl Config {
             .map(|(name, reason)| (name.as_str(), reason.as_str()))
             .collect();
         let mut committed = DatasetBindings::new();
+        let mut failures = Vec::new();
         let mut staged_handles: Vec<_> = self.policy.dataset_bindings.handles().cloned().collect();
         staged_handles.sort_by(|left, right| left.name().cmp(right.name()));
         let mut updates = Vec::new();
@@ -1678,7 +1674,7 @@ impl Config {
                 continue;
             };
             if let Some(reason) = failed.get(staged.name().as_ref()) {
-                updates.push(StagedDatasetUpdate::Failure {
+                failures.push(StagedDatasetFailure {
                     handle: Arc::clone(live),
                     reason: (*reason).to_string(),
                 });
@@ -1689,7 +1685,7 @@ impl Config {
                     && staged_snapshot.data != live_snapshot.data;
                 let clears_error = live.status().last_error.is_some();
                 if content_changed || clears_error {
-                    updates.push(StagedDatasetUpdate::Refresh {
+                    updates.push(StagedDatasetUpdate {
                         handle: Arc::clone(live),
                         data: staged_snapshot.data.clone(),
                     });
@@ -1698,7 +1694,7 @@ impl Config {
             committed.insert(Arc::clone(live));
         }
         self.policy.dataset_bindings = committed;
-        StagedDatasetCommit { updates }
+        StagedDatasetCommit { updates, failures }
     }
 
     pub fn prometheus_addr(&self) -> Option<SocketAddr> {

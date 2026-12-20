@@ -8152,7 +8152,8 @@ async fn run<T>(
                     };
                     // Dataset load failures reject before the runtime
                     // generation command, so record their existing counter
-                    // here without changing any live dataset status.
+                    // here. Generation preparation records the reason on the
+                    // live dataset status when it rejects for those failures.
                     for (name, _) in &desired.config_ref().policy.dataset_events.failed {
                         reload_metrics.record_policy_dataset_refresh_error(name);
                     }

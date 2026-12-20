@@ -204,7 +204,13 @@ fn staged_dataset_reload_defers_live_handle_mutation_until_commit() {
 
     let commit = failed.prepare_staged_datasets(&staged.policy.dataset_bindings);
     assert!(live.status().last_error.is_none());
-    commit.commit();
+    let Err(error) = commit.prepare_generation(&staged, &failed) else {
+        panic!("failed refresh must reject generation preparation");
+    };
+    assert!(
+        error.contains("dataset customers failed to load"),
+        "{error}"
+    );
     assert!(live.status().last_error.is_some());
     assert_eq!(live.pin().generation, 2);
     assert_eq!(live.pin().data.records(), 2);
@@ -297,7 +303,19 @@ fn dataset_generation_rejects_invalid_batch_without_publishing_first_input() {
     assert!(staged.prepare_generation(&initial, &candidate).is_err());
     for handle in initial.policy.dataset_bindings.handles() {
         assert_eq!(handle.pin().generation, 1);
-        assert!(handle.status().last_error.is_none());
+        if handle.name().as_ref() == "suppliers" {
+            assert!(
+                handle
+                    .status()
+                    .last_error
+                    .as_deref()
+                    .is_some_and(|reason| reason.contains("expected an ASN")),
+                "{:?}",
+                handle.status()
+            );
+        } else {
+            assert!(handle.status().last_error.is_none());
+        }
     }
 }
 
@@ -316,11 +334,9 @@ fn dataset_generation_accepts_changed_mapping_and_added_or_removed_bindings() {
         .unwrap()
         .path
         .push_str(".next");
-    let prepared = StagedDatasetCommit {
-        updates: Vec::new(),
-    }
-    .prepare_generation(&initial, &candidate)
-    .expect("a file mapping change stages through the stable handle");
+    let prepared = StagedDatasetCommit::default()
+        .prepare_generation(&initial, &candidate)
+        .expect("a file mapping change stages through the stable handle");
     assert_eq!(prepared.changed_names().len(), 0);
 
     let mut added = initial.clone();
@@ -335,18 +351,14 @@ fn dataset_generation_accepts_changed_mapping_and_added_or_removed_bindings() {
             )),
         )));
     assert!(
-        StagedDatasetCommit {
-            updates: Vec::new()
-        }
-        .prepare_generation(&initial, &added)
-        .is_ok()
+        StagedDatasetCommit::default()
+            .prepare_generation(&initial, &added)
+            .is_ok()
     );
     assert!(
-        StagedDatasetCommit {
-            updates: Vec::new()
-        }
-        .prepare_generation(&added, &initial)
-        .is_ok()
+        StagedDatasetCommit::default()
+            .prepare_generation(&added, &initial)
+            .is_ok()
     );
 }
 

@@ -10703,7 +10703,8 @@ metric = 200
     }
 
     /// Content, file-mapping, and neighbor changes share a generation;
-    /// malformed input rejects before touching the live dataset handle.
+    /// malformed input rejects without changing the live dataset snapshot
+    /// while recording the failure reason in its status.
     #[tokio::test]
     #[expect(
         clippy::too_many_lines,
@@ -10801,10 +10802,13 @@ import_policy_chain = ["origin-guard"]
                     panic!("expected clean malformed-input rejection: {outcome:?}")
                 };
                 assert_eq!(failure.bucket, "generation.datasets");
-                assert_eq!(
-                    live.status().last_error,
-                    None,
-                    "preflight rejection preserves live status"
+                assert!(
+                    live.status()
+                        .last_error
+                        .as_deref()
+                        .is_some_and(|reason| reason.contains("expected an ASN")),
+                    "preflight rejection records the dataset reason: {:?}",
+                    live.status()
                 );
                 assert!(calls.is_empty());
                 assert_eq!(live.pin().generation, 1);
@@ -15929,7 +15933,174 @@ import_policy_chain = ["origin-guard"]
     }
 
     #[tokio::test]
-    async fn reload_dataset_changed_mid_read_is_rejected_without_mutating_live_status() {
+    async fn reload_broken_dataset_records_reason_and_good_reload_clears_it() {
+        let config_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[policy]
+rpol_files = ["policies/core.rpol"]
+[policy.datasets.customers]
+path = "datasets/customers.list"
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+import_policy_chain = ["origin-guard"]
+"#;
+        let dir = dataset_reload_dir(config_toml, "64500\n");
+        let config_path = dir.path().join("config.toml");
+        let prior = AcceptedConfigSnapshot::load(&config_path, None).unwrap();
+        let initial = prior.config_ref().clone();
+        let live = std::sync::Arc::clone(initial.policy.dataset_bindings.get("customers").unwrap());
+        let dataset_path = dir.path().join("datasets/customers.list");
+        let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(4);
+        let (internal_tx, generation) = spawn_generation_mock(Vec::new(), None);
+        let run_reload = |desired: Arc<AcceptedConfigSnapshot>| {
+            reload_config_with_tcp_ao(
+                SighupReloadPlan {
+                    running_cluster_id: None,
+                    baseline_runtime: initial.clone(),
+                    desired,
+                    honor_redrive: HonorRedrive::default(),
+                },
+                initial.global.telemetry.grpc_tcp.as_ref(),
+                initial.global.telemetry.grpc_uds.as_ref(),
+                &peer_mgr_tx,
+                Some(&internal_tx),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+        std::fs::write(&dataset_path, "not-an-asn\n").unwrap();
+        let outcome = run_reload(Arc::new(
+            AcceptedConfigSnapshot::load_for_reload(
+                &config_path,
+                &prior,
+                &initial.policy.dataset_bindings,
+            )
+            .expect("broken dataset stages a failed refresh"),
+        ))
+        .await;
+        let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
+            panic!("broken dataset reload must reject cleanly");
+        };
+        assert!(
+            error
+                .to_string()
+                .contains("dataset customers failed to load"),
+            "{error}"
+        );
+        assert_eq!(live.pin().generation, 1);
+        assert_eq!(live.pin().data.records(), 1);
+        let status = live.status();
+        assert!(
+            status
+                .last_error
+                .as_deref()
+                .is_some_and(|reason| reason.contains("ASN") || reason.contains("asn")),
+            "status must show the rejected refresh reason: {status:?}"
+        );
+
+        std::fs::write(&dataset_path, "64500\n").unwrap();
+        run_reload(Arc::new(
+            AcceptedConfigSnapshot::load_for_reload(
+                &config_path,
+                &prior,
+                &initial.policy.dataset_bindings,
+            )
+            .expect("good reload loads the restored content"),
+        ))
+        .await
+        .expect("good reload with unchanged content succeeds");
+        assert_eq!(live.pin().generation, 1);
+        assert_eq!(live.pin().data.records(), 1);
+        assert_eq!(live.status().last_error, None);
+        drop(internal_tx);
+        let calls = generation.await.unwrap();
+        assert_eq!(calls.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn reload_refused_for_another_reason_keeps_dataset_error_clear() {
+        let config_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[policy]
+rpol_files = ["policies/core.rpol"]
+[policy.datasets.customers]
+path = "datasets/customers.list"
+[peer_groups.dynamic]
+families = ["ipv4_unicast"]
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+import_policy_chain = ["origin-guard"]
+"#;
+        let dir = dataset_reload_dir(config_toml, "64500\n");
+        let config_path = dir.path().join("config.toml");
+        let prior = AcceptedConfigSnapshot::load(&config_path, None).unwrap();
+        let initial = prior.config_ref().clone();
+        let live = std::sync::Arc::clone(initial.policy.dataset_bindings.get("customers").unwrap());
+        std::fs::write(dir.path().join("datasets/customers.list"), "not-an-asn\n").unwrap();
+        let authorized = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(
+            &config_path,
+            format!(
+                "{authorized}\n[[dynamic_neighbors]]\nprefix = \"10.0.0.0/8\"\npeer_group = \"dynamic\"\n"
+            ),
+        )
+        .unwrap();
+        let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(4);
+        let (internal_tx, generation) = spawn_generation_mock(Vec::new(), None);
+        let desired = Arc::new(
+            AcceptedConfigSnapshot::load_for_reload(
+                &config_path,
+                &prior,
+                &initial.policy.dataset_bindings,
+            )
+            .expect("combined rejection stages a failed dataset refresh"),
+        );
+        let outcome = reload_config_with_tcp_ao(
+            SighupReloadPlan {
+                running_cluster_id: None,
+                baseline_runtime: initial.clone(),
+                desired,
+                honor_redrive: HonorRedrive::default(),
+            },
+            initial.global.telemetry.grpc_tcp.as_ref(),
+            initial.global.telemetry.grpc_uds.as_ref(),
+            &peer_mgr_tx,
+            Some(&internal_tx),
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .await;
+        let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
+            panic!("combined dynamic-neighbor and dataset reload must reject cleanly");
+        };
+        assert!(error.to_string().contains("dynamic_neighbors"), "{error}");
+        assert_eq!(live.pin().generation, 1);
+        assert_eq!(live.pin().data.records(), 1);
+        assert_eq!(live.status().last_error, None);
+        drop(internal_tx);
+        assert!(generation.await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn reload_dataset_changed_mid_read_records_reason_without_mutating_snapshot() {
         use std::io::Write as _;
 
         let config_toml = "[global]\nasn = 65001\nrouter_id = \"10.0.0.1\"\nlisten_port = 179\n\
@@ -15998,7 +16169,13 @@ import_policy_chain = ["origin-guard"]
         );
         assert_eq!(live.pin().generation, 1);
         assert_eq!(live.pin().data.records(), 1);
-        assert_eq!(live.status().last_error, None);
+        assert!(
+            live.status().last_error.as_deref().is_some_and(|reason| {
+                reason.contains("changed while reading; retry after the save finishes")
+            }),
+            "{:?}",
+            live.status()
+        );
 
         // Once the save finishes, the next reload starts from `prior` and
         // publishes the complete file.
