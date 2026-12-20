@@ -1027,11 +1027,16 @@ access, with no symlinks or untrusted writable ancestors; see
 [Unix socket path integrity](../reference/security.md#unix-socket-path-integrity).
 
 **Upgrading from the root host-network recipe.** Earlier host-network
-guidance required a root-owned state directory. Stop the old container and
-make both host directories and the config file owned by uid/gid 999 before
-starting the new recipe:
+guidance required a root-owned state directory. Stop the old container. If
+you used the systemd unit with `/etc/rustbgpd/rustbgpd-container.env`, move
+that file out of the daemon-owned tree first, then make both host directories
+and the config file owned by uid/gid 999 before starting the new recipe:
 
 ```sh
+sudo install -d -m 0755 /etc/default
+sudo install -o root -g root -m 0644 /etc/rustbgpd/rustbgpd-container.env \
+  /etc/default/rustbgpd-container
+sudo rm /etc/rustbgpd/rustbgpd-container.env
 sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd
 ```
 
@@ -1066,7 +1071,7 @@ to SIGHUP, gives Docker the full 32-minute settlement grace and systemd a
 explicitly selected cached image remains usable during a registry outage. A
 missing or empty `RUSTBGPD_IMAGE` fails closed before any Docker command runs.
 
-Install the unit and its required image environment file after creating the
+Install the unit and its root-owned image environment file after creating the
 uid-999-owned config and state directories:
 
 ```sh
@@ -1075,10 +1080,12 @@ sudo install -d -o 999 -g 999 -m 0700 /var/lib/rustbgpd
 sudo install -o 999 -g 999 -m 0600 config.toml /etc/rustbgpd/config.toml
 sudo install -m 0644 examples/systemd/rustbgpd-container.service \
   /etc/systemd/system/rustbgpd-container.service
-sudo tee /etc/rustbgpd/rustbgpd-container.env >/dev/null <<'EOF'
+sudo install -d -m 0755 /etc/default
+sudo tee /etc/default/rustbgpd-container >/dev/null <<'EOF'
 RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.88.0
 EOF
-sudo chmod 0644 /etc/rustbgpd/rustbgpd-container.env
+sudo chown root:root /etc/default/rustbgpd-container
+sudo chmod 0644 /etc/default/rustbgpd-container
 sudo systemctl daemon-reload
 ```
 
@@ -1086,10 +1093,12 @@ The overridable host defaults are `RUSTBGPD_CONFIG_DIR=/etc/rustbgpd` and
 `RUSTBGPD_STATE_DIR=/var/lib/rustbgpd`; both are bind-mounted at their standard
 container paths. `RUSTBGPD_CONFIG_FILE=/etc/rustbgpd/config.toml` selects the
 file inside the read-only config mount. Put any overrides beside
-`RUSTBGPD_IMAGE` in the environment file. An upgrade is one image-tag edit
-followed by `systemctl restart rustbgpd-container`; version tags still omit the
-leading `v`. `RUSTBGPD_IMAGE` is required and must be non-empty; the unit
-checks it before its best-effort pull.
+`RUSTBGPD_IMAGE` in the environment file. `/etc/default/rustbgpd-container`
+stays root-owned and outside the uid-999 config directory because it chooses
+the image and host bind mounts for the unit that starts as root. An upgrade is
+one image-tag edit followed by `systemctl restart rustbgpd-container`; version
+tags still omit the leading `v`. `RUSTBGPD_IMAGE` must be non-empty and is
+required; the unit checks it before its best-effort pull.
 
 The unit deliberately mounts the config directory read-only. Runtime mutation
 (`rbgp neighbor add`, policy edits, gNMI `Set`, and `rbgp config apply`) is

@@ -482,8 +482,14 @@ MUTATIONS = (
     ),
     (
         contract.SYSTEMD_CONTAINER_UNIT,
+        "EnvironmentFile=/etc/default/rustbgpd-container",
+        "EnvironmentFile=-/etc/default/rustbgpd-container",
+        "systemd container unit",
+    ),
+    (
+        contract.SYSTEMD_CONTAINER_UNIT,
+        "EnvironmentFile=/etc/default/rustbgpd-container",
         "EnvironmentFile=/etc/rustbgpd/rustbgpd-container.env",
-        "EnvironmentFile=-/etc/rustbgpd/rustbgpd-container.env",
         "systemd container unit",
     ),
     (
@@ -502,6 +508,24 @@ MUTATIONS = (
         contract.SYSTEMD_CONTAINER_UNIT,
         "  --entrypoint=/usr/bin/setpriv \\\n",
         "",
+        "systemd container unit",
+    ),
+    (
+        contract.SYSTEMD_CONTAINER_UNIT,
+        "--reuid=999 --regid=999 --clear-groups",
+        "--regid=999 --clear-groups",
+        "systemd container unit",
+    ),
+    (
+        contract.SYSTEMD_CONTAINER_UNIT,
+        "--reuid=999 --regid=999 --clear-groups",
+        "--reuid=999 --clear-groups",
+        "systemd container unit",
+    ),
+    (
+        contract.SYSTEMD_CONTAINER_UNIT,
+        "--reuid=999 --regid=999 --clear-groups",
+        "--reuid=999 --regid=999",
         "systemd container unit",
     ),
     (
@@ -580,6 +604,24 @@ MUTATIONS = (
         "docs/how-to/deployment.md",
         "--cap-add=SETUID \\\n",
         "",
+        "container deployment docs",
+    ),
+    (
+        "docs/how-to/deployment.md",
+        "     --reuid=999 --regid=999 --clear-groups \\\n",
+        "     --regid=999 --clear-groups \\\n",
+        "container deployment docs",
+    ),
+    (
+        "docs/how-to/deployment.md",
+        "     --reuid=999 --regid=999 --clear-groups \\\n",
+        "     --reuid=999 --clear-groups \\\n",
+        "container deployment docs",
+    ),
+    (
+        "docs/how-to/deployment.md",
+        "     --reuid=999 --regid=999 --clear-groups \\\n",
+        "     --reuid=999 --regid=999 \\\n",
         "container deployment docs",
     ),
     (

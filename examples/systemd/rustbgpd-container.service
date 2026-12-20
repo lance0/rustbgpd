@@ -14,12 +14,12 @@ User=root
 Group=root
 
 # RUSTBGPD_IMAGE is required. The other values below are overridable defaults.
-# Example EnvironmentFile:
+# /etc/default/rustbgpd-container is root-owned and loaded as EnvironmentFile:
 #   RUSTBGPD_IMAGE=ghcr.io/lance0/rustbgpd:0.88.0
 Environment=RUSTBGPD_CONFIG_DIR=/etc/rustbgpd
 Environment=RUSTBGPD_STATE_DIR=/var/lib/rustbgpd
 Environment=RUSTBGPD_CONFIG_FILE=/etc/rustbgpd/config.toml
-EnvironmentFile=/etc/rustbgpd/rustbgpd-container.env
+EnvironmentFile=/etc/default/rustbgpd-container
 
 # Fail closed before any Docker action when the required image is missing or
 # empty. The x-prefix keeps both test operands present after systemd expansion.

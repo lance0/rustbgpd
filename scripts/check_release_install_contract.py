@@ -106,7 +106,7 @@ CONTAINER_DIRECTIVES = {
         "RUSTBGPD_CONFIG_FILE=/etc/rustbgpd/config.toml",
     ),
     ("Service", "EnvironmentFile"): (
-        "/etc/rustbgpd/rustbgpd-container.env",
+        "/etc/default/rustbgpd-container",
     ),
     ("Service", "ExecStartPre"): (
         "/usr/bin/test x${RUSTBGPD_IMAGE} != x",
@@ -427,8 +427,12 @@ def check_container_deployment_docs(
         "--ambient-caps=-all,+net_bind_service",
         "--bounding-set=-all,+net_bind_service",
         "--no-new-privs --",
+        "--reuid=999 --regid=999 --clear-groups",
         "runtime-state owner guard treats that mismatch as unsafe",
         "sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd",
+        "sudo chown root:root /etc/default/rustbgpd-container",
+        "stays root-owned and outside the uid-999 config directory",
+        "/etc/default/rustbgpd-container",
         "must be non-empty",
         "Runtime mutation",
         "status does not terminate the attached process",
@@ -480,6 +484,9 @@ def check_container_deployment_docs(
             "--ambient-caps=-all,+net_bind_service",
             "--bounding-set=-all,+net_bind_service",
             "--no-new-privs --",
+            "--reuid=999",
+            "--regid=999",
+            "--clear-groups",
         ):
             if flag not in host:
                 errors.append(
