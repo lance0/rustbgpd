@@ -35,7 +35,6 @@ async fn llgr_target_peer_up(
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1833,7 +1832,6 @@ async fn peer_up_registers_llgr_families_and_teardown_clears() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: vec![(Afi::Ipv4, Safi::Unicast)],
         },
@@ -2073,7 +2071,6 @@ async fn llgr_ibgp_peer_up_with_policy(
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -2529,7 +2526,6 @@ async fn stripped_llgr_stale_reannounces_both_transitions_in_every_family() {
             } else {
                 vec![]
             },
-            add_path_send_max: if add_path { 2 } else { 0 },
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })

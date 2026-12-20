@@ -37,7 +37,6 @@ fn peer_up_v4(
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -288,7 +287,6 @@ fn up_session(
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families,
-        add_path_send_max: add_path,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -809,7 +807,6 @@ fn actor_peer_up(peer: PeerId, outbound_tx: mpsc::Sender<OutboundRouteUpdate>) -
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     }

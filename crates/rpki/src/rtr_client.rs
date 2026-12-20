@@ -1127,6 +1127,24 @@ impl RtrClient {
             }
             let got = parse_buf[0];
             if got != self.negotiated_version {
+                // A v1-only cache may answer the v2 query with a valid
+                // version-1 Error Report code 4 ("Unsupported Protocol
+                // Version"). During the first negotiation that is the
+                // cache's refusal, so let the existing v1 fallback handle
+                // it; after negotiation (or for any other PDU) the strict
+                // version check stands. 8210bis §5.8 requires a nonempty
+                // enclosed PDU to retain at least its four-octet header;
+                // other reports keep the shared decoder's dispositions.
+                if !self.negotiation_complete
+                    && got < self.negotiated_version
+                    && parse_buf[1] == crate::rtr_codec::PDU_ERROR_REPORT
+                    && let Ok((decoded, consumed)) = RtrPdu::decode(parse_buf)
+                    && let RtrPdu::ErrorReport { code: 4, pdu, text } = decoded
+                    && (pdu.is_empty() || pdu.len() >= 4)
+                {
+                    parse_buf.drain(..consumed);
+                    return Err(RtrError::ServerError { code: 4, text });
+                }
                 return Err(RtrError::VersionMismatch {
                     expected: self.negotiated_version,
                     got,
@@ -4593,6 +4611,184 @@ mod tests {
         let _ = client_handle.await;
     }
 
+    /// A v1-only cache answering the v2 Serial Query for a held v2 epoch
+    /// with a valid version-1 Error Report code 4 is refusing v2. The
+    /// client falls back to v1 and sends a v1 Reset Query without flushing
+    /// the held data.
+    #[tokio::test]
+    async fn v1_error_report_code_4_during_negotiation_falls_back_with_held_v2_epoch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let client = zero_retry_client(addr, vrp_tx);
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        establish_epoch_with_timers(&mut stream, &mut vrp_rx, 0, 3600).await;
+        drop(stream);
+
+        let (mut stream2, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut stream2).await,
+            (
+                crate::rtr_codec::RTR_VERSION_2,
+                RtrPdu::SerialQuery {
+                    session_id: 7,
+                    serial: 100,
+                }
+            )
+        );
+        write_pdu_version(
+            &mut stream2,
+            RtrPdu::ErrorReport {
+                code: 4,
+                pdu: Vec::new(),
+                text: "unsupported protocol version".to_string(),
+            },
+            crate::rtr_codec::RTR_VERSION,
+        )
+        .await;
+
+        let (mut v1, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("the client did not reconnect after the v1 code-4 rejection")
+            .unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut v1).await,
+            (crate::rtr_codec::RTR_VERSION, RtrPdu::ResetQuery)
+        );
+        assert!(
+            vrp_rx.try_recv().is_err(),
+            "the v1 refusal flushed held v2 data"
+        );
+
+        client_handle.abort();
+        let _ = client_handle.await;
+    }
+
+    /// 8210bis §5.8: a nonempty enclosed PDU must retain at least four
+    /// octets. A truncated v1 code-4 report is not a valid refusal and
+    /// must not drop the held v2 epoch.
+    #[tokio::test]
+    async fn truncated_v1_error_report_code_4_keeps_the_v2_serial_epoch() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let client = zero_retry_client(addr, vrp_tx);
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        establish_epoch_with_timers(&mut stream, &mut vrp_rx, 0, 3600).await;
+        drop(stream);
+
+        let (mut stream2, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut stream2).await,
+            (
+                crate::rtr_codec::RTR_VERSION_2,
+                RtrPdu::SerialQuery {
+                    session_id: 7,
+                    serial: 100,
+                }
+            )
+        );
+        write_pdu_version(
+            &mut stream2,
+            RtrPdu::ErrorReport {
+                code: 4,
+                pdu: vec![0x02],
+                text: "unsupported protocol version".to_string(),
+            },
+            crate::rtr_codec::RTR_VERSION,
+        )
+        .await;
+
+        let (mut v2, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("the client did not reconnect after the truncated report")
+            .unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut v2).await,
+            (
+                crate::rtr_codec::RTR_VERSION_2,
+                RtrPdu::SerialQuery {
+                    session_id: 7,
+                    serial: 100,
+                }
+            )
+        );
+        assert!(
+            vrp_rx.try_recv().is_err(),
+            "the truncated report flushed held v2 data"
+        );
+
+        client_handle.abort();
+        let _ = client_handle.await;
+    }
+
+    /// A v2 Cache Response completes negotiation. A version-1 code-4
+    /// report after it is a version mismatch, not a refusal to negotiate,
+    /// so the held v2 session ID and serial survive the reconnect.
+    #[tokio::test]
+    async fn v1_error_report_code_4_after_v2_cache_response_does_not_fall_back() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let client = zero_retry_client(addr, vrp_tx);
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        establish_epoch_with_timers(&mut stream, &mut vrp_rx, 0, 3600).await;
+        drop(stream);
+
+        let (mut stream2, _) = listener.accept().await.unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut stream2).await,
+            (
+                crate::rtr_codec::RTR_VERSION_2,
+                RtrPdu::SerialQuery {
+                    session_id: 7,
+                    serial: 100,
+                }
+            )
+        );
+        write_pdu_version(
+            &mut stream2,
+            RtrPdu::CacheResponse { session_id: 7 },
+            crate::rtr_codec::RTR_VERSION_2,
+        )
+        .await;
+        write_pdu_version(
+            &mut stream2,
+            RtrPdu::ErrorReport {
+                code: 4,
+                pdu: Vec::new(),
+                text: "unsupported protocol version".to_string(),
+            },
+            crate::rtr_codec::RTR_VERSION,
+        )
+        .await;
+
+        let (mut v2, _) = timeout(Duration::from_secs(2), listener.accept())
+            .await
+            .expect("the client did not reconnect after the version mismatch")
+            .unwrap();
+        assert_eq!(
+            read_pdu_with_version(&mut v2).await,
+            (
+                crate::rtr_codec::RTR_VERSION_2,
+                RtrPdu::SerialQuery {
+                    session_id: 7,
+                    serial: 100,
+                }
+            )
+        );
+        assert!(vrp_rx.try_recv().is_err(), "held v2 data was flushed");
+
+        client_handle.abort();
+        let _ = client_handle.await;
+    }
+
     /// §7: a cache that answers the v2 query with a v1 Cache Response is
     /// downgrading. The router terminates without an Error Report (code 8
     /// applies only once a version is negotiated) and reconnects at v1.
@@ -6141,6 +6337,38 @@ mod tests {
             vrp_rx.try_recv().is_err(),
             "code {code}: unexpected extra update"
         );
+
+        client_handle.abort();
+        let _ = client_handle.await;
+    }
+
+    /// A short enclosed PDU in a report at the negotiated version keeps
+    /// its normal code disposition: code 13 (Cache Shutdown) still flushes.
+    #[tokio::test]
+    async fn cache_shutdown_with_short_enclosed_pdu_still_flushes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let client = zero_retry_client(addr, vrp_tx);
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        establish_epoch_with_timers(&mut stream, &mut vrp_rx, 0, 3600).await;
+        write_pdu(
+            &mut stream,
+            RtrPdu::ErrorReport {
+                code: 13,
+                pdu: vec![0x02],
+                text: "cache shutdown".to_string(),
+            },
+        )
+        .await;
+
+        let update = timeout(Duration::from_secs(2), vrp_rx.recv())
+            .await
+            .expect("code 13 with a short enclosed PDU did not flush held data")
+            .unwrap();
+        assert_eq!(update, VrpUpdate::ServerDown { server: addr });
 
         client_handle.abort();
         let _ = client_handle.await;

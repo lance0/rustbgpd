@@ -153,7 +153,6 @@ fn peer_up(
         } else {
             Vec::new()
         },
-        add_path_send_max: if shape.add_path { 8 } else { 0 },
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -543,7 +542,6 @@ fn validation_changed_loser_reaches_add_path_when_the_best_does_not_change() {
         peer_asn,
         export_policy,
         add_path_send_families,
-        add_path_send_max,
         ..
     } = &mut up
     else {
@@ -552,7 +550,6 @@ fn validation_changed_loser_reaches_add_path_when_the_best_does_not_change() {
     *sendable_families = ipv4_sendable();
     *peer_asn = 65100;
     *add_path_send_families = add_path_limits(ipv4_sendable(), 2);
-    *add_path_send_max = 2;
     *export_policy = Some(rpol(
         "policy p { term v { if route.rpki == valid { accept } } term rest { reject } }",
         "p",
@@ -860,7 +857,6 @@ async fn explain_best_path_gated_best_frees_the_only_add_path_slot() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: add_path_limits(ipv4_sendable(), 1),
-        add_path_send_max: 1,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -1575,7 +1571,6 @@ async fn run_loop_withdraws_after_the_settle_window() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1714,7 +1709,6 @@ async fn same_address_neighbors_keep_their_own_conditional_attachments() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: Vec::new(),
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });

@@ -6440,7 +6440,6 @@ fn flap_window_peer_up(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     }
@@ -11000,7 +10999,6 @@ async fn config_transaction_plan_matches_real_post_apply_update_groups() {
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: Vec::new(),
-                add_path_send_max: 0,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),
             })
@@ -11380,7 +11378,6 @@ async fn config_transaction_plan_matches_real_post_apply_heterogeneous_update_gr
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: add_path.clone().unwrap_or_default(),
-                add_path_send_max: add_path.map_or(0, |_| 4),
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),
             })

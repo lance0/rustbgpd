@@ -3618,8 +3618,6 @@ pub enum RibUpdate {
         /// peer's Paths-Limit. Multi-path export is only enabled for these
         /// families.
         add_path_send_families: Vec<((Afi, Safi), u32)>,
-        /// Lowest limit in `add_path_send_families` (0 = single-best only).
-        add_path_send_max: u32,
         /// Families for which the peer negotiated sending us Address-Prefix ORF
         /// entries (RFC 5291/5292). Initial advertisement for these families is
         /// gated until the peer sends a ROUTE-REFRESH (RFC 5291 §6).

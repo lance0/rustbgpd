@@ -123,7 +123,6 @@ fn register_with(
         export_policy,
         per_client_best,
         add_path_send_families,
-        add_path_send_max,
         negotiated_orf_recv,
         ..
     } = &mut up
@@ -138,7 +137,6 @@ fn register_with(
         if add_path {
             *per_client_best = true;
             *add_path_send_families = add_path_limits([FAMILY], 2);
-            *add_path_send_max = 2;
         }
     }
     manager.handle_update(up);

@@ -11391,7 +11391,6 @@ import_policy_chain = ["origin-guard"]
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: Vec::new(),
-                add_path_send_max: 0,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),
             })

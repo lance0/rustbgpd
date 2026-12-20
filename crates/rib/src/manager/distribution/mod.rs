@@ -16192,8 +16192,6 @@ impl RibManager {
                     let target_peer_asn = self.peer_asn.get(&peer).copied();
                     let target_peer_group = self.peer_group.get(&peer).map(String::as_str);
                     let cluster_id = self.cluster_id;
-                    let peer_add_path_send_max =
-                        self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
                     let (orf_filters, orf_gated, conditional) = if private_unicast {
                         (
                             self.peer_orf_filters.get(&peer),
@@ -16278,7 +16276,7 @@ impl RibManager {
                             peer_add_path_send_limits
                                 .and_then(|limits| limits.get(&family))
                                 .copied()
-                                .unwrap_or(peer_add_path_send_max)
+                                .unwrap_or(0)
                         } else {
                             0
                         };
@@ -16655,7 +16653,6 @@ impl RibManager {
                         sendable: sendable.as_ref(),
                         llgr: llgr.as_ref(),
                         orr_ctx,
-                        add_path_send_max: peer_add_path_send_max,
                         add_path_send_limits: peer_add_path_send_limits,
                         add_path_send_families: &peer_add_path_send_families,
                         export_pol: export_pol.as_ref(),
