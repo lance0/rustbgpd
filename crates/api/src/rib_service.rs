@@ -4666,7 +4666,10 @@ pub(crate) fn bgpls_route_to_proto(route: &BgpLsRibRoute) -> proto::BgpLsRouteEn
         family: bgpls_family_label(route.family).to_string(),
         nlri_type: u32::from(route.nlri.nlri_type.as_u16()),
         nlri_type_name: bgpls_nlri_type_name(route.nlri.nlri_type),
-        route_distinguisher: route.nlri.route_distinguisher.unwrap_or_default().to_vec(),
+        route_distinguisher: route
+            .nlri
+            .route_distinguisher
+            .map_or_else(Vec::new, |rd| rd.to_vec()),
         payload: route.nlri.payload.to_vec(),
         descriptor: route
             .nlri
@@ -7777,6 +7780,29 @@ mod tests {
         assert_eq!(entry.bgp_ls_attribute, [0xba, 0xdc, 0x0d, 0xe0]);
         assert!(entry.stale);
         assert_eq!(entry.path_id, 9);
+    }
+
+    #[test]
+    fn bgpls_route_to_proto_keeps_missing_rd_empty_and_explicit_zero_rd() {
+        let peer = IpAddr::V4("192.0.2.2".parse().unwrap());
+        let routes = bgpls_test_routes(peer);
+        let base = routes
+            .iter()
+            .find(|route| route.family == BgpLsFamily::LinkState)
+            .expect("base fixture");
+        assert!(
+            bgpls_route_to_proto(base).route_distinguisher.is_empty(),
+            "base BGP-LS has no Route Distinguisher"
+        );
+
+        let mut zero = base.clone();
+        zero.family = BgpLsFamily::LinkStateVpn;
+        zero.nlri.route_distinguisher = Some([0; 8]);
+        assert_eq!(
+            bgpls_route_to_proto(&zero).route_distinguisher,
+            vec![0; 8],
+            "an explicit zero VPN Route Distinguisher stays eight bytes"
+        );
     }
 
     #[test]
