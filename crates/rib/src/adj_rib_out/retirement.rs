@@ -173,6 +173,7 @@ pub(crate) struct RetiringAdjRibOut {
     local_export_sources: Option<RouteRows<LocalExportSource>>,
     next_hop_overrides: Option<RouteRows<NextHopAction>>,
     self_next_hop: Option<Vec<bool>>,
+    received_source_path_ids: Option<Vec<u32>>,
     prefixes: Option<FamilyPrefixMap<PathCell>>,
     path_lists: Option<RouteSlab<PathList>>,
     flowspec: Option<hash_map::IntoIter<FlowSpecKey, FlowSpecRoute>>,
@@ -222,6 +223,7 @@ impl RetiringAdjRibOut {
             local_export_sources: Some(rib.local_export_sources),
             next_hop_overrides: Some(rib.next_hop_overrides),
             self_next_hop: Some(rib.self_next_hop),
+            received_source_path_ids: Some(rib.received_source_path_ids),
             prefixes: Some(rib.prefix_path_ids),
             path_lists: Some(rib.path_lists),
             flowspec: Some(rib.flowspec_routes.into_iter()),
@@ -271,6 +273,7 @@ impl RetiringAdjRibOut {
                 .cursor
                 .release_rows(&mut self.next_hop_overrides, budget, checkpoint)
             && retire_field(&mut self.self_next_hop, budget, |_, _| true)
+            && retire_field(&mut self.received_source_path_ids, budget, |_, _| true)
             && retire_field(&mut self.prefixes, budget, |trie, budget| {
                 trie.retire_page(budget, checkpoint)
             })
