@@ -1132,12 +1132,15 @@ impl RtrClient {
                 // Version"). During the first negotiation that is the
                 // cache's refusal, so let the existing v1 fallback handle
                 // it; after negotiation (or for any other PDU) the strict
-                // version check stands.
+                // version check stands. 8210bis §5.8 requires a nonempty
+                // enclosed PDU to retain at least its four-octet header;
+                // other reports keep the shared decoder's dispositions.
                 if !self.negotiation_complete
                     && got < self.negotiated_version
                     && parse_buf[1] == crate::rtr_codec::PDU_ERROR_REPORT
                     && let Ok((decoded, consumed)) = RtrPdu::decode(parse_buf)
-                    && let RtrPdu::ErrorReport { code: 4, text, .. } = decoded
+                    && let RtrPdu::ErrorReport { code: 4, pdu, text } = decoded
+                    && (pdu.is_empty() || pdu.len() >= 4)
                 {
                     parse_buf.drain(..consumed);
                     return Err(RtrError::ServerError { code: 4, text });
@@ -6334,6 +6337,38 @@ mod tests {
             vrp_rx.try_recv().is_err(),
             "code {code}: unexpected extra update"
         );
+
+        client_handle.abort();
+        let _ = client_handle.await;
+    }
+
+    /// A short enclosed PDU in a report at the negotiated version keeps
+    /// its normal code disposition: code 13 (Cache Shutdown) still flushes.
+    #[tokio::test]
+    async fn cache_shutdown_with_short_enclosed_pdu_still_flushes() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (vrp_tx, mut vrp_rx) = updates(8);
+        let client = zero_retry_client(addr, vrp_tx);
+        let client_handle = tokio::spawn(client.run());
+
+        let (mut stream, _) = listener.accept().await.unwrap();
+        establish_epoch_with_timers(&mut stream, &mut vrp_rx, 0, 3600).await;
+        write_pdu(
+            &mut stream,
+            RtrPdu::ErrorReport {
+                code: 13,
+                pdu: vec![0x02],
+                text: "cache shutdown".to_string(),
+            },
+        )
+        .await;
+
+        let update = timeout(Duration::from_secs(2), vrp_rx.recv())
+            .await
+            .expect("code 13 with a short enclosed PDU did not flush held data")
+            .unwrap();
+        assert_eq!(update, VrpUpdate::ServerDown { server: addr });
 
         client_handle.abort();
         let _ = client_handle.await;

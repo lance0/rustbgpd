@@ -444,11 +444,6 @@ impl RtrPdu {
                 {
                     return Err(RtrDecodeError::InvalidLength);
                 }
-                // 8210bis §5.8: a nonempty enclosed PDU may be truncated,
-                // but MUST retain at least its four-octet header.
-                if encap_len != 0 && encap_len < 4 {
-                    return Err(RtrDecodeError::InvalidLength);
-                }
                 let encap_pdu = buf[12..12 + encap_len].to_vec();
                 let text_len_offset = 12 + encap_len;
                 let text_len = u32::from_be_bytes([
@@ -928,30 +923,6 @@ mod tests {
             text: String::new(),
         };
         assert_eq!(roundtrip(&pdu), pdu);
-    }
-
-    #[test]
-    fn error_report_nonempty_enclosed_pdu_keeps_four_octets() {
-        let frame = |pdu: Vec<u8>| {
-            let mut buf = Vec::new();
-            RtrPdu::ErrorReport {
-                code: 4,
-                pdu,
-                text: String::new(),
-            }
-            .encode(&mut buf)
-            .unwrap();
-            buf
-        };
-        for pdu in [vec![0], vec![0, 1], vec![0, 1, 2]] {
-            assert_eq!(
-                RtrPdu::decode(&frame(pdu)),
-                Err(RtrDecodeError::InvalidLength)
-            );
-        }
-        for pdu in [Vec::new(), vec![0, 1, 2, 3]] {
-            assert!(RtrPdu::decode(&frame(pdu)).is_ok());
-        }
     }
 
     #[test]
