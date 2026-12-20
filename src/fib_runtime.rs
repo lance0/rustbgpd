@@ -5460,48 +5460,32 @@ mod tests {
 
     #[tokio::test]
     async fn exact_confirmation_repairs_missing_owned_row_in_frozen_table_under_churn() {
-        let peer1 = ip("198.51.100.1");
-        let peer2 = ip("198.51.100.2");
         let p1 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 0), 24));
         let p2 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24));
+        let p3 = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
         let nh1 = ip("192.0.2.1");
         let nh2 = ip("192.0.2.2");
 
         let mut capped = table("a", 1000, 200, &["ipv4_unicast"]);
         capped.max_routes = Some(1);
-        let mut peer_filtered = table("b", 1001, 200, &["ipv4_unicast"]);
-        peer_filtered.allowed_neighbors = vec![peer1.to_string()];
-        let cfg = config_with(vec![capped, peer_filtered]);
+        let cfg = config_with(vec![capped]);
 
-        // Both tables own P1 -> nh1, but table A's kernel row went missing.
+        // Table A owns P1 -> nh1, and its kernel row is missing.
         let frozen_owned = fib_route_in("a", 1000, 200, p1, nh1);
-        let filtered_owned = fib_route_in("b", 1001, 200, p1, nh1);
         let mut owned = FibOwnedState {
-            routes: BTreeMap::from([
-                (frozen_owned.key, frozen_owned.clone()),
-                (filtered_owned.key, filtered_owned.clone()),
-            ]),
+            routes: BTreeMap::from([(frozen_owned.key, frozen_owned.clone())]),
             ..Default::default()
         };
         let mut fib = FakeFib::default();
-        fib.kernel.routes.insert(
-            filtered_owned.key,
-            FibKernelRoute {
-                target: filtered_owned.target.clone(),
-                protocol: FibKernelProtocol::Bgp,
-            },
-        );
 
-        // Page walk sees P1 and P2 from peer2 via nh2 -> table A freezes at
-        // max_routes = 1 with P1 already in frozen_eligible_keys; table B
-        // rejects P1 and triggers exact lookup. An unrelated RIB update bumps
-        // the version so route_churn is true.
+        // Page walk misses P1 while seeing P2 and P3, freezing table A at
+        // max_routes = 1. Exact lookup restores P1 with a different next hop
+        // nh2 under version churn. On origin/main, exact inserts P1 into
+        // intent.routes, loop 1 skips removal, and loop 2 suppresses Add
+        // because the table is frozen, leaving the missing row unrepaired.
         let rib_tx = rib_with_page_and_exact_routes(
-            vec![
-                route_from_peer(p1, nh2, RouteOrigin::Ebgp, 0, peer2),
-                route_from_peer(p2, nh2, RouteOrigin::Ebgp, 0, peer2),
-            ],
-            vec![route_from_peer(p1, nh2, RouteOrigin::Ebgp, 0, peer2)],
+            vec![route(p2, nh2), route(p3, nh2)],
+            vec![route(p1, nh2)],
             rustbgpd_rib::RoutePageVersion {
                 epoch: 0,
                 generation: 1,
@@ -5515,22 +5499,13 @@ mod tests {
         reconcile_config_for_test(cfg, rib_tx, &mut fib, &mut owned).await;
 
         assert!(
-            fib.applied.iter().any(|op| {
-                matches!(
-                    op,
-                    FibOp::Add(route)
-                        if route.key == frozen_owned.key
-                            && route.target == FibRouteTarget::single(nh1)
-                )
-            }),
-            "exact-confirmed already-eligible key in frozen table must repair missing row with previously owned nh1: {:?}",
-            fib.applied
-        );
-        assert!(
-            !fib.applied
-                .iter()
-                .any(|op| matches!(op, FibOp::Replace { .. })),
-            "frozen table must not emit Replace: {:?}",
+            matches!(
+                fib.applied.as_slice(),
+                [FibOp::Add(route)]
+                    if route.key == frozen_owned.key
+                        && route.target == FibRouteTarget::single(nh1)
+            ),
+            "exact-restored missing row in frozen table must repair with previously owned nh1: {:?}",
             fib.applied
         );
         assert_eq!(
