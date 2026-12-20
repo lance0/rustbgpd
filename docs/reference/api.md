@@ -5363,8 +5363,10 @@ the Linux dataplane supervisor through ordered convergence commands with
 rollback on partial failure.
 
 Supported non-noop shapes converge live and commit the next generation:
-single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine, additive build-up,
-atomic tenant teardown, `ip_vrf` relink, and decomposable mixed edits. The
+single L2VNI/IP-VRF/Ethernet-Segment add/delete/redefine (except the
+[first IP-VRF on a daemon started without one](configuration.md#evpn_ip_vrfs)),
+additive build-up, atomic tenant teardown, `ip_vrf` relink, and decomposable
+mixed edits. The
 mixed-edit decomposer applies primitive commits in a fixed order — deletes,
 redefines, `ip_vrf` relinks, then adds — so operators may observe multiple
 runtime generations for one SIGHUP or `ApplyEvpnRuntime` request. ES

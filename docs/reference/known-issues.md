@@ -853,10 +853,11 @@ resolved.
 - **Some EVPN changes require a restart.** SIGHUP and the gRPC
   `EvpnService.ApplyEvpnRuntime` path
   both use the ADR-0063 coordinator for supported live shapes:
-  L2VNI / IP-VRF / Ethernet-Segment add/delete/redefine (including the
-  first segment on a daemon started without one), additive
-  build-up, additive ES `member_vnis` expansion (adding L2VNIs that join
-  an existing Ethernet Segment's member set in the same request, ADR-0063),
+  L2VNI / Ethernet-Segment add/delete/redefine (including the first segment
+  on a daemon started without one), IP-VRF add/delete/redefine (except the
+  [first IP-VRF on a daemon started without one](configuration.md#evpn_ip_vrfs)),
+  additive build-up, additive ES `member_vnis` expansion (adding L2VNIs that
+  join an existing Ethernet Segment's member set in the same request, ADR-0063),
   atomic tenant teardown, `ip_vrf` relink, standalone and
   IP-VRF-linked L2VNI swaps, and decomposable mixed edits ordered as
   deletes -> redefines -> `ip_vrf` relinks -> adds. Unsupported dependency
