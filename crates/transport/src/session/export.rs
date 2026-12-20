@@ -148,20 +148,61 @@ impl SessionExportProfile {
     /// Whether two profiles produce identical bytes for the same candidate.
     ///
     /// Snapshot identity, generation, and the negotiated message ceiling do
-    /// not affect the bytes. Cloning and normalizing those fields before using
-    /// the derived full-struct equality keeps newly-added wire inputs in this
-    /// proof by default instead of requiring a parallel allow-list. Remote ASN
-    /// identity is deliberately absent because current rules consume only the
-    /// stored eBGP/iBGP class; a value-dependent rule must restore it here.
+    /// not affect the bytes. Exhaustively destructuring `Self` without `..`
+    /// keeps newly-added wire inputs in this proof by default (adding a field
+    /// fails to compile until classified here) without cloning either profile.
+    /// Remote ASN identity is deliberately absent because current rules
+    /// consume only the stored eBGP/iBGP class; a value-dependent rule must
+    /// restore it here.
     pub(super) fn has_same_wire_encoding(&self, other: &Self) -> bool {
-        let mut this = self.clone();
-        let mut other = other.clone();
-        for profile in [&mut this, &mut other] {
-            profile.owner_id = 0;
-            profile.generation = 0;
-            profile.extended_messages = false;
-        }
-        this == other
+        let Self {
+            owner_id: _,
+            generation: _,
+            local_asn,
+            local_router_id,
+            local_role,
+            route_server_client,
+            send_non_transitive_extended_communities,
+            remove_private_as,
+            cluster_id,
+            configured_local_ipv6_nexthop,
+            is_ebgp,
+            four_octet_as,
+            extended_messages: _,
+            extended_nexthop_ipv4,
+            extended_nexthop_vpnv4,
+            extended_nexthop_labeled_ipv4,
+            add_path_send_families,
+            peer_llgr_families,
+            local_addr,
+            scoped_link_local_peer,
+            link_local_next_hop,
+            next_hop_scope,
+            advertise_graceful_shutdown,
+        } = self;
+        *local_addr == other.local_addr
+            && *remove_private_as == other.remove_private_as
+            && *four_octet_as == other.four_octet_as
+            && *advertise_graceful_shutdown == other.advertise_graceful_shutdown
+            && *send_non_transitive_extended_communities
+                == other.send_non_transitive_extended_communities
+            && *extended_nexthop_ipv4 == other.extended_nexthop_ipv4
+            && *extended_nexthop_vpnv4 == other.extended_nexthop_vpnv4
+            && *extended_nexthop_labeled_ipv4 == other.extended_nexthop_labeled_ipv4
+            && *link_local_next_hop == other.link_local_next_hop
+            && *scoped_link_local_peer == other.scoped_link_local_peer
+            && *is_ebgp == other.is_ebgp
+            && *route_server_client == other.route_server_client
+            && *local_asn == other.local_asn
+            && *local_router_id == other.local_router_id
+            && *local_role == other.local_role
+            && *cluster_id == other.cluster_id
+            && *configured_local_ipv6_nexthop == other.configured_local_ipv6_nexthop
+            && *next_hop_scope == other.next_hop_scope
+            && (Arc::ptr_eq(add_path_send_families, &other.add_path_send_families)
+                || add_path_send_families == &other.add_path_send_families)
+            && (Arc::ptr_eq(peer_llgr_families, &other.peer_llgr_families)
+                || peer_llgr_families == &other.peer_llgr_families)
     }
 
     pub(super) fn capture(session: &PeerSession) -> Self {
@@ -4629,5 +4670,122 @@ mod tests {
         encode_message(&super::super::Message::Update(message))
             .unwrap()
             .to_vec()
+    }
+
+    fn base_export_profile() -> SessionExportProfile {
+        SessionExportProfile {
+            owner_id: 1,
+            generation: 1,
+            local_asn: 65_001,
+            local_router_id: Ipv4Addr::new(192, 0, 2, 1),
+            local_role: Some(BgpRole::RouteServer),
+            route_server_client: true,
+            send_non_transitive_extended_communities: false,
+            remove_private_as: RemovePrivateAs::Disabled,
+            cluster_id: Some(Ipv4Addr::new(192, 0, 2, 10)),
+            configured_local_ipv6_nexthop: Some(Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1)),
+            is_ebgp: true,
+            four_octet_as: true,
+            extended_messages: false,
+            extended_nexthop_ipv4: false,
+            extended_nexthop_vpnv4: false,
+            extended_nexthop_labeled_ipv4: false,
+            add_path_send_families: Arc::from([(Afi::Ipv4, Safi::Unicast)]),
+            peer_llgr_families: Arc::from([(Afi::Ipv4, Safi::Unicast)]),
+            local_addr: Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2))),
+            scoped_link_local_peer: false,
+            link_local_next_hop: false,
+            next_hop_scope: Some(rustbgpd_rib::NextHopScope {
+                interface: Arc::from("eth0"),
+                ifindex: 2,
+            }),
+            advertise_graceful_shutdown: false,
+        }
+    }
+
+    #[test]
+    fn has_same_wire_encoding_checks_every_wire_field_and_ignores_metadata() {
+        type ProfileMutation = fn(&mut SessionExportProfile);
+
+        let base = base_export_profile();
+        assert!(base.has_same_wire_encoding(&base));
+
+        // Metadata fields that do not change encoded bytes must compare equal.
+        let metadata_mutations: [(&str, ProfileMutation); 4] = [
+            ("owner_id", |p| p.owner_id = 99),
+            ("generation", |p| p.generation = 42),
+            ("extended_messages", |p| p.extended_messages = true),
+            ("equal_arc_contents", |p| {
+                p.add_path_send_families = Arc::from([(Afi::Ipv4, Safi::Unicast)]);
+                p.peer_llgr_families = Arc::from([(Afi::Ipv4, Safi::Unicast)]);
+            }),
+        ];
+        for (name, mutate) in metadata_mutations {
+            let mut other = base.clone();
+            mutate(&mut other);
+            assert!(
+                base.has_same_wire_encoding(&other) && other.has_same_wire_encoding(&base),
+                "{name} must not affect wire equivalence"
+            );
+        }
+
+        // Every wire-affecting field must break equality when changed alone.
+        let wire_mutations: [(&str, ProfileMutation); 20] = [
+            ("local_asn", |p| p.local_asn = 65_002),
+            ("local_router_id", |p| {
+                p.local_router_id = Ipv4Addr::new(192, 0, 2, 9);
+            }),
+            ("local_role", |p| p.local_role = Some(BgpRole::Peer)),
+            ("route_server_client", |p| p.route_server_client = false),
+            ("send_non_transitive_extended_communities", |p| {
+                p.send_non_transitive_extended_communities = true;
+            }),
+            ("remove_private_as", |p| {
+                p.remove_private_as = RemovePrivateAs::Remove;
+            }),
+            ("cluster_id", |p| p.cluster_id = None),
+            ("configured_local_ipv6_nexthop", |p| {
+                p.configured_local_ipv6_nexthop = None;
+            }),
+            ("is_ebgp", |p| p.is_ebgp = false),
+            ("four_octet_as", |p| p.four_octet_as = false),
+            ("extended_nexthop_ipv4", |p| p.extended_nexthop_ipv4 = true),
+            ("extended_nexthop_vpnv4", |p| {
+                p.extended_nexthop_vpnv4 = true;
+            }),
+            ("extended_nexthop_labeled_ipv4", |p| {
+                p.extended_nexthop_labeled_ipv4 = true;
+            }),
+            ("add_path_send_families", |p| {
+                p.add_path_send_families = Arc::from([(Afi::Ipv6, Safi::Unicast)]);
+            }),
+            ("peer_llgr_families", |p| {
+                p.peer_llgr_families = Arc::from([(Afi::Ipv6, Safi::Unicast)]);
+            }),
+            ("local_addr", |p| {
+                p.local_addr = Some(IpAddr::V4(Ipv4Addr::new(192, 0, 2, 3)));
+            }),
+            ("scoped_link_local_peer", |p| {
+                p.scoped_link_local_peer = true;
+            }),
+            ("link_local_next_hop", |p| p.link_local_next_hop = true),
+            ("next_hop_scope", |p| {
+                p.next_hop_scope = Some(rustbgpd_rib::NextHopScope {
+                    interface: Arc::from("eth1"),
+                    ifindex: 3,
+                });
+            }),
+            ("advertise_graceful_shutdown", |p| {
+                p.advertise_graceful_shutdown = true;
+            }),
+        ];
+        for (name, mutate) in wire_mutations {
+            let mut other = base.clone();
+            mutate(&mut other);
+            assert!(
+                !base.has_same_wire_encoding(&other) && !other.has_same_wire_encoding(&base),
+                "{name} must break wire equivalence"
+            );
+        }
     }
 }

@@ -890,9 +890,8 @@ struct MultiProfileRsFixture {
     expected_prefixes: std::collections::BTreeSet<Prefix>,
 }
 
-fn setup_multi_profile_rs_fixture(
-    profiles: usize,
-    members: usize,
+fn setup_multi_profile_rs_fixture_with_profiles(
+    member_profiles: &[u64],
     raw_only_rows: usize,
     variant_rows: usize,
 ) -> MultiProfileRsFixture {
@@ -900,7 +899,7 @@ fn setup_multi_profile_rs_fixture(
     let from = Ipv4Addr::new(192, 0, 2, 42);
     let variant_lc = rustbgpd_wire::LargeCommunity::new(RS_ASN, 101, 0);
     let (mut manager, peers, mut receivers) =
-        direct_clean_transition_fixture(&old, members, 0, None, Some(RS_ASN));
+        direct_clean_transition_fixture(&old, member_profiles.len(), 0, None, Some(RS_ASN));
     let mut routes = Vec::with_capacity(raw_only_rows + variant_rows);
     let mut expected_prefixes = std::collections::BTreeSet::new();
     for idx in 0..raw_only_rows {
@@ -931,7 +930,7 @@ fn setup_multi_profile_rs_fixture(
                 &mut manager,
                 peer,
                 u64::try_from(i + 1).unwrap(),
-                u64::try_from(i % profiles).unwrap(),
+                member_profiles[i],
                 65_535,
                 LengthRule::PrependedIsLong,
             );
@@ -947,9 +946,20 @@ fn setup_multi_profile_rs_fixture(
     }
 }
 
-fn run_multi_profile_rs_transition(
+fn setup_multi_profile_rs_fixture(
     profiles: usize,
     members: usize,
+    raw_only_rows: usize,
+    variant_rows: usize,
+) -> MultiProfileRsFixture {
+    let member_profiles: Vec<u64> = (0..members)
+        .map(|i| u64::try_from(i % profiles).unwrap())
+        .collect();
+    setup_multi_profile_rs_fixture_with_profiles(&member_profiles, raw_only_rows, variant_rows)
+}
+
+fn run_multi_profile_rs_transition_with_profiles(
+    member_profiles: &[u64],
     raw_only_rows: usize,
     variant_rows: usize,
 ) -> (Vec<usize>, f64) {
@@ -960,7 +970,7 @@ fn run_multi_profile_rs_transition(
         mut receivers,
         probe_counters,
         expected_prefixes,
-    } = setup_multi_profile_rs_fixture(profiles, members, raw_only_rows, variant_rows);
+    } = setup_multi_profile_rs_fixture_with_profiles(member_profiles, raw_only_rows, variant_rows);
     let cap_before = counter_metric_value(
         &manager.metrics,
         "bgp_rib_paced_fallback_total",
@@ -972,7 +982,7 @@ fn run_multi_profile_rs_transition(
         match outcome {
             "continue" => {}
             "committed" => break,
-            other => panic!("profiles={profiles} members={members}: {phase} reached {other}"),
+            other => panic!("members={}: {phase} reached {other}", member_profiles.len()),
         }
     }
     assert_eq!(
@@ -990,6 +1000,18 @@ fn run_multi_profile_rs_transition(
         .map(|counter| counter.load(Ordering::Relaxed))
         .collect();
     (per_member, cap_after - cap_before)
+}
+
+fn run_multi_profile_rs_transition(
+    profiles: usize,
+    members: usize,
+    raw_only_rows: usize,
+    variant_rows: usize,
+) -> (Vec<usize>, f64) {
+    let member_profiles: Vec<u64> = (0..members)
+        .map(|i| u64::try_from(i % profiles).unwrap())
+        .collect();
+    run_multi_profile_rs_transition_with_profiles(&member_profiles, raw_only_rows, variant_rows)
 }
 
 #[test]
@@ -1024,41 +1046,41 @@ fn shared_probe_cache_keeps_up_to_eight_profiles_per_variant_flat_across_members
 }
 
 #[test]
-fn ninth_export_profile_paces_and_counts_probe_cache_cap_fallback() {
+fn clean_transition_keeps_ninth_profile_and_caps_at_129th() {
     let raw_only = 4;
     let variant = 4;
     let full_probe_per_profile = (raw_only + variant) + variant;
-    // 9 distinct wire profiles with 1 RS ASN across 18 members (2 per profile):
-    // profiles 0..7 fit in the 8-profile per-variant cache and reuse on their
-    // second member; profile 8 overflows both Raw and Variant caches on both of
-    // its members (2 * 2 = 4 ProbeCacheCap fallback counts) while staying paced.
+    // 9 distinct wire profiles across 18 members (2 per profile) all fit in
+    // the clean-transition maximum-only cache (128 per variant / 256 per group)
+    // and reuse on every second member with zero probe_cache_cap fallbacks.
     let (counts, cap_fallbacks) = run_multi_profile_rs_transition(9, 18, raw_only, variant);
+    let mut expected_nine = vec![full_probe_per_profile; 9];
+    expected_nine.extend(std::iter::repeat_n(0, 9));
+    assert_eq!(counts, expected_nine);
     assert_eq!(
-        counts,
-        vec![
-            full_probe_per_profile,
-            full_probe_per_profile,
-            full_probe_per_profile,
-            full_probe_per_profile,
-            full_probe_per_profile,
-            full_probe_per_profile,
-            full_probe_per_profile,
-            full_probe_per_profile,
-            full_probe_per_profile,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            0,
-            full_probe_per_profile,
-        ]
+        cap_fallbacks, 0.0,
+        "9 clean-transition profiles must fit without probe_cache_cap overflow"
     );
+
+    // 129 distinct wire profiles across 131 members: profiles 0..128 fill both
+    // Raw and Variant caches (256 total maximum-only entries), profile 0 reuses
+    // on member 129, and profile 128 overflows both Raw and Variant on both of
+    // its members (2 * 2 = 4 ProbeCacheCap counts) while still delivering routes.
+    let small_raw = 1;
+    let small_variant = 1;
+    let small_full = (small_raw + small_variant) + small_variant;
+    let mut member_profiles: Vec<u64> = (0..129).collect();
+    member_profiles.push(0);
+    member_profiles.push(128);
+    let (counts, cap_fallbacks) =
+        run_multi_profile_rs_transition_with_profiles(&member_profiles, small_raw, small_variant);
+    let mut expected = vec![small_full; 129];
+    expected.push(0);
+    expected.push(small_full);
+    assert_eq!(counts, expected);
     assert_eq!(
         cap_fallbacks, 4.0,
-        "each of the 2 members in the 9th profile overflows Raw and Variant once"
+        "each of the 2 members in the 129th profile overflows Raw and Variant once"
     );
 }
 
