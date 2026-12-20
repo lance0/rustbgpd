@@ -484,10 +484,13 @@ async fn run_loop<F>(
             .await;
             fib.worker_progress().complete_pass();
             if owned.routes.is_empty() && owned.in_flight.is_empty() {
-                owned.transition_tables.clear();
-                owned.transition_empty = false;
-                let _ = persist_owned_state(&config, &owned, &metrics);
-                return;
+                let saved_tables = std::mem::take(&mut owned.transition_tables);
+                let saved_empty = std::mem::replace(&mut owned.transition_empty, false);
+                if persist_owned_state(&config, &owned, &metrics).is_ok() {
+                    return;
+                }
+                owned.transition_tables = saved_tables;
+                owned.transition_empty = saved_empty;
             }
             tokio::select! {
                 biased;
@@ -2761,7 +2764,7 @@ fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
             owned.routes.insert(route.key, route);
         }
     }
-    owned.transition_tables = withdraw_tables
+    let pending_withdraw_tables: Vec<FibTableConfig> = withdraw_tables
         .into_iter()
         .filter(|(table_key, _)| {
             owned
@@ -2772,6 +2775,31 @@ fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
         })
         .map(|(_, signature)| FibTableConfig::from(signature.clone()))
         .collect();
+    if !pending_withdraw_tables.is_empty() {
+        let mut kept_keys: BTreeSet<FibTableKey> = pending_withdraw_tables
+            .iter()
+            .map(|table| FibTableKey {
+                table_id: table.table_id,
+                metric: table.metric,
+            })
+            .collect();
+        owned.transition_tables = pending_withdraw_tables;
+        // Keep shared valid signatures alongside any retained withdraw table so
+        // a subsequent persist never reduces a shared table to one generation
+        // only and causes a later offline removal to actively withdraw it.
+        for signature in generations() {
+            let key = signature.key();
+            if valid_tables.contains(&key)
+                && persisted_keys.contains(&key)
+                && transition_keys.contains(&key)
+                && kept_keys.insert(key)
+            {
+                owned
+                    .transition_tables
+                    .push(FibTableConfig::from(signature.clone()));
+            }
+        }
+    }
     if !owned.routes.is_empty() {
         info!(
             path = %path.display(),
@@ -8353,6 +8381,16 @@ metric = 200
             .expect("recovery worker should exit after draining")
             .unwrap();
         assert_eq!(removed.lock().unwrap().as_slice(), &[removed_route.key]);
+        let raw_after = std::fs::read_to_string(&path).unwrap();
+        let persisted_after: PersistedFibOwnedState = serde_json::from_str(&raw_after).unwrap();
+        assert_eq!(persisted_after.routes.len(), 0);
+        assert_eq!(persisted_after.in_flight.len(), 0);
+        assert_eq!(persisted_after.transition_tables.len(), 0);
+        assert!(!persisted_after.transition_empty);
+        assert!(
+            !raw_after.contains("\"transition_empty\""),
+            "cleaned receipt must omit transition_empty when false: {raw_after}"
+        );
         let after = load_owned_state(&empty_cfg);
         assert_eq!(after.routes.len(), 0);
         assert_eq!(after.transition_tables.len(), 0);
@@ -8384,6 +8422,303 @@ metric = 200
             "offline removal of last table must drop ownership without spawning recovery"
         );
         assert!(stale_owned_state_path(&offline_path).exists());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn empty_startup_recovery_retries_failed_cleanup_write_until_persisted() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let removed_table = table("a", 1000, 200, &["ipv4_unicast"]);
+        let removed_route = fib_route_in("a", 1000, 200, v4(24), ip("198.51.100.1"));
+        let persisted_owned = FibOwnedState {
+            routes: BTreeMap::from([(removed_route.key, removed_route.clone())]),
+            transition_tables: vec![removed_table],
+            ..Default::default()
+        };
+        write_owned_state(&path, &[], &persisted_owned).unwrap();
+
+        let applied = Arc::new(tokio::sync::Notify::new());
+        let applied_tx = applied.clone();
+        let block_path = path.clone();
+        let mut fib = FakeFib {
+            on_apply: Some(Box::new(move |op: &FibOp| {
+                if matches!(op, FibOp::Remove(_)) {
+                    // Replace the target path with a directory after load so
+                    // both post-apply and cleanup writes fail until restored.
+                    let _ = std::fs::remove_file(&block_path);
+                    let _ = std::fs::create_dir(&block_path);
+                    applied_tx.notify_one();
+                }
+            })),
+            ..FakeFib::default()
+        };
+        fib.kernel.routes.insert(
+            removed_route.key,
+            FibKernelRoute {
+                target: removed_route.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        let mut empty_cfg = config_with(vec![]);
+        empty_cfg.owned_state_path = Some(path.clone());
+        let (rib_tx, _rib_rx) = mpsc::channel(4);
+        let (status_tx, _) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let metrics = metrics();
+        let handle = spawn_with_connector(
+            empty_cfg,
+            rib_tx.clone(),
+            rib_tx,
+            metrics,
+            status_tx,
+            event_tx,
+            CancellationToken::new(),
+            None,
+            |_| Ok::<_, std::io::Error>(fib),
+        )
+        .expect("pending N->0 transition must spawn recovery worker");
+
+        tokio::time::timeout(Duration::from_secs(1), applied.notified())
+            .await
+            .expect("recovery pass should withdraw the route");
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !handle.task.is_finished(),
+            "recovery worker must stay running when the cleanup persist fails"
+        );
+
+        // Restore writability and advance to the next interval tick.
+        std::fs::remove_dir(&path).unwrap();
+        tokio::time::advance(RECONCILE_INTERVAL).await;
+        tokio::time::timeout(Duration::from_secs(1), handle.task)
+            .await
+            .expect("recovery worker must exit once cleanup write succeeds")
+            .unwrap();
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let persisted: PersistedFibOwnedState = serde_json::from_str(&raw).unwrap();
+        assert_eq!(persisted.routes.len(), 0);
+        assert_eq!(persisted.in_flight.len(), 0);
+        assert_eq!(persisted.transition_tables.len(), 0);
+        assert!(!persisted.transition_empty);
+        assert!(!raw.contains("\"transition_empty\""));
+    }
+
+    fn seed_pending_a_active_b_state(
+        path: &Path,
+        pending: FibTableConfig,
+        active: &FibTableConfig,
+        pending_route: &FibRoute,
+        active_route: &FibRoute,
+        fib: &mut FakeFib,
+    ) {
+        let initial_owned = FibOwnedState {
+            routes: BTreeMap::from([
+                (pending_route.key, pending_route.clone()),
+                (active_route.key, active_route.clone()),
+            ]),
+            transition_tables: vec![pending],
+            ..Default::default()
+        };
+        write_owned_state(path, std::slice::from_ref(active), &initial_owned).unwrap();
+        for existing in [pending_route, active_route] {
+            fib.kernel.routes.insert(
+                existing.key,
+                FibKernelRoute {
+                    target: existing.target.clone(),
+                    protocol: FibKernelProtocol::Bgp,
+                },
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn accepted_second_table_edit_preserves_unfinished_withdrawal_before_apply() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let pending = table("a", 1000, 200, &["ipv4_unicast"]);
+        let active = table("b", 1001, 200, &["ipv4_unicast"]);
+        let mut edited = active.clone();
+        edited.max_routes = Some(50);
+
+        let pending_route = fib_route_in("a", 1000, 200, v4(24), ip("198.51.100.1"));
+        let active_route = fib_route_in("b", 1001, 200, v4(24), ip("198.51.100.1"));
+        let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let (step_tx, mut step_rx) = mpsc::unbounded_channel::<oneshot::Sender<()>>();
+        let mut fib = FakeFib {
+            fail_apply_signal: Some(fail_flag.clone()),
+            apply_step: Some(step_tx),
+            ..FakeFib::default()
+        };
+        seed_pending_a_active_b_state(
+            &path,
+            pending,
+            &active,
+            &pending_route,
+            &active_route,
+            &mut fib,
+        );
+
+        let mut cfg = config_with(vec![active.clone()]);
+        cfg.owned_state_path = Some(path.clone());
+        let (rib_tx, _count, _events, _candidates) =
+            rib_with_events(vec![route(v4(24), ip("198.51.100.1"))]);
+        let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let handle = spawn_with_fib(
+            cfg,
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            metrics(),
+            status_tx,
+            event_tx,
+            CancellationToken::new(),
+            None,
+        );
+
+        // Let the initial startup pass attempt and fail A's withdrawal.
+        let initial_ack = tokio::time::timeout(Duration::from_secs(1), step_rx.recv())
+            .await
+            .expect("initial startup pass should reach Remove(A)")
+            .unwrap();
+        let _ = initial_ack.send(());
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while status_rx.borrow().is_empty() {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        // Allow A's withdrawal to succeed during an accepted second edit to B'.
+        fail_flag.store(false, std::sync::atomic::Ordering::SeqCst);
+        let (reply, outcome) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables {
+                tables: vec![edited.clone()],
+                reply,
+            })
+            .await
+            .unwrap();
+
+        // Pause right before Remove(A): candidate receipt is already durable on disk.
+        let edit_ack = tokio::time::timeout(Duration::from_secs(1), step_rx.recv())
+            .await
+            .expect("second edit should reach Remove(A) after writing candidate receipt")
+            .unwrap();
+        let pre_apply_bytes = std::fs::read(&path).unwrap();
+        let pre_apply: PersistedFibOwnedState = serde_json::from_slice(&pre_apply_bytes).unwrap();
+        assert!(
+            pre_apply
+                .transition_tables
+                .iter()
+                .any(|t| t.table_id == 1000 && t.metric == 200),
+            "pre-apply receipt for accepted second edit must carry forward table A: {:?}",
+            pre_apply.transition_tables
+        );
+        let crash_path = dir.path().join("pre-apply-crash.json");
+        write_private_fixture(&crash_path, &pre_apply_bytes).unwrap();
+        for booted in [active, edited] {
+            let mut restart_cfg = config_with(vec![booted]);
+            restart_cfg.owned_state_path = Some(crash_path.clone());
+            let recovered = load_owned_state(&restart_cfg);
+            assert!(
+                recovered.routes.contains_key(&pending_route.key),
+                "crash before second edit apply must still recover table A: {recovered:?}"
+            );
+        }
+
+        let _ = edit_ack.send(());
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(1), outcome)
+                .await
+                .unwrap()
+                .unwrap(),
+            OwnedFibReplaceOutcome::Applied
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn recovery_retains_shared_signatures_so_later_offline_removal_drops_ownership() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let shared_a = table("a", 1000, 200, &["ipv4_unicast"]);
+        let retired_b = table("b", 1001, 200, &["ipv4_unicast"]);
+        let kept_c = table("c", 1002, 200, &["ipv4_unicast"]);
+
+        let route_a = fib_route_in("a", 1000, 200, v4(24), ip("198.51.100.1"));
+        let route_b = fib_route_in("b", 1001, 200, v4(24), ip("198.51.100.2"));
+        let route_c = fib_route_in("c", 1002, 200, v4(24), ip("198.51.100.3"));
+        let initial = FibOwnedState {
+            routes: BTreeMap::from([
+                (route_a.key, route_a.clone()),
+                (route_b.key, route_b.clone()),
+                (route_c.key, route_c.clone()),
+            ]),
+            transition_tables: vec![shared_a.clone(), retired_b],
+            ..Default::default()
+        };
+        write_owned_state(&path, &[shared_a.clone(), kept_c.clone()], &initial).unwrap();
+
+        // 1. Restart with [A, C]: B is still pending withdrawal, so shared A
+        //    must stay in transition_tables alongside B.
+        let mut restart_ac = config_with(vec![shared_a.clone(), kept_c.clone()]);
+        restart_ac.owned_state_path = Some(path.clone());
+        let recovered = load_owned_state(&restart_ac);
+        assert!(recovered.routes.contains_key(&route_a.key));
+        assert!(recovered.routes.contains_key(&route_b.key));
+        assert!(recovered.routes.contains_key(&route_c.key));
+        assert!(
+            recovered
+                .transition_tables
+                .iter()
+                .any(|t| t.table_id == 1000 && t.metric == 200),
+            "shared table A must stay in transition_tables while B is kept: {:?}",
+            recovered.transition_tables
+        );
+
+        // 2. Persist the recovered state under [A, C].
+        write_owned_state(&path, &[shared_a, kept_c.clone()], &recovered).unwrap();
+
+        // 3. Offline removal of A (restart with [C] only) must drop ownership
+        //    of A and leave A's kernel route untouched.
+        let mut offline_c = config_with(vec![kept_c]);
+        offline_c.owned_state_path = Some(path.clone());
+        let mut after_offline = load_owned_state(&offline_c);
+        assert!(
+            !after_offline.routes.contains_key(&route_a.key),
+            "offline removal of shared table A after recovery persist must drop A: {:?}",
+            after_offline.routes
+        );
+        assert!(stale_owned_state_path(&path).exists());
+
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            route_a.key,
+            FibKernelRoute {
+                target: route_a.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        reconcile_config_for_test(
+            offline_c,
+            rib_with_routes(vec![]),
+            &mut fib,
+            &mut after_offline,
+        )
+        .await;
+        assert!(
+            !fib.applied
+                .iter()
+                .any(|op| matches!(op, FibOp::Remove(route) if route.key == route_a.key)),
+            "offline-removed table A must not be withdrawn: {:?}",
+            fib.applied
+        );
+        assert!(fib.kernel.routes.contains_key(&route_a.key));
     }
 
     #[tokio::test]

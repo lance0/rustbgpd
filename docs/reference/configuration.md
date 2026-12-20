@@ -5683,7 +5683,11 @@ the config file is saved only after the change is applied: a restart under
 either set keeps that set's rows, and rows in a table unique to one recorded
 generation that the restarted config no longer declares are withdrawn when
 their recorded value still matches the kernel (whereas an offline edit without
-a runtime transition receipt drops ownership). This conservative rule avoids
+a runtime transition receipt drops ownership). That guarantee starts once the
+daemon has written the transition receipt: if the daemon stops after the
+configuration file was edited but before the reload reached that write, the
+next start treats the edit as an offline change and leaves the removed table's
+routes in the kernel. This conservative rule avoids
 replacing or deleting FRR/BIRD routes in the same table and metric.
 If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
