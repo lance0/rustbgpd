@@ -7391,6 +7391,112 @@ async fn deleting_a_neighbor_removes_the_registration_of_a_timed_out_bind() {
     );
 }
 
+/// A BFD registration whose actor acknowledgement times out after it was
+/// committed is removed on the unnumbered retry once its endpoint is gone.
+/// While the orphan is still live, the original registration's Down event
+/// carries its current revision; it belongs to `swp1`, so a later `swp2`
+/// (without BFD) that binds the same link-local address must be neither held
+/// nor stopped. Load-bearing proof: resolving the event by address alone,
+/// or leaving the timed-out registration unowned, stops `swp2`'s session and
+/// leaves the orphan installed.
+#[tokio::test(start_paused = true)]
+async fn a_timed_out_bfd_registration_is_removed_by_retry_and_its_event_cannot_hold_another_interface()
+ {
+    let extra = "[[bfd_profiles]]\nname = \"fast\"\n\
+        [[neighbors]]\ninterface = \"swp1\"\nremote_asn = \"external\"\n\
+        families = [\"ipv6_unicast\"]\nbfd = { profile = \"fast\" }\n\
+        [[neighbors]]\ninterface = \"swp2\"\nremote_asn = \"external\"\n\
+        families = [\"ipv6_unicast\"]\n";
+    let links = &[("swp1", 7, true), ("swp2", 8, true)];
+    let (mut h, mut bfd) = attach_bfd(harness_with(&[], links, "", extra, None), &[]);
+    let peer = IpAddr::V6(ll(2));
+
+    // The actor commits the registration but never acknowledges it.
+    bfd.unanswered.store(true, Ordering::SeqCst);
+    h.bind("swp1", Some(endpoint(2, 7))).await;
+    assert!(
+        !h.mgr.peers.contains_key(&swp1_key(2)),
+        "the bind failed on the timeout"
+    );
+    let coupling = h.mgr.bfd_coupling.as_ref().unwrap();
+    assert!(
+        coupling.configured.contains_key(&peer),
+        "orphan registration left"
+    );
+    assert!(coupling.bound.contains(&peer));
+    assert_eq!(
+        coupling.configured[&peer].peer_interface, "swp1",
+        "the registration names its interface"
+    );
+    assert!(bfd.applied.try_recv().is_err(), "never acknowledged");
+
+    // The endpoint goes away before any cleanup, and the orphan stays live
+    // until the retry reconciles the port.
+    h.bind("swp1", None).await;
+    assert!(
+        h.mgr
+            .bfd_coupling
+            .as_ref()
+            .unwrap()
+            .configured
+            .contains_key(&peer),
+        "orphan still registered while the retry is pending"
+    );
+
+    // Another interface binds the same link-local address without BFD.
+    h.bind("swp2", Some(endpoint(2, 8))).await;
+    let swp2 = PeerKey::new(peer, Some("swp2".into()));
+    assert!(h.mgr.peers.contains_key(&swp2), "swp2 bound the address");
+    let (tx, mut rx) = mpsc::channel::<PeerCommand>(8);
+    h.replace_session(
+        &swp2,
+        PeerHandle::from_parts(tx, tokio::spawn(std::future::pending())),
+    );
+    let swp2_session = h.session(&swp2);
+
+    // The original registration's genuine Down carries its own current
+    // revision while the orphan is still configured. It names swp1, so it
+    // must not resolve to swp2's peer at the same link-local address.
+    let orphan_revision = bfd_revision(&h, ll(2));
+    assert_eq!(
+        h.mgr.bfd_coupling.as_ref().unwrap().configured[&peer].revision,
+        orphan_revision
+    );
+    h.mgr
+        .handle_bfd_state_change(crate::bfd_runtime::BfdStateChange {
+            revision: orphan_revision,
+            peer,
+            state: rustbgpd_bfd::SessionState::Down,
+            diagnostic: rustbgpd_bfd::Diagnostic::ControlDetectionTimeExpired,
+            remote_admin_down: false,
+            previous: Some(rustbgpd_bfd::SessionState::Up),
+        })
+        .await;
+    assert!(rx.try_recv().is_err(), "swp2's session is not stopped");
+    assert!(!h.mgr.bfd_withholding(&peer), "swp2 is not held");
+    assert!(h.mgr.peers[&swp2].enabled, "swp2 remains enabled");
+    assert_eq!(h.session(&swp2), swp2_session);
+
+    // The retry removes the orphan through an acknowledged change.
+    let retry = h.mgr.unnumbered_retry_at().expect("cleanup retry armed");
+    tokio::time::sleep_until(retry).await;
+    h.mgr.unnumbered_retry_due();
+    h.reconcile().await;
+    let coupling = h.mgr.bfd_coupling.as_ref().unwrap();
+    assert!(
+        !coupling.configured.contains_key(&peer),
+        "orphan registration removed"
+    );
+    assert!(!coupling.bound.contains(&peer));
+    assert!(
+        h.mgr.bound_bfd_registration_on("swp1").is_none(),
+        "no cleanup ownership left"
+    );
+    let acknowledged = bfd.applied.try_recv().expect("removal acknowledged");
+    assert_eq!(BfdSide::sessions(&acknowledged), []);
+    assert!(h.mgr.peers.contains_key(&swp2), "swp2 survives the retry");
+}
+
 /// A binding lost before the delete left a `PeerDeleted { keep_series }`
 /// queued for the RIB. The removal queues a final deletion behind it under
 /// the interface label, so nothing that one emits outlives the neighbor.

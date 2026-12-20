@@ -31,7 +31,7 @@ use crate::bfd_runtime::{
     PreparedRuntime, prepare_reload,
 };
 
-use super::{OperatorReadAdmission, PeerManager};
+use super::{OperatorReadAdmission, PeerKey, PeerManager};
 
 #[derive(Clone, Copy)]
 struct BfdCommandRetry {
@@ -987,6 +987,7 @@ impl PeerManager {
             coupling.bound = bound;
         }
         coupling.disabled = disabled;
+        coupling.clear_disabled_holds();
         coupling.reloading = false;
         coupling.rollback_lookup = false;
         let desired = BfdRuntimeConfig {
@@ -1194,22 +1195,6 @@ impl PeerManager {
         }
     }
 
-    /// Whether `peer` is a configured **strict**-mode BFD peer (RFC 5882): its
-    /// BGP session must be withheld from establishment until BFD reaches Up.
-    pub(super) fn is_strict_bfd_peer(&self, peer: &IpAddr) -> bool {
-        self.bfd_coupling
-            .as_ref()
-            .and_then(|c| {
-                if c.rollback_lookup {
-                    &c.configured
-                } else {
-                    c.pending.as_ref().unwrap_or(&c.configured)
-                }
-                .get(peer)
-            })
-            .is_some_and(|params| params.strict)
-    }
-
     /// Whether starting BGP should be **withheld** when this peer is added or
     /// enabled: true for any strict BFD peer. A strict peer is always added
     /// pre-held; the actor's reconcile **ack** (or a fresh transition) releases
@@ -1219,8 +1204,18 @@ impl PeerManager {
     /// while an unchanged enable, startup registration, or crash replacement
     /// never deadlocks because the reconcile ack re-confirms an already-Up
     /// session.
-    pub(super) fn bfd_should_withhold(&self, peer: &IpAddr) -> bool {
-        self.is_strict_bfd_peer(peer)
+    pub(super) fn bfd_should_withhold(&self, peer: &PeerKey) -> bool {
+        self.bfd_coupling
+            .as_ref()
+            .and_then(|c| {
+                if c.rollback_lookup {
+                    &c.configured
+                } else {
+                    c.pending.as_ref().unwrap_or(&c.configured)
+                }
+                .get(&peer.address)
+            })
+            .is_some_and(|params| params.strict && params.matches_interface(peer))
     }
 
     /// Whether this peer's BGP is **currently** withheld/held by BFD (so an
@@ -1502,7 +1497,7 @@ impl PeerManager {
                         .get(&change.peer)
                         .is_some_and(|retry| retry.start))
         }) && self
-            .unique_peer_key_for_address(change.peer)
+            .bfd_event_peer(change.peer)
             .and_then(|key| self.peers.get(&key))
             .is_some_and(|managed| managed.enabled)
     }
@@ -1584,22 +1579,25 @@ impl PeerManager {
         {
             coupling.desired_publications += 1;
         }
-        let disabled = coupling.disabled.clone();
-        // A disabled peer's session is drained, so it can't be "held down".
-        coupling.held_down.retain(|peer| !disabled.contains(peer));
-        coupling
-            .initially_withheld
-            .retain(|peer| !disabled.contains(peer));
+        coupling.clear_disabled_holds();
         let sessions: Vec<BfdSessionParams> = coupling
             .configured
             .values()
             .map(|params| BfdSessionParams {
-                enabled: !disabled.contains(&params.peer) && !params.waits_for_interface(),
+                enabled: !coupling.disabled.contains(&params.peer) && !params.waits_for_interface(),
                 ..params.clone()
             })
             .collect();
         // `send` only errors if the actor is gone (daemon shutting down).
         let _ = coupling.desired_tx.send(BfdRuntimeConfig { sessions });
+    }
+
+    // A timed-out bind can still own the BFD revision while a different
+    // interface has the only live BGP session at this link-local address.
+    fn bfd_event_peer(&self, peer: IpAddr) -> Option<PeerKey> {
+        let params = self.bfd_coupling.as_ref()?.configured.get(&peer)?;
+        self.unique_peer_key_for_address(peer)
+            .filter(|key| params.matches_interface(key))
     }
 
     /// Handle one BFD session state change (ADR-0067 step 4). BFD **permits
@@ -1634,7 +1632,7 @@ impl PeerManager {
         // disabled/deleted peer's session is being drained on purpose (a local
         // operator action; the disable/delete lifecycle path stops BGP), so
         // ignore its changes and clear any stale hold.
-        let peer_key = self.unique_peer_key_for_address(peer);
+        let peer_key = self.bfd_event_peer(peer);
         let active = peer_key
             .as_ref()
             .and_then(|key| self.peers.get(key))
@@ -1773,7 +1771,20 @@ fn accepted_range<'a>(
     })
 }
 
+impl BfdSessionParams {
+    fn matches_interface(&self, key: &PeerKey) -> bool {
+        self.peer_interface == key.interface.as_deref().unwrap_or_default()
+    }
+}
+
 impl BfdCoupling {
+    // Disabled sessions are drained and never report a level to release a hold.
+    fn clear_disabled_holds(&mut self) {
+        self.held_down.retain(|peer| !self.disabled.contains(peer));
+        self.initially_withheld
+            .retain(|peer| !self.disabled.contains(peer));
+    }
+
     /// Reserve the socket families `sockets` needs that the actor does not
     /// own yet; a family that cannot open is an error naming the preflight.
     fn preflight_sockets(

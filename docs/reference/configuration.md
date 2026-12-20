@@ -2033,7 +2033,10 @@ BGP.) In non-strict mode, a detection timeout or remote-signaled `Down` tears
 BGP down only after BFD reached `Up`; a handshake timeout does not. Strict
 mode keeps BGP withheld. If the remote clears `AdminDown` while BFD remains
 `Down`, its administrative permit ends in both modes. A local operator disable
-or delete stops BGP through the normal neighbor lifecycle.
+or delete stops BGP through the normal neighbor lifecycle. Disabling a
+neighbor also drains BFD, even if the BGP stop command fails. The command
+still reports the failure. A disabled neighbor retains no BFD hold across
+reload. On re-enable, strict mode waits for a fresh BFD handshake.
 
 A control packet selects its session by Your Discriminator (RFC 5880 §6.8.6),
 whatever its source address. Local discriminators are random, unique and
@@ -2070,7 +2073,10 @@ unique bare address plus `interface`; startup resolves that interface to the
 BFD transmit scope, or waits for it when it does not exist yet (see
 [scoped neighbor identity](#scoped-neighbor-identity)).
 Receive-side `IPV6_PKTINFO` must report the same interface for every link-local
-control packet, including zero-discriminator bootstrap packets. The public BFD
+control packet, including zero-discriminator bootstrap packets. If an
+interface-only binding times out while registering BFD, the daemon retries
+cleanup even if the endpoint disappears. Its BFD events cannot stop a BGP
+session on another interface that uses the same address. The public BFD
 status reports the bare peer address beside its `peer_interface`;
 `GetBfdSessions` selects a link-local session by its scoped address (see
 [scoped neighbor identity](#scoped-neighbor-identity)). The BFD metrics' `peer` label is the scoped value
