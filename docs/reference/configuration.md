@@ -4618,7 +4618,11 @@ path = "/var/lib/rustbgpd/datasets/customers.list"
   reload rejected without runtime effect` naming the dataset, and
   increments `bgp_policy_dataset_refresh_errors_total{dataset}`; the
   prior snapshot keeps serving and the candidate stays on disk for
-  correction. At startup every file must load cleanly.
+  correction. When the broken dataset is why the reload was refused,
+  `rbgp policy stats` shows the reason as that dataset's last refresh
+  error, truncated to 512 bytes. A later accepted reload clears that
+  error, even with unchanged content; a reload refused for another reason
+  keeps it. At startup every file must load cleanly.
 - Adding, removing, or re-mapping a `[policy.datasets]` entry is
   reloadable: together with the matching `.rpol` and `[[neighbors]]`
   changes (a route-server member joining or leaving with its own
