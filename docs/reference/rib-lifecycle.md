@@ -378,14 +378,16 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     withdraws, or flaps existing prefixes slows the walk without filling the
     log or stopping the build. A paged source departure or graceful-restart
     expiry gives the active build one private discovery or repair page after
-    each retirement page, and after each admitted multi-chunk UPDATE during
-    the departure. The build never registers a client, joins a group,
+    each retirement page, and after each route chunk of an UPDATE admitted
+    during the departure. The build never registers a client, joins a group,
     publishes its table, or starts a replay while the departure runs. A
     completed scan stays unpublished with its repair scan active until the
     departure ends, including when two graceful-restart or LLGR peers share
     one expiry cutoff. A ready member replay does not consume the build's
     page, and private departure pages do not spend the ordinary lag budget
     that hands the slot to a waiting command or seals its commit frontier.
+    The first ordinary page after the departure checks that budget and any
+    scan rewinds that added up in the meantime.
     Per-client-best builds do not take these private departure pages:
     their candidate ranks wait for the departure, and a large departure can
     overflow their repair log and restart the build. A single unpaced unit
