@@ -2066,6 +2066,16 @@ modes transmit with TTL/Hop-Limit 255; there is no BFD receive minimum-TTL
 knob. Set `[global].listen_addresses` when a multihop session must originate
 from a routed loopback. BFD authentication is not supported.
 
+Peers must send from UDP source ports **49152–65535** in both modes.
+BIRD can use the system's ephemeral port range, which may start below
+49152. If BIRD stays in `Init` while rustbgpd stays `Down`, check the
+source port: rustbgpd discards packets from lower ports.
+
+A peer can request no periodic packets by advertising Required Min RX
+of zero. After a full detection time without a control packet, rustbgpd
+discards the old receive interval and resumes sending at the slow rate,
+even if the session was already `Down`.
+
 If a UDP socket cannot send immediately, BFD drops that control packet and
 continues processing timers and reloads. The next scheduled transmission
 still runs. Repeated drops can cause the remote peer to time out. If you

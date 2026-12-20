@@ -138,8 +138,8 @@ impl Session {
     /// RFC 5880 §6.8.6 leaves the selection of a zero-Your-Discriminator
     /// packet to the receiver, and a packet that selects no session is
     /// discarded. A Down session accepts it: that is the bootstrap, and a
-    /// Down session runs no detection timer, so a discriminator learned
-    /// before it went Down may be stale (the peer restarted with a new one).
+    /// discriminator learned before it went Down may be stale (the peer
+    /// restarted with a new one).
     /// An Init or Up session has learned the peer's discriminator and accepts
     /// a zero Your Discriminator only from that discriminator, which is how
     /// the real peer signals Down after its own detection timeout zeroed
@@ -307,9 +307,16 @@ impl Session {
     }
 
     fn on_detect_timer(&mut self) -> Vec<Action> {
-        // Only an established-ish session can time out; Down/AdminDown ignore it.
-        if matches!(self.state, SessionState::Down | SessionState::AdminDown) {
+        if self.state == SessionState::AdminDown {
             return Vec::new();
+        }
+        // RFC 5880 §6.8.18: even a peer that requested silence may now
+        // be waiting for us to initiate a new session.
+        self.remote_min_rx_us = 1;
+        if self.state == SessionState::Down {
+            let mut actions = Vec::new();
+            self.sync_tx_timer(&mut actions);
+            return actions;
         }
         let old = self.state;
         self.state = SessionState::Down;
@@ -694,6 +701,41 @@ mod tests {
                 .len(),
             0
         );
+    }
+
+    #[test]
+    fn silence_restores_slow_tx_from_up_init_and_down() {
+        use SessionState::{AdminDown, Down, Init, Up};
+        for (remote, local) in [(Init, Up), (Down, Init), (Up, Down), (AdminDown, Down)] {
+            for required in [0, u32::MAX] {
+                let (mut s, _) = Session::new(cfg()).unwrap();
+                let mut packet = peer(remote, cfg().local_discriminator);
+                packet.required_min_rx_interval = required;
+                let actions = s.handle(Event::PacketReceived(packet));
+                assert_eq!(s.state(), local);
+                assert_eq!(detect_interval(&actions), Some(900_000));
+                if required == 0 {
+                    assert_eq!(s.handle(Event::TxTimerExpires).len(), 0);
+                }
+
+                let actions = s.handle(Event::DetectTimerExpires);
+                assert_eq!(s.state(), Down);
+                assert_eq!(s.remote_admin_down(), remote == AdminDown);
+                if local == Down {
+                    assert_eq!(state_changes(&actions).len(), 0);
+                } else {
+                    assert_eq!(state_changes(&actions), [(local, Down)]);
+                }
+                assert!(
+                    actions.contains(&Action::StartTimer {
+                        kind: TimerKind::Tx,
+                        interval_us: SLOW_TX_INTERVAL_US,
+                    }),
+                    "{local:?} after RX={required}: {actions:?}"
+                );
+                assert_eq!(sent(&s.handle(Event::TxTimerExpires))[0].state, Down);
+            }
+        }
     }
 
     #[test]
