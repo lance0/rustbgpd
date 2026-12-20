@@ -3975,7 +3975,9 @@ impl PeerManager {
             // dead-letter entry has nothing held; its next accept starts
             // without the intent.
             for held in self.dead_lettered_pending.values_mut() {
-                held.graceful_shutdown = enabled;
+                if held.admitted_by(&self.dynamic_ranges) {
+                    held.graceful_shutdown = enabled;
+                }
             }
             if let Some(unnumbered) = self.unnumbered.as_mut() {
                 let neighbors = &self.current_config.neighbors;

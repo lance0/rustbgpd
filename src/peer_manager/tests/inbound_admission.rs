@@ -868,7 +868,7 @@ async fn dead_lettered_pending_survives_dynamic_peer_auto_removal_and_re_establi
     let dead = mgr
         .dead_lettered_pending
         .get(&peer_addr)
-        .copied()
+        .cloned()
         .expect("dead-lettered pending entry should exist after auto-removal");
     assert!(dead.refresh, "pending_refresh should be carried");
     assert!(dead.export_apply, "pending_export_apply should be carried");
@@ -957,7 +957,7 @@ async fn dead_lettered_gshut_survives_dynamic_peer_auto_removal_and_re_establish
     let dead = mgr
         .dead_lettered_pending
         .get(&peer_addr)
-        .copied()
+        .cloned()
         .expect("GShut-only dead-letter entry should be preserved");
     assert!(
         dead.graceful_shutdown,
@@ -1153,6 +1153,157 @@ async fn dead_lettered_pending_over_cap_evicts_oldest_entry() {
         mgr.dead_lettered_pending.contains_key(&third),
         "newly inserted pending entry should be retained"
     );
+}
+
+async fn accept_loopback_dynamic(mgr: &mut PeerManager) -> (IpAddr, TcpStream) {
+    let (server_stream, client_stream) = localhost_inbound_stream().await;
+    let peer_addr = IpAddr::V4(Ipv4Addr::LOCALHOST);
+    mgr.handle_inbound(server_stream, sock(peer_addr), None, None)
+        .await;
+    assert!(
+        mgr.peers.contains_key(&key(peer_addr)),
+        "loopback dynamic peer must be admitted"
+    );
+    (peer_addr, client_stream)
+}
+
+fn set_all_dead_lettered_intent(mgr: &mut PeerManager, peer_addr: IpAddr) {
+    let managed = mgr.peers.get_mut(&key(peer_addr)).expect("dynamic peer");
+    managed.pending_refresh = true;
+    managed.pending_export_apply = true;
+    managed.advertise_graceful_shutdown = true;
+}
+
+async fn remove_dynamic_peer_to_dead_letter(mgr: &mut PeerManager, peer_addr: IpAddr) {
+    let session_id = mgr.peers[&key(peer_addr)].session_id();
+    mgr.handle_session_notification(SessionNotification::BackToIdle {
+        session_id,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr,
+    })
+    .await;
+    assert!(!mgr.peers.contains_key(&key(peer_addr)));
+}
+
+fn assert_no_dead_lettered_intent(mgr: &PeerManager, peer_addr: IpAddr) {
+    let managed = mgr.peers.get(&key(peer_addr)).expect("re-established peer");
+    assert!(!managed.pending_refresh);
+    assert!(!managed.pending_export_apply);
+    assert!(!managed.advertise_graceful_shutdown);
+}
+
+fn assert_all_dead_lettered_intent(mgr: &PeerManager, peer_addr: IpAddr) {
+    let managed = mgr.peers.get(&key(peer_addr)).expect("re-established peer");
+    assert!(managed.pending_refresh);
+    assert!(managed.pending_export_apply);
+    assert!(managed.advertise_graceful_shutdown);
+}
+
+#[tokio::test]
+async fn dead_lettered_intent_does_not_follow_a_replacement_range_after_down() {
+    let mut mgr = dynamic_test_manager();
+    let (peer_addr, client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, peer_addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, peer_addr).await;
+    drop(client_stream);
+
+    mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
+    mgr.add_dynamic_range(
+        "127.0.0.0/8".to_string(),
+        "ix-members".to_string(),
+        65002,
+        None,
+    )
+    .unwrap();
+    let (_peer_addr, next_client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    assert_no_dead_lettered_intent(&mgr, peer_addr);
+    drop(next_client_stream);
+}
+
+#[tokio::test]
+async fn dead_lettered_intent_does_not_follow_a_replacement_range_after_delete() {
+    let mut mgr = dynamic_test_manager();
+    let (peer_addr, client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, peer_addr);
+
+    mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
+    remove_dynamic_peer_to_dead_letter(&mut mgr, peer_addr).await;
+    drop(client_stream);
+
+    mgr.add_dynamic_range(
+        "127.0.0.0/8".to_string(),
+        "ix-members".to_string(),
+        65002,
+        None,
+    )
+    .unwrap();
+    let (_peer_addr, next_client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    assert_no_dead_lettered_intent(&mgr, peer_addr);
+    drop(next_client_stream);
+}
+
+#[tokio::test]
+async fn same_range_reconnect_restores_all_dead_lettered_intent() {
+    let mut mgr = dynamic_test_manager();
+    mgr.delete_dynamic_range("127.0.0.0/8").unwrap();
+    mgr.add_dynamic_range(
+        "127.0.0.0/8".to_string(),
+        "ix-members".to_string(),
+        65002,
+        None,
+    )
+    .unwrap();
+    let (peer_addr, client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, peer_addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, peer_addr).await;
+    drop(client_stream);
+
+    let (_peer_addr, next_client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    assert_all_dead_lettered_intent(&mgr, peer_addr);
+    assert!(!mgr.dead_lettered_pending.contains_key(&peer_addr));
+    drop(next_client_stream);
+}
+
+#[tokio::test]
+async fn range_setting_reload_keeps_dead_lettered_intent() {
+    let mut mgr = dynamic_test_manager();
+    let (peer_addr, client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, peer_addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, peer_addr).await;
+    drop(client_stream);
+
+    let mut reloaded = mgr.current_config.clone();
+    reloaded.dynamic_neighbors[0].description = Some("edited range".to_string());
+    mgr.replace_current_config(reloaded);
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+
+    let (_peer_addr, next_client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    assert_all_dead_lettered_intent(&mgr, peer_addr);
+    assert!(!mgr.dead_lettered_pending.contains_key(&peer_addr));
+    drop(next_client_stream);
+}
+
+#[tokio::test]
+async fn staged_range_removal_rollback_keeps_dead_lettered_intent() {
+    let mut mgr = dynamic_test_manager();
+    let (peer_addr, client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    set_all_dead_lettered_intent(&mut mgr, peer_addr);
+    remove_dynamic_peer_to_dead_letter(&mut mgr, peer_addr).await;
+    drop(client_stream);
+
+    let prior = mgr.current_config.clone();
+    let mut staged = prior.clone();
+    staged.dynamic_neighbors.clear();
+    mgr.replace_current_config(staged);
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    assert!(mgr.dead_lettered_pending.contains_key(&peer_addr));
+
+    mgr.replace_current_config(prior);
+    mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
+    let (_peer_addr, next_client_stream) = accept_loopback_dynamic(&mut mgr).await;
+    assert_all_dead_lettered_intent(&mgr, peer_addr);
+    assert!(!mgr.dead_lettered_pending.contains_key(&peer_addr));
+    drop(next_client_stream);
 }
 
 // ── NOTIFICATION reconnect backoff on the inbound path ───────────────
