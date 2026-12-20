@@ -9,13 +9,17 @@ use rustbgpd_wire::Prefix;
 
 use crate::config::FibTableConfig;
 
+pub(crate) fn fib_prefix_family(prefix: Prefix) -> &'static str {
+    match prefix {
+        Prefix::V4(_) => "ipv4_unicast",
+        Prefix::V6(_) => "ipv6_unicast",
+    }
+}
+
 /// True when the configured `[[fib_tables]]` entry permits the
 /// prefix's family (`ipv4_unicast` / `ipv6_unicast`).
 pub(crate) fn table_allows_prefix(table: &FibTableConfig, prefix: Prefix) -> bool {
-    let wanted = match prefix {
-        Prefix::V4(_) => "ipv4_unicast",
-        Prefix::V6(_) => "ipv6_unicast",
-    };
+    let wanted = fib_prefix_family(prefix);
     table.families.iter().any(|family| family == wanted)
 }
 

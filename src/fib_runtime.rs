@@ -36,7 +36,7 @@ use crate::fib::{
     FibRouteTarget, FibTableKey, compute_fib_diff, fib_next_hop_installable, is_ipv6_link_local,
     ordered_lookup, record_fib_success, resolve_in_flight,
 };
-use crate::fib_common::{prefix_and_nexthop_same_family, table_allows_prefix};
+use crate::fib_common::{fib_prefix_family, prefix_and_nexthop_same_family, table_allows_prefix};
 #[cfg(target_os = "linux")]
 use crate::kernel_route_notify::RouteDumpCapability;
 use crate::kernel_route_notify::{
@@ -1837,13 +1837,6 @@ fn union_family(families: &mut Vec<String>, family: &str) {
     }
 }
 
-fn prefix_family(prefix: Prefix) -> &'static str {
-    match prefix {
-        Prefix::V4(_) => "ipv4_unicast",
-        Prefix::V6(_) => "ipv6_unicast",
-    }
-}
-
 /// The tables a kernel dump must cover: the configured set plus any
 /// transition-generation table (or narrowed family) and any still-owned or
 /// in-flight route's family, so rows left behind by a table or family edit
@@ -1863,7 +1856,7 @@ fn tables_to_dump(config: &FibRuntimeConfig, owned: &FibOwnedState) -> Vec<FibTa
         }
     }
     for key in owned.routes.keys().chain(owned.in_flight.keys()) {
-        let family = prefix_family(key.prefix);
+        let family = fib_prefix_family(key.prefix);
         if let Some(known) = tables
             .iter_mut()
             .find(|known| known.table_id == key.table_id && known.metric == key.metric)
