@@ -880,7 +880,9 @@ async fn dataset_change_reevaluates_peers_with_an_attached_advertise_policy() {
             .unwrap();
     }
     drop(mgr);
-    assert_eq!(rib.await.unwrap(), [vec![attached]]);
+    // The condition-only and unrelated swaps invalidate memberless tables
+    // without re-evaluating any registered peer.
+    assert_eq!(rib.await.unwrap(), [vec![attached], vec![], vec![]]);
 }
 
 /// ADR-0110 reap discipline: a dataset removed from config on a
