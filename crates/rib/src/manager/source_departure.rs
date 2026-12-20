@@ -763,7 +763,11 @@ impl RibManager {
     /// `first` says this is the first unit of its actor poll. A parked UPDATE
     /// passes the head only then, so the read-ahead that finds it and its
     /// dispatch never follow departure units in one poll.
-    pub(super) fn poll_source_departure_unit(&mut self, first: bool) -> bool {
+    pub(super) fn poll_source_departure_unit(
+        &mut self,
+        first: bool,
+        build_search: &mut usize,
+    ) -> bool {
         // An admitted UPDATE must apply through its final route chunk before
         // another batch can stage. A noncommuting FIFO head stays in place.
         if !self.pending_route_batches.is_empty() {
@@ -864,8 +868,25 @@ impl RibManager {
                 Overtake::Keep => {}
             }
         }
+        let retirement_page = self.departure_input_page_due() || self.departure_private_page_due();
         self.advance_source_departure();
+        if retirement_page && self.source_departure.is_some() && self.departure_gets_build_page() {
+            let accept_primary = self.can_receive_release_primary();
+            self.advance_registration_page(build_search, accept_primary);
+        }
         true
+    }
+
+    /// A departure page alternates with one registration/build page, unless
+    /// the build is waiting for a replay or sealed behind an owner.
+    fn departure_gets_build_page(&self) -> bool {
+        if self.first_group_build.is_none() {
+            return false;
+        }
+        let sealed_owner = self.first_group_commit_remaining == Some(0)
+            && (self.first_group_pending_writer().is_some()
+                || self.optional_destination_retirement_active());
+        !sealed_owner && !self.first_group_replay_due()
     }
 }
 
@@ -873,7 +894,8 @@ impl RibManager {
 impl RibManager {
     /// One departure unit or primary dispatch at the start of a poll.
     pub(super) fn poll_source_departure_turn(&mut self) -> bool {
-        self.poll_source_departure_unit(true)
+        let mut search = 0;
+        self.poll_source_departure_unit(true, &mut search)
     }
 
     pub(super) fn retired_source_prefixes(&self) -> usize {

@@ -48,10 +48,13 @@ impl BuildAttempts {
         }
     }
 
-    fn turn(&mut self, manager: &mut RibManager, founder: PeerId) {
-        let had_build = manager.first_group_build.is_some();
-        let was_scanning = had_build && manager.first_group_retiring_slots().is_none();
-        manager.advance_pending_initial_registration();
+    fn record(
+        &mut self,
+        manager: &RibManager,
+        founder: PeerId,
+        had_build: bool,
+        was_scanning: bool,
+    ) {
         let now_build = manager.first_group_build.is_some();
         let now_retiring = manager.first_group_retiring_slots().is_some();
         let now_scanning = now_build && !now_retiring;
@@ -76,15 +79,28 @@ impl BuildAttempts {
         }
     }
 
-    fn wait_for_scanning(&mut self, manager: &mut RibManager, founder: PeerId) {
-        for _ in 0..64 {
-            if manager.first_group_build.is_some() && manager.first_group_retiring_slots().is_none()
-            {
+    fn turn(&mut self, manager: &mut RibManager, founder: PeerId) {
+        let had_build = manager.first_group_build.is_some();
+        let was_scanning = had_build && manager.first_group_retiring_slots().is_none();
+        manager.advance_pending_initial_registration();
+        self.record(manager, founder, had_build, was_scanning);
+    }
+
+    fn departure_unit(&mut self, manager: &mut RibManager, founder: PeerId) {
+        let had_build = manager.first_group_build.is_some();
+        let was_scanning = had_build && manager.first_group_retiring_slots().is_none();
+        manager.poll_source_departure_turn();
+        self.record(manager, founder, had_build, was_scanning);
+    }
+
+    fn drain_departure(&mut self, manager: &mut RibManager, founder: PeerId) {
+        for _ in 0..10_000 {
+            if manager.source_departure.is_none() {
                 return;
             }
-            self.turn(manager, founder);
+            self.departure_unit(manager, founder);
         }
-        panic!("first-group build did not start another attempt");
+        panic!("source departure did not finish");
     }
 
     fn finish(&mut self, manager: &mut RibManager, founder: PeerId) {
@@ -109,13 +125,6 @@ fn source_peer_down(manager: &mut RibManager) {
         manager.source_departure.is_some(),
         "5,000 withdrawn best routes detach into a paused departure"
     );
-    drain_source_departure(manager);
-    assert_eq!(manager.loc_rib.len(), usize::from(BASE_PER_FAMILY) * 2);
-    assert_eq!(
-        manager.loc_rib.registration_scan_status(),
-        RegistrationScanStatus::Overflow,
-        "one 5,000-key event exceeds the 4,096-key repair log"
-    );
 }
 
 fn source_peer_returns(manager: &mut RibManager, flap: &[Route]) {
@@ -128,7 +137,7 @@ fn source_peer_returns(manager: &mut RibManager, flap: &[Route]) {
 }
 
 #[tokio::test]
-async fn flapping_source_restarts_the_first_build_on_every_large_event() {
+async fn flapping_source_keeps_one_first_build_without_overflow() {
     let (mut manager, _primary, inventory, flap) = populate();
     let founder = receiver(1);
     let mut founder_rx = join(&mut manager, founder, 1, &DUAL);
@@ -143,12 +152,17 @@ async fn flapping_source_restarts_the_first_build_on_every_large_event() {
         assert!(manager.grouped_member_of(founder).is_none());
 
         source_peer_down(&mut manager);
+        attempts.drain_departure(&mut manager, founder);
+        assert_eq!(manager.loc_rib.len(), usize::from(BASE_PER_FAMILY) * 2);
         let overflows = attempts.overflows;
         attempts.turn(&mut manager, founder);
-        assert_eq!(attempts.overflows, overflows + 1);
-        assert_eq!(attempts.discarded_pages.len(), cycle + 1);
-        assert!(attempts.discarded_pages[cycle] >= 3);
-        attempts.wait_for_scanning(&mut manager, founder);
+        assert_eq!(attempts.overflows, overflows);
+        assert!(
+            attempts.discarded_pages.is_empty(),
+            "cycle {cycle} discarded {:?}",
+            attempts.discarded_pages
+        );
+        assert!(manager.first_group_build.is_some());
 
         source_peer_returns(&mut manager, &flap);
         let mut chunks = 0usize;
@@ -175,12 +189,12 @@ async fn flapping_source_restarts_the_first_build_on_every_large_event() {
         );
     }
 
-    assert_eq!(attempts.overflows, 3);
-    assert_eq!(attempts.attempts, 4);
-    assert_eq!(attempts.discarded_pages, vec![3, 9, 9]);
+    assert_eq!(attempts.overflows, 0);
+    assert_eq!(attempts.attempts, 1);
+    assert_eq!(attempts.discarded_pages, Vec::<usize>::new());
     assert!(!attempts.completed);
     attempts.finish(&mut manager, founder);
-    assert_eq!(attempts.attempts, 4);
+    assert_eq!(attempts.attempts, 1);
     assert!(manager.grouped_member_of(founder).is_some());
     assert_initial(&mut founder_rx, &inventory, &DUAL).await;
     assert!(
@@ -254,7 +268,7 @@ async fn rpki_revalidation_over_4096_routes_keeps_the_first_build() {
 }
 
 #[tokio::test]
-async fn gr_expiry_over_4096_stale_routes_restarts_the_first_build_once() {
+async fn gr_expiry_over_4096_stale_routes_keeps_the_first_build() {
     let (mut manager, _primary, inventory, flap) = populate();
     let source = peer_v4(OTHER);
     manager.handle_update(RibUpdate::PeerGracefulRestart {
@@ -280,22 +294,23 @@ async fn gr_expiry_over_4096_stale_routes_restarts_the_first_build_once() {
 
     manager.sweep_gr_stale(source);
     assert!(manager.source_departure.is_some());
-    drain_source_departure(&mut manager);
+    attempts.drain_departure(&mut manager, founder);
     assert_eq!(manager.loc_rib.len(), usize::from(BASE_PER_FAMILY) * 2);
-    assert_eq!(
+    assert_ne!(
         manager.loc_rib.registration_scan_status(),
         RegistrationScanStatus::Overflow
     );
+    let overflows = attempts.overflows;
     attempts.turn(&mut manager, founder);
-    assert_eq!(attempts.overflows, 1);
-    assert_eq!(attempts.discarded_pages, vec![3]);
+    assert_eq!(attempts.overflows, overflows);
+    assert_eq!(attempts.discarded_pages, Vec::<usize>::new());
     assert!(
         founder_rx.try_recv().is_err(),
         "waiting client saw output before the build completed"
     );
 
     attempts.finish(&mut manager, founder);
-    assert_eq!(attempts.attempts, 2);
+    assert_eq!(attempts.attempts, 1);
     assert!(manager.grouped_member_of(founder).is_some());
     let mut expected = inventory;
     for entry in &flap {
@@ -307,4 +322,52 @@ async fn gr_expiry_over_4096_stale_routes_restarts_the_first_build_once() {
         founder_rx.try_recv().is_err(),
         "output after final End-of-RIB"
     );
+}
+
+#[tokio::test]
+async fn departure_finishes_while_a_retained_replay_waits_for_the_build() {
+    let (mut manager, _primary, _inventory, _flap) = populate();
+    let founder = receiver(1);
+    let _founder_rx = join(&mut manager, founder, 1, &DUAL);
+    let mut attempts = BuildAttempts::new(&manager);
+    for _ in 0..3 {
+        attempts.turn(&mut manager, founder);
+    }
+    source_peer_down(&mut manager);
+    manager.retain_first_group_intent(RibUpdate::PeerDown {
+        peer: receiver(2),
+        session_id: 0,
+    });
+    assert!(manager.first_group_replay_due());
+    let mut turns = 0usize;
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        turns += 1;
+        assert!(turns < 10_000, "departure waited for the build");
+    }
+    assert!(turns > 0);
+    assert!(manager.first_group_build.is_some());
+    assert!(manager.first_group_replay_due());
+    assert_eq!(manager.loc_rib.len(), usize::from(BASE_PER_FAMILY) * 2);
+}
+
+#[test]
+fn departure_without_build_keeps_turn_and_page_work() {
+    let (mut manager, _primary, _inventory, _flap) = populate();
+    assert!(manager.first_group_build.is_none());
+    let _ = crate::manager::source_departure::take_departure_pages();
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(OTHER),
+        session_id: 0,
+    });
+    assert!(manager.source_departure.is_some());
+    let mut turns = 0usize;
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        turns += 1;
+        assert!(turns < 10_000);
+    }
+    let pages = crate::manager::source_departure::take_departure_pages();
+    assert_eq!((turns, pages), (2_209, 314));
+    assert_eq!(manager.loc_rib.len(), usize::from(BASE_PER_FAMILY) * 2);
 }

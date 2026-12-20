@@ -376,11 +376,13 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     [`loc_rib.rs`](../../crates/rib/src/loc_rib.rs)). A build turn follows
     at most one route chunk of 1,024 keys, so sustained input that replaces,
     withdraws, or flaps existing prefixes slows the walk without filling the
-    log or stopping the build. One unit that changes more than
-    4,096 best routes at once (a peer going down, a graceful-restart or
-    refresh sweep, End-of-RIB, an RPKI table update) still overflows it:
-    the partial table is retired, 1,024 slots a turn, and the build starts
-    again.
+    log or stopping the build. A paged source departure or graceful-restart
+    expiry alternates each retirement page with one build page, so each
+    1,024-key input page is repaired before the next and the partial table
+    is kept. A single unpaced unit that changes more than 4,096 best routes
+    at once still overflows the log: the partial table is retired, 1,024
+    slots a turn, and the build starts again. An RPKI validation walk keeps
+    its own paced pages and does not overflow the build.
   - For a policy build, the repair log keeps the first displaced winner of
     each queued key. The builder uses it to correct private term-hit counts
     before publishing. A change to the founder's export policy, a referenced
@@ -429,7 +431,10 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     `actor_finishes_first_group_build_after_sustained_new_prefix_growth_stops`
     in [`tests/first_group_build/sustained_feed.rs`](../../crates/rib/src/manager/tests/first_group_build/sustained_feed.rs)
     count turns, work, and restarts under sustained multi-chunk streams on
-    16,384 routes.
+    16,384 routes. `flapping_source_keeps_one_first_build_without_overflow`
+    and `gr_expiry_over_4096_stale_routes_keeps_the_first_build` in
+    [`tests/first_group_build/large_events.rs`](../../crates/rib/src/manager/tests/first_group_build/large_events.rs)
+    keep the build on one attempt through 5,000-route source departures.
   - Measured: at 1M routes, during the first policy-free plain-unicast
     group build, unrelated UPDATE latency fell from 2,209 ms to 0.60 ms.
     That measurement covers construction for a session without export policy
