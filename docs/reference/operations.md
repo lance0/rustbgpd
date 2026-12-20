@@ -5479,7 +5479,11 @@ with AND semantics. The `--prefix` filter is exact prefix+length matching, not
 longest-prefix or containment matching. Use `--limit` and the returned
 next-page token (`--page-token`) to page through large surfaced status snapshots. Pagination is
 over rows visible to `ListFibRoutes`; it does not add suppressed-route counts
-for sampled `route_limit_exceeded` rows.
+for sampled projection rejections (`route_limit_exceeded`, `peer_not_allowed`,
+`next_hop_family_unsupported`, `link_local_next_hop_scope_missing`, and
+`next_hop_unspecified`, capped at 128 example rows per table and reason;
+`rbgp rib fib` prints a `Sampling:` line with the total whenever rows are
+omitted, and `bgp_fib_routes_rejected_total` counts every rejection).
 
 - `installed` / `owned`: rustbgpd owns the row and the kernel table matches
   the current best route.
@@ -5514,8 +5518,9 @@ for sampled `route_limit_exceeded` rows.
   exceeded `max_routes`. The table freezes for that pass: still-eligible owned
   rows stay installed, withdrawn or newly ineligible owned rows are still
   removed, and growth or replacement is suppressed until the eligible count
-  returns to or below the cap. For very large over-cap tables,
-  rejected rows are sampled so status output stays bounded.
+  returns to or below the cap. For very large over-cap tables, rejected rows
+  are sampled at 128 examples per table and reason so status output stays
+  bounded.
 - `failed` / `dump_failed:*`, `install_failed:*`, `replace_failed:*`, or
   `remove_failed:*`: the runtime hit a RIB or kernel boundary error. Check
   `bgp_fib_kernel_failures_total` and daemon logs for the matching action.
