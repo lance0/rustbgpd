@@ -102,7 +102,8 @@ v1 supports exactly these leaves (each is backed by a verified internal source):
 - **Neighbors** — `bgp/neighbors/neighbor[neighbor-address=X]/state/`:
   - `neighbor-address`, `enabled`, `peer-as`, `local-as`, `session-state`
     (the FSM maps 1:1 onto OpenConfig's six states), `established-transitions`
-    (the flap counter), and `messages` UPDATE / NOTIFICATION in/out counters.
+    (transitions into Established, derived from the flap counter plus the active
+    session), and `messages` UPDATE / NOTIFICATION in/out counters.
   - `last-established` is **deferred**: OpenConfig defines it as the absolute
     timestamp of the last transition *into or out of* Established, but the peer
     snapshot tracks only elapsed-since-Established (correct only while currently
