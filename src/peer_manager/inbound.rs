@@ -16,15 +16,13 @@ use super::{
     PeerManager, PendingInbound, TcpAoDesiredInventory,
 };
 
-/// NOTIFICATION streak at which a neighbor's Idle reconnect wait also holds
-/// its inbound connections. The first NOTIFICATION teardown keeps immediate
-/// inbound recovery; from the second the wait is escalated.
+/// The first NOTIFICATION error still permits immediate inbound recovery.
 const INBOUND_HOLD_NOTIFICATION_STREAK: u32 = 2;
 
-/// RFC 4271 §8.2.2 refuses incoming connections in Idle. A session waiting out
-/// an escalated NOTIFICATION reconnect wait holds its neighbor's inbound
-/// connections too, as BIRD's error delay does; otherwise a neighbor that
-/// reconnects to us bypasses the wait and every cycle's RIB churn with it.
+/// RFC 4271 §8.2.2 refuses incoming connections in Idle. Like BIRD's error
+/// delay, hold repeated errors in both directions so inbound reconnects
+/// cannot bypass damping. BIRD excludes every received Cease; we count
+/// prefix limits, resource exhaustion and unknown causes as errors.
 pub(super) fn notification_backoff_holds_inbound(state: &PeerSessionState) -> bool {
     state.fsm_state == SessionState::Idle
         && state.reconnect_in_secs > 0

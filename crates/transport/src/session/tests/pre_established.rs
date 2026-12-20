@@ -328,7 +328,7 @@ async fn a_neighbor_accepted_from_a_range_is_never_dialed() {
                 session.flap_count,
                 session.last_error.clone(),
                 session.notification_idle_failures,
-                session.tcp_loss_idle_failures,
+                session.outbound_only_failures,
                 session.established.end_retention(),
             )
         };

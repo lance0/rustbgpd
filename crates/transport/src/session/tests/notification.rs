@@ -1409,7 +1409,7 @@ fn pending_reconnect_secs(session: &PeerSession) -> u64 {
 fn peer_cease() -> Event {
     Event::NotificationReceived(NotificationMessage::new(
         NotificationCode::Cease,
-        cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+        cease_subcode::MAX_PREFIXES,
         Bytes::new(),
     ))
 }
@@ -1436,13 +1436,122 @@ fn peer_open(my_as: u16) -> Event {
 /// session to Established over a fresh loopback stream, then tear it down
 /// with a peer NOTIFICATION. Returns the wait armed for the next reconnect.
 async fn notification_cycle(session: &mut PeerSession) -> u64 {
+    received_cycle(session, peer_cease()).await
+}
+
+async fn received_cycle(session: &mut PeerSession, event: Event) -> u64 {
     session.reconnect_timer = None;
     let (client, _server) = connected_stream_pair().await;
     session.test_install_stream(client);
     establish_test_session(session, 65002).await;
-    session.drive_fsm(peer_cease()).await;
+    session.drive_fsm(event).await;
     assert_eq!(session.fsm.state(), SessionState::Idle);
     pending_reconnect_secs(session)
+}
+
+/// Two real errors and a TCP loss precede each notification. Check both
+/// counts: a base delay alone cannot distinguish preserving from clearing.
+#[tokio::test(start_paused = true)]
+async fn received_cease_backoff_by_cause_including_hard_reset() {
+    let mut mismatches = Vec::new();
+    for (subcode, expected) in [
+        (0, (40, (3, 1))),
+        (1, (40, (3, 1))),
+        (2, (10, (0, 2))),
+        (3, (10, (0, 2))),
+        (4, (5, (0, 0))),
+        (5, (40, (2, 2))),
+        (6, (5, (0, 0))),
+        (7, (5, (2, 1))),
+        (8, (40, (3, 1))),
+        (9, (40, (3, 1))),
+        (10, (5, (2, 1))),
+        (255, (40, (3, 1))),
+    ] {
+        for wrapped in [false, true] {
+            let mut session = make_test_session(65001, 65002);
+            session.config.peer.connect_retry_secs = 5;
+            notification_cycle(&mut session).await;
+            notification_cycle(&mut session).await;
+            peer_tcp_loss_cycle(&mut session, SessionState::Established, Ok(0)).await;
+            let (outer, data) = if wrapped {
+                (cease_subcode::HARD_RESET, Bytes::from(vec![6, subcode]))
+            } else {
+                (subcode, Bytes::new())
+            };
+            let event = Event::NotificationReceived(NotificationMessage::new(
+                NotificationCode::Cease,
+                outer,
+                data,
+            ));
+            let got = (
+                received_cycle(&mut session, event).await,
+                streak_counts(&session),
+            );
+            if got != expected {
+                mismatches.push((subcode, wrapped, got, expected));
+            }
+        }
+    }
+    assert!(
+        mismatches.is_empty(),
+        "subcode, wrapped, actual, expected: {mismatches:?}"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn received_cease_backoff_caps_only_the_current_dial() {
+    for subcode in [2, 3, 4, 5] {
+        let mut session = make_test_session(65001, 65002);
+        session.config.peer.connect_retry_secs = 5;
+        for expected in [5, 10, 20, 40, 60, 60, 60, 60, 60, 60] {
+            let event = Event::NotificationReceived(NotificationMessage::new(
+                NotificationCode::Cease,
+                subcode,
+                Bytes::new(),
+            ));
+            let wait = received_cycle(&mut session, event).await;
+            assert_eq!(wait, if subcode == 4 { 5 } else { expected }, "6/{subcode}");
+            assert_eq!(queried_notification_failures(&mut session).await, 0);
+        }
+        if subcode != 4 {
+            assert_eq!(
+                peer_tcp_loss_cycle(&mut session, SessionState::Established, Ok(0)).await,
+                300
+            );
+            assert_eq!(notification_cycle(&mut session).await, 300);
+        }
+    }
+    let mut session = make_test_session(65001, 65002);
+    session.config.peer.connect_retry_secs = 90;
+    for _ in 0..2 {
+        let event = Event::NotificationReceived(NotificationMessage::new(
+            NotificationCode::Cease,
+            cease_subcode::ADMINISTRATIVE_SHUTDOWN,
+            Bytes::new(),
+        ));
+        assert_eq!(received_cycle(&mut session, event).await, 90);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn received_cease_backoff_short_or_non_cease_envelope_is_an_error() {
+    let mut session = make_test_session(65001, 65002);
+    for (data, expected) in [
+        (&[][..], 30),
+        (&[6], 60),
+        (&[3, 4], 120),
+        (&[3, 2], 240),
+        (&[6, 9, 6, 4], 300),
+    ] {
+        let event = Event::NotificationReceived(NotificationMessage::new(
+            NotificationCode::Cease,
+            cease_subcode::HARD_RESET,
+            Bytes::from_static(data),
+        ));
+        assert_eq!(received_cycle(&mut session, event).await, expected);
+    }
+    assert_eq!(streak_counts(&session), (5, 0));
 }
 
 async fn queried_reconnect_in_secs(session: &mut PeerSession) -> u64 {
@@ -1569,11 +1678,11 @@ async fn tcp_misses_keep_fast_retries_and_peer_tcp_loss_joins_idle_backoff() {
     assert_eq!(notification_cycle(&mut session).await, 240);
 }
 
-/// `(NOTIFICATION, peer TCP loss)` counts of the reconnect streak.
+/// `(NOTIFICATION errors, outbound-only failures)` in the reconnect streak.
 fn streak_counts(session: &PeerSession) -> (u32, u32) {
     (
         session.notification_idle_failures,
-        session.tcp_loss_idle_failures,
+        session.outbound_only_failures,
     )
 }
 

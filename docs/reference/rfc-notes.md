@@ -466,20 +466,28 @@ deviations; [docs/interop.md](../interop.md) has the interop matrix,
   The Keepalive and MinRouteAdvertisementInterval timers are not jittered.
 - DampPeerOscillations (RFC 4271 §8.1.1) is not implemented as the
   optional attribute with its IdleHoldTimer. The transport layer applies a
-  fixed equivalent: each consecutive fall to Idle caused by a NOTIFICATION
-  (sent or received, including an OPEN exchange that ends in one), or by the
-  peer dropping TCP without a NOTIFICATION in OpenConfirm or Established,
-  doubles the Idle reconnect wait from `connect_retry_secs`, capped at 300s and
-  never below the configured interval. Only the NOTIFICATION teardowns in
-  the streak hold the neighbor's inbound connections (from the second), so
-  a TCP drop never refuses an inbound-only or restarting peer. The streak
-  clears after the session
-  stays Established for five minutes, on an explicit operator enable while
-  the session is in Idle, or on an administrative reset. Local closes without
-  a NOTIFICATION (an operator drain, fast external failover) keep the
+  fixed policy instead. NOTIFICATION errors count even during the OPEN
+  exchange. Peer TCP losses count only in OpenConfirm or Established.
+  Both double the Idle reconnect wait from `connect_retry_secs` up to
+  300 s. The cap never shortens the configured base interval before jitter.
+  Only errors count toward holding inbound connections, starting with the
+  second error. The streak clears after five minutes Established, an
+  operator enable in Idle or an operator reset. Local closes without a
+  NOTIFICATION (an operator drain, fast external failover) keep the
   configured interval. Dial misses in Connect or Active back off inside the
   FSM as above and do not advance the streak. There is no configuration
   knob for either curve.
+- Received Cease (RFC 4486 §4): Administrative Shutdown (2), Peer
+  De-configured (3) and Connection Rejected (5) lengthen the outbound wait
+  like a TCP loss, but cap this retry at 60 s. The cap never shortens the
+  base interval before jitter. Retries remain unlimited rather than stopping
+  after a fixed number of attempts, so the session can recover when the peer
+  is configured again. Subcodes 2 and 3 also clear the inbound error count.
+  Administrative Reset (4) and Other Configuration Change (6) clear both
+  counts. Collision Resolution (7) and BFD Down (10) keep both counts but
+  use the base wait. Prefix limit (1), Out of Resources (8) and unknown
+  causes count as errors. Hard Reset (9) uses the enclosed cause for backoff
+  only; a missing or short envelope counts as an error.
 - Start events (RFC 4271 §8.2.2): `ManualStart` acts only in Idle. In
   Connect, Active, OpenSent, OpenConfirm and Established it is ignored, so
   enabling an enabled peer sends no NOTIFICATION and leaves the session and

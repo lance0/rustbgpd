@@ -1209,7 +1209,7 @@ async fn unread_close(unread: Unread, nbit: bool, frames: &[u8]) -> UnreadClose 
         header_errors: count("bgp_notifications_sent_total", &[("code", "1")]),
         sent: count("bgp_notifications_sent_total", &[("code", "4")])
             + count("bgp_notifications_sent_total", &[("code", "6")]),
-        tcp_loss: session.batch_peer_tcp_loss,
+        tcp_loss: session.batch_reconnect == fsm::Reconnect::TcpLoss,
     }
 }
 
