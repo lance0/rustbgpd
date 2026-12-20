@@ -4,6 +4,7 @@
 //! the return it covers.
 use super::*;
 
+mod dataset_empty_dispatch;
 mod owed_export;
 mod unconfirmed_export;
 
@@ -322,7 +323,14 @@ impl Row {
                 vec![A, D],
                 vec![],
             ),
-            Self::NoDependents => (Kind::Settled, String::new(), vec![], [0; 4], vec![], vec![]),
+            Self::NoDependents => (
+                Kind::Settled,
+                String::new(),
+                vec![vec![]],
+                [0; 4],
+                vec![],
+                vec![],
+            ),
         };
         Expected {
             kind,
