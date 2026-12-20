@@ -2462,6 +2462,41 @@ mod linux {
             assert_eq!(session(&actor).0, SessionState::Down);
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn zero_rx_holds_until_one_detection_time_after_the_last_packet() {
+            let metrics = rustbgpd_telemetry::BgpMetrics::new();
+            let (status_tx, _) = tokio::sync::watch::channel(Vec::new());
+            let params = reload_params("127.0.0.2", 1);
+            let mut actor = socketless_actor(vec![params.clone()], &metrics, &status_tx);
+            let ours = actor.sessions[&params.peer].local_discriminator;
+            let live_tx = |actor: &super::Actor| {
+                actor.timers.iter().any(|timer| {
+                    timer.0.kind == TimerKind::Tx
+                        && actor.sessions[&params.peer].epochs.get(&TimerKind::Tx)
+                            == Some(&timer.0.epoch)
+                })
+            };
+            for _ in 0..3 {
+                let mut packet = peer_packet(params.peer, ours, SessionState::Down, 300_000, 3);
+                packet.packet.required_min_rx_interval = 0;
+                actor.on_packet(packet, &metrics, &status_tx);
+                tokio::time::advance(std::time::Duration::from_millis(899)).await;
+                actor.fire_due_timers(&metrics, &status_tx);
+                assert_eq!(
+                    actor.sessions[&params.peer].session.state(),
+                    SessionState::Init
+                );
+                assert!(!live_tx(&actor));
+            }
+            tokio::time::advance(std::time::Duration::from_millis(1)).await;
+            actor.fire_due_timers(&metrics, &status_tx);
+            assert_eq!(
+                actor.sessions[&params.peer].session.state(),
+                SessionState::Down
+            );
+            assert!(live_tx(&actor));
+        }
+
         /// A peer advertising the largest Desired Min TX and multiplier, then
         /// going silent, is detected down within five minutes rather than the
         /// ~71.6-minute window its fields would otherwise select.
