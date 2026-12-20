@@ -40,6 +40,7 @@ pub(crate) struct SessionExportProfile {
     local_router_id: Ipv4Addr,
     local_role: Option<BgpRole>,
     route_server_client: bool,
+    route_reflector_client: bool,
     send_non_transitive_extended_communities: bool,
     remove_private_as: RemovePrivateAs,
     cluster_id: Option<Ipv4Addr>,
@@ -72,6 +73,7 @@ impl std::fmt::Debug for SessionExportProfile {
             .field("local_router_id", &self.local_router_id)
             .field("local_role", &self.local_role)
             .field("route_server_client", &self.route_server_client)
+            .field("route_reflector_client", &self.route_reflector_client)
             .field(
                 "send_non_transitive_extended_communities",
                 &self.send_non_transitive_extended_communities,
@@ -162,6 +164,7 @@ impl SessionExportProfile {
             local_router_id,
             local_role,
             route_server_client,
+            route_reflector_client,
             send_non_transitive_extended_communities,
             remove_private_as,
             cluster_id,
@@ -193,6 +196,7 @@ impl SessionExportProfile {
             && *scoped_link_local_peer == other.scoped_link_local_peer
             && *is_ebgp == other.is_ebgp
             && *route_server_client == other.route_server_client
+            && *route_reflector_client == other.route_reflector_client
             && *local_asn == other.local_asn
             && *local_router_id == other.local_router_id
             && *local_role == other.local_role
@@ -221,6 +225,7 @@ impl SessionExportProfile {
             local_router_id: session.config.peer.local_router_id,
             local_role: session.config.peer.local_role,
             route_server_client: session.config.route_server_client,
+            route_reflector_client: session.config.route_reflector_client,
             send_non_transitive_extended_communities: session
                 .config
                 .send_non_transitive_extended_communities,
@@ -310,6 +315,7 @@ impl SessionExportProfile {
             local_router_id: config.peer.local_router_id,
             local_role: config.peer.local_role,
             route_server_client: config.route_server_client,
+            route_reflector_client: config.route_reflector_client,
             send_non_transitive_extended_communities: config
                 .send_non_transitive_extended_communities,
             remove_private_as: config.remove_private_as,
@@ -999,19 +1005,56 @@ impl SessionExportProfile {
         )
     }
 
+    /// RFC 4684 §3.2(i): when advertising a non-default local-AS RT membership
+    /// NLRI to a route-reflector client over iBGP, set `ORIGINATOR_ID` to our
+    /// router ID and the next hop to our local address for the session so the
+    /// originating client accepts the reflected membership back.
+    fn rtc_uses_local_client_attributes(&self, route: &RtcRibRoute) -> bool {
+        !self.is_ebgp
+            && self.route_reflector_client
+            && !route.nlri.is_default()
+            && route.nlri.origin_as == self.local_asn
+    }
+
     pub(super) fn prepare_rtc_attributes(&self, route: &RtcRibRoute) -> Vec<PathAttribute> {
-        self.prepare_mp_attributes(
+        let mut attrs = self.prepare_mp_attributes(
             &route.attributes,
             route.origin_type,
             route.peer_router_id,
             (Afi::Ipv4, Safi::RtConstrain),
             route.is_llgr_stale,
-        )
+        );
+        if self.rtc_uses_local_client_attributes(route) {
+            if let Some(originator) = attrs.iter_mut().find_map(|attr| match attr {
+                PathAttribute::OriginatorId(id) => Some(id),
+                _ => None,
+            }) {
+                *originator = self.local_router_id;
+            } else {
+                attrs.push(PathAttribute::OriginatorId(self.local_router_id));
+            }
+        }
+        attrs
+    }
+
+    fn local_rtc_next_hop(&self) -> IpAddr {
+        match self.local_addr {
+            Some(IpAddr::V6(v6))
+                if is_ipv6_link_local(&v6)
+                    && !(self.link_local_next_hop && self.scoped_link_local_peer) =>
+            {
+                self.configured_local_ipv6_nexthop
+                    .filter(rustbgpd_wire::is_valid_ipv6_nexthop)
+                    .map_or(IpAddr::V4(self.local_router_id), IpAddr::V6)
+            }
+            Some(addr) => addr,
+            None => IpAddr::V4(self.local_router_id),
+        }
     }
 
     pub(super) fn rtc_next_hop(&self, route: &RtcRibRoute) -> IpAddr {
-        if route.next_hop.is_unspecified() {
-            self.local_addr.unwrap_or(IpAddr::V4(self.local_router_id))
+        if route.next_hop.is_unspecified() || self.rtc_uses_local_client_attributes(route) {
+            self.local_rtc_next_hop()
         } else {
             route.next_hop
         }
@@ -1204,6 +1247,12 @@ impl SessionExportProfile {
     #[cfg(test)]
     pub(super) fn with_test_ebgp(mut self, is_ebgp: bool) -> Self {
         self.is_ebgp = is_ebgp;
+        self
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_test_local_addr(mut self, local_addr: Option<IpAddr>) -> Self {
+        self.local_addr = local_addr;
         self
     }
 
@@ -2983,6 +3032,7 @@ pub fn fanout_bench_add_path_export_encoder() -> Arc<dyn ExactExportEncoder> {
         local_router_id: Ipv4Addr::new(10, 255, 255, 255),
         local_role: None,
         route_server_client: false,
+        route_reflector_client: false,
         send_non_transitive_extended_communities: false,
         remove_private_as: RemovePrivateAs::Disabled,
         cluster_id: Some(Ipv4Addr::new(10, 255, 255, 255)),
@@ -3018,6 +3068,7 @@ fn fanout_bench_encoder(
         local_router_id: Ipv4Addr::new(10, 255, 255, 255),
         local_role: None,
         route_server_client,
+        route_reflector_client: false,
         send_non_transitive_extended_communities: false,
         remove_private_as: RemovePrivateAs::Disabled,
         cluster_id,
@@ -3598,13 +3649,16 @@ mod tests {
 
         let config = config_with_auth_secret("not-retained");
         let target = SessionExportProfile::initial(&config, None, false);
-        let cases: [(&str, ProfileMutation); 13] = [
+        let cases: [(&str, ProfileMutation); 14] = [
             ("local ASN", |profile| profile.local_asn += 1),
             ("router ID", |profile| {
                 profile.local_router_id = Ipv4Addr::new(192, 0, 2, 99);
             }),
             ("route-server mode", |profile| {
                 profile.route_server_client = !profile.route_server_client;
+            }),
+            ("route-reflector client mode", |profile| {
+                profile.route_reflector_client = !profile.route_reflector_client;
             }),
             ("non-transitive Extended Community export", |profile| {
                 profile.send_non_transitive_extended_communities =
@@ -4684,6 +4738,7 @@ mod tests {
             local_router_id: Ipv4Addr::new(192, 0, 2, 1),
             local_role: Some(BgpRole::RouteServer),
             route_server_client: true,
+            route_reflector_client: false,
             send_non_transitive_extended_communities: false,
             remove_private_as: RemovePrivateAs::Disabled,
             cluster_id: Some(Ipv4Addr::new(192, 0, 2, 10)),
@@ -4734,13 +4789,16 @@ mod tests {
         }
 
         // Every wire-affecting field must break equality when changed alone.
-        let wire_mutations: [(&str, ProfileMutation); 20] = [
+        let wire_mutations: [(&str, ProfileMutation); 21] = [
             ("local_asn", |p| p.local_asn = 65_002),
             ("local_router_id", |p| {
                 p.local_router_id = Ipv4Addr::new(192, 0, 2, 9);
             }),
             ("local_role", |p| p.local_role = Some(BgpRole::Peer)),
             ("route_server_client", |p| p.route_server_client = false),
+            ("route_reflector_client", |p| {
+                p.route_reflector_client = true;
+            }),
             ("send_non_transitive_extended_communities", |p| {
                 p.send_non_transitive_extended_communities = true;
             }),

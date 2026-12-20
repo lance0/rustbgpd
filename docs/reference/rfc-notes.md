@@ -1080,6 +1080,17 @@ does not make retained routes' stale next hops reachable.
 - A peer that sends no RT-Constrain End-of-RIB receives the held markers at
   the cap. GoBGP, for example, sends End-of-RIB only on sessions with
   graceful restart enabled.
+- §3.2(i) applies when advertising a non-default RT membership whose origin
+  AS equals our local AS to an iBGP route-reflector client: `ORIGINATOR_ID`
+  is set or replaced with our router ID (preserving `CLUSTER_LIST`), and the
+  `MP_REACH_NLRI` next hop is set to our local session address (4-octet IPv4
+  on IPv4 sessions, 16-octet IPv6 on IPv6 sessions per §4; on an IPv6
+  link-local session without negotiated link-local next-hop capability, it
+  falls back to a valid configured `local_ipv6_nexthop` or the 4-octet router
+  ID). That lets the originating client accept its own membership back when
+  reflected, instead of dropping it on `ORIGINATOR_ID` loop detection.
+  Non-client iBGP peers, foreign-AS memberships, the `/0` default membership,
+  and non-RTC families keep ordinary reflection; §3.2(ii) remains deferred.
 
 ---
 
