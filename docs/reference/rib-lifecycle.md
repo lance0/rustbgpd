@@ -393,7 +393,14 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     overflow their repair log and restart the build. A single unpaced unit
     that changes more than 4,096 best routes at once still overflows the log:
     the partial table is retired, 1,024 slots a turn, and the build starts
-    again. An RPKI validation walk uses its own paced pages; in the tested
+    again. A single-best build can restart three times for the same waiting
+    session. After a fourth overflow, for example when a peer repeatedly
+    refreshes and removes a large table, that session switches to one-turn
+    registration at a route-batch boundary. Building the table and sending
+    the initial replay in that turn can delay updates and reads for all
+    peers. The count belongs to the session, not the group: another waiting
+    member can start a build with its own allowance.
+    An RPKI validation walk uses its own paced pages; in the tested
     5,000-route build shape it did not overflow the build.
   - For a policy build, the repair log keeps the first displaced winner of
     each queued key. The builder uses it to correct private term-hit counts
@@ -413,8 +420,8 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     before the group is published. The build ranks only about a dozen prefixes
     per turn, so sustained input can overflow its repair log. After one
     overflow restart, a second overflow completes the member through the
-    one-turn build, at the next route-batch boundary even while input stays
-    queued. A crowded prefix whose partial rank input discards twice is
+    one-turn build and replay at a route-batch boundary even while input
+    stays queued. A crowded prefix whose partial rank input discards twice is
     ranked whole in one turn, at the cost of that prefix's candidates. That
     forced rank checks every path of that one prefix in one step and is not
     split across turns. On one shared machine at commit `76ec3a12b`, 700
