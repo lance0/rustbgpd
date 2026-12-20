@@ -533,9 +533,20 @@ enum LadderAdmission<'a> {
 pub(in crate::manager) fn enqueue_charged_outbound_update(
     sender: &tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
     permit: tokio::sync::mpsc::Permit<'_, OutboundRouteUpdate>,
+    update: OutboundRouteUpdate,
+    credit: &Arc<crate::outbound_credit::OutboundCredit>,
+    private: crate::outbound_credit::PrivateFamilies,
+) {
+    enqueue_charged_outbound_update_with_reserve(sender, permit, update, credit, private, 0);
+}
+
+fn enqueue_charged_outbound_update_with_reserve(
+    sender: &tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
+    permit: tokio::sync::mpsc::Permit<'_, OutboundRouteUpdate>,
     mut update: OutboundRouteUpdate,
     credit: &Arc<crate::outbound_credit::OutboundCredit>,
     private: crate::outbound_credit::PrivateFamilies,
+    reserve_slots: usize,
 ) {
     use crate::outbound_credit::{
         CHUNK_ROWS, OutboundCharge, chunk_plan, chunkable, split_by_plan,
@@ -550,6 +561,7 @@ pub(in crate::manager) fn enqueue_charged_outbound_update(
     if chunkable(&update) {
         let plan = chunk_plan(&update, CHUNK_ROWS);
         if plan.len() > 1
+            && sender.capacity() >= (plan.len() - 1).saturating_add(reserve_slots)
             && let Ok(permits) = sender.try_reserve_many(plan.len() - 1)
         {
             let mut chunks = split_by_plan(update, &plan).into_iter();
@@ -8244,12 +8256,17 @@ impl RibManager {
             LadderAdmission::Ordinary {
                 permit,
                 credit: Some(credit),
-            } => enqueue_charged_outbound_update(
+            } => enqueue_charged_outbound_update_with_reserve(
                 &tx,
                 permit,
                 update,
                 &credit,
                 self.private_families(peer),
+                usize::from(
+                    self.peer_orr_vantage.contains_key(&peer)
+                        && self.dirty_peers.contains(&peer)
+                        && !self.selection_partial_caught_up(peer),
+                ),
             ),
         }
         #[cfg(feature = "bench-internals")]
@@ -14201,13 +14218,28 @@ impl RibManager {
                     }
                     // A drain never runs a peer's resync: its callers skip
                     // dirty and forced peers.
-                    // A parked member still has exact admission. Let ordinary
-                    // deltas (in particular withdrawals) through preflight
-                    // without treating them as payment of the dirty resync.
+                    // A parked member or a dirty ungrouped ORR peer waiting
+                    // for its resync tick still has exact Adj-RIB-Out
+                    // admission. For a dirty ORR peer in an ordinary change
+                    // pass, send the delta only when no whole-table operation
+                    // is live and at least two channel slots are free (so one
+                    // slot always remains for the resync tick); otherwise
+                    // defer to the tick below, never building a whole table
+                    // inside a route-change turn.
                     let parked_delta = change_event
                         && !RELEASING
-                        && member_of.is_some()
-                        && self.held_policy_retry_parked(peer);
+                        && ((member_of.is_some() && self.held_policy_retry_parked(peer))
+                            || (member_of.is_none()
+                                && self.peer_orr_vantage.contains_key(&peer)
+                                && self.dirty_peers.contains(&peer)
+                                && !self.selection_partial_caught_up(peer)
+                                && !self.owed_row_evicted.contains(&peer)
+                                && !self.held_rebuild_due(peer)
+                                && !self.outbound_operation_live(peer)
+                                && self
+                                    .outbound_peers
+                                    .get(&peer)
+                                    .is_some_and(|tx| tx.capacity() >= 2)));
                     let is_dirty = !draining
                         && !parked_delta
                         && self.dirty_peers.contains(&peer)
@@ -14263,7 +14295,9 @@ impl RibManager {
                     // complete EVPN feed, a caller's heal) and still builds it.
                     if (is_dirty && self.owed_row_evicted.contains(&peer))
                         || ((is_dirty || is_force) && self.held_rebuild_due(peer))
-                        || (is_dirty && change_event && member_of.is_some())
+                        || (is_dirty
+                            && change_event
+                            && (member_of.is_some() || self.peer_orr_vantage.contains_key(&peer)))
                         || ((is_dirty || is_force) && self.source_departure.is_some())
                     {
                         self.defer_unsent_outbound_pass(
@@ -15075,6 +15109,7 @@ impl RibManager {
                         .map(|drain| drain.budget)
                         .filter(|budget| *budget != usize::MAX);
                     let mut owing_streamed = false;
+                    let mut parked_orr_budgeted = false;
                     if owing_unicast && !effective_prefixes.is_empty() {
                         use super::outbound_owing::{OwedFamily, OwedKey, OwingGate};
                         let gates = [
@@ -15148,6 +15183,17 @@ impl RibManager {
                             unicast_budget = budget;
                             owing_streamed = budget.is_some();
                         }
+                    } else if parked_delta
+                        && member_of.is_none()
+                        && !self.outbound_closing
+                        && !effective_prefixes.is_empty()
+                        && let Some(entry) = self.outbound_credit.get(&peer)
+                    {
+                        unicast_budget = Some(
+                            self.outbound_row_credit()
+                                .saturating_sub(entry.credit.units()),
+                        );
+                        parked_orr_budgeted = true;
                     }
                     if owing_unicast && !effective_prefixes.is_empty() {
                         self.note_outbound_staging(peer);
@@ -16378,7 +16424,7 @@ impl RibManager {
                                 .map(super::outbound_owing::OwedKey::Unicast),
                         );
                         drain.unstaged.append(&mut drain_unstaged);
-                    } else if !unstaged_prefixes.is_empty() {
+                    } else if !unstaged_prefixes.is_empty() && !parked_orr_budgeted {
                         self.mark_owed(
                             peer,
                             unstaged_prefixes
