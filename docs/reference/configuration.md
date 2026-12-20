@@ -2052,6 +2052,13 @@ modes transmit with TTL/Hop-Limit 255; there is no BFD receive minimum-TTL
 knob. Set `[global].listen_addresses` when a multihop session must originate
 from a routed loopback. BFD authentication is not supported.
 
+If a UDP socket cannot send immediately, BFD drops that control packet and
+continues processing timers and reloads. The next scheduled transmission
+still runs. Repeated drops can cause the remote peer to time out. If you
+remove BFD while the send buffer is full, the peer can miss the `AdminDown`
+packet and report a timeout instead. Check `bfd_transmit_drops_total` for
+local send failures.
+
 Detection time follows RFC 5880 §6.8.4: the peer's multiplier times the larger
 of our `min_rx_interval` and the peer's advertised Desired Min TX. The peer's
 Desired Min TX can stretch that window only up to the larger of five minutes

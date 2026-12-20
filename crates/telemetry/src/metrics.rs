@@ -1169,6 +1169,7 @@ struct BgpMetricsInner {
     // ── BFD (RFC 5880, ADR-0067) ───────────────────────────────────
     bfd_session_up: PeerGaugeVec,
     bfd_session_flaps_total: PeerCounterVec,
+    bfd_transmit_drops_total: IntCounter,
 
     // ── gNMI dial-out (LAN-471) ────────────────────────────────────
     gnmi_dialout_connected: IntGaugeVec,
@@ -1711,6 +1712,12 @@ impl BgpMetrics {
                 "Total BFD session flaps (transitions out of Up)",
             ),
             &["peer"],
+        )
+        .expect("valid metric definition");
+
+        let bfd_transmit_drops_total = IntCounter::new(
+            "bfd_transmit_drops_total",
+            "BFD control packets dropped because the UDP send failed or would block",
         )
         .expect("valid metric definition");
 
@@ -4007,6 +4014,9 @@ impl BgpMetrics {
             .register(Box::new(bfd_session_flaps_total.clone()))
             .expect("metric not already registered");
         registry
+            .register(Box::new(bfd_transmit_drops_total.clone()))
+            .expect("metric not already registered");
+        registry
             .register(Box::new(gnmi_dialout_connected.clone()))
             .expect("metric not already registered");
         registry
@@ -4804,6 +4814,7 @@ impl BgpMetrics {
             bmp_identity_excluded_neighbors,
             bfd_session_up,
             bfd_session_flaps_total,
+            bfd_transmit_drops_total,
             gnmi_dialout_connected,
             gnmi_dialout_resync_total,
             gnmi_dialout_queue_depth,
@@ -5858,6 +5869,11 @@ impl BgpMetrics {
     pub fn reap_bfd_series(&self, peer: &str) {
         self.0.bfd_session_up.reap_peer(peer);
         self.0.bfd_session_flaps_total.reap_peer(peer);
+    }
+
+    /// Count a BFD control packet the UDP socket did not accept.
+    pub fn record_bfd_transmit_drop(&self) {
+        self.0.bfd_transmit_drops_total.inc();
     }
 
     /// Record a BFD session state change: set the per-peer up gauge and count a
