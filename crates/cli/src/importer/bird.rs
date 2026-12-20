@@ -290,20 +290,9 @@ pub fn parse(input: &str) -> Model {
 }
 
 fn skip(model: &mut Model, line: usize, stanza: &str, guidance: impl Into<String>) {
-    // Report text only: a stanza folded out of a multi-line source keeps
-    // that source's indentation runs, which read as ragged gaps on one
-    // line. Redact any misplaced password/secret tail so secrets never leave
-    // the source file. The parse itself never sees this.
-    let words: Vec<&str> = stanza.split_whitespace().collect();
-    let stanza = if let Some(pos) = words
-        .iter()
-        .position(|w| matches!(*w, "password" | "secret"))
-        && pos + 1 < words.len()
-    {
-        format!("{} <redacted>", words[..=pos].join(" "))
-    } else {
-        words.join(" ")
-    };
+    // Fold indentation runs from multiline stanzas for the single-line report.
+    let mut stanza = stanza.split_whitespace().collect::<Vec<_>>().join(" ");
+    super::redact_secret_line(&mut stanza);
     model.skips.push(Skip {
         line: Some(line),
         stanza,
