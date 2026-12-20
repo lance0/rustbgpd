@@ -160,6 +160,278 @@ fn measure(members: usize, rows: u32) -> Vec<(usize, usize)> {
 }
 
 #[test]
+fn two_production_pages_of_replacements_bound_each_repair_poll() {
+    let page = crate::manager::POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE;
+    let rows = u32::try_from(2 * page).unwrap();
+    for members in [8, 32] {
+        let old = community_chain(0xFDE8_2101);
+        let new = community_chain(0xFDE8_2102);
+        let (mut manager, peers, mut feeds) =
+            direct_clean_transition_fixture(&old, members, 0, None, Some(RS_ASN));
+        let mut write = |manager: &mut RibManager, pref| {
+            for start in (0..rows).step_by(256) {
+                let routes = (start..start + 256)
+                    .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, pref))
+                    .collect();
+                churn_fixture_source(manager, routes, vec![]);
+                clear_feeds(&mut feeds);
+            }
+        };
+        write(&mut manager, 100);
+        complete_prestage(&mut manager, peers[0], &new);
+        write(&mut manager, 200);
+        let (peak, total) = commit_work(&mut manager, &peers, &new);
+        // A pure replacement reads the original position and rewrites it.
+        assert_eq!(total, 2 * rows as usize);
+        assert!(peak <= 2 * page, "{members} members: {peak} row accesses");
+        assert!(peak <= 2 * crate::manager::POLICY_TRANSITION_ROUTE_SLICE);
+        for feed in &mut feeds {
+            let update = feed.try_recv().map(delivered).unwrap();
+            assert_eq!(update.announce.len(), rows as usize);
+            assert!(update.announce.iter().all(|r| r.local_pref() == 200));
+        }
+    }
+}
+
+#[test]
+fn dense_churn_pages_fenced_repairs_before_publication() {
+    let old = community_chain(0xFDE8_2101);
+    let new = community_chain(0xFDE8_2102);
+    for members in [8, 32] {
+        let (mut manager, peers, mut feeds) =
+            direct_clean_transition_fixture(&old, members, 0, None, Some(RS_ASN));
+        let rows = |range: std::ops::Range<u32>, pref| {
+            range
+                .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, pref))
+                .collect()
+        };
+        churn_fixture_source(&mut manager, rows(0..128, 100), vec![]);
+        clear_feeds(&mut feeds);
+        let (source, _) = complete_prestage(&mut manager, peers[0], &new);
+        churn_fixture_source(
+            &mut manager,
+            rows(32..160, 200),
+            (0..32).map(|i| Prefix::V4(overlap_prefix(i))).collect(),
+        );
+        clear_feeds(&mut feeds);
+        manager.flush_poll_budget = Duration::from_millis(25);
+        let asn_scans = || {
+            group_work()
+                .get("inventory_rs_asn_scans")
+                .copied()
+                .unwrap_or(0)
+        };
+        let before_scans = asn_scans();
+        let mut reply = start_clean_transition(&mut manager, &peers, &new);
+        let mut peak = 0;
+        let mut total = 0;
+        loop {
+            let before = visits();
+            let (_, outcome) = step_parked_transition(&mut manager);
+            let touched = visits() - before;
+            peak = peak.max(touched);
+            total += touched;
+            if outcome == "committed" {
+                break;
+            }
+            assert_eq!(outcome, "continue");
+            if touched > 0 {
+                assert!(feeds.iter().all(mpsc::Receiver::is_empty));
+                assert!(
+                    peers
+                        .iter()
+                        .all(|&p| manager.grouped_member_of(p) == Some(source))
+                );
+                assert!(reply.try_recv().is_err());
+            }
+        }
+        assert_eq!(
+            reply.try_recv().unwrap(),
+            Ok(ExportPolicyCohortOutcome::Committed)
+        );
+        for feed in &mut feeds {
+            let mut expected: BTreeSet<_> =
+                (32..160).map(|i| Prefix::V4(overlap_prefix(i))).collect();
+            while let Ok(update) = feed.try_recv().map(delivered) {
+                assert_eq!(update.unicast_withdrawals().count(), 0);
+                for route in update.announce.iter() {
+                    assert!(expected.remove(&route.prefix));
+                    assert_eq!(route.local_pref(), 200);
+                    assert_eq!(route.communities(), [0xFDE8_2102]);
+                }
+            }
+            assert!(expected.is_empty());
+        }
+        eprintln!("members={members} peak={peak} total={total}");
+        assert_eq!(asn_scans() - before_scans, members, "one cohort scan");
+        assert!(total >= 96, "the completed walk was repaired, not rebuilt");
+        assert!(peak <= 3 * crate::manager::POLICY_TRANSITION_ROUTE_SLICE);
+    }
+}
+
+#[test]
+fn net_growth_moves_retained_rows_in_pages() {
+    let (mut manager, peers, mut feeds) = direct_clean_transition_manager(2, 64, None);
+    let policy = community_chain(0xFDE8_2102);
+    let (source, dest) = complete_prestage(&mut manager, peers[0], &policy);
+    churn_fixture_source(
+        &mut manager,
+        (160..176)
+            .map(|i| {
+                crate::test_support::make_route(fixture_prefix(i), Ipv4Addr::new(192, 0, 2, 42))
+            })
+            .collect(),
+        vec![],
+    );
+    clear_feeds(&mut feeds);
+    let expected = fenced_inventory(&mut manager, source, dest, &[]).unwrap();
+    let mut peak = 0;
+    let start = visits();
+    let result = loop {
+        let before = visits();
+        let outcome = manager.poll_prestaged_transition_inventory(source, dest, &[]);
+        peak = peak.max(visits() - before);
+        if let Some(result) = outcome {
+            break result;
+        }
+    };
+    let crate::manager::update_groups::PrestagedInventoryOutcome::Ready(rows, None) = result else {
+        panic!("growth beyond the suffix must discard the partial proof");
+    };
+    let rows = rows.finish(&mut |_| {});
+    assert_eq!(rows.announce.len(), 80);
+    assert_inventories_equal(&expected, &rows);
+    assert!(visits() - start >= 64);
+    assert!(peak <= crate::manager::POLICY_TRANSITION_ROUTE_SLICE);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lag_during_repair_keeps_the_source_and_discards_partial_rows() {
+    let (mut manager, peers, mut feeds) = direct_clean_transition_manager(2, 64, None);
+    let policy = community_chain(0xFDE8_2102);
+    let (source, dest) = complete_prestage(&mut manager, peers[0], &policy);
+    churn_fixture_source(
+        &mut manager,
+        (1..32)
+            .map(|i| make_route_with_lp(fixture_prefix(i), Ipv4Addr::new(192, 0, 2, 42), 200))
+            .collect(),
+        vec![],
+    );
+    clear_feeds(&mut feeds);
+    let before = visits();
+    let _reply = start_clean_transition(&mut manager, &peers, &policy);
+    while visits() == before {
+        assert_eq!(step_parked_transition(&mut manager).1, "continue");
+    }
+    assert!(manager.prestaged_inventory.is_some());
+    tokio::time::advance(crate::manager::MAX_PRECOMMIT_POLICY_TRANSITION_OWNERSHIP).await;
+    assert_eq!(step_parked_transition(&mut manager).1, "fallback");
+    assert!(manager.prestaged_inventory.is_none());
+    assert!(manager.group_ribs[&source].inventory_log.is_none());
+    assert!(!manager.group_ribs.contains_key(&dest));
+    assert!(
+        peers
+            .iter()
+            .all(|&p| manager.grouped_member_of(p) == Some(source))
+    );
+    assert!(feeds.iter().all(mpsc::Receiver::is_empty));
+    drain_retirement(&mut manager);
+    commit_work(&mut manager, &peers, &policy);
+}
+
+#[tokio::test(start_paused = true)]
+async fn lag_during_growth_retires_unmoved_rows_in_pages() {
+    let (mut manager, peers, mut feeds) = direct_clean_transition_manager(2, 0, None);
+    let policy = community_chain(0xFDE8_2102);
+    let rows = |range: std::ops::Range<u32>| {
+        range
+            .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, i + 100))
+            .collect()
+    };
+    for start in (0..2048).step_by(256) {
+        churn_fixture_source(&mut manager, rows(start..start + 256), vec![]);
+        clear_feeds(&mut feeds);
+    }
+    let (source, dest) = complete_prestage(&mut manager, peers[0], &policy);
+    let saved = &manager.prestaged_inventory.as_ref().unwrap().announce;
+    assert_eq!(saved.len(), 2048);
+    let tail = Arc::downgrade(&saved.last().unwrap().attributes);
+    churn_fixture_source(&mut manager, rows(2048..2064), vec![]);
+    clear_feeds(&mut feeds);
+    let before = visits();
+    let _reply = start_clean_transition(&mut manager, &peers, &policy);
+    while visits() == before {
+        assert_eq!(step_parked_transition(&mut manager).1, "continue");
+    }
+    assert_eq!(
+        manager.prestaged_inventory.as_ref().unwrap().announce.len(),
+        1
+    );
+    let refs = tail.strong_count();
+    tokio::time::advance(crate::manager::MAX_PRECOMMIT_POLICY_TRANSITION_OWNERSHIP).await;
+    assert_eq!(
+        step_parked_transition(&mut manager),
+        ("bounded", "fallback")
+    );
+    assert!(manager.optional_destination_retirement_active());
+    assert!(!manager.group_ribs.contains_key(&dest));
+    assert!(
+        peers
+            .iter()
+            .all(|&p| manager.grouped_member_of(p) == Some(source))
+    );
+    assert!(feeds.iter().all(mpsc::Receiver::is_empty));
+    assert_eq!(
+        manager.advance_optional_destination_retirement(),
+        crate::loc_rib::REGISTRATION_PAGE_SIZE
+    );
+    assert_eq!(
+        tail.strong_count(),
+        refs,
+        "growth tail must survive the first page"
+    );
+    drain_retirement(&mut manager);
+    assert!(tail.strong_count() < refs);
+}
+
+#[test]
+fn vanished_group_during_repair_refuses_the_inventory() {
+    use crate::manager::initial_member_replay::PacedFallbackCause;
+    use crate::manager::update_groups::PrestagedInventoryOutcome;
+
+    for remove_source in [false, true] {
+        let (mut manager, peers, _feeds) = direct_clean_transition_manager(2, 16, None);
+        let (source, dest) =
+            complete_prestage(&mut manager, peers[0], &community_chain(0xFDE8_2102));
+        churn_fixture_source(
+            &mut manager,
+            (1..8)
+                .map(|i| make_route_with_lp(fixture_prefix(i), OVERLAP_SOURCE, 200))
+                .collect(),
+            vec![],
+        );
+        assert!(
+            manager
+                .poll_prestaged_transition_inventory(source, dest, &[])
+                .is_none()
+        );
+        manager
+            .group_ribs
+            .remove(&if remove_source { source } else { dest });
+        assert!(matches!(
+            manager.poll_prestaged_transition_inventory(source, dest, &[]),
+            Some(PrestagedInventoryOutcome::Degraded(
+                PacedFallbackCause::GroupChanged
+            ))
+        ));
+        manager.discard_transition_inventory(&mut Some(dest));
+        assert!(manager.prestaged_inventory.is_none());
+        assert!(!manager.group_ribs.contains_key(&dest));
+        drain_retirement(&mut manager);
+    }
+}
+
+#[test]
 fn sparse_churn_bounds_fenced_payload_work() {
     let mut observed = Vec::new();
     for members in [8, 32] {
