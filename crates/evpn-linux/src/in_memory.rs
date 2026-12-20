@@ -2665,6 +2665,15 @@ impl InMemoryHandle {
             .insert(vni, probe);
     }
 
+    /// Set whether the instance probe resolves a bridge-attached VXLAN target.
+    pub fn set_probe_target_resolved(&self, vni: EvpnInstanceId, resolved: bool) {
+        self.state
+            .lock()
+            .expect("poisoned")
+            .probes
+            .set_target_resolved(vni, resolved);
+    }
+
     /// Pause one snapshot after it captures the kernel view. The caller waits
     /// for entry, then releases it after publishing the concurrent change.
     #[must_use]

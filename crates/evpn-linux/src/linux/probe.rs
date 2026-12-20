@@ -34,12 +34,17 @@ use crate::snapshot::{
     vlan_rows_contain,
 };
 
-use super::links::{BridgeLink, LinkCache, matching_svd_vxlan_ports};
+use super::links::{
+    BridgeLink, LinkCache, matching_svd_vxlan_ports, unique_fdb_vxlan_target_for_vni,
+};
 
 pub(crate) fn probe_instances(instances: &EvpnInstanceTable, cache: &LinkCache) -> InstanceProbes {
     let mut probes = InstanceProbes::new();
     for inst in instances.iter() {
-        probes.insert(inst.id, probe_one(inst, cache));
+        let verdict = probe_one(inst, cache);
+        let target_resolved = unique_fdb_vxlan_target_for_vni(cache, inst.id).is_ok();
+        probes.insert(inst.id, verdict);
+        probes.set_target_resolved(inst.id, target_resolved);
         // Surface the bridge MAC alongside the probe outcome when
         // the kernel reported one. SVI-MAC origination consumes this
         // via `InstanceDataplaneStatus.bridge_mac` rather than

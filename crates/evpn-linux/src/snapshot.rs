@@ -860,6 +860,7 @@ impl KernelFdbFlags {
 pub struct InstanceProbes {
     by_vni: BTreeMap<EvpnInstanceId, InstanceProbe>,
     bridge_macs: BTreeMap<EvpnInstanceId, MacAddress>,
+    resolved_targets: BTreeSet<EvpnInstanceId>,
 }
 
 impl InstanceProbes {
@@ -877,6 +878,24 @@ impl InstanceProbes {
     pub(crate) fn remove(&mut self, vni: EvpnInstanceId) {
         self.by_vni.remove(&vni);
         self.bridge_macs.remove(&vni);
+        self.resolved_targets.remove(&vni);
+    }
+
+    /// Record whether this probe could resolve the instance's VXLAN target,
+    /// independent of the instance readiness verdict.
+    pub(crate) fn set_target_resolved(&mut self, vni: EvpnInstanceId, resolved: bool) {
+        if resolved {
+            self.resolved_targets.insert(vni);
+        } else {
+            self.resolved_targets.remove(&vni);
+        }
+    }
+
+    /// `true` when this probe resolved a bridge-attached VXLAN target for
+    /// the instance, whether or not the instance is ready.
+    #[must_use]
+    pub fn target_resolved(&self, vni: EvpnInstanceId) -> bool {
+        self.resolved_targets.contains(&vni)
     }
 
     /// Record the kernel-reported bridge MAC for one instance. Surfaced
