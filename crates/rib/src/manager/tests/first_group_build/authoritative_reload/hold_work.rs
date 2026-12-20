@@ -7,6 +7,28 @@ const PAGE: usize = 1024;
 const BATCH1: usize = 128;
 const BATCH2: usize = 1_152;
 
+fn late_prefix() -> Prefix {
+    prefixes(60_000)[0]
+}
+
+thread_local! {
+    static POST_JOB_TURNS: std::cell::RefCell<Vec<(bool, bool, bool)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn observe_post_job_turns(manager: &RibManager) {
+    let read_served = manager.query_rx.is_empty()
+        && manager.parked_general.is_none()
+        && manager.release_general_reads.is_empty();
+    let late_some = manager.loc_rib.get(&late_prefix()).is_some();
+    let session_some = manager.current_session_id(peer_v4(EXTRA)).is_some();
+    POST_JOB_TURNS.with(|turns| {
+        turns
+            .borrow_mut()
+            .push((read_served, late_some, session_some));
+    });
+}
+
 #[expect(
     clippy::too_many_lines,
     reason = "one ordered scenario covers page counts, mid-build events and post-commit order"
@@ -40,7 +62,7 @@ async fn run_case(members: u8, rows: u16) {
     fleet.manager.handle_update(reload);
     assert!(fleet.manager.accepted_reload_build());
 
-    let late_prefix = prefixes(60_000)[0];
+    let late_prefix = late_prefix();
     let mut discovery_pages = 0_usize;
     let mut repair_pages = 0_usize;
     let mut repair_keys = 0_usize;
@@ -188,50 +210,48 @@ async fn run_case(members: u8, rows: u16) {
     assert!(fleet.manager.loc_rib.get(&late_prefix).is_none());
     assert!(fleet.manager.current_session_id(peer_v4(EXTRA)).is_some());
 
-    // After commit, the general read is served first, then the queued late
-    // input, then the queued session end.
-    fleet.manager.drain_general_queries_if_unfenced();
+    // After commit, drive the general read, queued late input and queued
+    // session end through the normal actor loop and record each turn.
+    let Fleet {
+        mut manager,
+        tx,
+        feeds: _feeds,
+        wire: _wire,
+        last_deltas: _last_deltas,
+    } = fleet;
+    POST_JOB_TURNS.with(|turns| turns.borrow_mut().clear());
+    manager.actor_turn_check = Some(observe_post_job_turns);
+    drop(tx);
+    drop(general_tx);
+    let end = Box::pin(manager.run_actor()).await;
     assert!(
         read_rx.try_recv().is_ok(),
         "general read was not served after commit"
     );
-    fleet.manager.parked.strict_fifo = true;
-    let (mut late_seen, mut session_down) = (false, false);
-    for _ in 0..128 {
-        if fleet.manager.primary_backlog() == 0 && fleet.manager.pending_route_batches.is_empty() {
-            break;
-        }
-        let progressed = fleet.manager.drain_ready_updates().await;
-        if fleet.manager.loc_rib.get(&late_prefix).is_some() && !late_seen {
-            assert!(
-                fleet.manager.current_session_id(peer_v4(EXTRA)).is_some(),
-                "late input overtook the queued session event"
-            );
-            late_seen = true;
-        }
-        if fleet.manager.current_session_id(peer_v4(EXTRA)).is_none() && !session_down {
-            assert!(late_seen, "session event overtook the queued late input");
-            session_down = true;
-        }
-        if late_seen && session_down {
-            break;
-        }
-        if !progressed
-            && fleet.manager.primary_backlog() == 0
-            && fleet.manager.pending_route_batches.is_empty()
-        {
-            break;
-        }
-    }
-    assert!(late_seen, "late input was lost");
-    assert!(session_down, "session event was lost");
+    let turns = POST_JOB_TURNS.with(|turns| std::mem::take(&mut *turns.borrow_mut()));
+    let first_late = turns
+        .iter()
+        .position(|(_, late_some, _)| *late_some)
+        .expect("late input was lost");
+    assert!(
+        turns[first_late].0,
+        "general read was not served before late input"
+    );
+    assert!(
+        turns[first_late].2,
+        "late input overtook the queued session event"
+    );
+    let first_session_gone = turns
+        .iter()
+        .position(|(_, _, session_some)| !session_some)
+        .expect("session event was lost");
+    assert!(
+        first_session_gone >= first_late,
+        "session event overtook the queued late input"
+    );
     for i in 0..u16::try_from(BATCH1 + BATCH2).unwrap() {
         let prefix = prefixes(i)[0];
-        let row = fleet
-            .manager
-            .loc_rib
-            .get(&prefix)
-            .expect("steady input was lost");
+        let row = end.loc_rib.get(&prefix).expect("steady input was lost");
         assert_eq!(
             (row.peer, row.local_pref()),
             (peer_v4(OTHER), 230),

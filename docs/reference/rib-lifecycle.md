@@ -1471,19 +1471,19 @@ session end behind a claimed export-policy change:
 
 ### What paced source departure and reload builds hold
 
-A large source departure and an accepted export-policy reload build page their work, but neither has a limit in seconds; the page limits below bound one poll, not the job's length.
+A large source departure or an accepted export-policy reload build splits its work into pages, but neither has a limit in seconds. Page limits bound one poll, not the job's length.
 
 | Source departure | While the job is live |
 | --- | --- |
-| Still answered | Readiness between polls; installed export-chain reads and unicast best-path lookups for families the job does not hold; one unrelated unicast UPDATE between pages. |
+| Still answered | Readiness between polls. Between pages, eligible installed-chain reads can pass; best-path lookups and receiver-free explanations can pass for families the job does not hold, subject to pending teardown and expiry ordering. One unrelated unicast UPDATE can pass between pages. |
 | Waits | Session changes, commands, other reads and summaries, resyncs, replays, builds, End-of-RIB markers, and timers that would send anything. Graceful-restart, LLGR, refresh-window and selection timers keep their original deadlines. |
 
 | Accepted reload build | While the job is live |
 | --- | --- |
-| Still answered | Readiness; acceptance-time summaries for the moved peers (unrelated summaries stay live); ordinary unicast UPDATEs from other peers, applied under the old policy between pages. |
-| Waits | General reads, session changes, End-of-RIB, refresh and policy commands, other paced jobs, and commit. An unsealed build can expire a timer between pages; a sealed commit holds sending timers. |
+| Still answered | Readiness. Affected peers and members of touched groups retain acceptance-time summaries; unrelated summaries stay live. Ordinary unicast UPDATEs from other peers apply under the old policy between pages. Initial replays, resyncs and marker retries can progress before the build starts holding the queue for commit. |
+| Waits | General reads, session changes, incoming End-of-RIB, refresh and policy commands, and commit. Before the build holds the queue for commit, a due timer can fire between pages. Once it holds the queue, only non-sending End-of-RIB hold and conditional-advertisement expiry can run; graceful-restart, LLGR, refresh and selection expiry wait. |
 
-Turns grow with the table and receiver count. Source departure takes one input page per 1,024 source slots, then one per 1,024 prefix-conflict keys, plus key and member pages sized by the receiver count and one private page per 1,024 entries. A reload build takes one page per 1,024 Loc-RIB physical buckets, plus one page per 1,024 owed repair keys, then one commit turn. Expect duration proportional to these counts, not a fixed timeout.
+Turns grow with the table and receiver count. Source departure input pages visit up to 1,024 source slots or conflict keys; private pages spend up to 1,024 retirement units; delivery width depends on receiver shape and queue pressure. A reload build construction page visits at most 1,024 physical Loc-RIB buckets or repair keys, and input during the build can add repair pages. Its final inventory comparison, membership changes and outbound commit run together without paging in one turn that grows with the table size and the number of clients. Expect duration proportional to these counts, not a fixed timeout.
 
 ## Invariants
 
