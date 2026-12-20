@@ -3337,7 +3337,7 @@ the `BgpMaxPrefixLimitExceeded` counter alert pages on the breach and resolves
 |--------|-------------------|
 | `bgp_session_event_source_dropped_total{kind,reason}` | Session `state_change` or `notification` events dropped before peer-manager publication because the bounded source channel was `channel_full` or `channel_closed`. All four bounded series exist at zero from startup. |
 | `bgp_session_event_history_evicted_total` | Session lifecycle events evicted from the bounded `ListSessionEvents` ring (4096 events, all peers). Repeated pre-Established `state_change` rows go first, so a rise means rows were dropped and retry rows can be missing; other event types newer than `oldest_retained_unix_ms` in the `ListSessionEvents` response are retained |
-| `bgp_event_stream_lagged_total{service,source}` | Events skipped because a live stream subscriber fell behind the bounded broadcast channel. `service` is `watch_events`; `source` is `route`, `session`, `policy`, `evpn`, `dataplane`, `dataplane_route`, or `bfd` where applicable |
+| `bgp_event_stream_lagged_total{service,source}` | Events missed by a live subscriber or by a shared FIB or BFD bridge. Bridge losses count once, regardless of watcher count. `service` is `watch_events`; `source` is `route`, `session`, `policy`, `evpn`, `dataplane`, `dataplane_route`, or `bfd` where applicable |
 | `bgp_event_stream_subscribers{service,source}` | Current live stream subscriber count by service/source |
 | `bgp_route_event_history_depth` | Current number of unicast route events retained for `ListRouteEvents` / `rbgp events` history queries |
 | `bgp_route_event_history_capacity` | Fixed capacity of the bounded unicast route-event history ring |
@@ -3349,8 +3349,8 @@ consuming further incremental state events. For `notification`, consult the
 structured daemon logs for the corresponding BGP NOTIFICATION or local
 teardown cause.
 `WatchEvents` is a live tail, not a durable queue. Non-zero
-`bgp_event_stream_lagged_total` means at least one live subscriber fell behind
-after the event reached the peer manager; open a new live watch, then take a fresh
+`bgp_event_stream_lagged_total` means a subscriber or shared bridge fell behind.
+On a `stream_lagged` warning, open a new live watch, then take a fresh
 snapshot or `ListRouteEvents` query. There is no durable event cursor: a
 consumer that reconnects opens and buffers a new watch before re-reading state,
 because separate RPCs give no atomic handoff and a change between a state read
@@ -3691,7 +3691,7 @@ sum by (result, authn, listener_max_tier) (
   increase(bgp_grpc_authz_decisions_total{tier="operator_only"}[5m])
 )
 
-# Slow live-stream consumers missing events.
+# Events missed by live subscribers or shared bridges.
 sum by (service, source) (
   increase(bgp_event_stream_lagged_total[5m])
 )

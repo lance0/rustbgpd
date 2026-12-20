@@ -2078,7 +2078,7 @@ impl BgpMetrics {
         let event_stream_lagged = IntCounterVec::new(
             Opts::new(
                 "bgp_event_stream_lagged_total",
-                "Events missed by slow live event-stream subscribers by service and source.",
+                "Events missed by live stream subscribers or shared event bridges by service and source.",
             ),
             &["service", "source"],
         )
@@ -6235,7 +6235,7 @@ impl BgpMetrics {
         }
     }
 
-    /// Record events missed by a slow live event-stream subscriber.
+    /// Record events missed by a live subscriber or a shared event bridge.
     pub fn record_event_stream_lagged(&self, service: &str, source: &str, missed: u64) {
         if missed == 0 {
             return;
