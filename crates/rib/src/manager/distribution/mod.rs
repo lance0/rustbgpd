@@ -1684,6 +1684,7 @@ pub(super) struct PendingCleanPolicyTransition {
     replacements: Vec<PeerExportPolicyReplacement>,
     original_member_count: usize,
     pub(super) deferred: Vec<PeerId>,
+    pub(super) deferred_matches_prepared: bool,
     unlimited_exemplar: Option<usize>,
     reply: Option<
         tokio::sync::oneshot::Sender<Result<crate::update::ExportPolicyCohortOutcome, String>>,
@@ -2084,6 +2085,7 @@ impl PendingCleanPolicyTransition {
             source_batch: None,
             original_member_count: replacements.len(),
             deferred: Vec::new(),
+            deferred_matches_prepared: true,
             unlimited_exemplar: None,
             replacements,
             reply,
@@ -2379,6 +2381,15 @@ impl PendingCleanPolicyTransition {
         match self.phase.as_ref() {
             Some(CleanPolicyTransitionPhase::CommitMembers { cursor, .. }) => Some(*cursor),
             _ => None,
+        }
+    }
+
+    pub(super) fn classified_destination(&self) -> Option<usize> {
+        match self.phase.as_ref()? {
+            CleanPolicyTransitionPhase::Classify { .. } => None,
+            CleanPolicyTransitionPhase::StageDestination { destination, .. }
+            | CleanPolicyTransitionPhase::BuildInventory { destination, .. } => Some(*destination),
+            _ => self.sealed_pair().map(|(_, destination)| destination),
         }
     }
 
@@ -4090,6 +4101,11 @@ impl RibManager {
                         let peer = replacement.peer;
                         let refusal = if seen.insert(peer) {
                             if manager.set_aside_limited_mover(peer, true) {
+                                pending.deferred_matches_prepared &= manager
+                                    .deferred_mover_matches_prepared(
+                                        peer,
+                                        replacement.export_policy.as_ref(),
+                                    );
                                 pending.deferred.push(peer);
                                 continue;
                             }
@@ -10516,13 +10532,21 @@ impl RibManager {
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
             return false;
         }
-        // Keep a matching completed Prepare owned until the inventory commits,
-        // and keep an unrelated keyed Prepare owned for its own cohort or
-        // exact-id settlement.
-        if self.prepared_clean_batch.is_none()
-            && let Some(prepared) = self.prepared_destination.take_if(|gid| *gid != destination)
-        {
-            let _ = self.discard_uncommitted_policy_transition_group(prepared);
+        // Keep a matching completed Prepare owned until the inventory commits;
+        // retire a stale mismatched Prepare (e.g. a peer changed group in the
+        // seam) in pages when the optional slot is free.
+        if let Some(prepared) = self.prepared_destination.take_if(|gid| *gid != destination) {
+            self.prepared_clean_batch = None;
+            if self
+                .group_ribs
+                .get(&prepared)
+                .is_some_and(|group| group.members.is_empty())
+                && self.first_group_slot_available_ignoring_prepared()
+            {
+                self.retire_cancelled_optional_destination(prepared, None);
+            } else {
+                let _ = self.discard_uncommitted_policy_transition_group(prepared);
+            }
         }
         let Some(&exemplar) = members.first() else {
             self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);

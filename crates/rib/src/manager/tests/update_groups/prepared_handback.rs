@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::PeerExportPolicyReplacement;
+use crate::loc_rib::REGISTRATION_PAGE_SIZE;
 use crate::manager::slice_timing::group_work;
 use crate::update::{CohortPreparation, DestinationPreparation, ExportPolicyCohortOutcome};
 use rustbgpd_policy::NextHopAction;
@@ -1677,27 +1678,83 @@ async fn member_departure_during_paged_source_retirement_leaves_no_table_and_fre
     }
 }
 
-/// 7. Reversed source-group order: a lower-gid eBGP cohort moves to an already
-/// occupied destination in the same authoritative batch as a higher-gid iBGP
-/// cohort that owns the handed-back prepared destination. The first cohort must
-/// leave the unrelated prepared table intact (zero synchronous retirement) so
-/// the second cohort adopts it with zero rebuilds.
-#[tokio::test]
-#[expect(
-    clippy::too_many_lines,
-    reason = "sets up mixed eBGP/iBGP cohorts in reverse gid order and checks retirement, builds, and wire parity"
-)]
-async fn unrelated_prepared_table_survives_occupied_lower_gid_cohort_and_is_adopted() {
-    use crate::manager::slice_timing::checkpoints;
+struct MixedProfileFixture {
+    manager: RibManager,
+    ebgp_peers: [PeerId; 2],
+    ebgp_incumbent: Option<PeerId>,
+    ibgp_peers: [PeerId; 2],
+    writers: Vec<mpsc::Receiver<OutboundRouteUpdate>>,
+    views: Vec<WireView>,
+}
 
-    const ROWS: u32 = 4_096;
+fn prepare_destination_staged(
+    manager: &mut RibManager,
+    batch_id: NonZeroU64,
+    peer: PeerId,
+    policy: &PolicyChain,
+    expected: DestinationPreparation,
+) -> usize {
+    let (reply, mut prep_rx) = oneshot::channel();
+    manager.prepare_export_policy_destination(Some(batch_id), peer, Some(policy), reply);
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+    assert_eq!(prep_rx.try_recv().unwrap(), Ok(expected));
+    manager.prepared_destination.expect("prepared destination")
+}
 
-    let old = one_row_tag_chain(0xFDE8_2101);
-    let new = one_row_tag_chain(0xFDE8_2102);
-    let batch_id = NonZeroU64::new(704).unwrap();
+fn register_mixed_peer(
+    manager: &mut RibManager,
+    ip: Ipv4Addr,
+    owner: u64,
+    is_ebgp: bool,
+    rr_client: bool,
+    policy: &PolicyChain,
+) -> (PeerId, mpsc::Receiver<OutboundRouteUpdate>) {
+    let peer = peer_v4(ip);
+    manager.handle_update(RibUpdate::SetPeerExportEncoder {
+        peer,
+        session_id: 0,
+        encoder: Arc::new(CohortExactEncoder {
+            owner,
+            profile: 42,
+            max_len: 65_535,
+            generation: AtomicUsize::new(0),
+            advance_generation: false,
+            probes: Arc::new(AtomicUsize::new(0)),
+            reuses: Arc::new(AtomicUsize::new(0)),
+        }),
+    });
+    let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer,
+        session_id: 0,
+        peer_asn: if is_ebgp { 65_200 } else { 65_000 },
+        peer_router_id: ip,
+        outbound_tx,
+        export_policy: Some(policy.clone()),
+        sendable_families: ipv4_sendable(),
+        is_ebgp,
+        route_reflector_client: rr_client,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    let _ = outbound_rx.try_recv();
+    (peer, outbound_rx)
+}
 
-    // Register eBGP movers FIRST (lower source gid), plus an unchanged eBGP
-    // incumbent already in the eBGP `new` destination so that destination is occupied.
+fn mixed_profile_fixture(
+    rows: u32,
+    old: &PolicyChain,
+    new: &PolicyChain,
+    occupy_ebgp_dest: bool,
+) -> MixedProfileFixture {
     let (_tx, rx) = mpsc::channel(64);
     let mut manager = RibManager::new(
         rx,
@@ -1706,6 +1763,7 @@ async fn unrelated_prepared_table_survives_occupied_lower_gid_cohort_and_is_adop
         Some(Ipv4Addr::new(10, 0, 0, 1)),
         BgpMetrics::new(),
     );
+    manager.first_group_build_min_routes = 1;
     let source_peer = peer_v4(OVERLAP_SOURCE);
     let (src_tx, _src_rx) = mpsc::channel(8);
     manager.handle_update(RibUpdate::PeerUp {
@@ -1728,91 +1786,320 @@ async fn unrelated_prepared_table_survives_occupied_lower_gid_cohort_and_is_adop
         negotiated_llgr_families: vec![],
     });
 
-    let probes = Arc::new(AtomicUsize::new(0));
-    let reuses = Arc::new(AtomicUsize::new(0));
-    let mut register =
-        |ip: Ipv4Addr, owner: u64, is_ebgp: bool, rr_client: bool, policy: &PolicyChain| {
-            let peer = peer_v4(ip);
-            manager.handle_update(RibUpdate::SetPeerExportEncoder {
-                peer,
-                session_id: 0,
-                encoder: Arc::new(CohortExactEncoder {
-                    owner,
-                    profile: 42,
-                    max_len: 65_535,
-                    generation: AtomicUsize::new(0),
-                    advance_generation: false,
-                    probes: Arc::clone(&probes),
-                    reuses: Arc::clone(&reuses),
-                }),
-            });
-            let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
-            manager.handle_update(RibUpdate::PeerUp {
-                supersedes: None,
-                peer,
-                session_id: 0,
-                peer_asn: if is_ebgp { 65_200 } else { 65_000 },
-                peer_router_id: ip,
-                outbound_tx,
-                export_policy: Some(policy.clone()),
-                sendable_families: ipv4_sendable(),
-                is_ebgp,
-                route_reflector_client: rr_client,
-                orr_vantage: None,
-                per_client_best: false,
-                interpret_rfc1997: true,
-                add_path_send_families: vec![],
-                add_path_send_max: 0,
-                negotiated_orf_recv: vec![],
-                negotiated_llgr_families: vec![],
-            });
-            let _ = outbound_rx.try_recv();
-            (peer, outbound_rx)
-        };
+    let mut reg = |ip, owner, is_ebgp, rr_client, policy| {
+        register_mixed_peer(&mut manager, ip, owner, is_ebgp, rr_client, policy)
+    };
+    // Register eBGP movers FIRST so their source gid is strictly lower than iBGP.
+    let (ebgp_0, ebgp_writer_0) = reg(Ipv4Addr::new(10, 43, 0, 1), 1, true, false, old);
+    let (ebgp_1, ebgp_writer_1) = reg(Ipv4Addr::new(10, 43, 0, 2), 2, true, false, old);
+    let (_ebgp_stayer, mut stayer_writer) = reg(Ipv4Addr::new(10, 43, 0, 4), 6, true, false, old);
+    let incumbent = occupy_ebgp_dest.then(|| reg(Ipv4Addr::new(10, 43, 0, 3), 3, true, false, new));
+    let (ibgp_0, ibgp_writer_0) = reg(Ipv4Addr::new(10, 43, 1, 1), 4, false, true, old);
+    let (ibgp_1, ibgp_writer_1) = reg(Ipv4Addr::new(10, 43, 1, 2), 5, false, true, old);
 
-    let (ebgp_0, ebgp_writer_0) = register(Ipv4Addr::new(10, 43, 0, 1), 1, true, false, &old);
-    let (ebgp_1, ebgp_writer_1) = register(Ipv4Addr::new(10, 43, 0, 2), 2, true, false, &old);
-    let (_ebgp_stayer, mut stayer_writer) =
-        register(Ipv4Addr::new(10, 43, 0, 4), 6, true, false, &old);
-    let (ebgp_incumbent, incumbent_writer) =
-        register(Ipv4Addr::new(10, 43, 0, 3), 3, true, false, &new);
-    let (ibgp_0, ibgp_writer_0) = register(Ipv4Addr::new(10, 43, 1, 1), 4, false, true, &old);
-    let (ibgp_1, ibgp_writer_1) = register(Ipv4Addr::new(10, 43, 1, 2), 5, false, true, &old);
-    let ebgp_peers = [ebgp_0, ebgp_1];
-    let ibgp_peers = [ibgp_0, ibgp_1];
-    let mut writers = vec![
-        ebgp_writer_0,
-        ebgp_writer_1,
-        incumbent_writer,
-        ibgp_writer_0,
-        ibgp_writer_1,
-    ];
-    let mut views = populate_rows(&mut manager, &mut writers, ROWS);
+    let mut writers = vec![ebgp_writer_0, ebgp_writer_1, ibgp_writer_0, ibgp_writer_1];
+    let ebgp_incumbent = incumbent.map(|(peer, writer)| {
+        writers.push(writer);
+        peer
+    });
+    let views = populate_rows(&mut manager, &mut writers, rows);
     while stayer_writer.try_recv().is_ok() {}
     settle_fixture_startup(&mut manager);
 
     let ebgp_source = manager.grouped_member_of(ebgp_0).unwrap();
-    let ebgp_dest = manager.grouped_member_of(ebgp_incumbent).unwrap();
     let ibgp_source = manager.grouped_member_of(ibgp_0).unwrap();
     assert!(
         ebgp_source < ibgp_source,
         "eBGP cohort must have the lower source gid ({ebgp_source} vs {ibgp_source})"
     );
-    assert_ne!(ebgp_source, ebgp_dest);
+
+    MixedProfileFixture {
+        manager,
+        ebgp_peers: [ebgp_0, ebgp_1],
+        ebgp_incumbent,
+        ibgp_peers: [ibgp_0, ibgp_1],
+        writers,
+        views,
+    }
+}
+
+fn drain_optional_retirement_bounded(manager: &mut RibManager) -> (usize, usize) {
+    let mut pages = 0;
+    let mut peak = 0;
+    while manager.optional_destination_retirement_active() {
+        let charged = manager.advance_optional_destination_retirement();
+        assert!(
+            charged <= REGISTRATION_PAGE_SIZE,
+            "retirement page exceeded one page: {charged} > {REGISTRATION_PAGE_SIZE}"
+        );
+        peak = peak.max(charged);
+        pages += 1;
+        assert!(pages < 512, "optional retirement did not terminate");
+    }
+    (pages, peak)
+}
+
+/// 7a. Mixed profiles, both destinations new, lower source gid first: Clean
+/// falls back during Classify (`GroupChanged`) with `prepared_batch: None`, so
+/// `PeerManager` discards the prepared higher-gid table in pages first (`<= 1`
+/// page freed per turn) and then each authoritative cohort builds in pages with
+/// zero synchronous builds.
+#[tokio::test]
+async fn mixed_profile_both_cold_lower_gid_first_discards_and_builds_in_pages() {
+    use crate::manager::first_group_build::authoritative_reload_build_pages;
+
+    const ROWS: u32 = 4_096;
+
+    let old = one_row_tag_chain(0xFDE8_2101);
+    let new = one_row_tag_chain(0xFDE8_2102);
+    let batch_id = NonZeroU64::new(705).unwrap();
+
+    let MixedProfileFixture {
+        mut manager,
+        ebgp_peers,
+        ibgp_peers,
+        mut writers,
+        mut views,
+        ..
+    } = mixed_profile_fixture(ROWS, &old, &new, false);
 
     // Prepare the HIGHER-gid iBGP cohort's cold destination, then submit a
-    // mixed-source Clean batch (which falls back on GroupChanged before
-    // consuming the prepared gid, handing it back with batch_id).
-    let (reply, mut prep_rx) = oneshot::channel();
-    manager.prepare_export_policy_destination(Some(batch_id), ibgp_0, Some(&new), reply);
-    while manager.pending_destination_prestage.is_some() {
-        manager.advance_destination_prestage();
-    }
-    assert_eq!(
-        prep_rx.try_recv().unwrap(),
-        Ok(DestinationPreparation::Staged)
+    // mixed-profile Clean batch.
+    let prepared_gid = prepare_destination_staged(
+        &mut manager,
+        batch_id,
+        ibgp_peers[0],
+        &new,
+        DestinationPreparation::Staged,
     );
-    let prepared_gid = manager.prepared_destination.expect("prepared iBGP dest");
+
+    let mut all_movers = Vec::with_capacity(4);
+    all_movers.extend_from_slice(&ibgp_peers);
+    all_movers.extend_from_slice(&ebgp_peers);
+    let (reply, mut clean_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(batch_id)),
+        replacements: batch_replacements(&all_movers, &new),
+        reply,
+    });
+    let mut manager = run_clean_to_completion(manager).await;
+    let outcome = clean_rx.try_recv().unwrap().unwrap();
+    assert_eq!(
+        outcome,
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None,
+        },
+        "mixed-profile Classify fallback must not hand back the prepared table"
+    );
+
+    // Mirror PeerManager's `else` branch: discard in pages before authoritative
+    // apply, keeping rows freed per turn within one page.
+    manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: ibgp_peers[0],
+        export_policy: Some(new.clone()),
+        prepared_batch: None,
+    });
+    assert!(manager.optional_destination_retirement_active());
+    let (ret_pages, peak_freed) = drain_optional_retirement_bounded(&mut manager);
+    assert!(
+        ret_pages > 1,
+        "prepared table must retire in multiple pages (pages={ret_pages})"
+    );
+    assert!(peak_freed <= REGISTRATION_PAGE_SIZE);
+    assert!(!manager.group_ribs.contains_key(&prepared_gid));
+    assert!(manager.first_group_slot_available());
+
+    // Authoritative batches for lower-gid eBGP first, then higher-gid iBGP:
+    // both build in pages with zero synchronous builds.
+    let work_before = group_work();
+    let pages_before = authoritative_reload_build_pages();
+    for cohort in [&ebgp_peers[..], &ibgp_peers[..]] {
+        let (reply, mut auth_rx) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: batch_replacements(cohort, &new),
+            reply,
+        });
+        assert!(
+            manager.accepted_reload_build(),
+            "each single-source cold cohort must take a paged reload build"
+        );
+        while manager.accepted_reload_build() {
+            manager.advance_first_group_build();
+        }
+        assert_eq!(auth_rx.try_recv().unwrap(), Ok(vec![]));
+        if manager.optional_destination_retirement_active() {
+            drain_optional_retirement_bounded(&mut manager);
+        }
+    }
+    let work_after = group_work();
+    let build_pages = authoritative_reload_build_pages() - pages_before;
+
+    assert_eq!(
+        work_delta(&work_before, &work_after, "synchronous_group_builds"),
+        0,
+        "neither cold cohort may build synchronously after paged discard"
+    );
+    assert!(
+        build_pages > 1,
+        "both cohorts must build in pages (build_pages={build_pages})"
+    );
+    assert_no_memberless_groups(&manager);
+    assert!(manager.first_group_slot_available());
+
+    for (writer, view) in writers.iter_mut().zip(&mut views) {
+        apply_wire_updates(writer, view);
+        assert_eq!(view.len(), ROWS as usize);
+        assert!(view[&(Prefix::V4(row(0)), 0)].3.contains(&0xFDE8_2102));
+    }
+}
+
+/// 7b. Mixed profiles, both destinations new, lower source gid first, with all
+/// members of the prepared higher-gid cohort departing after the fallback:
+/// Clean returns `prepared_batch: None`, `PeerManager` discards the prepared
+/// table in pages first, and the single combined authoritative batch (whose
+/// only surviving members are the lower-gid cohort) builds in pages with zero
+/// synchronous builds instead of hitting `SlotBusy`.
+#[tokio::test]
+async fn mixed_profile_both_cold_prepared_cohort_departs_survivor_builds_in_pages() {
+    use crate::manager::first_group_build::authoritative_reload_build_pages;
+
+    const ROWS: u32 = 4_096;
+
+    let old = one_row_tag_chain(0xFDE8_2101);
+    let new = one_row_tag_chain(0xFDE8_2102);
+    let batch_id = NonZeroU64::new(706).unwrap();
+
+    let MixedProfileFixture {
+        mut manager,
+        ebgp_peers,
+        ibgp_peers,
+        mut writers,
+        mut views,
+        ..
+    } = mixed_profile_fixture(ROWS, &old, &new, false);
+
+    let _ = prepare_destination_staged(
+        &mut manager,
+        batch_id,
+        ibgp_peers[0],
+        &new,
+        DestinationPreparation::Staged,
+    );
+
+    let mut all_movers = Vec::with_capacity(4);
+    all_movers.extend_from_slice(&ibgp_peers);
+    all_movers.extend_from_slice(&ebgp_peers);
+    let (reply, mut clean_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(batch_id)),
+        replacements: batch_replacements(&all_movers, &new),
+        reply,
+    });
+    let mut manager = run_clean_to_completion(manager).await;
+    assert_eq!(
+        clean_rx.try_recv().unwrap().unwrap(),
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None,
+        },
+        "mixed-profile fallback must not retain the prepared table across authoritative apply"
+    );
+
+    // Discard in pages as PeerManager's `else` branch does, and drop every
+    // member of the prepared iBGP cohort before the authoritative batch runs.
+    manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: ibgp_peers[0],
+        export_policy: Some(new.clone()),
+        prepared_batch: None,
+    });
+    let (ret_pages, peak_freed) = drain_optional_retirement_bounded(&mut manager);
+    assert!(ret_pages > 1);
+    assert!(peak_freed <= REGISTRATION_PAGE_SIZE);
+
+    for &peer in &ibgp_peers {
+        manager.handle_update(RibUpdate::PeerDown {
+            peer,
+            session_id: 0,
+        });
+    }
+
+    let work_before = group_work();
+    let pages_before = authoritative_reload_build_pages();
+    let (reply, mut auth_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&all_movers, &new),
+        reply,
+    });
+    assert!(
+        manager.accepted_reload_build(),
+        "surviving eBGP cohort must start a paged reload build rather than hitting SlotBusy"
+    );
+    while manager.accepted_reload_build() {
+        manager.advance_first_group_build();
+    }
+    assert_eq!(auth_rx.try_recv().unwrap(), Ok(vec![]));
+    let work_after = group_work();
+    let build_pages = authoritative_reload_build_pages() - pages_before;
+
+    assert_eq!(
+        work_delta(&work_before, &work_after, "synchronous_group_builds"),
+        0,
+        "surviving cohort must not build synchronously"
+    );
+    assert!(
+        build_pages > 1,
+        "surviving cohort must build in pages (build_pages={build_pages})"
+    );
+    assert_no_memberless_groups(&manager);
+    assert!(manager.first_group_slot_available());
+
+    for (writer, view) in writers[..2].iter_mut().zip(&mut views[..2]) {
+        apply_wire_updates(writer, view);
+        assert_eq!(view.len(), ROWS as usize);
+        assert!(view[&(Prefix::V4(row(0)), 0)].3.contains(&0xFDE8_2102));
+    }
+}
+
+/// 7c. Reversed source-group order with an occupied lower-gid destination
+/// (former test A): Clean falls back during Classify (`GroupChanged`) with
+/// `prepared_batch: None`, matching `main`: `PeerManager` discards the prepared
+/// higher-gid table in pages first (`<= 1` page freed per turn, 5 pages at
+/// 4,096 rows), then the authoritative batch runs on a clean slot.
+///
+/// Main comparison at 4,096 rows (`eca3a2d9c`):
+/// - Pre-apply `Discard`: `optional_retirement_pages = 5`, `peak_rows_freed <= 1,024`,
+///   `ret_delta` during `handle_update(Discard) < 4,096` (detached, not drained inline).
+/// - Combined `ReplacePeerExportPoliciesAuthoritatively` spanning 2 source groups:
+///   `reload_build_pair` returns `None` (`IneligibleShape`) on `main` too, so
+///   `synchronous_group_builds = 1` (rebuilding `ibgp_dest`), `authoritative_reload_build_pages = 0`.
+#[tokio::test]
+async fn mixed_profile_occupied_lower_gid_discards_prepared_table_in_pages_as_on_main() {
+    use crate::manager::slice_timing::checkpoints;
+
+    const ROWS: u32 = 4_096;
+
+    let old = one_row_tag_chain(0xFDE8_2101);
+    let new = one_row_tag_chain(0xFDE8_2102);
+    let batch_id = NonZeroU64::new(704).unwrap();
+
+    let MixedProfileFixture {
+        mut manager,
+        ebgp_peers,
+        ebgp_incumbent,
+        ibgp_peers,
+        mut writers,
+        mut views,
+    } = mixed_profile_fixture(ROWS, &old, &new, true);
+    let ebgp_dest = manager.grouped_member_of(ebgp_incumbent.unwrap()).unwrap();
+
+    // Prepare the HIGHER-gid iBGP cohort's cold destination, then submit a
+    // mixed-profile Clean batch (which falls back on GroupChanged during Classify).
+    let prepared_gid = prepare_destination_staged(
+        &mut manager,
+        batch_id,
+        ibgp_peers[0],
+        &new,
+        DestinationPreparation::Staged,
+    );
     assert_ne!(prepared_gid, ebgp_dest);
 
     let mut all_movers = Vec::with_capacity(4);
@@ -1828,16 +2115,38 @@ async fn unrelated_prepared_table_survives_occupied_lower_gid_cohort_and_is_adop
     assert_eq!(
         clean_rx.try_recv().unwrap().unwrap(),
         ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
-            prepared_batch: Some(batch_id),
-        }
+            prepared_batch: None,
+        },
+        "mixed-profile fallback must return prepared_batch: None so PeerManager discards first"
     );
-    assert_eq!(manager.prepared_destination, Some(prepared_gid));
-    assert_eq!(manager.prepared_clean_batch, Some(batch_id));
 
-    // Apply both cohorts authoritatively: eBGP (lower gid, occupied dest) runs
-    // first, followed by iBGP (higher gid, dest == prepared_gid).
-    let work_before = group_work();
+    // Pre-apply discard retires the prepared table in pages without draining it
+    // inline, matching `main`.
     let ret_before = checkpoints().get("retirement").copied().unwrap_or(0);
+    manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: ibgp_peers[0],
+        export_policy: Some(new.clone()),
+        prepared_batch: None,
+    });
+    let ret_delta = checkpoints().get("retirement").copied().unwrap_or(0) - ret_before;
+    assert!(
+        ret_delta < ROWS as usize,
+        "discard must detach rather than draining inline (ret_delta={ret_delta})"
+    );
+    let (ret_pages, peak_freed) = drain_optional_retirement_bounded(&mut manager);
+    assert_eq!(
+        ret_pages, 5,
+        "4,096-row prepared table retires in 5 bounded pages, matching main"
+    );
+    assert_eq!(peak_freed, REGISTRATION_PAGE_SIZE);
+    assert!(manager.prepared_destination.is_none());
+    assert!(manager.prepared_clean_batch.is_none());
+    assert!(manager.first_group_slot_available());
+
+    // Combined authoritative batch matches `main`: lower-gid eBGP joins its
+    // occupied destination; higher-gid iBGP rebuilds (1 build, same as main
+    // because a 2-source-group command is ineligible for `reload_build_pair`).
+    let work_before = group_work();
     let (reply, mut auth_rx) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: batch_replacements(&all_movers, &new),
@@ -1845,36 +2154,19 @@ async fn unrelated_prepared_table_survives_occupied_lower_gid_cohort_and_is_adop
     });
     assert_eq!(auth_rx.try_recv().unwrap(), Ok(vec![]));
     let work_after = group_work();
-    let ret_delta = checkpoints().get("retirement").copied().unwrap_or(0) - ret_before;
-
     assert_eq!(
         work_delta(&work_before, &work_after, "synchronous_group_builds"),
-        0,
-        "higher-gid iBGP cohort must adopt its prepared table rather than rebuilding it"
+        1,
+        "combined two-source authoritative batch matches main (1 rebuild for iBGP)"
     );
+    assert_eq!(manager.grouped_member_of(ebgp_peers[0]), Some(ebgp_dest));
+    assert_eq!(manager.grouped_member_of(ebgp_peers[1]), Some(ebgp_dest));
     assert_eq!(
-        work_delta(&work_before, &work_after, "group_staged_key"),
-        0,
-        "no routes may be restaged when the prepared table survives the lower-gid cohort"
+        manager.grouped_member_of(ibgp_peers[0]),
+        manager.grouped_member_of(ibgp_peers[1])
     );
-    assert!(
-        ret_delta < ROWS as usize,
-        "unrelated prepared table must not be retired synchronously (ret_delta={ret_delta})"
-    );
-    assert_eq!(manager.grouped_member_of(ebgp_0), Some(ebgp_dest));
-    assert_eq!(manager.grouped_member_of(ebgp_1), Some(ebgp_dest));
-    assert_eq!(manager.grouped_member_of(ibgp_0), Some(prepared_gid));
-    assert_eq!(manager.grouped_member_of(ibgp_1), Some(prepared_gid));
-    assert!(manager.prepared_destination.is_none());
-
-    manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
-        peer: ibgp_0,
-        export_policy: Some(new.clone()),
-        prepared_batch: Some(batch_id),
-    });
-    assert!(manager.prepared_clean_batch.is_none());
     if manager.optional_destination_retirement_active() {
-        drain_optional_retirement(&mut manager);
+        drain_optional_retirement_bounded(&mut manager);
     }
     assert_no_memberless_groups(&manager);
     assert!(manager.first_group_slot_available());
@@ -1886,5 +2178,201 @@ async fn unrelated_prepared_table_survives_occupied_lower_gid_cohort_and_is_adop
             view[&(Prefix::V4(row(0)), 0)].3.contains(&0xFDE8_2102),
             "row(0) must carry the new community tag"
         );
+    }
+}
+
+/// 7d. Rule 2 (`CommittedExcept` with `shared == 0`): when all movers are
+/// deferred limited peers spanning mixed profiles (not all mapping to the
+/// prepared destination), Clean returns `prepared_batch: None` and settles the
+/// prepared table in pages immediately instead of handing it back or leaking it.
+#[tokio::test]
+async fn all_deferred_mixed_profile_settles_prepared_table_in_pages_and_returns_none() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    const ROWS: u32 = 4_096;
+
+    let old = one_row_tag_chain(0xFDE8_2101);
+    let new = one_row_tag_chain(0xFDE8_2102);
+    let batch_id = NonZeroU64::new(707).unwrap();
+
+    let MixedProfileFixture {
+        mut manager,
+        ebgp_peers,
+        ibgp_peers,
+        ..
+    } = mixed_profile_fixture(ROWS, &old, &new, false);
+
+    // Give all four movers outbound prefix limits and mark them dirty so
+    // Classify sets every mover aside (`shared == 0`, `CommittedExcept`).
+    let mut all_movers = Vec::with_capacity(4);
+    all_movers.extend_from_slice(&ibgp_peers);
+    all_movers.extend_from_slice(&ebgp_peers);
+    let rows: Vec<_> = all_movers
+        .iter()
+        .map(|&id| (id, Some(65_535), None))
+        .collect();
+    prepare(&mut manager, 1, limit_config(&rows, &[])).unwrap();
+    apply(&mut manager, 1, true).unwrap();
+
+    let prepared_gid = prepare_destination_staged(
+        &mut manager,
+        batch_id,
+        ibgp_peers[0],
+        &new,
+        DestinationPreparation::Staged,
+    );
+
+    for &peer in &all_movers {
+        manager.mark_outbound_dirty(peer);
+        assert!(manager.set_aside_limited_mover(peer, true));
+    }
+
+    let work_before = group_work();
+    let (reply, mut clean_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(batch_id)),
+        replacements: batch_replacements(&all_movers, &new),
+        reply,
+    });
+    let manager = run_clean_to_completion(manager).await;
+    let work_after = group_work();
+    assert_eq!(
+        clean_rx.try_recv().unwrap().unwrap(),
+        ExportPolicyCohortOutcome::CommittedExcept {
+            peers: all_movers,
+            prepared_batch: None,
+        },
+        "mixed-profile all-deferred batch must not hand back the prepared table"
+    );
+    assert!(manager.prepared_clean_batch.is_none());
+    assert!(
+        work_delta(&work_before, &work_after, "optional_retirement_pages") > 1,
+        "unreturned prepared table must retire in multiple pages through the actor"
+    );
+    assert!(!manager.optional_destination_retirement_active());
+    assert!(!manager.group_ribs.contains_key(&prepared_gid));
+    assert_no_memberless_groups(&manager);
+    assert!(manager.first_group_slot_available());
+}
+
+/// 7e. Rule 3 (group change between single-cohort fallback and authoritative
+/// batch): after a single cohort falls back past Classify with
+/// `prepared_batch: Some(id)`, both peers add IPv6 unicast so their new
+/// destination differs from the prepared table. The authoritative command
+/// retires the stale prepared table in pages, replays itself, and builds the
+/// new destination in pages with zero synchronous builds — no worse than `main`.
+#[tokio::test]
+async fn peer_group_change_after_single_cohort_fallback_retires_and_builds_in_pages() {
+    use crate::manager::first_group_build::authoritative_reload_build_pages;
+
+    const ROWS: u32 = 4_096;
+
+    let old = two_term_filter(0, 0xFDE8_2101);
+    let new = two_term_filter(1, 0xFDE8_2101);
+    let batch_id = NonZeroU64::new(708).unwrap();
+
+    let (mut manager, peers, mut writers) = direct_clean_transition_fixture(&old, 2, 0, None, None);
+    manager.first_group_build_min_routes = 1;
+    let mut views = populate_rows(&mut manager, &mut writers, ROWS);
+    settle_fixture_startup(&mut manager);
+    let old_source = manager.grouped_member_of(peers[0]).unwrap();
+
+    let prepared_gid = prepare_destination_staged(
+        &mut manager,
+        batch_id,
+        peers[0],
+        &new,
+        DestinationPreparation::InventoryRejected,
+    );
+
+    // Single cohort passes Classify and falls back in BuildInventory, handing
+    // back `prepared_batch: Some(batch_id)`.
+    let (reply, mut clean_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(batch_id)),
+        replacements: batch_replacements(&peers, &new),
+        reply,
+    });
+    let mut manager = run_clean_to_completion(manager).await;
+    assert_eq!(
+        clean_rx.try_recv().unwrap().unwrap(),
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: Some(batch_id),
+        }
+    );
+
+    // Between fallback and authoritative apply, both peers gain IPv6 unicast
+    // so their source group and target destination both differ from the
+    // prepared IPv4-only destination.
+    for &peer in &peers {
+        manager.handle_update(RibUpdate::PeerFamilySendable {
+            peer,
+            session_id: 0,
+            family: (Afi::Ipv6, Safi::Unicast),
+            add_path_send_limit: None,
+        });
+    }
+    for (writer, view) in writers.iter_mut().zip(&mut views) {
+        apply_wire_updates(writer, view);
+    }
+    let new_source = manager.grouped_member_of(peers[0]).unwrap();
+    assert_ne!(new_source, old_source);
+    assert_eq!(manager.grouped_member_of(peers[1]), Some(new_source));
+    assert_eq!(manager.prepared_destination, Some(prepared_gid));
+
+    let (tx, rx) = mpsc::channel(32);
+    manager.rx = rx;
+    let work_before = group_work();
+    let pages_before = authoritative_reload_build_pages();
+    let actor = tokio::spawn(manager.run_actor());
+
+    let (reply, auth_rx) = oneshot::channel();
+    tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&peers, &new),
+        reply,
+    })
+    .await
+    .unwrap();
+    assert_eq!(auth_rx.await.unwrap(), Ok(vec![]));
+
+    tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: peers[0],
+        export_policy: Some(new.clone()),
+        prepared_batch: Some(batch_id),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let manager = actor.await.unwrap();
+    let work_after = group_work();
+    let build_pages = authoritative_reload_build_pages() - pages_before;
+
+    assert_eq!(
+        work_delta(&work_before, &work_after, "synchronous_group_builds"),
+        0,
+        "group change in the seam must retire stale preparation and build the new destination in pages"
+    );
+    assert!(
+        build_pages > 1,
+        "new destination must build in pages (build_pages={build_pages})"
+    );
+    assert!(
+        work_delta(&work_before, &work_after, "optional_retirement_pages") > 1,
+        "stale prepared table must retire in pages"
+    );
+    assert!(!manager.group_ribs.contains_key(&prepared_gid));
+    assert_ne!(manager.grouped_member_of(peers[0]), Some(prepared_gid));
+    assert_eq!(
+        manager.grouped_member_of(peers[0]),
+        manager.grouped_member_of(peers[1])
+    );
+    assert!(manager.prepared_destination.is_none());
+    assert!(manager.prepared_clean_batch.is_none());
+    assert_no_memberless_groups(&manager);
+    assert!(manager.first_group_slot_available());
+
+    for (writer, view) in writers.iter_mut().zip(&mut views) {
+        apply_wire_updates(writer, view);
+        assert_eq!(view.len(), (ROWS - DENIED_BLOCK_ROUTES) as usize);
     }
 }

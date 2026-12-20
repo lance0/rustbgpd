@@ -9437,6 +9437,7 @@ impl RibManager {
                 let kind = pending.poll_kind();
                 let started = std::time::Instant::now();
                 let mut terminal_reply = None;
+                let mut closed_settle_batch = None;
                 let mut restore_reply = None;
                 let policy_transition_elapsed = self.with_replacement_readiness_age(pending.elapsed(), |manager| { match manager.advance_clean_policy_transition(pending)
                 {
@@ -9460,10 +9461,21 @@ impl RibManager {
                             RibPolicyTransitionOutcome::Committed
                         };
                         manager.finish_policy_transition_observability(transition, member_count, done.elapsed());
-                        if shared != 0
+                        let prepared_batch = (shared == 0 && done.deferred_matches_prepared)
+                            .then(|| done.preparation.map(crate::update::CohortPreparation::id))
+                            .flatten()
+                            .filter(|id| {
+                                manager.prepared_clean_batch == Some(*id)
+                                    && manager.completed_memberless_optional().is_some()
+                            });
+                        if prepared_batch.is_none()
                             && let Some(id) = done.preparation.map(crate::update::CohortPreparation::id)
                         {
-                            manager.prepared_clean_batch.take_if(|owner| *owner == id);
+                            if shared != 0 {
+                                manager.prepared_clean_batch.take_if(|owner| *owner == id);
+                            } else {
+                                manager.settle_prepared_clean_batch(id);
+                            }
                         }
                         let batch = done.source_batch;
                         let outcome = if let Some((first, exemplar)) = done.yielded() {
@@ -9471,9 +9483,6 @@ impl RibManager {
                         } else if deferred.is_empty() {
                             crate::update::ExportPolicyCohortOutcome::Committed
                         } else {
-                            let prepared_batch = done.preparation.map(crate::update::CohortPreparation::id).filter(|id| shared == 0
-                                && manager.prepared_clean_batch == Some(*id)
-                                && manager.completed_memberless_optional().is_some());
                             crate::update::ExportPolicyCohortOutcome::CommittedExcept { peers: deferred, prepared_batch }
                         };
                         restore_reply = done.take_restore_commit(manager);
@@ -9485,6 +9494,7 @@ impl RibManager {
                             Self::record_policy_source_batch(batch_id, usize::from(shared != 0), if shared == 0 { "deferred" } else { "committed" });
                         }
                         if let Some(reply) = reply {
+                            closed_settle_batch = prepared_batch;
                             terminal_reply = Some((reply, Ok(outcome)));
                         }
                         manager.post_commit_query_trace = Some(PostCommitQueryTrace {
@@ -9503,6 +9513,8 @@ impl RibManager {
                     }
                     distribution::CleanPolicyTransitionAdvance::Fallback(mut failed, cause) => {
                         manager.note_paced_fallback(initial_member_replay::PacedJob::CleanTransition, cause, None);
+                        let classified_destination = failed.classified_destination();
+                        let deferred_matches_prepared = failed.deferred_matches_prepared;
                         let cleanup = failed.discard_uncommitted_transition(manager);
                         manager.record_policy_transition_poll(kind, started.elapsed());
                         let member_count = failed.member_count();
@@ -9520,16 +9532,17 @@ impl RibManager {
                         if let Some(batch_id) = failed.source_batch {
                             Self::record_policy_source_batch(batch_id, 0, if cleanup.is_ok() { "handoff" } else { "failed" });
                         }
+                        let preparation_id =
+                            failed.preparation.map(crate::update::CohortPreparation::id);
                         let prepared_batch = cleanup
                             .is_ok()
                             .then(|| {
-                                failed
-                                    .preparation
-                                    .map(crate::update::CohortPreparation::id)
-                                    .filter(|id| {
-                                        manager.prepared_clean_batch == Some(*id)
-                                            && manager.completed_memberless_optional().is_some()
-                                    })
+                                let prepared = manager.completed_memberless_optional()?;
+                                (classified_destination == Some(prepared)
+                                    && deferred_matches_prepared)
+                                    .then_some(preparation_id)
+                                    .flatten()
+                                    .filter(|id| manager.prepared_clean_batch == Some(*id))
                             })
                             .flatten();
                         let reply = failed.take_reply();
@@ -9537,6 +9550,7 @@ impl RibManager {
                         drop(failed);
                         manager.replacement_checkpoint(true);
                         if let Some(reply) = reply {
+                            closed_settle_batch = preparation_id;
                             let result = cleanup.map(|()| {
                                 crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
                                     prepared_batch,
@@ -9553,15 +9567,8 @@ impl RibManager {
                 }
                 if let Some((reply, result)) = terminal_reply {
                     self.publish_export_roster();
-                    if let Err(Ok(
-                        crate::update::ExportPolicyCohortOutcome::CommittedExcept {
-                            prepared_batch: Some(batch),
-                            ..
-                        }
-                        | crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
-                            prepared_batch: Some(batch),
-                        },
-                    )) = reply.send(result)
+                    if reply.send(result).is_err()
+                        && let Some(batch) = closed_settle_batch
                     {
                         self.settle_prepared_clean_batch(batch);
                     }

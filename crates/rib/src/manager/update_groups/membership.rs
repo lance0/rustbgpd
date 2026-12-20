@@ -874,6 +874,26 @@ impl RibManager {
             })
     }
 
+    pub(in crate::manager) fn deferred_mover_matches_prepared(
+        &self,
+        peer: PeerId,
+        policy: Option<&PolicyChain>,
+    ) -> bool {
+        self.completed_memberless_optional().is_some_and(|gid| {
+            self.group_ribs
+                .get(&gid)
+                .is_some_and(|group| group.export_chain.as_ref() == policy)
+                && self.update_groups.group_key(gid).is_some_and(|expected| {
+                    let input = self.installed_group_classifier_input(peer, policy);
+                    self.group_key_without_chain_id(peer, input, false)
+                        .is_some_and(|mut key| {
+                            key.chain = expected.chain;
+                            &key == expected
+                        })
+                })
+        })
+    }
+
     /// The group of a registration whose initial table can be paged. An
     /// RS-control member's pages resolve its own RFC 7947 view of each slot.
     fn eligible_paced_group_key(

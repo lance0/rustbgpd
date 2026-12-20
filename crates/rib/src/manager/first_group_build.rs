@@ -340,6 +340,18 @@ impl RibManager {
         if self.loc_rib.len() >= threshold
             && self.pending_clean_policy_transition.is_none()
             && !self.unicast_release_partial()
+            && self.first_group_slot_available_ignoring_prepared()
+            && let Some(prepared) = self.completed_memberless_optional()
+            && self.reload_build_pair(replacements, false).is_some()
+        {
+            self.prepared_clean_batch = None;
+            self.retire_memberless_destination(prepared, None);
+            self.first_group_deferred_intents.push_front(command);
+            return;
+        }
+        if self.loc_rib.len() >= threshold
+            && self.pending_clean_policy_transition.is_none()
+            && !self.unicast_release_partial()
             && self.first_group_slot_available()
             && let Some((source, gid, exemplar)) = self.reload_build_pair(replacements, false)
         {

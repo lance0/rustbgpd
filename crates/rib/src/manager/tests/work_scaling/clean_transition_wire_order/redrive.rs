@@ -661,7 +661,7 @@ async fn initial_and_restore_require_two_members() {
         assert_eq!(
             apply(&tx, 0..1, preparation).await,
             ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
-                prepared_batch: Some(id),
+                prepared_batch: None,
             },
             "{preparation:?}"
         );
@@ -1370,7 +1370,7 @@ async fn markers_owed_through_a_clean_refusal_and_reload_build_follow_the_routes
             assert_eq!(
                 apply(&tx, 0..SMALL, CohortPreparation::Initial(id)).await,
                 ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
-                    prepared_batch: Some(id),
+                    prepared_batch: None,
                 }
             );
         }
