@@ -10498,9 +10498,16 @@ impl RibManager {
         // route-dependent decision. A refusal must retain physical ownership
         // independently of whether the caller ever submits its paced walk.
         let destination_existed = self.group_ribs.contains_key(&destination);
-        let speculative = !destination_existed
+        let prepared_handback = !destination_owned
+            && destination_existed
+            && self.prepared_destination == Some(destination)
+            && self.prepared_clean_batch.is_some();
+        let speculative = (!destination_existed || prepared_handback)
             && !self.cold_batched_inventory_can_commit(source, destination, members);
-        if speculative && let Some(cause) = self.uncertain_policy_destination_refusal(source) {
+        if speculative
+            && let Some(cause) =
+                self.uncertain_policy_destination_refusal_for(source, prepared_handback)
+        {
             // One cause per guarded input: slot contention is not the same
             // refusal as an absent or OTC-bearing source.
             self.note_authoritative_cohort_refusal(cause);
@@ -10509,9 +10516,12 @@ impl RibManager {
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
             return false;
         }
-        // Keep a matching completed Prepare owned until the inventory
-        // commits. Cold contention can still evict it after a refusal.
-        if let Some(prepared) = self.prepared_destination.take_if(|gid| *gid != destination) {
+        // Keep a matching completed Prepare owned until the inventory commits,
+        // and keep an unrelated keyed Prepare owned for its own cohort or
+        // exact-id settlement.
+        if self.prepared_clean_batch.is_none()
+            && let Some(prepared) = self.prepared_destination.take_if(|gid| *gid != destination)
+        {
             let _ = self.discard_uncommitted_policy_transition_group(prepared);
         }
         let Some(&exemplar) = members.first() else {
@@ -10532,7 +10542,7 @@ impl RibManager {
         let mut paged_build = false;
         let mut adopted_prepared = false;
         if !destination_owned {
-            if speculative {
+            if speculative && !prepared_handback {
                 self.paced_policy_destination = Some(destination);
             }
             if let Some(table) = self.take_authoritative_destination(destination) {
@@ -10540,9 +10550,7 @@ impl RibManager {
                 let replaced = self.publish_first_group(destination, table);
                 debug_assert!(replaced.is_none());
             } else {
-                adopted_prepared = destination_existed
-                    && self.prepared_destination == Some(destination)
-                    && self.prepared_clean_batch.is_some();
+                adopted_prepared = prepared_handback;
                 self.ensure_group_table(destination, exemplar);
             }
             receipt.destination_ensures += 1;
@@ -10569,7 +10577,7 @@ impl RibManager {
         let mut inventory = {
             let Some(source_group) = self.group_ribs.get(&source) else {
                 self.note_authoritative_cohort_refusal(PacedFallbackCause::UnpublishedTable);
-                if speculative {
+                if speculative && !prepared_handback {
                     self.retire_refused_authoritative_destination(destination, None);
                 }
                 receipt.inventory_build_us = receipt
@@ -10609,7 +10617,16 @@ impl RibManager {
                 Ok(inventory) => inventory,
                 Err((cause, scratch)) => {
                     self.note_authoritative_cohort_refusal(cause);
-                    if speculative {
+                    if prepared_handback {
+                        if scratch
+                            .as_deref()
+                            .is_some_and(super::update_groups::RejectedBatchedInventory::has_work)
+                        {
+                            self.prepared_clean_batch = None;
+                            self.paced_policy_destination = Some(destination);
+                            self.retire_refused_authoritative_destination(destination, scratch);
+                        }
+                    } else if speculative {
                         self.retire_refused_authoritative_destination(destination, scratch);
                     }
                     receipt.inventory_build_us = receipt.inventory_build_us.saturating_add(

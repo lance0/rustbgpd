@@ -1676,3 +1676,207 @@ async fn member_departure_during_paged_source_retirement_leaves_no_table_and_fre
         assert!(manager.first_group_slot_available());
     }
 }
+
+/// 7. Reversed source-group order: a lower-gid eBGP cohort moves to an already
+/// occupied destination in the same authoritative batch as a higher-gid iBGP
+/// cohort that owns the handed-back prepared destination. The first cohort must
+/// leave the unrelated prepared table intact (zero synchronous retirement) so
+/// the second cohort adopts it with zero rebuilds.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sets up mixed eBGP/iBGP cohorts in reverse gid order and checks retirement, builds, and wire parity"
+)]
+async fn unrelated_prepared_table_survives_occupied_lower_gid_cohort_and_is_adopted() {
+    use crate::manager::slice_timing::checkpoints;
+
+    const ROWS: u32 = 4_096;
+
+    let old = one_row_tag_chain(0xFDE8_2101);
+    let new = one_row_tag_chain(0xFDE8_2102);
+    let batch_id = NonZeroU64::new(704).unwrap();
+
+    // Register eBGP movers FIRST (lower source gid), plus an unchanged eBGP
+    // incumbent already in the eBGP `new` destination so that destination is occupied.
+    let (_tx, rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 0, 0, 1)),
+        BgpMetrics::new(),
+    );
+    let source_peer = peer_v4(OVERLAP_SOURCE);
+    let (src_tx, _src_rx) = mpsc::channel(8);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: source_peer,
+        session_id: 0,
+        peer_asn: 65_100,
+        peer_router_id: OVERLAP_SOURCE,
+        outbound_tx: src_tx,
+        export_policy: None,
+        sendable_families: vec![],
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![],
+        add_path_send_max: 0,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+
+    let probes = Arc::new(AtomicUsize::new(0));
+    let reuses = Arc::new(AtomicUsize::new(0));
+    let mut register =
+        |ip: Ipv4Addr, owner: u64, is_ebgp: bool, rr_client: bool, policy: &PolicyChain| {
+            let peer = peer_v4(ip);
+            manager.handle_update(RibUpdate::SetPeerExportEncoder {
+                peer,
+                session_id: 0,
+                encoder: Arc::new(CohortExactEncoder {
+                    owner,
+                    profile: 42,
+                    max_len: 65_535,
+                    generation: AtomicUsize::new(0),
+                    advance_generation: false,
+                    probes: Arc::clone(&probes),
+                    reuses: Arc::clone(&reuses),
+                }),
+            });
+            let (outbound_tx, mut outbound_rx) = mpsc::channel(16);
+            manager.handle_update(RibUpdate::PeerUp {
+                supersedes: None,
+                peer,
+                session_id: 0,
+                peer_asn: if is_ebgp { 65_200 } else { 65_000 },
+                peer_router_id: ip,
+                outbound_tx,
+                export_policy: Some(policy.clone()),
+                sendable_families: ipv4_sendable(),
+                is_ebgp,
+                route_reflector_client: rr_client,
+                orr_vantage: None,
+                per_client_best: false,
+                interpret_rfc1997: true,
+                add_path_send_families: vec![],
+                add_path_send_max: 0,
+                negotiated_orf_recv: vec![],
+                negotiated_llgr_families: vec![],
+            });
+            let _ = outbound_rx.try_recv();
+            (peer, outbound_rx)
+        };
+
+    let (ebgp_0, w_e0) = register(Ipv4Addr::new(10, 43, 0, 1), 1, true, false, &old);
+    let (ebgp_1, w_e1) = register(Ipv4Addr::new(10, 43, 0, 2), 2, true, false, &old);
+    let (_ebgp_stayer, mut w_stayer) = register(Ipv4Addr::new(10, 43, 0, 4), 6, true, false, &old);
+    let (ebgp_incumbent, w_inc) = register(Ipv4Addr::new(10, 43, 0, 3), 3, true, false, &new);
+    let (ibgp_0, w_i0) = register(Ipv4Addr::new(10, 43, 1, 1), 4, false, true, &old);
+    let (ibgp_1, w_i1) = register(Ipv4Addr::new(10, 43, 1, 2), 5, false, true, &old);
+    let ebgp_peers = [ebgp_0, ebgp_1];
+    let ibgp_peers = [ibgp_0, ibgp_1];
+    let mut writers = vec![w_e0, w_e1, w_inc, w_i0, w_i1];
+    let mut views = populate_rows(&mut manager, &mut writers, ROWS);
+    while w_stayer.try_recv().is_ok() {}
+    settle_fixture_startup(&mut manager);
+
+    let ebgp_source = manager.grouped_member_of(ebgp_0).unwrap();
+    let ebgp_dest = manager.grouped_member_of(ebgp_incumbent).unwrap();
+    let ibgp_source = manager.grouped_member_of(ibgp_0).unwrap();
+    assert!(
+        ebgp_source < ibgp_source,
+        "eBGP cohort must have the lower source gid ({ebgp_source} vs {ibgp_source})"
+    );
+    assert_ne!(ebgp_source, ebgp_dest);
+
+    // Prepare the HIGHER-gid iBGP cohort's cold destination, then submit a
+    // mixed-source Clean batch (which falls back on GroupChanged before
+    // consuming the prepared gid, handing it back with batch_id).
+    let (reply, mut prep_rx) = oneshot::channel();
+    manager.prepare_export_policy_destination(Some(batch_id), ibgp_0, Some(&new), reply);
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+    assert_eq!(
+        prep_rx.try_recv().unwrap(),
+        Ok(DestinationPreparation::Staged)
+    );
+    let prepared_gid = manager.prepared_destination.expect("prepared iBGP dest");
+    assert_ne!(prepared_gid, ebgp_dest);
+
+    let mut all_movers = Vec::with_capacity(4);
+    all_movers.extend_from_slice(&ibgp_peers);
+    all_movers.extend_from_slice(&ebgp_peers);
+    let (reply, mut clean_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(batch_id)),
+        replacements: batch_replacements(&all_movers, &new),
+        reply,
+    });
+    let mut manager = run_clean_to_completion(manager).await;
+    assert_eq!(
+        clean_rx.try_recv().unwrap().unwrap(),
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: Some(batch_id),
+        }
+    );
+    assert_eq!(manager.prepared_destination, Some(prepared_gid));
+    assert_eq!(manager.prepared_clean_batch, Some(batch_id));
+
+    // Apply both cohorts authoritatively: eBGP (lower gid, occupied dest) runs
+    // first, followed by iBGP (higher gid, dest == prepared_gid).
+    let work_before = group_work();
+    let ret_before = checkpoints().get("retirement").copied().unwrap_or(0);
+    let (reply, mut auth_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&all_movers, &new),
+        reply,
+    });
+    assert_eq!(auth_rx.try_recv().unwrap(), Ok(vec![]));
+    let work_after = group_work();
+    let ret_delta = checkpoints().get("retirement").copied().unwrap_or(0) - ret_before;
+
+    assert_eq!(
+        work_delta(&work_before, &work_after, "synchronous_group_builds"),
+        0,
+        "higher-gid iBGP cohort must adopt its prepared table rather than rebuilding it"
+    );
+    assert_eq!(
+        work_delta(&work_before, &work_after, "group_staged_key"),
+        0,
+        "no routes may be restaged when the prepared table survives the lower-gid cohort"
+    );
+    assert!(
+        ret_delta < ROWS as usize,
+        "unrelated prepared table must not be retired synchronously (ret_delta={ret_delta})"
+    );
+    assert_eq!(manager.grouped_member_of(ebgp_0), Some(ebgp_dest));
+    assert_eq!(manager.grouped_member_of(ebgp_1), Some(ebgp_dest));
+    assert_eq!(manager.grouped_member_of(ibgp_0), Some(prepared_gid));
+    assert_eq!(manager.grouped_member_of(ibgp_1), Some(prepared_gid));
+    assert!(manager.prepared_destination.is_none());
+
+    manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: ibgp_0,
+        export_policy: Some(new.clone()),
+        prepared_batch: Some(batch_id),
+    });
+    assert!(manager.prepared_clean_batch.is_none());
+    if manager.optional_destination_retirement_active() {
+        drain_optional_retirement(&mut manager);
+    }
+    assert_no_memberless_groups(&manager);
+    assert!(manager.first_group_slot_available());
+
+    for (writer, view) in writers.iter_mut().zip(&mut views) {
+        apply_wire_updates(writer, view);
+        assert_eq!(view.len(), ROWS as usize);
+        assert!(
+            view[&(Prefix::V4(row(0)), 0)].3.contains(&0xFDE8_2102),
+            "row(0) must carry the new community tag"
+        );
+    }
+}

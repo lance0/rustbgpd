@@ -130,6 +130,14 @@ impl RejectedBatchedInventory {
         }
     }
 
+    pub(in crate::manager) fn has_work(&self) -> bool {
+        !self.announce.is_empty()
+            || !self.next_hop.is_empty()
+            || self.supplements.is_some()
+            || self.permit_totals.is_some()
+            || self.permit_by_source.is_some()
+    }
+
     fn retire_vectors(&mut self, budget: &mut usize) -> bool {
         retire_inventory_vec(&mut self.announce, budget)
             && retire_inventory_vec(&mut self.next_hop, budget)

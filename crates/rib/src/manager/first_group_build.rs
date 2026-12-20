@@ -642,11 +642,15 @@ impl RibManager {
             .is_some_and(|prestage| prestage.owned_destination().is_some())
     }
 
-    pub(super) fn first_group_slot_available(&self) -> bool {
+    pub(super) fn first_group_slot_available_ignoring_prepared(&self) -> bool {
         self.first_group_build.is_none()
             && self.paced_policy_destination.is_none()
             && !self.destination_prestage_holds_build_slot()
             && !self.optional_destination_retirement_active()
+    }
+
+    pub(super) fn first_group_slot_available(&self) -> bool {
+        self.first_group_slot_available_ignoring_prepared()
             && self.completed_memberless_optional().is_none()
     }
 
