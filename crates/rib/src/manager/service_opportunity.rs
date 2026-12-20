@@ -6,6 +6,23 @@ use super::{
 use rustbgpd_telemetry::metrics::RibActorTurnKind;
 use tokio::time::Instant;
 
+pub(super) enum PacedService {
+    CaughtUp,
+    MoreWork,
+    YieldForExpiry,
+}
+
+#[cfg(test)]
+thread_local! {
+    static SERVICE_EXPIRY_DECISION_HOOK: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(super) fn set_service_expiry_decision_hook(hook: Option<Box<dyn FnMut()>>) {
+    SERVICE_EXPIRY_DECISION_HOOK.with_borrow_mut(|slot| *slot = hook);
+}
+
 impl RibManager {
     pub(super) fn service_due(&self) -> bool {
         self.service_deadline
@@ -42,6 +59,7 @@ impl RibManager {
         timer: ExpiryTimer,
         earliest: Instant,
         now: Instant,
+        backlog: usize,
     ) -> Option<Instant> {
         if !self.can_observe_page_cutoff() {
             return None;
@@ -51,7 +69,7 @@ impl RibManager {
         {
             return (self.expiry_cutoffs.remaining(timer) == 0).then_some(bound);
         }
-        (self.primary_backlog() == 0).then_some(now)
+        (backlog == 0).then_some(now)
     }
 
     pub(super) fn departure_read_allowed(&self, query: &RibUpdate) -> bool {
@@ -108,7 +126,22 @@ impl RibManager {
             && self.release_general_reads.is_empty()
     }
 
+    #[cfg(test)]
     pub(super) fn offer_paced_service(&mut self) -> bool {
+        matches!(self.offer_paced_service_inner(None), PacedService::CaughtUp)
+    }
+
+    pub(super) fn offer_paced_service_with_run(
+        &mut self,
+        primary_run: &mut super::PrimaryRunBudget,
+    ) -> PacedService {
+        self.offer_paced_service_inner(Some(primary_run))
+    }
+
+    fn offer_paced_service_inner(
+        &mut self,
+        mut primary_run: Option<&mut super::PrimaryRunBudget>,
+    ) -> PacedService {
         if self.dampening_history.notice_failed()
             || self.orr_rebuild_owed_updates > 0
             || self.release_delivery_pending()
@@ -118,7 +151,7 @@ impl RibManager {
                 .as_ref()
                 .is_some_and(|p| matches!(p.poll_kind(), CleanPolicyTransitionPollKind::Commit))
         {
-            return false;
+            return PacedService::MoreWork;
         }
         if self.source_departure.is_none() && self.stale_expiry.is_none() {
             self.settle_eor_after_pass();
@@ -139,13 +172,14 @@ impl RibManager {
         }
         let reads_caught_up = self.offer_service_reads();
         if self.stale_expiry.is_some() {
-            return false;
+            return PacedService::MoreWork;
         }
         for (timer, deadline) in deadlines {
             let Some(earliest) = deadline.filter(|due| *due <= now) else {
                 continue;
             };
-            let Some(bound) = self.service_expiry_bound(timer, earliest, now) else {
+            let backlog = self.primary_backlog();
+            let Some(bound) = self.service_expiry_bound(timer, earliest, now, backlog) else {
                 blocked = true;
                 continue;
             };
@@ -153,28 +187,49 @@ impl RibManager {
                 blocked = true;
                 continue;
             }
+            #[cfg(test)]
+            SERVICE_EXPIRY_DECISION_HOOK.with_borrow_mut(|slot| {
+                if let Some(hook) = slot.as_mut() {
+                    hook();
+                }
+            });
+            if primary_run
+                .as_deref_mut()
+                .is_some_and(|run| run.take_owed_run(self))
+            {
+                // Preserve eligible FIFO cutoffs using the backlog sampled for
+                // this decision so arrivals before or during the handoff cannot
+                // enlarge them.
+                self.observe_page_cutoffs_with_backlog(deadlines, now, backlog);
+                return PacedService::YieldForExpiry;
+            }
             if matches!(timer, ExpiryTimer::GrStale | ExpiryTimer::LlgrStale) {
                 // Only now is it safe to start expiry: no retained writer,
                 // route chunks or older owner can shorten these cutoffs.
                 // Admission may resume between this peer's departure pages;
                 // a sibling timer already due must keep *this* FIFO boundary.
-                self.observe_page_cutoffs(deadlines, now);
+                self.observe_page_cutoffs_with_backlog(deadlines, now, backlog);
             }
             self.expiry_cutoffs.clear(timer);
             self.fire_protocol_expiry(timer, bound);
             // A timer can create new work or invalidate another timer's deadline.
             // Recheck those owners before doing more service.
-            return false;
+            return PacedService::MoreWork;
         }
         if self.source_departure.is_none() {
             self.drain_summary_budget(1);
         }
-        !blocked
+        if !blocked
             && reads_caught_up
             && self
                 .summary_rx
                 .as_ref()
                 .is_none_or(tokio::sync::mpsc::Receiver::is_empty)
+        {
+            PacedService::CaughtUp
+        } else {
+            PacedService::MoreWork
+        }
     }
 
     pub(super) fn protocol_deadlines(
@@ -202,6 +257,15 @@ impl RibManager {
         now: Instant,
     ) {
         let backlog = self.primary_backlog();
+        self.observe_page_cutoffs_with_backlog(deadlines, now, backlog);
+    }
+
+    fn observe_page_cutoffs_with_backlog(
+        &mut self,
+        deadlines: [(ExpiryTimer, Option<Instant>); ExpiryTimer::COUNT],
+        now: Instant,
+        backlog: usize,
+    ) {
         for (timer, due) in deadlines {
             // This cutoff was already drained and owns all of its remaining peers.
             if self
