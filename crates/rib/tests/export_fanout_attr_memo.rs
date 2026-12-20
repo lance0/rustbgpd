@@ -224,7 +224,6 @@ fn run_fanout(n_peers: usize, n_prefixes: u32, with_policy: bool) -> (usize, usi
                 route_reflector_client: true,
                 orr_vantage: None,
                 add_path_send_families: vec![],
-                add_path_send_max: 0,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),
             })
@@ -254,7 +253,6 @@ fn run_fanout(n_peers: usize, n_prefixes: u32, with_policy: bool) -> (usize, usi
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: Vec::new(),
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         })

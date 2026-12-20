@@ -713,7 +713,6 @@ struct VpnLabeledStagingContext<'a> {
     sendable: Option<&'a Vec<(Afi, Safi)>>,
     llgr: Option<&'a Vec<(Afi, Safi)>>,
     orr_ctx: Option<(&'a crate::orr::OrrTopology, &'a crate::orr::SpfResult)>,
-    add_path_send_max: u32,
     add_path_send_limits: Option<&'a HashMap<(Afi, Safi), u32>>,
     add_path_send_families: &'a [(Afi, Safi)],
     export_pol: Option<&'a PolicyChain>,
@@ -1169,8 +1168,6 @@ pub struct RibManager {
     llgr_expired_before_sync: HashMap<PeerId, HashSet<(Afi, Safi)>>,
     /// Configured per-peer LLGR parameters, stored on `PeerGracefulRestart`.
     llgr_peer_config: HashMap<PeerId, LlgrPeerConfig>,
-    /// Maximum Add-Path paths per prefix per peer (0 = single-best only).
-    peer_add_path_send_max: HashMap<PeerId, u32>,
     /// Effective family-local Add-Path caps, including peer Paths-Limit.
     peer_add_path_send_limits: HashMap<PeerId, HashMap<(Afi, Safi), u32>>,
     /// Route-server clients with RFC 7947 §2.3.2 per-client best-path
@@ -2497,7 +2494,6 @@ pub(super) struct LiveSessionRecord {
     /// `SetPeerRsControl` before `PeerUp`.
     rs_control_asn: Option<u32>,
     add_path_send_families: Vec<(Afi, Safi)>,
-    add_path_send_max: u32,
     /// Per-family Paths-Limit caps (RFC-draft Paths-Limit), one per family
     /// in `add_path_send_families`. Set from `PeerUp`, and by a family
     /// unlock, so every registration of this session, a collision failback
@@ -2587,7 +2583,6 @@ impl LiveSessionRecord {
             interpret_rfc1997: true,
             rs_control_asn: None,
             add_path_send_families: Vec::new(),
-            add_path_send_max: 0,
             add_path_send_limits: std::collections::HashMap::new(),
             negotiated_orf_recv: vec![(Afi::Ipv4, Safi::Unicast)],
             suspended_orf: None,
@@ -3667,7 +3662,6 @@ impl RibManager {
             llgr_stale_deadlines: retention_deadlines::RetentionDeadlines::default(),
             llgr_expired_before_sync: HashMap::new(),
             llgr_peer_config: HashMap::new(),
-            peer_add_path_send_max: HashMap::new(),
             peer_add_path_send_limits: HashMap::new(),
             peer_per_client_best: HashSet::new(),
             peer_interpret_rfc1997: HashSet::new(),
@@ -4488,11 +4482,13 @@ impl RibManager {
 
     #[must_use]
     fn peer_has_any_add_path_send(&self, peer: PeerId) -> bool {
-        self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0) > 0
-            && self
-                .peer_add_path_send_families
-                .get(&peer)
-                .is_some_and(|families| !families.is_empty())
+        self.peer_add_path_send_families
+            .get(&peer)
+            .is_some_and(|families| {
+                families
+                    .iter()
+                    .any(|&family| self.add_path_send_max_for_family(peer, family) > 0)
+            })
     }
 
     #[must_use]
@@ -4505,10 +4501,6 @@ impl RibManager {
     /// path IDs, so only `0` proves one path per prefix.
     #[must_use]
     fn add_path_send_max_for_family(&self, peer: PeerId, family: (Afi, Safi)) -> u32 {
-        let send_max = self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
-        if send_max == 0 {
-            return 0;
-        }
         // The exact family map is subordinate to the negotiated Add-Path
         // send set. Keep this check ahead of the map lookup so a malformed
         // cross-crate payload can never enable Add-Path for an unnegotiated
@@ -4520,14 +4512,11 @@ impl RibManager {
         {
             return 0;
         }
-        if let Some(limit) = self
-            .peer_add_path_send_limits
+        self.peer_add_path_send_limits
             .get(&peer)
             .and_then(|limits| limits.get(&family))
-        {
-            return *limit;
-        }
-        send_max
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Create the counter instance of each named peer's installed export
@@ -6585,7 +6574,6 @@ impl RibManager {
                 per_client_best,
                 interpret_rfc1997,
                 add_path_send_families,
-                add_path_send_max,
                 negotiated_orf_recv,
                 negotiated_llgr_families,
             } => self.handle_peer_up(
@@ -6604,7 +6592,6 @@ impl RibManager {
                     per_client_best,
                     interpret_rfc1997,
                     add_path_send_families,
-                    add_path_send_max,
                     negotiated_orf_recv,
                     negotiated_llgr_families,
                 },

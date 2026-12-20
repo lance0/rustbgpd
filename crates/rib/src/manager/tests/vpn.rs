@@ -274,7 +274,6 @@ fn vpn_srv6_invalid_sid_structure_uses_fallback_withdraws_and_recovers() {
             } else {
                 vec![]
             },
-            add_path_send_max: add_path,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });
@@ -518,7 +517,6 @@ async fn vpn_gr_family_not_in_capability_is_withdrawn() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -597,7 +595,6 @@ async fn vpn_gr_eor_clears_stale() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -815,7 +812,6 @@ async fn vpn_no_advertise_withdraws_grouped_and_private_single_best() {
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         })
@@ -1065,7 +1061,6 @@ async fn vpn_add_path_no_advertise_compacts_and_withdraws_ranks() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(vpn_sendable(), 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1230,7 +1225,6 @@ async fn vpn_routes_received_reflects_and_withdraws_to_eligible_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1314,7 +1308,6 @@ async fn vpn_route_with_otc_is_not_suppressed_toward_customer_role_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1446,7 +1439,6 @@ async fn vpn_addpath_send_stages_top_n_and_single_best_unchanged() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::MplsVpn)], 2),
-        add_path_send_max: 3,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1471,7 +1463,6 @@ async fn vpn_addpath_send_stages_top_n_and_single_best_unchanged() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1611,7 +1602,6 @@ async fn vpn_rr_reflects_non_client_route_to_clients_only() {
             route_reflector_client: is_client,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         })
@@ -1681,7 +1671,6 @@ async fn vpn_same_peer_relabel_triggers_re_advertise() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1757,7 +1746,6 @@ async fn vpn_dirty_resync_equality_skip_does_not_resend_unchanged_route() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1841,7 +1829,6 @@ async fn send_initial_table_includes_vpn_routes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1900,7 +1887,6 @@ async fn route_refresh_vpn_re_advertises_routes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2020,7 +2006,6 @@ fn readiness_answered_during_vpn_distribution(receivers: u8) -> bool {
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });
@@ -2170,7 +2155,6 @@ fn vpn_add_path_initial_inventory_checkpoints_vacant_slots() {
                 route_reflector_client: false,
                 orr_vantage: None,
                 add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::MplsVpn)], 3),
-                add_path_send_max: 3,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),
             });
