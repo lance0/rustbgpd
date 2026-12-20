@@ -484,18 +484,14 @@ async fn run_loop<F>(
                         // restart, stranding the kernel row.
                         // (Per-route *install* failures within the new set are not
                         // orphans — they stay owned + best-effort-retried.)
-                        let allowed: BTreeSet<FibTableKey> = config
-                            .tables
-                            .iter()
-                            .map(|t| FibTableKey {
-                                table_id: t.table_id,
-                                metric: t.metric,
-                            })
-                            .collect();
-                        let orphaned = owned
-                            .routes
-                            .keys()
-                            .any(|key| !allowed.contains(&key.table_key()));
+                        let orphaned =
+                            owned.routes.keys().chain(owned.in_flight.keys()).any(|key| {
+                                !config.tables.iter().any(|table| {
+                                    table.table_id == key.table_id
+                                        && table.metric == key.metric
+                                        && table_allows_prefix(table, key.prefix)
+                                })
+                            });
                         let accepted = reached_apply && !orphaned;
                         if let Some(outcome) = pass {
                             record_planning_outcome(&metrics, outcome, accepted, &shutdown);
@@ -1835,18 +1831,57 @@ fn record_write_ahead(owned: &mut FibOwnedState, desired: &FibRoute) -> bool {
     slot.insert(desired.key, desired.clone()).as_ref() != Some(desired)
 }
 
+fn union_family(families: &mut Vec<String>, family: &str) {
+    if !families.iter().any(|existing| existing == family) {
+        families.push(family.to_string());
+    }
+}
+
+fn prefix_family(prefix: Prefix) -> &'static str {
+    match prefix {
+        Prefix::V4(_) => "ipv4_unicast",
+        Prefix::V6(_) => "ipv6_unicast",
+    }
+}
+
 /// The tables a kernel dump must cover: the configured set plus any
-/// transition-generation table the config no longer declares, so owned rows
-/// an unpublished table change left there are checked against the kernel
-/// before they are withdrawn or released.
+/// transition-generation table (or narrowed family) and any still-owned or
+/// in-flight route's family, so rows left behind by a table or family edit
+/// are always checked against the kernel before withdrawal or release.
 fn tables_to_dump(config: &FibRuntimeConfig, owned: &FibOwnedState) -> Vec<FibTableConfig> {
     let mut tables = config.tables.clone();
     for table in &owned.transition_tables {
-        if !tables
-            .iter()
-            .any(|known| known.table_id == table.table_id && known.metric == table.metric)
+        if let Some(known) = tables
+            .iter_mut()
+            .find(|known| known.table_id == table.table_id && known.metric == table.metric)
         {
+            for family in &table.families {
+                union_family(&mut known.families, family);
+            }
+        } else {
             tables.push(table.clone());
+        }
+    }
+    for key in owned.routes.keys().chain(owned.in_flight.keys()) {
+        let family = prefix_family(key.prefix);
+        if let Some(known) = tables
+            .iter_mut()
+            .find(|known| known.table_id == key.table_id && known.metric == key.metric)
+        {
+            union_family(&mut known.families, family);
+        } else {
+            tables.push(FibTableConfig {
+                name: String::new(),
+                table_id: key.table_id,
+                metric: key.metric,
+                families: vec![family.to_string()],
+                allowed_peer_groups: Vec::new(),
+                allowed_neighbors: Vec::new(),
+                max_routes: None,
+                maximum_paths: None,
+                maximum_paths_ebgp: None,
+                maximum_paths_ibgp: None,
+            });
         }
     }
     tables
@@ -3843,12 +3878,15 @@ mod tests {
                 if let Some(error) = &self.fail_dump {
                     return Err(error.clone());
                 }
-                // Like the Linux dump, report only the requested tables.
+                // Like the Linux dump (`ingest_route_message`), report only
+                // routes matching a requested table's id, metric, and family.
                 let mut snapshot = self.kernel.clone();
                 snapshot.routes.retain(|key, _| {
-                    tables
-                        .iter()
-                        .any(|table| table.table_id == key.table_id && table.metric == key.metric)
+                    tables.iter().any(|table| {
+                        table.table_id == key.table_id
+                            && table.metric == key.metric
+                            && table_allows_prefix(table, key.prefix)
+                    })
                 });
                 Ok(snapshot)
             })
@@ -6977,6 +7015,166 @@ metric = 200
         let restarted = load_owned_state(&config);
         assert_eq!(restarted.routes.get(&installed[0].key), Some(&installed[0]));
         handle.shutdown().await;
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn narrowing_table_families_preserves_drifted_foreign_route_in_removed_family() {
+        let previous = table("edge", 1000, 200, &["ipv4_unicast", "ipv6_unicast"]);
+        let narrowed = table("edge", 1000, 200, &["ipv4_unicast"]);
+        let owned_v6 = fib_route(v6(32), ip("2001:db8::1"));
+        let drifted_v6 = fib_route(v6(32), ip("2001:db8::99"));
+        let owned = FibOwnedState {
+            routes: BTreeMap::from([(owned_v6.key, owned_v6.clone())]),
+            transition_tables: vec![previous],
+            ..Default::default()
+        };
+        let config = config_with(vec![narrowed]);
+
+        let dump_tables = tables_to_dump(&config, &owned);
+        let msg = build_route_message(&drifted_v6, RouteMessageGateway::Include).unwrap();
+        let mut snapshot = FibKernelSnapshot::default();
+        ingest_route_message(&msg, &dump_tables, &mut snapshot);
+
+        assert!(
+            snapshot.routes.contains_key(&owned_v6.key),
+            "kernel dump must observe owned IPv6 route after narrowing families"
+        );
+        let plan = compute_fib_diff(&FibIntent::default(), &owned, &snapshot);
+        assert!(
+            matches!(plan.ops.as_slice(), [FibOp::Forget(key)] if *key == owned_v6.key),
+            "drifted foreign IPv6 route must be forgotten, not deleted: {:?}",
+            plan.ops
+        );
+    }
+
+    #[tokio::test]
+    async fn narrowing_table_families_rejects_failed_withdraw_and_drains_on_shutdown() {
+        let dir = tempfile::tempdir().unwrap();
+        let dual = table("edge", 1000, 200, &["ipv4_unicast", "ipv6_unicast"]);
+        let v4_only = table("edge", 1000, 200, &["ipv4_unicast"]);
+        let mut cfg = config_with(vec![dual.clone()]);
+        cfg.owned_state_path = Some(dir.path().join("fib-owned.json"));
+
+        let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let removed_keys = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = removed_keys.clone();
+        let fib = FakeFib {
+            fail_apply_signal: Some(fail_flag.clone()),
+            on_apply: Some(Box::new(move |op: &FibOp| {
+                if let FibOp::Remove(route) = op {
+                    sink.lock().unwrap().push(route.key);
+                }
+            })),
+            ..FakeFib::default()
+        };
+
+        let (rib_tx, _count, _events, _candidates) = rib_with_events(vec![
+            route(v4(24), ip("198.51.100.1")),
+            route(v6(32), ip("2001:db8::1")),
+        ]);
+        let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let handle = spawn_with_fib(
+            cfg,
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            metrics(),
+            status_tx,
+            event_tx,
+            CancellationToken::new(),
+            None,
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while status_rx
+                .borrow()
+                .iter()
+                .filter(|status| status.state == FibRuntimeState::Installed)
+                .count()
+                < 2
+            {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        fail_flag.store(true, Ordering::SeqCst);
+        let (reply, outcome) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables {
+                tables: vec![v4_only],
+                reply,
+            })
+            .await
+            .unwrap();
+        let outcome = outcome.await.unwrap();
+        assert!(
+            matches!(outcome, OwnedFibReplaceOutcome::CompensationAmbiguous(_)),
+            "failed out-of-family withdraw must not return Applied: {outcome:?}"
+        );
+
+        let (tables_reply, active_tables) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::GetTables {
+                reply: tables_reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(active_tables.await.unwrap(), vec![dual]);
+
+        removed_keys.lock().unwrap().clear();
+        fail_flag.store(false, Ordering::SeqCst);
+        handle.shutdown().await;
+        let drained = removed_keys.lock().unwrap().clone();
+        assert!(
+            drained.contains(&key(v6(32))),
+            "shutdown drain must remove the still-owned IPv6 route: {drained:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn shutdown_drain_removes_out_of_family_owned_route_without_transition_table() {
+        let owned_v6 = fib_route(v6(32), ip("2001:db8::1"));
+        let config = config_with(vec![table("edge", 1000, 200, &["ipv4_unicast"])]);
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(owned_v6.key, owned_v6.clone())]),
+            ..Default::default()
+        };
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            owned_v6.key,
+            FibKernelRoute {
+                target: owned_v6.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        let (status_tx, _) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let remaining = AtomicUsize::new(1);
+
+        drain_owned_with_events(
+            &config,
+            &mut fib,
+            &metrics(),
+            &status_tx,
+            &event_tx,
+            &mut owned,
+            &remaining,
+        )
+        .await;
+
+        assert!(
+            matches!(fib.applied.as_slice(), [FibOp::Remove(route)] if route.key == owned_v6.key),
+            "shutdown drain must observe and withdraw owned out-of-family route: {:?}",
+            fib.applied
+        );
+        assert!(!fib.kernel.routes.contains_key(&owned_v6.key));
+        assert_eq!(owned.routes.len(), 0);
     }
 
     #[tokio::test]
