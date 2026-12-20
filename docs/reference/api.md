@@ -3735,7 +3735,12 @@ subscriber falls behind the bounded broadcast channel, missed events are
 skipped and `bgp_event_stream_lagged_total{service,source}` records the missed
 count. `WatchEvents` emits an in-band `stream_lagged` warning for every live
 source (route, session, policy, dataplane summary and per-route, EVPN, and
-BFD). Use
+BFD). If the FIB or BFD bridge falls behind, all watchers of that source
+receive the warning before the surviving events, regardless of filters.
+The counter includes each event missed by the bridge once, not once per
+watcher. The first dataplane watch takes its summary baseline before
+returning response headers. Changes that revert between polls can still
+go unseen. Use
 `bgp_event_stream_subscribers{service,source}` to see active stream readers and
 `bgp_route_event_history_depth` /
 `bgp_route_event_history_capacity` to understand how much recent unicast route

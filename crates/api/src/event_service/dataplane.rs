@@ -71,7 +71,7 @@ pub(super) fn dataplane_summaries(
     ]
 }
 
-fn read_dataplane_summaries(
+pub(super) fn read_dataplane_summaries(
     blackhole_snapshot: &BlackholeDiscardSnapshotFn,
     fib_snapshot: &FibRouteSnapshotReader,
 ) -> Vec<DataplaneSummary> {
@@ -104,12 +104,12 @@ fn changed_dataplane_summaries(
 /// `WatchEvents` subscriber lazy-respawns the poller.
 pub(crate) fn spawn_dataplane_poller(
     tx: broadcast::Sender<proto::BgpEvent>,
+    mut previous: Vec<DataplaneSummary>,
     shared_tx: DataplaneEventBroadcaster,
     blackhole_snapshot: BlackholeDiscardSnapshotFn,
     fib_snapshot: FibRouteSnapshotReader,
 ) {
     tokio::spawn(async move {
-        let mut previous = read_dataplane_summaries(&blackhole_snapshot, &fib_snapshot);
         let mut interval = tokio::time::interval(DATAPLANE_EVENT_POLL_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
