@@ -2676,6 +2676,17 @@ the origination contract: received SAFI 134 is decoded and discarded, so
 remote received views have no retained VPN rows. See the
 [VPN controller contract](#vpn-flowspec-controller-api).
 
+For TCP flags (type 9) and fragments (type 12), each `FlowSpecComponent.value`
+term accepts a decimal or hex mask. `/any` tests for at least one set bit
+in the mask (M=0). `/match` or no suffix requires all masked bits (M=1).
+Prefix `!` to negate a term. For example, `0x0012/any & !0x0004/match`
+matches SYN or ACK but excludes RST. Use at most one suffix per term.
+
+Listings and leased keys spell out `/any` or `/match`. Older daemons reject
+`/any` with `INVALID_ARGUMENT` and list M=0 without a suffix. Re-read those
+rules after upgrading before using the listed values to add or delete a rule.
+A received always-false numeric comparison such as `?6` is display-only.
+
 `rbgp --json flowspec` retains the legacy formatted `components` array and
 also emits ordered `component_details` records with the API component `type`,
 `prefix`, `value`, and `offset`. The explicit offset preserves the RFC 8956

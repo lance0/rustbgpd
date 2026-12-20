@@ -935,8 +935,8 @@ async fn advertised_flowspec_projects_rows_and_selector() {
         advertised_view: true,
         routes: vec![proto::FlowSpecRouteEntry {
             components: vec![proto::FlowSpecComponent {
-                r#type: 1,
-                prefix: "192.0.2.0/24".into(),
+                r#type: 9,
+                value: "!0x0012/any".into(),
                 ..Default::default()
             }],
             peer_address: "0.0.0.0".into(),
@@ -984,13 +984,13 @@ async fn advertised_flowspec_projects_rows_and_selector() {
         assert_eq!(
             payload[0]["component_details"],
             serde_json::json!([{
-                "type": 1, "prefix": "192.0.2.0/24", "value": "", "offset": 0
+                "type": 9, "prefix": "", "value": "!0x0012/any", "offset": 0
             }])
         );
         if keep_components {
             assert_eq!(
                 payload[0]["components"],
-                serde_json::json!(["dest=192.0.2.0/24"])
+                serde_json::json!(["tcp-flags=!0x0012/any"])
             );
         } else {
             assert!(payload[0].get("components").is_none());
