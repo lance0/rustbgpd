@@ -2786,14 +2786,22 @@ fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
         owned.transition_tables = pending_withdraw_tables;
         // Keep shared valid signatures alongside any retained withdraw table so
         // a subsequent persist never reduces a shared table to one generation
-        // only and causes a later offline removal to actively withdraw it.
-        for signature in generations() {
-            let key = signature.key();
-            if valid_tables.contains(&key)
-                && persisted_keys.contains(&key)
-                && transition_keys.contains(&key)
-                && kept_keys.insert(key)
+        // only (which would make a later offline removal withdraw it), and
+        // prefer the non-booted generation's signature when the shared table
+        // changed between generations so restarting under the other config
+        // still recognizes it.
+        for &key in &valid_tables {
+            if !persisted_keys.contains(&key)
+                || !transition_keys.contains(&key)
+                || !kept_keys.insert(key)
             {
+                continue;
+            }
+            let current = current_by_key.get(&key);
+            let other = generations()
+                .find(|signature| signature.key() == key && Some(*signature) != current)
+                .or_else(|| generations().find(|signature| signature.key() == key));
+            if let Some(signature) = other {
                 owned
                     .transition_tables
                     .push(FibTableConfig::from(signature.clone()));
@@ -8533,6 +8541,35 @@ metric = 200
         }
     }
 
+    fn assert_pre_apply_crash_recovers_pending(
+        dir: &Path,
+        path: &Path,
+        booted_configs: [FibTableConfig; 2],
+        pending_key: FibRouteKey,
+    ) {
+        let pre_apply_bytes = std::fs::read(path).unwrap();
+        let pre_apply: PersistedFibOwnedState = serde_json::from_slice(&pre_apply_bytes).unwrap();
+        assert!(
+            pre_apply
+                .transition_tables
+                .iter()
+                .any(|t| t.table_id == pending_key.table_id && t.metric == pending_key.metric),
+            "pre-apply receipt must carry forward pending table: {:?}",
+            pre_apply.transition_tables
+        );
+        let crash_path = dir.join("pre-apply-crash.json");
+        write_private_fixture(&crash_path, &pre_apply_bytes).unwrap();
+        for booted in booted_configs {
+            let mut restart_cfg = config_with(vec![booted]);
+            restart_cfg.owned_state_path = Some(crash_path.clone());
+            assert!(
+                load_owned_state(&restart_cfg)
+                    .routes
+                    .contains_key(&pending_key)
+            );
+        }
+    }
+
     #[tokio::test]
     async fn accepted_second_table_edit_preserves_unfinished_withdrawal_before_apply() {
         let dir = tempfile::tempdir().unwrap();
@@ -8609,27 +8646,12 @@ metric = 200
             .await
             .expect("second edit should reach Remove(A) after writing candidate receipt")
             .unwrap();
-        let pre_apply_bytes = std::fs::read(&path).unwrap();
-        let pre_apply: PersistedFibOwnedState = serde_json::from_slice(&pre_apply_bytes).unwrap();
-        assert!(
-            pre_apply
-                .transition_tables
-                .iter()
-                .any(|t| t.table_id == 1000 && t.metric == 200),
-            "pre-apply receipt for accepted second edit must carry forward table A: {:?}",
-            pre_apply.transition_tables
+        assert_pre_apply_crash_recovers_pending(
+            dir.path(),
+            &path,
+            [active, edited],
+            pending_route.key,
         );
-        let crash_path = dir.path().join("pre-apply-crash.json");
-        write_private_fixture(&crash_path, &pre_apply_bytes).unwrap();
-        for booted in [active, edited] {
-            let mut restart_cfg = config_with(vec![booted]);
-            restart_cfg.owned_state_path = Some(crash_path.clone());
-            let recovered = load_owned_state(&restart_cfg);
-            assert!(
-                recovered.routes.contains_key(&pending_route.key),
-                "crash before second edit apply must still recover table A: {recovered:?}"
-            );
-        }
 
         let _ = edit_ack.send(());
         assert_eq!(
@@ -8639,7 +8661,12 @@ metric = 200
                 .unwrap(),
             OwnedFibReplaceOutcome::Applied
         );
-        handle.shutdown().await;
+        let shutdown_task = tokio::spawn(handle.shutdown());
+        while let Ok(Some(ack)) = tokio::time::timeout(Duration::from_secs(1), step_rx.recv()).await
+        {
+            let _ = ack.send(());
+        }
+        shutdown_task.await.unwrap();
     }
 
     #[tokio::test]
@@ -8647,6 +8674,8 @@ metric = 200
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fib-owned.json");
         let shared_a = table("a", 1000, 200, &["ipv4_unicast"]);
+        let mut shared_a2 = shared_a.clone();
+        shared_a2.max_routes = Some(50);
         let retired_b = table("b", 1001, 200, &["ipv4_unicast"]);
         let kept_c = table("c", 1002, 200, &["ipv4_unicast"]);
 
@@ -8659,16 +8688,17 @@ metric = 200
                 (route_b.key, route_b.clone()),
                 (route_c.key, route_c.clone()),
             ]),
-            transition_tables: vec![shared_a.clone(), retired_b],
+            transition_tables: vec![shared_a.clone(), retired_b.clone()],
             ..Default::default()
         };
-        write_owned_state(&path, &[shared_a.clone(), kept_c.clone()], &initial).unwrap();
+        write_owned_state(&path, &[shared_a2.clone(), kept_c.clone()], &initial).unwrap();
 
-        // 1. Restart with [A, C]: B is still pending withdrawal, so shared A
-        //    must stay in transition_tables alongside B.
-        let mut restart_ac = config_with(vec![shared_a.clone(), kept_c.clone()]);
-        restart_ac.owned_state_path = Some(path.clone());
-        let recovered = load_owned_state(&restart_ac);
+        // 1. Restart with [A2, C]: B is still pending withdrawal, so the
+        //    non-booted signature A (max_routes=None) must stay in
+        //    transition_tables alongside B.
+        let mut restart_a2c = config_with(vec![shared_a2.clone(), kept_c.clone()]);
+        restart_a2c.owned_state_path = Some(path.clone());
+        let recovered = load_owned_state(&restart_a2c);
         assert!(recovered.routes.contains_key(&route_a.key));
         assert!(recovered.routes.contains_key(&route_b.key));
         assert!(recovered.routes.contains_key(&route_c.key));
@@ -8676,13 +8706,28 @@ metric = 200
             recovered
                 .transition_tables
                 .iter()
-                .any(|t| t.table_id == 1000 && t.metric == 200),
-            "shared table A must stay in transition_tables while B is kept: {:?}",
+                .any(|t| t.table_id == 1000 && t.metric == 200 && t.max_routes.is_none()),
+            "shared table A must retain the non-booted generation signature while B is kept: {:?}",
             recovered.transition_tables
         );
 
-        // 2. Persist the recovered state under [A, C].
-        write_owned_state(&path, &[shared_a, kept_c.clone()], &recovered).unwrap();
+        // 2. Persist the recovered state under [A2, C]; restarting with either
+        //    [A2, C] or the older [A, B] must still recover A's routes.
+        write_owned_state(&path, &[shared_a2.clone(), kept_c.clone()], &recovered).unwrap();
+        let mut restart_ab = config_with(vec![shared_a, retired_b]);
+        restart_ab.owned_state_path = Some(path.clone());
+        let recovered_ab = load_owned_state(&restart_ab);
+        assert!(
+            recovered_ab.routes.contains_key(&route_a.key)
+                && recovered_ab.routes.contains_key(&route_b.key),
+            "restarting under older [A, B] must keep A and B owned: {recovered_ab:?}"
+        );
+        let recovered_a2c = load_owned_state(&restart_a2c);
+        assert!(
+            recovered_a2c.routes.contains_key(&route_a.key)
+                && recovered_a2c.routes.contains_key(&route_c.key),
+            "restarting under [A2, C] must keep A2 and C owned: {recovered_a2c:?}"
+        );
 
         // 3. Offline removal of A (restart with [C] only) must drop ownership
         //    of A and leave A's kernel route untouched.
