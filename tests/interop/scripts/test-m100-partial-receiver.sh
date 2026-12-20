@@ -298,14 +298,14 @@ all_processes_running() {
 last_event_epoch() {
     local receiver=${1:?} event=${2:?} case_name=${3:-}
     docker exec "$RAW" cat /tmp/m100-events.jsonl \
-        | jq -rs --arg peer "$receiver" --arg event "$event" --arg case "$case_name" \
+        | complete_jsonl | jq -rs --arg peer "$receiver" --arg event "$event" --arg case "$case_name" \
             '[.[] | select(.peer == $peer and .channel == "source" and .event == $event and ($case == "" or .case == $case))] | last | .epoch // 0'
 }
 
 notification_for_epoch() {
     local receiver=${1:?} epoch=${2:?}
     docker exec "$RAW" cat /tmp/m100-events.jsonl \
-        | jq -cs --arg peer "$receiver" --argjson epoch "$epoch" \
+        | complete_jsonl | jq -cs --arg peer "$receiver" --argjson epoch "$epoch" \
             '[.[] | select(.peer == $peer and .channel == "source" and .event == "notification" and .epoch == $epoch)] | last // {}'
 }
 

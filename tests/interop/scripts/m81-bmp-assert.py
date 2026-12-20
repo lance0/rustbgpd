@@ -30,11 +30,12 @@ def load(path):
     try:
         with open(path) as f:
             for line in f:
-                line = line.strip()
-                if line:
-                    m = json.loads(line)
-                    m["raw"] = bytes.fromhex(m["hex"])
-                    msgs.append(m)
+                # Only the live sink files can end mid-write.
+                if path in (V3_FILE, V4_FILE) and not line.endswith("\n"):
+                    break
+                m = json.loads(line)
+                m["raw"] = bytes.fromhex(m["hex"])
+                msgs.append(m)
     except FileNotFoundError:
         pass
     return msgs
