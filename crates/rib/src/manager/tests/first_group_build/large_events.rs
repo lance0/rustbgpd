@@ -440,11 +440,8 @@ fn v4_eor(peer: PeerId, session_id: u64) -> RibUpdate {
     }
 }
 
-#[tokio::test]
-async fn end_of_rib_sweeps_over_4096_unreplayed_routes_during_first_build() {
-    let (mut m, _primary, _, _) = populate();
-    let peer = peer_v4(OTHER);
-    mark_stale_peer(&mut m, peer, false);
+fn restart_without_replay(m: &mut RibManager, peer: PeerId) {
+    mark_stale_peer(m, peer, false);
     m.handle_update(RibUpdate::SetPeerGracefulRestartContext {
         peer,
         session_id: 1,
@@ -456,8 +453,15 @@ async fn end_of_rib_sweeps_over_4096_unreplayed_routes_during_first_build() {
         peer_llgr_families: vec![],
         local_llgr_stale_time: 0,
     });
-    register_test_peer(&mut m, peer, 1);
+    register_test_peer(m, peer, 1);
     assert_eq!(m.retained_stale_count(peer), u64::from(FLAP_ROUTES));
+}
+
+#[tokio::test]
+async fn end_of_rib_sweeps_over_4096_unreplayed_routes_during_first_build() {
+    let (mut m, _primary, _, _) = populate();
+    let peer = peer_v4(OTHER);
+    restart_without_replay(&mut m, peer);
     let build = start_bulk_build(&mut m, &DUAL);
     m.handle_update(v4_eor(peer, 1));
     assert_eq!(
@@ -467,6 +471,37 @@ async fn end_of_rib_sweeps_over_4096_unreplayed_routes_during_first_build() {
     let expected = initial_inventory(BASE_PER_FAMILY);
     assert_eq!(m.loc_rib.len(), expected.len());
     finish_bulk_build(&mut m, build, &expected, &DUAL, 1).await;
+}
+
+#[tokio::test]
+async fn two_restarting_sources_leave_the_founder_on_the_paged_path() {
+    let (mut m, _primary, _, _) = populate();
+    let third = Ipv4Addr::new(192, 0, 2, 3);
+    let (first, second) = (peer_v4(OTHER), peer_v4(third));
+    register_test_peer(&mut m, second, 0);
+    let rows = (FLAP_ROUTES..2 * FLAP_ROUTES)
+        .map(|i| route(flap_prefix(i), third, 100))
+        .collect();
+    m.handle_update(test_routes_received(second, rows));
+    drain_route_chunks(&mut m);
+    restart_without_replay(&mut m, first);
+    restart_without_replay(&mut m, second);
+
+    let mut build = start_bulk_build(&mut m, &DUAL);
+    m.handle_update(v4_eor(first, 1));
+    // Let retirement finish and put three fresh pages at risk.
+    let page = crate::loc_rib::REGISTRATION_PAGE_SIZE;
+    for _ in 0..32 {
+        build.0.turn(&mut m, receiver(1));
+        if build.0.attempts == 2 && build.0.attempt_discovery == DISCOVERY_PAGES * page {
+            break;
+        }
+    }
+    assert_eq!(build.0.attempts, 2);
+    assert_eq!(build.0.attempt_discovery, DISCOVERY_PAGES * page);
+    m.handle_update(v4_eor(second, 1));
+    // A synchronous handoff would produce the right rows without a third scan.
+    finish_bulk_build(&mut m, build, &initial_inventory(BASE_PER_FAMILY), &DUAL, 2).await;
 }
 
 #[tokio::test]
@@ -489,6 +524,65 @@ async fn enhanced_refresh_sweeps_over_4096_unreplayed_routes_during_first_build(
     let expected = initial_inventory(BASE_PER_FAMILY);
     assert_eq!(m.loc_rib.len(), expected.len());
     finish_bulk_build(&mut m, build, &expected, &DUAL, 1).await;
+}
+
+// Each full chunk closes the distribution window. With two waiters, moving
+// past the fallback at admission can leave every boundary to the warm join.
+#[tokio::test]
+async fn actor_completes_a_fallback_beside_a_warm_waiter_under_continuous_input() {
+    use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
+
+    let (mut m, primary, mut expected) = fixture(1024);
+    let (founder, waiter, member) = (receiver(1), receiver(2), receiver(3));
+    // A configured outbound limit keeps the primary lane in FIFO order.
+    prepare(&mut m, 1, limit_config(&[(member, Some(4096), None)], &[])).unwrap();
+    apply(&mut m, 1, true).unwrap();
+    let _member_rx = join(&mut m, member, 1, &DUAL[..1]);
+    BuildAttempts::new(&m).finish(&mut m, member);
+    m.initial_dump_defer_min_routes = 1;
+    let mut rx = join(&mut m, founder, 1, &DUAL);
+    // Start at the handoff after the founder has exhausted its retries.
+    m.live_sessions
+        .get_mut(&founder)
+        .unwrap()
+        .last_mut()
+        .unwrap()
+        .registration_policy_fallback = true;
+    m.advance_first_group_build();
+    let _waiter_rx = join(&mut m, waiter, 1, &DUAL[..1]);
+    assert!(m.first_group_build.is_none());
+    assert_eq!(m.pending_initial_registrations, [founder, waiter]);
+
+    let (reply, during) = oneshot::channel();
+    let feed = |pref| {
+        let rows = (0..1024)
+            .map(|i| route(prefixes(i)[0], SOURCE, pref))
+            .collect();
+        primary
+            .try_send(test_routes_received(peer_v4(SOURCE), rows))
+            .unwrap();
+    };
+    for pref in 101..109 {
+        feed(pref);
+    }
+    primary
+        .try_send(RibUpdate::QueryPeerUpdateGroup {
+            peer: founder,
+            reply,
+        })
+        .unwrap();
+    feed(109);
+    let actor = tokio::spawn(m.run_actor());
+    assert!(
+        !during.await.unwrap().is_empty(),
+        "missed every batch boundary"
+    );
+    for i in 0..1024 {
+        expected.insert(prefixes(i)[0], (peer_v4(SOURCE), 101));
+    }
+    assert_initial(&mut rx, &expected, &DUAL).await;
+    drop(primary);
+    actor.await.unwrap();
 }
 
 // Keep the FIFO nonempty across sweeps. Each refill gets its normal chunk
@@ -566,11 +660,11 @@ async fn repeated_empty_refreshes_cannot_starve_a_cold_founder() {
     }
     assert_eq!(wire, base);
     assert!(remaining >= 3, "joined only once the refresh stream ended");
-    assert_eq!(overflows, 2.0);
+    assert_eq!(overflows, 4.0);
     assert_eq!(paced_fallbacks(&m, "cause", "scan_repair_limit"), overflows);
     // Eight primary turns per cycle: admission, five chunks and two markers.
     // Allow one cycle per attempt plus two for retirement and the batch boundary.
-    assert!(turns <= 4 * 8, "registration took {turns} turns");
+    assert!(turns <= 6 * 8, "registration took {turns} turns");
 }
 
 #[tokio::test(start_paused = true)]

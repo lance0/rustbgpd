@@ -570,12 +570,11 @@ const INGEST_ROUNDS: u32 = 400;
 // founder takes the synchronous build while ingest continues.
 #[test]
 fn per_client_best_founder_joins_under_sustained_ingest() {
-    use crate::manager::first_group_build::FOUNDER_OVERFLOW_RESTARTS;
     let single = ingest_rounds(false);
     let (overflows, rounds, joined) = ingest_rounds(true);
     eprintln!("single-best (overflows, rounds, joined) = {single:?}");
     eprintln!("per-client-best = {:?}", (overflows, rounds, joined));
-    let attempts = usize::from(FOUNDER_OVERFLOW_RESTARTS) + 1;
+    let attempts = 2; // One retry, then synchronous registration.
     // An attempt overflows the 4,096-key log on its fifth 1,024-key chunk at
     // the latest; one poll retires the small partial table, one restarts.
     let bound = attempts * (4_096 / 1_024 + 1 + 2) + 1;
