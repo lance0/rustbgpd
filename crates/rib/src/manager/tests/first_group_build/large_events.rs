@@ -29,26 +29,24 @@ fn populate() -> (RibManager, mpsc::Sender<RibUpdate>, Inventory, Vec<Route>) {
     (manager, primary, inventory, flap)
 }
 
-fn paced_fallback_cause(manager: &RibManager, cause: &str) -> f64 {
+fn paced_fallbacks(manager: &RibManager, label: &str, value: &str) -> f64 {
     manager
         .metrics
         .registry()
         .gather()
         .into_iter()
         .find(|family| family.name() == "bgp_rib_paced_fallback_total")
-        .map_or(0.0, |family| {
-            family
-                .get_metric()
+        .expect("the paced fallback counter is registered")
+        .get_metric()
+        .iter()
+        .filter(|metric| {
+            metric
+                .get_label()
                 .iter()
-                .filter(|metric| {
-                    metric
-                        .get_label()
-                        .iter()
-                        .any(|label| label.name() == "cause" && label.value() == cause)
-                })
-                .map(|metric| metric.get_counter().get_value())
-                .sum()
+                .any(|pair| pair.name() == label && pair.value() == value)
         })
+        .map(|metric| metric.get_counter().get_value())
+        .sum()
 }
 
 fn first_group_work() -> (usize, usize) {
@@ -708,6 +706,11 @@ async fn shared_expiry_keeps_the_first_build(llgr: bool) {
     assert_initial(&mut founder_rx, &expected, &DUAL).await;
     assert!(founder_rx.try_recv().is_err());
     let manager = finish_actor(primary, actor).await;
+    assert_eq!(
+        paced_fallbacks(&manager, "job", "first_group_build"),
+        0.0,
+        "the shared expiry restarted the build"
+    );
     assert!(
         !CUTOFF_UPDATE_VIOLATION.with(std::cell::Cell::get),
         "the disjoint UPDATE crossed the shared cutoff"
@@ -881,7 +884,7 @@ async fn long_departure_keeps_the_build_for_a_waiting_command() {
         pages > usize::from(BEHIND_TURNS_BEFORE_SEAL),
         "expected a long departure, got {pages} pages in {units} units"
     );
-    assert_eq!(paced_fallback_cause(&manager, "lag"), 0.0);
+    assert_eq!(paced_fallbacks(&manager, "cause", "lag"), 0.0);
     assert_eq!(restarted, None, "the build restarted during the departure");
     assert!(manager.first_group_build.is_some());
 
@@ -899,7 +902,7 @@ async fn long_departure_keeps_the_build_for_a_waiting_command() {
         assert!(turn < 20_000, "waiting policy command did not complete");
     }
     assert!(replied);
-    assert_eq!(paced_fallback_cause(&manager, "lag"), 0.0);
+    assert_eq!(paced_fallbacks(&manager, "cause", "lag"), 0.0);
 }
 
 #[tokio::test]
