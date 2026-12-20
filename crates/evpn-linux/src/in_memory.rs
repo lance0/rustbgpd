@@ -490,13 +490,12 @@ impl Dataplane for InMemoryDataplane {
         let mut state = self.state.lock().expect("poisoned");
         let failed = state.probe_dump_failures > 0;
         state.probe_dump_failures = state.probe_dump_failures.saturating_sub(1);
-        let mut probes = state.probes.clone();
+        let mut probes = InstanceProbes::new();
         let overrides = state.probe_target_resolved.clone();
-        let existing_vnis: Vec<_> = probes.iter().map(|(vni, _)| vni).collect();
-        for vni in existing_vnis {
-            probes.set_target_resolved(vni, overrides.get(&vni).copied().unwrap_or(true));
-        }
         for inst in instances.iter() {
+            if let Some(probe) = state.probes.get(inst.id) {
+                probes.insert(inst.id, probe.clone());
+            }
             probes.set_target_resolved(inst.id, overrides.get(&inst.id).copied().unwrap_or(true));
         }
         drop(state);
@@ -4099,13 +4098,39 @@ mod tests {
 
     #[tokio::test]
     async fn probe_returns_recorded_outcomes() {
+        use rustbgpd_evpn::{EvpnInstance, RouteDistinguisher, RouteTarget};
+
         let mut dp = InMemoryDataplane::new();
         let h = dp.handle();
         h.set_probe(vni(100), InstanceProbe::Ready);
         h.set_probe(vni(200), InstanceProbe::NotReady { reason: "x".into() });
-        let probes = dp.probe(&EvpnInstanceTable::new()).await.expect("probe");
+        h.set_probe(vni(300), InstanceProbe::Ready);
+        let mut instances = EvpnInstanceTable::new();
+        for n in [100, 200] {
+            instances
+                .insert(
+                    EvpnInstance::new(
+                        vni(n),
+                        RouteDistinguisher::new([0, 0, 0, 1, 0, 0, 0, u8::try_from(n).unwrap()]),
+                        vec![RouteTarget::TwoOctetAs {
+                            asn: 65001,
+                            value: n,
+                        }],
+                        "10.0.0.1".parse().unwrap(),
+                        Some("br100".to_string()),
+                        false,
+                    )
+                    .unwrap(),
+                )
+                .unwrap();
+        }
+        let probes = dp.probe(&instances).await.expect("probe");
         assert!(probes.is_ready(vni(100)));
         assert!(!probes.is_ready(vni(200)));
+        assert!(
+            probes.get(vni(300)).is_none() && !probes.target_resolved(vni(300)),
+            "a removed instance's recorded probe must not be returned"
+        );
     }
 
     #[tokio::test]
