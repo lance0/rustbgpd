@@ -845,15 +845,7 @@ async fn reconcile_once<F>(
                 kernel_unresponsive,
                 "failed to dump kernel routes for BLACKHOLE reconcile; pass degraded"
             );
-            degraded_pass_without_dump(
-                fib,
-                metrics,
-                status_tx,
-                state,
-                derived,
-                !kernel_unresponsive && state.unconfirmed.is_none(),
-            )
-            .await;
+            degraded_pass_without_dump(metrics, status_tx, state, derived);
             return;
         }
     };
@@ -908,7 +900,7 @@ async fn reconcile_once<F>(
     }
 
     let mut kernel_unresponsive =
-        withdraw_undesired(fib, metrics, state, &desired, &mut statuses).await;
+        withdraw_undesired(fib, metrics, state, &desired, &presences, &mut statuses).await;
 
     for candidate in derived {
         if !candidate.installable {
@@ -1425,6 +1417,7 @@ async fn withdraw_undesired<F>(
     metrics: &BgpMetrics,
     state: &mut ReconcilerState,
     desired: &HashSet<Prefix>,
+    presences: &HashMap<Prefix, KernelRoutePresence>,
     statuses: &mut Vec<BlackholeStatus>,
 ) -> bool
 where
@@ -1436,9 +1429,17 @@ where
         .copied()
         .filter(|prefix| !desired.contains(prefix))
         .collect();
+    let (to_remove, released_without_delete) =
+        partition_by_marker_presence(state, undesired, presences, "withdraw");
+    if to_remove.is_empty() {
+        if released_without_delete {
+            state.ownership.flush();
+        }
+        return false;
+    }
     let mut kernel_unresponsive = false;
     let (removals, unconfirmed) =
-        remove_then_release(fib, metrics, &mut state.ownership, undesired).await;
+        remove_then_release(fib, metrics, &mut state.ownership, to_remove).await;
     if let Some(prefix) = unconfirmed {
         state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
     }
@@ -1587,6 +1588,63 @@ where
     (removals, unconfirmed)
 }
 
+/// Partition `prefixes` against a fresh kernel dump so only prefixes still
+/// backed by our marker row are sent to `fib.remove`. Absent or foreign rows
+/// (for example an IPv6 unicast `proto bgp metric 1024` route that replaced a
+/// discard) release ownership without issuing `RTM_DELROUTE`.
+fn partition_by_marker_presence(
+    state: &mut ReconcilerState,
+    prefixes: Vec<Prefix>,
+    presences: &HashMap<Prefix, KernelRoutePresence>,
+    context: &'static str,
+) -> (Vec<Prefix>, bool) {
+    if prefixes.is_empty() || !state.ownership.available {
+        return (prefixes, false);
+    }
+    if let Some(prefix) = prefixes
+        .iter()
+        .find(|prefix| !state.ownership.prefixes.contains(prefix))
+    {
+        warn!(%prefix, reason = "receipt lacks owned prefix", "BLACKHOLE ownership disabled");
+        state.ownership.available = false;
+        return (Vec::new(), false);
+    }
+    let mut to_remove = Vec::with_capacity(prefixes.len());
+    let mut released_without_delete = false;
+    for prefix in prefixes {
+        match presences
+            .get(&prefix)
+            .copied()
+            .unwrap_or(KernelRoutePresence::Absent)
+        {
+            KernelRoutePresence::Marker => to_remove.push(prefix),
+            KernelRoutePresence::Foreign => {
+                if state.ownership.remove(prefix) {
+                    state.owned.remove(&prefix);
+                    released_without_delete = true;
+                    warn!(
+                        %prefix,
+                        context,
+                        "preserving foreign kernel route; releasing BLACKHOLE ownership without delete"
+                    );
+                }
+            }
+            KernelRoutePresence::Absent => {
+                if state.ownership.remove(prefix) {
+                    state.owned.remove(&prefix);
+                    released_without_delete = true;
+                    info!(
+                        %prefix,
+                        context,
+                        "BLACKHOLE discard route already absent in kernel; releasing ownership"
+                    );
+                }
+            }
+        }
+    }
+    (to_remove, released_without_delete)
+}
+
 /// Reap adopted-but-unclaimed rows after the deferral, or surface them
 /// as pending so a crash leftover is never invisible to the status
 /// surfaces while it keeps discarding traffic.
@@ -1724,35 +1782,19 @@ fn unspecified_peer(prefix: Prefix) -> IpAddr {
     }
 }
 
-/// Fallback pass when the kernel dump failed. After a definite failure,
-/// removals of no-longer-desired owned routes still run (`remove` is
-/// idempotent and needs no presence data); after an unconfirmed one the
-/// request socket is retired, so `allow_removals` is false and no kernel
-/// request runs. Installs, claims, and reaping are always skipped and every
-/// installable candidate is surfaced as degraded.
-async fn degraded_pass_without_dump<F>(
-    fib: &mut F,
+/// Fallback pass when the kernel dump failed. Without fresh presence evidence,
+/// no kernel install, claim, reap, or removal may run (Linux IPv6
+/// `RTM_DELROUTE` ignores `RTN_BLACKHOLE` and would delete a foreign unicast
+/// `proto bgp` route at metric 1024). Removals wait for the next successful
+/// dump, and every installable candidate is surfaced as degraded.
+fn degraded_pass_without_dump(
     metrics: &BgpMetrics,
     status_tx: &watch::Sender<Vec<BlackholeStatus>>,
     state: &mut ReconcilerState,
     derived: Vec<Candidate>,
-    allow_removals: bool,
-) where
-    F: BlackholeFib,
-{
-    let desired: HashSet<Prefix> = derived
-        .iter()
-        .filter_map(|candidate| candidate.installable.then_some(candidate.prefix))
-        .collect();
+) {
     let mut statuses = Vec::with_capacity(derived.len() + state.owned.len());
     let mut current_rejected = HashSet::new();
-
-    // An unconfirmed dump retires the request socket and cannot place an
-    // uncertain install, so a delete would race a reply that can no longer
-    // be matched. Only a definite dump failure may still remove known rows.
-    if allow_removals {
-        withdraw_undesired(fib, metrics, state, &desired, &mut statuses).await;
-    }
 
     for candidate in derived {
         if candidate.installable {
@@ -1811,7 +1853,43 @@ where
                 .is_none_or(|pending| pending.prefix() != *prefix)
         })
         .collect();
-    let (removals, unknown) = remove_then_release(fib, metrics, &mut state.ownership, owned).await;
+    if owned.is_empty() {
+        metrics.set_blackhole_discard_active(state.active_count());
+        return;
+    }
+    let dump = match tokio::time::timeout(BLACKHOLE_DUMP_TIMEOUT, fib.dump()).await {
+        Ok(result) => result,
+        Err(_) => Err(BlackholeFibError::Unconfirmed(format!(
+            "kernel route dump timeout: reply did not arrive within {}s",
+            BLACKHOLE_DUMP_TIMEOUT.as_secs()
+        ))),
+    };
+    let presences = match dump {
+        Ok(entries) => presence_by_prefix(&entries),
+        Err(error) => {
+            metrics.record_blackhole_discard_kernel_failure("dump");
+            if matches!(error, BlackholeFibError::Unconfirmed(_)) {
+                fib.reset_after_timeout();
+            }
+            warn!(
+                %error,
+                "failed to dump kernel routes before BLACKHOLE shutdown drain; keeping owned receipts"
+            );
+            metrics.set_blackhole_discard_active(state.active_count());
+            return;
+        }
+    };
+    let (to_remove, released_without_delete) =
+        partition_by_marker_presence(state, owned, &presences, "shutdown_drain");
+    if to_remove.is_empty() {
+        if released_without_delete {
+            state.ownership.flush();
+        }
+        metrics.set_blackhole_discard_active(state.active_count());
+        return;
+    }
+    let (removals, unknown) =
+        remove_then_release(fib, metrics, &mut state.ownership, to_remove).await;
     if let Some(prefix) = unknown {
         state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
     }
@@ -5332,6 +5410,99 @@ pub(super) mod tests {
         assert!(adopted.abs() < f64::EPSILON, "got {adopted}");
     }
 
+    #[tokio::test]
+    async fn withdraw_undesired_does_not_delete_foreign_ipv6_replacement_route() {
+        let prefix = v6(128);
+        let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let mut fib = FakeFib::default();
+        let mut state = ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            ownership,
+        );
+
+        pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+        assert!(fib.installed.contains(&prefix));
+        assert!(state.owned.contains_key(&prefix));
+
+        // Another routing writer replaces our IPv6 discard with a non-marker
+        // unicast route at metric 1024 before the BGP withdrawal reconciles.
+        fib.installed.remove(&prefix);
+        fib.foreign.insert(prefix);
+
+        pass(&mut state, &mut fib, Vec::new()).await;
+
+        assert!(
+            fib.remove_calls.is_empty(),
+            "withdrawal must not send RTM_DELROUTE when kernel holds a foreign route: {:?}",
+            fib.remove_calls
+        );
+        assert!(fib.foreign.contains(&prefix));
+        assert_eq!(state.owned.len(), 0);
+        assert_eq!(state.ownership.prefixes.len(), 0);
+        assert_eq!(receipt_file(dir.path()), "");
+    }
+
+    #[tokio::test]
+    async fn drain_owned_does_not_delete_foreign_ipv6_replacement_route() {
+        let prefix = v6(128);
+        let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let mut fib = FakeFib::default();
+        let mut state = ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            ownership,
+        );
+
+        pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+        fib.installed.remove(&prefix);
+        fib.foreign.insert(prefix);
+
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        drain_owned(&mut fib, &metrics, &mut state).await;
+
+        assert!(
+            fib.remove_calls.is_empty(),
+            "shutdown drain must verify marker presence before deleting: {:?}",
+            fib.remove_calls
+        );
+        assert!(fib.dump_calls >= 2);
+        assert!(fib.foreign.contains(&prefix));
+        assert_eq!(state.owned.len(), 0);
+        assert_eq!(state.ownership.prefixes.len(), 0);
+        assert_eq!(receipt_file(dir.path()), "");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn degraded_pass_without_dump_defers_removal_of_unverified_ipv6_route() {
+        let prefix = v6(128);
+        let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let mut fib = FakeFib::default();
+        let mut state = ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            ownership,
+        );
+
+        pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+        fib.installed.remove(&prefix);
+        fib.foreign.insert(prefix);
+        fib.fail_dump = Some("netlink dump down".to_string());
+
+        bounded_pass(&mut state, &mut fib, Vec::new())
+            .await
+            .expect("degraded pass completes");
+
+        assert!(
+            fib.remove_calls.is_empty(),
+            "degraded pass without dump must not delete blindly: {:?}",
+            fib.remove_calls
+        );
+        assert!(state.owned.contains_key(&prefix));
+        assert!(state.ownership.prefixes.contains(&prefix));
+        assert!(receipt_file(dir.path()).contains(&format!("\"{prefix}\"")));
+    }
+
     /// Marker identity without private receipt authority stays foreign.
     #[tokio::test]
     async fn unreceipted_marker_row_is_not_claimed() {
@@ -5442,9 +5613,9 @@ pub(super) mod tests {
         assert!(boundary < warning && !missing.available && fib.remove_calls == vec![old]);
     }
 
-    /// A failed kernel dump degrades the pass: stale owned routes are
-    /// still removed, but installs/claims/reaps are skipped and every
-    /// installable candidate is surfaced as failed.
+    /// A failed kernel dump degrades the pass: installs, claims, reaps, and
+    /// stale removals are all skipped until a fresh dump confirms kernel
+    /// marker presence, and every installable candidate is surfaced as failed.
     #[tokio::test]
     async fn dump_failure_degrades_pass_without_unowning() {
         let desired = v4(32);
@@ -5478,8 +5649,16 @@ pub(super) mod tests {
         )
         .await;
 
-        assert_eq!(fib.remove_calls, vec![stale], "stale removal still runs");
+        assert!(
+            fib.remove_calls.is_empty(),
+            "stale removal must defer until a fresh dump verifies marker presence: {:?}",
+            fib.remove_calls
+        );
         assert!(owned.contains_key(&desired), "owned state must not churn");
+        assert!(
+            owned.contains_key(&stale),
+            "unverified stale row stays owned until dump succeeds"
+        );
         assert_eq!(fib.install_calls.len(), 0);
         assert!(!adoption.swept, "sweep must wait for a successful dump");
         assert_eq!(statuses.len(), 1);
