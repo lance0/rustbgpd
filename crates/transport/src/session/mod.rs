@@ -508,7 +508,7 @@ pub(crate) struct PeerSession {
     /// corresponding initial GR replay has completed.
     received_eor_families: HashSet<(Afi, Safi)>,
     /// Suppresses automatic restart when the FSM transitions to Idle.
-    /// Set when the operator sends `ManualStop` or `Shutdown`.
+    /// Also set for a strict BFD hold, which can leave Established running.
     stop_requested: bool,
     /// Deferred reconnect timer. When the FSM falls to Idle unexpectedly,
     /// this timer fires after the connect-retry interval to avoid a hot

@@ -156,7 +156,7 @@ impl Lab {
         let coupling = self.mgr.bfd_coupling.as_ref().unwrap();
         assert!(!coupling.configured.contains_key(&peer), "{peer} member");
         assert!(!coupling.bound.contains(&peer), "{peer} bound");
-        assert!(!coupling.held_down.contains(&peer), "{peer} hold");
+        assert!(!coupling.held_down.contains_key(&peer), "{peer} hold");
         assert!(
             !self
                 .published()

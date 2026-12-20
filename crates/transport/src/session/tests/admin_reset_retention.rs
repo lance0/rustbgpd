@@ -292,6 +292,44 @@ async fn enter(session: &mut PeerSession, state: SessionState) -> Option<TcpStre
 }
 
 #[tokio::test(start_paused = true)]
+async fn bfd_admission_hold_preserves_retention_until_a_real_failure() {
+    for retention in [Retention::Gr, Retention::Llgr] {
+        let (mut rib, mut session, _peer) = session_with_one_route(retention, false).await;
+        let peer = session.rib_peer();
+        let _ = session.handle_command(PeerCommand::BfdWithhold).await;
+        assert_eq!(session.fsm.state(), SessionState::Established);
+        tcp_fails(&mut session).await;
+        rib.release().await;
+        assert!(session.reconnect_timer.is_none());
+        assert_eq!(rib.retained_stale(peer).await, 1);
+        let _ = session.handle_command(PeerCommand::BfdDown).await;
+        rib.release().await;
+        assert_eq!(rib.loc_rib_count().await, 0);
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn bfd_withhold_cancels_dials_and_idle_resets_until_permission() {
+    for state in [
+        SessionState::Idle,
+        SessionState::Connect,
+        SessionState::Active,
+    ] {
+        let mut session = make_test_session(65001, 65002);
+        let _connection = enter(&mut session, state).await;
+        assert_eq!(session.fsm.state(), state);
+        let _ = session.handle_command(PeerCommand::BfdWithhold).await;
+        let _ = session
+            .handle_command(PeerCommand::AdministrativeReset { reason: None })
+            .await;
+        assert_eq!(session.fsm.state(), SessionState::Idle);
+        assert!(session.reconnect_timer.is_none());
+        let _ = session.handle_command(PeerCommand::Start).await;
+        assert_eq!(session.fsm.state(), SessionState::Connect);
+    }
+}
+
+#[tokio::test(start_paused = true)]
 async fn bfd_down_before_open_withdraws_the_retained_sessions_routes_once() {
     for retention in [Retention::Gr, Retention::Llgr] {
         for state in [

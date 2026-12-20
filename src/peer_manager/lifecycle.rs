@@ -3804,7 +3804,9 @@ impl PeerManager {
         // Re-arm this peer's BFD session in the desired set.
         self.set_bfd_peer_disabled(address, false);
         if withhold {
-            self.mark_bfd_withheld(address);
+            // Disable commits before Stop is queued. Even a disabled peer
+            // can still have a live session if that enqueue timed out.
+            self.recheck_bfd_permission(address);
             info!(peer = %address, "strict BFD — withholding BGP until BFD Up (re-enable)");
         }
         info!(peer = %address, "peer enabled");
