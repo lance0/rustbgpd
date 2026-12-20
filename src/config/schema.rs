@@ -3821,10 +3821,8 @@ pub struct FibTableConfig {
     /// validation time; use an explicit non-reserved table for the
     /// first general-FIB tranche.
     pub table_id: u32,
-    /// Kernel route metric / priority to use for daemon-owned rows.
-    /// Required so coexistence with static routes and other routing
-    /// daemons is a conscious operator choice rather than an implicit
-    /// default.
+    /// Kernel route metric for daemon-owned rows. Linux treats zero as unset.
+    #[schemars(range(min = 1))]
     pub metric: u32,
     /// Address families eligible for install. Defaults to both IPv4
     /// and IPv6 unicast when the `[[fib_tables]]` block itself is

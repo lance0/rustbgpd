@@ -1180,10 +1180,10 @@
           "minimum": 0
         },
         "metric": {
-          "description": "Kernel route metric / priority to use for daemon-owned rows.\nRequired so coexistence with static routes and other routing\ndaemons is a conscious operator choice rather than an implicit\ndefault.",
+          "description": "Kernel route metric for daemon-owned rows. Linux treats zero as unset.",
           "type": "integer",
           "format": "uint32",
-          "minimum": 0
+          "minimum": 1
         },
         "name": {
           "description": "Operator-facing handle for status output and CLI/API filters.\nUnique across `[[fib_tables]]`.",
