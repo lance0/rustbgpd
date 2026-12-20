@@ -16,7 +16,7 @@ use rustbgpd_rib::{FibInstallCandidate, FibInstallNextHop, PeerId, Route, RouteO
 use rustbgpd_wire::AspaValidationContext;
 use rustbgpd_wire::Prefix;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry};
+use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv6Addr};
 
 use crate::config::FibTableConfig;
@@ -44,44 +44,49 @@ impl FibIntent {
     /// Merge an exact-prefix fallback intent into a page-walk intent.
     ///
     /// Exact lookups project a subset of prefixes across all configured tables,
-    /// so their per-table route counts are smaller than the full page walk. A
-    /// table already frozen at `max_routes` stays frozen (newly recovered keys
-    /// preserve eligibility in `frozen_eligible_keys` instead of entering
-    /// `routes`), a table already holding a key from the page walk is not
-    /// overwritten, and duplicate rejection drops are suppressed.
+    /// so their per-table route counts are smaller than the full page walk.
+    /// Non-frozen tables take the fresher exact candidate verbatim (matching
+    /// overwrite semantics); tables already frozen at `max_routes` stay frozen
+    /// with exact-confirmed keys recorded in `frozen_eligible_keys`; tables
+    /// frozen only by the exact pass migrate their page-walk entries into
+    /// `frozen_eligible_keys` with bounded `RouteLimitExceeded` drops and
+    /// deduplicated unique totals; and duplicate rejection drops are
+    /// suppressed.
     ///
-    /// Returns the keys newly recovered by the exact lookup.
+    /// Returns every key confirmed by the exact lookup (including keys that
+    /// were already present in `routes` or `frozen_eligible_keys`).
     pub(crate) fn merge_exact(&mut self, exact: Self) -> BTreeSet<FibRouteKey> {
         let already_frozen = self.frozen_tables.clone();
+        let mut newly_frozen: BTreeMap<FibTableKey, Vec<FibRoute>> = BTreeMap::new();
         for table_key in exact.frozen_tables {
             if self.frozen_tables.insert(table_key) {
                 let mut moved = Vec::new();
-                self.routes.retain(|key, _| {
+                self.routes.retain(|key, route| {
                     if key.table_key() == table_key {
-                        moved.push(*key);
+                        moved.push(route.clone());
                         false
                     } else {
                         true
                     }
                 });
-                self.frozen_eligible_keys.extend(moved);
+                for route in &moved {
+                    self.frozen_eligible_keys.insert(route.key);
+                }
+                newly_frozen.insert(table_key, moved);
             }
         }
 
-        let mut restored = BTreeSet::new();
+        let mut exact_confirmed = BTreeSet::new();
         for key in exact.frozen_eligible_keys {
-            if self.frozen_eligible_keys.insert(key) {
-                restored.insert(key);
-            }
+            exact_confirmed.insert(key);
+            self.frozen_eligible_keys.insert(key);
         }
         for (key, route) in exact.routes {
+            exact_confirmed.insert(key);
             if self.frozen_tables.contains(&key.table_key()) {
-                if self.frozen_eligible_keys.insert(key) {
-                    restored.insert(key);
-                }
-            } else if let Entry::Vacant(entry) = self.routes.entry(key) {
-                entry.insert(route);
-                restored.insert(key);
+                self.frozen_eligible_keys.insert(key);
+            } else {
+                self.routes.insert(key, route);
             }
         }
 
@@ -109,7 +114,56 @@ impl FibIntent {
             self.drops.extend(appended);
         }
 
-        restored
+        for (table_key, moved_routes) in newly_frozen {
+            self.finalize_newly_frozen_table(table_key, moved_routes);
+        }
+
+        exact_confirmed
+    }
+
+    fn finalize_newly_frozen_table(&mut self, table_key: FibTableKey, moved_routes: Vec<FibRoute>) {
+        let mut limit = None;
+        let mut present_limit_keys = HashSet::new();
+        for drop in &self.drops {
+            if let FibDrop::RouteLimitExceeded {
+                key,
+                limit: drop_limit,
+                ..
+            } = drop
+                && key.table_key() == table_key
+            {
+                limit = Some(*drop_limit);
+                present_limit_keys.insert(*key);
+            }
+        }
+        let mut counters = RouteLimitDropCounters {
+            sampled: present_limit_keys.len(),
+            total: 0,
+        };
+        if let Some(limit) = limit {
+            for projected in moved_routes {
+                if present_limit_keys.insert(projected.key) {
+                    push_route_limit_drop(
+                        self,
+                        &projected.table_name.clone(),
+                        &projected,
+                        limit,
+                        &mut counters,
+                    );
+                }
+            }
+        }
+        let total_count = self
+            .frozen_eligible_keys
+            .iter()
+            .filter(|key| key.table_key() == table_key)
+            .count();
+        annotate_route_limit_drops(
+            &mut self.drops,
+            Some(table_key),
+            counters.sampled,
+            total_count,
+        );
     }
 }
 
@@ -901,6 +955,7 @@ impl FibIntentBuilder {
             if state.table_frozen {
                 annotate_route_limit_drops(
                     &mut state.intent.drops,
+                    None,
                     state.route_limit_drops.sampled,
                     state.route_limit_drops.total,
                 );
@@ -1032,18 +1087,25 @@ fn push_route_limit_drop_for_route(
     counters.sampled += 1;
 }
 
-fn annotate_route_limit_drops(drops: &mut [FibDrop], sampled_count: usize, total_count: usize) {
+fn annotate_route_limit_drops(
+    drops: &mut [FibDrop],
+    table_key: Option<FibTableKey>,
+    sampled_count: usize,
+    total_count: usize,
+) {
     let sampled_rows = u64::try_from(sampled_count).unwrap_or(u64::MAX);
     let total_rows = u64::try_from(total_count).unwrap_or(u64::MAX);
     let suppressed_rows =
         u64::try_from(total_count.saturating_sub(sampled_count)).unwrap_or(u64::MAX);
     for drop in drops {
         if let FibDrop::RouteLimitExceeded {
+            key,
             sampled_rows: drop_sampled_rows,
             suppressed_rows: drop_suppressed_rows,
             total_rows: drop_total_rows,
             ..
         } = drop
+            && table_key.is_none_or(|expected| key.table_key() == expected)
         {
             *drop_sampled_rows = sampled_rows;
             *drop_suppressed_rows = suppressed_rows;
@@ -2172,12 +2234,150 @@ mod tests {
             BTreeSet::from([key_a_p1, key_a_p3]),
             "missed key in frozen table preserves eligibility"
         );
-        assert_eq!(restored, BTreeSet::from([key_a_p3]));
+        assert_eq!(restored, BTreeSet::from([key_a_p1, key_a_p3]));
         assert_eq!(
             page_intent.drops.len(),
             2,
             "duplicate (b, p1) drop is suppressed while new (b, p2) drop is kept"
         );
+    }
+
+    #[test]
+    fn merge_exact_freezing_page_table_creates_bounded_drops_and_counts_unique_keys() {
+        let p = v4_prefix(2, 24);
+        let q = v4_prefix(3, 24);
+        let r = v4_prefix(4, 24);
+        let mut table_a = table("a", 1000, 200, &["ipv4_unicast"]);
+        table_a.max_routes = Some(1);
+
+        // Page walk finds unowned R (within cap 1, not frozen).
+        let mut page_intent = project_fib_intent(
+            std::slice::from_ref(&table_a),
+            &candidates(vec![route(r, ip("203.0.113.4"), RouteOrigin::Ebgp, 0)]),
+        );
+        assert_eq!(page_intent.frozen_tables.len(), 0);
+        assert_eq!(page_intent.routes.len(), 1);
+
+        // Exact lookup finds P and Q (exceeds cap 1, freezes A in exact only).
+        let exact_intent = project_fib_intent(
+            &[table_a],
+            &candidates(vec![
+                route(p, ip("203.0.113.2"), RouteOrigin::Ebgp, 0),
+                route(q, ip("203.0.113.3"), RouteOrigin::Ebgp, 0),
+            ]),
+        );
+        assert!(exact_intent.frozen_tables.contains(&FibTableKey {
+            table_id: 1000,
+            metric: 200,
+        }));
+
+        let _ = page_intent.merge_exact(exact_intent);
+
+        assert!(
+            page_intent.routes.is_empty(),
+            "newly frozen table must have no routes left in intent.routes"
+        );
+        assert_eq!(
+            page_intent.frozen_eligible_keys,
+            BTreeSet::from([key(p), key(q), key(r)]),
+            "merged eligible set must include R, P, and Q"
+        );
+        let limit_drops: Vec<_> = page_intent
+            .drops
+            .iter()
+            .filter_map(|drop| match drop {
+                FibDrop::RouteLimitExceeded {
+                    key: drop_key,
+                    sampled_rows,
+                    suppressed_rows,
+                    total_rows,
+                    ..
+                } => Some((*drop_key, *sampled_rows, *suppressed_rows, *total_rows)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            limit_drops.len(),
+            3,
+            "moved page route R must also produce a RouteLimitExceeded drop: {limit_drops:?}"
+        );
+        assert!(
+            limit_drops.iter().any(|(drop_key, ..)| *drop_key == key(r)),
+            "R must appear in RouteLimitExceeded drops: {limit_drops:?}"
+        );
+        for &(_, sampled_rows, suppressed_rows, total_rows) in &limit_drops {
+            assert_eq!(sampled_rows, 3);
+            assert_eq!(suppressed_rows, 0);
+            assert_eq!(total_rows, 3);
+        }
+    }
+
+    #[test]
+    fn merge_exact_freezing_page_table_deduplicates_overlapping_keys_and_respects_sample_cap() {
+        let mut table_a = table("a", 1000, 200, &["ipv4_unicast"]);
+        table_a.max_routes = Some(100);
+
+        // Page walk finds 80 routes (octets 0..80, within cap 100).
+        let page_routes: Vec<_> = (0u8..80)
+            .map(|octet| {
+                route(
+                    v4_prefix(octet, 24),
+                    ip("203.0.113.1"),
+                    RouteOrigin::Ebgp,
+                    0,
+                )
+            })
+            .collect();
+        let mut page_intent =
+            project_fib_intent(std::slice::from_ref(&table_a), &candidates(page_routes));
+        assert_eq!(page_intent.frozen_tables.len(), 0);
+
+        // Exact lookup finds 110 routes (octets 50..160, overlapping 50..80,
+        // exceeding cap 100 so exact freezes table A).
+        let exact_routes: Vec<_> = (50u8..160)
+            .map(|octet| {
+                route(
+                    v4_prefix(octet, 24),
+                    ip("203.0.113.2"),
+                    RouteOrigin::Ebgp,
+                    0,
+                )
+            })
+            .collect();
+        let exact_intent = project_fib_intent(&[table_a], &candidates(exact_routes));
+        assert!(exact_intent.frozen_tables.contains(&FibTableKey {
+            table_id: 1000,
+            metric: 200,
+        }));
+
+        let _ = page_intent.merge_exact(exact_intent);
+
+        assert_eq!(page_intent.routes.len(), 0);
+        assert_eq!(
+            page_intent.frozen_eligible_keys.len(),
+            160,
+            "overlapping octets 50..80 must be counted once"
+        );
+        let limit_drops: Vec<_> = page_intent
+            .drops
+            .iter()
+            .filter_map(|drop| match drop {
+                FibDrop::RouteLimitExceeded {
+                    sampled_rows,
+                    suppressed_rows,
+                    total_rows,
+                    ..
+                } => Some((*sampled_rows, *suppressed_rows, *total_rows)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(limit_drops.len(), MAX_ROUTE_LIMIT_EXCEEDED_DROPS_PER_TABLE);
+        let expected_sampled = u64::try_from(MAX_ROUTE_LIMIT_EXCEEDED_DROPS_PER_TABLE).unwrap();
+        for &(sampled_rows, suppressed_rows, total_rows) in &limit_drops {
+            assert_eq!(sampled_rows, expected_sampled);
+            assert_eq!(suppressed_rows, 160 - expected_sampled);
+            assert_eq!(total_rows, 160);
+        }
     }
 
     #[test]
