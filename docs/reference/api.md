@@ -2677,8 +2677,8 @@ remote received views have no retained VPN rows. See the
 [VPN controller contract](#vpn-flowspec-controller-api).
 
 For TCP flags (type 9) and fragments (type 12), each `FlowSpecComponent.value`
-term accepts a decimal or hex mask. `/any` tests for at least one set bit
-in the mask (M=0). `/match` or no suffix requires all masked bits (M=1).
+term accepts a decimal or hex mask. `/any` matches packets with at least one
+of the masked bits set (M=0). `/match` or no suffix requires all of them (M=1).
 Prefix `!` to negate a term. For example, `0x0012/any & !0x0004/match`
 matches SYN or ACK but excludes RST. Use at most one suffix per term.
 
