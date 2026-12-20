@@ -165,6 +165,7 @@ jobs:
           #   share/man/man1/rbgp.1                   CLI man page
           #   share/man/man8/rustbgpd.8               daemon man page
           #   share/completions/rbgp.{bash,zsh,fish}  shell completions
+          #   share/ribsnap/*.py                      snapshot adapters
           #   share/systemd/rustbgpd{,@}.service      hardened systemd units
           #   share/systemd/rustbgpd-dataplane.conf   opt-in CAP_NET_ADMIN drop-in
           #   share/systemd/rustbgpd-unnumbered.conf  opt-in CAP_NET_RAW drop-in
@@ -189,6 +190,7 @@ jobs:
           cp target/${{ matrix.target }}/release/birdwatcher-adapter staging/
           cp LICENSE-MIT LICENSE-APACHE LICENSES.md staging/
           cp docs/reference/rustbgpd.schema.json staging/
+          install -Dm755 -t staging/share/ribsnap scripts/ribsnap/*.py
           cp examples/systemd/rustbgpd.service examples/systemd/rustbgpd@.service \
             examples/systemd/rustbgpd-dataplane.conf \
             examples/systemd/rustbgpd-unnumbered.conf staging/share/systemd/
@@ -235,6 +237,9 @@ jobs:
                    share/man/man1/rbgp.1 share/man/man8/rustbgpd.8 \
                    share/completions/rbgp.bash share/completions/rbgp.zsh \
                    share/completions/rbgp.fish \
+                   share/ribsnap/bird2-export-to-ribsnap.py \
+                   share/ribsnap/frr-advertised-to-ribsnap.py \
+                   share/ribsnap/gobgp-adjout-to-ribsnap.py \
                    share/systemd/rustbgpd.service \
                    share/systemd/rustbgpd@.service \
                    share/systemd/rustbgpd-dataplane.conf \

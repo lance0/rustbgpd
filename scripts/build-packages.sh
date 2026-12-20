@@ -4,9 +4,9 @@
 # Usage: scripts/build-packages.sh <staging-dir> <deb-arch> <version> <out-dir> [nfpm-binary]
 #
 #   staging-dir  the release.yml tarball staging tree: rustbgpd, rbgp,
-#                rs-config-render, birdwatcher-adapter at the top level, man pages and
-#                completions under share/ (see the "Package binaries"
-#                step in .github/workflows/release.yml)
+#                rs-config-render, birdwatcher-adapter at the top level;
+#                man pages, completions and snapshot adapters under share/
+#                (see "Package binaries" in .github/workflows/release.yml)
 #   deb-arch     amd64 | arm64
 #   version      package version, no leading v (e.g. 0.63.0)
 #   out-dir      where the .deb/.rpm land
@@ -41,7 +41,10 @@ esac
 for f in rustbgpd rbgp rs-config-render birdwatcher-adapter \
          share/man/man1/rbgp.1 share/man/man8/rustbgpd.8 \
          share/completions/rbgp.bash share/completions/rbgp.zsh \
-         share/completions/rbgp.fish; do
+         share/completions/rbgp.fish \
+         share/ribsnap/bird2-export-to-ribsnap.py \
+         share/ribsnap/frr-advertised-to-ribsnap.py \
+         share/ribsnap/gobgp-adjout-to-ribsnap.py; do
     if [ ! -s "$staging/$f" ]; then
         echo "error: $staging/$f missing or empty" >&2
         exit 1
@@ -135,6 +138,7 @@ install -m 0644 "$staging"/share/completions/rbgp.bash \
     "$staging"/share/completions/rbgp.zsh \
     "$staging"/share/completions/rbgp.fish \
     "$pkgroot/usr/share/completions/"
+install -Dm755 -t "$pkgroot/usr/share/rustbgpd/ribsnap" "$staging"/share/ribsnap/*.py
 
 mkdir -p "$outdir"
 # nfpm does not expand env vars in `contents.src`; resolve the
