@@ -19,9 +19,11 @@ Note: rustbgpd defaults to a local UDS gRPC listener. The `grpcurl` examples
 below that target `localhost:50051` require an authenticated TCP listener;
 complete opt-in `[global.telemetry.grpc_tcp]` recipes appear below. The daemon
 does not serve gRPC reflection, so every `grpcurl` call passes the service
-definition with `-import-path . -proto proto/rustbgpd.proto`: run them from a
-source checkout, or point `-import-path` at a directory holding
-`proto/rustbgpd.proto`.
+definition. From a source checkout use
+`-import-path . -proto proto/rustbgpd.proto`; from an extracted release archive
+use `-import-path share/proto -proto rustbgpd.proto`; after a `.deb` or `.rpm`
+install use `-import-path /usr/share/rustbgpd/proto -proto rustbgpd.proto`.
+The release archive and packages ship `proto/rustbgpd.proto`.
 
 grpcurl 1.9.2 and 1.9.3 ignore `-unix` when dialing. On those versions,
 replace `-unix /var/lib/rustbgpd/grpc.sock` with

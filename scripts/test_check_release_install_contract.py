@@ -49,6 +49,7 @@ INPUTS = (
     *(f"examples/systemd/{name}" for name in contract.DROP_INS),
     contract.COMPOSE_FILE,
     contract.LICENSE_MAP,
+    *(source for source, _, _ in contract.PACKAGED_FILES),
 )
 MUTATIONS = (
     (
@@ -802,6 +803,7 @@ class ReleaseInstallContractTest(unittest.TestCase):
             contract.BINARIES
             + contract.SYSTEMD
             + tuple(item[1] for item in contract.MONITORING)
+            + tuple(item[1] for item in contract.PACKAGED_FILES)
         ):
             with self.subTest(payload=payload):
                 root = self.fixture()
@@ -837,6 +839,34 @@ class ReleaseInstallContractTest(unittest.TestCase):
                             any(repr((source, native)) in error for error in errors),
                             errors,
                         )
+
+    def test_every_packaged_file_is_in_archive_and_packages(self) -> None:
+        for source, tar, native in contract.PACKAGED_FILES:
+            for path, token, label in (
+                (RELEASE, source, "tarball package commands"),
+                (RELEASE, tar, "tarball payload assertions"),
+                ("packaging/nfpm.yaml", native, "native packaged files mappings"),
+                (WORKFLOW, native.lstrip("/"), "real native package assertions"),
+            ):
+                with self.subTest(path=path, token=token):
+                    root = self.fixture()
+                    target = root / path
+                    text = target.read_text()
+                    self.assertIn(token, text)
+                    target.write_text(text.replace(token, "removed-packaged-file"))
+                    errors = contract.check(root)
+                    self.assertTrue(
+                        any(label in error for error in errors),
+                        errors,
+                    )
+            with self.subTest(missing_source=source):
+                root = self.fixture()
+                (root / source).unlink()
+                errors = contract.check(root)
+                self.assertTrue(
+                    any(source in error for error in errors),
+                    errors,
+                )
 
     def test_every_native_binary_destination_is_exact(self) -> None:
         for binary in contract.BINARIES:

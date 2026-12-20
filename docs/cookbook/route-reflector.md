@@ -30,7 +30,10 @@ For a fuller starting point, the commented
 [`examples/route-reflector/config.toml`](../../examples/route-reflector/config.toml)
 adds a peer-group template, an auto-accept client range, and the non-client
 session to the pair's second reflector; it passes `rustbgpd --check --strict`
-as written.
+as written. The same file is at `share/examples/route-reflector/config.toml`
+in an extracted release archive and at
+`/usr/share/doc/rustbgpd/examples/route-reflector/config.toml` after a `.deb`
+or `.rpm` install.
 
 ```toml
 [global]
@@ -136,7 +139,33 @@ peer_group = "dynamic-rr-clients"
 remote_asn = 65000
 ```
 
+## Run
+
+Save the inline block or the fuller example as `rr.toml`. Run it as the
+deployment guide's `rustbgpd` service user with a writable state directory and
+permission for port 179 (see [deployment](../how-to/deployment.md#systemd)), or
+for a non-root local lab add a writable state directory and change the listener
+port before starting, using the same privilege note as
+[quickstart step 3](../tutorials/quickstart.md#3-validate-and-run):
+
+```bash
+sed -i '/^\[global\]/a runtime_state_dir = "/tmp/rustbgpd"' rr.toml
+sed -i 's/^listen_port = 179/listen_port = 1179/' rr.toml
+sed -i 's#^path = "/var/lib/rustbgpd/grpc.sock"#path = "/tmp/rustbgpd/grpc.sock"#' rr.toml
+rustbgpd rr.toml
+export RUSTBGPD_ADDR=unix:///tmp/rustbgpd/grpc.sock
+```
+
+For the service-user path, the address below is already the default.
+
 ## Verify
+
+This section assumes the configured clients are already running and
+Established and, for the ORR commands, that an external BGP-LS topology feed is
+populating the graph; the starter config does not start clients or a topology
+exporter. For a runnable local exercise with two FRR clients, use the
+[route-reflector operator lab](../tutorials/operator-labs.md#route-reflector-an-unintended-origin-wins)
+(`just lab rr up`).
 
 ```console
 $ export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock

@@ -39,23 +39,44 @@ fork is in the [cookbook index](README.md#ixp-provisioning-three-modes).
 
 ## Quickstart
 
-Start from the checked-in route-server example:
+Start from the route-server starter files. They live at
+`examples/route-server/` in a source checkout, at
+`share/examples/route-server/` in an extracted release archive, and at
+`/usr/share/doc/rustbgpd/examples/route-server/` after a `.deb` or `.rpm`
+install:
 
 ```bash
-cp examples/route-server/config.toml ./rs.toml
-cp examples/route-server/hygiene.rpol ./hygiene.rpol
+# Source checkout (replace with the archive or package path above):
+STARTER=examples/route-server
+cp "$STARTER/config.toml" ./rs.toml
+cp "$STARTER/hygiene.rpol" ./hygiene.rpol
 rustbgpd --check --strict rs.toml
 rbgp policy check hygiene.rpol
 ```
 
-Edit `rs.toml` for your ASN, router ID, RTR cache, and member addresses. Then
-run the daemon and point the CLI at its UDS:
+Edit `rs.toml` for your ASN, router ID, RTR cache, and member addresses. Run
+the daemon as the deployment guide's `rustbgpd` service user with a writable
+state directory and permission for port 179 (see
+[deployment](../how-to/deployment.md#systemd)), or for a non-root local lab
+add a writable state directory and change the listener port before starting,
+using the same privilege note as
+[quickstart step 3](../tutorials/quickstart.md#3-validate-and-run). Then point
+the CLI at the UDS:
 
 ```bash
 rustbgpd rs.toml
 export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
 rbgp health
 rbgp summary
+```
+
+For the local non-root lab instead:
+
+```bash
+sed -i '/^\[global\]/a runtime_state_dir = "/tmp/rustbgpd"' rs.toml
+sed -i 's/^listen_port = 179/listen_port = 1179/' rs.toml
+rustbgpd rs.toml
+export RUSTBGPD_ADDR=unix:///tmp/rustbgpd/grpc.sock
 ```
 
 For a live exchange, run the shadow trial below before carrying production
@@ -260,8 +281,14 @@ form keep the two-candidate walk. The kept candidates are not counted in
 
 ## Verify
 
+This section assumes the two configured members are already running and
+Established and that the example RTR cache at `127.0.0.1:3323` is reachable.
+For a runnable local exercise with two FRR members and a StayRTR cache, use the
+[IXP operator lab](../tutorials/operator-labs.md#ixp-connected-members-with-rejected-routes)
+(`just lab ixp up`).
+
 ```console
-$ rustbgpd --check --strict config.toml # config + rpol validate offline
+$ rustbgpd --check --strict rs.toml # config + rpol validate offline
 $ rbgp policy check hygiene.rpol         # rpol in-language tests
 $ export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
 $ rbgp summary                           # both members Established
