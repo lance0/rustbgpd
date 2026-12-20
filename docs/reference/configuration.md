@@ -4916,7 +4916,9 @@ export policy whose `set_next_hop = "self"` can reach one of those families at
 startup, SIGHUP or API commit, and policy evaluation and explain omit `"self"`
 on those routes. An explicit IP address (`set_next_hop = "<ip>"`) remains
 accepted and applied on RTC and BGP-LS export because those families carry no
-label binding; in `.rpol`, a `set next-hop self` term guarded with
+label binding, except that non-default local-AS RTC memberships advertised to
+an iBGP route-reflector client always use the session address on the wire; in
+`.rpol`, a `set next-hop self` term guarded with
 `route.family == ipv4-unicast` or `route.family == ipv6-unicast` stays legal on
 a peer that also carries RTC or BGP-LS.
 

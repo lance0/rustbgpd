@@ -1083,14 +1083,22 @@ does not make retained routes' stale next hops reachable.
 - §3.2(i) applies when advertising a non-default RT membership whose origin
   AS equals our local AS to an iBGP route-reflector client: `ORIGINATOR_ID`
   is set or replaced with our router ID (preserving `CLUSTER_LIST`), and the
-  `MP_REACH_NLRI` next hop is set to our local session address (4-octet IPv4
-  on IPv4 sessions, 16-octet IPv6 on IPv6 sessions per §4; on an IPv6
-  link-local session without negotiated link-local next-hop capability, it
-  falls back to a valid configured `local_ipv6_nexthop` or the 4-octet router
-  ID). That lets the originating client accept its own membership back when
-  reflected, instead of dropping it on `ORIGINATOR_ID` loop detection.
-  Non-client iBGP peers, foreign-AS memberships, the `/0` default membership,
-  and non-RTC families keep ordinary reflection; §3.2(ii) remains deferred.
+  `MP_REACH_NLRI` next hop is set on the wire to our local session address
+  (4-octet IPv4 on IPv4 sessions, 16-octet IPv6 on IPv6 sessions per §4).
+  RIB distribution still suppresses sending a peer's own winning path back to
+  that peer, so the `ORIGINATOR_ID` rewrite takes effect when another peer's
+  winning path carries the client's router ID. The advertised RTC listing
+  reports the stored next hop before this wire-time rewrite, and the wire
+  rewrite overrides an export policy's `set next-hop <ip>`. Non-client iBGP
+  peers, foreign-AS memberships, and non-RTC families keep ordinary
+  reflection; §3.2(ii) remains deferred.
+- Bare IPv6 link-local next hops are never emitted for RT-Constrain, even
+  when the link-local next-hop capability is negotiated (receivers allow a
+  bare link-local next hop only for unicast). On a link-local IPv6 session,
+  both the §3.2(i) local-AS client rewrite and our self-originated `/0`
+  default membership fall back to a valid configured `local_ipv6_nexthop`,
+  otherwise the 4-octet router ID. The `/0` default keeps ordinary reflection
+  attributes otherwise.
 
 ---
 
