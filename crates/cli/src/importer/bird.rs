@@ -552,6 +552,7 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
                 {
                     let pair = Some(FamilyLimit {
                         limit,
+                        line,
                         action: Some(action),
                         note,
                     });
@@ -598,6 +599,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
             parent_group: acc.from,
             remote_asn: acc.remote_asn,
             hold_time: acc.hold_time,
+            keepalive: acc.keepalive,
             families: acc.families,
             ipv4_limit: acc.ipv4_limit,
             ipv6_limit: acc.ipv6_limit,
@@ -624,6 +626,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         description: acc.description,
         peer_group: acc.from,
         hold_time: acc.hold_time,
+        keepalive: acc.keepalive,
         families: acc.families,
         ipv4_limit: acc.ipv4_limit,
         ipv6_limit: acc.ipv6_limit,

@@ -1956,6 +1956,229 @@ afi-safi-name = "ipv6-unicast"
 }
 
 #[test]
+fn bird_keepalive_in_child_template_warns_against_inherited_hold_time() {
+    let source = "router id 192.0.2.10;\n\
+                  template bgp hold_tpl {\n\
+                    local as 65001;\n\
+                    hold time 90;\n\
+                  }\n\
+                  template bgp child_tpl from hold_tpl {\n\
+                    keepalive time 10;\n\
+                  }\n\
+                  protocol bgp p from child_tpl {\n\
+                    neighbor 192.0.2.2 as 65002;\n\
+                  }\n";
+    let imported =
+        import_source(SourceFormat::Bird, "tpl-keepalive.conf", source).expect("translates");
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("192.0.2.2")
+                && w.contains("keepalive 10s")
+                && w.contains("hold_time/3")),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 2);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    assert_eq!(
+        doc["peer_groups"]["child_tpl"]["hold_time"].as_integer(),
+        Some(90),
+        "inherited hold time stays emitted"
+    );
+    assert_eq!(
+        doc["neighbors"].as_array().unwrap()[0]["peer_group"].as_str(),
+        Some("child_tpl")
+    );
+    assert!(!imported.config_toml.contains("keepalive ="));
+    assert!(!imported.config_toml.contains("keepalive_interval"));
+}
+
+#[test]
+fn bird_keepalive_in_protocol_warns_against_inherited_template_hold_time() {
+    let source = "router id 192.0.2.10;\n\
+                  template bgp hold_tpl {\n\
+                    local as 65001;\n\
+                    hold time 90;\n\
+                  }\n\
+                  protocol bgp p from hold_tpl {\n\
+                    neighbor 192.0.2.2 as 65002;\n\
+                    keepalive time 10;\n\
+                  }\n";
+    let imported =
+        import_source(SourceFormat::Bird, "proto-keepalive.conf", source).expect("translates");
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| w.contains("192.0.2.2")
+                && w.contains("keepalive 10s")
+                && w.contains("hold_time/3")),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn frr_peer_group_join_with_another_remote_as_warns_and_exits_two() {
+    let source = "router bgp 65001\n\
+                  bgp router-id 192.0.2.1\n\
+                  neighbor PG peer-group\n\
+                  neighbor PG remote-as 65003\n\
+                  neighbor 192.0.2.2 remote-as 65002\n\
+                  neighbor 192.0.2.2 peer-group PG\n!\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-order-as.conf", source).expect("translates");
+    assert!(
+        imported.report.warnings.iter().any(|w| {
+            w.contains("192.0.2.2")
+                && w.contains("peer group PG")
+                && w.contains("65002")
+                && w.contains("65003")
+                && w.contains("FRR")
+        }),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 2);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    assert_eq!(
+        doc["neighbors"].as_array().unwrap()[0]["remote_asn"].as_integer(),
+        Some(65002)
+    );
+}
+
+#[test]
+fn frr_peer_group_join_without_activated_family_warns_and_exits_two() {
+    let source = "router bgp 65001\n\
+                  bgp router-id 192.0.2.1\n\
+                  no bgp default ipv4-unicast\n\
+                  neighbor PG peer-group\n\
+                  neighbor 192.0.2.2 remote-as 65002\n\
+                  address-family ipv6 unicast\n\
+                   neighbor 192.0.2.2 activate\n\
+                  exit-address-family\n\
+                  neighbor 192.0.2.2 peer-group PG\n!\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-order-af.conf", source).expect("translates");
+    assert!(
+        imported.report.warnings.iter().any(|w| {
+            w.contains("192.0.2.2")
+                && w.contains("peer group PG")
+                && w.contains("ipv6_unicast")
+                && w.contains("FRR")
+        }),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn unused_bird_template_conflicting_limit_actions_is_silent() {
+    let source = "router id 192.0.2.10;\n\
+                  template bgp unused {\n\
+                    local as 65001;\n\
+                    ipv4 { import limit 100 action warn; };\n\
+                    ipv6 { import limit 200 action disable; };\n\
+                  }\n\
+                  protocol bgp p {\n\
+                    local as 65001;\n\
+                    neighbor 192.0.2.2 as 65002;\n\
+                    ipv4 { import all; };\n\
+                  }\n";
+    let imported = import_source(SourceFormat::Bird, "unused.conf", source).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
+fn inherited_limit_conflict_warning_names_template_and_lines() {
+    let source = "router id 192.0.2.10;\n\
+                  template bgp rs_block {\n\
+                    local as 65500;\n\
+                    ipv4 { import limit 5000 action block; };\n\
+                  }\n\
+                  protocol bgp p from rs_block {\n\
+                    neighbor 192.0.2.1 as 64501;\n\
+                    ipv6 { import limit 100; };\n\
+                  }\n";
+    let imported =
+        import_source(SourceFormat::Bird, "conflict-origin.conf", source).expect("translates");
+    let warning = imported
+        .report
+        .warnings
+        .iter()
+        .find(|w| w.contains("192.0.2.1") && w.contains("conflict"))
+        .unwrap_or_else(|| panic!("missing conflict warning: {:?}", imported.report.warnings));
+    assert!(warning.contains("template rs_block"), "{warning}");
+    assert!(warning.contains("line"), "{warning}");
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn frr_inactive_family_limit_does_not_decide_action_or_warn() {
+    let source = "router bgp 65001\n\
+                  bgp router-id 192.0.2.1\n\
+                  neighbor 192.0.2.2 remote-as 65002\n\
+                  address-family ipv4 unicast\n\
+                   neighbor 192.0.2.2 maximum-prefix 100 warning-only\n\
+                  exit-address-family\n\
+                  address-family ipv6 unicast\n\
+                   neighbor 192.0.2.2 maximum-prefix 200\n\
+                  exit-address-family\n!\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-inactive.conf", source).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    assert_eq!(
+        doc["neighbors"].as_array().unwrap()[0]["max_prefix_action"].as_str(),
+        Some("warning")
+    );
+    assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
+fn frr_group_inactive_family_limit_does_not_decide_action_or_warn() {
+    let source = "router bgp 65001\n\
+                  bgp router-id 192.0.2.1\n\
+                  neighbor G peer-group\n\
+                  neighbor G remote-as 65002\n\
+                  neighbor 192.0.2.2 peer-group G\n\
+                  address-family ipv4 unicast\n\
+                   neighbor G maximum-prefix 100 warning-only\n\
+                  exit-address-family\n\
+                  address-family ipv6 unicast\n\
+                   neighbor G maximum-prefix 200\n\
+                  exit-address-family\n!\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-group-inactive.conf", source).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    assert_eq!(
+        doc["peer_groups"]["G"]["max_prefix_action"].as_str(),
+        Some("warning")
+    );
+    assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
 fn frr_member_bare_maximum_prefix_inherits_group_warning_only() {
     let source = "router bgp 65000\n\
                   bgp router-id 192.0.2.1\n\

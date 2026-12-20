@@ -55,6 +55,11 @@ resumes accepting routes once the count falls below the limit; BIRD's
 limit is reached. FRR emits an early warning at 75 percent by default,
 whereas rustbgpd does not unless you set `max_prefix_warning_percent`.
 
+Default hold times also differ: BIRD offers 240 seconds and FRR 180 seconds
+when no hold time is configured, while rustbgpd defaults to 90 seconds. BGP
+uses the lower value offered by each side, so set `hold_time` explicitly on
+imported peers when the incumbent's timer matters.
+
 GoBGP FlowSpec families are outside the importer's unicast subset. Add
 them manually and [check negotiation and export](../explanation/use-cases.md#1-ddos-mitigation-flowspec--rtbh)
 before cutover. A clean config check cannot tell you which families a peer

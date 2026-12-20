@@ -209,6 +209,34 @@ pub fn parse(input: &str) -> Model {
             }
         }
     }
+    let mut family_order_warnings = Vec::new();
+    for neighbor in &model.neighbors {
+        let Some(group) = neighbor
+            .peer_group
+            .as_ref()
+            .and_then(|name| model.groups.iter().find(|group| &group.name == name))
+        else {
+            continue;
+        };
+        let mut explicit = Vec::new();
+        for family in &neighbor.families {
+            if !explicit.contains(&family) {
+                explicit.push(family);
+            }
+        }
+        for family in explicit {
+            if !group.families.iter().any(|active| active == family) {
+                family_order_warnings.push(format!(
+                    "neighbor {}: line {}: source activates {family} and joins peer group {} \
+                     without it; FRR command order can disable the family on joining the group \
+                     (the running config drops it), while the importer keeps {family} — verify \
+                     the intended families by hand",
+                    neighbor.address, neighbor.source_line, group.name
+                ));
+            }
+        }
+    }
+    model.warnings.extend(family_order_warnings);
     let groups = &model.groups;
     for neighbor in &mut model.neighbors {
         let group = neighbor
@@ -450,6 +478,7 @@ fn apply_maximum_prefix(
         ipv6,
         FamilyLimit {
             limit,
+            line,
             action,
             note,
         },
