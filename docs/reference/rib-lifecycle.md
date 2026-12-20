@@ -1015,7 +1015,7 @@ An export-policy change moves sessions between update groups, because the
 export chain is part of a group's identity. The peer manager hands the
 changed sessions to the RIB, which moves them by one of three paths.
 
-- **Clean cohort: bounded turns.** A clean, unicast-only, single-best
+- **Clean cohort: paged comparison and commit.** A clean, unicast-only, single-best
   cohort moves as one transaction split into actor polls
   ([ADR-0105](../adr/0105-grouped-export-policy-transition.md);
   [receipt](../perf/prestaged-transition-inventory-2026-10.md), 700 peers,
@@ -1043,8 +1043,10 @@ changed sessions to the RIB, which moves them by one of three paths.
   so several strides can run in one poll
   (`commit_flush_uses_full_poll_budget_before_parking` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
-  The strides are not caps on a poll. If the RIB cannot use a prepared
-  inventory, it compares destination slots in pages under the fence.
+  The strides are not caps on a poll. The RIB rechecks all keys changed
+  between preparation and commit in one turn. It also installs each
+  client's route-server control index in one step. If the RIB cannot use
+  a prepared inventory, it compares destination slots in pages under the fence.
   A new destination group reads the Loc-RIB in pages, one per poll.
   The last commit poll settles pending End-of-RIB markers and helper-stale
   withdrawals for the movers. The RIB

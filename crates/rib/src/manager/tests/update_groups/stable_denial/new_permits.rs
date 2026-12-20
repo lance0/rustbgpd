@@ -230,6 +230,13 @@ fn compare(churn: Churn) {
         }
         discard(&mut writers);
         let event = manager.next_route_event_id;
+        let fenced_rows = || {
+            group_work()
+                .get("fenced_inventory_rows")
+                .copied()
+                .unwrap_or(0)
+        };
+        let before = fenced_rows();
         if path == "authoritative" {
             authoritative(&mut manager, &peers, &new);
             if matches!(churn, Churn::Seam) {
@@ -245,6 +252,7 @@ fn compare(churn: Churn) {
                 "{path} {churn:?}"
             );
         }
+        assert_eq!(fenced_rows() > before, path == "fenced", "{path} {churn:?}");
         // A seam UPDATE changes the Loc-RIB even while the pair is sealed.
         // Neither releasing the denials nor catching up may re-emit one.
         let mut events: Vec<_> = manager

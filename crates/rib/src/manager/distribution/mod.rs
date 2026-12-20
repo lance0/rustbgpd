@@ -1623,9 +1623,8 @@ enum CleanPolicyTransitionPhase {
         prepared: Vec<PreparedCleanPolicyTransitionPeer>,
         full_probe_count: usize,
     },
-    /// Commit the validated members in bounded batches of at most
-    /// [`super::COMMIT_MEMBERS_PER_POLL`] per poll, draining `prepared` so
-    /// parked state shrinks monotonically; `cursor` counts committed members.
+    /// Consume validated members in caller order without moving the unsent
+    /// suffix after each stride. `cursor` counts committed members.
     ///
     /// INVARIANT: `Validate` is the last phase that may return `Fallback`.
     /// Once the first batch has emitted, later polls only `Continue` or
@@ -1637,7 +1636,7 @@ enum CleanPolicyTransitionPhase {
         source: usize,
         destination: usize,
         inventory: Box<super::update_groups::CleanPolicyTransitionInventory>,
-        prepared: Vec<PreparedCleanPolicyTransitionPeer>,
+        prepared: std::vec::IntoIter<PreparedCleanPolicyTransitionPeer>,
         full_probe_count: usize,
         cursor: usize,
         /// One encode-once cell for the whole fanout: every member envelope
@@ -1689,13 +1688,19 @@ impl CleanPolicyTransitionPhase {
                 inventory,
                 prepared,
                 ..
+            } => {
+                super::retire_vec(prepared, &mut || checkpoint(false));
+                inventory.retire_with(checkpoint);
             }
-            | Self::CommitMembers {
+            Self::CommitMembers {
                 inventory,
                 prepared,
                 ..
             } => {
-                super::retire_vec(prepared, &mut || checkpoint(false));
+                for member in prepared {
+                    drop(member);
+                    checkpoint(false);
+                }
                 inventory.retire_with(checkpoint);
             }
         }
@@ -1725,12 +1730,12 @@ impl CleanPolicyTransitionPhase {
                 inventory,
                 prepared,
                 ..
-            }
-            | Self::CommitMembers {
+            } => (inventory, &mut prepared[..], None),
+            Self::CommitMembers {
                 inventory,
                 prepared,
                 ..
-            } => (inventory, &mut prepared[..], None),
+            } => (inventory, prepared.as_mut_slice(), None),
             Self::BuildRuleVariants { builder, .. } => {
                 builder.retire_with(checkpoint);
                 return;
@@ -4527,7 +4532,7 @@ impl RibManager {
                     source,
                     destination,
                     inventory,
-                    prepared,
+                    prepared: prepared.into_iter(),
                     full_probe_count,
                     cursor: 0,
                     shared_encode: Arc::new(crate::update::SharedGroupEncode::default()),
@@ -4553,7 +4558,7 @@ impl RibManager {
                 // unsent reservations before settling the committed prefix;
                 // the normal terminal pass still pays both groups' owed keys.
                 if pending.yield_at_barrier(manager, cursor) {
-                    while let Some(mut member) = prepared.pop() {
+                    for mut member in prepared.by_ref() {
                         if let Some(rules) = &mut member.rules {
                             rules.retire_with(&mut || manager.replacement_checkpoint_at("rs_rule_retirement", false));
                         }
@@ -4564,7 +4569,7 @@ impl RibManager {
                 let poll_start = std::time::Instant::now();
                 let mut flushed = 0_usize;
                 let page_source = prepared.len() == manager.group_ribs[&source].members.len();
-                while !prepared.is_empty() {
+                while !prepared.as_slice().is_empty() {
                     checkpoint();
                     // Whole members, charged for released denials and keys
                     // their rs-control install visits, until one route slice or
@@ -4573,7 +4578,7 @@ impl RibManager {
                     // index. A member with no install work costs nothing.
                     let mut batch = 0;
                     let mut charged = 0_usize;
-                    for member in prepared.iter().take(super::COMMIT_MEMBERS_PER_POLL) {
+                    for member in prepared.as_slice().iter().take(super::COMMIT_MEMBERS_PER_POLL) {
                         checkpoint();
                         batch += 1;
                         charged += inventory.newly_permitted.len();
@@ -4584,7 +4589,7 @@ impl RibManager {
                             break;
                         }
                     }
-                    for member in prepared.drain(..batch) {
+                    for member in prepared.by_ref().take(batch) {
                         checkpoint();
                         manager.commit_clean_policy_transition_member(
                             member.peer,
@@ -4652,11 +4657,11 @@ impl RibManager {
                         manager.refresh_outbound_gauges(member.peer);
                     }
                     flushed += batch;
-                    if prepared.is_empty() || manager.poll_budget_spent(poll_start) {
+                    if manager.poll_budget_spent(poll_start) {
                         break;
                     }
                 }
-                if !prepared.is_empty() {
+                if !prepared.as_slice().is_empty() {
                     pending.phase = Some(CleanPolicyTransitionPhase::CommitMembers {
                         source,
                         destination,
@@ -4721,7 +4726,7 @@ impl RibManager {
                         .saturating_add(materialized_routes);
                 }
                 inventory.retire_with(&mut |force| manager.replacement_checkpoint_at("retirement", force));
-                super::retire_vec(&mut prepared, &mut || checkpoint());
+                drop(prepared);
                 manager.replacement_checkpoint(true);
                 drop(shared_encode);
                 manager.replacement_checkpoint(true);
