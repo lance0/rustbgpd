@@ -96,7 +96,6 @@ async fn rs_peer_up_with_policy(
         // Route-server-client default: RFC 1997 transparent.
         interpret_rfc1997: false,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -366,7 +365,6 @@ async fn untagged_routes_share_the_group_path_while_tagged_diverge() {
         per_client_best: false,
         interpret_rfc1997: false,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -870,7 +868,6 @@ fn rs_member_up(
         per_client_best: false,
         interpret_rfc1997: false,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -1027,7 +1024,6 @@ fn explain_best_path_add_path_ranks_match_live_rs_control_staging() {
             per_client_best: false,
             interpret_rfc1997: false,
             add_path_send_families: add_path_limits(ipv4_sendable(), 4),
-            add_path_send_max: 4,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -1108,7 +1104,6 @@ async fn pcb_customer_rs_peer_up(
         per_client_best: true,
         interpret_rfc1997: false,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -1358,7 +1353,6 @@ async fn rs_client_up_full(
         per_client_best,
         interpret_rfc1997: false,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })

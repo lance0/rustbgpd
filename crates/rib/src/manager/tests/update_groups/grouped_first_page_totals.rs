@@ -92,7 +92,6 @@ fn grouped_pair(
             route_reflector_client: !is_ebgp,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });

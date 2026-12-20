@@ -306,9 +306,11 @@ const PEER_SHUTDOWN_CONCURRENCY: usize = 64;
 /// For chains of steps that each keep their own deadline from when they
 /// start, such as a delete's pending shutdown, Cease and primary shutdown,
 /// and whose steps start real work, such as a session teardown or a Route
-/// Refresh. Sessions parked on a full RIB mailbox (ADR-0078) stop draining
-/// their command channels. A chain waiting on one holds a slot until its
-/// steps time out while every other chain passes it, so W such sessions cost
+/// Refresh. Sessions parked on a full RIB mailbox (ADR-0078) keep draining
+/// their command channels: parked mutations refuse explicitly, and reads and
+/// closes keep running. A chain whose step waits on a session that does not
+/// finish promptly still holds a slot until its steps time out while every
+/// other chain passes it, so W such sessions cost
 /// `ceil(W / PEER_SHUTDOWN_CONCURRENCY)` chain windows however many peers the
 /// sweep covers. A single command per peer needs no cap: send them all at
 /// once with `join_all` and they share one window.

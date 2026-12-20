@@ -83,7 +83,6 @@ fn up_sized_with_orf(
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: orf_recv.to_vec(),
         negotiated_llgr_families: Vec::new(),
     });

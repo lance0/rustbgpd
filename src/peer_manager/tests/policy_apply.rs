@@ -2183,7 +2183,6 @@ async fn cohort_commits_when_a_member_session_ends_after_accepting() {
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: Vec::new(),
-                add_path_send_max: 0,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),
             })
@@ -2490,7 +2489,6 @@ pub(super) async fn register_rib_session_as(
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: Vec::new(),
-                add_path_send_max: 0,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),
             },

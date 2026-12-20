@@ -3803,7 +3803,7 @@ FIB runtime. The actor is still default-off; configure at least one
 | `bgp_fib_routes_rejected_total{reason="next_hop_unspecified"}` | Desired route suppressed because its next hop is unspecified: a route injected with next-hop self has no gateway to install |
 | `bgp_fib_routes_rejected_total{reason="link_local_next_hop_scope_missing"}` | Desired route suppressed because an IPv6 link-local next-hop was selected without the egress interface needed to resolve it in the Linux FIB |
 | `bgp_fib_routes_rejected_total{reason="peer_not_allowed"}` | Desired route suppressed by a `[[fib_tables]]` peer / peer-group allow-list |
-| `bgp_fib_routes_rejected_total{reason="route_limit_exceeded"}` | Desired route suppressed because the table exceeded its `max_routes` hard cap; existing owned rows are frozen in place |
+| `bgp_fib_routes_rejected_total{reason="route_limit_exceeded"}` | Desired route suppressed because the table exceeded its `max_routes` hard cap; still-eligible owned rows are frozen in place |
 | `bgp_fib_kernel_failures_total{action="setup"}` | Runtime could not open the Linux FIB programming surface at startup |
 | `bgp_fib_kernel_failures_total{action="dump"}` | Runtime could not dump configured route tables during a reconcile pass |
 | `bgp_fib_kernel_failures_total{action="install"}` | An add failed or its outcome is unknown; classified unresolved next hops are counted separately |
@@ -5515,9 +5515,10 @@ for sampled `route_limit_exceeded` rows.
 - `rejected` / `peer_not_allowed`: the route's source peer did not match the
   table's `allowed_neighbors` or `allowed_peer_groups` guardrail.
 - `rejected` / `route_limit_exceeded`: the table's eligible route count
-  exceeded `max_routes`. The table freezes for that pass: existing owned
-  rows stay installed, and growth or replacement is suppressed until the
-  eligible count falls back under the cap. For very large over-cap tables,
+  exceeded `max_routes`. The table freezes for that pass: still-eligible owned
+  rows stay installed, withdrawn or newly ineligible owned rows are still
+  removed, and growth or replacement is suppressed until the eligible count
+  returns to or below the cap. For very large over-cap tables,
   rejected rows are sampled so status output stays bounded.
 - `failed` / `dump_failed:*`, `install_failed:*`, `replace_failed:*`, or
   `remove_failed:*`: the runtime hit a RIB or kernel boundary error. Check

@@ -694,6 +694,64 @@ class RecoveryReceiptTests(unittest.TestCase):
             receipt.derive_control_api(tree)
         self.assertEqual((harness.read_bytes(), entrypoint.read_bytes()), original)
 
+    def test_control_api_sets_scalar_add_path_limit_only_before_the_field(self) -> None:
+        source = (
+            "    send(RibUpdate::PeerUp {\n"
+            "        add_path_send_families: Vec::new(),\n"
+            "        peer,\n"
+            "    });\n"
+            "        send(RibUpdate::PeerUp {\n"
+            "            add_path_send_families: Vec::new(),\n"
+            "            peer,\n"
+            "        });\n"
+        )
+        expected = (
+            "    send(RibUpdate::PeerUp {\n"
+            "        add_path_send_families: Vec::new(),\n"
+            "        add_path_send_max: 0,\n"
+            "        peer,\n"
+            "    });\n"
+            "        send(RibUpdate::PeerUp {\n"
+            "            add_path_send_families: Vec::new(),\n"
+            "            add_path_send_max: 0,\n"
+            "            peer,\n"
+            "        });\n"
+        )
+
+        def limit_tree(field: bool, anchor: str = "        add_path_send_families: Vec::new(),\n"
+                       ) -> tuple[Path, Path, Path, str]:
+            tree, harness = self.control_api_tree(swaps=True)
+            if field:
+                update = tree / "crates/rib/src/update.rs"
+                update.write_text(
+                    update.read_text(encoding="utf-8")
+                    + "    PeerUp {\n" + receipt.ADD_PATH_SEND_MAX_FIELD + "    },\n",
+                    encoding="utf-8",
+                )
+            entrypoint = harness.parent / "main.rs"
+            original = harness.read_text(encoding="utf-8")
+            harness.write_text(original + source.replace(
+                "        add_path_send_families: Vec::new(),\n", anchor, 1), encoding="utf-8")
+            entrypoint.write_text(source, encoding="utf-8")
+            return tree, harness, entrypoint, original
+
+        tree, harness, entrypoint, original = limit_tree(field=True)
+        receipt.derive_control_api(tree)
+        self.assertEqual(harness.read_text(encoding="utf-8"), original + expected)
+        self.assertEqual(entrypoint.read_text(encoding="utf-8"), expected)
+        tree, harness, entrypoint, _ = limit_tree(field=False)
+        original = (harness.read_bytes(), entrypoint.read_bytes())
+        receipt.derive_control_api(tree)
+        self.assertEqual((harness.read_bytes(), entrypoint.read_bytes()), original)
+        # A missing anchor under a control with the scalar field is refused.
+        tree, harness, entrypoint, _ = limit_tree(
+            field=True, anchor="        add_path_send_families: vec![],\n"
+        )
+        original = (harness.read_bytes(), entrypoint.read_bytes())
+        with self.assertRaisesRegex(receipt.InvalidReceipt, "Add-Path limit"):
+            receipt.derive_control_api(tree)
+        self.assertEqual((harness.read_bytes(), entrypoint.read_bytes()), original)
+
     def test_control_api_drops_member_full_pass_hook_only_without_the_builder(self) -> None:
         tree, harness = self.control_api_tree(swaps=True)
         original = harness.read_text(encoding="utf-8")

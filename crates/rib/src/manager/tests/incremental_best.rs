@@ -82,7 +82,6 @@ fn srv6_unicast_eligibility_covers_incremental_export_multipath_and_recovery() {
             } else {
                 vec![]
             },
-            add_path_send_max: add_path,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -422,7 +421,6 @@ fn a_received_path_only_change_moves_the_best_route_without_an_update() {
             } else {
                 vec![]
             },
-            add_path_send_max: add_path,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -752,7 +750,6 @@ fn apply(manager: &mut RibManager, channels: &mut Channels, op: &Op, received_at
                 route_reflector_client: false,
                 orr_vantage: None,
                 add_path_send_families: vec![],
-                add_path_send_max: 0,
                 negotiated_orf_recv: if *orf { vec![FAMILY] } else { vec![] },
                 negotiated_llgr_families: vec![],
             });

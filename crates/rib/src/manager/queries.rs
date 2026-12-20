@@ -4014,7 +4014,6 @@ impl RibManager {
             .get(&peer)
             .and_then(|vantage| self.orr.spf.get(vantage))
             .map(|spf| (&self.orr.topology, spf));
-        let add_path_send_max = self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
         let add_path_send_families = self
             .peer_add_path_send_families
             .get(&peer)
@@ -4057,7 +4056,6 @@ impl RibManager {
             sendable,
             llgr,
             orr_ctx,
-            add_path_send_max,
             add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
             add_path_send_families: &add_path_send_families,
             export_pol: self.export_policy_for(peer),
@@ -4143,7 +4141,6 @@ impl RibManager {
             .get(&peer)
             .and_then(|vantage| self.orr.spf.get(vantage))
             .map(|spf| (&self.orr.topology, spf));
-        let add_path_send_max = self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
         let add_path_send_families = self
             .peer_add_path_send_families
             .get(&peer)
@@ -4169,7 +4166,6 @@ impl RibManager {
             sendable,
             llgr,
             orr_ctx,
-            add_path_send_max,
             add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
             add_path_send_families: &add_path_send_families,
             export_pol: self.export_policy_for(peer),

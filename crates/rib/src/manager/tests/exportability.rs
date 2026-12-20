@@ -1254,7 +1254,6 @@ async fn peer_up_with_encoder(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1374,7 +1373,6 @@ async fn vpn_peer_up_with_encoder(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1413,7 +1411,6 @@ async fn add_path_peer_up_with_encoder(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), send_max),
-        add_path_send_max: send_max,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -3157,7 +3154,6 @@ fn grouped_operator_replay_withdraws_a_newly_rejected_route() {
             route_reflector_client: true,
             orr_vantage: None,
             add_path_send_families: Vec::new(),
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });
@@ -3251,7 +3247,6 @@ fn sync_peer_up(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });

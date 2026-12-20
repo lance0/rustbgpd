@@ -100,7 +100,6 @@ async fn explain_peer_up(
         route_reflector_client: rr_client,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv,
         negotiated_llgr_families,
     })
@@ -132,7 +131,6 @@ async fn add_path_explain_peer_up(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: add_path_limits(ipv4_sendable(), send_max),
-        add_path_send_max: send_max,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -802,7 +800,6 @@ async fn orf_gates_stop_pending_family_then_filtered_prefix() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: ipv4_sendable(),
         negotiated_llgr_families: vec![],
     })
@@ -1626,7 +1623,6 @@ fn grouped_resync_peer_up(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -1939,7 +1935,6 @@ fn add_path_mirrors_probe_after_route_server_control_egress() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -2063,7 +2058,6 @@ fn add_path_commit_probes_with_the_planning_snapshot() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -2177,7 +2171,6 @@ fn add_path_rank_past_gated_sibling(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: add_path_limits(ipv4_sendable(), 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -2308,7 +2301,6 @@ fn per_client_best_explain_skips_an_llgr_stale_sibling_like_live_staging() {
         per_client_best: true,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -2412,7 +2404,6 @@ fn explain_best_path_add_path_ranks_match_live_otc_egress() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: add_path_limits(ipv4_sendable(), 2),
-            add_path_send_max: 2,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -2478,7 +2469,6 @@ fn setup_exact_export_empty_wire_manager(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });

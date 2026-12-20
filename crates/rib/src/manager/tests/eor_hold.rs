@@ -72,7 +72,6 @@ fn connect_with(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -1385,7 +1384,6 @@ fn connect_ungrouped(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: add_path_limits([V4], 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -1743,7 +1741,6 @@ fn orf_gated(manager: &mut RibManager) -> mpsc::Receiver<OutboundRouteUpdate> {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![V4],
         negotiated_llgr_families: vec![],
     });
