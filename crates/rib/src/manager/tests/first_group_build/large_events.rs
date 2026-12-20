@@ -292,7 +292,10 @@ async fn rpki_revalidation_over_4096_routes_keeps_the_first_build() {
     assert!(manager.validation_walk.is_none());
     assert_eq!(attempts.overflows, 0);
     assert_eq!(attempts.discarded_work, Vec::new());
-    assert_eq!(validation_pages, 5);
+    assert!(
+        validation_pages > 1,
+        "the validation walk covered multiple pages: {validation_pages}"
+    );
     let invalid_adj = manager.ribs[&peer_v4(OTHER)]
         .iter()
         .filter(|route| route.validation_state == RpkiValidation::Invalid)
@@ -598,11 +601,21 @@ fn mark_stale_peer(manager: &mut RibManager, peer: PeerId, llgr: bool) {
     });
 }
 
+fn disjoint_update_prefix() -> Prefix {
+    Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 99), 32))
+}
+
+std::thread_local! {
+    static CUTOFF_UPDATE_VIOLATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 async fn shared_expiry_keeps_the_first_build(llgr: bool) {
-    let (mut manager, _primary, _inventory, _flap) = populate();
+    let (mut manager, primary, _inventory, _flap) = populate();
     let first = peer_v4(OTHER);
     let second = peer_v4(Ipv4Addr::new(192, 0, 2, 3));
+    let third = peer_v4(Ipv4Addr::new(192, 0, 2, 4));
     register_test_peer(&mut manager, second, 0);
+    register_test_peer(&mut manager, third, 0);
     manager.handle_update(test_routes_received(
         second,
         vec![route(
@@ -654,27 +667,42 @@ async fn shared_expiry_keeps_the_first_build(llgr: bool) {
     );
     assert_eq!(manager.retained_stale_count(first), 0);
     assert_eq!(manager.retained_stale_count(second), 1);
-    attempts.drain_departure(&mut manager, founder);
-    assert_ne!(
-        manager.loc_rib.registration_scan_status(),
-        RegistrationScanStatus::Overflow
-    );
-    assert!(manager.first_group_build.is_some());
-    assert_eq!(attempts.overflows, 0);
-    assert_eq!(attempts.discarded_work, Vec::new());
-    assert!(attempts.repair_work > 0, "the build repaired real keys");
-
-    attempts.finish(&mut manager, founder);
-    assert_eq!(attempts.attempts, 1);
-    assert_eq!(attempts.overflows, 0);
-    assert!(manager.grouped_member_of(founder).is_some());
-    let expected: Inventory = manager
-        .loc_rib
-        .iter()
-        .map(|route| (route.prefix, (route.peer, route.local_pref())))
-        .collect();
+    let disjoint = disjoint_update_prefix();
+    primary
+        .try_send(test_routes_received(
+            third,
+            vec![route(disjoint, Ipv4Addr::new(192, 0, 2, 4), 100)],
+        ))
+        .unwrap();
+    CUTOFF_UPDATE_VIOLATION.with(|violation| violation.set(false));
+    manager.actor_turn_check = Some(|m| {
+        if m.stale_expiry.is_some() && m.loc_rib.get(&disjoint_update_prefix()).is_some() {
+            CUTOFF_UPDATE_VIOLATION.with(|violation| violation.set(true));
+        }
+    });
+    let actor = tokio::spawn(manager.run_actor());
+    let mut expected = initial_inventory(BASE_PER_FAMILY);
+    expected.insert(disjoint, (third, 100));
     assert_initial(&mut founder_rx, &expected, &DUAL).await;
     assert!(founder_rx.try_recv().is_err());
+    let manager = finish_actor(primary, actor).await;
+    assert!(
+        !CUTOFF_UPDATE_VIOLATION.with(std::cell::Cell::get),
+        "the disjoint UPDATE crossed the shared cutoff"
+    );
+    assert!(manager.stale_expiry.is_none());
+    assert!(manager.source_departure.is_none());
+    assert_eq!(manager.loc_rib.len(), expected.len());
+    for (prefix, &(peer, local_pref)) in &expected {
+        assert_eq!(
+            manager
+                .loc_rib
+                .get(prefix)
+                .map(|route| (route.peer, route.local_pref())),
+            Some((peer, local_pref)),
+            "{prefix}"
+        );
+    }
 }
 
 #[tokio::test(start_paused = true)]

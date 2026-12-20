@@ -366,6 +366,54 @@ fn crowded_candidate_withdrawal_mid_rank_restarts_the_rank() {
     assert_eq!(seen, [(prefix, peer_v4(OTHER))]);
 }
 
+/// A partial per-client-best rank must not advance during a source departure:
+/// the departing table is detached before its last path is retired, so the
+/// rank would dereference candidates that are already gone.
+#[test]
+fn crowded_pcb_build_waits_through_source_departure() {
+    let (mut manager, _tx, _) = fixture(0);
+    seed(&mut manager, 1, 4_097);
+    let prefix = prefixes(0)[0];
+    let mut rx = register(&mut manager, 1, CLIENT_ASN);
+    assert!(manager.first_group_build.is_some());
+    for _ in 0..20 {
+        manager.advance_first_group_build();
+    }
+    assert!(
+        manager.first_group_build.is_some(),
+        "rank finished too early"
+    );
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+    });
+    assert!(
+        manager.source_departure.is_some(),
+        "4,096 source candidates leave a paged departure"
+    );
+    let mut turns = 0usize;
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        turns += 1;
+        assert!(turns < 10_000, "source departure did not finish");
+    }
+    assert!(
+        manager.first_group_build.is_some(),
+        "the PCB build waits for the departure"
+    );
+
+    settle(&mut manager);
+    assert!(manager.grouped_member_of(receiver(1)).is_some());
+    let mut seen = Vec::new();
+    while let Ok(update) = rx.try_recv().map(delivered) {
+        for row in update.announce.iter() {
+            seen.push((row.prefix, row.peer));
+        }
+    }
+    assert_eq!(seen, [(prefix, peer_v4(OTHER))]);
+}
+
 // An Adj-RIB-In write that bypasses candidate capture leaves a dangling rank
 // identity. Release builds requeue the prefix; tests must still notice.
 #[test]

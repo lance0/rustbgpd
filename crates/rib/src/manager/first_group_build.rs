@@ -1185,7 +1185,10 @@ impl RibManager {
         let Some(job) = self.first_group_build.as_ref() else {
             return;
         };
-        if !matches!(job.phase, FirstGroupPhase::Scanning(_)) {
+        // A per-client-best rank holds candidate identities from candidate
+        // capture; a departing source's table is already detached, so keep
+        // those builds waiting for the ordinary path.
+        if !matches!(job.phase, FirstGroupPhase::Scanning(_)) || job.pcb.is_some() {
             return;
         }
         self.advance_first_group_build_inner(false);

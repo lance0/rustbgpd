@@ -384,10 +384,13 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     completed scan stays unpublished with its repair scan active until the
     departure ends, including when two graceful-restart or LLGR peers share
     one expiry cutoff. A ready member replay does not consume the build's
-    page. A single unpaced unit that changes more than 4,096 best routes at
-    once still overflows the log: the partial table is retired, 1,024 slots a
-    turn, and the build starts again. An RPKI validation walk keeps its own
-    paced pages and does not overflow the build.
+    page. Per-client-best builds do not take these private departure pages:
+    their candidate ranks wait for the departure, and a large departure can
+    overflow their repair log and restart the build. A single unpaced unit
+    that changes more than 4,096 best routes at once still overflows the log:
+    the partial table is retired, 1,024 slots a turn, and the build starts
+    again. An RPKI validation walk uses its own paced pages; in the tested
+    5,000-route build shape it did not overflow the build.
   - For a policy build, the repair log keeps the first displaced winner of
     each queued key. The builder uses it to correct private term-hit counts
     before publishing. A change to the founder's export policy, a referenced
@@ -1383,7 +1386,7 @@ delivers routes, frees private tables or does both.
 | Other operator reads and summaries | Wait |
 | Graceful-restart, LLGR, refresh-window and selection-deferral timers | Wait and keep their original deadlines. The attribute-GC timer also waits. If an admitted UPDATE triggers collection or a job finishes delivering routes, a small, unsplit table is swept immediately. For a split table, either trigger requests a sweep that runs in pages after the job ends |
 | End-of-RIB hold and conditional-advertisement timers | Run only if their expiry sends nothing |
-| Dirty resync, owed rows, initial replays, and first-group registration or publication | Wait, except that an active first-group build gets one private discovery or repair page after each retirement page and each admitted multi-chunk UPDATE |
+| Dirty resync, owed rows, initial replays, and first-group registration or publication | Wait, except that an active single-best first-group build gets one private discovery or repair page after each retirement page and each admitted multi-chunk UPDATE. Per-client-best builds wait for the departure and can be restarted by a large one |
 | End-of-RIB for the job's families | If the job delivers routes, waits until it ends, including any private pages after the last withdrawal. A job that only frees private tables holds no family, but marker retries still wait |
 | Session changes, commands and other primary messages | Stay in queue order behind the job |
 
@@ -1513,14 +1516,14 @@ A large source departure or an accepted export-policy reload build splits its wo
 | Source departure | While the job is live |
 | --- | --- |
 | Still answered | Readiness between polls. Between pages, eligible installed-chain reads can pass; best-path lookups and receiver-free explanations can pass for families the job does not hold, subject to pending teardown and expiry ordering. One unrelated unicast UPDATE can pass between pages. |
-| Waits | Session changes, commands, other reads and summaries, resyncs, replays, first-group registration and publication, End-of-RIB markers, and timers that would send anything. Graceful-restart, LLGR, refresh-window and selection timers keep their original deadlines. An active first-group build still gets one private discovery or repair page after each retirement page and after each admitted route chunk. |
+| Waits | Session changes, commands, other reads and summaries, resyncs, replays, first-group registration and publication, End-of-RIB markers, and timers that would send anything. Graceful-restart, LLGR, refresh-window and selection timers keep their original deadlines. An active single-best first-group build still gets one private discovery or repair page after each retirement page and after each admitted route chunk; per-client-best builds wait for the departure and can be restarted by a large one. |
 
 | Accepted reload build | While the job is live |
 | --- | --- |
 | Still answered | Readiness. Affected peers and members of touched groups retain acceptance-time summaries; unrelated summaries stay live. Ordinary unicast UPDATEs from other peers apply under the old policy between pages. Initial replays, resyncs and marker retries can progress before the build starts holding the queue for commit. |
 | Waits | General reads, session changes, incoming End-of-RIB, refresh and policy commands, and commit. Before the build holds the queue for commit, a due timer can fire between pages. Once it holds the queue, only non-sending End-of-RIB hold and conditional-advertisement expiry can run; graceful-restart, LLGR, refresh and selection expiry wait. |
 
-Turns grow with the table and receiver count. Source departure input pages visit up to 1,024 source slots or conflict keys; private pages spend up to 1,024 retirement units; delivery width depends on receiver shape and queue pressure. A departure retirement page may also include one private first-group discovery or repair page, which never registers, publishes or starts a replay. A reload build construction page visits at most 1,024 physical Loc-RIB buckets or repair keys, and input during the build can add repair pages. Its final inventory comparison, membership changes and outbound commit run together without paging in one turn that grows with the table size and the number of clients. Expect duration proportional to these counts, not a fixed timeout.
+Turns grow with the table and receiver count. Source departure input pages visit up to 1,024 source slots or conflict keys; private pages spend up to 1,024 retirement units; delivery width depends on receiver shape and queue pressure. A departure retirement page may also include one private single-best first-group discovery or repair page, which never registers, publishes or starts a replay; per-client-best builds wait for the departure and can be restarted by a large one. A reload build construction page visits at most 1,024 physical Loc-RIB buckets or repair keys, and input during the build can add repair pages. Its final inventory comparison, membership changes and outbound commit run together without paging in one turn that grows with the table size and the number of clients. Expect duration proportional to these counts, not a fixed timeout.
 
 ## Invariants
 
