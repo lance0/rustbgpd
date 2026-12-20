@@ -10,6 +10,16 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::OnceLock;
 
+/// A socket directory (or ancestor) must stay private even under umask 002.
+pub fn private_tempdir() -> tempfile::TempDir {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    tempfile::Builder::new()
+        .permissions(std::fs::Permissions::from_mode(0o700))
+        .tempdir()
+        .expect("private tempdir")
+}
+
 /// Temporary test directory that survives on panic.
 ///
 /// The daemon under test writes its log inside the test's temporary

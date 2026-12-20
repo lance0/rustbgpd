@@ -722,8 +722,15 @@ uses `local-operator`. Without a token, that implicit identity uses
 | `token_file` | string | no       | --      | Optional bearer token file for listener auth; see [credential file permissions](#grpc-credential-file-permissions) |
 | `principal`  | string | no       | --      | Stable ADR-0064 audit principal label for this UDS listener |
 
-At bind time the daemon verifies the parent directory and its ancestors;
-unsafe paths fail gRPC startup. Missing directories are created owner-only.
+On Linux, `rustbgpd --check` inspects existing socket directories without
+creating them. Run it on the daemon host as the service user. An ownership
+mismatch or inaccessible path produces a note even with `--strict`. The check
+continues past ownership mismatches and rejects unsafe modes regardless of
+owner. For a private directory with group or world write access,
+run `chmod go-w` on the named directory. Do not change shared directories
+such as `/tmp`.
+At startup the daemon checks the path again and creates missing directories
+owner-only. Unsafe paths fail gRPC startup.
 The immediate parent must belong to the daemon's effective UID, allow it
 read/write/search access, and have no group/world write bits. Ancestors must
 be root- or effective-UID-owned, with group/world write allowed only for

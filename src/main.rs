@@ -516,12 +516,20 @@ impl PinnedRuntimeStateDirectory {
         if !rustbgpd_api::credential_file::runtime_state_dir_accepted(&metadata, geteuid().as_raw())
         {
             return Err(format!(
-                "runtime-state directory {} has unsafe type, owner, or mode (is_dir={}, uid={}, expected_uid={}, mode={:o})",
+                "runtime-state directory {} has unsafe type, owner, or mode (is_dir={}, uid={}, expected_uid={}, mode={:o}); {}",
                 path.display(),
                 metadata.is_dir(),
                 metadata.uid(),
                 geteuid().as_raw(),
-                metadata.mode() & 0o7777
+                metadata.mode() & 0o7777,
+                if metadata.is_dir()
+                    && metadata.uid() == geteuid().as_raw()
+                    && metadata.mode() & 0o1000 == 0
+                {
+                    "for a private directory, run chmod go-w on it"
+                } else {
+                    "use a private directory owned by the daemon user"
+                }
             ));
         }
         verify_runtime_state_ancestors(
@@ -632,10 +640,15 @@ fn verify_runtime_state_ancestors(
             return Err(format!(
                 "{role} {} is reachable through {ancestor} (uid={}, mode={:o}), which a \
                  user other than root or the daemon user could replace; it must be owned by root \
-                 or the daemon user and not writable by others unless sticky",
+                 or the daemon user and not writable by others unless sticky; {}",
                 path.display(),
                 metadata.uid(),
-                mode & 0o7777
+                mode & 0o7777,
+                if foreign_owner {
+                    "correct the owner or choose another directory"
+                } else {
+                    "for a private directory, run chmod go-w on it"
+                }
             ));
         }
         Ok(())
@@ -3794,6 +3807,22 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        #[cfg(target_os = "linux")]
+        for listener in &grpc_listeners {
+            if let ListenerEndpoint::Uds { path, .. } = &listener.endpoint {
+                match rustbgpd_api::server::check_uds_parent(path) {
+                    Ok(None) => {}
+                    Ok(Some(note)) => eprintln!(
+                        "note: gRPC UDS {}: {note}; recheck on the daemon host as the daemon user",
+                        path.display()
+                    ),
+                    Err(error) => {
+                        eprintln!("error: gRPC UDS {}: {error}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
         // The summary line is the only thing some operators read. When
         // anything was flagged it must not be able to pass for a clean
         // result, so `OK` is spent only on a check with nothing to report
@@ -7165,6 +7194,7 @@ async fn run<T>(
         asn: config.global.asn,
         router_id: config.global.router_id.clone(),
         listen_port: u32::from(config.global.listen_port),
+        bound_listeners: listener.local_addrs(),
         metrics: metrics.clone(),
         start_time,
         peer_mgr_readiness_tx: peer_mgr_readiness_tx.clone(),
@@ -13786,7 +13816,8 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
         let unsafe_dir = tempfile::tempdir().unwrap();
         std::fs::set_permissions(unsafe_dir.path(), std::fs::Permissions::from_mode(0o777))
             .unwrap();
-        assert!(PinnedRuntimeStateDirectory::prepare(unsafe_dir.path()).is_err());
+        let error = PinnedRuntimeStateDirectory::prepare(unsafe_dir.path()).unwrap_err();
+        assert!(error.contains("chmod go-w"), "{error}");
     }
 
     /// Load-bearing: a directory above the runtime-state directory that
@@ -13808,6 +13839,7 @@ tcp_ao = {{ key = "secret", send_id = 1, recv_id = 1, algorithm = "hmac(sha256)"
         let error = PinnedRuntimeStateDirectory::prepare(&state).err().unwrap();
         assert!(error.contains("reachable through"), "{error}");
         assert!(error.contains(&shared.display().to_string()), "{error}");
+        assert!(error.contains("chmod go-w"), "{error}");
 
         // Reached through a symlink planted in the writable directory: the
         // canonical target is private, but the path as written is not.
