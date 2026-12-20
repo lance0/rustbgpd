@@ -946,8 +946,16 @@ async fn reconcile_once_with_shutdown<F>(
         }
     }
 
-    let mut kernel_unresponsive =
-        withdraw_undesired(fib, metrics, state, &desired, &presences, &mut statuses).await;
+    let mut kernel_unresponsive = withdraw_undesired(
+        fib,
+        metrics,
+        state,
+        &desired,
+        &presences,
+        &mut statuses,
+        shutdown,
+    )
+    .await;
 
     for candidate in derived {
         if !candidate.installable {
@@ -1135,6 +1143,7 @@ async fn reconcile_once_with_shutdown<F>(
             eligible,
             &mut statuses,
             &mut current_rejected,
+            shutdown,
         )
         .await;
     }
@@ -1149,6 +1158,7 @@ async fn reconcile_once_with_shutdown<F>(
             &presences,
             &mut state.unconfirmed,
             &mut statuses,
+            shutdown,
         )
         .await;
     }
@@ -1300,7 +1310,7 @@ where
 /// is used.
 #[expect(
     clippy::too_many_lines,
-    reason = "write-ahead bound, admission and install outcomes stay in one ordered pass"
+    reason = "write-ahead bound, admission, shutdown cancellation and install outcomes stay in one ordered pass"
 )]
 async fn install_eligible<F>(
     fib: &mut F,
@@ -1309,6 +1319,7 @@ async fn install_eligible<F>(
     mut eligible: Vec<Candidate>,
     statuses: &mut Vec<BlackholeStatus>,
     current_rejected: &mut HashSet<RejectedBlackhole>,
+    shutdown: &CancellationToken,
 ) -> bool
 where
     F: BlackholeFib,
@@ -1357,6 +1368,13 @@ where
     }
     let mut candidates = eligible.into_iter();
     while let Some(candidate) = candidates.next() {
+        if shutdown.is_cancelled() {
+            state.ownership.prefixes.remove(&candidate.prefix);
+            for unsent in candidates {
+                state.ownership.prefixes.remove(&unsent.prefix);
+            }
+            return false;
+        }
         if let Err(reason) = state
             .limits
             .admit(state.active_count(), tokio::time::Instant::now())
@@ -1470,6 +1488,7 @@ async fn withdraw_undesired<F>(
     desired: &HashSet<Prefix>,
     presences: &HashMap<Prefix, KernelRoutePresence>,
     statuses: &mut Vec<BlackholeStatus>,
+    shutdown: &CancellationToken,
 ) -> bool
 where
     F: BlackholeFib,
@@ -1485,8 +1504,14 @@ where
         return false;
     }
     let mut kernel_unresponsive = false;
-    let (removals, unconfirmed) =
-        remove_then_release(fib, metrics, &mut state.ownership, to_remove).await;
+    let (removals, unconfirmed) = remove_then_release(
+        fib,
+        metrics,
+        &mut state.ownership,
+        to_remove,
+        Some(shutdown),
+    )
+    .await;
     if let Some(prefix) = unconfirmed {
         state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
     }
@@ -1567,6 +1592,7 @@ async fn remove_then_release<F>(
     metrics: &BgpMetrics,
     ownership: &mut OwnershipState,
     prefixes: Vec<Prefix>,
+    shutdown: Option<&CancellationToken>,
 ) -> (Vec<(Prefix, Removal)>, Option<Prefix>)
 where
     F: BlackholeFib,
@@ -1596,6 +1622,9 @@ where
     let mut unconfirmed = None;
     let mut pending = prefixes.into_iter();
     while let Some(prefix) = pending.next() {
+        if shutdown.is_some_and(CancellationToken::is_cancelled) {
+            break;
+        }
         let removal = match remove_with_deadline(fib, prefix).await {
             Ok(()) => {
                 ownership.remove(prefix);
@@ -1711,6 +1740,7 @@ async fn reap_or_report_adopted<F>(
     presences: &HashMap<Prefix, KernelRoutePresence>,
     unconfirmed: &mut Option<UnconfirmedRequest>,
     statuses: &mut Vec<BlackholeStatus>,
+    shutdown: &CancellationToken,
 ) where
     F: BlackholeFib,
 {
@@ -1756,7 +1786,8 @@ async fn reap_or_report_adopted<F>(
         }
         reap.push(prefix);
     }
-    let (removals, unknown) = remove_then_release(fib, metrics, ownership, reap).await;
+    let (removals, unknown) =
+        remove_then_release(fib, metrics, ownership, reap, Some(shutdown)).await;
     if let Some(prefix) = unknown {
         *unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
     }
@@ -1831,6 +1862,16 @@ fn unspecified_peer(prefix: Prefix) -> IpAddr {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static DEGRADED_STATUS_PROBES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn bump_degraded_status_probes() {
+    DEGRADED_STATUS_PROBES.with(|probes| probes.set(probes.get() + 1));
+}
+
 /// Fallback pass when the kernel dump failed. Without fresh presence evidence,
 /// no kernel install, claim, reap, or removal may run (Linux IPv6
 /// `RTM_DELROUTE` ignores `RTN_BLACKHOLE` and would delete a foreign unicast
@@ -1843,8 +1884,8 @@ fn degraded_pass_without_dump(
     state: &mut ReconcilerState,
     derived: Vec<Candidate>,
 ) {
-    let mut statuses =
-        Vec::with_capacity(derived.len() + state.owned.len() + state.adoption.pending.len());
+    let mut statuses: HashMap<Prefix, BlackholeStatus> =
+        HashMap::with_capacity(derived.len() + state.owned.len() + state.adoption.pending.len());
     let mut current_rejected = HashSet::new();
     let mut desired_installable = HashSet::new();
     let degraded_reason = if state.ownership.available {
@@ -1854,15 +1895,20 @@ fn degraded_pass_without_dump(
     };
 
     for candidate in derived {
+        #[cfg(test)]
+        bump_degraded_status_probes();
         if candidate.installable {
             desired_installable.insert(candidate.prefix);
-            statuses.push(BlackholeStatus {
-                prefix: candidate.prefix,
-                peer: candidate.route.peer.addr(),
-                peer_interface: candidate.route.peer_interface(),
-                state: BlackholeState::Failed,
-                reason: degraded_reason.to_string(),
-            });
+            statuses.insert(
+                candidate.prefix,
+                BlackholeStatus {
+                    prefix: candidate.prefix,
+                    peer: candidate.route.peer.addr(),
+                    peer_interface: candidate.route.peer_interface(),
+                    state: BlackholeState::Failed,
+                    reason: degraded_reason.to_string(),
+                },
+            );
         } else {
             let rejected_key = RejectedBlackhole {
                 prefix: candidate.prefix,
@@ -1872,20 +1918,25 @@ fn degraded_pass_without_dump(
             if !state.rejected.contains(&rejected_key) {
                 metrics.record_blackhole_discard_rejected(candidate.reason);
             }
-            statuses.push(BlackholeStatus {
-                prefix: candidate.prefix,
-                peer: candidate.route.peer.addr(),
-                peer_interface: candidate.route.peer_interface(),
-                state: BlackholeState::Rejected,
-                reason: candidate.reason.to_string(),
-            });
+            statuses.insert(
+                candidate.prefix,
+                BlackholeStatus {
+                    prefix: candidate.prefix,
+                    peer: candidate.route.peer.addr(),
+                    peer_interface: candidate.route.peer_interface(),
+                    state: BlackholeState::Rejected,
+                    reason: candidate.reason.to_string(),
+                },
+            );
         }
     }
 
     for (&prefix, installed) in &state.owned {
         if !desired_installable.contains(&prefix) {
-            upsert_blackhole_status(
-                &mut statuses,
+            #[cfg(test)]
+            bump_degraded_status_probes();
+            statuses.insert(
+                prefix,
                 BlackholeStatus {
                     prefix,
                     peer: installed.peer,
@@ -1898,8 +1949,10 @@ fn degraded_pass_without_dump(
     }
     for &prefix in &state.adoption.pending {
         if !desired_installable.contains(&prefix) && !state.owned.contains_key(&prefix) {
-            upsert_blackhole_status(
-                &mut statuses,
+            #[cfg(test)]
+            bump_degraded_status_probes();
+            statuses.insert(
+                prefix,
                 BlackholeStatus {
                     prefix,
                     peer: unspecified_peer(prefix),
@@ -1913,6 +1966,7 @@ fn degraded_pass_without_dump(
 
     state.rejected = current_rejected;
     metrics.set_blackhole_discard_active(state.active_count());
+    let mut statuses: Vec<BlackholeStatus> = statuses.into_values().collect();
     statuses.sort_by_key(|status| status.prefix);
     status_tx.send_replace(statuses);
 }
@@ -1949,7 +2003,7 @@ where
     let mut kernel_unresponsive = false;
     if !v4_owned.is_empty() {
         let (removals, unknown) =
-            remove_then_release(fib, metrics, &mut state.ownership, v4_owned).await;
+            remove_then_release(fib, metrics, &mut state.ownership, v4_owned, None).await;
         if let Some(prefix) = unknown {
             state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
             kernel_unresponsive = true;
@@ -1997,7 +2051,7 @@ where
             }
         } else {
             let (removals, unknown) =
-                remove_then_release(fib, metrics, &mut state.ownership, to_remove).await;
+                remove_then_release(fib, metrics, &mut state.ownership, to_remove, None).await;
             if let Some(prefix) = unknown {
                 state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
             }
@@ -2446,17 +2500,20 @@ fn route_has_ownership_marker(msg: &netlink_packet_route::route::RouteMessage) -
     use netlink_packet_route::AddressFamily;
     use netlink_packet_route::route::{RouteAttribute, RouteProtocol, RouteType};
 
-    if msg.header.protocol != RouteProtocol::Bgp || msg.header.kind != RouteType::BlackHole {
+    if msg.header.source_prefix_length != 0
+        || msg.header.protocol != RouteProtocol::Bgp
+        || msg.header.kind != RouteType::BlackHole
+    {
         return false;
     }
+    let priority = msg.attributes.iter().find_map(|attr| match attr {
+        RouteAttribute::Priority(priority) => Some(*priority),
+        _ => None,
+    });
     match msg.header.address_family {
-        AddressFamily::Inet6 => {
-            msg.attributes.iter().find_map(|attr| match attr {
-                RouteAttribute::Priority(priority) => Some(*priority),
-                _ => None,
-            }) == Some(IPV6_BLACKHOLE_METRIC)
-        }
-        _ => true,
+        AddressFamily::Inet => priority.is_none_or(|metric| metric == 0),
+        AddressFamily::Inet6 => priority == Some(IPV6_BLACKHOLE_METRIC),
+        _ => false,
     }
 }
 
@@ -2497,6 +2554,7 @@ pub(super) mod tests {
         hang_remove: HashSet<Prefix>,
         hang_dump: bool,
         hang_dump_on_call: Option<(usize, Arc<tokio::sync::Notify>)>,
+        slow_install: Option<(Duration, Arc<tokio::sync::Notify>)>,
         receipt: Option<BTreeSet<Prefix>>,
         receipt_disk: Option<BTreeSet<Prefix>>,
         receipt_path: Option<PathBuf>,
@@ -2589,10 +2647,15 @@ pub(super) mod tests {
             }
             let hang = self.hang_install.remove(&prefix);
             let hang_after_apply = self.hang_after_apply.remove(&prefix);
+            let slow_install = self.slow_install.clone();
             Box::pin(async move {
                 assert!(receipt_names(self.receipt_path.as_deref(), prefix));
                 if let Some(error) = self.fail_install.get(&prefix) {
                     return Err(BlackholeFibError::Known(error.clone()));
+                }
+                if let Some((delay, notify)) = slow_install {
+                    notify.notify_one();
+                    tokio::time::sleep(delay).await;
                 }
                 if hang {
                     std::future::pending::<()>().await;
@@ -5863,6 +5926,203 @@ pub(super) mod tests {
         assert!(state.owned.is_empty());
     }
 
+    #[test]
+    fn degraded_pass_without_dump_work_is_flat_per_prefix_from_1000_to_4000_withdrawn() {
+        let measure = |count: usize| -> (usize, Vec<BlackholeStatus>) {
+            let peer = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 1));
+            let mut state = ReconcilerState::new(
+                enabled(),
+                tokio::time::Instant::now() + Duration::from_hours(1),
+                OwnershipState::ephemeral([]),
+            );
+            for idx in 0..count {
+                let prefix = Prefix::V4(Ipv4Prefix::new(
+                    Ipv4Addr::new(
+                        10,
+                        u8::try_from((idx >> 16) & 0xff).unwrap(),
+                        u8::try_from((idx >> 8) & 0xff).unwrap(),
+                        u8::try_from(idx & 0xff).unwrap(),
+                    ),
+                    32,
+                ));
+                state.owned.insert(prefix, owned_blackhole(peer));
+            }
+            let metrics = BgpMetrics::with_registry(Registry::new());
+            let (status_tx, status_rx) = watch::channel(Vec::new());
+            DEGRADED_STATUS_PROBES.with(|p| p.set(0));
+            degraded_pass_without_dump(&metrics, &status_tx, &mut state, Vec::new());
+            let probes = DEGRADED_STATUS_PROBES.with(std::cell::Cell::get);
+            (probes, status_rx.borrow().clone())
+        };
+
+        let (probes_1000, statuses_1000) = measure(1_000);
+        let (probes_4000, statuses_4000) = measure(4_000);
+        assert_eq!(statuses_1000.len(), 1_000);
+        assert_eq!(statuses_4000.len(), 4_000);
+        assert_eq!(
+            probes_1000 / 1_000,
+            1,
+            "degraded status build must do O(1) lookup work per prefix (got {probes_1000})"
+        );
+        assert_eq!(
+            probes_4000 / 4_000,
+            probes_1000 / 1_000,
+            "work per prefix must stay flat from 1,000 ({probes_1000}) to 4,000 ({probes_4000})"
+        );
+        assert!(
+            statuses_4000.windows(2).all(|w| w[0].prefix <= w[1].prefix),
+            "published degraded statuses must stay sorted by prefix"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ipv6_source_specific_blackhole_at_metric_1024_is_foreign() {
+        use netlink_packet_route::AddressFamily;
+        use netlink_packet_route::route::{
+            RouteAddress, RouteAttribute, RouteFlags, RouteHeader, RouteMessage, RouteProtocol,
+            RouteScope, RouteType,
+        };
+
+        let prefix = v6(128);
+        let Prefix::V6(p) = prefix else {
+            unreachable!()
+        };
+        let make_v6 = |kind: RouteType, src_len: u8| {
+            let mut msg = RouteMessage::default();
+            msg.header = RouteHeader {
+                address_family: AddressFamily::Inet6,
+                destination_prefix_length: 128,
+                source_prefix_length: src_len,
+                tos: 0,
+                table: 254,
+                protocol: RouteProtocol::Bgp,
+                scope: RouteScope::Universe,
+                kind,
+                flags: RouteFlags::default(),
+            };
+            msg.attributes
+                .push(RouteAttribute::Destination(RouteAddress::Inet6(p.addr)));
+            msg.attributes
+                .push(RouteAttribute::Priority(IPV6_BLACKHOLE_METRIC));
+            msg
+        };
+
+        let entries = vec![
+            kernel_route_entry(&make_v6(RouteType::Unicast, 0)).unwrap(),
+            kernel_route_entry(&make_v6(RouteType::BlackHole, 64)).unwrap(),
+        ];
+        assert_eq!(
+            presence_by_prefix(&entries).get(&prefix),
+            Some(&KernelRoutePresence::Foreign),
+            "source-specific IPv6 blackhole at metric 1024 must stay foreign"
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ipv4_blackhole_at_nonzero_metric_is_foreign() {
+        use netlink_packet_route::AddressFamily;
+        use netlink_packet_route::route::{
+            RouteAddress, RouteAttribute, RouteFlags, RouteHeader, RouteMessage, RouteProtocol,
+            RouteScope, RouteType,
+        };
+
+        let prefix = v4(32);
+        let Prefix::V4(p) = prefix else {
+            unreachable!()
+        };
+        let make_v4 = |metric: Option<u32>| {
+            let mut msg = RouteMessage::default();
+            msg.header = RouteHeader {
+                address_family: AddressFamily::Inet,
+                destination_prefix_length: 32,
+                source_prefix_length: 0,
+                tos: 0,
+                table: 254,
+                protocol: RouteProtocol::Bgp,
+                scope: RouteScope::Universe,
+                kind: RouteType::BlackHole,
+                flags: RouteFlags::default(),
+            };
+            msg.attributes
+                .push(RouteAttribute::Destination(RouteAddress::Inet(p.addr)));
+            if let Some(m) = metric {
+                msg.attributes.push(RouteAttribute::Priority(m));
+            }
+            msg
+        };
+
+        assert!(
+            !kernel_route_entry(&make_v4(Some(200))).unwrap().marker,
+            "IPv4 bgp blackhole at metric 200 must be recognized as foreign"
+        );
+        assert!(
+            kernel_route_entry(&make_v4(None)).unwrap().marker,
+            "IPv4 bgp blackhole without priority (metric 0) is our marker"
+        );
+        assert!(
+            kernel_route_entry(&make_v4(Some(0))).unwrap().marker,
+            "IPv4 bgp blackhole with explicit priority 0 is our marker"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_during_first_of_six_slow_installs_releases_unsent_and_drains_within_budget() {
+        let prefixes: Vec<Prefix> = (1u8..=6).map(v4_host).collect();
+        let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let entered_install = Arc::new(tokio::sync::Notify::new());
+        let install_log = Arc::new(Mutex::new(Vec::new()));
+        let remove_log = Arc::new(Mutex::new(Vec::new()));
+        let fib = FakeFib {
+            slow_install: Some((Duration::from_secs(1), entered_install.clone())),
+            install_log: Some(install_log.clone()),
+            remove_log: Some(remove_log.clone()),
+            ..FakeFib::default()
+        };
+        let (rib_tx, _count, _event_tx) = rib_with_events(blackholed(&prefixes));
+        let (status_tx, _status_rx) = watch::channel(Vec::new());
+        let shutdown = CancellationToken::new();
+        let handle = spawn_with_fib(
+            enabled(),
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            BgpMetrics::with_registry(Registry::new()),
+            status_tx,
+            shutdown,
+            ownership,
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), entered_install.notified())
+            .await
+            .expect("reconciler should start the first slow install");
+
+        let started = tokio::time::Instant::now();
+        handle.shutdown().await;
+        assert!(
+            started.elapsed() < SHUTDOWN_TIMEOUT,
+            "shutdown during slow install batch must finish inside SHUTDOWN_TIMEOUT (elapsed {:?})",
+            started.elapsed()
+        );
+        let installed = install_log.lock().unwrap().clone();
+        let removed = remove_log.lock().unwrap().clone();
+        assert_eq!(
+            installed.len(),
+            1,
+            "cancellation must stop before sending the remaining five installs: {installed:?}"
+        );
+        assert_eq!(
+            removed, installed,
+            "the single already-sent install must be drained at shutdown"
+        );
+        assert_eq!(
+            receipt_file(dir.path()),
+            "",
+            "unsent write-ahead reservations and the drained row must all be cleared from the receipt"
+        );
+    }
+
     /// Marker identity without private receipt authority stays foreign.
     #[tokio::test]
     async fn unreceipted_marker_row_is_not_claimed() {
@@ -5965,8 +6225,8 @@ pub(super) mod tests {
         assert!(fib.install_calls.is_empty() && fib.remove_calls == vec![old]);
         assert_eq!(statuses[0].reason, "ownership_state_unavailable");
         let mut missing = OwnershipState::ephemeral([]);
-        let _ = remove_then_release(&mut fib, &metrics, &mut missing, vec![old]).await;
-        let _ = remove_then_release(&mut fib, &metrics, &mut missing, vec![old]).await;
+        let _ = remove_then_release(&mut fib, &metrics, &mut missing, vec![old], None).await;
+        let _ = remove_then_release(&mut fib, &metrics, &mut missing, vec![old], None).await;
         let src = include_str!("blackhole.rs");
         let boundary = src.find(concat!("if !ownership.", "available")).unwrap();
         let warning = src.find(concat!("receipt lacks owned ", "prefix")).unwrap();
