@@ -399,13 +399,16 @@ impl FleetIngest {
             let free = Arc::clone(&permit.budget.free);
             let paid = Arc::clone(fleet).acquire_many_owned(rows);
             return Box::pin(async move {
-                // Prefer free on a tie. Dropping the other acquisition returns
-                // even a partial FIFO grant before the head can be published.
-                tokio::select! {
-                    biased;
-                    place = free.acquire_owned() => place,
-                    units = paid => units,
-                }
+                // Unlike select!, poll the semaphores even with no cooperative
+                // budget: they register before yielding. Prefer free on a tie;
+                // dropping the loser also returns a partial FIFO grant.
+                let mut place = std::pin::pin!(free.acquire_owned());
+                let mut units = std::pin::pin!(paid);
+                std::future::poll_fn(|cx| match place.as_mut().poll(cx) {
+                    std::task::Poll::Pending => units.as_mut().poll(cx),
+                    ready @ std::task::Poll::Ready(_) => ready,
+                })
+                .await
             });
         }
         self.acquire(rows)
@@ -806,6 +809,40 @@ mod tests {
         assert_eq!(fleet.rows_needed(&small), 0, "no free envelope outstanding");
         drop((large, small));
         assert_eq!(budget.free_outstanding(), 0);
+    }
+
+    #[tokio::test]
+    async fn exhausted_budget_preserves_paid_fifo_order_for_a_small_head() {
+        let fleet = FleetIngest::with_rows(FLEET_BYPASS_ROWS);
+        let paid = fleet.acquire(minimum()).await.unwrap();
+        let budget = IngestBudget::new();
+        let _occupied = [budget.charge(1), budget.charge(1)];
+        let mut head = unicast(0, 1).metered(&budget);
+
+        // Exhaust the current turn, without assuming Tokio's budget size.
+        for _ in 0..1024 {
+            if !tokio::task::coop::has_budget_remaining() {
+                break;
+            }
+            tokio::task::consume_budget().await;
+        }
+        assert!(!tokio::task::coop::has_budget_remaining());
+        let mut first = fleet.admit_or_queue(&mut head, minimum()).unwrap();
+
+        // A bulk sender gets a fresh turn before the small head is repolled.
+        tokio::task::yield_now().await;
+        let mut bulk = unicast(0, FLEET_BYPASS_ROWS + 1).metered(&IngestBudget::new());
+        let mut later = fleet.admit_or_queue(&mut bulk, minimum()).unwrap();
+        drop(paid);
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        let std::task::Poll::Ready(Ok(grant)) = first.as_mut().poll(&mut cx) else {
+            panic!("later bulk sender overtook the small head");
+        };
+        drop(grant);
+        assert!(matches!(
+            later.as_mut().poll(&mut cx),
+            std::task::Poll::Ready(Ok(_))
+        ));
     }
 
     #[tokio::test]

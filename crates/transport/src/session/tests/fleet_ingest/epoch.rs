@@ -111,8 +111,25 @@ async fn a_replaced_sessions_tail_wakes_on_its_own_return_before_peer_down() {
     let first = rx.try_recv().unwrap();
     let second = rx.try_recv().unwrap();
     cancel_pending_flush(&mut session).await;
+    // Observe the detached task installing its own waker, not the canceled
+    // flush's. Neither grant can be ready until we return the first place.
+    let mut armed = session.fleet_acquire.take().unwrap();
+    let (pending, polled) = tokio::sync::oneshot::channel();
+    let mut pending = Some(pending);
+    session.fleet_acquire = Some(Box::pin(poll_fn(move |cx| {
+        let result = armed.as_mut().poll(cx);
+        if let Some(signal) = pending.take() {
+            assert!(result.is_pending());
+            signal.send(()).unwrap();
+        }
+        result
+    })));
     session.hand_off_rib_backlog();
     drop(session);
+    tokio::time::timeout(Duration::from_secs(5), polled)
+        .await
+        .expect("detached delivery polled the armed head")
+        .unwrap();
 
     let mut replacement = fleet_session(1, &tx, &fleet);
     send_rows(&mut replacement, 4, 1);
