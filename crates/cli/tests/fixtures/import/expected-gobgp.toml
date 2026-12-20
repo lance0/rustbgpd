@@ -19,8 +19,8 @@ listen_port = 179
 ebgp_requires_policy = true
 
 # Local management surface (`rbgp` over UDS, file-permission gated) —
-# the same shape as examples/minimal/. Add prometheus_addr here to
-# scrape metrics.
+# the generated gRPC settings below are self-contained. Add
+# prometheus_addr here to scrape metrics.
 [global.telemetry]
 log_format = "json"
 

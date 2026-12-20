@@ -137,7 +137,7 @@ pub struct Group {
     /// down onto member neighbors at emit time.
     pub remote_asn: Option<u32>,
     pub hold_time: Option<u16>,
-    pub keepalive: Option<u16>,
+    pub keepalive: Option<u32>,
     pub families: Vec<String>,
     pub ipv4_limit: Option<FamilyLimit>,
     pub ipv6_limit: Option<FamilyLimit>,
@@ -159,7 +159,9 @@ pub struct Neighbor {
     pub description: Option<String>,
     pub peer_group: Option<String>,
     pub hold_time: Option<u16>,
-    pub keepalive: Option<u16>,
+    pub keepalive: Option<u32>,
+    pub max_prefixes_ipv4_unlimited: bool,
+    pub max_prefixes_ipv6_unlimited: bool,
     pub families: Vec<String>,
     pub ipv4_limit: Option<FamilyLimit>,
     pub ipv6_limit: Option<FamilyLimit>,
@@ -468,6 +470,8 @@ fn finish(
                         group.hold_time,
                         group.keepalive,
                         group.remote_asn,
+                        group.ipv4_limit.is_some(),
+                        group.ipv6_limit.is_some(),
                     )
                 })
         });
@@ -475,8 +479,35 @@ fn finish(
         if neighbor.remote_asn.is_none() {
             neighbor.remote_asn = group.as_ref().and_then(|group| group.3);
         }
+        if format == SourceFormat::Gobgp
+            && let Some((group_name, _, _, _, group_v4_limit, group_v6_limit)) = &group
+        {
+            for (family, unlimited, group_limit) in [
+                (
+                    "ipv4_unicast",
+                    neighbor.max_prefixes_ipv4_unlimited,
+                    *group_v4_limit,
+                ),
+                (
+                    "ipv6_unicast",
+                    neighbor.max_prefixes_ipv6_unlimited,
+                    *group_v6_limit,
+                ),
+            ] {
+                if unlimited && group_limit {
+                    model.warnings.push(format!(
+                        "neighbor {}: max-prefixes = 0 for {family} means unlimited in GoBGP, \
+                         but peer group {group_name} sets a {family} limit; the importer drops \
+                         the 0 so rustbgpd inherits the group limit and can shut the session \
+                         down — adjust the group limit by hand",
+                        neighbor.address
+                    ));
+                }
+            }
+        }
         if format == SourceFormat::Frr
-            && let (Some(own), Some((group_name, _, _, Some(group_asn)))) = (own_remote_asn, &group)
+            && let (Some(own), Some((group_name, _, _, Some(group_asn), _, _))) =
+                (own_remote_asn, &group)
             && own != *group_asn
         {
             model.warnings.push(format!(
@@ -520,38 +551,58 @@ fn finish(
                 neighbor.address
             ));
         }
-        if format == SourceFormat::Bird
-            && let (Some(hold), Some(keepalive)) = (
-                neighbor
-                    .hold_time
-                    .or_else(|| group.as_ref().and_then(|group| group.1)),
-                neighbor
-                    .keepalive
-                    .or_else(|| group.as_ref().and_then(|group| group.2)),
-            )
-            && u32::from(keepalive) * 3 != u32::from(hold)
-            && !(neighbor.hold_time.is_some() && neighbor.keepalive.is_some())
+        let hold = neighbor
+            .hold_time
+            .map(u32::from)
+            .or_else(|| group.as_ref().and_then(|group| group.1.map(u32::from)));
+        let keepalive = neighbor
+            .keepalive
+            .or_else(|| group.as_ref().and_then(|group| group.2));
+        if matches!(format, SourceFormat::Bird | SourceFormat::Gobgp)
+            && let Some(keepalive) = keepalive
         {
             let keepalive_source = if neighbor.keepalive.is_some() {
                 "the protocol".to_string()
-            } else if let Some((name, _, _, _)) = &group {
-                format!("template {name}")
+            } else if let Some((name, _, _, _, _, _)) = &group {
+                if format == SourceFormat::Bird {
+                    format!("template {name}")
+                } else {
+                    format!("peer group {name}")
+                }
             } else {
                 "the source".to_string()
             };
             let hold_source = if neighbor.hold_time.is_some() {
                 "the protocol".to_string()
-            } else if let Some((name, _, _, _)) = &group {
-                format!("template {name}")
+            } else if let Some((name, _, _, _, _, _)) = &group {
+                if format == SourceFormat::Bird {
+                    format!("template {name}")
+                } else {
+                    format!("peer group {name}")
+                }
             } else {
                 "the source".to_string()
             };
-            model.warnings.push(format!(
-                "neighbor {}: keepalive {keepalive}s (from {keepalive_source}) is not hold/3 \
-                 ({hold}/3 from {hold_source}); rustbgpd always derives keepalive as \
-                 hold_time/3",
-                neighbor.address
-            ));
+            let direct_bird = format == SourceFormat::Bird
+                && neighbor.hold_time.is_some()
+                && neighbor.keepalive.is_some();
+            if let Some(hold) = hold {
+                if keepalive != hold / 3 && !direct_bird {
+                    model.warnings.push(format!(
+                        "neighbor {}: keepalive {keepalive}s (from {keepalive_source}) is not \
+                         hold/3 ({hold}/3 from {hold_source}); rustbgpd always derives \
+                         keepalive as hold_time/3",
+                        neighbor.address
+                    ));
+                }
+            } else if format == SourceFormat::Gobgp {
+                model.warnings.push(format!(
+                    "neighbor {}: timers.config.keepalive-interval without a usable hold-time is \
+                     not translated (got {keepalive}s); rustbgpd derives keepalive as \
+                     hold_time/3",
+                    neighbor.address
+                ));
+            }
         }
         if let Some(hold) = neighbor.hold_time
             && hold != 0
@@ -1181,8 +1232,8 @@ fn emit_toml(
     out.push_str(EBGP_REQUIRES_POLICY_BLOCK);
     out.push_str(
         "\n# Local management surface (`rbgp` over UDS, file-permission gated) —\n\
-         # the same shape as examples/minimal/. Add prometheus_addr here to\n\
-         # scrape metrics.\n\
+         # the generated gRPC settings below are self-contained. Add\n\
+         # prometheus_addr here to scrape metrics.\n\
          [global.telemetry]\nlog_format = \"json\"\n\n\
          [global.telemetry.grpc_uds]\npath = \"/var/lib/rustbgpd/grpc.sock\"\nprincipal = \"operator\"\n\n\
          [security.grpc]\nenforcement = \"tier\"\n\n\

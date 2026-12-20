@@ -31,6 +31,12 @@ fn bird_golden_translation() {
         imported.config_toml,
         include_str!("fixtures/import/expected-bird.toml")
     );
+    assert!(!imported.config_toml.contains("examples/minimal"));
+    assert!(
+        imported
+            .config_toml
+            .contains("the generated gRPC settings below are self-contained")
+    );
 }
 
 #[test]
@@ -349,10 +355,7 @@ fn bird_expression_punctuation_reports_one_entry_per_construct() {
     assert_eq!(
         skip_lines(&report),
         vec![
-            (
-                Some(3),
-                "define bogons = [ 0.0.0.0/8{8,32}, 10.0.0.0/8{8,32} ]".to_owned()
-            ),
+            (Some(3), "define bogons <value omitted>".to_owned()),
             (
                 Some(8),
                 "function prefix_len_is_valid (int pref_len_min; int pref_len_max) int set \
@@ -3026,4 +3029,329 @@ peer-as = 64496
             assert_eq!(report.exit_code, 0);
         }
     }
+}
+
+#[test]
+fn bird_define_value_is_omitted_from_text_and_json_reports() {
+    let source = "router id 192.0.2.10;\n\
+                  define md5 = \"hunter2-secret\";\n\
+                  protocol bgp p {\n\
+                    local as 65001;\n\
+                    neighbor 192.0.2.2 as 65002;\n\
+                    password md5;\n\
+                    ipv4 { import all; export all; };\n\
+                  }\n";
+    let imported = import_source(SourceFormat::Bird, "define.conf", source).expect("translates");
+    let define = imported
+        .report
+        .skipped
+        .iter()
+        .find(|skip| skip.stanza.starts_with("define "))
+        .expect("define is reported");
+    assert_eq!(define.stanza, "define md5 <value omitted>");
+    assert_eq!(define.line, Some(2));
+    let text = imported.report.render_text();
+    assert!(!text.contains("hunter2-secret"), "{text}");
+    assert!(text.contains("define md5 <value omitted>"), "{text}");
+    let json = serde_json::to_string(&imported.report).expect("serialize report");
+    assert!(!json.contains("hunter2-secret"), "{json}");
+    assert!(json.contains("define md5 <value omitted>"), "{json}");
+
+    let control = "router id 192.0.2.10;\n\
+                   protocol bgp p {\n\
+                     local as 65001;\n\
+                     neighbor 192.0.2.2 as 65002;\n\
+                     ipv4 { import all; export all; };\n\
+                   }\n";
+    let healthy = import_source(SourceFormat::Bird, "clean.conf", control).expect("translates");
+    assert!(healthy.report.skipped.is_empty());
+    assert_eq!(healthy.report.exit_code, 0);
+}
+
+#[test]
+fn gobgp_unlimited_member_warns_only_when_group_limits_same_family() {
+    let source = r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "G"
+peer-as = 65002
+[[peer-groups.afi-safis]]
+[peer-groups.afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+[peer-groups.afi-safis.prefix-limit.config]
+max-prefixes = 100
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-group = "G"
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+[neighbors.afi-safis.prefix-limit.config]
+max-prefixes = 0
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "zero-limit.toml", source).expect("translates");
+    let warning = imported
+        .report
+        .warnings
+        .iter()
+        .find(|warning| warning.contains("192.0.2.1") && warning.contains("max-prefixes = 0"))
+        .unwrap_or_else(|| panic!("missing warning: {:?}", imported.report.warnings));
+    assert!(warning.contains("unlimited"), "{warning}");
+    assert!(warning.contains("peer group G"), "{warning}");
+    assert!(warning.contains("ipv4_unicast"), "{warning}");
+    assert!(warning.contains("inherits"), "{warning}");
+    assert_eq!(imported.report.exit_code, 2);
+
+    let control = source.replace(
+        "[peer-groups.afi-safis.prefix-limit.config]\nmax-prefixes = 100\n",
+        "",
+    );
+    let healthy = import_source(SourceFormat::Gobgp, "zero-limit-control.toml", &control)
+        .expect("translates");
+    assert!(
+        healthy.report.warnings.is_empty(),
+        "{:?}",
+        healthy.report.warnings
+    );
+    assert_eq!(healthy.report.exit_code, 0);
+}
+
+#[test]
+fn gobgp_group_keepalive_with_neighbor_hold_warns_once_per_neighbor() {
+    let source = r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "G"
+peer-as = 65002
+[peer-groups.timers.config]
+keepalive-interval = 30
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-group = "G"
+[neighbors.timers.config]
+hold-time = 180
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.2"
+peer-group = "G"
+[neighbors.timers.config]
+hold-time = 180
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "group-keepalive.toml", source).expect("translates");
+    assert_eq!(
+        imported.report.warnings.len(),
+        2,
+        "{:?}",
+        imported.report.warnings
+    );
+    for address in ["192.0.2.1", "192.0.2.2"] {
+        let matching: Vec<_> = imported
+            .report
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains(address))
+            .collect();
+        assert_eq!(
+            matching.len(),
+            1,
+            "{address}: {:?}",
+            imported.report.warnings
+        );
+        assert!(matching[0].contains("keepalive 30s"), "{}", matching[0]);
+        assert!(matching[0].contains("hold/3"), "{}", matching[0]);
+        assert!(matching[0].contains("180/3"), "{}", matching[0]);
+    }
+    assert_eq!(imported.report.exit_code, 2);
+
+    let control = source.replace("hold-time = 180", "hold-time = 90");
+    let healthy = import_source(
+        SourceFormat::Gobgp,
+        "group-keepalive-control.toml",
+        &control,
+    )
+    .expect("translates");
+    assert!(
+        healthy.report.warnings.is_empty(),
+        "{:?}",
+        healthy.report.warnings
+    );
+    assert_eq!(healthy.report.exit_code, 0);
+}
+
+#[test]
+fn integer_hold_division_accepts_keepalive_33_and_rejects_mismatch() {
+    let direct = "router id 192.0.2.10;\n\
+                  protocol bgp p {\n\
+                    local as 65001;\n\
+                    neighbor 192.0.2.2 as 65002;\n\
+                    hold time 100;\n\
+                    keepalive time 33;\n\
+                    ipv4 { import all; export all; };\n\
+                  }\n";
+    let imported = import_source(SourceFormat::Bird, "hold100.conf", direct).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+
+    let inherited = "router id 192.0.2.10;\n\
+                     template bgp hold_tpl {\n\
+                       local as 65001;\n\
+                       hold time 100;\n\
+                     }\n\
+                     protocol bgp p from hold_tpl {\n\
+                       neighbor 192.0.2.2 as 65002;\n\
+                       keepalive time 33;\n\
+                     }\n";
+    let imported =
+        import_source(SourceFormat::Bird, "hold100-tpl.conf", inherited).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+
+    let frr = "router bgp 65001\n\
+               bgp router-id 192.0.2.1\n\
+               neighbor 192.0.2.2 remote-as 65002\n\
+               neighbor 192.0.2.2 timers 33 100\n!\n";
+    let imported = import_source(SourceFormat::Frr, "hold100-frr.conf", frr).expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+
+    let mismatch = direct.replace("keepalive time 33", "keepalive time 30");
+    let imported =
+        import_source(SourceFormat::Bird, "hold100-bad.conf", &mismatch).expect("translates");
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("keepalive 30s") && warning.contains("hold_time/3"))
+    );
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn gobgp_wrong_entry_fields_are_reported_as_not_translated() {
+    let source = r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "G"
+peer-as = 65002
+neighbor-address = "203.0.113.9"
+peer-group = "OTHER"
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-group = "G"
+peer-group-name = "WRONG"
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "wrong-entry.toml", source).expect("translates");
+    for field in [
+        "config.peer-group-name",
+        "config.neighbor-address",
+        "config.peer-group",
+    ] {
+        let skip = imported
+            .report
+            .skipped
+            .iter()
+            .find(|skip| skip.stanza.ends_with(field))
+            .unwrap_or_else(|| panic!("missing skip for {field}: {:?}", imported.report.skipped));
+        assert!(
+            skip.guidance.contains("not translated"),
+            "{}",
+            skip.guidance
+        );
+    }
+    assert_eq!(imported.report.exit_code, 2);
+
+    let control = r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "G"
+peer-as = 65002
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-group = "G"
+"#;
+    let healthy =
+        import_source(SourceFormat::Gobgp, "correct-entry.toml", control).expect("translates");
+    assert!(
+        healthy.report.skipped.is_empty(),
+        "{:?}",
+        healthy.report.skipped
+    );
+    assert!(
+        healthy.report.warnings.is_empty(),
+        "{:?}",
+        healthy.report.warnings
+    );
+    assert_eq!(healthy.report.exit_code, 0);
+}
+
+#[test]
+fn bird_secondary_channel_points_to_per_client_best() {
+    let source = "router id 192.0.2.10;\n\
+                  protocol bgp rs {\n\
+                    local as 65001;\n\
+                    neighbor 192.0.2.2 as 65002;\n\
+                    ipv4 { secondary on; import all; export all; };\n\
+                  }\n";
+    let imported = import_source(SourceFormat::Bird, "secondary.conf", source).expect("translates");
+    let skip = imported
+        .report
+        .skipped
+        .iter()
+        .find(|skip| skip.stanza.ends_with("secondary on"))
+        .unwrap_or_else(|| panic!("missing secondary skip: {:?}", imported.report.skipped));
+    assert!(
+        skip.guidance.contains("per_client_best"),
+        "{}",
+        skip.guidance
+    );
+    assert!(
+        skip.guidance.contains("route_server_client"),
+        "{}",
+        skip.guidance
+    );
+    assert!(skip.guidance.contains("sorted"), "{}", skip.guidance);
+    assert!(skip.guidance.contains("Add-Path"), "{}", skip.guidance);
+    assert_eq!(imported.report.exit_code, 2);
+
+    let control = source.replace(" secondary on;", "");
+    let healthy =
+        import_source(SourceFormat::Bird, "secondary-control.conf", &control).expect("translates");
+    assert!(
+        healthy.report.skipped.is_empty(),
+        "{:?}",
+        healthy.report.skipped
+    );
+    assert_eq!(healthy.report.exit_code, 0);
 }

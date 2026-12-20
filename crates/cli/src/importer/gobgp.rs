@@ -288,9 +288,12 @@ struct Session {
     description: Option<String>,
     peer_group: Option<String>,
     hold_time: Option<u16>,
+    keepalive: Option<u32>,
     families: Vec<String>,
     max_prefixes_ipv4_unicast: Option<u32>,
     max_prefixes_ipv6_unicast: Option<u32>,
+    max_prefixes_ipv4_unlimited: bool,
+    max_prefixes_ipv6_unlimited: bool,
     auth_present: bool,
     admin_down: Option<bool>,
 }
@@ -315,7 +318,7 @@ fn session(
     };
     for (key, val) in table {
         match key.as_str() {
-            "config" => session_config(model, source, label, val, &mut s),
+            "config" => session_config(model, source, header, label, val, &mut s),
             "timers" => timers(model, source, label, val, &mut s),
             "afi-safis" => {
                 if let Some(items) = val.as_array() {
@@ -354,6 +357,7 @@ fn session(
 fn session_config(
     model: &mut Model,
     source: &str,
+    header: &str,
     label: &str,
     val: &toml::Value,
     s: &mut Session,
@@ -370,9 +374,23 @@ fn session_config(
     };
     for (ckey, cval) in config {
         match ckey.as_str() {
+            "neighbor-address" if header == "peer-groups" => skip_key(
+                model,
+                source,
+                "neighbor-address",
+                &format!("{label}: config.neighbor-address"),
+                "neighbor-address is not a peer-group field; not translated",
+            ),
             "neighbor-address" => {
                 s.address = string_field(model, &format!("{label}: config.neighbor-address"), cval);
             }
+            "peer-group-name" if header == "neighbors" => skip_key(
+                model,
+                source,
+                "peer-group-name",
+                &format!("{label}: config.peer-group-name"),
+                "peer-group-name is not a neighbor field; not translated",
+            ),
             "peer-group-name" => {
                 s.group_name =
                     string_field(model, &format!("{label}: config.peer-group-name"), cval);
@@ -383,6 +401,13 @@ fn session_config(
             "description" => {
                 s.description = string_field(model, &format!("{label}: config.description"), cval);
             }
+            "peer-group" if header == "peer-groups" => skip_key(
+                model,
+                source,
+                "peer-group",
+                &format!("{label}: config.peer-group"),
+                "peer-group is not a peer-group field; not translated",
+            ),
             "peer-group" => {
                 s.peer_group = string_field(model, &format!("{label}: config.peer-group"), cval);
             }
@@ -473,17 +498,7 @@ fn timers(model: &mut Model, source: &str, label: &str, value: &toml::Value, s: 
             }
         }
         if let Some(keepalive) = keepalive {
-            match s.hold_time {
-                Some(hold) if keepalive == u32::from(hold) / 3 => {}
-                Some(hold) => model.warnings.push(format!(
-                    "{label}: keepalive {keepalive}s is not hold/3 ({hold}/3); rustbgpd \
-                     always derives keepalive as hold_time/3"
-                )),
-                None => model.warnings.push(format!(
-                    "{label}: timers.config.keepalive-interval without a usable hold-time \
-                     is not translated; rustbgpd derives keepalive as hold_time/3"
-                )),
-            }
+            s.keepalive = Some(keepalive);
         }
     }
 }
@@ -672,12 +687,20 @@ fn prefix_limit(
                 "max-prefixes" => {
                     if let Some(limit) =
                         u32_field(model, &format!("{label}: prefix-limit max-prefixes"), cval)
-                            // GoBGP treats 0 as "no limit"; dropping it is a translation, not a loss.
-                            .filter(|limit| *limit > 0)
                     {
                         if ipv6 {
-                            s.max_prefixes_ipv6_unicast = Some(limit);
+                            if limit == 0 {
+                                s.max_prefixes_ipv6_unlimited = true;
+                                s.max_prefixes_ipv6_unicast = None;
+                            } else {
+                                s.max_prefixes_ipv6_unlimited = false;
+                                s.max_prefixes_ipv6_unicast = Some(limit);
+                            }
+                        } else if limit == 0 {
+                            s.max_prefixes_ipv4_unlimited = true;
+                            s.max_prefixes_ipv4_unicast = None;
                         } else {
+                            s.max_prefixes_ipv4_unlimited = false;
                             s.max_prefixes_ipv4_unicast = Some(limit);
                         }
                     }
@@ -727,7 +750,9 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         description: s.description,
         peer_group: s.peer_group,
         hold_time: s.hold_time,
-        keepalive: None,
+        keepalive: s.keepalive,
+        max_prefixes_ipv4_unlimited: s.max_prefixes_ipv4_unlimited,
+        max_prefixes_ipv6_unlimited: s.max_prefixes_ipv6_unlimited,
         families: s.families,
         ipv4_limit: s.max_prefixes_ipv4_unicast.map(|limit| FamilyLimit {
             limit,
@@ -774,7 +799,7 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         parent_group: None,
         remote_asn: s.remote_asn,
         hold_time: s.hold_time,
-        keepalive: None,
+        keepalive: s.keepalive,
         families: s.families,
         ipv4_limit: s.max_prefixes_ipv4_unicast.map(|limit| FamilyLimit {
             limit,

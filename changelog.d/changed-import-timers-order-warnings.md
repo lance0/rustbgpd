@@ -9,3 +9,9 @@
   templates with differing family limit actions no longer fail the import.
   The route-server migration guide notes the BIRD/FRR default hold times
   compared with rustbgpd's 90 seconds.
+- `rbgp config import` now omits BIRD `define` values from text and JSON
+  reports, carries GoBGP keepalive settings across peer groups, warns when a
+  GoBGP neighbor's `max-prefixes = 0` would inherit a group limit, reports
+  misplaced GoBGP neighbor/peer-group fields as not translated, points BIRD
+  `secondary` at `per_client_best`, and no longer says the generated
+  management block matches `examples/minimal/`.

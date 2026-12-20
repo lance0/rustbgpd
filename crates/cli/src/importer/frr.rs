@@ -554,7 +554,7 @@ impl Entry<'_> {
 /// different ratio.
 fn warn_keepalive(model: &mut Model, scope: &str, keepalive: &str, hold: u16) {
     match keepalive.parse::<u16>() {
-        Ok(keepalive) if u32::from(keepalive) * 3 != u32::from(hold) => {
+        Ok(keepalive) if u32::from(keepalive) != u32::from(hold) / 3 => {
             model.warnings.push(format!(
                 "{scope}: keepalive {keepalive}s is not hold/3 ({hold}/3); rustbgpd always \
                  derives keepalive as hold_time/3"

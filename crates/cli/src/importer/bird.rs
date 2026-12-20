@@ -364,7 +364,7 @@ fn top_stmt(model: &mut Model, line: usize, text: &str) {
         "define" => skip(
             model,
             line,
-            text,
+            &redacted_define_stanza(text),
             "constant used by filters; hand-translate alongside its filter to .rpol",
         ),
         _ => skip(model, line, text, GENERIC_GUIDANCE),
@@ -508,6 +508,16 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
     match words.as_slice() {
         // Accept-everything matches rustbgpd's default (no policy = accept).
         ["import" | "export", "all"] => {}
+        ["secondary", ..] => skip(
+            model,
+            line,
+            &format!("{acc_scope}: {text}"),
+            "BIRD `secondary` closely maps to rustbgpd `per_client_best = true` on a \
+             route-server client (which requires `route_server_client = true`). BIRD needs a \
+             `sorted` table and tries later routes until the export filter accepts one; \
+             rustbgpd advertises the best export-policy-allowed candidate and ignores \
+             `per_client_best` on families using Add-Path — set it by hand if intended",
+        ),
         [direction @ ("import" | "export"), "table", "on"] => skip(
             model,
             line,
@@ -574,7 +584,7 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
 
 fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
     if let (Some(keepalive), Some(hold)) = (acc.keepalive, acc.hold_time)
-        && u32::from(keepalive) * 3 != u32::from(hold)
+        && u32::from(keepalive) != u32::from(hold) / 3
     {
         model.warnings.push(format!(
             "{}: keepalive {keepalive}s is not hold/3 ({hold}/3); rustbgpd always derives \
@@ -588,7 +598,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
             parent_group: acc.from,
             remote_asn: acc.remote_asn,
             hold_time: acc.hold_time,
-            keepalive: acc.keepalive,
+            keepalive: acc.keepalive.map(u32::from),
             families: acc.families,
             ipv4_limit: acc.ipv4_limit,
             ipv6_limit: acc.ipv6_limit,
@@ -615,7 +625,9 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         description: acc.description,
         peer_group: acc.from,
         hold_time: acc.hold_time,
-        keepalive: acc.keepalive,
+        keepalive: acc.keepalive.map(u32::from),
+        max_prefixes_ipv4_unlimited: false,
+        max_prefixes_ipv6_unlimited: false,
         families: acc.families,
         ipv4_limit: acc.ipv4_limit,
         ipv6_limit: acc.ipv6_limit,
@@ -643,6 +655,19 @@ fn warn_untranslated_port_opts(
         "{scope}: line {line}: `{keyword}` option(s) `{dropped}` are outside the structural \
          subset; dropped — carry over by hand if needed"
     ));
+}
+
+fn redacted_define_stanza(text: &str) -> String {
+    let name = text
+        .split_whitespace()
+        .nth(1)
+        .map(unquote_symbol)
+        .unwrap_or_default();
+    if name.is_empty() {
+        "define <value omitted>".to_string()
+    } else {
+        format!("define {name} <value omitted>")
+    }
 }
 
 fn unquote(s: &str) -> String {
