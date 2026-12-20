@@ -1094,13 +1094,14 @@ does not make retained routes' stale next hops reachable.
   rewrite overrides an export policy's `set next-hop <ip>`. Non-client iBGP
   peers, foreign-AS memberships, and non-RTC families keep ordinary
   reflection; §3.2(ii) remains deferred.
-- Bare IPv6 link-local next hops are never emitted for RT-Constrain, even
-  when the link-local next-hop capability is negotiated (receivers allow a
-  bare link-local next hop only for unicast). On a link-local IPv6 session,
-  both the §3.2(i) local-AS client rewrite and our self-originated `/0`
-  default membership fall back to a valid configured `local_ipv6_nexthop`,
-  otherwise the 4-octet router ID. The `/0` default keeps ordinary reflection
-  attributes otherwise.
+- On an IPv6 link-local session, our session address is not used as an
+  RT-Constrain next hop, even when the link-local next-hop capability is
+  negotiated: receivers allow a bare link-local next hop only for unicast.
+  The §3.2(i) client rewrite and our self-originated `/0` default membership
+  use a valid configured `local_ipv6_nexthop` instead, otherwise the 4-octet
+  router ID. Apart from that, the `/0` default keeps ordinary attributes. An
+  export policy that sets an explicit link-local next hop on other
+  memberships or on the `/0` is sent as configured, and receivers reject it.
 
 ---
 
