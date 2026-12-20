@@ -119,7 +119,7 @@ test_ipv4_routes_received() {
     routes=$(grpc_list_received)
 
     for prefix in "192.168.1.0" "192.168.2.0"; do
-        if echo "$routes" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$routes"; then
             ok "IPv4 prefix $prefix received"
         else
             fail "IPv4 prefix $prefix missing"
@@ -136,7 +136,7 @@ test_ipv6_routes_received() {
     local routes
     routes=$(grpc_list_received)
 
-    if echo "$routes" | grep -q "2001:db8:1::"; then
+    if grep -q "2001:db8:1::" <<<"$routes"; then
         ok "IPv6 prefix 2001:db8:1::/48 received"
     else
         fail "IPv6 prefix 2001:db8:1::/48 missing"

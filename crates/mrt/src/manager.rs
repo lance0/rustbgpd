@@ -707,11 +707,21 @@ mod tests {
         let output_file = dir.path().join("not-a-directory");
         std::fs::write(&output_file, b"occupied").unwrap();
 
+        assert_preflight_refusal(test_config(output_file)).await;
+        for compress in [false, true] {
+            let mut config = test_config(dir.path().to_path_buf());
+            config.compress = compress;
+            config.file_prefix = "é".repeat(128);
+            assert_preflight_refusal(config).await;
+        }
+    }
+
+    async fn assert_preflight_refusal(config: MrtWriterConfig) {
         let (rib_tx, mut rib_rx) = mpsc::channel(16);
         let (trigger_tx, trigger_rx) = mpsc::channel(16);
         let metrics = BgpMetrics::new();
         let manager = MrtManager::new(
-            test_config(output_file.clone()),
+            config,
             rib_tx,
             trigger_rx,
             Ipv4Addr::LOCALHOST,
@@ -725,7 +735,7 @@ mod tests {
             .await
             .expect("output preflight must not wait for the RIB")
             .expect("manager must return the preflight failure")
-            .expect_err("regular-file output path must be rejected");
+            .expect_err("impossible output path must be rejected");
         assert!(error.contains("output directory preflight"), "{error}");
         assert!(
             rib_rx.try_recv().is_err(),

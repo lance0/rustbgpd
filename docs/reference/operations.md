@@ -1502,6 +1502,10 @@ rename.
 
 Either way, `rbgp doctor` reports `daemon.config_freshness.<pid>` yellow until a
 SIGHUP adopts the edit. After that, mutations write the file again.
+If you replace the file just after a successful daemon rename, the marker
+still records the daemon's write. A different modification time on the
+replacement warns of a pending edit even if the save finished before the
+daemon acknowledged the mutation.
 
 The check starts at boot, including after a commit-confirm boot revert. When
 the config path is a symlink, the check reads the file the write will
@@ -1949,24 +1953,14 @@ multiply daemon shutdown latency by the number of configured collectors.
 
 ### gNMI dial-out collector unreachable
 
-Each `[gnmi_dialout]` target dials its collector independently and
-reconnects with capped exponential backoff (`backoff_initial`, doubling to
-`backoff_max`). A collector that is down — at startup or later — never
-affects BGP operation; telemetry for that target is simply not delivered
-while disconnected. The daemon logs one `warn` when a target becomes
-unreachable and one `info` when it (re)connects; repeated retries log at
-`debug` only. Watch `gnmi_dialout_connected{target}` (0/1) for the live
-connection state and `gnmi_dialout_resync_total{target}` for established
-sessions that ended and entered the fresh-snapshot reconnect path; failed dials
-do not increment it. A connected target whose `gnmi_dialout_queue_depth`
-stays elevated or whose `time() - gnmi_dialout_last_publish_timestamp_seconds`
-keeps growing is not making healthy publish progress even if its connection
-gauge remains 1. The timestamp records a response handed to the local gRPC
-transport, not a collector acknowledgement; `PublishResponse` remains reserved
-and no remote-apply acknowledgement exists. Every (re)connection restarts the subscription, so the
-collector resyncs from a fresh initial snapshot + `sync_response` — the
-disconnect window is not replayed (same contract as a dial-in Subscribe
-reconnect; BMP, Prometheus, and the daemon logs are the durable record).
+Each `[gnmi_dialout]` target dials independently, retries with capped exponential backoff (`backoff_initial`, doubling to `backoff_max`), logs one `warn` per outage and one `info` on connect, and never affects BGP operation when down; repeated retries log at `debug`.
+A target is connected (`gnmi_dialout_connected{target}=1`) when Publish response headers arrive, or on the first 250 ms observation tick after the outbound stream receives a response, whichever comes first; a stream that never reaches that point ends as a failed connection without a resync.
+Response headers are optional for receive-only collectors. The 10-second connection limit covers TCP and TLS only; a peer that never speaks HTTP/2 is found by HTTP/2 keepalive after about 6.5 minutes.
+A session reconnects when its local subscription queue stays non-empty without an outbound handoff for 600 seconds; the queue count includes terminal errors after the producer exits. A collector that stops reading while the queue is empty is not detected.
+Behind a proxy that ends HTTP/2, the state of the collector behind it is unknown.
+`gnmi_dialout_last_publish_timestamp_seconds{target}` records the last local transport handoff, not collector acknowledgement; an idle subscription is not a stall.
+The retry delay and warning restart when the outbound stream received a response and the session lasted longer than the preceding delay, including stalls and other transport failures. A subscription error restarts them as soon as the stream received any response. Failed or refused connections grow the delay.
+Session exit aborts that session's transport tasks; every (re)connection restarts the subscription from a fresh initial snapshot + `sync_response`, so the disconnect window is not replayed (BMP, Prometheus, and the daemon logs are the durable record).
 
 ### MRT dump failure
 
@@ -3337,7 +3331,7 @@ the `BgpMaxPrefixLimitExceeded` counter alert pages on the breach and resolves
 |--------|-------------------|
 | `bgp_session_event_source_dropped_total{kind,reason}` | Session `state_change` or `notification` events dropped before peer-manager publication because the bounded source channel was `channel_full` or `channel_closed`. All four bounded series exist at zero from startup. |
 | `bgp_session_event_history_evicted_total` | Session lifecycle events evicted from the bounded `ListSessionEvents` ring (4096 events, all peers). Repeated pre-Established `state_change` rows go first, so a rise means rows were dropped and retry rows can be missing; other event types newer than `oldest_retained_unix_ms` in the `ListSessionEvents` response are retained |
-| `bgp_event_stream_lagged_total{service,source}` | Events skipped because a live stream subscriber fell behind the bounded broadcast channel. `service` is `watch_events`; `source` is `route`, `session`, `policy`, `evpn`, `dataplane`, `dataplane_route`, or `bfd` where applicable |
+| `bgp_event_stream_lagged_total{service,source}` | Events missed by a live subscriber or by a shared FIB or BFD bridge. Bridge losses count once, regardless of watcher count. `service` is `watch_events`; `source` is `route`, `session`, `policy`, `evpn`, `dataplane`, `dataplane_route`, or `bfd` where applicable |
 | `bgp_event_stream_subscribers{service,source}` | Current live stream subscriber count by service/source |
 | `bgp_route_event_history_depth` | Current number of unicast route events retained for `ListRouteEvents` / `rbgp events` history queries |
 | `bgp_route_event_history_capacity` | Fixed capacity of the bounded unicast route-event history ring |
@@ -3349,8 +3343,8 @@ consuming further incremental state events. For `notification`, consult the
 structured daemon logs for the corresponding BGP NOTIFICATION or local
 teardown cause.
 `WatchEvents` is a live tail, not a durable queue. Non-zero
-`bgp_event_stream_lagged_total` means at least one live subscriber fell behind
-after the event reached the peer manager; open a new live watch, then take a fresh
+`bgp_event_stream_lagged_total` means a subscriber or shared bridge fell behind.
+On a `stream_lagged` warning, open a new live watch, then take a fresh
 snapshot or `ListRouteEvents` query. There is no durable event cursor: a
 consumer that reconnects opens and buffers a new watch before re-reading state,
 because separate RPCs give no atomic handoff and a change between a state read
@@ -3362,9 +3356,9 @@ and the daemon logs are the durable record.
 
 | Metric | What it tells you |
 |--------|-------------------|
-| `gnmi_dialout_connected{target}` | 1 while the dial-out Publish stream to this `[gnmi_dialout]` target is established, 0 while disconnected/retrying. Refreshed on both transitions; the series exists (at 0) from startup even when the collector is down, and is reaped when the target is removed from config (SIGHUP) |
-| `gnmi_dialout_resync_total{target}` | Established Publish sessions that ended and entered the reconnect path, where the next connection starts a fresh initial snapshot. Failed dials do not increment it; the series exists at 0 from startup and is reaped with the target |
-| `gnmi_dialout_queue_depth{target}` | SubscribeResponse items waiting in the bounded local subscription queue. Sustained non-zero depth identifies a target whose transport is not keeping up; it returns to 0 on disconnect and the series is reaped with the target |
+| `gnmi_dialout_connected{target}` | 1 after optional Publish response headers, or on the first 250 ms observation tick after the outbound stream receives a response, whichever is first; 0 while disconnected or retrying. A refused stream that never gets there is a failed connection without a resync. Refreshed on both transitions; the series exists (at 0) from startup even when the collector is down, and is reaped when the target is removed from config (SIGHUP) |
+| `gnmi_dialout_resync_total{target}` | Connected dial-out sessions that ended and entered the reconnect path, where the next connection starts a fresh initial snapshot. Failed connections and dials do not increment it; the series exists at 0 from startup and is reaped with the target |
+| `gnmi_dialout_queue_depth{target}` | SubscribeResponse items waiting in the bounded local subscription queue, including terminal errors. Sustained non-zero depth identifies a target whose transport is not consuming the queue; it returns to 0 on disconnect and the series is reaped with the target |
 | `gnmi_dialout_last_publish_timestamp_seconds{target}` | Unix time the last SubscribeResponse was handed to the local gRPC transport, or 0 before the first publish. Use `time() - <metric>` for publish age. This is not a collector acknowledgement; the series is reaped with the target |
 
 ### BMP
@@ -3691,7 +3685,7 @@ sum by (result, authn, listener_max_tier) (
   increase(bgp_grpc_authz_decisions_total{tier="operator_only"}[5m])
 )
 
-# Slow live-stream consumers missing events.
+# Events missed by live subscribers or shared bridges.
 sum by (service, source) (
   increase(bgp_event_stream_lagged_total[5m])
 )
@@ -4017,6 +4011,7 @@ use `rbgp neighbor <address>` to correlate the live per-family waiter state.
 |--------|-------------------|
 | `bfd_session_up{peer}` | Per-peer BFD session state (1 = Up, 0 = not Up) |
 | `bfd_session_flaps_total{peer}` | BFD session flaps (transitions out of Up) per peer |
+| `bfd_transmit_drops_total` | BFD control packets dropped because the UDP send failed or would block, across all sessions |
 
 Removing a BFD attachment on SIGHUP removes its BFD metric series while keeping
 the neighbor's BGP history. An administrative neighbor disable retains the BFD

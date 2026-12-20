@@ -62,7 +62,7 @@ log "[test] VTEP-B receives reflected Type 4 ES from both VTEP-A and VTEP-C"
 both_es=0
 for _ in $(seq 1 30); do
     es_output=$(docker exec "$VTEP_B" vtysh -c "show bgp l2vpn evpn route type es" 2>/dev/null)
-    if echo "$es_output" | grep -q "$VTEP_A_IP" && echo "$es_output" | grep -q "$VTEP_C_IP"; then
+    if grep -q "$VTEP_A_IP" <<<"$es_output" && grep -q "$VTEP_C_IP" <<<"$es_output"; then
         both_es=1
         break
     fi
@@ -72,7 +72,7 @@ if [ "$both_es" -eq 1 ]; then
     ok "VTEP-B sees Type 4 ES from both VTEP-A and VTEP-C"
 else
     fail "VTEP-B did not see both Type 4 ES routes"
-    echo "$es_output" | head -40 >&2
+    head -40 <<<"$es_output" >&2
 fi
 
 # Test: VTEP-B receives Type 1 EAD from both peers. FRR originates
@@ -83,7 +83,7 @@ log "[test] VTEP-B receives reflected Type 1 EAD from both peers"
 both_ead=0
 for _ in $(seq 1 30); do
     ead_output=$(docker exec "$VTEP_B" vtysh -c "show bgp l2vpn evpn route type ead" 2>/dev/null || true)
-    if echo "$ead_output" | grep -q "$VTEP_A_IP" && echo "$ead_output" | grep -q "$VTEP_C_IP"; then
+    if grep -q "$VTEP_A_IP" <<<"$ead_output" && grep -q "$VTEP_C_IP" <<<"$ead_output"; then
         both_ead=1
         break
     fi
@@ -93,7 +93,7 @@ if [ "$both_ead" -eq 1 ]; then
     ok "VTEP-B sees Type 1 EAD from both VTEP-A and VTEP-C"
 else
     fail "VTEP-B did not see both Type 1 EAD routes"
-    echo "$ead_output" | head -40 >&2
+    head -40 <<<"$ead_output" >&2
 fi
 
 # Test: RFC 4456 attributes on the reflected ES routes.
@@ -104,17 +104,17 @@ fi
 # absent, so don't use one.
 log "[test] Reflected ES routes carry ORIGINATOR_ID + CLUSTER_LIST"
 es_detail=$(docker exec "$VTEP_B" vtysh -c "show bgp l2vpn evpn route detail" 2>/dev/null)
-if echo "$es_detail" | grep -qE "Originator: ?$VTEP_A_IP"; then
+if grep -qE "Originator: ?$VTEP_A_IP" <<<"$es_detail"; then
     ok "ORIGINATOR_ID == $VTEP_A_IP on reflected ES route"
 else
     fail "ORIGINATOR_ID labelled match failed on reflected ES route"
-    echo "$es_detail" | head -40 >&2
+    head -40 <<<"$es_detail" >&2
 fi
-if echo "$es_detail" | grep -qE "Cluster ?[Ll]ist: ?$RR_CLUSTER_ID"; then
+if grep -qE "Cluster ?[Ll]ist: ?$RR_CLUSTER_ID" <<<"$es_detail"; then
     ok "CLUSTER_LIST contains $RR_CLUSTER_ID on reflected ES route"
 else
     fail "CLUSTER_LIST labelled match failed on reflected ES route"
-    echo "$es_detail" | head -40 >&2
+    head -40 <<<"$es_detail" >&2
 fi
 
 # Test: rustbgpd's gRPC shows Type 4 ES routes (gated) plus Type 1
@@ -127,13 +127,13 @@ if [ "$type4_count" -ge 2 ]; then
     ok "ListBestEvpnRoutes has $type4_count Type 4 ES routes (one per sharing VTEP)"
 else
     fail "Expected >= 2 Type 4 ES routes; got $type4_count"
-    echo "$evpn_json" | head -40 >&2
+    head -40 <<<"$evpn_json" >&2
 fi
 if [ "$type1_count" -ge 2 ]; then
     ok "ListBestEvpnRoutes has $type1_count Type 1 EAD routes"
 else
     fail "Expected >= 2 Type 1 EAD routes; got $type1_count"
-    echo "$evpn_json" | head -40 >&2
+    head -40 <<<"$evpn_json" >&2
 fi
 
 # Test: VTEP-B's DF election view sees both VTEPs as ES members
@@ -141,7 +141,7 @@ log "[test] VTEP-B's 'show evpn es' lists both VTEPs for the shared ESI"
 es_state=0
 for _ in $(seq 1 10); do
     es_txt=$(docker exec "$VTEP_B" vtysh -c "show evpn es" 2>/dev/null)
-    if echo "$es_txt" | grep -q "$VTEP_A_IP" && echo "$es_txt" | grep -q "$VTEP_C_IP"; then
+    if grep -q "$VTEP_A_IP" <<<"$es_txt" && grep -q "$VTEP_C_IP" <<<"$es_txt"; then
         es_state=1
         break
     fi
@@ -151,7 +151,7 @@ if [ "$es_state" -eq 1 ]; then
     ok "Both VTEPs visible in VTEP-B's EVPN ES table"
 else
     fail "VTEP-B did not list both VTEPs in 'show evpn es'"
-    echo "$es_txt" | head -40 >&2
+    head -40 <<<"$es_txt" >&2
 fi
 
 print_summary

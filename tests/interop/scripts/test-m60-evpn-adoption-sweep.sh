@@ -117,7 +117,7 @@ prom_scrape() {
 # Read an unlabelled counter value; empty if the line isn't emitted.
 prom_counter() {
     local name=${1:?}
-    prom_scrape | awk -v n="$name" '$1 == n { print $2; exit }'
+    prom_scrape | awk -v n="$name" '!found && $1 == n { print $2; found=1 }'
 }
 
 rustbgpd_pid() {
@@ -240,7 +240,7 @@ for _ in $(seq 1 30); do
     # exec must read as "still unknown", not "withdrawn", or a
     # momentarily unavailable FRR would falsely pass the gate.
     if evpn_table=$(docker exec "$ORIGINATOR" vtysh -c "show bgp l2vpn evpn route" 2>/dev/null) \
-        && ! printf '%s\n' "$evpn_table" | grep -qiF "$MAC_B"; then
+        && ! grep -qiF "$MAC_B" <<<"$evpn_table"; then
         b_withdrawn=1
         break
     fi

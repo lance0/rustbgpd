@@ -87,9 +87,9 @@ drop_gauge() {
     prom_scrape "$VTEP" | awk \
         -v v="vrf=\"${TENANT_VRF}\"" \
         -v r="reason=\"${reason}\"" '
-        $0 ~ /^evpn_ip_vrf_remote_prefix_drops\{/ && index($0, v) && index($0, r) {
+        !found && $0 ~ /^evpn_ip_vrf_remote_prefix_drops\{/ && index($0, v) && index($0, r) {
             print $2
-            exit
+            found=1
         }'
 }
 

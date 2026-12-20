@@ -128,7 +128,7 @@ test_md5_session() {
     for i in $(seq 1 15); do
         local routes
         routes=$(grpc_list_received "10.0.0.2")
-        if echo "$routes" | grep -q '"prefix": "192.168.1.0"'; then
+        if grep -q '"prefix": "192.168.1.0"' <<<"$routes"; then
             ok "Route 192.168.1.0/24 received over MD5 session"
             return 0
         fi
@@ -146,7 +146,7 @@ test_gtsm_session() {
     for i in $(seq 1 15); do
         local routes
         routes=$(grpc_list_received "10.0.1.2")
-        if echo "$routes" | grep -q '"prefix": "172.16.0.0"'; then
+        if grep -q '"prefix": "172.16.0.0"' <<<"$routes"; then
             ok "Route 172.16.0.0/16 received over GTSM session"
             return 0
         fi

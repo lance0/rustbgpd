@@ -249,7 +249,7 @@ configured. Key series:
 
 | Metric | Meaning |
 |--------|---------|
-| `bgp_event_stream_lagged_total{service,source}` | events missed by a slow live subscriber; that consumer reopens its watch, then re-reads state |
+| `bgp_event_stream_lagged_total{service,source}` | events missed by a subscriber or shared FIB or BFD bridge; each warned consumer reopens its watch, then re-reads state |
 | `bmp_collector_drops_total` | per-collector queue/dump failures; live fan-out Full/Closed automatically resets only that collector generation, replays cached Peer Up state, and rebuilds configured Loc-RIB state after the one-second reconnect |
 | `bmp_source_drops_total` | per-peer BMP events dropped at the source tap, including a periodic stats report omitted on session-state timeout or when no statistics are available for that tick |
 | `bmp_replay_attempts_total` | PeerUp-cache replays on collector reconnect |
@@ -258,8 +258,8 @@ configured. Key series:
 ## Failure modes
 
 **The controller missed events during a burst.** Live streams emit
-`stream_lagged` warnings when a bounded source dropped events for a
-slow consumer, and gNMI ON_CHANGE ends with `DATA_LOSS`. Either is the
+`stream_lagged` warnings when a subscriber or a shared FIB or BFD bridge
+falls behind. gNMI ON_CHANGE ends with `DATA_LOSS` on lag. Either is the
 signal to reopen the watch and then re-read state (or resubscribe without
 `updates_only`) before trusting later deltas.
 

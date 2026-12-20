@@ -76,7 +76,7 @@ assert_jq() {
 
 assert_contains() {
     local desc=$1 haystack=$2 needle=$3
-    if printf '%s' "$haystack" | grep -Fq -- "$needle"; then
+    if grep -Fq -- "$needle" <<<"$haystack"; then
         ok "$desc"
     else
         fail "$desc (missing: $needle)"
@@ -86,7 +86,7 @@ assert_contains() {
 
 assert_not_contains() {
     local desc=$1 haystack=$2 needle=$3
-    if printf '%s' "$haystack" | grep -Fq -- "$needle"; then
+    if grep -Fq -- "$needle" <<<"$haystack"; then
         fail "$desc (unexpected: $needle)"
         printf '  output:\n%s\n' "$haystack" >&2
     else

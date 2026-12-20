@@ -8691,7 +8691,7 @@ async fn commit_keeps_the_crash_replacement_held_until_bfd_up() {
         "{outcome:?}"
     );
     assert_ne!(harness.mgr.peers[&key(peer)].session_id(), crashed);
-    assert!(harness.mgr.is_strict_bfd_peer(&peer));
+    assert!(harness.mgr.bfd_should_withhold(&key(peer)));
     assert!(harness.mgr.bfd_withholding(&peer));
     assert_eq!(session_state(&harness, peer).await, SessionState::Idle);
 

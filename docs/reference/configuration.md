@@ -2033,7 +2033,10 @@ BGP.) In non-strict mode, a detection timeout or remote-signaled `Down` tears
 BGP down only after BFD reached `Up`; a handshake timeout does not. Strict
 mode keeps BGP withheld. If the remote clears `AdminDown` while BFD remains
 `Down`, its administrative permit ends in both modes. A local operator disable
-or delete stops BGP through the normal neighbor lifecycle.
+or delete stops BGP through the normal neighbor lifecycle. Disabling a
+neighbor also drains BFD, even if the BGP stop command fails. The command
+still reports the failure. A disabled neighbor retains no BFD hold across
+reload. On re-enable, strict mode waits for a fresh BFD handshake.
 
 A control packet selects its session by Your Discriminator (RFC 5880 §6.8.6),
 whatever its source address. Local discriminators are random, unique and
@@ -2051,6 +2054,13 @@ Multihop sessions use UDP/4784 and do not enforce a receive minimum TTL. Both
 modes transmit with TTL/Hop-Limit 255; there is no BFD receive minimum-TTL
 knob. Set `[global].listen_addresses` when a multihop session must originate
 from a routed loopback. BFD authentication is not supported.
+
+If a UDP socket cannot send immediately, BFD drops that control packet and
+continues processing timers and reloads. The next scheduled transmission
+still runs. Repeated drops can cause the remote peer to time out. If you
+remove BFD while the send buffer is full, the peer can miss the `AdminDown`
+packet and report a timeout instead. Check `bfd_transmit_drops_total` for
+local send failures.
 
 Detection time follows RFC 5880 §6.8.4: the peer's multiplier times the larger
 of our `min_rx_interval` and the peer's advertised Desired Min TX. The peer's
@@ -2070,7 +2080,10 @@ unique bare address plus `interface`; startup resolves that interface to the
 BFD transmit scope, or waits for it when it does not exist yet (see
 [scoped neighbor identity](#scoped-neighbor-identity)).
 Receive-side `IPV6_PKTINFO` must report the same interface for every link-local
-control packet, including zero-discriminator bootstrap packets. The public BFD
+control packet, including zero-discriminator bootstrap packets. If an
+interface-only binding times out while registering BFD, the daemon retries
+cleanup even if the endpoint disappears. Its BFD events cannot stop a BGP
+session on another interface that uses the same address. The public BFD
 status reports the bare peer address beside its `peer_interface`;
 `GetBfdSessions` selects a link-local session by its scoped address (see
 [scoped neighbor identity](#scoped-neighbor-identity)). The BFD metrics' `peer` label is the scoped value
@@ -5409,8 +5422,15 @@ connection attempt, which retries with backoff.
 never affects BGP operation: each target retries independently with capped
 exponential backoff, logs one `warn` per outage (`debug` for repeated
 retries), and surfaces its state as the `gnmi_dialout_connected{target}`
-gauge. Every (re)connection starts a fresh subscription — collectors
-resync from the initial snapshot exactly as a dial-in reconnect would.
+gauge (raised on Publish response headers or on the first observation tick
+after the outbound stream receives a response). TCP/TLS connection
+establishment is bounded to ten seconds; collectors
+need not send response headers. A 600-second local queue-progress watchdog
+reconnects a stalled target, and session exit aborts the old transport tasks.
+Every (re)connection starts a fresh subscription — collectors resync from the
+initial snapshot exactly as a dial-in reconnect would. See
+[gNMI dial-out collector unreachable](operations.md#gnmi-dial-out-collector-unreachable)
+for the timers and limits.
 
 **Reload.** Reload-applied: SIGHUP reconciles targets in place (removed
 targets stop and their gauge series is reaped, added targets start,
@@ -5459,6 +5479,14 @@ names:
 ```
 
 For example: `rib.20260305.143022.123456789.mrt.gz`
+
+If the name already exists, the dump fails and leaves the existing file
+intact. Use one writer per output directory: on filesystems without atomic
+no-replace support, the daemon checks the name just before renaming the file.
+Before querying the RIB, the daemon checks that the temporary names
+fit in `output_dir`. On a filesystem with a 255-byte filename limit,
+`file_prefix` can use up to 220 bytes for plain dumps or 217 bytes for gzip,
+including when the table contains EVPN routes.
 
 Dump files are created with mode 0600. A missing `output_dir`, and any
 missing parent, is created 0700. An existing `output_dir` is held to the same

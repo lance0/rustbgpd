@@ -104,6 +104,9 @@ impl WatchEventsFilter {
         let Ok(event_type) = proto::BgpEventType::try_from(event.event_type) else {
             return false;
         };
+        if event_type == proto::BgpEventType::StreamLagged {
+            return true;
+        }
         if !dataplane_bgp_event_type_allowed(event_type) {
             return false;
         }
@@ -179,6 +182,9 @@ impl WatchEventsFilter {
         let Ok(event_type) = proto::BgpEventType::try_from(event.event_type) else {
             return false;
         };
+        if event_type == proto::BgpEventType::StreamLagged {
+            return true;
+        }
         if !bfd_bgp_event_type_allowed(event_type) {
             return false;
         }

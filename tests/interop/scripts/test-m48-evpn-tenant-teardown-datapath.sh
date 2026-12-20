@@ -73,14 +73,14 @@ grpc_apply_teardown() {
 
 frr_type5_has() {
     docker exec "$PE2" vtysh -c "show bgp l2vpn evpn route type prefix json" 2>/dev/null \
-        | grep -q "\\[5\\]:\\[0\\]:\\[$1\\]:\\[$2\\]"
+        | grep "\\[5\\]:\\[0\\]:\\[$1\\]:\\[$2\\]" >/dev/null
 }
 
 # True if FRR's EVPN RIB holds a multicast (Type 3 IMET) route under
 # the given RD.
 frr_imet_has_rd() {
     docker exec "$PE2" vtysh -c "show bgp l2vpn evpn route type multicast" 2>/dev/null \
-        | grep -q "$1"
+        | grep "$1" >/dev/null
 }
 
 pe1_route_present() {
