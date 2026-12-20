@@ -473,26 +473,37 @@ remain retryable as `rejected/active_limit_exceeded` or
 Private `<runtime_state_dir>/blackhole-owned.json` lists the canonical
 prefixes this daemon may have installed. It is a superset of the daemon's
 kernel discard rows at every instant: each reconcile pass writes its install
-candidates into the receipt before installing them, and deletes kernel rows
-before writing the receipt without them. The receipt is written at most once
-for the pass's installs, once for each batch of removals, and once to drop
-candidates that were not installed. A crash at any point therefore leaves every
-daemon row receipted. Only candidates that can be installed are written ahead:
-no more than the active cap still allows, and no more than the receipt's limit
-of 1,000,000 prefixes, in admission order. The rest report
-`rejected/active_limit_exceeded` and retry on the next pass. Before installing,
-the daemon reads the receipt back, so it never installs on the strength of a
-receipt that was deleted or changed outside it. Restart adopts only receipt∩marker and forgets receipted
-prefixes that have no marker row; unreceipted marker-identical rows remain
-foreign. Unclaimed receipt rows stay `adopted_pending_reap` until the 500 s
-deferral expires.
+candidates into the receipt before installing them, checks a fresh kernel
+route dump for our marker (`RTPROT_BGP` + `RTN_BLACKHOLE`, at metric 1024 for
+IPv6) before withdrawing or reaping rows, and releases ownership without
+deleting when a row is already absent or replaced by a foreign route. The
+receipt is written at most once for the pass's installs, once for each batch
+of removals, and once to drop candidates that were not installed. A crash at
+any point therefore leaves every daemon row receipted. Only candidates that can
+be installed are written ahead: no more than the active cap still allows, and no
+more than the receipt's limit of 1,000,000 prefixes, in admission order. The
+rest report `rejected/active_limit_exceeded` and retry on the next pass. Before
+installing, the daemon reads the receipt back, so it never installs on the
+strength of a receipt that was deleted or changed outside it. Restart adopts
+only receipt∩marker and forgets receipted prefixes that have no marker row;
+unreceipted marker-identical rows remain foreign. Unclaimed receipt rows stay
+`adopted_pending_reap` until the 500 s deferral expires.
+
+If a kernel route dump fails, removals wait for the next event or 30-second
+periodic reconcile pass and remain visible in status as `failed/dump_failed`.
+Shutdown cleanup is bounded and best effort within the five-second shutdown
+window: an in-flight reconcile dump is cancelled and its socket retired,
+confirmed IPv4 discard rows are deleted directly (Linux IPv4 matches
+`RTN_BLACKHOLE`), and IPv6 cleanup runs one bounded dump before deleting
+confirmed metric-1024 discard rows (retaining receipts on timeout). A
+replacement between the dump and delete remains possible.
 
 A failed receipt write (for example a full disk) refuses that pass's new
 installs as `failed/receipt_write_failed` and retries on the next pass.
-Withdrawal and shutdown still remove owned rows, and the receipt keeps naming
-them until a write succeeds. A receipt that is unreadable or changed outside
-the daemon fail-stops later mutations as `ownership_state_unavailable` until
-restart.
+Withdrawal and shutdown still attempt marker-verified cleanup of owned rows,
+and the receipt keeps naming them until a write succeeds. A receipt that is
+unreadable or changed outside the daemon fail-stops later mutations as
+`ownership_state_unavailable` until restart.
 
 Live daemons require distinct runtime-state directories. Stopped receipt
 deletion and pre-receipt upgrade preserve surviving markers as foreign. Do not
