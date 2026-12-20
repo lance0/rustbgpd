@@ -22,6 +22,8 @@
 # The sessions carry only FlowSpec; the border routers learn unicast routes
 # elsewhere. Receive-side FlowSpec validation on this speaker is a separate
 # opt-in and is not configured here.
+# For send-only sessions, deny imports so a learned rule cannot displace
+# the controller's rule. See reject-edge-routes in docs/explanation/use-cases.md.
 
 [global]
 asn = 64512
