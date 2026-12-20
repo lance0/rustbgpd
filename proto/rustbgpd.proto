@@ -3325,15 +3325,18 @@ message FibRouteStatus {
   // "replace_failed:DETAIL", or "remove_failed:DETAIL". Treat text after
   // ':' as diagnostic detail.
   string reason = 9;
-  // Non-zero when this row belongs to a sampled high-cardinality status set
-  // such as route_limit_exceeded. Counts are scoped to the row's
-  // table/metric/reason, not to the current pagination page.
+  // Non-zero when this row belongs to a sampled projection rejection set
+  // (route_limit_exceeded, or peer_not_allowed / next_hop_family_unsupported /
+  // link_local_next_hop_scope_missing / next_hop_unspecified once rows are
+  // omitted past the per-table/reason sample cap). Counts are scoped to the
+  // row's table/metric/reason, not to the current pagination page.
   uint64 sampling_sampled_rows = 10;
   // Rows suppressed after the status sample cap was reached.
   uint64 sampling_suppressed_rows = 11;
   // Total rows in the sampled status set before sampling.
   uint64 sampling_total_rows = 12;
-  // Configured max_routes value that triggered route_limit_exceeded sampling.
+  // Configured max_routes value when reason is route_limit_exceeded; 0 for
+  // other sampled projection rejection reasons.
   uint32 sampling_max_routes = 13;
   // Status-row sample cap applied to this status set.
   uint32 sampling_sample_limit = 14;

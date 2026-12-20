@@ -31,10 +31,10 @@ use tracing::{debug, info, warn};
 use crate::config::FibTableConfig;
 use crate::confirm_journal::AtomicPublishError;
 use crate::fib::{
-    FibDrop, FibIntent, FibIntentBuilder, FibKernelProtocol, FibKernelRoute, FibKernelSnapshot,
-    FibNextHop, FibNextHopScope, FibOp, FibOwnedState, FibPlan, FibRoute, FibRouteKey,
-    FibRouteTarget, FibTableKey, compute_fib_diff, fib_next_hop_installable, is_ipv6_link_local,
-    ordered_lookup, record_fib_success, resolve_in_flight,
+    FibDrop, FibDropSampling, FibIntent, FibIntentBuilder, FibKernelProtocol, FibKernelRoute,
+    FibKernelSnapshot, FibNextHop, FibNextHopScope, FibOp, FibOwnedState, FibPlan, FibRoute,
+    FibRouteKey, FibRouteTarget, FibTableKey, compute_fib_diff, fib_next_hop_installable,
+    is_ipv6_link_local, ordered_lookup, record_fib_success, resolve_in_flight,
 };
 use crate::fib_common::{fib_prefix_family, prefix_and_nexthop_same_family, table_allows_prefix};
 #[cfg(target_os = "linux")]
@@ -1316,7 +1316,7 @@ where
             .collect();
         let mut exact_present = BTreeSet::new();
         if !absent_prefixes.is_empty() {
-            let mut exact_builder = FibIntentBuilder::new(&config.tables, &peer_groups);
+            let mut exact_builder = FibIntentBuilder::new_exact(&config.tables, &peer_groups);
             let result = tokio::select! {
                 biased;
                 () = shutdown.cancelled() => return ReconcilePassOutcome::Cancelled,
@@ -1345,7 +1345,7 @@ where
                 }
             };
             route_churn |= exact_churn || exact_version != first_route_version;
-            exact_restored_keys.extend(intent.merge_exact(exact_builder.finish()));
+            exact_restored_keys.extend(intent.merge_exact(exact_builder.finish(), &exact_present));
         }
         let seal = match tokio::select! {
             biased;
@@ -1465,7 +1465,12 @@ where
         keep
     });
     for drop in &plan.drops {
-        metrics.record_fib_route_rejected(drop_reason(drop));
+        if drop.filter_kind().is_none() {
+            metrics.record_fib_route_rejected(drop_reason(drop));
+        }
+    }
+    for (&(_, kind), &count) in &intent.filter_drop_totals {
+        metrics.record_fib_routes_rejected(kind.reason_label(), count);
     }
     let prior_keys = owned.routes.len();
     let outcome = apply_plan(
@@ -3053,6 +3058,19 @@ fn build_statuses(
     failed_keys: &BTreeSet<FibRouteKey>,
 ) -> Vec<FibRuntimeStatus> {
     let mut out = Vec::new();
+    let tables_by_key: BTreeMap<FibTableKey, &str> = config
+        .tables
+        .iter()
+        .map(|table| {
+            (
+                FibTableKey {
+                    table_id: table.table_id,
+                    metric: table.metric,
+                },
+                table.name.as_str(),
+            )
+        })
+        .collect();
     let dropped_keys = plan
         .drops
         .iter()
@@ -3067,7 +3085,7 @@ fn build_statuses(
         })
         .collect::<BTreeSet<_>>();
     for drop in &plan.drops {
-        out.push(status_for_drop(config, intent, owned, drop));
+        out.push(status_for_drop(&tables_by_key, intent, owned, drop));
     }
     let mut desired = ordered_lookup(&intent.routes);
     for (key, route) in &owned.routes {
@@ -3098,7 +3116,7 @@ fn build_statuses(
     reason = "one arm per FibDrop variant maps the drop to its status row"
 )]
 fn status_for_drop(
-    config: &FibRuntimeConfig,
+    tables_by_key: &BTreeMap<FibTableKey, &str>,
     intent: &FibIntent,
     owned: &FibOwnedState,
     drop: &FibDrop,
@@ -3106,36 +3124,45 @@ fn status_for_drop(
     match drop {
         FibDrop::NextHopFamilyUnsupported {
             table_name,
+            table_key,
             prefix,
             next_hop,
+            sampling,
         } => status_for_next_hop_drop(
-            config,
             table_name,
+            *table_key,
             *prefix,
             *next_hop,
             "next_hop_family_unsupported",
+            sampling,
         ),
         FibDrop::LinkLocalNextHopScopeMissing {
             table_name,
+            table_key,
             prefix,
             next_hop,
+            sampling,
         } => status_for_next_hop_drop(
-            config,
             table_name,
+            *table_key,
             *prefix,
             *next_hop,
             "link_local_next_hop_scope_missing",
+            sampling,
         ),
         FibDrop::NextHopUnspecified {
             table_name,
+            table_key,
             prefix,
             next_hop,
+            sampling,
         } => status_for_next_hop_drop(
-            config,
             table_name,
+            *table_key,
             *prefix,
             *next_hop,
             "next_hop_unspecified",
+            sampling,
         ),
         FibDrop::ForeignRouteExists { key } => {
             let route = intent.routes.get(key).or_else(|| owned.routes.get(key));
@@ -3146,7 +3173,7 @@ fn status_for_drop(
                 }
             } else {
                 FibRuntimeStatus {
-                    table_name: table_name_for_key(config, *key),
+                    table_name: table_name_for_key(tables_by_key, *key),
                     table_id: key.table_id,
                     metric: key.metric,
                     prefix: key.prefix,
@@ -3166,25 +3193,24 @@ fn status_for_drop(
         },
         FibDrop::PeerNotAllowed {
             table_name,
+            table_key,
             prefix,
             peer,
             peer_scope,
-        } => {
-            let table = config.tables.iter().find(|table| table.name == *table_name);
-            FibRuntimeStatus {
-                table_name: table_name.clone(),
-                table_id: table.map_or(0, |table| table.table_id),
-                metric: table.map_or(0, |table| table.metric),
-                prefix: *prefix,
-                next_hop: None,
-                next_hops: Vec::new(),
-                peer: Some(*peer),
-                peer_scope: *peer_scope,
-                state: FibRuntimeState::Rejected,
-                reason: "peer_not_allowed".to_string(),
-                sampling: None,
-            }
-        }
+            sampling,
+        } => FibRuntimeStatus {
+            table_name: table_name.clone(),
+            table_id: table_key.table_id,
+            metric: table_key.metric,
+            prefix: *prefix,
+            next_hop: None,
+            next_hops: Vec::new(),
+            peer: Some(*peer),
+            peer_scope: *peer_scope,
+            state: FibRuntimeState::Rejected,
+            reason: "peer_not_allowed".to_string(),
+            sampling: filter_drop_sampling(sampling),
+        },
         FibDrop::RouteLimitExceeded {
             table_name,
             key,
@@ -3209,17 +3235,17 @@ fn status_for_drop(
 }
 
 fn status_for_next_hop_drop(
-    config: &FibRuntimeConfig,
     table_name: &str,
+    table_key: FibTableKey,
     prefix: Prefix,
     next_hop: IpAddr,
     reason: &str,
+    sampling: &FibDropSampling,
 ) -> FibRuntimeStatus {
-    let table = config.tables.iter().find(|table| table.name == table_name);
     FibRuntimeStatus {
         table_name: table_name.to_string(),
-        table_id: table.map_or(0, |table| table.table_id),
-        metric: table.map_or(0, |table| table.metric),
+        table_id: table_key.table_id,
+        metric: table_key.metric,
         prefix,
         next_hop: Some(next_hop),
         next_hops: vec![next_hop],
@@ -3227,8 +3253,21 @@ fn status_for_next_hop_drop(
         peer_scope: AspaContextId::DEFAULT,
         state: FibRuntimeState::Rejected,
         reason: reason.to_string(),
-        sampling: None,
+        sampling: filter_drop_sampling(sampling),
     }
+}
+
+fn filter_drop_sampling(sampling: &FibDropSampling) -> Option<FibRuntimeSampling> {
+    if sampling.suppressed_rows == 0 {
+        return None;
+    }
+    Some(FibRuntimeSampling {
+        sampled_rows: sampling.sampled_rows,
+        suppressed_rows: sampling.suppressed_rows,
+        total_rows: sampling.total_rows,
+        max_routes: 0,
+        sample_limit: sampling.sample_limit,
+    })
 }
 
 fn route_limit_sampling(drop: &FibDrop) -> Option<FibRuntimeSampling> {
@@ -3252,15 +3291,11 @@ fn route_limit_sampling(drop: &FibDrop) -> Option<FibRuntimeSampling> {
     })
 }
 
-fn table_name_for_key(config: &FibRuntimeConfig, key: FibRouteKey) -> String {
-    config
-        .tables
-        .iter()
-        .find(|table| table.table_id == key.table_id && table.metric == key.metric)
-        .map_or_else(
-            || format!("table-{}", key.table_id),
-            |table| table.name.clone(),
-        )
+fn table_name_for_key(tables_by_key: &BTreeMap<FibTableKey, &str>, key: FibRouteKey) -> String {
+    tables_by_key.get(&key.table_key()).map_or_else(
+        || format!("table-{}", key.table_id),
+        |name| (*name).to_string(),
+    )
 }
 
 fn failed_dump_statuses(
@@ -12206,6 +12241,341 @@ metric = 200
         assert!(statuses.iter().any(|status| {
             status.state == FibRuntimeState::Rejected && status.reason == "route_limit_exceeded"
         }));
+    }
+
+    fn make_sixteen_peer_tables() -> Vec<FibTableConfig> {
+        (0u32..16)
+            .map(|idx| {
+                let mut t = table(&format!("t{idx}"), 1000 + idx, 200, &["ipv4_unicast"]);
+                t.allowed_neighbors = vec![format!("198.51.100.{}", idx + 1)];
+                t
+            })
+            .collect()
+    }
+
+    fn make_sixteen_peer_routes(count: usize, disallowed_all: bool) -> Vec<Route> {
+        (0..count)
+            .map(|i| {
+                let prefix = Prefix::V4(Ipv4Prefix::new(
+                    Ipv4Addr::new(
+                        10,
+                        u8::try_from((i >> 8) & 0xff).unwrap(),
+                        u8::try_from(i & 0xff).unwrap(),
+                        0,
+                    ),
+                    24,
+                ));
+                let peer_ip = if disallowed_all {
+                    IpAddr::V4(Ipv4Addr::new(198, 51, 100, 250))
+                } else {
+                    IpAddr::V4(Ipv4Addr::new(
+                        198,
+                        51,
+                        100,
+                        u8::try_from((i % 16) + 1).unwrap(),
+                    ))
+                };
+                route_from_peer(prefix, ip("192.0.2.1"), RouteOrigin::Ebgp, 0, peer_ip)
+            })
+            .collect()
+    }
+
+    fn rejected_metric_value(registry: &Registry, reason: &str) -> f64 {
+        registry
+            .gather()
+            .into_iter()
+            .find(|mf| mf.name() == "bgp_fib_routes_rejected_total")
+            .and_then(|mf| {
+                mf.get_metric().iter().find_map(|m| {
+                    m.get_label()
+                        .iter()
+                        .any(|l| l.name() == "reason" && l.value() == reason)
+                        .then(|| m.get_counter().get_value())
+                })
+            })
+            .unwrap_or(0.0)
+    }
+
+    async fn run_two_pass_sixteen_table_case(
+        tables: &[FibTableConfig],
+        count: usize,
+        move_all_to_disallowed_on_pass2: bool,
+    ) -> (usize, usize, f64, f64, Vec<FibRuntimeStatus>) {
+        let cfg = config_with(tables.to_vec());
+        let registry = Registry::new();
+        let metrics = BgpMetrics::with_registry(registry.clone());
+        let mut fib = FakeFib::default();
+        let mut owned = FibOwnedState::default();
+        let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(4096);
+        let mut unresolved = UnresolvedHolds::default();
+        let rib_pass1 = rib_with_routes(make_sixteen_peer_routes(count, false));
+
+        crate::fib::test_probes::reset();
+        assert!(
+            reconcile_once_with_events(
+                &cfg,
+                &rib_pass1,
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &event_tx,
+                &mut owned,
+                &mut unresolved,
+                HeldRetry::All,
+                &CancellationToken::new(),
+            )
+            .await
+        );
+        let _ = status_rx.borrow_and_update();
+        assert_eq!(owned.routes.len(), count);
+        let metric_pass1 = rejected_metric_value(&registry, "peer_not_allowed");
+
+        let rib_pass2 = if move_all_to_disallowed_on_pass2 {
+            rib_with_routes(make_sixteen_peer_routes(count, true))
+        } else {
+            rib_pass1
+        };
+        assert!(
+            reconcile_once_with_events(
+                &cfg,
+                &rib_pass2,
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &event_tx,
+                &mut owned,
+                &mut unresolved,
+                HeldRetry::All,
+                &CancellationToken::new(),
+            )
+            .await
+        );
+        assert!(
+            status_rx.has_changed().unwrap(),
+            "second pass must publish a fresh status snapshot"
+        );
+        let pass2_statuses = status_rx.borrow_and_update().as_ref().clone();
+        let metric_pass2 = rejected_metric_value(&registry, "peer_not_allowed");
+        if move_all_to_disallowed_on_pass2 {
+            assert!(
+                owned.routes.is_empty(),
+                "every owned route rejected by exact lookup must be removed"
+            );
+            assert_eq!(
+                crate::fib::test_probes::peak_exact_present(),
+                count,
+                "exact lookup state must grow by one entry per prefix, not per prefix x table"
+            );
+        }
+        let peak = crate::fib::test_probes::peak_held();
+        (
+            peak,
+            pass2_statuses
+                .iter()
+                .filter(|s| s.reason == "peer_not_allowed")
+                .count(),
+            metric_pass1,
+            metric_pass2,
+            pass2_statuses,
+        )
+    }
+
+    #[tokio::test]
+    async fn sixteen_table_two_pass_peak_rejections_stay_flat_from_500_to_2000_routes() {
+        let tables = make_sixteen_peer_tables();
+        let (peak_500, rows_500, m1_500, m2_500, _) =
+            run_two_pass_sixteen_table_case(&tables, 500, false).await;
+        let (peak_2000, rows_2000, m1_2000, m2_2000, statuses_2000) =
+            run_two_pass_sixteen_table_case(&tables, 2000, false).await;
+
+        assert_eq!(peak_500, 16 * 128);
+        assert_eq!(
+            peak_2000, peak_500,
+            "peak held rejection records across two passes must stay flat from 500 to 2000"
+        );
+        assert_eq!(rows_500, 16 * 128);
+        assert_eq!(rows_2000, 16 * 128);
+        assert!((m1_500 - 7_500.0).abs() < f64::EPSILON, "got {m1_500}");
+        assert!((m2_500 - 15_000.0).abs() < f64::EPSILON, "got {m2_500}");
+        assert!((m1_2000 - 30_000.0).abs() < f64::EPSILON, "got {m1_2000}");
+        assert!((m2_2000 - 60_000.0).abs() < f64::EPSILON, "got {m2_2000}");
+        let sample = statuses_2000
+            .iter()
+            .find(|s| s.reason == "peer_not_allowed")
+            .and_then(|s| s.sampling.as_ref())
+            .expect("omitted peer_not_allowed rows must carry sampling metadata");
+        assert_eq!(sample.sampled_rows, 128);
+        assert_eq!(sample.suppressed_rows, 1_875 - 128);
+        assert_eq!(sample.total_rows, 1_875);
+        assert_eq!(sample.sample_limit, 128);
+        assert_eq!(sample.max_routes, 0);
+    }
+
+    #[tokio::test]
+    async fn sixteen_table_exact_lookup_for_all_disallowed_owned_prefixes_stays_flat() {
+        let tables = make_sixteen_peer_tables();
+        let (peak_500, rows_500, _, m2_500, _) =
+            run_two_pass_sixteen_table_case(&tables, 500, true).await;
+        let (peak_2000, rows_2000, _, m2_2000, _) =
+            run_two_pass_sixteen_table_case(&tables, 2000, true).await;
+
+        assert_eq!(peak_500, 16 * 128);
+        assert_eq!(
+            peak_2000, peak_500,
+            "peak held rejection records when exact lookup runs for all owned prefixes must stay flat"
+        );
+        assert_eq!(rows_500, 16 * 128);
+        assert_eq!(rows_2000, 16 * 128);
+        assert!(
+            (m2_500 - (7_500.0 + 8_000.0)).abs() < f64::EPSILON,
+            "got {m2_500}"
+        );
+        assert!(
+            (m2_2000 - (30_000.0 + 32_000.0)).abs() < f64::EPSILON,
+            "got {m2_2000}"
+        );
+    }
+
+    fn rib_with_split_page_and_exact(
+        page_routes: Vec<Route>,
+        exact_routes: Vec<Route>,
+    ) -> mpsc::Sender<RibUpdate> {
+        let (tx, mut rx) = mpsc::channel(8);
+        tokio::spawn(async move {
+            while let Some(update) = rx.recv().await {
+                match update {
+                    RibUpdate::QueryFibInstallCandidatesPage {
+                        max_paths, reply, ..
+                    } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::FibInstallCandidatesPage {
+                            candidates: routes_to_candidates(&page_routes, max_paths),
+                            next_cursor: None,
+                            observed_version: rustbgpd_rib::RoutePageVersion::default(),
+                        }));
+                    }
+                    RibUpdate::QueryFibInstallCandidatesExact {
+                        prefixes,
+                        max_paths,
+                        reply,
+                        ..
+                    } => {
+                        let all = routes_to_candidates(&exact_routes, max_paths);
+                        let candidates = prefixes
+                            .iter()
+                            .map(|pref| all.iter().find(|c| c.best.prefix == *pref).cloned())
+                            .collect();
+                        let _ = reply.send(Ok(rustbgpd_rib::ExactFibInstallCandidates {
+                            candidates,
+                            observed_version: rustbgpd_rib::RoutePageVersion::default(),
+                        }));
+                    }
+                    RibUpdate::QueryDataplaneVersions { reply, .. } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::DataplaneVersions {
+                            routes: rustbgpd_rib::RoutePageVersion::default(),
+                            peer_groups: rustbgpd_rib::RoutePageVersion::default(),
+                        }));
+                    }
+                    _ => {}
+                }
+            }
+        });
+        tx
+    }
+
+    #[tokio::test]
+    async fn exact_accepted_example_disappears_from_status_and_lowers_metric_by_one() {
+        let allowed = ip("198.51.100.1");
+        let disallowed = ip("198.51.100.2");
+        let mut table_a = table("edge", 1000, 200, &["ipv4_unicast"]);
+        table_a.allowed_neighbors = vec![allowed.to_string()];
+        let cfg = config_with(vec![table_a]);
+        let p = |i: u16| {
+            Prefix::V4(Ipv4Prefix::new(
+                Ipv4Addr::new(10, (i >> 8) as u8, (i & 0xff) as u8, 0),
+                24,
+            ))
+        };
+        let target_prefix = p(5);
+        let target_key = FibRouteKey {
+            table_id: 1000,
+            metric: 200,
+            prefix: target_prefix,
+        };
+        let existing = FibRoute {
+            table_name: "edge".to_string(),
+            key: target_key,
+            target: FibRouteTarget::single(ip("192.0.2.1")),
+            peer: allowed,
+            peer_scope: AspaContextId::DEFAULT,
+            origin_type: RouteOrigin::Ebgp,
+            path_id: 0,
+        };
+        let mut fib = FakeFib::default();
+        fib.kernel.routes.insert(
+            target_key,
+            FibKernelRoute {
+                target: existing.target.clone(),
+                protocol: FibKernelProtocol::Bgp,
+            },
+        );
+        let mut owned = FibOwnedState {
+            routes: BTreeMap::from([(target_key, existing)]),
+            ..Default::default()
+        };
+        let page_routes: Vec<_> = (0u16..200)
+            .map(|i| route_from_peer(p(i), ip("192.0.2.1"), RouteOrigin::Ebgp, 0, disallowed))
+            .collect();
+        let rib_tx = rib_with_split_page_and_exact(
+            page_routes,
+            vec![route_from_peer(
+                target_prefix,
+                ip("192.0.2.1"),
+                RouteOrigin::Ebgp,
+                0,
+                allowed,
+            )],
+        );
+        let registry = Registry::new();
+        let metrics = BgpMetrics::with_registry(registry.clone());
+        let (status_tx, status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(64);
+        let mut unresolved = UnresolvedHolds::default();
+        assert!(
+            reconcile_once_with_events(
+                &cfg,
+                &rib_tx,
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &event_tx,
+                &mut owned,
+                &mut unresolved,
+                HeldRetry::All,
+                &CancellationToken::new(),
+            )
+            .await
+        );
+        let statuses = status_rx.borrow().as_ref().clone();
+        let rejected: Vec<_> = statuses
+            .iter()
+            .filter(|s| s.reason == "peer_not_allowed")
+            .collect();
+        assert_eq!(rejected.len(), 127);
+        assert!(
+            !rejected.iter().any(|s| s.prefix == target_prefix),
+            "exact-accepted example must disappear from rejected status"
+        );
+        let sampling = rejected[0]
+            .sampling
+            .as_ref()
+            .expect("omitted peer_not_allowed rows must carry sampling metadata");
+        assert_eq!(sampling.sampled_rows, 127);
+        assert_eq!(sampling.suppressed_rows, 72);
+        assert_eq!(sampling.total_rows, 199);
+        assert!(
+            (rejected_metric_value(&registry, "peer_not_allowed") - 199.0).abs() < f64::EPSILON
+        );
     }
 
     #[cfg(target_os = "linux")]
