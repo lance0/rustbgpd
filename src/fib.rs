@@ -16,7 +16,7 @@ use rustbgpd_rib::{FibInstallCandidate, FibInstallNextHop, PeerId, Route, RouteO
 use rustbgpd_wire::AspaValidationContext;
 use rustbgpd_wire::Prefix;
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, btree_map::Entry};
 use std::net::{IpAddr, Ipv6Addr};
 
 use crate::config::FibTableConfig;
@@ -38,6 +38,100 @@ pub(crate) struct FibIntent {
     /// Route keys still eligible while their table is frozen. Kept separate
     /// from `drops` so operator status payloads can stay bounded.
     pub frozen_eligible_keys: BTreeSet<FibRouteKey>,
+}
+
+impl FibIntent {
+    /// Merge an exact-prefix fallback intent into a page-walk intent.
+    ///
+    /// Exact lookups project a subset of prefixes across all configured tables,
+    /// so their per-table route counts are smaller than the full page walk. A
+    /// table already frozen at `max_routes` stays frozen (newly recovered keys
+    /// preserve eligibility in `frozen_eligible_keys` instead of entering
+    /// `routes`), a table already holding a key from the page walk is not
+    /// overwritten, and duplicate rejection drops are suppressed.
+    ///
+    /// Returns the keys newly recovered by the exact lookup.
+    pub(crate) fn merge_exact(&mut self, exact: Self) -> BTreeSet<FibRouteKey> {
+        let already_frozen = self.frozen_tables.clone();
+        for table_key in exact.frozen_tables {
+            if self.frozen_tables.insert(table_key) {
+                let mut moved = Vec::new();
+                self.routes.retain(|key, _| {
+                    if key.table_key() == table_key {
+                        moved.push(*key);
+                        false
+                    } else {
+                        true
+                    }
+                });
+                self.frozen_eligible_keys.extend(moved);
+            }
+        }
+
+        let mut restored = BTreeSet::new();
+        for key in exact.frozen_eligible_keys {
+            if self.frozen_eligible_keys.insert(key) {
+                restored.insert(key);
+            }
+        }
+        for (key, route) in exact.routes {
+            if self.frozen_tables.contains(&key.table_key()) {
+                if self.frozen_eligible_keys.insert(key) {
+                    restored.insert(key);
+                }
+            } else if let Entry::Vacant(entry) = self.routes.entry(key) {
+                entry.insert(route);
+                restored.insert(key);
+            }
+        }
+
+        if !exact.drops.is_empty() {
+            let existing: HashSet<(&str, Prefix)> =
+                self.drops.iter().filter_map(fib_drop_identity).collect();
+            let mut exact_seen: HashSet<(String, Prefix)> = HashSet::new();
+            let mut appended = Vec::new();
+            for drop in exact.drops {
+                if let FibDrop::RouteLimitExceeded { key, .. } = &drop
+                    && already_frozen.contains(&key.table_key())
+                {
+                    continue;
+                }
+                if let Some((table_name, prefix)) = fib_drop_identity(&drop) {
+                    if existing.contains(&(table_name, prefix)) {
+                        continue;
+                    }
+                    if !exact_seen.insert((table_name.to_string(), prefix)) {
+                        continue;
+                    }
+                }
+                appended.push(drop);
+            }
+            self.drops.extend(appended);
+        }
+
+        restored
+    }
+}
+
+fn fib_drop_identity(drop: &FibDrop) -> Option<(&str, Prefix)> {
+    match drop {
+        FibDrop::NextHopFamilyUnsupported {
+            table_name, prefix, ..
+        }
+        | FibDrop::NextHopUnspecified {
+            table_name, prefix, ..
+        }
+        | FibDrop::LinkLocalNextHopScopeMissing {
+            table_name, prefix, ..
+        }
+        | FibDrop::PeerNotAllowed {
+            table_name, prefix, ..
+        } => Some((table_name.as_str(), *prefix)),
+        FibDrop::RouteLimitExceeded {
+            table_name, key, ..
+        } => Some((table_name.as_str(), key.prefix)),
+        FibDrop::ForeignRouteExists { .. } | FibDrop::OwnedRouteDrifted { .. } => None,
+    }
 }
 
 /// Kernel table / metric identity for a configured FIB table.
@@ -1000,7 +1094,7 @@ pub(crate) fn compute_fib_diff(
     let mut desired = ordered_lookup(&intent.routes);
     for (key, owned_route) in &owned.routes {
         if intent.frozen_tables.contains(&key.table_key())
-            && intent.frozen_eligible_keys.contains(key)
+            && (intent.frozen_eligible_keys.contains(key) || desired(key).is_some())
         {
             match kernel.routes.get(key) {
                 Some(route) if route.protocol == FibKernelProtocol::Other => {
@@ -1031,11 +1125,13 @@ pub(crate) fn compute_fib_diff(
     let mut prior = ordered_lookup(&owned.routes);
     let mut observed = ordered_lookup(&kernel.routes);
     for (key, desired) in &intent.routes {
+        if intent.frozen_tables.contains(&key.table_key()) {
+            continue;
+        }
         match (prior(key), observed(key)) {
-            (None | Some(_), None) if !intent.frozen_tables.contains(&key.table_key()) => {
+            (None | Some(_), None) => {
                 plan.ops.push(FibOp::Add(desired.clone()));
             }
-            (None | Some(_), None) => {}
             (None, Some(_)) => {
                 plan.drops.push(FibDrop::ForeignRouteExists { key: *key });
             }
@@ -1986,6 +2082,102 @@ mod tests {
 
         assert_eq!(plan.ops, vec![FibOp::Replace { previous, desired }]);
         assert_eq!(plan.drops.len(), 0);
+    }
+
+    #[test]
+    fn frozen_table_never_emits_replace_even_when_desired_route_present() {
+        let previous = one_route(key(v4_prefix(2, 24)), "203.0.113.1");
+        let desired = one_route(previous.key, "203.0.113.2");
+        let owned = FibOwnedState {
+            routes: BTreeMap::from([(previous.key, previous.clone())]),
+            ..Default::default()
+        };
+        let kernel = FibKernelSnapshot {
+            routes: BTreeMap::from([(previous.key, kernel("203.0.113.1", FibKernelProtocol::Bgp))]),
+        };
+        let intent = FibIntent {
+            routes: BTreeMap::from([(desired.key, desired)]),
+            drops: vec![],
+            frozen_tables: BTreeSet::from([previous.key.table_key()]),
+            frozen_eligible_keys: BTreeSet::from([previous.key]),
+        };
+
+        let plan = compute_fib_diff(&intent, &owned, &kernel);
+
+        assert!(
+            plan.ops.is_empty(),
+            "frozen table must not emit Replace or Adopt: {:?}",
+            plan.ops
+        );
+        assert_eq!(plan.drops.len(), 0);
+    }
+
+    #[test]
+    fn merge_exact_keeps_frozen_table_frozen_and_deduplicates_drops() {
+        let p1 = v4_prefix(2, 24);
+        let p2 = v4_prefix(3, 24);
+        let p3 = v4_prefix(4, 24);
+        let key_a_p1 = FibRouteKey {
+            table_id: 1000,
+            metric: 200,
+            prefix: p1,
+        };
+        let key_a_p3 = FibRouteKey {
+            table_id: 1000,
+            metric: 200,
+            prefix: p3,
+        };
+        let mut page_intent = FibIntent {
+            routes: BTreeMap::new(),
+            drops: vec![FibDrop::PeerNotAllowed {
+                table_name: "b".to_string(),
+                prefix: p1,
+                peer: ip("198.51.100.2"),
+                peer_scope: AspaContextId::DEFAULT,
+            }],
+            frozen_tables: BTreeSet::from([key_a_p1.table_key()]),
+            frozen_eligible_keys: BTreeSet::from([key_a_p1]),
+        };
+        let exact_intent = FibIntent {
+            routes: BTreeMap::from([
+                (key_a_p1, one_route(key_a_p1, "203.0.113.2")),
+                (key_a_p3, one_route(key_a_p3, "203.0.113.3")),
+            ]),
+            drops: vec![
+                FibDrop::PeerNotAllowed {
+                    table_name: "b".to_string(),
+                    prefix: p1,
+                    peer: ip("198.51.100.2"),
+                    peer_scope: AspaContextId::DEFAULT,
+                },
+                FibDrop::PeerNotAllowed {
+                    table_name: "b".to_string(),
+                    prefix: p2,
+                    peer: ip("198.51.100.2"),
+                    peer_scope: AspaContextId::DEFAULT,
+                },
+            ],
+            ..FibIntent::default()
+        };
+
+        let restored = page_intent.merge_exact(exact_intent);
+
+        assert!(
+            page_intent.routes.is_empty(),
+            "frozen table routes must stay empty after exact merge: {:?}",
+            page_intent.routes
+        );
+        assert_eq!(
+            page_intent.frozen_eligible_keys,
+            BTreeSet::from([key_a_p1, key_a_p3]),
+            "missed key in frozen table preserves eligibility"
+        );
+        assert_eq!(restored, BTreeSet::from([key_a_p3]));
+        assert_eq!(
+            page_intent.drops.len(),
+            2,
+            "duplicate (b, p1) drop is suppressed while new (b, p2) drop is kept"
+        );
     }
 
     #[test]
