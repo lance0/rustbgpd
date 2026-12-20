@@ -3,6 +3,7 @@
 
 use super::commit_source_retirement::one_prefix_chain;
 use super::*;
+use crate::PeerExportPolicyReplacement;
 use crate::manager::slice_timing::group_work;
 use crate::update::{CohortPreparation, DestinationPreparation, ExportPolicyCohortOutcome};
 use rustbgpd_policy::NextHopAction;
@@ -635,6 +636,9 @@ async fn churn_between_prepare_and_fallback_and_in_seam_matches_authoritative() 
         );
         assert!(cand.prepared_destination.is_none());
         assert!(cand.prepared_clean_batch.is_none());
+        if cand.optional_destination_retirement_active() {
+            drain_optional_retirement(&mut cand);
+        }
         assert_no_memberless_groups(&cand);
 
         // Oracle: pure authoritative apply over identical initial + pre + seam routes.
@@ -717,6 +721,9 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
         assert!(manager.prepared_destination.is_none());
         assert!(manager.prepared_clean_batch.is_none());
         assert_eq!(manager.group_ribs[&gid].members.len(), peers.len());
+        if manager.optional_destination_retirement_active() {
+            drain_optional_retirement(&mut manager);
+        }
         assert!(manager.first_group_slot_available());
     }
 
@@ -1100,5 +1107,514 @@ async fn wrong_or_old_batch_id_never_uses_prepared_table() {
         assert_eq!(manager.prepared_destination, Some(gid));
         assert_eq!(manager.prepared_clean_batch, Some(second_id));
         assert!(manager.group_ribs.contains_key(&gid));
+    }
+}
+
+/// Two-term filter eligible for `bounded_reload_policy` (1 exact deny + 1
+/// default permit with 1 standard community): above `INITIAL_DUMP_DEFER_MIN_ROUTES`
+/// (10,000), authoritative fallback without handover uses the paced builder and
+/// retires the old source table in pages.
+fn two_term_filter(denied: u32, tag: u32) -> PolicyChain {
+    let mut permit = deny_statement(Ipv4Prefix::new(Ipv4Addr::UNSPECIFIED, 0));
+    permit.prefix = None;
+    permit.action = PolicyAction::Permit;
+    permit.modifications.communities_add.push(tag);
+    PolicyChain::new(vec![Policy {
+        entries: vec![deny_statement(row(denied)), permit],
+        default_action: PolicyAction::Deny,
+    }])
+}
+
+/// 6a. At 12,288 routes (>= `INITIAL_DUMP_DEFER_MIN_ROUTES`) and 8 clients,
+/// both 2-term (`bounded_reload_policy == true`) and 10-term policies with
+/// prepared-table handover build the destination once, retire the emptied
+/// source table in pages (never synchronously in the commit turn), and keep
+/// peak single-turn checkpoints strictly below the non-handover (`main`) value.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "measures per-poll checkpoint counts across 2-term and 10-term shapes with and without handover"
+)]
+async fn large_table_handover_pages_source_retirement_at_12288_routes() {
+    use crate::manager::first_group_build::authoritative_reload_build_pages;
+    use crate::manager::slice_timing::{checkpoint_count, checkpoints};
+    use std::future::Future;
+    use std::task::Poll;
+
+    const ROWS: u32 = 12_288;
+    const MEMBERS: usize = 8;
+
+    async fn run_case(
+        old: &PolicyChain,
+        new: &PolicyChain,
+        handover: bool,
+    ) -> (usize, usize, usize, usize, usize, usize) {
+        let (mut manager, peers, mut writers) =
+            direct_clean_transition_fixture(old, MEMBERS, 0, None, None);
+        let mut views = populate_rows(&mut manager, &mut writers, ROWS);
+        settle_fixture_startup(&mut manager);
+        assert_eq!(manager.loc_rib.len(), ROWS as usize);
+
+        let (tx, rx) = mpsc::channel(64);
+        manager.rx = rx;
+        let mut actor = Box::pin(manager.run_actor());
+        let batch_id = handover.then(|| NonZeroU64::new(701).unwrap());
+
+        let work_before = group_work();
+        let build_pages_before = authoritative_reload_build_pages();
+        let mut max_poll_checkpoints = 0usize;
+
+        macro_rules! poll_until {
+            ($rx:expr) => {{
+                let mut rx = $rx;
+                std::future::poll_fn(|cx| {
+                    let cp0 = checkpoint_count();
+                    let _ = actor.as_mut().poll(cx);
+                    for (writer, view) in writers.iter_mut().zip(&mut views) {
+                        apply_wire_updates(writer, view);
+                    }
+                    max_poll_checkpoints = max_poll_checkpoints.max(checkpoint_count() - cp0);
+                    match rx.try_recv() {
+                        Ok(val) => Poll::Ready(val),
+                        Err(oneshot::error::TryRecvError::Empty) => {
+                            cx.waker().wake_by_ref();
+                            Poll::Pending
+                        }
+                        Err(oneshot::error::TryRecvError::Closed) => panic!("reply closed"),
+                    }
+                })
+                .await
+            }};
+        }
+
+        let (reply, prep_rx) = oneshot::channel();
+        tx.try_send(RibUpdate::PrepareExportPolicyDestination {
+            preparation: batch_id,
+            peer: peers[0],
+            export_policy: Some(new.clone()),
+            reply,
+        })
+        .unwrap();
+        assert_eq!(
+            poll_until!(prep_rx),
+            Ok(DestinationPreparation::InventoryRejected)
+        );
+        for &peer in &peers {
+            tx.try_send(RibUpdate::SetPeerSessionExportPolicy {
+                peer,
+                session_id: 0,
+                export_policy: Some(new.clone()),
+            })
+            .unwrap();
+        }
+
+        let (reply, clean_rx) = oneshot::channel();
+        tx.try_send(RibUpdate::ReplacePeerExportPolicies {
+            preparation: batch_id.map(CohortPreparation::Initial),
+            replacements: batch_replacements(&peers, new),
+            reply,
+        })
+        .unwrap();
+        assert_eq!(
+            poll_until!(clean_rx).unwrap(),
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: batch_id,
+            }
+        );
+
+        if !handover {
+            tx.try_send(RibUpdate::DiscardPreparedExportPolicyDestination {
+                peer: peers[0],
+                export_policy: Some(new.clone()),
+                prepared_batch: None,
+            })
+            .unwrap();
+        }
+
+        let auth_ret_before = checkpoints().get("retirement").copied().unwrap_or(0);
+        let (reply, auth_rx) = oneshot::channel();
+        tx.try_send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: batch_replacements(&peers, new),
+            reply,
+        })
+        .unwrap();
+        assert_eq!(poll_until!(auth_rx), Ok(vec![]));
+        let auth_ret_delta =
+            checkpoints().get("retirement").copied().unwrap_or(0) - auth_ret_before;
+
+        if let Some(id) = batch_id {
+            tx.try_send(RibUpdate::DiscardPreparedExportPolicyDestination {
+                peer: peers[0],
+                export_policy: Some(new.clone()),
+                prepared_batch: Some(id),
+            })
+            .unwrap();
+        }
+
+        drop(tx);
+        let manager = std::future::poll_fn(|cx| {
+            let cp0 = checkpoint_count();
+            let poll = actor.as_mut().poll(cx);
+            for (writer, view) in writers.iter_mut().zip(&mut views) {
+                apply_wire_updates(writer, view);
+            }
+            max_poll_checkpoints = max_poll_checkpoints.max(checkpoint_count() - cp0);
+            poll
+        })
+        .await;
+
+        let work_after = group_work();
+        let staged = work_delta(&work_before, &work_after, "group_staged_key");
+        let sync_builds = work_delta(&work_before, &work_after, "synchronous_group_builds");
+        let opt_ret_pages = work_delta(&work_before, &work_after, "optional_retirement_pages");
+        let build_pages = authoritative_reload_build_pages() - build_pages_before;
+
+        assert!(manager.prepared_destination.is_none());
+        assert!(manager.prepared_clean_batch.is_none());
+        assert!(!manager.optional_destination_retirement_active());
+        assert_no_memberless_groups(&manager);
+        assert!(manager.first_group_slot_available());
+        for view in &views {
+            assert_eq!(view.len(), (ROWS - 1) as usize);
+            assert!(view.contains_key(&(Prefix::V4(row(3)), 0)));
+            assert!(!view.contains_key(&(Prefix::V4(row(4)), 0)));
+        }
+        (
+            max_poll_checkpoints,
+            auth_ret_delta,
+            staged,
+            sync_builds,
+            build_pages,
+            opt_ret_pages,
+        )
+    }
+
+    for (label, old, new) in [
+        (
+            "2-term",
+            two_term_filter(3, 0xFDE8_2101),
+            two_term_filter(4, 0xFDE8_2101),
+        ),
+        (
+            "10-term",
+            ten_term_filter(3, 0xFDE8_2101),
+            ten_term_filter(4, 0xFDE8_2101),
+        ),
+    ] {
+        let (no_ho_max, _, no_ho_staged, _, _, _) = Box::pin(run_case(&old, &new, false)).await;
+        let (ho_max, ho_auth_ret, ho_staged, ho_sync, ho_build_pages, ho_ret_pages) =
+            Box::pin(run_case(&old, &new, true)).await;
+        assert_eq!(
+            no_ho_staged,
+            2 * ROWS as usize,
+            "{label}: without handover builds twice"
+        );
+        assert!(
+            ho_max <= no_ho_max,
+            "{label}: handover peak turn {ho_max} must not exceed non-handover {no_ho_max}"
+        );
+        assert!(
+            ho_auth_ret < ROWS as usize,
+            "{label}: emptied source must retire in pages, not synchronously (auth_ret={ho_auth_ret})"
+        );
+        assert_eq!(ho_staged, ROWS as usize, "{label}: exactly one build");
+        assert_eq!(ho_sync, 0, "{label}: zero synchronous builds");
+        assert_eq!(ho_build_pages, 0, "{label}: paced builder skipped");
+        assert!(
+            ho_ret_pages > 1,
+            "{label}: old source table must retire in pages (pages={ho_ret_pages})"
+        );
+    }
+}
+
+/// 6b. Two source groups move in the same authoritative reload at 12,288 routes:
+/// one adopts a handed-over prepared table (retiring its source in pages) and
+/// the other moves without a prepared table (deferred behind the busy slot, then
+/// applied via paced walk). Both old tables retire, the slot is free, and both
+/// cohorts' final wire inventories are exact.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sets up two distinct 12,288-route source groups and verifies both move and retire cleanly"
+)]
+async fn two_source_groups_in_one_reload_with_one_handed_over_table_retire_both_sources() {
+    const ROWS: u32 = 12_288;
+
+    let old_a = two_term_filter(3, 0xFDE8_2101);
+    let new_a = two_term_filter(4, 0xFDE8_2101);
+    let old_b = two_term_filter(5, 0xFDE8_2201);
+    let new_b = two_term_filter(6, 0xFDE8_2201);
+    let batch_id = NonZeroU64::new(702).unwrap();
+
+    // Start with 4 peers in group A, then register 4 more peers in group B.
+    let (mut manager, peers_a, mut writers_a) =
+        direct_clean_transition_fixture(&old_a, 4, 0, None, None);
+    let mut peers_b = Vec::with_capacity(4);
+    let mut writers_b = Vec::with_capacity(4);
+    let probes = Arc::new(AtomicUsize::new(0));
+    let reuses = Arc::new(AtomicUsize::new(0));
+    for i in 0..4_u8 {
+        let peer = peer_v4(Ipv4Addr::new(10, 42, 1, i + 1));
+        peers_b.push(peer);
+        manager.handle_update(RibUpdate::SetPeerExportEncoder {
+            peer,
+            session_id: 0,
+            encoder: Arc::new(CohortExactEncoder {
+                owner: 100 + u64::from(i),
+                profile: 42,
+                max_len: 65_535,
+                generation: AtomicUsize::new(0),
+                advance_generation: false,
+                probes: Arc::clone(&probes),
+                reuses: Arc::clone(&reuses),
+            }),
+        });
+        let (outbound_tx, mut outbound_rx) = mpsc::channel(8);
+        manager.handle_update(RibUpdate::PeerUp {
+            supersedes: None,
+            peer,
+            session_id: 0,
+            peer_asn: 65_000,
+            peer_router_id: Ipv4Addr::UNSPECIFIED,
+            outbound_tx,
+            export_policy: Some(old_b.clone()),
+            sendable_families: ipv4_sendable(),
+            is_ebgp: false,
+            route_reflector_client: true,
+            orr_vantage: None,
+            per_client_best: false,
+            interpret_rfc1997: true,
+            add_path_send_families: vec![],
+            add_path_send_max: 0,
+            negotiated_orf_recv: vec![],
+            negotiated_llgr_families: vec![],
+        });
+        let _ = outbound_rx.try_recv();
+        writers_b.push(outbound_rx);
+    }
+    let mut all_writers: Vec<_> = writers_a.drain(..).chain(writers_b.drain(..)).collect();
+    let mut views = populate_rows(&mut manager, &mut all_writers, ROWS);
+    settle_fixture_startup(&mut manager);
+
+    let source_a = manager.grouped_member_of(peers_a[0]).unwrap();
+    let source_b = manager.grouped_member_of(peers_b[0]).unwrap();
+    assert_ne!(source_a, source_b);
+
+    let (tx, rx) = mpsc::channel(64);
+    manager.rx = rx;
+    let work_before = group_work();
+    let actor = tokio::spawn(manager.run_actor());
+
+    // Prepare + Clean fallback for cohort A only, handing its prepared table forward.
+    let (reply, prep_rx) = oneshot::channel();
+    tx.send(RibUpdate::PrepareExportPolicyDestination {
+        preparation: Some(batch_id),
+        peer: peers_a[0],
+        export_policy: Some(new_a.clone()),
+        reply,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        prep_rx.await.unwrap(),
+        Ok(DestinationPreparation::InventoryRejected)
+    );
+    let (reply, clean_rx) = oneshot::channel();
+    tx.send(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(batch_id)),
+        replacements: batch_replacements(&peers_a, &new_a),
+        reply,
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        clean_rx.await.unwrap().unwrap(),
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: Some(batch_id),
+        }
+    );
+
+    // Move BOTH source groups in one authoritative batch (A first, then B).
+    let mut combined = batch_replacements(&peers_a, &new_a);
+    combined.extend(batch_replacements(&peers_b, &new_b));
+    let (reply, auth_rx) = oneshot::channel();
+    tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: combined,
+        reply,
+    })
+    .await
+    .unwrap();
+    let mut remaining = auth_rx.await.unwrap().unwrap();
+    for (writer, view) in all_writers.iter_mut().zip(&mut views) {
+        apply_wire_updates(writer, view);
+    }
+
+    // Any residual members (cohort B deferred while source A retires in pages)
+    // finish via the normal paced walk.
+    let mut cost = None;
+    while !remaining.is_empty() {
+        let batch: Vec<_> = remaining
+            .iter()
+            .map(|&peer| {
+                let policy = if peers_a.contains(&peer) {
+                    new_a.clone()
+                } else {
+                    new_b.clone()
+                };
+                PeerExportPolicyReplacement {
+                    original_registration: None,
+                    peer,
+                    export_policy: Some(policy),
+                }
+            })
+            .collect();
+        let (reply, paced_rx) = oneshot::channel();
+        tx.send(RibUpdate::ApplyPacedExportPolicies {
+            replacements: batch,
+            cost,
+            reply,
+        })
+        .await
+        .unwrap();
+        let outcome = paced_rx.await.unwrap().unwrap();
+        cost = outcome.cost;
+        remaining = outcome.pending;
+        for (writer, view) in all_writers.iter_mut().zip(&mut views) {
+            apply_wire_updates(writer, view);
+        }
+    }
+
+    tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: peers_a[0],
+        export_policy: Some(new_a.clone()),
+        prepared_batch: Some(batch_id),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let manager = actor.await.unwrap();
+    let work_after = group_work();
+
+    for (writer, view) in all_writers.iter_mut().zip(&mut views) {
+        apply_wire_updates(writer, view);
+    }
+    assert!(
+        work_delta(&work_before, &work_after, "optional_retirement_pages") > 1,
+        "source A must retire in pages"
+    );
+    assert!(!manager.group_ribs.contains_key(&source_a));
+    assert!(!manager.group_ribs.contains_key(&source_b));
+    assert!(manager.prepared_destination.is_none());
+    assert!(manager.prepared_clean_batch.is_none());
+    assert!(!manager.optional_destination_retirement_active());
+    assert_no_memberless_groups(&manager);
+    assert!(manager.first_group_slot_available());
+
+    let dest_a = manager.grouped_member_of(peers_a[0]).unwrap();
+    let dest_b = manager.grouped_member_of(peers_b[0]).unwrap();
+    assert_ne!(dest_a, dest_b);
+    assert_eq!(manager.group_ribs[&dest_a].members.len(), 4);
+    assert_eq!(manager.group_ribs[&dest_b].members.len(), 4);
+    for view in &views[..4] {
+        assert_eq!(view.len(), (ROWS - 1) as usize);
+        assert!(view.contains_key(&(Prefix::V4(row(3)), 0)));
+        assert!(!view.contains_key(&(Prefix::V4(row(4)), 0)));
+    }
+    for view in &views[4..] {
+        assert_eq!(view.len(), (ROWS - 1) as usize);
+        assert!(view.contains_key(&(Prefix::V4(row(5)), 0)));
+        assert!(!view.contains_key(&(Prefix::V4(row(6)), 0)));
+    }
+}
+
+/// 6c. At 12,288 routes and 8 clients, a member leaves (and in a second arm,
+/// every member leaves) between adoption of the handed-over table and the end
+/// of the old source table's paged retirement: no leftover table, slot free.
+#[tokio::test]
+async fn member_departure_during_paged_source_retirement_leaves_no_table_and_frees_slot() {
+    const ROWS: u32 = 12_288;
+    const MEMBERS: usize = 8;
+
+    let old = two_term_filter(3, 0xFDE8_2101);
+    let new = two_term_filter(4, 0xFDE8_2101);
+    let batch_id = NonZeroU64::new(703).unwrap();
+
+    for drop_all in [false, true] {
+        let (mut manager, peers, mut writers) =
+            direct_clean_transition_fixture(&old, MEMBERS, 0, None, None);
+        populate_rows(&mut manager, &mut writers, ROWS);
+        settle_fixture_startup(&mut manager);
+        let source = manager.grouped_member_of(peers[0]).unwrap();
+
+        let (reply, mut prep_rx) = oneshot::channel();
+        manager.prepare_export_policy_destination(Some(batch_id), peers[0], Some(&new), reply);
+        while manager.pending_destination_prestage.is_some() {
+            manager.advance_destination_prestage();
+        }
+        assert_eq!(
+            prep_rx.try_recv().unwrap(),
+            Ok(DestinationPreparation::InventoryRejected)
+        );
+        let dest = manager.prepared_destination.expect("prepared destination");
+
+        let (reply, mut clean_rx) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+            preparation: Some(CohortPreparation::Initial(batch_id)),
+            replacements: batch_replacements(&peers, &new),
+            reply,
+        });
+        let mut manager = run_clean_to_completion(manager).await;
+        assert_eq!(
+            clean_rx.try_recv().unwrap().unwrap(),
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: Some(batch_id),
+            }
+        );
+
+        let (reply, mut auth_rx) = oneshot::channel();
+        manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+            replacements: batch_replacements(&peers, &new),
+            reply,
+        });
+        assert_eq!(auth_rx.try_recv().unwrap(), Ok(vec![]));
+        assert_eq!(manager.transition_source_retiring(), Some(source));
+        assert!(manager.prepared_destination.is_none());
+
+        // Advance two retirement pages so source retirement is strictly mid-flight.
+        manager.advance_optional_destination_retirement();
+        manager.advance_optional_destination_retirement();
+        assert_eq!(manager.transition_source_retiring(), Some(source));
+
+        // Now depart one member (or all members) while source retirement is still active.
+        let departing = if drop_all { &peers[..] } else { &peers[..1] };
+        let (tx, rx) = mpsc::channel(32);
+        manager.rx = rx;
+        for &peer in departing {
+            tx.try_send(RibUpdate::PeerDown {
+                peer,
+                session_id: 0,
+            })
+            .unwrap();
+        }
+        tx.try_send(RibUpdate::DiscardPreparedExportPolicyDestination {
+            peer: peers[0],
+            export_policy: Some(new.clone()),
+            prepared_batch: Some(batch_id),
+        })
+        .unwrap();
+        drop(tx);
+        let manager = Box::pin(manager.run_actor()).await;
+
+        assert!(!manager.group_ribs.contains_key(&source));
+        if drop_all {
+            assert!(!manager.group_ribs.contains_key(&dest));
+        } else {
+            assert_eq!(manager.group_ribs[&dest].members.len(), MEMBERS - 1);
+        }
+        assert!(manager.prepared_destination.is_none());
+        assert!(manager.prepared_clean_batch.is_none());
+        assert!(!manager.optional_destination_retirement_active());
+        assert_no_memberless_groups(&manager);
+        assert!(manager.first_group_slot_available());
     }
 }

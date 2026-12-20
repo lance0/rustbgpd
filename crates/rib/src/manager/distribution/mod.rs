@@ -10082,6 +10082,7 @@ impl RibManager {
         // with the existing group and its ordinary retry path.
         let phase = std::time::Instant::now();
         let mut paged_build = false;
+        let mut adopted_prepared = false;
         if !destination_owned {
             if speculative {
                 self.paced_policy_destination = Some(destination);
@@ -10091,6 +10092,9 @@ impl RibManager {
                 let replaced = self.publish_first_group(destination, table);
                 debug_assert!(replaced.is_none());
             } else {
+                adopted_prepared = destination_existed
+                    && self.prepared_destination == Some(destination)
+                    && self.prepared_clean_batch.is_some();
                 self.ensure_group_table(destination, exemplar);
             }
             receipt.destination_ensures += 1;
@@ -10410,9 +10414,16 @@ impl RibManager {
                 unused.push(destination);
             }
         }
-        // Only a completed single-cohort build can hand its slot to an
-        // emptied source. A member handed back still owns the source.
-        let page_source = paged_build && self.group_ribs[&source].members.len() == members.len();
+        // Release the optional slot before moving members so an emptied source
+        // (even with a single mover) finds the slot free for paged retirement.
+        if adopted_prepared && !members.is_empty() {
+            self.adopt_prepared_destination(destination);
+        }
+        // Only a completed single-cohort build or an adopted handed-over
+        // prepared table can hand its slot to an emptied source. A member
+        // handed back still owns the source.
+        let page_source = (paged_build || adopted_prepared)
+            && self.group_ribs[&source].members.len() == members.len();
         receipt.member_emit_state_us = receipt
             .member_emit_state_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
