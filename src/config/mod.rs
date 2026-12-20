@@ -1683,8 +1683,7 @@ impl Config {
                 let live_snapshot = live.pin();
                 let content_changed = !Arc::ptr_eq(&staged_snapshot, &live_snapshot)
                     && staged_snapshot.data != live_snapshot.data;
-                let clears_error = live.status().last_error.is_some();
-                if content_changed || clears_error {
+                if content_changed {
                     updates.push(StagedDatasetUpdate {
                         handle: Arc::clone(live),
                         data: staged_snapshot.data.clone(),

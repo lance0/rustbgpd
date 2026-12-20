@@ -283,17 +283,41 @@ impl DatasetHandle {
     /// Record a refresh failure: the current snapshot stays in place
     /// and keeps serving probes (never substitute empty data —
     /// ADR-0103 Decision 8.5); the error is surfaced via
-    /// [`status`](Self::status).
+    /// [`status`](Self::status). Error text longer than 512 bytes is
+    /// truncated on a character boundary and marked as truncated.
     ///
     /// # Panics
     ///
     /// If the error mutex is poisoned (a writer panicked mid-store —
     /// unreachable: stores are infallible assignments).
     pub fn record_error(&self, error: impl Into<String>) {
+        const MAX_ERROR_BYTES: usize = 512;
+        const TRUNCATED: &str = " [truncated]";
+        let mut error = error.into();
+        if error.len() > MAX_ERROR_BYTES {
+            let mut end = MAX_ERROR_BYTES - TRUNCATED.len();
+            while !error.is_char_boundary(end) {
+                end -= 1;
+            }
+            error.truncate(end);
+            error.push_str(TRUNCATED);
+        }
         *self
             .last_error
             .lock()
-            .expect("dataset error mutex never poisoned") = Some(error.into());
+            .expect("dataset error mutex never poisoned") = Some(error);
+    }
+
+    /// Clear the last refresh error after a successful refresh or reload.
+    ///
+    /// # Panics
+    ///
+    /// If the error mutex is poisoned (unreachable, as above).
+    pub fn clear_error(&self) {
+        self.last_error
+            .lock()
+            .expect("dataset error mutex never poisoned")
+            .take();
     }
 
     /// Operator-facing status snapshot.
@@ -1073,6 +1097,31 @@ mod tests {
         let pinned = handle.pin();
         assert_eq!(pinned.generation, 2);
         assert_eq!(pinned.data.records(), 1);
+    }
+
+    #[test]
+    fn record_error_bounds_text_on_a_character_boundary() {
+        let handle = DatasetHandle::new("customers", DatasetKind::Asn, asn_data(&[64500]));
+        let prefix = "a".repeat(499);
+        let oversized = format!("{prefix}\u{e9}{}", "tail".repeat(4));
+        assert!(oversized.len() > 512);
+        handle.record_error(oversized);
+        let stored = handle
+            .status()
+            .last_error
+            .expect("oversized error is retained truncated");
+        assert!(
+            stored.len() <= 512,
+            "stored error is bounded: {}",
+            stored.len()
+        );
+        assert!(stored.ends_with(" [truncated]"), "{stored:?}");
+        assert!(stored.starts_with(&prefix));
+        assert!(
+            !stored.starts_with(&format!("{prefix}\u{e9}")),
+            "a multi-byte character cut at the limit is dropped whole"
+        );
+        assert!(stored.is_char_boundary(stored.len()));
     }
 
     #[test]

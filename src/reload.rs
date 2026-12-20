@@ -2490,7 +2490,7 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
 ) -> SighupReloadOutcome {
     // The settle path awaits a listener restore, which makes the whole reload
     // future large; keep it boxed so every caller's stack frame stays small.
-    Box::pin(reload_config_with_tcp_ao_recorded_inner(
+    let outcome = Box::pin(reload_config_with_tcp_ao_recorded_inner(
         plan,
         live_grpc_tcp,
         live_grpc_uds,
@@ -2503,7 +2503,13 @@ pub(crate) async fn reload_config_with_tcp_ao_recorded(
         operation,
         trace,
     ))
-    .await
+    .await;
+    if let SighupReloadOutcome::Acknowledged(authority) = &outcome {
+        for handle in authority.runtime.policy.dataset_bindings.handles() {
+            handle.clear_error();
+        }
+    }
+    outcome
 }
 
 #[expect(
@@ -16023,7 +16029,203 @@ import_policy_chain = ["origin-guard"]
         assert_eq!(live.status().last_error, None);
         drop(internal_tx);
         let calls = generation.await.unwrap();
-        assert_eq!(calls.len(), 1);
+        assert!(
+            calls.is_empty(),
+            "unchanged dataset status must not use the generation route"
+        );
+    }
+
+    #[tokio::test]
+    async fn restored_dataset_with_dynamic_range_change_is_accepted() {
+        let config_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[policy]
+rpol_files = ["policies/core.rpol"]
+[policy.datasets.customers]
+path = "datasets/customers.list"
+[peer_groups.dynamic]
+families = ["ipv4_unicast"]
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+import_policy_chain = ["origin-guard"]
+"#;
+        let dir = dataset_reload_dir(config_toml, "64500\n");
+        let config_path = dir.path().join("config.toml");
+        let dataset_path = dir.path().join("datasets/customers.list");
+        let prior = AcceptedConfigSnapshot::load(&config_path, None).unwrap();
+        let initial = prior.config_ref().clone();
+        let live = std::sync::Arc::clone(initial.policy.dataset_bindings.get("customers").unwrap());
+        let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(8);
+        let (internal_tx, generation) = spawn_generation_mock(Vec::new(), None);
+        let run_reload = |desired: Arc<AcceptedConfigSnapshot>| {
+            reload_config_with_tcp_ao(
+                SighupReloadPlan {
+                    running_cluster_id: None,
+                    baseline_runtime: initial.clone(),
+                    desired,
+                    honor_redrive: HonorRedrive::default(),
+                },
+                initial.global.telemetry.grpc_tcp.as_ref(),
+                initial.global.telemetry.grpc_uds.as_ref(),
+                &peer_mgr_tx,
+                Some(&internal_tx),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        std::fs::write(&dataset_path, "not-an-asn\n").unwrap();
+        let outcome = run_reload(Arc::new(
+            AcceptedConfigSnapshot::load_for_reload(
+                &config_path,
+                &prior,
+                &initial.policy.dataset_bindings,
+            )
+            .expect("broken dataset stages a failed refresh"),
+        ))
+        .await;
+        assert!(matches!(outcome, SighupReloadOutcome::CleanNoEffect(_)));
+        assert!(
+            live.status().last_error.is_some(),
+            "refused broken dataset must record the reason"
+        );
+
+        std::fs::write(&dataset_path, "64500\n").unwrap();
+        let authorized = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(
+            &config_path,
+            format!(
+                "{authorized}\n[[dynamic_neighbors]]\nprefix = \"10.0.0.0/8\"\npeer_group = \"dynamic\"\n"
+            ),
+        )
+        .unwrap();
+        let outcome = run_reload(Arc::new(
+            AcceptedConfigSnapshot::load_for_reload(
+                &config_path,
+                &prior,
+                &initial.policy.dataset_bindings,
+            )
+            .expect("restored dataset with a dynamic range change loads"),
+        ))
+        .await;
+        let authority =
+            outcome.expect("restored dataset plus dynamic range change must be accepted");
+        assert_eq!(authority.runtime.dynamic_neighbors.len(), 1);
+        assert_eq!(live.pin().generation, 1);
+        assert_eq!(live.pin().data.records(), 1);
+        assert_eq!(live.status().last_error, None);
+        drop(internal_tx);
+        assert!(
+            generation.await.unwrap().is_empty(),
+            "clearing a dataset error must not use the generation route"
+        );
+    }
+
+    #[tokio::test]
+    async fn restored_dataset_refused_for_another_reason_keeps_error() {
+        let config_toml = r#"
+[global]
+asn = 65001
+router_id = "10.0.0.1"
+listen_port = 179
+[global.telemetry]
+log_format = "json"
+[policy]
+rpol_files = ["policies/core.rpol"]
+[policy.datasets.customers]
+path = "datasets/customers.list"
+[peer_groups.dynamic]
+families = ["ipv4_unicast"]
+[[neighbors]]
+address = "192.0.2.1"
+remote_asn = 65002
+import_policy_chain = ["origin-guard"]
+"#;
+        let dir = dataset_reload_dir(config_toml, "64500\n");
+        let config_path = dir.path().join("config.toml");
+        let dataset_path = dir.path().join("datasets/customers.list");
+        let prior = AcceptedConfigSnapshot::load(&config_path, None).unwrap();
+        let initial = prior.config_ref().clone();
+        let live = std::sync::Arc::clone(initial.policy.dataset_bindings.get("customers").unwrap());
+        let (peer_mgr_tx, _peer_mgr_rx) = mpsc::channel(8);
+        let (internal_tx, generation) = spawn_generation_mock(Vec::new(), None);
+        let run_reload = |desired: Arc<AcceptedConfigSnapshot>| {
+            reload_config_with_tcp_ao(
+                SighupReloadPlan {
+                    running_cluster_id: None,
+                    baseline_runtime: initial.clone(),
+                    desired,
+                    honor_redrive: HonorRedrive::default(),
+                },
+                initial.global.telemetry.grpc_tcp.as_ref(),
+                initial.global.telemetry.grpc_uds.as_ref(),
+                &peer_mgr_tx,
+                Some(&internal_tx),
+                None,
+                None,
+                None,
+                None,
+                None,
+            )
+        };
+
+        std::fs::write(&dataset_path, "not-an-asn\n").unwrap();
+        let outcome = run_reload(Arc::new(
+            AcceptedConfigSnapshot::load_for_reload(
+                &config_path,
+                &prior,
+                &initial.policy.dataset_bindings,
+            )
+            .expect("broken dataset stages a failed refresh"),
+        ))
+        .await;
+        assert!(matches!(outcome, SighupReloadOutcome::CleanNoEffect(_)));
+        let recorded = live
+            .status()
+            .last_error
+            .clone()
+            .expect("broken dataset records the reason");
+
+        std::fs::write(&dataset_path, "64500\n").unwrap();
+        let authorized = std::fs::read_to_string(&config_path).unwrap();
+        std::fs::write(
+            &config_path,
+            format!(
+                "{}\n[[dynamic_neighbors]]\nprefix = \"10.0.0.0/8\"\npeer_group = \"dynamic\"\n",
+                authorized.replace(
+                    "remote_asn = 65002",
+                    "remote_asn = 65002\ndescription = \"changed\""
+                )
+            ),
+        )
+        .unwrap();
+        let outcome = run_reload(Arc::new(
+            AcceptedConfigSnapshot::load_for_reload(
+                &config_path,
+                &prior,
+                &initial.policy.dataset_bindings,
+            )
+            .expect("restored dataset with a rejected route loads"),
+        ))
+        .await;
+        let SighupReloadOutcome::CleanNoEffect(error) = outcome else {
+            panic!("combined dynamic range and static neighbor change must reject cleanly");
+        };
+        assert!(error.to_string().contains("dynamic_neighbors"), "{error}");
+        assert_eq!(live.pin().generation, 1);
+        assert_eq!(live.pin().data.records(), 1);
+        assert_eq!(live.status().last_error.as_deref(), Some(recorded.as_str()));
+        drop(internal_tx);
+        assert!(generation.await.unwrap().is_empty());
     }
 
     #[tokio::test]

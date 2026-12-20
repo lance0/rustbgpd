@@ -254,7 +254,7 @@ fn dataset_generation_restores_content_and_error_through_stable_handle() {
 }
 
 #[test]
-fn dataset_generation_equal_content_restores_error_without_advancing() {
+fn dataset_generation_equal_content_is_not_a_pending_update() {
     let dir = dataset_config_dir("64500\n");
     let path = dir.path().join("config.toml");
     let path = path.to_str().unwrap();
@@ -266,10 +266,18 @@ fn dataset_generation_equal_content_restores_error_without_advancing() {
         Config::load_with_diagnostics_and_staged_datasets(path, &initial.policy.dataset_bindings)
             .unwrap();
     let staged = candidate.prepare_staged_datasets(&initial.policy.dataset_bindings);
+    assert!(
+        staged.is_empty(),
+        "a content-equal dataset with only a stale error is not a pending change"
+    );
     let prepared = staged.prepare_generation(&initial, &candidate).unwrap();
     assert_eq!(prepared.changed_names().len(), 0);
     let rollback = prepared.publish();
-    assert!(live.status().last_error.is_none());
+    assert_eq!(
+        live.status().last_error.as_deref(),
+        Some("prior error"),
+        "status-only clearing happens after reload success, not generation publication"
+    );
     assert!(Arc::ptr_eq(&prior, &live.pin()));
     rollback.restore();
     assert_eq!(live.status().last_error.as_deref(), Some("prior error"));
