@@ -533,9 +533,20 @@ enum LadderAdmission<'a> {
 pub(in crate::manager) fn enqueue_charged_outbound_update(
     sender: &tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
     permit: tokio::sync::mpsc::Permit<'_, OutboundRouteUpdate>,
+    update: OutboundRouteUpdate,
+    credit: &Arc<crate::outbound_credit::OutboundCredit>,
+    private: crate::outbound_credit::PrivateFamilies,
+) {
+    enqueue_charged_outbound_update_with_reserve(sender, permit, update, credit, private, 0);
+}
+
+fn enqueue_charged_outbound_update_with_reserve(
+    sender: &tokio::sync::mpsc::Sender<OutboundRouteUpdate>,
+    permit: tokio::sync::mpsc::Permit<'_, OutboundRouteUpdate>,
     mut update: OutboundRouteUpdate,
     credit: &Arc<crate::outbound_credit::OutboundCredit>,
     private: crate::outbound_credit::PrivateFamilies,
+    reserve_slots: usize,
 ) {
     use crate::outbound_credit::{
         CHUNK_ROWS, OutboundCharge, chunk_plan, chunkable, split_by_plan,
@@ -550,6 +561,7 @@ pub(in crate::manager) fn enqueue_charged_outbound_update(
     if chunkable(&update) {
         let plan = chunk_plan(&update, CHUNK_ROWS);
         if plan.len() > 1
+            && sender.capacity() >= (plan.len() - 1).saturating_add(reserve_slots)
             && let Ok(permits) = sender.try_reserve_many(plan.len() - 1)
         {
             let mut chunks = split_by_plan(update, &plan).into_iter();
@@ -8244,12 +8256,17 @@ impl RibManager {
             LadderAdmission::Ordinary {
                 permit,
                 credit: Some(credit),
-            } => enqueue_charged_outbound_update(
+            } => enqueue_charged_outbound_update_with_reserve(
                 &tx,
                 permit,
                 update,
                 &credit,
                 self.private_families(peer),
+                usize::from(
+                    self.peer_orr_vantage.contains_key(&peer)
+                        && self.dirty_peers.contains(&peer)
+                        && !self.selection_partial_caught_up(peer),
+                ),
             ),
         }
         #[cfg(feature = "bench-internals")]
@@ -14172,6 +14189,7 @@ impl RibManager {
                             || (member_of.is_none()
                                 && self.peer_orr_vantage.contains_key(&peer)
                                 && self.dirty_peers.contains(&peer)
+                                && !self.selection_partial_caught_up(peer)
                                 && !self.owed_row_evicted.contains(&peer)
                                 && !self.held_rebuild_due(peer)
                                 && !self.outbound_operation_live(peer)
@@ -15048,6 +15066,7 @@ impl RibManager {
                         .map(|drain| drain.budget)
                         .filter(|budget| *budget != usize::MAX);
                     let mut owing_streamed = false;
+                    let mut parked_orr_budgeted = false;
                     if owing_unicast && !effective_prefixes.is_empty() {
                         use super::outbound_owing::{OwedFamily, OwedKey, OwingGate};
                         let gates = [
@@ -15131,6 +15150,7 @@ impl RibManager {
                             self.outbound_row_credit()
                                 .saturating_sub(entry.credit.units()),
                         );
+                        parked_orr_budgeted = true;
                     }
                     if owing_unicast && !effective_prefixes.is_empty() {
                         self.note_outbound_staging(peer);
@@ -16361,7 +16381,7 @@ impl RibManager {
                                 .map(super::outbound_owing::OwedKey::Unicast),
                         );
                         drain.unstaged.append(&mut drain_unstaged);
-                    } else if !unstaged_prefixes.is_empty() && !self.dirty_peers.contains(&peer) {
+                    } else if !unstaged_prefixes.is_empty() && !parked_orr_budgeted {
                         self.mark_owed(
                             peer,
                             unstaged_prefixes
