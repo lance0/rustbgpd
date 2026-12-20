@@ -403,6 +403,10 @@ is operator-owned. Then:
    adapters, `rbgp diff snapshot from-mrt`, or a BMP capture via
    `rbgp diff snapshot from-bmp` — exactly as documented in the
    [migration cookbook's capture section](route-server-migration.md#capturing-the-incumbents-advertised-view).
+   The Python 3 adapters are in `/usr/share/rustbgpd/ribsnap/` (`.deb` or
+   `.rpm`), `share/ribsnap/` (extracted release archive), or `scripts/ribsnap/`
+   (checkout). With the container image, run them on the host from the
+   matching release archive.
 2. Compare:
 
    ```console
