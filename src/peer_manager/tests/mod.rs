@@ -40,6 +40,19 @@ use tokio::sync::{Notify, broadcast, mpsc, oneshot};
 
 use crate::test_support::{assert_tier_authorized_test_config, tier_authorized_uds_test_config};
 
+fn rpol_snapshot(
+    rpol_files: Vec<String>,
+    rpol: rustbgpd_policy::rpol::RpolPolicySet,
+    dataset_bindings: rustbgpd_policy::datasets::DatasetBindings,
+) -> rustbgpd_api::peer_types::RpolSnapshot {
+    rustbgpd_api::peer_types::RpolSnapshot {
+        rpol_files,
+        rpol,
+        dataset_bindings,
+        ..crate::config::PolicyConfig::default().rpol_snapshot()
+    }
+}
+
 fn keys(addrs: impl IntoIterator<Item = IpAddr>) -> Vec<PeerKey> {
     addrs.into_iter().map(key).collect()
 }

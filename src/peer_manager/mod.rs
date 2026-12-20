@@ -1094,6 +1094,7 @@ pub struct PeerManager {
     policy_events_tx: broadcast::Sender<Arc<PolicyEvent>>,
     policy_event_history: VecDeque<Arc<PolicyEvent>>,
     current_config: Config,
+    diagnostics: watch::Sender<rustbgpd_transport::config::DiagnosticSettings>,
     configured_owners: configured_owners::ConfiguredOwners,
     /// Ordered RIB updates a deletion queued while the RIB mailbox was full.
     deferred_rib: DeferredRibUpdates,
@@ -1447,12 +1448,43 @@ impl PeerManager {
         previous
     }
 
+    fn diagnostic_settings(config: &Config) -> rustbgpd_transport::config::DiagnosticSettings {
+        let policy = &config.policy;
+        rustbgpd_transport::config::DiagnosticSettings {
+            explain_enabled: policy.explain.enabled,
+            explain_cache_size: policy.explain.cache_size,
+            reject_retention_enabled: policy.reject_retention.enabled,
+            reject_retention_capacity: policy.reject_retention.capacity,
+        }
+    }
+
+    // Do not publish from install_current_config: a generation can still
+    // compensate while another session independently redials.
+    fn publish_diagnostics(&self) {
+        let next = Self::diagnostic_settings(&self.current_config);
+        let prior = *self.diagnostics.borrow();
+        if prior != next {
+            self.diagnostics.send_replace(next);
+            let sections = crate::reload::policy_snapshot_sync_target(
+                prior.explain_enabled != next.explain_enabled
+                    || prior.explain_cache_size != next.explain_cache_size,
+                prior.reject_retention_enabled != next.reject_retention_enabled
+                    || prior.reject_retention_capacity != next.reject_retention_capacity,
+            );
+            warn!(
+                "{sections} changed; established sessions keep their settings until the next \
+                 BGP establishment, after a neighbor reset or reconnect"
+            );
+        }
+    }
+
     fn adopt_sighup_catalog(
         &mut self,
         config: Config,
         deletions: Vec<crate::policy_admin::CatalogDeletion>,
     ) {
         let previous = self.replace_current_config(config);
+        self.publish_diagnostics();
         // A range-only edit has no Apply step. Include primaries whose
         // end is published but whose idle notice is still queued.
         self.claim_retained_dynamic_imports(&previous, retained_dynamic::ImportEdit::Snapshot);
@@ -2471,6 +2503,7 @@ impl PeerManager {
             conditional_reconcile_pending: false,
             conditional_reconcile_retry: None,
             conditional_install_uncertain: false,
+            diagnostics: watch::Sender::new(Self::diagnostic_settings(&current_config)),
             current_config,
             bfd_coupling: None,
             link_check: link_failover::LinkCheckDelivery::default(),
@@ -2666,10 +2699,8 @@ impl PeerManager {
         transport.discard_path_attributes = config.discard_path_attributes.clone();
         transport.cluster_id = self.cluster_id;
         transport.max_as_path_length = self.current_config.global.max_as_path_length;
-        // ADR-0073: per-session import-decision explain cache wiring.
-        // Both the enable flag and the capacity must be threaded — a
-        // missing `explain_enabled` here would silently leave the
-        // write-path gate at its `true` default regardless of config.
+        transport.diagnostic_updates =
+            rustbgpd_transport::config::DiagnosticUpdates::subscribe(&self.diagnostics);
         transport.explain_enabled = self.current_config.policy.explain.enabled;
         transport.explain_cache_size = self.current_config.policy.explain.cache_size;
         // LAN-472: rejected-route retention wiring — same threading
@@ -3054,13 +3085,8 @@ impl PeerManager {
                             self.apply_peer_group_change_owned(event, affected).await
                         }
                     }
-                    OwnedCatalogMutation::SyncRpolPolicies {
-                        rpol_files,
-                        rpol,
-                        dataset_bindings,
-                    } => {
-                        boxed(|| self.sync_rpol_policies_owned(rpol_files, rpol, dataset_bindings))
-                            .await
+                    OwnedCatalogMutation::SyncRpolPolicies(snapshot) => {
+                        boxed(|| self.sync_rpol_policies_owned(snapshot)).await
                     }
                     OwnedCatalogMutation::DeletePeerGroup { name } => {
                         self.apply_peer_group_change_owned(
@@ -3532,6 +3558,7 @@ impl PeerManager {
                 self.current_config.policy.explain.cache_size = cache_size;
                 self.current_config.policy.reject_retention.enabled = reject_retention_enabled;
                 self.current_config.policy.reject_retention.capacity = reject_retention_capacity;
+                self.publish_diagnostics();
                 let _ = reply.send(());
             }
             PeerManagerCommand::ListPolicies { reply } => {

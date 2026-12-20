@@ -1746,8 +1746,9 @@ A panic in one cache's RTR client is not fatal. The client logs
 `RTR client panicked; restarting its session with the held data retained`,
 leaves a panic report, and handles the panic as an ordinary loss of that RTR
 session: the cache's VRPs and ASPAs stay in use until the effective expire,
-and after `retry_interval` the client reconnects and resynchronizes with a
-Reset Query. BGP sessions and the other caches are not touched.
+and the client reconnects with a Reset Query after the effective retry
+interval. The cache supplies that interval in End of Data. Until then the
+client uses `retry_interval`. BGP sessions and the other caches are not touched.
 `bgp_rpki_rtr_client_restarts_total{cache}` counts these restarts; a cache
 whose client keeps restarting shows `bgp_rpki_cache_connected` at `0` and
 loses its data at the expire like any unreachable cache.
@@ -1777,19 +1778,20 @@ follows depends on the message that was lost:
   Nothing becomes NotFound because of the panic. The cache is marked
   `bgp_rpki_cache_resync_pending{cache}` `1`: the manager asks its client for a
   full table, and the client sends a Reset Query on the same RTR session
-  after `retry_interval` (sooner if the cache sends a Serial Notify). Serial
-  deltas from that cache are dropped until the full table arrives, because
-  they apply to data the manager does not have. When the table is applied the
-  gauge returns to `0` and the RIB revalidates once, visiting only the routes
-  covered by the VRPs the two tables differ in; a table equal to the held one
-  changes nothing and triggers no revalidation.
+  after the effective retry interval, or sooner if the next poll falls due
+  or a Serial Notify arrives while the session is idle. The manager drops
+  serial deltas from that cache until the full table arrives because they
+  apply to data it does not have. The gauge then returns to `0`. An unchanged
+  table triggers no revalidation. Otherwise the RIB checks the routes covered
+  by changed VRPs, or all routes if it lacks a baseline or the list of
+  changes is larger than the new table.
 - **Held data still expires on time.** While a cache is resync pending the
   manager itself drops the held data at the expire of the last End of Data it
   applied, because the client's own timer was renewed by the update that was
-  lost. A manager that loses every table from one cache therefore asks again
-  once per `retry_interval`, and at that expire the cache's data leaves the
-  tables exactly as for an [unreachable cache](#rpki-cache-unreachable):
-  routes only it covered become NotFound.
+  lost. If the manager keeps losing tables from one cache, it keeps asking
+  for a full table. At expiry that cache's data leaves the tables as for an
+  [unreachable cache](#rpki-cache-unreachable). Routes that only this cache
+  covered become NotFound.
 - **A flush or an expiry.** The removal is carried out again at once and the
   remaining caches' tables are published. The cache is not marked resync
   pending: its client has already dropped its serial, so its next query is a

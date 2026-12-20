@@ -428,11 +428,11 @@ async fn sync_rpol_policies_reresolves_chains_and_rejects_shadowing() {
     // New registry content: chains re-resolve and the peer's import
     // policy now carries the edited compiled body.
     let outcome = mgr
-        .sync_rpol_policies_owned(
+        .sync_rpol_policies_owned(rpol_snapshot(
             vec!["policies/core.rpol".to_string()],
             registry("policy edge-in { term all { set local-pref 250; accept } }"),
             rustbgpd_policy::datasets::DatasetBindings::default(),
-        )
+        ))
         .await;
     assert_catalog_success(&outcome);
     let managed = mgr.peers.values().next().expect("peer present");
@@ -551,31 +551,38 @@ async fn sync_rpol_policies_rejection_keeps_old_registry_for_live_and_new_sessio
         "policy edge-in { term all { set local-pref 150; accept } }",
     );
     // Materialize the live chain from the OLD registry.
-    let outcome = mgr
-        .sync_rpol_policies_owned(
-            vec!["policies/core.rpol".to_string()],
-            registry(
-                "edge-in",
-                "policy edge-in { term all { set local-pref 150; accept } }",
-            ),
-            rustbgpd_policy::datasets::DatasetBindings::default(),
-        )
-        .await;
+    let mut accepted = rpol_snapshot(
+        vec!["policies/core.rpol".to_string()],
+        registry(
+            "edge-in",
+            "policy edge-in { term all { set local-pref 150; accept } }",
+        ),
+        rustbgpd_policy::datasets::DatasetBindings::default(),
+    );
+    accepted.rpol_roots = vec!["policies/lib".into()];
+    accepted.rpol_max_graph_bytes = 2 << 20;
+    accepted.require_passing_tests = true;
+    let outcome = mgr.sync_rpol_policies_owned(accepted).await;
     assert_catalog_success(&outcome);
+    let prior = mgr.current_config.policy.clone();
+    assert_eq!(prior.rpol_roots, ["policies/lib"]);
+    assert_eq!(prior.rpol_max_graph_bytes, 2 << 20);
+    assert!(prior.require_passing_tests);
 
     // Candidate registry renames the policy, so the static peer's
     // `import_policy_chain = ["edge-in"]` no longer resolves: the sync
     // is rejected mid-apply with zero peers touched.
     let outcome = mgr
-        .sync_rpol_policies_owned(
+        .sync_rpol_policies_owned(rpol_snapshot(
             vec!["policies/core.rpol".to_string()],
             registry(
                 "edge-in-renamed",
                 "policy edge-in-renamed { term all { set local-pref 250; accept } }",
             ),
             rustbgpd_policy::datasets::DatasetBindings::default(),
-        )
+        ))
         .await;
+    assert_eq!(mgr.current_config.policy, prior);
     let rustbgpd_api::peer_types::OwnedCatalogMutationOutcome::RejectedNoEffect(error) = outcome
     else {
         panic!("unresolvable static rpol chain must be rejected before mutation")
@@ -756,14 +763,14 @@ async fn rejected_rpol_sync_freezes_policy_generation_timestamp() {
     // chain no longer resolves: the sync is rejected — and the
     // timestamp must stay frozen at the last ACCEPTED apply.
     let outcome = mgr
-        .sync_rpol_policies_owned(
+        .sync_rpol_policies_owned(rpol_snapshot(
             vec!["policies/core.rpol".to_string()],
             registry(
                 "edge-in-renamed",
                 "policy edge-in-renamed { term all { set local-pref 250; accept } }",
             ),
             rustbgpd_policy::datasets::DatasetBindings::default(),
-        )
+        ))
         .await;
     assert!(
         matches!(outcome, OwnedCatalogMutationOutcome::RejectedNoEffect(_)),
@@ -777,14 +784,14 @@ async fn rejected_rpol_sync_freezes_policy_generation_timestamp() {
 
     // A successful sync IS an accept: the timestamp advances.
     let outcome = mgr
-        .sync_rpol_policies_owned(
+        .sync_rpol_policies_owned(rpol_snapshot(
             vec!["policies/core.rpol".to_string()],
             registry(
                 "edge-in",
                 "policy edge-in { term all { set local-pref 250; accept } }",
             ),
             rustbgpd_policy::datasets::DatasetBindings::default(),
-        )
+        ))
         .await;
     assert_catalog_success(&outcome);
     let advanced = policy_metric_value(&mgr.metrics, FAMILY, None).expect("still present");
@@ -918,7 +925,11 @@ async fn rpol_sync_reaps_removed_dataset_series() {
         DatasetData::Asn(AsnSet::new(std::iter::once(64500))),
     )));
     let outcome = mgr
-        .sync_rpol_policies_owned(Vec::new(), RpolPolicySet::default(), bindings)
+        .sync_rpol_policies_owned(rpol_snapshot(
+            Vec::new(),
+            RpolPolicySet::default(),
+            bindings,
+        ))
         .await;
     assert_catalog_success(&outcome);
     assert!(policy_metric_value(&mgr.metrics, LOADED, Some("customers")).is_some());
@@ -930,11 +941,11 @@ async fn rpol_sync_reaps_removed_dataset_series() {
 
     // Sync #2 removes it from config: both series are reaped.
     let outcome = mgr
-        .sync_rpol_policies_owned(
+        .sync_rpol_policies_owned(rpol_snapshot(
             Vec::new(),
             RpolPolicySet::default(),
             DatasetBindings::default(),
-        )
+        ))
         .await;
     assert_catalog_success(&outcome);
     assert_eq!(
@@ -1425,11 +1436,11 @@ async fn owned_rpol_sync_reports_ambiguous_failed_session() {
         },
     );
     let outcome = mgr
-        .sync_rpol_policies_owned(
+        .sync_rpol_policies_owned(rpol_snapshot(
             vec!["policies/core.rpol".to_string()],
             rpol,
             rustbgpd_policy::datasets::DatasetBindings::default(),
-        )
+        ))
         .await;
     let rustbgpd_api::peer_types::OwnedCatalogMutationOutcome::CompensationAmbiguous(error) =
         outcome
@@ -2360,13 +2371,13 @@ async fn chain_node_budget_rejects_api_and_reload_without_effect() {
         }
         let before = mgr.current_config.clone();
         let outcome = mgr
-            .sync_rpol_policies_owned(
+            .sync_rpol_policies_owned(rpol_snapshot(
                 vec!["policy.rpol".to_string()],
                 chain_budget_registry(&format!(
                     "policy small {{ {body} }} policy bulk {{ {body} }}"
                 )),
                 rustbgpd_policy::datasets::DatasetBindings::default(),
-            )
+            ))
             .await;
         assert!(
             matches!(
@@ -2631,11 +2642,11 @@ async fn chain_node_budget_dynamic_reload_intermediate_rejects_without_adoption(
     // Reload installs the registry before shrinking the group's chain. That
     // intermediate candidate must reject even with no active dynamic session.
     let outcome = mgr
-        .sync_rpol_policies_owned(
+        .sync_rpol_policies_owned(rpol_snapshot(
             vec!["policy.rpol".to_string()],
             next_registry,
             rustbgpd_policy::datasets::DatasetBindings::default(),
-        )
+        ))
         .await;
     assert!(
         matches!(
@@ -2654,11 +2665,11 @@ async fn chain_node_budget_dynamic_reload_intermediate_rejects_without_adoption(
     for source in ["policy renamed {}", "policy p(x: u32) {}"] {
         let candidate = chain_budget_registry(source);
         let outcome = mgr
-            .sync_rpol_policies_owned(
+            .sync_rpol_policies_owned(rpol_snapshot(
                 vec!["policy.rpol".to_string()],
                 candidate,
                 rustbgpd_policy::datasets::DatasetBindings::default(),
-            )
+            ))
             .await;
         assert!(
             matches!(outcome, OwnedCatalogMutationOutcome::Success),

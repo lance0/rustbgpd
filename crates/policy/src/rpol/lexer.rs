@@ -15,9 +15,9 @@
 //!   standard-community token, `65000:1:2` one large-community token,
 //!   `RT:65001:100` / `RO:...` extended-community tokens (`LC:` is an
 //!   accepted large-community spelling for parity with the TOML
-//!   frontend). IPv6 literals must use the compressed `::` form
-//!   (all-numeric full-form IPv6 would be ambiguous with community
-//!   literals).
+//!   frontend). IPv6 literals accept the compressed `::` form and the full
+//!   eight-group form; all-numeric full-form addresses out-munch the
+//!   shorter two- and three-part community literals.
 
 use logos::Logos;
 
@@ -61,7 +61,7 @@ pub enum Tok {
         priority = 1
     )]
     CommunityPattern,
-    /// `10.0.0.0/8`, `2001:db8::/32` — prefix literal.
+    /// `10.0.0.0/8`, `2001:db8::/32`, `2001:1:2:3:4:5:6:7/128` — prefix literal.
     #[regex(r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+")]
     #[regex(r"[0-9A-Fa-f:]*::[0-9A-Fa-f:.]*/[0-9]+")]
     #[regex(r"([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}/[0-9]+")]
@@ -69,7 +69,8 @@ pub enum Tok {
     /// `192.0.2.1` — IPv4 address literal.
     #[regex(r"[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+")]
     Ipv4Lit,
-    /// `2001:db8::1`, `::1` — IPv6 address literal (compressed form).
+    /// `2001:db8::1`, `::1`, `2001:1:2:3:4:5:6:7` — IPv6 address literal
+    /// (compressed or full eight-group form).
     #[regex(r"[0-9A-Fa-f:]*::[0-9A-Fa-f:.]*")]
     #[regex(r"([0-9A-Fa-f]{1,4}:){7}[0-9A-Fa-f]{1,4}")]
     Ipv6Lit,
@@ -421,6 +422,10 @@ mod tests {
         assert_eq!(kinds("10.10.0.1"), vec![Tok::Ipv4Lit]);
         assert_eq!(kinds("2001:db8::/32"), vec![Tok::PrefixLit]);
         assert_eq!(kinds("2001:db8::1"), vec![Tok::Ipv6Lit]);
+        // Full eight-group numeric IPv6 out-munches the two- and three-part
+        // community literals without stealing them.
+        assert_eq!(kinds("2001:1:2:3:4:5:6:7/128"), vec![Tok::PrefixLit]);
+        assert_eq!(kinds("2001:1:2:3:4:5:6:7"), vec![Tok::Ipv6Lit]);
         assert_eq!(kinds("65000:100"), vec![Tok::StdCommunityLit]);
         assert_eq!(kinds("65000:1:2"), vec![Tok::LargeCommunityLit]);
         assert_eq!(kinds("65000:*:*"), vec![Tok::LargeCommunityWildcard]);

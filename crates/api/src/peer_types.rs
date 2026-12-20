@@ -1728,18 +1728,22 @@ pub enum OwnedNeighborMutationOutcome {
     CompensationAmbiguous(OwnedNeighborMutationError),
 }
 
+/// Compiled registry and the inputs needed to reload it from effective TOML.
+pub struct RpolSnapshot {
+    pub rpol_files: Vec<String>,
+    pub rpol_roots: Vec<String>,
+    pub rpol_max_graph_bytes: usize,
+    pub require_passing_tests: bool,
+    pub rpol: rustbgpd_policy::rpol::RpolPolicySet,
+    /// Dataset edits require generation settlement; these handles stay live.
+    pub dataset_bindings: rustbgpd_policy::datasets::DatasetBindings,
+}
+
 /// One of the catalog mutations protected by settlement ownership.
 pub enum OwnedCatalogMutation {
     /// ADR-0096: replace the compiled `.rpol` registry and re-resolve every
     /// live peer through the rollback-capable policy snapshot path.
-    SyncRpolPolicies {
-        /// New `[policy] rpol_files` list (paths already absolute).
-        rpol_files: Vec<String>,
-        /// New compiled registry.
-        rpol: rustbgpd_policy::rpol::RpolPolicySet,
-        /// Live handles used to resolve the registry's dataset declarations.
-        dataset_bindings: rustbgpd_policy::datasets::DatasetBindings,
-    },
+    SyncRpolPolicies(RpolSnapshot),
     SetPeerGroup {
         name: String,
         definition: Box<PeerGroupDefinition>,

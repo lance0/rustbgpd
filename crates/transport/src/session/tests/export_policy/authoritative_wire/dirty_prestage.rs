@@ -454,3 +454,4 @@ async fn dirty_prestaged_held_multi_key_histories_match_authoritative() {
 }
 
 mod limited_clean_wire;
+mod paged_walk;

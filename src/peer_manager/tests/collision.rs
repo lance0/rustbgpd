@@ -4773,6 +4773,103 @@ fn replacement_residual_manager(
     (mgr, rib_tx, rib_rx)
 }
 
+async fn session_diagnostics(handle: &PeerHandle) -> (bool, usize, bool, usize) {
+    use rustbgpd_wire::{Ipv4Prefix, Prefix};
+
+    let deadline = Duration::from_secs(2);
+    let prefix = Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(192, 0, 2, 0), 24));
+    let SessionQueryOutcome::Reply(Ok(explain)) = handle
+        .explain_import_policy_timeout(Afi::Ipv4, Safi::Unicast, prefix, None, deadline)
+        .await
+    else {
+        panic!("session did not answer import explain");
+    };
+    assert!(explain.established);
+    let SessionQueryOutcome::Reply(rejected) = handle.list_rejected_routes_timeout(deadline).await
+    else {
+        panic!("session did not answer rejected routes");
+    };
+    (
+        explain.cache_enabled,
+        explain.cache_size,
+        rejected.enabled,
+        rejected.capacity,
+    )
+}
+
+#[tokio::test]
+async fn diagnostic_reload_applies_only_on_reset_and_tcp_reconnect() {
+    let (mut mgr, _rib_tx, mut rib_rx) = replacement_residual_manager(SessionState::Idle);
+    let peer = key(IpAddr::V4(Ipv4Addr::LOCALHOST));
+    mgr.current_config
+        .neighbors
+        .push(config_neighbor(peer.address, 65002));
+    let listener = TcpListener::bind((peer.address, 0)).await.unwrap();
+    let transport = &mut mgr.peers.get_mut(&peer).unwrap().transport_config;
+    transport.remote_addr = listener.local_addr().unwrap();
+    transport.peer.connect_retry_secs = 1;
+    let (mut socket, _outbound) = establish_inbound(&mut mgr, &mut rib_rx, peer.address).await;
+    let id = mgr.peers[&peer].session_id();
+    let mut prior = session_diagnostics(mgr.peers[&peer].handle()).await;
+
+    for (reset, next) in [
+        (true, (true, 37, false, 41)),
+        (false, (false, 53, true, 61)),
+    ] {
+        let (enabled, cache_size, reject_retention_enabled, reject_retention_capacity) = next;
+        if reset {
+            let (reply, ack) = oneshot::channel();
+            let _ = Box::pin(mgr.dispatch_command(PeerManagerCommand::SyncExplainConfig {
+                enabled,
+                cache_size,
+                reject_retention_enabled,
+                reject_retention_capacity,
+                reply,
+            }))
+            .await;
+            ack.await.unwrap();
+        } else {
+            let mut config = mgr.current_config.clone();
+            config.policy.explain.enabled = enabled;
+            config.policy.explain.cache_size = cache_size;
+            config.policy.reject_retention.enabled = reject_retention_enabled;
+            config.policy.reject_retention.capacity = reject_retention_capacity;
+            let outcome = Box::pin(mgr.apply_reload_generation(
+                config,
+                Vec::new(),
+                crate::config::PreparedDatasetGeneration::default(),
+            ))
+            .await;
+            assert!(
+                matches!(outcome, ReloadGenerationOutcome::Applied(_)),
+                "{outcome:?}"
+            );
+        }
+        assert_eq!(session_diagnostics(mgr.peers[&peer].handle()).await, prior);
+        if reset {
+            mgr.reset_peer(peer.clone(), None).await.unwrap();
+            tokio::time::timeout(Duration::from_secs(5), async {
+                let mut buf = BytesMut::new();
+                while !matches!(
+                    read_bgp_message(&mut socket, &mut buf).await,
+                    Message::Notification(_)
+                ) {}
+            })
+            .await
+            .expect("administrative reset reached the wire");
+        }
+        drop(socket);
+        (socket, _) = tokio::time::timeout(Duration::from_secs(10), listener.accept())
+            .await
+            .expect("same task redials")
+            .unwrap();
+        super::events::establish_real_session(&mgr, &mut socket).await;
+        assert_eq!(mgr.peers[&peer].session_id(), id);
+        assert_eq!(session_diagnostics(mgr.peers[&peer].handle()).await, next);
+        prior = next;
+    }
+}
+
 async fn accept_residual_connection(mgr: &mut PeerManager) -> TcpStream {
     let (server, mut client) = super::inbound_admission::localhost_inbound_stream().await;
     mgr.handle_inbound(server, sock(IpAddr::V4(Ipv4Addr::LOCALHOST)), None, None)
