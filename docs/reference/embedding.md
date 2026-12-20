@@ -282,7 +282,7 @@ wire boundary. This example resolves entirely from crates.io.
 ```toml
 # Cargo.toml
 [dependencies]
-rustbgpd-rpki = "0.12.0"
+rustbgpd-rpki = "0.12.1"
 rustbgpd-wire = "0.30.0"
 ```
 
