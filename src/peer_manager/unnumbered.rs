@@ -3114,6 +3114,12 @@ impl PeerManager {
         let has_bfd = bfd.is_some();
         let gated = self.install_binding_gate(&neighbor, &key, name).await?;
         if has_bfd && let Err(error) = self.set_bound_bfd_session(key.address, bfd).await {
+            // The roster can commit before the actor replies. Keep cleanup
+            // owned by this port even if discovery withdraws the endpoint.
+            if self.bound_bfd_registration_on(name) == Some(key.address) {
+                self.port_mut(name).bfd_removal_unsettled = true;
+                self.arm_unnumbered_retry();
+            }
             // The gate installed above names an endpoint with no peer.
             self.conditional_reconcile_pending |= gated;
             return Err(PeerLifecycleError::Internal(error));

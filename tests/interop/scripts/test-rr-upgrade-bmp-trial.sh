@@ -122,14 +122,8 @@ docker exec "$MAIN" rustbgpd --check --strict /tmp/config.toml > "$ARTIFACT_DIR/
 
 sink_ready() { docker exec "$SINK" sh -c 'grep -q "listening on :11019" /tmp/sink.log && grep -q "listening on :11020" /tmp/sink.log'; }
 collector_ready() {
-    docker exec "$SINK" python3 -c '
-import json, pathlib, sys
-try:
-    rows = [json.loads(line) for line in pathlib.Path("/tmp/bmp-raw-" + sys.argv[1] + ".jsonl").read_text().splitlines()]
-    sys.exit(0 if any(row["conn"] == int(sys.argv[2]) and row["type"] == 4 for row in rows) else 1)
-except (OSError, ValueError):
-    sys.exit(1)
-' "$1" "$2"
+    docker exec "$SINK" cat "/tmp/bmp-raw-$1.jsonl" 2>/dev/null | complete_jsonl \
+        | jq -se --argjson conn "$2" 'any(.[]; .conn == $conn and .type == 4)' >/dev/null
 }
 peer_state() {
     local node=$1 peer=$2 expected=$3 status=0
@@ -183,8 +177,8 @@ docker exec "$SOURCE" gobgp global rib add "$PREFIX" nexthop "$source_ip"
 
 convert_phase() {
     local phase=$1 connection=$2 cluster=$3 generation=$4
-    docker cp "$SINK:/tmp/bmp-raw-11019.jsonl" "$ARTIFACT_DIR/$phase/incumbent.jsonl" &&
-    docker cp "$SINK:/tmp/bmp-raw-11020.jsonl" "$ARTIFACT_DIR/$phase/main.jsonl" &&
+    docker exec "$SINK" cat /tmp/bmp-raw-11019.jsonl | complete_jsonl >"$ARTIFACT_DIR/$phase/incumbent.jsonl" &&
+    docker exec "$SINK" cat /tmp/bmp-raw-11020.jsonl | complete_jsonl >"$ARTIFACT_DIR/$phase/main.jsonl" &&
     python3 "$CHECKER" capture "$ARTIFACT_DIR/$phase/incumbent.jsonl" 0 "$observer_ip" "$ARTIFACT_DIR/$phase/incumbent.bmp" > "$ARTIFACT_DIR/$phase/incumbent-capture.json" &&
     python3 "$CHECKER" capture "$ARTIFACT_DIR/$phase/main.jsonl" "$connection" "$observer_ip" "$ARTIFACT_DIR/$phase/main.bmp" > "$ARTIFACT_DIR/$phase/main-capture.json" &&
     "$RBGP" diff snapshot from-bmp "$ARTIFACT_DIR/$phase/incumbent.bmp" --neighbor "$observer_ip" --generation "$generation" > "$ARTIFACT_DIR/$phase/incumbent.ndjson" &&

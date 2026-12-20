@@ -123,17 +123,17 @@ assert_mp_reach_wire_shape() {
 
     local decoded
     decoded=$(docker exec "$LEFT" sh -lc 'tcpdump -nn -vvv -r /tmp/m53-bgp.pcap 2>/dev/null' || true)
-    if printf '%s\n' "$decoded" | grep -q 'Multi-Protocol Reach NLRI' \
-        && printf '%s\n' "$decoded" | grep -q 'nh-length: 32' \
-        && printf '%s\n' "$decoded" | grep -qi 'fe80' \
-        && printf '%s\n' "$decoded" | grep -q '198.51.100.1/32\|192.0.2.1/32'; then
+    if grep -q 'Multi-Protocol Reach NLRI' <<<"$decoded" \
+        && grep -q 'nh-length: 32' <<<"$decoded" \
+        && grep -qi 'fe80' <<<"$decoded" \
+        && grep -q '198.51.100.1/32\|192.0.2.1/32' <<<"$decoded"; then
         ok "FRR MP_REACH for IPv4-over-link-local uses 32-byte IPv6 next-hop"
     else
         fail "FRR MP_REACH capture did not show a 32-byte link-local next-hop"
         echo "$decoded" >&2
     fi
 
-    if printf '%s\n' "$decoded" | grep -q 'Capability 77\|Link-Local Next Hop'; then
+    if grep -q 'Capability 77\|Link-Local Next Hop' <<<"$decoded"; then
         log "ADR-0069 observation: packet capture appears to include Link-Local Next Hop capability 77"
     else
         ok "FRR OPEN capture did not expose Link-Local Next Hop capability 77"

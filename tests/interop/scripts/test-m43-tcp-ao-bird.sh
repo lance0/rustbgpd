@@ -208,7 +208,7 @@ wait_route_present() {
     for i in $(seq 1 20); do
         local routes
         routes=$(grpc_list_received || echo '{}')
-        if echo "$routes" | grep -q "\"prefix\": \"$TEST_PREFIX\""; then
+        if grep -q "\"prefix\": \"$TEST_PREFIX\"" <<<"$routes"; then
             ok "$TEST_PREFIX/32 received over TCP-AO session (attempt $i)"
             return 0
         fi
@@ -980,7 +980,7 @@ wait_fresh_restart_recovery() {
         fi
 
         if bird_state | grep -q 'Established' &&
-            printf '%s' "$routes" | grep -q "\"prefix\": \"$TEST_PREFIX\"" &&
+            grep -q "\"prefix\": \"$TEST_PREFIX\"" <<<"$routes" &&
             jq -e \
                 --arg inventory "$inventory" \
                 --arg health "$expected_health" \
@@ -1079,8 +1079,7 @@ wait_successor_traffic_after_deletion() {
         fi
         if after=$(successor_packets_good "$state") &&
             [ "$after" -gt "$before" ] &&
-            printf '%s' "$routes" | grep -q \
-                "\"prefix\": \"$POST_DELETE_PROBE_PREFIX\"" &&
+            grep -q "\"prefix\": \"$POST_DELETE_PROBE_PREFIX\"" <<<"$routes" &&
             jq -e '
                 (.tcpAoDesiredGeneration | tonumber) == 4 and
                 (.tcpAoAppliedGeneration | tonumber) == 4 and

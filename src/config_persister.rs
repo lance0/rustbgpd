@@ -355,12 +355,13 @@ impl ConfigPersister {
             }
         };
         let written = sha256_of(config.normalized_toml());
+        let mtime = self.staged_mtime(&retained_file);
         match staged.commit_if(|directory, target| self.verify_on_disk(target, Some(directory))) {
             Ok(()) => {
                 config.record_published_file(retained_file);
                 self.current = config;
                 self.on_disk = Some(written);
-                self.record_current_history(None, principal);
+                self.record_current_history(mtime, principal);
                 ConfigPersistCommitOutcome::PublishedDurable
             }
             Err(crate::confirm_journal::AtomicPublishError::NotPublished(error)) => {
@@ -421,12 +422,13 @@ impl ConfigPersister {
             }
         };
         let written = sha256_of(new_config.normalized_toml());
+        let mtime = self.staged_mtime(&retained_file);
         match staged.commit_if(|directory, target| self.verify_on_disk(target, Some(directory))) {
             Ok(()) => {
                 new_config.record_published_file(retained_file);
                 self.current = new_config;
                 self.on_disk = Some(written);
-                self.record_current_history(None, None);
+                self.record_current_history(mtime, None);
                 ConfigPersistCommitOutcome::PublishedDurable
             }
             Err(crate::confirm_journal::AtomicPublishError::NotPublished(error)) => {
@@ -531,6 +533,18 @@ impl ConfigPersister {
         ))
     }
 
+    // Capture the finished payload before rename. By the time the directory
+    // sync returns, an editor may have replaced or modified the file.
+    fn staged_mtime(&self, file: &std::fs::File) -> Option<std::time::Duration> {
+        self.state_dir.as_ref()?;
+        file.metadata()
+            .ok()?
+            .modified()
+            .ok()?
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+    }
+
     /// Best-effort recording of an applied config: the rollback history entry
     /// and the last-persist marker.
     ///
@@ -543,12 +557,8 @@ impl ConfigPersister {
     /// current — boot, every durable write, and a SIGHUP snapshot refresh —
     /// already funnels here, which is why the marker is recorded here too
     /// rather than at each call site.
-    fn record_current_history(
-        &self,
-        read_mtime: Option<std::time::Duration>,
-        principal: Option<&str>,
-    ) {
-        self.record_last_persist(read_mtime);
+    fn record_current_history(&self, mtime: Option<std::time::Duration>, principal: Option<&str>) {
+        self.record_last_persist(mtime);
         if let Some(dir) = self.history_dir() {
             match crate::config_history::record_accepted_at(
                 &dir,
@@ -582,26 +592,15 @@ impl ConfigPersister {
     ///
     /// The value is the file's mtime rather than wall-clock now, so it
     /// compares byte-for-byte against the mtime `rbgp doctor` reads from the
-    /// same file — no clock skew or rounding in between. A later external edit
-    /// necessarily carries a higher mtime and still warns.
-    ///
-    /// `read_mtime` is the mtime captured when an adopted snapshot was read
-    /// from the file (boot, SIGHUP). After the daemon's own write it is
-    /// `None`, and the file is stated now.
+    /// same file — no clock skew or rounding in between. Use only the time
+    /// captured from the file read at boot or reload, or staged for publication.
+    /// Without it, leave the marker alone rather than trusting the current path.
     ///
     /// The marker is `<seconds>.<nanoseconds>`: at whole seconds an external
     /// edit in the same second as the daemon's read or write would look
     /// current.
-    fn record_last_persist(&self, read_mtime: Option<std::time::Duration>) {
-        let Some(dir) = &self.state_dir else {
-            return;
-        };
-        let Some(mtime) = read_mtime.or_else(|| {
-            std::fs::metadata(&self.config_path)
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-        }) else {
+    fn record_last_persist(&self, mtime: Option<std::time::Duration>) {
+        let (Some(dir), Some(mtime)) = (&self.state_dir, mtime) else {
             return;
         };
         let path = dir.display_path.join(LAST_PERSIST_FILE);
@@ -1209,6 +1208,90 @@ log_format = "json"
             "the marker must hold the mtime of the file the daemon just wrote, \
              or doctor reads the daemon's own write as an external edit"
         );
+    }
+
+    #[test]
+    fn doctor_marker_keeps_the_daemon_mtime_when_an_editor_wins_after_rename() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        fn replace_before_sync(path: &std::path::Path) {
+            let editor = path.with_extension("editor");
+            let written = std::fs::metadata(path).unwrap().modified().unwrap();
+            std::fs::hard_link(path, path.with_extension("published")).unwrap();
+            std::fs::write(&editor, b"# external edit\n").unwrap();
+            std::fs::File::open(&editor)
+                .unwrap()
+                .set_modified(written + Duration::from_secs(60))
+                .unwrap();
+            std::fs::rename(editor, path).unwrap();
+        }
+
+        for staged in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("config.toml");
+            let state = dir.path().join("state");
+            let (_tx, rx) = mpsc::channel(1);
+            let mut persister =
+                ConfigPersister::new(rx, path.clone(), minimal_config(), Some(state.clone()));
+            let mut replacement = minimal_config();
+            replacement.neighbors.push(test_neighbor("10.0.0.2", 65002));
+            let snapshot = AcceptedConfigSnapshot::from_config_for_test(replacement);
+            crate::confirm_journal::AFTER_RENAME.set(Some(replace_before_sync));
+            let outcome = if staged {
+                persister.stage(snapshot).unwrap();
+                persister.commit_staged(None)
+            } else {
+                persister.persist(snapshot)
+            };
+            assert_eq!(outcome, ConfigPersistCommitOutcome::PublishedDurable);
+            let mtime = |path: &std::path::Path| {
+                std::fs::metadata(path)
+                    .unwrap()
+                    .modified()
+                    .unwrap()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+            };
+            let marker = read_marker(&state);
+            assert_eq!(marker, mtime(&path.with_extension("published")));
+            assert!(
+                mtime(&path) > marker,
+                "doctor must warn about the pending edit"
+            );
+            assert_eq!(std::fs::read(&path).unwrap(), b"# external edit\n");
+        }
+    }
+
+    #[test]
+    fn unavailable_staged_mtime_leaves_the_previous_marker_intact() {
+        use std::time::{Duration, UNIX_EPOCH};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let state = dir.path().join("state");
+        let (_tx, rx) = mpsc::channel(1);
+        let mut persister = ConfigPersister::new(rx, path, minimal_config(), Some(state.clone()));
+        let prior = Duration::from_secs(42);
+        persister.record_last_persist(Some(prior));
+        persister
+            .stage(AcceptedConfigSnapshot::from_config_for_test(
+                minimal_config(),
+            ))
+            .unwrap();
+        let (candidate, _) = persister.staged.as_ref().unwrap();
+        candidate
+            .retained_file()
+            .unwrap()
+            .set_modified(UNIX_EPOCH - Duration::from_secs(1))
+            .unwrap();
+        crate::confirm_journal::AFTER_RENAME.set(Some(|path| {
+            std::fs::write(path, b"# later edit\n").unwrap();
+        }));
+        assert_eq!(
+            persister.commit_staged(None),
+            ConfigPersistCommitOutcome::PublishedDurable
+        );
+        assert_eq!(read_marker(&state), prior);
     }
 
     /// Load-bearing: writing the marker through a symlink planted in the state

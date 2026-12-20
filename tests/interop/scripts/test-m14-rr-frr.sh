@@ -99,7 +99,7 @@ test_client1_to_client2() {
     c2_routes=$(docker exec "$FRR_C2" vtysh -c "show bgp ipv4 unicast json" 2>/dev/null)
 
     for prefix in "192.168.10.0" "192.168.11.0"; do
-        if echo "$c2_routes" | grep -q "$prefix"; then
+        if grep -q "$prefix" <<<"$c2_routes"; then
             ok "$prefix/24 reflected to Client2"
         else
             fail "$prefix/24 NOT reflected to Client2"
@@ -116,7 +116,7 @@ test_client2_to_client1() {
     local c1_routes
     c1_routes=$(docker exec "$FRR_C1" vtysh -c "show bgp ipv4 unicast json" 2>/dev/null)
 
-    if echo "$c1_routes" | grep -q "192.168.20.0"; then
+    if grep -q "192.168.20.0" <<<"$c1_routes"; then
         ok "192.168.20.0/24 reflected to Client1"
     else
         fail "192.168.20.0/24 NOT reflected to Client1"
@@ -182,7 +182,7 @@ test_rr_rib() {
     best=$(grpc_list_best)
 
     for prefix in "192.168.10.0" "192.168.11.0" "192.168.20.0"; do
-        if echo "$best" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$best"; then
             ok "$prefix in RR best routes"
         else
             fail "$prefix NOT in RR best routes"

@@ -225,6 +225,13 @@ impl CoreReadinessProbe {
         self
     }
 
+    fn check_gate(&self) -> Result<(), CoreReadinessError> {
+        if let Some(reason) = self.gate.as_ref().and_then(DaemonGate::not_ready_reason) {
+            return Err(CoreReadinessError::DaemonUnavailable(reason));
+        }
+        Ok(())
+    }
+
     /// Probe `PeerManager` responsiveness and RIB readiness.
     ///
     /// Both actors are queried concurrently under one shared deadline, so a
@@ -241,15 +248,14 @@ impl CoreReadinessProbe {
     /// drops its reply channel, or does not respond before the readiness
     /// deadline, or when the RIB reports that its active readiness owner has stalled.
     pub async fn check(&self) -> Result<(), CoreReadinessError> {
-        if let Some(reason) = self.gate.as_ref().and_then(DaemonGate::not_ready_reason) {
-            return Err(CoreReadinessError::DaemonUnavailable(reason));
-        }
+        self.check_gate()?;
         let deadline = Instant::now() + CORE_READINESS_DEADLINE;
         tokio::try_join!(
             biased;
             self.ping_peer_manager(deadline),
             self.query_rib(deadline)
         )?;
+        self.check_gate()?;
         // The mutation path is down. Asked only after both actors answered:
         // the server can stay down for as long as its restart keeps failing,
         // and must not hide an actor that stopped answering meanwhile.
@@ -275,15 +281,30 @@ impl CoreReadinessProbe {
     /// drops its reply channel, or does not respond before the readiness
     /// deadline, or when the RIB reports that its active readiness owner has stalled.
     pub async fn snapshot(&self) -> Result<CoreHealthSnapshot, CoreReadinessError> {
-        if let Some(reason) = self.gate.as_ref().and_then(DaemonGate::not_ready_reason) {
-            return Err(CoreReadinessError::DaemonUnavailable(reason));
-        }
+        self.check_gate()?;
         let deadline = Instant::now() + CORE_READINESS_DEADLINE;
+        // Tokio can poll a queued reply before an expired timer after a
+        // runtime stall. Check each success when observed, not after joining:
+        // the other actor may have answered on time.
+        let on_time = |count, timeout| {
+            if Instant::now() > deadline {
+                Err(timeout)
+            } else {
+                Ok(count)
+            }
+        };
         let (active_peers, total_routes) = tokio::try_join!(
             biased;
-            self.count_active_peers(deadline),
-            self.query_rib(deadline)
+            async {
+                let peers = self.count_active_peers(deadline).await?;
+                on_time(peers, CoreReadinessError::PeerManagerTimedOut)
+            },
+            async {
+                let routes = self.query_rib(deadline).await?;
+                on_time(routes, CoreReadinessError::RibTimedOut)
+            }
         )?;
+        self.check_gate()?;
         Ok(CoreHealthSnapshot {
             active_peers,
             total_routes,
@@ -476,8 +497,8 @@ pub const fn core_actor_answered<T>(result: &Result<T, CoreReadinessError>) -> b
             | CoreReadinessError::RibPolicyTransitionStalled
             | CoreReadinessError::RibSelectionReleaseStalled
             | CoreReadinessError::RibPeerTeardownStalled
-            // The availability gate answered without asking the actors, so it
-            // says nothing about them. Liveness never consults the gate; this
+            // An availability fault says nothing about actor liveness.
+            // Liveness never consults the gate; this
             // keeps a gated caller from aborting a settlement shutdown. A gRPC
             // server that is restarting is a management-plane state too.
             | CoreReadinessError::DaemonUnavailable(_)
@@ -1304,6 +1325,84 @@ mod tests {
             !gate.is_shutting_down(),
             "a non-shutdown fault must not flip the shutdown admission gate"
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn gate_closing_during_actor_queries_prevents_success() {
+        for reason in DaemonNotReady::ALL {
+            for snapshot in [false, true] {
+                let (peer_tx, mut peers) = mpsc::channel(1);
+                let (rib_tx, mut rib) = mpsc::channel(1);
+                let gate = DaemonGate::new();
+                let probe = CoreReadinessProbe::new(peer_tx, rib_tx).with_gate(gate.clone());
+                let request = async {
+                    if snapshot {
+                        probe.snapshot().await.map(drop)
+                    } else {
+                        probe.check().await
+                    }
+                };
+                let (result, ()) = tokio::join!(request, async {
+                    if snapshot {
+                        reply_to_peer_manager(&mut peers, 3).await;
+                    } else {
+                        reply_to_peer_manager_ping(&mut peers).await;
+                    }
+                    match reason {
+                        DaemonNotReady::ShuttingDown => gate.begin_shutdown(),
+                        DaemonNotReady::RecoveryFence => gate.mark_not_ready(reason),
+                    }
+                    reply_to_rib(&mut rib, 17).await;
+                });
+                assert_eq!(result, Err(CoreReadinessError::DaemonUnavailable(reason)));
+            }
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn snapshot_checks_each_queued_reply_against_the_shared_deadline() {
+        for late_peer in [false, true] {
+            for late in [false, true] {
+                let (peer_tx, mut peers) = mpsc::channel(1);
+                let (rib_tx, mut rib) = mpsc::channel(1);
+                let probe = CoreReadinessProbe::new(peer_tx, rib_tx);
+                let snapshot = probe.snapshot();
+                tokio::pin!(snapshot);
+                // Poll the first reply on time. Then stop polling the probe
+                // until the second reply and (in the late case) timer are ready.
+                tokio::select! {
+                    biased;
+                    result = &mut snapshot => panic!("missing second reply: {result:?}"),
+                    () = async {
+                        if late_peer {
+                            reply_to_rib(&mut rib, 17).await;
+                        } else {
+                            reply_to_peer_manager(&mut peers, 3).await;
+                        }
+                        tokio::task::yield_now().await;
+                    } => {}
+                }
+                let elapsed = if late { 201 } else { 199 };
+                tokio::time::advance(Duration::from_millis(elapsed)).await;
+                if late_peer {
+                    reply_to_peer_manager(&mut peers, 3).await;
+                } else {
+                    reply_to_rib(&mut rib, 17).await;
+                }
+                let result = snapshot.await;
+                if late {
+                    let expected = if late_peer {
+                        CoreReadinessError::PeerManagerTimedOut
+                    } else {
+                        CoreReadinessError::RibTimedOut
+                    };
+                    assert_eq!(result.unwrap_err(), expected);
+                } else {
+                    let counts = result.unwrap();
+                    assert_eq!((counts.active_peers, counts.total_routes), (3, 17));
+                }
+            }
+        }
     }
 
     #[tokio::test]

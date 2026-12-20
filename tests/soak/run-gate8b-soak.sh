@@ -122,13 +122,13 @@ prom_extract() {
     # $1 = scraped text, $2 = metric name, $3 = optional label match
     local text="$1" metric="$2" label="${3:-}"
     if [ -n "$label" ]; then
-        printf '%s' "$text" | awk -v m="$metric" -v l="$label" '
+        awk -v m="$metric" -v l="$label" '
             $0 ~ "^"m"\\{" && index($0, l) { print $NF; exit }
-        '
+        ' <<<"$text"
     else
-        printf '%s' "$text" | awk -v m="$metric" '
+        awk -v m="$metric" '
             $0 ~ "^"m"( |\\{)" { print $NF; exit }
-        '
+        ' <<<"$text"
     fi
 }
 

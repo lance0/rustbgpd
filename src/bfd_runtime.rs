@@ -1211,18 +1211,15 @@ mod linux {
     /// feed each packet to the actor. `multihop` selects the RFC 5883
     /// receive rules (no TTL-255 requirement) and tags the packets so demux
     /// can refuse a session reached through the other mode's socket.
-    async fn service_rx(
+    fn service_rx(
         actor: &mut Actor,
-        ready: std::io::Result<&UdpSocket>,
+        rx: &UdpSocket,
         multihop: bool,
         metrics: &BgpMetrics,
         status_tx: &watch::Sender<Vec<BfdStatus>>,
     ) {
-        let Ok(rx) = ready else {
-            return;
-        };
         for packet in drain_ready(rx, multihop) {
-            actor.on_packet(packet, metrics, status_tx).await;
+            actor.on_packet(packet, metrics, status_tx);
         }
     }
 
@@ -1265,7 +1262,7 @@ mod linux {
         // clone before awaiting so the watch `Ref` guard isn't held across the
         // await point (it is not `Send`).
         let initial = desired_rx.borrow_and_update().clone();
-        actor.reconcile(&initial, metrics, status_tx).await;
+        actor.reconcile(&initial, metrics, status_tx);
         info!(sessions = actor.sessions.len(), "BFD actor started");
 
         // `biased` + this arm order is the actor's starvation defense: shutdown
@@ -1282,10 +1279,24 @@ mod linux {
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => {
-                    actor.drain(metrics, status_tx).await;
+                    actor.drain(metrics, status_tx);
                     return;
                 }
                 Some(command) = reload_rx.recv() => {
+                    // A timed-out caller can already have published a newer
+                    // admin state. Drop its reserved sockets with the command.
+                    if command.reply.is_closed() {
+                        continue;
+                    }
+                    // Consume older publications only for a live command. If
+                    // cancellation raced the borrow, replay the unseen value.
+                    let changed = desired_rx.borrow_and_update().has_changed();
+                    if command.reply.is_closed() {
+                        if changed {
+                            desired_rx.mark_changed();
+                        }
+                        continue;
+                    }
                     if let Some(prepared) = command.prepared {
                         let ((v4, tx4), (v6, tx6)) = split_sockets(prepared.single_hop);
                         let ((mh4, mtx4), (mh6, mtx6)) = split_sockets(prepared.multihop);
@@ -1294,10 +1305,7 @@ mod linux {
                         if mh4.is_some() { rx_mh_v4 = mh4; actor.multihop_tx_v4 = mtx4; }
                         if mh6.is_some() { rx_mh_v6 = mh6; actor.multihop_tx_v6 = mtx6; }
                     }
-                    // Consume the matching watch update before acknowledging so an
-                    // older admin-state publication cannot undo this generation.
-                    desired_rx.borrow_and_update();
-                    actor.reconcile(&command.desired, metrics, status_tx).await;
+                    actor.reconcile(&command.desired, metrics, status_tx);
                     let states = actor.sessions.values().map(|entry| {
                         state_change_tx.pending_state(entry.peer).unwrap_or(BfdStateChange {
                             revision: entry.revision, peer: entry.peer,
@@ -1310,19 +1318,21 @@ mod linux {
                 changed = desired_rx.changed() => {
                     if changed.is_err() {
                         // The desired-set sender is gone (daemon shutting down).
-                        actor.drain(metrics, status_tx).await;
+                        actor.drain(metrics, status_tx);
                         return;
                     }
                     let desired = desired_rx.borrow_and_update().clone();
-                    actor.reconcile(&desired, metrics, status_tx).await;
+                    actor.reconcile(&desired, metrics, status_tx);
                 }
                 () = sleep => {
-                    actor.fire_due_timers(metrics, status_tx).await;
+                    actor.fire_due_timers(metrics, status_tx);
                 }
                 (guard, multihop) = next_readable(
                     rx_v4.as_ref(), rx_v6.as_ref(), rx_mh_v4.as_ref(), rx_mh_v6.as_ref(),
                 ) => {
-                    service_rx(&mut actor, guard, multihop, metrics, status_tx).await;
+                    if let Ok(rx) = guard {
+                        service_rx(&mut actor, rx, multihop, metrics, status_tx);
+                    }
                 }
             }
         }
@@ -1394,7 +1404,7 @@ mod linux {
     }
 
     impl Actor {
-        async fn start_session(&mut self, params: &BfdSessionParams, metrics: &BgpMetrics) {
+        fn start_session(&mut self, params: &BfdSessionParams, metrics: &BgpMetrics) {
             // A unique, non-zero, random local discriminator (RFC 5880
             // §6.8.1), so a peer cannot guess another session's from its own.
             let discr = match self.discriminators.allocate(random_discriminator) {
@@ -1442,14 +1452,14 @@ mod linux {
             // `bfd_session_up{peer}=0` series, not a missing one.
             metrics.record_bfd_state(&params.peer_label, false, false);
             // Apply the session's initial actions (arms the slow tx timer).
-            self.apply(params.peer, actions, metrics).await;
+            self.apply(params.peer, actions, metrics);
         }
 
         /// Reconcile running sessions toward the desired set (level-triggered):
         /// start missing enabled sessions, drain (`AdminDown` + remove) sessions
         /// no longer desired or now disabled, and refresh mutable metadata
         /// (`strict`) on the rest. A new configured revision replaces only that session.
-        async fn reconcile(
+        fn reconcile(
             &mut self,
             desired: &BfdRuntimeConfig,
             metrics: &BgpMetrics,
@@ -1475,7 +1485,7 @@ mod linux {
                 .collect();
             if !stale.is_empty() {
                 for peer in stale {
-                    self.admin_down_and_remove(peer, metrics).await;
+                    self.admin_down_and_remove(peer, metrics);
                 }
                 // Purge once before same-address replacements start: their timer
                 // epochs begin at zero and must never match a retired deadline.
@@ -1501,7 +1511,7 @@ mod linux {
                 if let Some(entry) = self.sessions.get_mut(&peer) {
                     entry.strict = params.strict;
                 } else {
-                    self.start_session(params, metrics).await;
+                    self.start_session(params, metrics);
                 }
             }
             self.publish_status(status_tx);
@@ -1536,13 +1546,13 @@ mod linux {
 
         /// Drain one session to `AdminDown` (RFC 5880 §6.8.16 — emit the final
         /// `AdminDown` packet so the peer goes Down promptly) and drop it.
-        async fn admin_down_and_remove(&mut self, peer: IpAddr, metrics: &BgpMetrics) {
+        fn admin_down_and_remove(&mut self, peer: IpAddr, metrics: &BgpMetrics) {
             let actions = self
                 .sessions
                 .get_mut(&peer)
                 .map(|e| e.session.administratively_down())
                 .unwrap_or_default();
-            self.apply(peer, actions, metrics).await;
+            self.apply(peer, actions, metrics);
             if let Some(entry) = self.sessions.remove(&peer) {
                 // Free the discriminator and drop the demux index entry.
                 self.by_discriminator.remove(&entry.local_discriminator);
@@ -1550,7 +1560,7 @@ mod linux {
             }
         }
 
-        async fn on_packet(
+        fn on_packet(
             &mut self,
             packet: ReceivedPacket,
             metrics: &BgpMetrics,
@@ -1615,13 +1625,13 @@ mod linux {
                 entry.session.state(),
                 entry.session.remote_admin_down(),
             );
-            self.apply(peer, actions, metrics).await;
+            self.apply(peer, actions, metrics);
             if changed {
                 self.publish_status(status_tx);
             }
         }
 
-        async fn fire_due_timers(
+        fn fire_due_timers(
             &mut self,
             metrics: &BgpMetrics,
             status_tx: &watch::Sender<Vec<BfdStatus>>,
@@ -1651,34 +1661,19 @@ mod linux {
                 if entry.session.state() != before {
                     any_change = true;
                 }
-                self.apply(d.peer, actions, metrics).await;
+                self.apply(d.peer, actions, metrics);
             }
             if any_change {
                 self.publish_status(status_tx);
             }
         }
 
-        /// Apply a session's actions: schedule timers + update metrics under
-        /// `&mut self`, then flush the collected packet sends under `&self`.
-        async fn apply(&mut self, peer: IpAddr, actions: Vec<Action>, metrics: &BgpMetrics) {
-            let sends = self.execute(peer, actions, metrics);
-            for (dst, pkt) in sends {
-                self.send(dst, &pkt).await;
-            }
-        }
-
-        /// Schedule/cancel timers and record metrics for a session's actions;
-        /// return the packets to transmit (sent by [`Actor::apply`]).
-        fn execute(
-            &mut self,
-            peer: IpAddr,
-            actions: Vec<Action>,
-            metrics: &BgpMetrics,
-        ) -> Vec<(IpAddr, ControlPacket)> {
-            let mut sends = Vec::new();
+        /// A full socket drops just this datagram. Always apply the remaining
+        /// actions, including the timer that schedules the next transmission.
+        fn apply(&mut self, peer: IpAddr, actions: Vec<Action>, metrics: &BgpMetrics) {
             for action in actions {
                 match action {
-                    Action::SendPacket(pkt) => sends.push((peer, pkt)),
+                    Action::SendPacket(pkt) => self.send(peer, &pkt, metrics),
                     Action::StartTimer { kind, interval_us } => {
                         if let Some(entry) = self.sessions.get_mut(&peer) {
                             let epoch = entry.epochs.entry(kind).or_insert(0);
@@ -1758,7 +1753,6 @@ mod linux {
                     }
                 }
             }
-            sends
         }
 
         /// Apply jitter to transmit timers (RFC 5880 §6.8.7: 0–25% reduction).
@@ -1794,46 +1788,29 @@ mod linux {
             Duration::from_micros(micros.max(1))
         }
 
-        async fn send(&mut self, peer: IpAddr, pkt: &ControlPacket) {
-            let bytes = pkt.encode();
-            let Some((dst, multihop)) = self
-                .sessions
-                .get(&peer)
-                .map(|entry| (entry.destination, entry.multihop))
-            else {
+        fn send(&self, peer: IpAddr, pkt: &ControlPacket, metrics: &BgpMetrics) {
+            let Some(entry) = self.sessions.get(&peer) else {
                 return;
             };
-            let sent = if multihop {
-                let sock = if peer.is_ipv4() {
-                    self.multihop_tx_v4.as_mut()
-                } else {
-                    self.multihop_tx_v6.as_mut()
-                };
-                let Some(sock) = sock else {
-                    // Startup and reload preflight reserve each required family
-                    // before activation; retain a diagnostic if that invariant fails.
-                    warn!(peer = %peer, "BFD transmit skipped: no multihop socket for the peer's address family");
-                    return;
-                };
-                sock.send_to(&bytes, dst).await.map(|_| ())
-            } else {
-                let sock = if peer.is_ipv4() {
-                    self.tx_v4.as_ref()
-                } else {
-                    self.tx_v6.as_ref()
-                };
-                let Some(sock) = sock else {
-                    warn!(peer = %peer, "BFD transmit skipped: no socket for the peer's address family");
-                    return;
-                };
-                sock.send_to(&bytes, dst).await.map(|_| ())
+            let socket = match (entry.multihop, peer.is_ipv4()) {
+                (false, true) => &self.tx_v4,
+                (false, false) => &self.tx_v6,
+                (true, true) => &self.multihop_tx_v4,
+                (true, false) => &self.multihop_tx_v6,
             };
-            if let Err(e) = sent {
-                debug!(peer = %peer, error = %e, "BFD transmit failed");
+            let Some(socket) = socket else {
+                warn!(%peer, multihop = entry.multihop, "BFD transmit skipped: no socket for the peer's address family");
+                return;
+            };
+            // The same actor owns both families, both modes and all timers.
+            // Never wait for one socket to become writable.
+            if let Err(error) = socket.try_send_to(&pkt.encode(), entry.destination) {
+                metrics.record_bfd_transmit_drop();
+                debug!(%peer, %error, "BFD transmit failed");
             }
         }
 
-        async fn drain(&mut self, metrics: &BgpMetrics, status_tx: &watch::Sender<Vec<BfdStatus>>) {
+        fn drain(&mut self, metrics: &BgpMetrics, status_tx: &watch::Sender<Vec<BfdStatus>>) {
             let peers: Vec<IpAddr> = self.sessions.keys().copied().collect();
             for peer in peers {
                 let actions = self
@@ -1841,7 +1818,7 @@ mod linux {
                     .get_mut(&peer)
                     .map(|e| e.session.administratively_down())
                     .unwrap_or_default();
-                self.apply(peer, actions, metrics).await;
+                self.apply(peer, actions, metrics);
             }
             // Clear status — the actor is gone.
             let _ = status_tx.send(Vec::new());
@@ -2262,15 +2239,13 @@ mod linux {
             };
             let first = reload_params("127.0.0.2", 1);
             let unaffected = reload_params("127.0.0.3", 1);
-            actor
-                .reconcile(
-                    &BfdRuntimeConfig {
-                        sessions: vec![first.clone(), unaffected.clone()],
-                    },
-                    &metrics,
-                    &status_tx,
-                )
-                .await;
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![first.clone(), unaffected.clone()],
+                },
+                &metrics,
+                &status_tx,
+            );
             // Both running sessions' reconcile acks are level reports: they
             // carry no previous state (release-only) even though they name a
             // current Down/Up level.
@@ -2291,15 +2266,13 @@ mod linux {
             }));
             let mut replacement = first;
             replacement.revision = 2;
-            actor
-                .reconcile(
-                    &BfdRuntimeConfig {
-                        sessions: vec![replacement.clone(), unaffected.clone()],
-                    },
-                    &metrics,
-                    &status_tx,
-                )
-                .await;
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![replacement.clone(), unaffected.clone()],
+                },
+                &metrics,
+                &status_tx,
+            );
             assert_eq!(
                 actor.sessions[&unaffected.peer].local_discriminator,
                 discriminator
@@ -2329,47 +2302,41 @@ mod linux {
                     .contains("bfd_session_up{peer=\"127.0.0.2\"}")
             };
             replacement.enabled = false;
-            actor
-                .reconcile(
-                    &BfdRuntimeConfig {
-                        sessions: vec![replacement.clone(), unaffected.clone()],
-                    },
-                    &metrics,
-                    &status_tx,
-                )
-                .await;
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![replacement.clone(), unaffected.clone()],
+                },
+                &metrics,
+                &status_tx,
+            );
             assert!(
                 has_series(),
                 "admin-disabled membership retains its zero gauge"
             );
-            actor
-                .reconcile(
-                    &BfdRuntimeConfig {
-                        sessions: vec![unaffected],
-                    },
-                    &metrics,
-                    &status_tx,
-                )
-                .await;
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![unaffected],
+                },
+                &metrics,
+                &status_tx,
+            );
             assert!(
                 !has_series(),
                 "detaching an already disabled member reaps BFD metrics"
             );
             replacement.enabled = true;
-            actor
-                .reconcile(
-                    &BfdRuntimeConfig {
-                        sessions: vec![replacement],
-                    },
-                    &metrics,
-                    &status_tx,
-                )
-                .await;
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![replacement],
+                },
+                &metrics,
+                &status_tx,
+            );
             assert!(has_series(), "re-added member seeds a new gauge");
         }
 
         /// Actor with no sockets (sends are dropped) and the given sessions.
-        async fn socketless_actor(
+        fn socketless_actor(
             sessions: Vec<super::BfdSessionParams>,
             metrics: &rustbgpd_telemetry::BgpMetrics,
             status_tx: &tokio::sync::watch::Sender<Vec<super::BfdStatus>>,
@@ -2391,9 +2358,7 @@ mod linux {
                 state_change_tx,
                 jitter_state: 1,
             };
-            actor
-                .reconcile(&BfdRuntimeConfig { sessions }, metrics, status_tx)
-                .await;
+            actor.reconcile(&BfdRuntimeConfig { sessions }, metrics, status_tx);
             actor
         }
 
@@ -2432,16 +2397,16 @@ mod linux {
 
         /// Every accepted packet re-arms the detect timer. A flood from the
         /// session's peer must not grow the timer heap one node per packet.
-        #[tokio::test]
-        async fn packet_flood_keeps_the_timer_heap_bounded() {
+        #[test]
+        fn packet_flood_keeps_the_timer_heap_bounded() {
             let metrics = rustbgpd_telemetry::BgpMetrics::new();
             let (status_tx, _) = tokio::sync::watch::channel(Vec::new());
             let params = reload_params("127.0.0.2", 1);
-            let mut actor = socketless_actor(vec![params.clone()], &metrics, &status_tx).await;
+            let mut actor = socketless_actor(vec![params.clone()], &metrics, &status_tx);
             let ours = actor.sessions[&params.peer].local_discriminator;
             for _ in 0..10_000 {
                 let packet = peer_packet(params.peer, ours, SessionState::Init, u32::MAX, 255);
-                actor.on_packet(packet, &metrics, &status_tx).await;
+                actor.on_packet(packet, &metrics, &status_tx);
             }
             assert_eq!(
                 actor.sessions[&params.peer].session.state(),
@@ -2468,15 +2433,15 @@ mod linux {
         /// An on-link sender that spoofs the peer's address cannot bounce an
         /// Up session with a zero-Your-Discriminator Down packet: only the
         /// peer's learned discriminator selects the session that way.
-        #[tokio::test]
-        async fn spoofed_zero_your_discriminator_cannot_bounce_an_up_session() {
+        #[test]
+        fn spoofed_zero_your_discriminator_cannot_bounce_an_up_session() {
             let metrics = rustbgpd_telemetry::BgpMetrics::new();
             let (status_tx, _) = tokio::sync::watch::channel(Vec::new());
             let params = reload_params("127.0.0.2", 1);
-            let mut actor = socketless_actor(vec![params.clone()], &metrics, &status_tx).await;
+            let mut actor = socketless_actor(vec![params.clone()], &metrics, &status_tx);
             let ours = actor.sessions[&params.peer].local_discriminator;
             let up = peer_packet(params.peer, ours, SessionState::Init, 300_000, 3);
-            actor.on_packet(up, &metrics, &status_tx).await;
+            actor.on_packet(up, &metrics, &status_tx);
             let session = |actor: &super::Actor| {
                 let s = &actor.sessions[&params.peer].session;
                 (s.state(), s.remote_discriminator())
@@ -2485,7 +2450,7 @@ mod linux {
 
             let mut spoof = peer_packet(params.peer, 0, SessionState::Down, 300_000, 3);
             spoof.packet.my_discriminator = 0xdead_beef;
-            actor.on_packet(spoof, &metrics, &status_tx).await;
+            actor.on_packet(spoof, &metrics, &status_tx);
             assert_eq!(
                 session(&actor),
                 (SessionState::Up, 0xdead),
@@ -2493,7 +2458,7 @@ mod linux {
             );
 
             let peer_down = peer_packet(params.peer, 0, SessionState::Down, 300_000, 3);
-            actor.on_packet(peer_down, &metrics, &status_tx).await;
+            actor.on_packet(peer_down, &metrics, &status_tx);
             assert_eq!(session(&actor).0, SessionState::Down);
         }
 
@@ -2505,23 +2470,23 @@ mod linux {
             let metrics = rustbgpd_telemetry::BgpMetrics::new();
             let (status_tx, _) = tokio::sync::watch::channel(Vec::new());
             let params = reload_params("127.0.0.2", 1);
-            let mut actor = socketless_actor(vec![params.clone()], &metrics, &status_tx).await;
+            let mut actor = socketless_actor(vec![params.clone()], &metrics, &status_tx);
             let ours = actor.sessions[&params.peer].local_discriminator;
             let packet = peer_packet(params.peer, ours, SessionState::Init, u32::MAX, 255);
-            actor.on_packet(packet, &metrics, &status_tx).await;
+            actor.on_packet(packet, &metrics, &status_tx);
             assert_eq!(
                 actor.sessions[&params.peer].session.state(),
                 SessionState::Up
             );
             tokio::time::advance(std::time::Duration::from_secs(299)).await;
-            actor.fire_due_timers(&metrics, &status_tx).await;
+            actor.fire_due_timers(&metrics, &status_tx);
             assert_eq!(
                 actor.sessions[&params.peer].session.state(),
                 SessionState::Up,
                 "detection must not fire before the clamp"
             );
             tokio::time::advance(std::time::Duration::from_secs(1)).await;
-            actor.fire_due_timers(&metrics, &status_tx).await;
+            actor.fire_due_timers(&metrics, &status_tx);
             assert_eq!(
                 actor.sessions[&params.peer].session.state(),
                 SessionState::Down
@@ -2535,8 +2500,8 @@ mod linux {
         /// An interface-only neighbor's session is labelled `interface:eth1`,
         /// which carries no `%`: its status row and its transitions still name
         /// the interface, as `GetBfdSessions` and the event stream report it.
-        #[tokio::test]
-        async fn an_interface_only_session_reports_its_interface() {
+        #[test]
+        fn an_interface_only_session_reports_its_interface() {
             use super::*;
             let metrics = BgpMetrics::new();
             let (status_tx, status_rx) = watch::channel(Vec::new());
@@ -2561,15 +2526,13 @@ mod linux {
             bound.peer_label = rustbgpd_telemetry::interface_peer_label("eth1");
             bound.peer_interface = "eth1".to_string();
             let peer = bound.peer;
-            actor
-                .reconcile(
-                    &BfdRuntimeConfig {
-                        sessions: vec![bound],
-                    },
-                    &metrics,
-                    &status_tx,
-                )
-                .await;
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![bound],
+                },
+                &metrics,
+                &status_tx,
+            );
             // Mutation-red: parsing the label for its `%` scope reports "".
             let interfaces: Vec<String> = status_rx
                 .borrow()
@@ -2606,7 +2569,7 @@ mod linux {
                         required_min_rx_interval: 300_000,
                         required_min_echo_rx_interval: 0,
                     }));
-            actor.apply(peer, actions, &metrics).await;
+            actor.apply(peer, actions, &metrics);
             let change = state_rx
                 .try_recv()
                 .expect("the Down→Up transition reaches the coupling channel");
@@ -2624,12 +2587,12 @@ mod linux {
         /// BFD session is Up. The retired session's final Up→AdminDown must
         /// count against its own value, never the replacement's, and that
         /// value must not survive the reload.
-        #[tokio::test]
+        #[test]
         #[expect(
             clippy::too_many_lines,
             reason = "drive one session Up, move it, and check every BFD series in one ordered flow"
         )]
-        async fn bfd_interface_move_retires_old_value_without_touching_replacement() {
+        fn bfd_interface_move_retires_old_value_without_touching_replacement() {
             use super::*;
             let metrics = BgpMetrics::new();
             let (status_tx, status_rx) = watch::channel(Vec::new());
@@ -2654,15 +2617,13 @@ mod linux {
             old.peer_label = "fe80::1%eth0".to_string();
             old.peer_interface = "eth0".to_string();
             let peer = old.peer;
-            actor
-                .reconcile(
-                    &BfdRuntimeConfig {
-                        sessions: vec![old.clone()],
-                    },
-                    &metrics,
-                    &status_tx,
-                )
-                .await;
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![old.clone()],
+                },
+                &metrics,
+                &status_tx,
+            );
             // Status rows keep a bare address beside the session's interface.
             let published = |rx: &watch::Receiver<Vec<BfdStatus>>| {
                 rx.borrow()
@@ -2694,7 +2655,7 @@ mod linux {
                         required_min_rx_interval: 300_000,
                         required_min_echo_rx_interval: 0,
                     }));
-            actor.apply(peer, actions, &metrics).await;
+            actor.apply(peer, actions, &metrics);
             assert_eq!(actor.sessions[&peer].session.state(), SessionState::Up);
             let up = event_rx.try_recv().expect("the Up transition is broadcast");
             assert_eq!(
@@ -2710,15 +2671,13 @@ mod linux {
             replacement.scope_id = Some(2);
             replacement.peer_label = "fe80::1%eth1".to_string();
             replacement.peer_interface = "eth1".to_string();
-            actor
-                .reconcile(
-                    &BfdRuntimeConfig {
-                        sessions: vec![replacement],
-                    },
-                    &metrics,
-                    &status_tx,
-                )
-                .await;
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![replacement],
+                },
+                &metrics,
+                &status_tx,
+            );
             assert_eq!(published(&status_rx), [(peer, "eth1".to_string())]);
 
             let bfd_series: Vec<(String, String, f64)> = metrics
@@ -2763,8 +2722,8 @@ mod linux {
         /// leave the desired set when their BGP session ends: under churn
         /// through many addresses the BFD series stay bounded by the live
         /// sessions, as the dynamic neighbors' own series are.
-        #[tokio::test]
-        async fn churned_dynamic_sessions_leave_no_bfd_series_behind() {
+        #[test]
+        fn churned_dynamic_sessions_leave_no_bfd_series_behind() {
             use super::*;
             let metrics = BgpMetrics::new();
             let (status_tx, status_rx) = watch::channel(Vec::new());
@@ -2797,13 +2756,265 @@ mod linux {
             for (revision, host) in (2..).zip(10u8..60) {
                 let churned = reload_params(&format!("198.51.100.{host}"), revision);
                 for sessions in [vec![steady.clone(), churned], vec![steady.clone()]] {
-                    actor
-                        .reconcile(&BfdRuntimeConfig { sessions }, &metrics, &status_tx)
-                        .await;
+                    actor.reconcile(&BfdRuntimeConfig { sessions }, &metrics, &status_tx);
                 }
             }
             assert_eq!(status_rx.borrow().len(), 1);
             assert_eq!(series(&metrics), 1, "only the steady session's gauge");
+        }
+
+        // MSG_MORE keeps one unfinished datagram charged to the UDP socket.
+        // Fill it before registering with Tokio so there is no cached writable
+        // edge. A duplicate descriptor lets the test release the buffer later.
+        fn full_bfd_socket(dst: SocketAddr) -> (FamilySockets, std::net::UdpSocket) {
+            let tx = tx_socket(dst.is_ipv6(), None).unwrap();
+            let socket = socket2::SockRef::from(&tx);
+            socket.set_send_buffer_size(2048).unwrap();
+            let payload = [0; 8192];
+            assert!(socket.send_buffer_size().unwrap() < payload.len());
+            socket
+                .send_to_with_flags(&payload, &dst.into(), libc::MSG_MORE)
+                .unwrap();
+            let release = tx.try_clone().unwrap();
+            let pair = FamilySockets {
+                rx: tokio::net::UdpSocket::from_std(super::rx_socket(dst.is_ipv6(), 0).unwrap())
+                    .unwrap(),
+                tx: tokio::net::UdpSocket::from_std(tx).unwrap(),
+            };
+            (pair, release)
+        }
+
+        async fn expect_poll_answer(receiver: &tokio::net::UdpSocket, actor: SocketAddr) {
+            // By the third periodic packet every blocked timer has fired,
+            // regardless of jitter. Use the advertised discriminator to bring
+            // the healthy session Up and require a Final outside its timer.
+            let mut buf = [0; 64];
+            for _ in 0..3 {
+                assert_eq!(receiver.recv(&mut buf).await.unwrap(), 24);
+            }
+            let local = ControlPacket::decode(&buf[..24]).unwrap().my_discriminator;
+            let mut poll = control_packet(77);
+            poll.state = SessionState::Init;
+            poll.your_discriminator = local;
+            poll.poll = true;
+            let peer = tx_socket(actor.is_ipv6(), None).unwrap();
+            peer.send_to(&poll.encode(), actor).unwrap();
+            loop {
+                let len = receiver.recv(&mut buf).await.unwrap();
+                let answer = ControlPacket::decode(&buf[..len]).unwrap();
+                if answer.final_bit {
+                    assert!(!answer.poll);
+                    assert_eq!(answer.state, SessionState::Up);
+                    assert_eq!(answer.your_discriminator, poll.my_discriminator);
+                    return;
+                }
+            }
+        }
+
+        async fn expect_transmit_recovery(
+            sink: &tokio::net::UdpSocket,
+            releases: &[std::net::UdpSocket],
+        ) {
+            let dst = sink.local_addr().unwrap();
+            let mut buf = [0; 64];
+            for socket in releases {
+                socket.send_to(&[0], dst).unwrap();
+            }
+            for _ in releases {
+                assert_eq!(sink.recv(&mut buf).await.unwrap(), buf.len());
+            }
+            let mut sources = std::collections::HashSet::new();
+            while sources.len() < releases.len() {
+                let (len, from) = sink.recv_from(&mut buf).await.unwrap();
+                assert_eq!(len, 24);
+                sources.insert(from.port());
+            }
+        }
+
+        fn assert_transmit_drops(metrics: &rustbgpd_telemetry::BgpMetrics, blocked: usize) {
+            let drops = metrics
+                .registry()
+                .gather()
+                .into_iter()
+                .find(|family| family.name() == "bfd_transmit_drops_total")
+                .unwrap();
+            let minimum = if blocked == 2 { 2.0 } else { 1.0 };
+            assert!(drops.get_metric()[0].get_counter().get_value() >= minimum);
+        }
+
+        async fn check_bfd_backpressure(blocked: &str, healthy: &str) {
+            use super::*;
+            use tokio::time::timeout;
+
+            let sink = UdpSocket::bind((blocked, 0)).await.unwrap();
+            let dst = sink.local_addr().unwrap();
+            let receiver = UdpSocket::bind((healthy, 0)).await.unwrap();
+            let mut live = reload_params(healthy, 1);
+            live.destination = receiver.local_addr().unwrap();
+            let pair = loopback_family_sockets(live.peer.is_ipv6()).unwrap();
+            enable_recv_ttl(pair.rx.as_raw_fd(), live.peer.is_ipv6()).unwrap();
+            let actor = pair.rx.local_addr().unwrap();
+            pair.tx.writable().await.unwrap();
+
+            // The IPv4-only case blocks multihop but keeps single-hop live.
+            // Across families block both modes on the same loopback sink.
+            let (multi, release_multi) = full_bfd_socket(dst);
+            let mut remote = reload_params(
+                if dst.is_ipv6() {
+                    "2001:db8::2"
+                } else {
+                    "127.0.0.2"
+                },
+                1,
+            );
+            remote.multihop = true;
+            remote.destination = dst;
+            let mut sessions = vec![live, remote];
+            let mut releases = vec![release_multi];
+            let single = (blocked != healthy).then(|| {
+                let (single, release) = full_bfd_socket(dst);
+                releases.push(release);
+                let mut peer = reload_params(blocked, 1);
+                peer.destination = dst;
+                sessions.push(peer);
+                single
+            });
+            let (v4, v6) = if actor.is_ipv6() {
+                (single, Some(pair))
+            } else {
+                (Some(pair), single)
+            };
+            let (multi_v4, multi_v6) = if dst.is_ipv6() {
+                (None, Some(multi))
+            } else {
+                (Some(multi), None)
+            };
+            let prepared = PreparedRuntime {
+                single_hop: Some(RuntimeSockets { v4, v6 }),
+                multihop: Some(RuntimeSockets {
+                    v4: multi_v4,
+                    v6: multi_v6,
+                }),
+            };
+            let count = sessions.len();
+            let desired = BfdRuntimeConfig { sessions };
+            let (_desired_tx, desired_rx) = watch::channel(desired.clone());
+            let (reload_tx, reload_rx) = mpsc::channel(1);
+            let (status_tx, _status_rx) = watch::channel(Vec::new());
+            let (event_tx, _) = broadcast::channel(8);
+            let (state_tx, _) = super::super::state_change_channel();
+            let metrics = BgpMetrics::new();
+            let handle = spawn_prepared_with_reload(
+                Some(prepared),
+                desired_rx,
+                metrics.clone(),
+                status_tx,
+                event_tx,
+                state_tx,
+                CancellationToken::new(),
+                reload_rx,
+            );
+            let timers =
+                timeout(Duration::from_secs(4), expect_poll_answer(&receiver, actor)).await;
+            let (reply, applied) = oneshot::channel();
+            reload_tx
+                .send(BfdReloadCommand {
+                    prepared: None,
+                    desired,
+                    reply,
+                })
+                .await
+                .unwrap();
+            let ack = timeout(Duration::from_millis(200), applied).await;
+            assert!(
+                ack.is_ok(),
+                "reload stalled; {healthy} progress: {timers:?}"
+            );
+            assert_eq!(ack.unwrap().unwrap().len(), count);
+            timers.expect("healthy session stopped transmitting or answering Poll");
+            assert_transmit_drops(&metrics, releases.len());
+
+            // Include the corked datagrams in the same deadline as recovery.
+            timeout(
+                Duration::from_secs(3),
+                expect_transmit_recovery(&sink, &releases),
+            )
+            .await
+            .expect("all blocked timers must resume sending");
+            handle.shutdown().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bfd_full_multihop_socket_keeps_ipv4_single_hop_live() {
+            check_bfd_backpressure("127.0.0.1", "127.0.0.1").await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bfd_full_sockets_keep_the_other_family_live_in_both_directions() {
+            if std::net::UdpSocket::bind("[::1]:0").is_err() {
+                eprintln!("skipping cross-family cases: no usable IPv6 loopback");
+                return;
+            }
+            check_bfd_backpressure("127.0.0.1", "::1").await;
+            check_bfd_backpressure("::1", "127.0.0.1").await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bfd_cancelled_reload_preserves_a_newer_disable_and_releases_its_sockets() {
+            use super::*;
+            let initial = BfdRuntimeConfig {
+                sessions: vec![reload_params("127.0.0.2", 1)],
+            };
+            let (desired_tx, desired_rx) = watch::channel(initial.clone());
+            let (reload_tx, reload_rx) = mpsc::channel(1);
+            let (status_tx, mut status_rx) = watch::channel(Vec::new());
+            let (events, _) = broadcast::channel(8);
+            let (states, _) = super::super::state_change_channel();
+            let sockets = || RuntimeSockets {
+                v4: Some(loopback_family_sockets(false).unwrap()),
+                v6: None,
+            };
+            let handle = spawn_prepared_with_reload(
+                Some(PreparedRuntime {
+                    single_hop: Some(sockets()),
+                    multihop: None,
+                }),
+                desired_rx,
+                BgpMetrics::new(),
+                status_tx,
+                events,
+                states,
+                CancellationToken::new(),
+                reload_rx,
+            );
+            status_rx.changed().await.unwrap();
+            assert_eq!(status_rx.borrow().len(), 1);
+
+            // No yield: both inputs are ready when the biased actor resumes.
+            let extra = sockets();
+            let reserved = extra.v4.as_ref().unwrap().rx.local_addr().unwrap();
+            let (reply, applied) = oneshot::channel();
+            reload_tx
+                .try_send(BfdReloadCommand {
+                    prepared: Some(PreparedRuntime {
+                        single_hop: None,
+                        multihop: Some(extra),
+                    }),
+                    desired: initial.clone(),
+                    reply,
+                })
+                .unwrap();
+            drop(applied);
+            let mut disabled = initial;
+            disabled.sessions[0].enabled = false;
+            desired_tx.send_replace(disabled);
+            tokio::time::timeout(Duration::from_secs(1), status_rx.wait_for(Vec::is_empty))
+                .await
+                .expect("cancelled command swallowed the disable")
+                .unwrap();
+            let _released =
+                std::net::UdpSocket::bind(reserved).expect("cancelled socket still installed");
+            handle.shutdown().await;
         }
 
         #[tokio::test]
@@ -3051,8 +3262,8 @@ mod linux {
         /// packet naming another session's discriminator drives that session.
         /// A configured peer learns its own session's discriminator from our
         /// packets; it must not be able to guess a neighbor's from it.
-        #[tokio::test]
-        async fn a_peer_cannot_guess_another_sessions_discriminator() {
+        #[test]
+        fn a_peer_cannot_guess_another_sessions_discriminator() {
             use super::*;
             let metrics = BgpMetrics::new();
             let (status_tx, _) = watch::channel(Vec::new());
@@ -3074,15 +3285,13 @@ mod linux {
             };
             let sender = reload_params("127.0.0.2", 1);
             let victim = reload_params("127.0.0.3", 1);
-            actor
-                .reconcile(
-                    &BfdRuntimeConfig {
-                        sessions: vec![sender.clone(), victim.clone()],
-                    },
-                    &metrics,
-                    &status_tx,
-                )
-                .await;
+            actor.reconcile(
+                &BfdRuntimeConfig {
+                    sessions: vec![sender.clone(), victim.clone()],
+                },
+                &metrics,
+                &status_tx,
+            );
             let known = actor.sessions[&sender.peer].local_discriminator;
             for guess in (1..=64).flat_map(|d| [known.wrapping_add(d), known.wrapping_sub(d)]) {
                 let packet = ReceivedPacket {
@@ -3107,7 +3316,7 @@ mod linux {
                         required_min_echo_rx_interval: 0,
                     },
                 };
-                actor.on_packet(packet, &metrics, &status_tx).await;
+                actor.on_packet(packet, &metrics, &status_tx);
             }
             let victim_session = &actor.sessions[&victim.peer].session;
             assert_eq!(

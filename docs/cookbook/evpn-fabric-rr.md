@@ -101,7 +101,7 @@ auto-accept range over the VTEP loopback subnet — the
 ```console
 $ export RUSTBGPD_ADDR=unix:///var/lib/rustbgpd/grpc.sock
 $ rbgp neighbor                      # every leaf Established, l2vpn_evpn negotiated
-$ rbgp evpn                          # all reflected EVPN routes
+$ rbgp evpn                          # selected EVPN best routes
 $ rbgp evpn --route-type 2           # MAC/IP advertisements only
 $ rbgp evpn --route-type 3           # IMET (BUM flooding) entries
 $ rbgp evpn --rd 65000:100           # one EVI's view

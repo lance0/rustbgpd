@@ -129,7 +129,7 @@ test_gobgp_advertises_routes() {
             local routes
             routes=$(grpc_list_received)
             for prefix in "192.168.1.0" "192.168.2.0" "10.10.0.0"; do
-                if echo "$routes" | grep -q "\"prefix\": \"$prefix\""; then
+                if grep -q "\"prefix\": \"$prefix\"" <<<"$routes"; then
                     ok "Prefix $prefix present"
                 else
                     fail "Prefix $prefix missing"
@@ -149,14 +149,14 @@ test_route_attributes() {
     routes=$(grpc_list_received)
 
     # AS_PATH should contain 65002 (GoBGP's ASN)
-    if echo "$routes" | grep -q "65002"; then
+    if grep -q "65002" <<<"$routes"; then
         ok "AS_PATH contains 65002"
     else
         fail "AS_PATH missing 65002"
     fi
 
     # NEXT_HOP should be 10.0.0.2
-    if echo "$routes" | grep -q '"nextHop": "10.0.0.2"'; then
+    if grep -q '"nextHop": "10.0.0.2"' <<<"$routes"; then
         ok "NEXT_HOP=10.0.0.2"
     else
         fail "NEXT_HOP incorrect"
@@ -179,7 +179,7 @@ test_rustbgpd_injects_route() {
     for i in $(seq 1 15); do
         local rib
         rib=$(gobgp_adj_in)
-        if echo "$rib" | grep -q "203.0.113.0"; then
+        if grep -q "203.0.113.0" <<<"$rib"; then
             ok "GoBGP received 203.0.113.0/24 from rustbgpd (attempt $i)"
             return 0
         fi
@@ -199,11 +199,11 @@ test_gobgp_withdrawal() {
     local routes
     routes=$(grpc_list_received)
 
-    if echo "$routes" | grep -q '"prefix": "192.168.2.0"'; then
+    if grep -q '"prefix": "192.168.2.0"' <<<"$routes"; then
         # May need more time
         sleep 5
         routes=$(grpc_list_received)
-        if echo "$routes" | grep -q '"prefix": "192.168.2.0"'; then
+        if grep -q '"prefix": "192.168.2.0"' <<<"$routes"; then
             fail "192.168.2.0/24 still present after withdrawal"
         else
             ok "192.168.2.0/24 withdrawn"
@@ -213,7 +213,7 @@ test_gobgp_withdrawal() {
     fi
 
     # Other routes should survive
-    if echo "$routes" | grep -q '"prefix": "192.168.1.0"'; then
+    if grep -q '"prefix": "192.168.1.0"' <<<"$routes"; then
         ok "192.168.1.0/24 still present"
     else
         fail "192.168.1.0/24 unexpectedly removed"
@@ -232,7 +232,7 @@ test_rustbgpd_withdrawal() {
     for i in $(seq 1 10); do
         local rib
         rib=$(gobgp_adj_in)
-        if ! echo "$rib" | grep -q "203.0.113.0"; then
+        if ! grep -q "203.0.113.0" <<<"$rib"; then
             ok "GoBGP no longer has 203.0.113.0/24 (attempt $i)"
             return 0
         fi

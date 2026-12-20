@@ -136,8 +136,7 @@ main() {
         --path "$OC_BGP/neighbors/neighbor[neighbor-address=*]/state/peer-as" 2>&1)
     rc=$?
     set -e
-    if printf '%s' "$err_output" \
-        | grep -qE 'code = Unimplemented.*session-state|covers only.*session-state'
+    if grep -qE 'code = Unimplemented.*session-state|covers only.*session-state' <<<"$err_output"
     then
         ok "ON_CHANGE on peer-as is rejected with Unimplemented"
     else
@@ -167,7 +166,7 @@ main() {
     initial=$(cat "$initial_log")
     rm -f "$initial_log"
 
-    if printf '%s' "$initial" | grep -Fq 'ESTABLISHED'; then
+    if grep -Fq 'ESTABLISHED' <<<"$initial"; then
         ok "Initial snapshot includes ESTABLISHED state for the peer"
     else
         fail "Initial snapshot did not include ESTABLISHED state"
@@ -176,7 +175,7 @@ main() {
 
     # gnmic prints `sync_response` under at least one of its output
     # modes; some versions render it as a separate key `sync-response`.
-    if printf '%s' "$initial" | grep -qiE 'sync[_-]response'; then
+    if grep -qiE 'sync[_-]response' <<<"$initial"; then
         ok "Initial sync_response marker observed"
     else
         # Not all gnmic versions print sync_response in --format json;
@@ -222,7 +221,7 @@ main() {
     # Any non-ESTABLISHED state in this log must be post-flap (the
     # initial snapshot saw ESTABLISHED; the only way to see a
     # different state is via a transition the flap triggered).
-    if printf '%s' "$stream" | grep -qE 'IDLE|CONNECT|ACTIVE|OPENSENT|OPENCONFIRM'; then
+    if grep -qE 'IDLE|CONNECT|ACTIVE|OPENSENT|OPENCONFIRM' <<<"$stream"; then
         ok "ON_CHANGE delivered a post-flap transition Update"
     else
         fail "ON_CHANGE did not deliver a post-flap transition Update"
@@ -241,7 +240,7 @@ main() {
     # Fresh snapshot: ESTABLISHED appears at least once for the
     # currently-up peer. gNMI ON_CHANGE does not replay the
     # disconnected-window transitions.
-    if printf '%s' "$reconnect_log" | grep -Fq 'ESTABLISHED'; then
+    if grep -Fq 'ESTABLISHED' <<<"$reconnect_log"; then
         ok "Reconnect delivered a fresh initial snapshot with current state"
     else
         fail "Reconnect did not deliver a fresh initial snapshot"

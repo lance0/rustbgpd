@@ -52,7 +52,7 @@ get_metric_value() {
     metrics=$(grpc_get_metrics)
     # Prometheus text format: metric_name{labels} value
     # The gRPC response wraps it in JSON with prometheusText field
-    echo "$metrics" | grep -oP "${metric_name}[^}]*\}\s+\K[0-9.]+" | head -1 || echo "0"
+    echo "$metrics" | grep -oP "${metric_name}[^}]*\}\s+\K[0-9.]+" | sed -n '1p' || echo "0"
 }
 
 # Get total stale route count across all peers

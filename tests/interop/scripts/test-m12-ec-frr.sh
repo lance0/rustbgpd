@@ -82,7 +82,7 @@ test_routes_have_extended_communities() {
 
     # Verify both prefixes present
     for prefix in "192.168.1.0" "192.168.2.0"; do
-        if echo "$routes" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$routes"; then
             ok "Prefix $prefix present"
         else
             fail "Prefix $prefix missing"
@@ -90,7 +90,7 @@ test_routes_have_extended_communities() {
     done
 
     # Verify extendedCommunities field is present (proto3 JSON uses camelCase)
-    if echo "$routes" | grep -q '"extendedCommunities"'; then
+    if grep -q '"extendedCommunities"' <<<"$routes"; then
         ok "extendedCommunities field present in route data"
     else
         fail "extendedCommunities field missing from route data"
@@ -114,11 +114,11 @@ test_ec_values_correct() {
     log "Expected EC decimal: $expected_ec"
 
     # grpcurl renders uint64 as a JSON string in proto3 format
-    if echo "$routes" | grep -q "\"$expected_ec\""; then
+    if grep -q "\"$expected_ec\"" <<<"$routes"; then
         ok "RT:65002:100 value correct ($expected_ec)"
     else
         # Also check if rendered as a number (some grpcurl versions)
-        if echo "$routes" | grep -q "$expected_ec"; then
+        if grep -q "$expected_ec" <<<"$routes"; then
             ok "RT:65002:100 value correct ($expected_ec, numeric format)"
         else
             fail "RT:65002:100 value not found (expected $expected_ec)"
@@ -170,13 +170,13 @@ test_inject_with_ec() {
     local best
     best=$(grpc_list_best)
 
-    if echo "$best" | grep -q '"prefix": "10.99.0.0"'; then
+    if grep -q '"prefix": "10.99.0.0"' <<<"$best"; then
         ok "Injected route 10.99.0.0/24 in best routes"
     else
         fail "Injected route 10.99.0.0/24 not found in best routes"
     fi
 
-    if echo "$best" | grep -q "$inject_ec"; then
+    if grep -q "$inject_ec" <<<"$best"; then
         ok "Injected EC value present in best routes ($inject_ec)"
     else
         fail "Injected EC value not found in best routes"
@@ -198,13 +198,13 @@ test_ec_in_best_routes() {
     expected_ec=$(printf "%d" 0x0002FDEA00000064)
 
     # FRR-originated routes should have ECs in best routes too
-    if echo "$best" | grep -q '"prefix": "192.168.1.0"'; then
+    if grep -q '"prefix": "192.168.1.0"' <<<"$best"; then
         ok "FRR route 192.168.1.0/24 in best routes"
     else
         fail "FRR route 192.168.1.0/24 not found in best routes"
     fi
 
-    if echo "$best" | grep -q "$expected_ec"; then
+    if grep -q "$expected_ec" <<<"$best"; then
         ok "RT:65002:100 present in best routes"
     else
         fail "RT:65002:100 not found in best routes"
@@ -224,14 +224,14 @@ test_delete_injected() {
     local best
     best=$(grpc_list_best)
 
-    if echo "$best" | grep -q '"prefix": "10.99.0.0"'; then
+    if grep -q '"prefix": "10.99.0.0"' <<<"$best"; then
         fail "Injected route 10.99.0.0/24 still present after deletion"
     else
         ok "Injected route 10.99.0.0/24 removed"
     fi
 
     # FRR routes should still be present
-    if echo "$best" | grep -q '"prefix": "192.168.1.0"'; then
+    if grep -q '"prefix": "192.168.1.0"' <<<"$best"; then
         ok "FRR route 192.168.1.0/24 still present"
     else
         fail "FRR route 192.168.1.0/24 unexpectedly removed"

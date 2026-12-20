@@ -2613,9 +2613,9 @@ subscribers. The cursor resets on daemon restart and is not reused within one
 process.
 
 `WatchEvents` does not backfill recent events for new subscribers. Clients
-that need both context and a live tail should call `ListRouteEvents` first,
-then open a live stream for subsequent deltas (`rbgp events watch --backfill 50`
-does exactly this).
+that need both context and a live tail should open `WatchEvents` first, then
+call `ListRouteEvents`. `rbgp events watch --backfill 50` prints history first
+and skips only the live route events whose IDs it printed from history.
 `WatchEvents` emits `BGP_EVENT_TYPE_STREAM_LAGGED` with a `StreamLagEvent`
 payload when a subscriber falls behind the bounded route broadcast.
 
@@ -3219,14 +3219,14 @@ same distinctions as the text output:
 
 | Field | Meaning |
 |---|---|
-| `received` | Accepted post-policy Adj-RIB-In route from `received_from`, if retained. Omitted when no source is requested or no accepted route is retained. |
+| `received` | Accepted post-policy Adj-RIB-In route from `received_from`, or `null` if no source was requested or no accepted route is retained. |
 | `candidate_count` | Number of currently retained accepted candidates across sources. |
-| `best` | Installed Loc-RIB route. |
-| `selection_best` | Winner of a fresh comparison over the retained candidates, without installing it. |
-| `compared` | Requested retained source when it loses; otherwise the runner-up when the source wins or none was requested. Absent when the requested source is not retained or there is no comparison. |
-| `selection_reason` | Decisive reason why `selection_best` beats `compared`; absent without a pair. |
+| `best` | Installed Loc-RIB route, or `null` if none is installed. |
+| `selection_best` | Winner of a fresh comparison over the retained candidates, without installing it, or `null` if there is no winner. |
+| `compared` | Requested retained source when it loses; otherwise the runner-up when the source wins or none was requested. `null` when the requested source is not retained or there is no comparison. |
+| `selection_reason` | Decisive reason why `selection_best` beats `compared`; `null` without a pair. |
 | `selection_deferred` | EVPN selection is currently deferred; the installed best may differ from fresh selection or be absent. |
-| `export` | Present only when `advertised_to` was requested. |
+| `export` | Export decision for `advertised_to`, or `null` if no destination was requested. |
 
 Selection uses the live EVPN comparator: freshness ranks precede Type 2 sticky
 and MAC Mobility sequence preferences, followed by the remaining BGP criteria.
@@ -3735,7 +3735,12 @@ subscriber falls behind the bounded broadcast channel, missed events are
 skipped and `bgp_event_stream_lagged_total{service,source}` records the missed
 count. `WatchEvents` emits an in-band `stream_lagged` warning for every live
 source (route, session, policy, dataplane summary and per-route, EVPN, and
-BFD). Use
+BFD). If the FIB or BFD bridge falls behind, all watchers of that source
+receive the warning before the surviving events, regardless of filters.
+The counter includes each event missed by the bridge once, not once per
+watcher. The first dataplane watch takes its summary baseline before
+returning response headers. Changes that revert between polls can still
+go unseen. Use
 `bgp_event_stream_subscribers{service,source}` to see active stream readers and
 `bgp_route_event_history_depth` /
 `bgp_route_event_history_capacity` to understand how much recent unicast route
@@ -5186,14 +5191,16 @@ Daemon lifecycle, health checks, and metrics.
 obtained. It does not assert that every BGP session or the dataplane is healthy.
 Failure to obtain the snapshot returns an RPC error, rather than a successful
 `healthy=false` response. When the peer manager or the RIB misses the 200 ms
-core-probe deadline, the error is `UNAVAILABLE`. The miss may be transient, an
+core-probe deadline, the error is `UNAVAILABLE`. A reply first observed after
+the deadline counts as late even if it was already queued. The miss may be transient, an
 actor busy for example in the short tail of a configuration reload, or
 persistent, a wedged actor; a caller may retry once and should treat a
 repeated miss as a failure. A closed actor channel, a dropped reply, or a
 stalled RIB readiness owner returns `INTERNAL`.
-`GetHealth` follows the same daemon gate as HTTP `/readyz`: once coordinated
-shutdown begins, or a runtime-config settlement arms its recovery fence, it
-returns `UNAVAILABLE` without querying the actors, with a
+`GetHealth` and HTTP `/readyz` check the daemon gate before querying the
+actors and again before reporting success. If coordinated shutdown begins
+or a runtime-config settlement arms its recovery fence, `GetHealth` returns
+`UNAVAILABLE` with a
 `google.rpc.ErrorInfo` detail (`domain: "rustbgpd"`) whose `reason` is
 `DAEMON_SHUTTING_DOWN` or `RUNTIME_CONFIG_RECOVERY_FENCE`. That state lasts
 until the process exits, so a retry does not help. `CheckLiveness` never

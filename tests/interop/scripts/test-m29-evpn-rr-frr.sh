@@ -105,7 +105,7 @@ fi
 # Test 3: rustbgpd sees FRR neighbor Established
 log "[test 3/4] rustbgpd reports the FRR peer Established"
 neighbors=$(grpc_list_neighbors)
-if echo "$neighbors" | grep -q '"state": "SESSION_STATE_ESTABLISHED"'; then
+if grep -q '"state": "SESSION_STATE_ESTABLISHED"' <<<"$neighbors"; then
     ok "rustbgpd reports Established"
 else
     fail "rustbgpd does not report Established"
