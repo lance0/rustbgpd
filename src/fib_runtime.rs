@@ -1227,17 +1227,23 @@ where
         .any(|table| !table.allowed_peer_groups.is_empty())
         && seal.peer_groups != first_peer_group_version;
     if peer_group_churn {
-        let group_tables: BTreeSet<FibTableKey> = config
+        let group_tables: BTreeMap<FibTableKey, &FibTableConfig> = config
             .tables
             .iter()
             .filter(|table| !table.allowed_peer_groups.is_empty())
-            .map(|table| FibTableKey {
-                table_id: table.table_id,
-                metric: table.metric,
+            .map(|table| {
+                (
+                    FibTableKey {
+                        table_id: table.table_id,
+                        metric: table.metric,
+                    },
+                    table,
+                )
             })
             .collect();
         for (key, route) in &owned.routes {
-            if group_tables.contains(&key.table_key())
+            if let Some(table) = group_tables.get(&key.table_key())
+                && table_allows_prefix(table, key.prefix)
                 && exact_present.contains(&key.prefix)
                 && !intent.routes.contains_key(key)
             {
@@ -7157,6 +7163,18 @@ metric = 200
         let (event_tx, _) = broadcast::channel(16);
         let remaining = AtomicUsize::new(1);
 
+        #[cfg(target_os = "linux")]
+        {
+            let dump_tables = tables_to_dump(&config, &owned);
+            let msg = build_route_message(&owned_v6, RouteMessageGateway::Include).unwrap();
+            let mut snapshot = FibKernelSnapshot::default();
+            ingest_route_message(&msg, &dump_tables, &mut snapshot);
+            assert!(
+                snapshot.routes.contains_key(&owned_v6.key),
+                "Linux dump ingestion must cover out-of-family owned routes even without transition_tables"
+            );
+        }
+
         drain_owned_with_events(
             &config,
             &mut fib,
@@ -7175,6 +7193,166 @@ metric = 200
         );
         assert!(!fib.kernel.routes.contains_key(&owned_v6.key));
         assert_eq!(owned.routes.len(), 0);
+    }
+
+    fn rib_with_peer_group_churn(
+        routes: Vec<Route>,
+        peer: PeerId,
+        group: &str,
+        churn_enabled: Arc<std::sync::atomic::AtomicBool>,
+    ) -> mpsc::Sender<RibUpdate> {
+        let group = group.to_string();
+        let (events_tx, _) = broadcast::channel::<Arc<RouteEvent>>(16);
+        let (candidates_tx, _) = watch::channel(0u64);
+        let (rib_tx, mut rib_rx) = mpsc::channel(16);
+        tokio::spawn(async move {
+            let v1 = rustbgpd_rib::RoutePageVersion {
+                epoch: 0,
+                generation: 1,
+            };
+            let v2 = rustbgpd_rib::RoutePageVersion {
+                epoch: 0,
+                generation: 2,
+            };
+            while let Some(update) = rib_rx.recv().await {
+                match update {
+                    RibUpdate::QueryPeerGroupsVersioned { reply, .. } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::VersionedPeerGroups {
+                            groups: [(peer, group.clone())].into(),
+                            observed_version: v1,
+                        }));
+                    }
+                    RibUpdate::QueryFibInstallCandidatesPage {
+                        max_paths, reply, ..
+                    } => {
+                        let _ = reply.send(Ok(rustbgpd_rib::FibInstallCandidatesPage {
+                            candidates: routes_to_candidates(&routes, max_paths),
+                            next_cursor: None,
+                            observed_version: v1,
+                        }));
+                    }
+                    RibUpdate::QueryFibInstallCandidatesExact {
+                        prefixes,
+                        max_paths,
+                        reply,
+                        ..
+                    } => {
+                        let all = routes_to_candidates(&routes, max_paths);
+                        let candidates = prefixes
+                            .iter()
+                            .map(|prefix| all.iter().find(|c| c.best.prefix == *prefix).cloned())
+                            .collect();
+                        let _ = reply.send(Ok(rustbgpd_rib::ExactFibInstallCandidates {
+                            candidates,
+                            observed_version: v1,
+                        }));
+                    }
+                    RibUpdate::QueryDataplaneVersions { reply, .. } => {
+                        let peer_groups = if churn_enabled.load(Ordering::SeqCst) {
+                            v2
+                        } else {
+                            v1
+                        };
+                        let _ = reply.send(Ok(rustbgpd_rib::DataplaneVersions {
+                            routes: v1,
+                            peer_groups,
+                        }));
+                    }
+                    RibUpdate::SubscribeRouteEvents { reply } => {
+                        let _ = reply.send(events_tx.subscribe());
+                    }
+                    RibUpdate::SubscribeFibCandidateChanges { reply } => {
+                        let _ = reply.send(candidates_tx.subscribe());
+                    }
+                    _ => {}
+                }
+            }
+        });
+        rib_tx
+    }
+
+    #[tokio::test]
+    async fn narrowing_peer_group_table_families_under_peer_group_churn_withdraws_removed_family() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut dual = table("edge", 1000, 200, &["ipv4_unicast", "ipv6_unicast"]);
+        dual.allowed_peer_groups = vec!["transit".to_string()];
+        let mut v4_only = table("edge", 1000, 200, &["ipv4_unicast"]);
+        v4_only.allowed_peer_groups = vec!["transit".to_string()];
+        let mut cfg = config_with(vec![dual]);
+        cfg.owned_state_path = Some(dir.path().join("fib-owned.json"));
+
+        let kept_v4 = route(v4(24), ip("198.51.100.1"));
+        let dropped_v6 = route(v6(32), ip("2001:db8::1"));
+        let peer = kept_v4.peer;
+        let churn_enabled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let rib_tx = rib_with_peer_group_churn(
+            vec![kept_v4, dropped_v6],
+            peer,
+            "transit",
+            churn_enabled.clone(),
+        );
+
+        let removed_keys = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = removed_keys.clone();
+        let fib = FakeFib {
+            on_apply: Some(Box::new(move |op: &FibOp| {
+                if let FibOp::Remove(route) = op {
+                    sink.lock().unwrap().push(route.key);
+                }
+            })),
+            ..FakeFib::default()
+        };
+        let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let handle = spawn_with_fib(
+            cfg,
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            metrics(),
+            status_tx,
+            event_tx,
+            CancellationToken::new(),
+            None,
+        );
+
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while status_rx
+                .borrow()
+                .iter()
+                .filter(|status| status.state == FibRuntimeState::Installed)
+                .count()
+                < 2
+            {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        // Trigger peer-group churn while narrowing families from dual-stack to
+        // IPv4-only. Peer-group churn must not restore out-of-family IPv6 rows.
+        churn_enabled.store(true, Ordering::SeqCst);
+        let (reply, outcome) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables {
+                tables: vec![v4_only],
+                reply,
+            })
+            .await
+            .unwrap();
+        let outcome = outcome.await.unwrap();
+        assert_eq!(
+            outcome,
+            OwnedFibReplaceOutcome::Applied,
+            "peer-group churn must not block out-of-family withdrawal: {outcome:?}"
+        );
+        assert!(
+            removed_keys.lock().unwrap().contains(&key(v6(32))),
+            "IPv6 route must be withdrawn despite concurrent peer-group churn"
+        );
+        handle.shutdown().await;
     }
 
     #[tokio::test]
