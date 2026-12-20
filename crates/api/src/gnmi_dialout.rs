@@ -42,9 +42,9 @@ use crate::gnmi_dialout_proto::gnmi_dialout_client::GnmiDialoutClient;
 pub use crate::gnmi_service::GnmiService;
 use crate::gnmi_service::{SubscribeQueueProbe, validate_stream_subscription_list};
 
-/// How long a single connection attempt may sit in TCP/TLS/HTTP-2
-/// establishment before it counts as failed and enters backoff. Also wraps
-/// the TLS handshake, which tonic's connector does not bound by itself.
+/// How long a single connection attempt may sit in TCP/TLS establishment
+/// before it counts as failed and enters backoff. Also wraps the TLS
+/// handshake, which tonic's connector does not bound by itself.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// HTTP/2 PING cadence for a live dial-out connection. grpc-go enforces a
 /// default minimum client PING interval of five minutes and sends
@@ -63,7 +63,7 @@ const TCP_KEEPALIVE_RETRIES: u32 = 3;
 /// queue and dequeue progress only: it does not measure individual wire bytes
 /// or confirm collector delivery. A large response already buffered by the
 /// transport with an empty subscription queue is outside this detector.
-const QUEUED_DATA_STALL_TIMEOUT: Duration = Duration::from_secs(120);
+const QUEUED_DATA_STALL_TIMEOUT: Duration = Duration::from_secs(600);
 /// Queue-depth sampling stays independent of transport polling, so a collector
 /// that stops reading cannot leave the gauge at its last healthy value.
 const QUEUE_OBSERVATION_INTERVAL: Duration = Duration::from_millis(250);
@@ -477,20 +477,19 @@ impl DialoutManager {
 
 /// One target's connect / stream / reconnect loop. Never returns under
 /// normal operation; the manager aborts it on removal or shutdown.
-#[expect(
-    clippy::too_many_lines,
-    reason = "one target loop owns all session outcomes, backoff, logging and metric clear"
-)]
 async fn run_target(service: GnmiService, series: TargetSeries, target: DialoutTarget) {
     // Materialize both target series at 0 immediately so a collector that is
     // down at daemon startup is visible on /metrics before the first success.
     series.write(|metrics, name| metrics.set_gnmi_dialout_connected(name, false));
     let mut backoff = target.backoff_initial.max(Duration::from_millis(1));
+    let mut delay_before_session = Duration::ZERO;
     let mut failure_announced = false;
     let mut permission_warnings = Vec::new();
     loop {
+        let session_started = tokio::time::Instant::now();
         let outcome = publish_session(&service, &series, &target, &mut permission_warnings).await;
-        if session_restarts_backoff(&outcome) {
+        let elapsed = session_started.elapsed();
+        if session_restarts_backoff(&outcome, elapsed, delay_before_session) {
             backoff = target.backoff_initial.max(Duration::from_millis(1));
             failure_announced = false;
         }
@@ -506,7 +505,7 @@ async fn run_target(service: GnmiService, series: TargetSeries, target: DialoutT
             metrics.set_gnmi_dialout_connected(name, false);
         });
         match outcome {
-            Ok(()) => {
+            Ok(_) => {
                 // Connected and then cleanly/abruptly disconnected.
                 warn!(
                     target = %target.name,
@@ -525,6 +524,7 @@ async fn run_target(service: GnmiService, series: TargetSeries, target: DialoutT
                         "gNMI dial-out session ended again"
                     );
                 } else {
+                    record_failure_warning();
                     warn!(
                         target = %target.name,
                         endpoint = %target.endpoint,
@@ -532,25 +532,6 @@ async fn run_target(service: GnmiService, series: TargetSeries, target: DialoutT
                         error = %status.message(),
                         retry_in_secs = backoff.as_secs_f64(),
                         "gNMI dial-out session ended with an error; retrying with backoff"
-                    );
-                    failure_announced = true;
-                }
-            }
-            Err(SessionError::Stalled { status, .. }) => {
-                if failure_announced {
-                    debug!(
-                        target = %target.name,
-                        error = %status.message(),
-                        retry_in_secs = backoff.as_secs_f64(),
-                        "gNMI dial-out session stalled again"
-                    );
-                } else {
-                    warn!(
-                        target = %target.name,
-                        endpoint = %target.endpoint,
-                        error = %status.message(),
-                        retry_in_secs = backoff.as_secs_f64(),
-                        "gNMI dial-out session stalled; retrying with backoff"
                     );
                     failure_announced = true;
                 }
@@ -575,6 +556,7 @@ async fn run_target(service: GnmiService, series: TargetSeries, target: DialoutT
                         "gNMI dial-out connect retry failed"
                     );
                 } else {
+                    record_failure_warning();
                     warn!(
                         target = %target.name,
                         endpoint = %target.endpoint,
@@ -587,6 +569,7 @@ async fn run_target(service: GnmiService, series: TargetSeries, target: DialoutT
             }
         }
         tokio::time::sleep(backoff).await;
+        delay_before_session = backoff;
         backoff = (backoff * 2).min(target.backoff_max.max(target.backoff_initial));
     }
 }
@@ -597,20 +580,20 @@ enum SessionError {
     Connect(String),
     /// The subscription itself is invalid — do not retry.
     Fatal(String),
-    /// Connected, then the subscription ended with an error status (a render
-    /// over the update bound, a peer-snapshot outage, `ON_CHANGE` lag) —
-    /// retry with backoff. `published` records whether any response reached
-    /// the collector first.
+    /// The subscription ended with an error status (a render over the update
+    /// bound, a peer-snapshot outage, `ON_CHANGE` lag). `handed_over` records
+    /// whether any response was handed to the outbound stream first.
     Ended {
         status: tonic::Status,
-        published: bool,
+        handed_over: bool,
     },
-    /// A transport or keepalive failure, without a subscription status.
-    Transport { status: tonic::Status },
-    /// The local subscription queue stayed non-empty without outbound
-    /// progress for `QUEUED_DATA_STALL_TIMEOUT`. Never resets backoff,
-    /// even when responses were dequeued into the transport before the stall.
-    Stalled { status: tonic::Status },
+    /// A transport, keepalive, or local-queue stall failure without a
+    /// subscription status. `handed_over` records whether any response was
+    /// handed to the outbound stream first.
+    Transport {
+        status: tonic::Status,
+        handed_over: bool,
+    },
 }
 
 /// Whether a finished session restarts the reconnect schedule at
@@ -720,9 +703,53 @@ enum PublishEvent {
     Message(Result<Option<crate::gnmi_dialout_proto::PublishResponse>, tonic::Status>),
 }
 
+/// Mark the session connected once: response headers arrived, or a queue
+/// observation tick saw handed-over data on a session at least one tick old.
+fn mark_connected(
+    series: &TargetSeries,
+    target: &DialoutTarget,
+    permission_warnings: &mut Vec<String>,
+    connected: &mut bool,
+) {
+    if *connected {
+        return;
+    }
+    *connected = true;
+    info!(
+        target = %target.name,
+        endpoint = %target.endpoint,
+        "gNMI dial-out collector connected"
+    );
+    #[cfg(test)]
+    CONNECTED_INFO_LOGGED.with(|count| count.set(count.get() + 1));
+    permission_warnings.clear();
+    series.write(|metrics, name| metrics.set_gnmi_dialout_connected(name, true));
+}
+
+/// A session that never became connected is a failed connection, not a
+/// resync. Recorded subscription failures and fatal configuration errors keep
+/// their own outcome.
+fn finish_session(
+    outcome: Result<bool, SessionError>,
+    connected: bool,
+) -> Result<bool, SessionError> {
+    if connected {
+        return outcome;
+    }
+    match outcome {
+        Ok(_) => Err(SessionError::Connect(
+            "session ended before connected".to_string(),
+        )),
+        Err(SessionError::Transport { status, .. }) => {
+            Err(SessionError::Connect(status.message().to_string()))
+        }
+        Err(other) => Err(other),
+    }
+}
+
 /// Dial the collector, run one Publish session to completion, and report
-/// how it ended. `Ok(())` means the stream was established (the gauge was
-/// raised) and later ended; the caller decides reconnect pacing.
+/// how it ended. `Ok(handed_over)` means the session became connected and
+/// later ended cleanly; the caller decides reconnect pacing.
 #[expect(
     clippy::too_many_lines,
     reason = "one session function wires establishment, keepalive, progress watchdog and stream teardown together"
@@ -732,8 +759,8 @@ async fn publish_session(
     series: &TargetSeries,
     target: &DialoutTarget,
     permission_warnings: &mut Vec<String>,
-) -> Result<(), SessionError> {
-    let (channel, _transport_guard) = connect(target, permission_warnings)
+) -> Result<bool, SessionError> {
+    let (channel, transport_guard) = connect(target, permission_warnings)
         .await
         .map_err(SessionError::Connect)?;
     let mut client = GnmiDialoutClient::new(channel);
@@ -745,39 +772,38 @@ async fn publish_session(
     let subscription = service
         .spawn_stream_subscription(&target.subscriptions)
         .map_err(|status| SessionError::Fatal(status.message().to_string()))?;
-    info!(
-        target = %target.name,
-        endpoint = %target.endpoint,
-        "gNMI dial-out collector connected"
-    );
-    // Re-arm: a permission problem still present on the next outage is
-    // reported again.
-    permission_warnings.clear();
-    series.write(|metrics, name| metrics.set_gnmi_dialout_connected(name, true));
+    let session_state = Arc::clone(&transport_guard.state);
     let queue_probe = subscription.queue_probe;
     let publish_series = series.clone();
     let dequeue_probe = queue_probe.clone();
     // How the subscription ended, read once the outbound stream finishes.
-    let published = Arc::new(AtomicBool::new(false));
+    let handed_over = Arc::new(AtomicBool::new(false));
     let outbound_progress = Arc::new(AtomicU64::new(0));
     let failure = Arc::new(Mutex::new(None::<tonic::Status>));
-    let (published_flag, failure_slot) = (Arc::clone(&published), Arc::clone(&failure));
+    let (handed_over_flag, failure_slot) = (Arc::clone(&handed_over), Arc::clone(&failure));
     let progress_flag = Arc::clone(&outbound_progress);
     let outbound = subscription.responses.map_while(move |item| match item {
         Ok(response) => {
             #[cfg(test)]
             let _writes_done = outbound_poll_gate(&publish_series.target);
             publish_series.write(|metrics, target| {
+                if session_state.closed.load(Ordering::Acquire) {
+                    return;
+                }
                 refresh_queue_depth(metrics, target, &dequeue_probe);
                 metrics.record_gnmi_dialout_publish(target);
             });
-            published_flag.store(true, Ordering::Relaxed);
+            handed_over_flag.store(true, Ordering::Relaxed);
             progress_flag.fetch_add(1, Ordering::Relaxed);
             Some(response)
         }
         Err(status) => {
-            publish_series
-                .write(|metrics, target| refresh_queue_depth(metrics, target, &dequeue_probe));
+            publish_series.write(|metrics, target| {
+                if session_state.closed.load(Ordering::Acquire) {
+                    return;
+                }
+                refresh_queue_depth(metrics, target, &dequeue_probe);
+            });
             // e.g. ON_CHANGE broadcast lag → DataLoss, or a render over the
             // update bound → RESOURCE_EXHAUSTED. End the stream; the reconnect
             // loop reports the status and backs off.
@@ -832,6 +858,8 @@ async fn publish_session(
 
     let mut queue_observation = tokio::time::interval(QUEUE_OBSERVATION_INTERVAL);
     queue_observation.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let session_started = tokio::time::Instant::now();
+    let mut connected = false;
 
     // Every ending reports a recorded subscription failure. A collector that
     // closes its response stream at request EOF makes the inbound end ready
@@ -843,9 +871,9 @@ async fn publish_session(
     {
         Some(status) => Err(SessionError::Ended {
             status,
-            published: published.load(Ordering::Relaxed),
+            handed_over: handed_over.load(Ordering::Relaxed),
         }),
-        None => Ok(()),
+        None => Ok(handed_over.load(Ordering::Relaxed)),
     };
     let stream_error = |status: tonic::Status| match failure
         .lock()
@@ -854,9 +882,12 @@ async fn publish_session(
     {
         Some(subscription) => Err(SessionError::Ended {
             status: subscription,
-            published: published.load(Ordering::Relaxed),
+            handed_over: handed_over.load(Ordering::Relaxed),
         }),
-        None => Err(SessionError::Transport { status }),
+        None => Err(SessionError::Transport {
+            status,
+            handed_over: handed_over.load(Ordering::Relaxed),
+        }),
     };
     let mut observed_progress = 0_u64;
     let mut stall_deadline: Option<tokio::time::Instant> = None;
@@ -864,6 +895,12 @@ async fn publish_session(
         tokio::select! {
             _ = queue_observation.tick() => {
                 series.write(|metrics, name| refresh_queue_depth(metrics, name, &queue_probe));
+                if !connected
+                    && handed_over.load(Ordering::Relaxed)
+                    && session_started.elapsed() >= QUEUE_OBSERVATION_INTERVAL
+                {
+                    mark_connected(series, target, permission_warnings, &mut connected);
+                }
                 if queued_data_stalled(
                     &queue_probe,
                     &outbound_progress,
@@ -874,11 +911,15 @@ async fn publish_session(
                         target = %target.name,
                         "gNMI dial-out queued data made no progress; reconnecting"
                     );
-                    return Err(SessionError::Stalled {
-                        status: tonic::Status::deadline_exceeded(
-                            "queued dial-out data made no progress",
-                        ),
-                    });
+                    return finish_session(
+                        Err(SessionError::Transport {
+                            status: tonic::Status::deadline_exceeded(
+                                "queued dial-out data made no progress",
+                            ),
+                            handed_over: handed_over.load(Ordering::Relaxed),
+                        }),
+                        connected,
+                    );
                 }
             }
             _ = &mut ended_rx => {
@@ -886,10 +927,11 @@ async fn publish_session(
                     target = %target.name,
                     "gNMI dial-out outbound stream ended; reconnecting to resync"
                 );
-                return session_end();
+                return finish_session(session_end(), connected);
             }
             event = futures::StreamExt::next(&mut publish_events) => match event {
                 Some(PublishEvent::Headers(Ok(()))) => {
+                    mark_connected(series, target, permission_warnings, &mut connected);
                     debug!(
                         target = %target.name,
                         "gNMI dial-out Publish response headers received"
@@ -897,13 +939,15 @@ async fn publish_session(
                 }
                 Some(PublishEvent::Headers(Err(status))) => {
                     debug!(target = %target.name, error = %status, "gNMI dial-out Publish failed");
-                    return Err(SessionError::Transport { status });
+                    return finish_session(stream_error(status), connected);
                 }
                 Some(PublishEvent::Message(Ok(Some(_flow_control)))) => {}
-                Some(PublishEvent::Message(Ok(None))) | None => return session_end(),
+                Some(PublishEvent::Message(Ok(None))) | None => {
+                    return finish_session(session_end(), connected);
+                }
                 Some(PublishEvent::Message(Err(status))) => {
                     debug!(target = %target.name, error = %status, "gNMI dial-out stream error");
-                    return stream_error(status);
+                    return finish_session(stream_error(status), connected);
                 }
             },
         }
@@ -995,7 +1039,17 @@ thread_local! {
     /// Permission warnings logged on this thread, counted instead of
     /// captured from the log because tracing interest is process-wide.
     static PERMISSION_WARNINGS_LOGGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static CONNECTED_INFO_LOGGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static FAILURE_WARNINGS_LOGGED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+#[cfg(test)]
+fn record_failure_warning() {
+    FAILURE_WARNINGS_LOGGED.with(|count| count.set(count.get() + 1));
+}
+
+#[cfg(not(test))]
+fn record_failure_warning() {}
 
 #[cfg(test)]
 mod tests {
@@ -1505,10 +1559,10 @@ mod tests {
 
     #[test]
     fn only_a_session_that_delivered_data_restarts_backoff() {
-        let ended = |published| {
+        let ended = |handed_over| {
             Err(SessionError::Ended {
                 status: Status::resource_exhausted("over the render bound"),
-                published,
+                handed_over,
             })
         };
         assert!(session_restarts_backoff(&Ok(())));
@@ -1569,12 +1623,20 @@ mod tests {
         )
         .await
         .expect("refused session ends");
-        let Err(SessionError::Ended { status, published }) = &outcome else {
+        let Err(SessionError::Ended {
+            status,
+            handed_over,
+        }) = &outcome
+        else {
             panic!("expected a failed subscription, got {outcome:?}");
         };
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-        assert!(!published);
-        assert!(!session_restarts_backoff(&outcome));
+        assert!(!handed_over);
+        assert!(!session_restarts_backoff(
+            &outcome,
+            Duration::ZERO,
+            Duration::ZERO
+        ));
         assert!(received.try_recv().is_err());
     }
 
@@ -1641,7 +1703,7 @@ mod tests {
                 matches!(
                     &outcome,
                     Err(SessionError::Ended {
-                        published: false,
+                        handed_over: false,
                         ..
                     })
                 ),
@@ -1992,6 +2054,7 @@ mod tests {
                     closed: Some(self.closed.clone()),
                 })));
             }
+            let _ = self.closed.send("second-accepted");
             let mut inbound = inbound;
             let received = self.received.clone();
             tokio::spawn(async move {
@@ -2041,14 +2104,24 @@ mod tests {
             1
         );
         assert_eq!(
-            advance_until_attempts(&attempts, 2, 600, Duration::from_millis(250)).await,
+            advance_until_attempts(&attempts, 2, 2600, Duration::from_millis(250)).await,
             2,
             "stalled session did not reconnect"
         );
+        let mut events = Vec::new();
+        for _ in 0..100 {
+            while let Ok(event) = closed.try_recv() {
+                events.push(event);
+            }
+            if events.len() >= 2 {
+                break;
+            }
+            advance_steps(1, Duration::from_millis(50)).await;
+        }
         assert_eq!(
-            closed.try_recv(),
-            Ok("first-closed"),
-            "the stalled connection's server stream was never torn down"
+            events,
+            vec!["first-closed", "second-accepted"],
+            "the stalled connection must close before the replacement is accepted"
         );
         let mut fresh_update = false;
         let mut fresh_sync = false;
@@ -2156,69 +2229,9 @@ mod tests {
         let mut manager = DialoutManager::new(service, BgpMetrics::new());
         manager.apply(&[target]);
         assert_eq!(
-            advance_until_attempts(&attempts, 2, 700, Duration::from_millis(250)).await,
+            advance_until_attempts(&attempts, 2, 2800, Duration::from_millis(250)).await,
             2,
             "a terminal subscription error behind blocked data did not recover"
-        );
-        manager.apply(&[]);
-        server.abort();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn repeated_stall_failures_grow_the_backoff() {
-        let (reservation, addr) = reserve_port(None);
-        let listener = reservation.listen(1024).expect("serve collector");
-        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let collector = NonReadingCollector {
-            attempts: attempts.clone(),
-        };
-        let server = tokio::spawn(async move {
-            let _ = tonic::transport::Server::builder()
-                .initial_stream_window_size(Some(16))
-                .initial_connection_window_size(Some(16))
-                .add_service(GnmiDialoutServer::new(collector))
-                .serve_with_incoming(TcpListenerStream::new(listener))
-                .await;
-        });
-        let mut target = test_target("stall-backoff", addr);
-        target.backoff_initial = Duration::from_secs(1);
-        target.backoff_max = Duration::from_secs(8);
-        target.subscriptions = build_subscription_list(
-            &[GLOBAL_AS_PATH.to_string()],
-            DialoutMode::Sample,
-            Duration::from_secs(1),
-        )
-        .expect("valid subscription");
-        let mut manager = DialoutManager::new(test_service(), BgpMetrics::new());
-        let start = tokio::time::Instant::now();
-        manager.apply(&[target]);
-        let mut seen = 0usize;
-        let mut times = Vec::new();
-        for _ in 0..2_000 {
-            let now_attempts = attempts.load(Ordering::SeqCst);
-            if now_attempts > seen {
-                for _ in seen..now_attempts {
-                    times.push(tokio::time::Instant::now().duration_since(start));
-                }
-                seen = now_attempts;
-            }
-            if seen >= 4 {
-                break;
-            }
-            advance_steps(1, Duration::from_millis(250)).await;
-        }
-        assert!(seen >= 4, "attempts {seen}");
-        let gaps: Vec<_> = times
-            .windows(2)
-            .map(|pair| pair[1].checked_sub(pair[0]).unwrap())
-            .collect();
-        assert!(
-            gaps[1] > gaps[0] + Duration::from_millis(500),
-            "second gap did not grow: {times:?}"
-        );
-        assert!(
-            gaps[2] > gaps[1] + Duration::from_millis(1500),
-            "third gap did not grow: {times:?}"
         );
         manager.apply(&[]);
         server.abort();
@@ -2237,8 +2250,10 @@ mod tests {
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
+        let (accepted_tx, accepted_rx) = tokio::sync::oneshot::channel();
         let server = tokio::spawn(async move {
             let (stream, _) = listener.accept().await.unwrap();
+            let _ = accepted_tx.send(());
             let _held = stream;
             std::future::pending::<()>().await;
         });
@@ -2250,15 +2265,23 @@ mod tests {
             key_file: None,
             server_name: Some("localhost".into()),
         });
-        let result =
-            tokio::time::timeout(CONNECT_TIMEOUT * 2, connect(&target, &mut Vec::new())).await;
+        let mut warnings = Vec::new();
+        let attempt = tokio::time::timeout(CONNECT_TIMEOUT * 2, connect(&target, &mut warnings));
+        tokio::pin!(attempt);
+        tokio::select! {
+            accepted = accepted_rx => accepted.expect("server accepted TCP"),
+            result = &mut attempt => panic!("connect finished before TCP accept: {result:?}"),
+        }
         assert!(
-            result.is_ok(),
-            "TLS accept without a handshake was unbounded"
+            tokio::time::timeout(Duration::from_secs(9), &mut attempt)
+                .await
+                .is_err(),
+            "connect did not wait for the TLS handshake"
         );
-        match result.unwrap() {
+        let result = attempt.await.expect("TLS handshake timeout was unbounded");
+        match result {
             Ok(_) => panic!("TLS handshake unexpectedly succeeded"),
-            Err(error) => assert!(error.contains("connect"), "{error}"),
+            Err(error) => assert!(error.contains("timed out after 10s"), "{error}"),
         }
         server.abort();
     }
