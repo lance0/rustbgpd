@@ -1,0 +1,26 @@
+[2026-12-20T07:37:16Z] reload 1 issued
+[2026-12-20T07:37:23Z] reload 1 complete
+[2026-12-20T07:47:25Z] reload 2 issued
+[2026-12-20T07:47:33Z] reload 2 complete
+[2026-12-20T07:57:33Z] reload 3 issued
+[2026-12-20T07:57:41Z] reload 3 complete
+[2026-12-20T08:07:41Z] trip 1 announce_over
+[2026-12-20T08:07:41Z] trip 1 torn_down
+[2026-12-20T08:07:41Z] trip 1 exceeded_total=1
+[2026-12-20T08:07:41Z] trip 1 countdown_ms=118887 action=restart
+[2026-12-20T08:09:41Z] trip 1 reestablished
+[2026-12-20T08:09:41Z] trip 1 reannounced
+[2026-12-20T08:09:42Z] trip 1 complete usage=400 limit=450 headroom=50
+[2026-12-20T08:09:43Z] reload 4 issued
+[2026-12-20T08:09:59Z] reload 4 complete
+[2026-12-20T08:20:00Z] reload 5 issued
+[2026-12-20T08:20:09Z] reload 5 complete
+[2026-12-20T08:30:10Z] reload 6 issued
+[2026-12-20T08:30:19Z] reload 6 complete
+[2026-12-20T08:40:19Z] trip 2 announce_over
+[2026-12-20T08:40:19Z] trip 2 torn_down
+[2026-12-20T08:40:20Z] trip 2 exceeded_total=2
+[2026-12-20T08:40:20Z] trip 2 countdown_ms=118838 action=restart
+[2026-12-20T08:42:19Z] trip 2 reestablished
+[2026-12-20T08:42:19Z] trip 2 reannounced
+[2026-12-20T08:42:19Z] trip 2 complete usage=400 limit=450 headroom=50
