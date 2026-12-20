@@ -118,8 +118,8 @@ The following shared surfaces remain **outside v1**:
   change the existing stable message-graph digests. The
   [VPN API contract](api.md#vpn-flowspec-controller-api) defines their
   scoped identity, single owner lease across RDs, guarded payload changes,
-  typed-or-raw RT reinjection and read-only capability probe. Its release
-  floor is unassigned; these additions do not promote VPN behavior to v1.
+  typed-or-raw RT reinjection and read-only capability probe. The first
+  release with this API was **0.82.0**. VPN behavior remains outside v1.
   The config and metric family labels `l3vpn_ipv4_flowspec` and
   `l3vpn_ipv6_flowspec`, policy values `vpnv4-flowspec` and
   `vpnv6-flowspec`, and their CLI surfaces also remain outside v1.

@@ -45,6 +45,11 @@ deliberately not translated — a wrong mechanical policy translation would
 be worse than the honest list; the sections below are the hand-translation
 map for exactly those stanzas.
 
+GoBGP FlowSpec families are outside the importer's unicast subset. Add
+them manually and [check negotiation and export](../explanation/use-cases.md#1-ddos-mitigation-flowspec--rtbh)
+before cutover. A clean config check cannot tell you which families a peer
+will negotiate.
+
 Because no policy is translated, the emitted `[global]` sets
 `ebgp_requires_policy = true` (ADR-0112) — a knob the source config did not
 ask for, so the import report says so and why. Every eBGP direction that
