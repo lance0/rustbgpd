@@ -323,12 +323,13 @@ in pages, route withdrawals during restart and policy changes are fixed, and
 the Linux FIB installer reads only v5 ownership files. See the [upgrade notes](../../CHANGELOG.md) before
 restarting. It publishes `rustbgpd-wire` 0.30.0, `rustbgpd-fsm` 0.17.0 and
 `rustbgpd-rpki` 0.12.0. It ships on its per-change regression tests and main
-CI. A 24-hour route-server flagship soak on commit `aa38905a8` passed
-all 22 gates: 1,000 clients with 400 routes each held through 48 reloads and
-6 planned max-prefix trips, RSS peaked at 680 MB, and the daemon log had no
-errors. The release adds one fix after that commit, for graceful shutdown of
-held families. A one-hour run on the exact release build then passed the same
-22 gates, with 6 reloads and 2 trips.
+CI. A [24-hour route-server flagship soak](../soaks/soak-rs-flagship-24h-2026-12-20.md)
+on commit `aa38905a8` passed all 22 gates: 1,000 clients with 400 routes each
+held through 48 reloads and 6 planned max-prefix trips, RSS peaked at 680 MB,
+and the daemon log had no errors. The release adds one fix after that commit,
+for graceful shutdown of held families. A [one-hour run on the exact release
+build](../soaks/soak-rs-flagship-24h-2026-12-20.md#one-hour-release-build-run)
+then passed the same 22 gates, with 6 reloads and 2 trips.
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this

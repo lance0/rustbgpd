@@ -63,7 +63,11 @@ resolved.
   consistent with the fix, not proof of it. The
   [v0.82.0 run](../soaks/soak-rs-flagship-24h-2026-11-08.md) had no bad
   `/readyz` samples; one of its 147 `doctor` runs hit the runner's 5 s timeout
-  during a reload and left no report, so the slow component is not known.
+  during a reload and left no report, so the slow component is not known. The
+  [2026-12-20 24-hour run](../soaks/soak-rs-flagship-24h-2026-12-20.md) on
+  untagged main `aa38905a8` had no bad `/readyz` samples and 147 of 147
+  `doctor` runs `ok`; its one-hour v0.88.0 release-build run had no bad
+  `/readyz` samples and 7 of 7 `doctor` runs `ok`.
   `bgp_readiness_probe_failures_total{reason}` names the failing component.
   Timing instrumentation supports investigation but does not establish that
   the underlying delay is fixed.
