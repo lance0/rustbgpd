@@ -29,8 +29,8 @@ measured window)
 ## Release relationship and shape
 
 The 24-hour run covers untagged main commit `aa38905a8`, between the v0.87.0
-and v0.88.0 release tags; the v0.88.0 tag is `f9bff90b9` on 2026-12-19, after
-this run began. **It covers `aa38905a8` only, not the v0.88.0 release build.**
+and v0.88.0 release tags; v0.88.0 was tagged on 2026-12-20 at `f9bff90b9`,
+after this run ended. **It covers `aa38905a8` only, not the v0.88.0 release build.**
 The dedicated soak-host shape is the same 8 vCPU / 15 GiB virtualized host
 used for the [2026-11-08 run](soak-rs-flagship-24h-2026-11-08.md); the
 archived run files do not record host shape.

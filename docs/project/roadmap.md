@@ -329,7 +329,8 @@ held through 48 reloads and 6 planned max-prefix trips, RSS peaked at 680 MB,
 and the daemon log had no errors. The release adds one fix after that commit,
 for graceful shutdown of held families. A [one-hour run on the exact release
 build](../soaks/soak-rs-flagship-24h-2026-12-20.md#one-hour-release-build-run)
-then passed the same 22 gates, with 6 reloads and 2 trips.
+then passed the same 22 gates, with 6 reloads and 2 trips; it is too short to
+judge memory growth.
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this
