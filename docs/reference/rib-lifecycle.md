@@ -1109,11 +1109,12 @@ changed sessions to the RIB, which moves them by one of three paths.
   the destination. Inventory comparison, membership and outbound commit
   still run together, and the batch replies after that work finishes.
   An occupied destination already has its table, and an authoritative batch
-  (or its paced per-member walk when the batch hands all members back, such as
-  a next-hop-only change) adopts a prepared table handed over from a clean
-  fallback instead of rebuilding it, retiring an emptied source table in pages. If another cohort finishes its initial
-  replay while the batch waits for a joining peer's table, the batch reuses
-  that table and builds only the missing destinations.
+  adopts a prepared table handed over from a clean fallback instead of
+  rebuilding it, retiring an emptied source table in pages when the whole
+  cohort moves together; the paced per-member walk also adopts that table when
+  the batch hands all members back (such as a next-hop-only change). If another
+  cohort finishes its initial replay while the batch waits for a joining peer's
+  table, the batch reuses that table and builds only the missing destinations.
   Below 10,000 winners, and
   for larger or more complex policies or batches spanning multiple groups,
   one turn builds any missing destination table, compares the tables and

@@ -1129,7 +1129,7 @@ fn two_term_filter(denied: u32, tag: u32) -> PolicyChain {
 /// both 2-term (`bounded_reload_policy == true`) and 10-term policies with
 /// prepared-table handover build the destination once, retire the emptied
 /// source table in pages (never synchronously in the commit turn), and keep
-/// peak single-turn checkpoints strictly below the non-handover (`main`) value.
+/// peak single-turn checkpoints at or below the non-handover (`main`) value.
 #[tokio::test]
 #[expect(
     clippy::too_many_lines,
@@ -1400,35 +1400,27 @@ async fn two_source_groups_in_one_reload_with_one_handed_over_table_retire_both_
     let source_b = manager.grouped_member_of(peers_b[0]).unwrap();
     assert_ne!(source_a, source_b);
 
-    let (tx, rx) = mpsc::channel(64);
-    manager.rx = rx;
     let work_before = group_work();
-    let actor = tokio::spawn(manager.run_actor());
 
     // Prepare + Clean fallback for cohort A only, handing its prepared table forward.
-    let (reply, prep_rx) = oneshot::channel();
-    tx.send(RibUpdate::PrepareExportPolicyDestination {
-        preparation: Some(batch_id),
-        peer: peers_a[0],
-        export_policy: Some(new_a.clone()),
-        reply,
-    })
-    .await
-    .unwrap();
+    let (reply, mut prep_rx) = oneshot::channel();
+    manager.prepare_export_policy_destination(Some(batch_id), peers_a[0], Some(&new_a), reply);
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
     assert_eq!(
-        prep_rx.await.unwrap(),
+        prep_rx.try_recv().unwrap(),
         Ok(DestinationPreparation::InventoryRejected)
     );
-    let (reply, clean_rx) = oneshot::channel();
-    tx.send(RibUpdate::ReplacePeerExportPolicies {
+    let (reply, mut clean_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
         preparation: Some(CohortPreparation::Initial(batch_id)),
         replacements: batch_replacements(&peers_a, &new_a),
         reply,
-    })
-    .await
-    .unwrap();
+    });
+    let mut manager = run_clean_to_completion(manager).await;
     assert_eq!(
-        clean_rx.await.unwrap().unwrap(),
+        clean_rx.try_recv().unwrap().unwrap(),
         ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
             prepared_batch: Some(batch_id),
         }
@@ -1437,20 +1429,30 @@ async fn two_source_groups_in_one_reload_with_one_handed_over_table_retire_both_
     // Move BOTH source groups in one authoritative batch (A first, then B).
     let mut combined = batch_replacements(&peers_a, &new_a);
     combined.extend(batch_replacements(&peers_b, &new_b));
-    let (reply, auth_rx) = oneshot::channel();
-    tx.send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+    let (reply, mut auth_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
         replacements: combined,
         reply,
-    })
-    .await
-    .unwrap();
-    let mut remaining = auth_rx.await.unwrap().unwrap();
+    });
+    let mut remaining = auth_rx.try_recv().unwrap().unwrap();
+    assert_eq!(
+        remaining, peers_b,
+        "cohort B must be exactly the residual cohort while source A owns the retirement slot"
+    );
+    assert_eq!(
+        manager.transition_source_retiring(),
+        Some(source_a),
+        "source A must be the exact group retiring in pages"
+    );
     for (writer, view) in all_writers.iter_mut().zip(&mut views) {
         apply_wire_updates(writer, view);
     }
 
-    // Any residual members (cohort B deferred while source A retires in pages)
-    // finish via the normal paced walk.
+    // Drive the real actor to finish source A's paged retirement and apply
+    // cohort B via the normal paced walk.
+    let (tx, rx) = mpsc::channel(64);
+    manager.rx = rx;
+    let actor = tokio::spawn(manager.run_actor());
     let mut cost = None;
     while !remaining.is_empty() {
         let batch: Vec<_> = remaining
@@ -1585,17 +1587,43 @@ async fn member_departure_during_paged_source_retirement_leaves_no_table_and_fre
         manager.advance_optional_destination_retirement();
         assert_eq!(manager.transition_source_retiring(), Some(source));
 
-        // Now depart one member (or all members) while source retirement is still active.
+        // Depart one member (or all members) through normal primary admission
+        // and verify the departure took effect WHILE source retirement is still active.
         let departing = if drop_all { &peers[..] } else { &peers[..1] };
-        let (tx, rx) = mpsc::channel(32);
-        manager.rx = rx;
         for &peer in departing {
-            tx.try_send(RibUpdate::PeerDown {
-                peer,
-                session_id: 0,
-            })
-            .unwrap();
+            let admitted = manager
+                .admit_primary(RibUpdate::PeerDown {
+                    peer,
+                    session_id: 0,
+                })
+                .expect("PeerDown must be admitted while source retirement is active");
+            manager.handle_update(admitted);
         }
+        assert_eq!(
+            manager.transition_source_retiring(),
+            Some(source),
+            "source retirement must still be active after the departure"
+        );
+        for &peer in departing {
+            assert!(
+                manager.grouped_member_of(peer).is_none(),
+                "departed member must already be removed while retirement is active"
+            );
+            assert!(!manager.outbound_peers.contains_key(&peer));
+        }
+        if drop_all {
+            assert!(
+                !manager.group_ribs.contains_key(&dest),
+                "emptied destination must already be removed while retirement is active"
+            );
+        } else {
+            assert_eq!(manager.group_ribs[&dest].members.len(), MEMBERS - 1);
+        }
+
+        // Now finish draining the remaining source retirement pages and exact-id
+        // settlement through the real actor.
+        let (tx, rx) = mpsc::channel(8);
+        manager.rx = rx;
         tx.try_send(RibUpdate::DiscardPreparedExportPolicyDestination {
             peer: peers[0],
             export_policy: Some(new.clone()),
