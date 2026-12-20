@@ -420,6 +420,11 @@ impl ExportMemo {
             partition.intern(&mut attrs);
         }
         if entry.modified.len() < max_outcomes {
+            // A whole reload can hold one edit per source. Avoid Vec's
+            // four-slot first allocation; distinct edits still grow normally.
+            if entry.modified.is_empty() {
+                entry.modified.reserve_exact(1);
+            }
             entry
                 .modified
                 .push((mods.clone(), Arc::clone(&attrs), nh.clone()));
@@ -727,6 +732,61 @@ mod tests {
         // Same content from the same source: shared.
         let (a2, _) = memo.apply(&r1, &med100);
         assert!(Arc::ptr_eq(&a.attributes, &a2.attributes));
+    }
+
+    #[test]
+    fn shared_export_chain_needs_one_outcome_slot_per_source() {
+        let sources: Vec<_> = (1..=64).map(|n| route(AttrSet::new(attrs(n)))).collect();
+        let edit = RouteModifications {
+            communities_add: vec![0xFDE8_03E7],
+            ..Default::default()
+        };
+        let slots = |peers, render_path, attach_partition| {
+            let mut memo = ExportMemo::default();
+            let mut partition = ExportIntern::default();
+            if attach_partition {
+                memo.attach(&mut partition);
+            }
+            if render_path {
+                for source in &sources {
+                    memo.aspath_str(source);
+                }
+                assert!(memo.entries.values().all(|e| e.modified.capacity() == 0));
+            }
+            for source in &sources {
+                let (first, _) = memo.apply(source, &edit);
+                for _ in 1..peers {
+                    let (hit, _) = memo.apply(source, &edit);
+                    assert!(Arc::ptr_eq(&hit.attributes, &first.attributes));
+                }
+            }
+            assert_eq!(memo.outcomes(), sources.len());
+            let capacity = memo
+                .entries
+                .values()
+                .map(|e| e.modified.capacity())
+                .sum::<usize>();
+            let other = RouteModifications {
+                set_med: Some(200),
+                ..Default::default()
+            };
+            let (second, _) = memo.apply(&sources[0], &other);
+            assert!(second.attributes.contains(&PathAttribute::Med(200)));
+            assert_eq!(memo.outcomes(), sources.len() + 1);
+            capacity
+        };
+        for peers in [8, 32] {
+            assert_eq!(
+                [
+                    slots(peers, true, false),
+                    slots(peers, false, false),
+                    slots(peers, false, true),
+                    slots(peers, true, true),
+                ],
+                [sources.len(); 4],
+                "{peers} peers: rendered, fresh, attached fresh, attached rendered"
+            );
+        }
     }
 
     #[test]
