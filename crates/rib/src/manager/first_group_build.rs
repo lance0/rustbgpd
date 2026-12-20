@@ -38,13 +38,10 @@ use crate::update::{DatasetSwap, RibUpdate};
 /// the waiting command sooner under input that does not stop.
 pub(super) const BEHIND_TURNS_BEFORE_SEAL: u16 = 64;
 
-/// Paced per-client-best attempts a founder may lose to repair-log overflow
-/// before it takes the synchronous build. One restart absorbs a single burst,
-/// such as a source's full table arriving as the build starts. A second
-/// overflow means ingest outruns the candidate repairs (about a dozen prefixes
-/// per poll against 1,024-route chunks); another restart would only repeat
-/// discovery, so the founder accepts the parent's one-turn build instead.
-pub(super) const PCB_OVERFLOW_RESTARTS: u8 = 1;
+/// Leave room for several peers finishing GR during a single-best build.
+/// Per-client ranking can fall behind on ordinary ingest, so retry it once.
+const SINGLE_BEST_OVERFLOW_RESTARTS: u8 = 3;
+const PCB_OVERFLOW_RESTARTS: u8 = 1;
 
 #[cfg(any(test, feature = "bench-internals"))]
 thread_local! {
@@ -1226,13 +1223,19 @@ impl RibManager {
             let Some(&peer) = self.pending_initial_registrations.get(*search) else {
                 return;
             };
-            *search += 1;
             if self.authoritative_registration_due(peer) {
+                // Keep this position until the batch drains. Otherwise two
+                // waiters can alternate forever on admission and completion,
+                // with only the other waiter seeing a batch boundary.
+                if !self.pending_route_batches.is_empty() {
+                    return;
+                }
                 self.pending_initial_registrations
                     .retain(|&queued| queued != peer);
                 self.complete_deferred_registration(peer);
                 return;
             }
+            *search += 1;
             self.defer_first_group_registration(peer);
             if self.first_group_build.is_none() {
                 return;
@@ -1352,11 +1355,8 @@ impl RibManager {
             if writer_wait {
                 self.seal_first_group_commit_frontier();
             }
-            if current
-                && job.pcb.is_some()
-                && self.loc_rib.registration_scan_status() == RegistrationScanStatus::Overflow
-            {
-                self.count_pcb_build_overflow(&job);
+            if current && job.writer.is_none() && cause == PacedFallbackCause::ScanRepairLimit {
+                self.count_founder_overflow(&job);
             }
             job.stop_scan(&mut self.loc_rib);
             job.phase = FirstGroupPhase::Retiring;
@@ -1484,20 +1484,18 @@ impl RibManager {
     /// otherwise only retry the paced build, so under input that never drains
     /// it would wait forever. Complete it at a route-batch boundary.
     fn authoritative_registration_due(&self, peer: PeerId) -> bool {
-        self.pending_route_batches.is_empty()
+        self.live_sessions
+            .get(&peer)
+            .and_then(|sessions| sessions.last())
+            .is_some_and(|record| {
+                record.registration_wait_since.is_some() && record.registration_policy_fallback
+            })
             && !self.registration_waits_for_optional_destination(peer)
-            && self
-                .live_sessions
-                .get(&peer)
-                .and_then(|sessions| sessions.last())
-                .is_some_and(|record| {
-                    record.registration_wait_since.is_some() && record.registration_policy_fallback
-                })
     }
 
     // Past the restart bound, sustained ingest completes the founder
     // through the one-turn `ensure_group_table`. LAN-3470 paces it instead.
-    fn count_pcb_build_overflow(&mut self, job: &FirstGroupBuild) {
+    fn count_founder_overflow(&mut self, job: &FirstGroupBuild) {
         let Some(record) = self
             .live_sessions
             .get_mut(&job.peer)
@@ -1506,12 +1504,15 @@ impl RibManager {
         else {
             return;
         };
-        record.registration_pcb_overflows = record.registration_pcb_overflows.saturating_add(1);
-        if record.registration_pcb_overflows > PCB_OVERFLOW_RESTARTS {
+        record.registration_overflows = record.registration_overflows.saturating_add(1);
+        let restarts = if job.pcb.is_some() {
+            PCB_OVERFLOW_RESTARTS
+        } else {
+            SINGLE_BEST_OVERFLOW_RESTARTS
+        };
+        if record.registration_overflows > restarts {
             record.registration_policy_fallback = true;
-            tracing::debug!(peer = %job.peer, "per-client-best build overflowed again; using the synchronous build");
-            #[cfg(test)]
-            super::slice_timing::record_work("pcb_build_overflow_fallback", 1);
+            tracing::debug!(peer = %job.peer, "first group build overflowed again; using the synchronous build");
         }
     }
 

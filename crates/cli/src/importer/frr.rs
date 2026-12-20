@@ -23,6 +23,7 @@ const BENIGN_TOP: &[&str] = &[
     "line vty",
     "password ",
     "enable password",
+    "enable secret",
     "agentx",
     "end",
     "exit",
@@ -244,7 +245,8 @@ pub fn parse(input: &str) -> Model {
     model
 }
 
-fn skip(model: &mut Model, line: usize, stanza: String, guidance: impl Into<String>) {
+fn skip(model: &mut Model, line: usize, mut stanza: String, guidance: impl Into<String>) {
+    super::redact_secret_line(&mut stanza);
     model.skips.push(Skip {
         line: Some(line),
         stanza,

@@ -1157,6 +1157,8 @@ pub struct ServeConfig {
     pub router_id: String,
     /// BGP listen port (typically 179).
     pub listen_port: u32,
+    /// BGP socket addresses actually bound at startup.
+    pub bound_listeners: Vec<SocketAddr>,
     /// Shared metrics registry for Prometheus exposition.
     pub metrics: BgpMetrics,
     /// Daemon start time for uptime calculation.
@@ -1780,8 +1782,9 @@ async fn run_listener(
 ) -> Result<(), String> {
     let asn = config.asn;
     let router_id = config.router_id;
-    let listen_port = config.listen_port;
     let metrics = config.metrics;
+    let global = GlobalService::new(asn, router_id.clone(), config.listen_port, metrics.clone())
+        .with_bound_listeners(&config.bound_listeners);
     let start_time = config.start_time;
     let peer_mgr_readiness_tx = config.peer_mgr_readiness_tx;
     let peer_mgr_operator_tx = config.peer_mgr_operator_tx;
@@ -1865,7 +1868,7 @@ async fn run_listener(
                 Arc::clone(&injection_leases),
                 asn,
                 router_id,
-                listen_port,
+                global,
                 metrics,
                 start_time,
                 mrt_trigger_tx,
@@ -1940,7 +1943,7 @@ async fn run_listener(
                 Arc::clone(&injection_leases),
                 asn,
                 router_id,
-                listen_port,
+                global,
                 metrics,
                 start_time,
                 mrt_trigger_tx,
@@ -2022,7 +2025,7 @@ async fn run_tcp_listener(
     injection_leases: Arc<rustbgpd_rib::injection_lease::InjectionLeases>,
     asn: u32,
     router_id: String,
-    listen_port: u32,
+    global: GlobalService,
     metrics: BgpMetrics,
     start_time: tokio::time::Instant,
     mrt_trigger_tx: Option<MrtTriggerTx>,
@@ -2241,7 +2244,7 @@ async fn run_tcp_listener(
         interceptor.clone(),
     ));
     routes.add_service(GlobalServiceServer::with_interceptor(
-        GlobalService::new(asn, router_id.clone(), listen_port, metrics.clone()),
+        global,
         interceptor.clone(),
     ));
     routes.add_service(ConfigServiceServer::with_interceptor(
@@ -2359,7 +2362,7 @@ async fn run_uds_listener(
     injection_leases: Arc<rustbgpd_rib::injection_lease::InjectionLeases>,
     asn: u32,
     router_id: String,
-    listen_port: u32,
+    global: GlobalService,
     metrics: BgpMetrics,
     start_time: tokio::time::Instant,
     mrt_trigger_tx: Option<MrtTriggerTx>,
@@ -2535,7 +2538,7 @@ async fn run_uds_listener(
         interceptor.clone(),
     ));
     routes.add_service(GlobalServiceServer::with_interceptor(
-        GlobalService::new(asn, router_id.clone(), listen_port, metrics.clone()),
+        global,
         interceptor.clone(),
     ));
     routes.add_service(ConfigServiceServer::with_interceptor(
@@ -2663,7 +2666,6 @@ fn bind_uds_listener_inner(
     }
     // Validate both sockaddr lengths before inspecting or removing an existing
     // endpoint. Binding through procfs keeps every operation beneath this fd.
-    UnixAddr::new(path).map_err(|error| format!("invalid socket path: {error}"))?;
     let directory = prepare_uds_parent(path)?;
     let name = path.file_name().ok_or("socket path has no filename")?;
     let anchored_path =
@@ -2721,14 +2723,12 @@ fn bind_uds_listener_inner(
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_uds_parent(path: &Path) -> Result<File, String> {
-    use nix::errno::Errno;
-    use nix::fcntl::{OFlag, open, openat};
-    use nix::sys::stat::{Mode, mkdirat};
-    use nix::unistd::geteuid;
+fn uds_parent_path(path: &Path) -> Result<&Path, String> {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
 
+    nix::sys::socket::UnixAddr::new(path)
+        .map_err(|error| format!("invalid socket path: {error}"))?;
     let last = path
         .as_os_str()
         .as_bytes()
@@ -2744,6 +2744,18 @@ fn prepare_uds_parent(path: &Path) -> Result<File, String> {
     {
         return Err("socket path must not contain '..' components".to_string());
     }
+    Ok(parent)
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_uds_parent(path: &Path) -> Result<File, String> {
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::{Mode, mkdirat};
+    use nix::unistd::geteuid;
+    use std::path::Component;
+
+    let parent = uds_parent_path(path)?;
     let flags = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
     let mut directory = File::from(
         open(Path::new("/"), flags, Mode::empty())
@@ -2755,7 +2767,12 @@ fn prepare_uds_parent(path: &Path) -> Result<File, String> {
         let Component::Normal(name) = component else {
             continue;
         };
-        validate_uds_directory(&directory, &traversed, owner, false)?;
+        validate_uds_directory(
+            &uds_metadata(&directory, &traversed)?,
+            &traversed,
+            owner,
+            false,
+        )?;
         traversed.push(name);
         let fd = match openat(&directory, name, flags, Mode::empty()) {
             Err(Errno::ENOENT) => {
@@ -2780,7 +2797,7 @@ fn prepare_uds_parent(path: &Path) -> Result<File, String> {
         })?;
         directory = File::from(fd);
     }
-    validate_uds_directory(&directory, parent, owner, true)?;
+    validate_uds_directory(&uds_metadata(&directory, parent)?, parent, owner, true)?;
     // O_PATH traverses execute-only ancestors without requiring read access.
     // The final directory needs a readable descriptor for flock.
     openat(
@@ -2794,24 +2811,76 @@ fn prepare_uds_parent(path: &Path) -> Result<File, String> {
 }
 
 #[cfg(target_os = "linux")]
+fn uds_metadata(directory: &File, path: &Path) -> Result<std::fs::Metadata, String> {
+    directory
+        .metadata()
+        .map_err(|error| format!("failed to stat parent {}: {error}", path.display()))
+}
+
+/// Inspect the existing part of the socket path without creating or locking it.
+/// An ownership mismatch or inaccessible path can mean a different service
+/// account. Return a note in that case, even for a strict configuration check.
+///
+/// # Errors
+/// Returns the startup diagnostic for an invalid path or unsafe local directory.
+#[cfg(target_os = "linux")]
+pub fn check_uds_parent(path: &Path) -> Result<Option<String>, String> {
+    check_uds_parent_for_uid(path, nix::unistd::geteuid().as_raw())
+}
+
+#[cfg(target_os = "linux")]
+fn check_uds_parent_for_uid(path: &Path, owner: u32) -> Result<Option<String>, String> {
+    let parent = uds_parent_path(path)?;
+    let mut note = None;
+    let mut current = PathBuf::new();
+    for component in parent.components() {
+        current.push(component);
+        let metadata = match std::fs::symlink_metadata(&current) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(error) => {
+                return Ok(Some(format!(
+                    "cannot inspect {}: {error}",
+                    current.display()
+                )));
+            }
+        };
+        let immediate = current == parent;
+        if let Err(error) = validate_uds_directory(&metadata, &current, owner, immediate) {
+            if !uds_directory_mode_safe(&metadata, immediate) {
+                return Err(error);
+            }
+            note.get_or_insert(error);
+        }
+    }
+    Ok(note)
+}
+
+#[cfg(target_os = "linux")]
+fn uds_directory_mode_safe(metadata: &std::fs::Metadata, socket_parent: bool) -> bool {
+    metadata.is_dir()
+        && (metadata.mode() & 0o022 == 0 || (!socket_parent && metadata.mode() & 0o1000 != 0))
+}
+
+#[cfg(target_os = "linux")]
+fn uds_owner_trusted(uid: u32, owner: u32, socket_parent: bool) -> bool {
+    uid == owner || (!socket_parent && uid == 0)
+}
+
+#[cfg(target_os = "linux")]
 fn validate_uds_directory(
-    directory: &File,
+    metadata: &std::fs::Metadata,
     path: &Path,
     owner: u32,
     socket_parent: bool,
 ) -> Result<(), String> {
-    let metadata = directory
-        .metadata()
-        .map_err(|error| format!("failed to stat parent {}: {error}", path.display()))?;
     // Every child is checked on the next iteration (or as the final parent).
     // Sticky ancestors therefore only contain a root/daemon-owned path entry;
     // another uid cannot rename that subtree, even through a writable /tmp.
-    let trusted_owner = metadata.uid() == owner || (!socket_parent && metadata.uid() == 0);
-    let trusted_mode =
-        metadata.mode() & 0o022 == 0 || (!socket_parent && metadata.mode() & 0o1000 != 0);
-    if !metadata.is_dir() || !trusted_owner || !trusted_mode {
+    let trusted_owner = uds_owner_trusted(metadata.uid(), owner, socket_parent);
+    if !trusted_owner || !uds_directory_mode_safe(metadata, socket_parent) {
         return Err(format!(
-            "unsafe {} {}: directory must be {}owned and {}; uid={}, mode={:o}",
+            "unsafe {} {}: directory must be {}owned and {}; uid={}, mode={:o}; {}",
             if socket_parent {
                 "socket parent"
             } else {
@@ -2830,6 +2899,11 @@ fn validate_uds_directory(
             },
             metadata.uid(),
             metadata.mode() & 0o7777,
+            if trusted_owner && metadata.is_dir() && metadata.mode() & 0o1000 == 0 {
+                "for a private directory, run chmod go-w on it"
+            } else {
+                "choose a private directory owned by the daemon user (mkdir -m 700)"
+            },
         ));
     }
     Ok(())
@@ -3256,6 +3330,7 @@ mod tests {
         let path = ancestor.join("private/new/grpc.sock");
         let error = bind_uds_listener(&path, 0o600).err().unwrap();
         assert!(error.contains("unsafe ancestor"), "{error}");
+        assert!(error.contains("chmod go-w"), "{error}");
         assert!(!ancestor.join("private").exists());
 
         // Sticky shared ancestors are safe when the next component is owned
@@ -3293,10 +3368,31 @@ mod tests {
     fn uds_rejects_a_socket_directly_in_shared_tmp() {
         // Historical examples used /tmp/name.sock. Sticky /tmp protects an
         // owned child directory, but is not an acceptable immediate parent.
-        let error = prepare_uds_parent(Path::new("/tmp/rustbgpd-uds-boundary.sock"))
-            .err()
-            .unwrap();
+        let path = Path::new("/tmp/rustbgpd-uds-boundary.sock");
+        let error = prepare_uds_parent(path).unwrap_err();
         assert!(error.contains("unsafe socket parent /tmp"), "{error}");
+        let error = check_uds_parent_for_uid(path, 1).unwrap_err();
+        assert!(error.contains("unsafe socket parent /tmp"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uds_check_continues_after_an_ownership_note() {
+        let temp = uds_test_directory();
+        let uid = temp.path().metadata().unwrap().uid();
+        if uid == 0 {
+            // Root-owned ancestors are trusted for every daemon UID.
+            return;
+        }
+        let other = uid.wrapping_add(1);
+        let child = temp.path().join("shared");
+        let path = child.join("grpc.sock");
+        let note = check_uds_parent_for_uid(&path, other).unwrap().unwrap();
+        assert!(note.contains("unsafe ancestor"), "{note}");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let error = check_uds_parent_for_uid(&path, other).unwrap_err();
+        assert!(error.contains("unsafe socket parent"), "{error}");
     }
 
     #[cfg(target_os = "linux")]
@@ -3307,12 +3403,12 @@ mod tests {
         assert_eq!(root_metadata.uid(), 0);
         // An ordinary root-owned ancestor is trusted for an unprivileged
         // daemon, but the final socket directory must belong to that daemon.
-        validate_uds_directory(&root, Path::new("/"), 1, false).unwrap();
-        assert!(validate_uds_directory(&root, Path::new("/"), 1, true).is_err());
+        validate_uds_directory(&root_metadata, Path::new("/"), 1, false).unwrap();
+        assert!(validate_uds_directory(&root_metadata, Path::new("/"), 1, true).is_err());
 
         let temp = uds_test_directory();
-        let directory = File::open(temp.path()).unwrap();
-        let actual_uid = directory.metadata().unwrap().uid();
+        let directory = std::fs::metadata(temp.path()).unwrap();
+        let actual_uid = directory.uid();
         let other_uid = actual_uid.wrapping_add(1);
         assert!(validate_uds_directory(&directory, temp.path(), other_uid, true).is_err());
         if actual_uid != 0 {

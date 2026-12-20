@@ -10,6 +10,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs;
 use std::io::Write;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -288,10 +289,11 @@ struct HealthSnapshot {
 }
 
 #[derive(Serialize)]
-struct GlobalSnapshot {
+struct GlobalSnapshot<'a> {
     asn: u32,
     router_id: String,
     listen_port: u32,
+    bound_listeners: &'a [String],
     tcp_ao_support: String,
     tcp_ao_detail: String,
 }
@@ -3180,21 +3182,89 @@ fn listener_probe_hosts(document: &toml::Value, daemon_address: &str) -> Vec<Str
     }
 }
 
+// A hostname does not tell us which family the TCP probe will use.
+fn wildcard_probe_port(bound: &[SocketAddr]) -> Result<u16, Check> {
+    let mut sockets = bound.iter().filter(|addr| addr.ip().is_unspecified());
+    if let Some(socket) = sockets.next()
+        && sockets.all(|other| other.port() == socket.port())
+    {
+        return Ok(socket.port());
+    }
+    Err(Check {
+        name: "bgp.listener".to_string(),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "skipped TCP probe: no single wildcard port for the remote hostname; rustbgpd reported these startup binds: {bound:?}"
+        ),
+    })
+}
+
 async fn listener_reachability_check(
     document: &toml::Value,
     daemon_address: &str,
     port: u16,
+    bound: &[SocketAddr],
 ) -> Check {
     let local = local_daemon(daemon_address);
     let explicit = config_value(document, &["global", "listen_addresses"]).is_some();
     let hosts = listener_probe_hosts(document, daemon_address);
     let mut tasks = Vec::new();
     let mut checks = Vec::new();
+    // Port zero lets the kernel choose a different port for each socket.
+    let binding = |ip| {
+        bound
+            .iter()
+            .find(|addr| addr.ip() == ip && (port == 0 || addr.port() == port))
+    };
+    let v4 = IpAddr::V4(Ipv4Addr::UNSPECIFIED);
+    let v6 = IpAddr::V6(Ipv6Addr::UNSPECIFIED);
+    // A remote wildcard probe targets just the management host, but even
+    // there we can report a failed startup bind on the other family.
+    if !explicit && !bound.is_empty() {
+        for ip in [v4, v6] {
+            if binding(ip).is_none() {
+                checks.push(missing_listener(
+                    SocketAddr::new(ip, port),
+                    CheckStatus::Warn,
+                ));
+            }
+        }
+    }
     for host in hosts {
-        let ip = host.parse::<std::net::IpAddr>().ok();
+        let ip = host.parse::<IpAddr>().ok();
+        let mut probe_port = port;
+        if !bound.is_empty()
+            && let Some(ip) = ip
+        {
+            let expected = if explicit {
+                ip
+            } else if ip.is_ipv4() {
+                v4
+            } else {
+                v6
+            };
+            let Some(socket) = binding(expected) else {
+                if explicit {
+                    checks.push(missing_listener(
+                        SocketAddr::new(ip, port),
+                        CheckStatus::Fail,
+                    ));
+                }
+                continue;
+            };
+            probe_port = socket.port();
+        } else if !bound.is_empty() && port == 0 {
+            probe_port = match wildcard_probe_port(bound) {
+                Ok(actual) => actual,
+                Err(check) => {
+                    checks.push(check);
+                    continue;
+                }
+            };
+        }
         let addr = ip.map_or_else(
-            || format!("{host}:{port}"),
-            |ip| std::net::SocketAddr::new(ip, port).to_string(),
+            || format!("{host}:{probe_port}"),
+            |ip| SocketAddr::new(ip, probe_port).to_string(),
         );
         if !local && ip.is_some_and(|ip| ip.is_loopback()) {
             checks.push(Check {
@@ -3206,7 +3276,13 @@ async fn listener_reachability_check(
         }
         let spec = ProbeSpec {
             name: "bgp.listener".to_string(),
-            label: "BGP listener".to_string(),
+            label: if bound.is_empty() || ip.is_none() {
+                "TCP endpoint (owner unverified)".to_string()
+            } else if explicit {
+                "TCP endpoint (bound at startup; current owner unverified)".to_string()
+            } else {
+                "TCP endpoint (wildcard bound at startup; current owner unverified)".to_string()
+            },
             addr,
             advice: if local {
                 "check the daemon log for listener bind errors (a port below 1024 needs CAP_NET_BIND_SERVICE)"
@@ -3229,11 +3305,27 @@ async fn listener_reachability_check(
     listener_probe_summary(checks, task_failed, explicit)
 }
 
+fn missing_listener(address: SocketAddr, status: CheckStatus) -> Check {
+    Check {
+        name: "bgp.listener".to_string(),
+        status,
+        detail: format!(
+            "rustbgpd did not bind {address} at startup; {} may be unavailable on the daemon host, or another process may hold the port; check the daemon log",
+            if address.is_ipv4() { "IPv4" } else { "IPv6" }
+        ),
+    }
+}
+
 fn listener_probe_summary(checks: Vec<Check>, task_failed: bool, explicit: bool) -> Check {
     let status = if checks.is_empty() || task_failed {
         CheckStatus::Fail
     } else if !explicit && checks.iter().any(|check| check.status == CheckStatus::Ok) {
-        CheckStatus::Ok
+        // Either family can serve, but a known missing bind is still a warning.
+        if checks.iter().any(|check| check.status == CheckStatus::Warn) {
+            CheckStatus::Warn
+        } else {
+            CheckStatus::Ok
+        }
     } else if checks.iter().any(|check| check.status == CheckStatus::Fail) {
         CheckStatus::Fail
     } else if checks.iter().any(|check| check.status == CheckStatus::Warn) {
@@ -3271,6 +3363,7 @@ async fn reachability_checks(
     daemon_reachable: bool,
     daemon_address: &str,
     document: &toml::Value,
+    bound: &[SocketAddr],
 ) -> Vec<Check> {
     let mut specs = Vec::new();
     for addr in config_addresses(document, &["rpki", "cache_servers"]) {
@@ -3328,7 +3421,7 @@ async fn reachability_checks(
         .collect();
     let mut checks = Vec::new();
     if daemon_reachable && let Some(port) = config_listen_port(document) {
-        checks.push(listener_reachability_check(document, daemon_address, port).await);
+        checks.push(listener_reachability_check(document, daemon_address, port, bound).await);
     }
     checks.extend(collect_probe_tasks(tasks).await.0);
     checks
@@ -4691,6 +4784,7 @@ async fn run_with_deadlines(
     let daemon_local = local_daemon(opts.daemon_address);
     let mut daemon_version: Option<String> = None;
     let mut local_asn = None;
+    let mut bound_listeners = Vec::new();
     let mut state_dir: Option<String> = None;
     let mut effective_toml: Option<String> = None;
     let mut effective_config: Option<toml::Value> = None;
@@ -4809,6 +4903,11 @@ async fn run_with_deadlines(
                 Ok(resp) => {
                     let global_state = resp.into_inner();
                     local_asn = Some(global_state.asn);
+                    bound_listeners = global_state
+                        .bound_listeners
+                        .iter()
+                        .filter_map(|addr| addr.parse::<SocketAddr>().ok())
+                        .collect();
                     tcp_ao_support = global_state.tcp_ao_support;
                     bundle.add_json(
                         "system/global.json",
@@ -4816,6 +4915,7 @@ async fn run_with_deadlines(
                             asn: global_state.asn,
                             router_id: global_state.router_id,
                             listen_port: global_state.listen_port,
+                            bound_listeners: &global_state.bound_listeners,
                             tcp_ao_support: tcp_ao_support_label(global_state.tcp_ao_support)
                                 .to_string(),
                             tcp_ao_detail: redact_text(&global_state.tcp_ao_detail),
@@ -5664,8 +5764,13 @@ async fn run_with_deadlines(
                     let check = listener_bind_check(document, port);
                     reporter.record(check.name, check.status, check.detail)?;
                 }
-                for check in
-                    reachability_checks(daemon_reachable, opts.daemon_address, document).await
+                for check in reachability_checks(
+                    daemon_reachable,
+                    opts.daemon_address,
+                    document,
+                    &bound_listeners,
+                )
+                .await
                 {
                     reporter.record(check.name, check.status, check.detail)?;
                 }
@@ -9680,14 +9785,15 @@ paths = ["x"]
             dead.port()
         ))
         .unwrap();
-        let checks = reachability_checks(true, "unix:///run/rustbgpd/grpc.sock", &targets).await;
+        let checks =
+            reachability_checks(true, "unix:///run/rustbgpd/grpc.sock", &targets, &[dead]).await;
         let healthy = toml::from_str(&format!(
             "[global]\nlisten_port = {}\nlisten_addresses = ['{bind_ip}']",
             live.port()
         ))
         .unwrap();
         let healthy_checks =
-            reachability_checks(true, "unix:///run/rustbgpd/grpc.sock", &healthy).await;
+            reachability_checks(true, "unix:///run/rustbgpd/grpc.sock", &healthy, &[live]).await;
         assert_eq!(
             healthy_checks[0].status,
             CheckStatus::Ok,
@@ -9695,7 +9801,32 @@ paths = ["x"]
             healthy_checks[0].detail
         );
         assert!(healthy_checks[0].detail.contains(&live.to_string()));
+        assert!(healthy_checks[0].detail.contains("bound at startup"));
+        assert!(
+            healthy_checks[0]
+                .detail
+                .contains("current owner unverified")
+        );
         assert!(!healthy_checks[0].detail.contains("127.0.0.1:"));
+        let unbound = listener_reachability_check(
+            &healthy,
+            "unix:///run/rustbgpd/grpc.sock",
+            live.port(),
+            &[dead],
+        )
+        .await;
+        assert_eq!(unbound.status, CheckStatus::Fail, "{}", unbound.detail);
+        assert!(unbound.detail.contains("did not bind"));
+        let legacy = listener_reachability_check(
+            &healthy,
+            "unix:///run/rustbgpd/grpc.sock",
+            live.port(),
+            &[],
+        )
+        .await;
+        assert_eq!(legacy.status, CheckStatus::Ok, "{}", legacy.detail);
+        assert!(legacy.detail.contains("owner unverified"));
+        assert!(!legacy.detail.contains("BGP listener"));
         let non_loopback = toml::from_str(include_str!(
             "../../tests/fixtures/doctor/explicit-listener.toml"
         ))
@@ -10300,13 +10431,39 @@ paths = ["x"]
     }
 
     #[tokio::test]
+    async fn listener_remote_hostname_uses_only_an_unambiguous_wildcard_port() {
+        let document = toml::from_str("[global]\nlisten_port = 0").unwrap();
+        // The uppercase spelling exercises the remote hostname path on loopback.
+        let endpoint = "https://LOCALHOST:50051";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let v4 = SocketAddr::from(([0; 4], port));
+        let v6 = SocketAddr::from(([0; 8], port));
+        let shared = listener_reachability_check(&document, endpoint, 0, &[v4, v6]).await;
+        assert_eq!(shared.status, CheckStatus::Ok, "{}", shared.detail);
+        let reachable = format!("TCP endpoint (owner unverified) LOCALHOST:{port} reachable");
+        assert!(shared.detail.contains(&reachable));
+        let single = listener_reachability_check(&document, endpoint, 0, &[v4]).await;
+        assert_eq!(single.status, CheckStatus::Warn, "{}", single.detail);
+        assert!(single.detail.contains("IPv6 may be unavailable"));
+        assert!(single.detail.contains(&reachable));
+
+        let other = SocketAddr::from(([0; 8], port - 1));
+        let split = listener_reachability_check(&document, endpoint, 0, &[v4, other]).await;
+        assert_eq!(split.status, CheckStatus::Warn, "{}", split.detail);
+        assert!(split.detail.contains("skipped TCP probe"));
+        assert!(split.detail.contains(&v4.to_string()));
+        assert!(split.detail.contains(&other.to_string()));
+    }
+
+    #[tokio::test]
     async fn listener_implicit_port_ipv6_management_keeps_missing_local_bind_red() {
         let explicit = toml::from_str("[global]\nlisten_addresses = ['::1']").unwrap();
         for endpoint in ["http://[::1]", "https://[::1]", "[::1]", "http://[::1]/"] {
             assert!(local_daemon(endpoint), "{endpoint}");
             assert_eq!(daemon_probe_host(endpoint).as_deref(), Some("::1"));
             // Port zero has no listener; no IPv6 family support is required.
-            let check = listener_reachability_check(&explicit, endpoint, 0).await;
+            let check = listener_reachability_check(&explicit, endpoint, 0, &[]).await;
             assert_eq!(
                 check.status,
                 CheckStatus::Fail,
@@ -10324,11 +10481,22 @@ paths = ["x"]
         };
         let port = listener.local_addr().unwrap().port();
         let explicit = toml::from_str("[global]\nlisten_addresses = ['::1']").unwrap();
-        let check =
-            listener_reachability_check(&explicit, "unix:///run/rustbgpd/grpc.sock", port).await;
+        let check = listener_reachability_check(
+            &explicit,
+            "unix:///run/rustbgpd/grpc.sock",
+            port,
+            &[listener.local_addr().unwrap()],
+        )
+        .await;
         assert_eq!(check.status, CheckStatus::Ok, "{}", check.detail);
         assert!(check.detail.contains(&format!("[::1]:{port}")));
-        let check = listener_reachability_check(&explicit, "https://192.0.2.10:50051", port).await;
+        let check = listener_reachability_check(
+            &explicit,
+            "https://192.0.2.10:50051",
+            port,
+            &[listener.local_addr().unwrap()],
+        )
+        .await;
         assert_eq!(check.status, CheckStatus::Warn);
         assert!(check.detail.contains("remote CLI cannot probe this bind"));
     }

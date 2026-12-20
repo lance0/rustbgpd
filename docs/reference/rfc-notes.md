@@ -1082,6 +1082,26 @@ does not make retained routes' stale next hops reachable.
 - A peer that sends no RT-Constrain End-of-RIB receives the held markers at
   the cap. GoBGP, for example, sends End-of-RIB only on sessions with
   graceful restart enabled.
+- §3.2(i) applies when advertising a non-default RT membership whose origin
+  AS equals our local AS to an iBGP route-reflector client: `ORIGINATOR_ID`
+  is set or replaced with our router ID (preserving `CLUSTER_LIST`), and the
+  `MP_REACH_NLRI` next hop is set on the wire to our local session address
+  (4-octet IPv4 on IPv4 sessions, 16-octet IPv6 on IPv6 sessions per §4).
+  RIB distribution still suppresses sending a peer's own winning path back to
+  that peer, so the `ORIGINATOR_ID` rewrite takes effect when another peer's
+  winning path carries the client's router ID. The advertised RTC listing
+  reports the stored next hop before this wire-time rewrite, and the wire
+  rewrite overrides an export policy's `set next-hop <ip>`. Non-client iBGP
+  peers, foreign-AS memberships, and non-RTC families keep ordinary
+  reflection; §3.2(ii) remains deferred.
+- On an IPv6 link-local or a loopback session, our session address is not
+  used as an RT-Constrain next hop, even when the link-local next-hop
+  capability is negotiated: receivers reject a loopback next hop and allow a
+  bare link-local one only for unicast. The §3.2(i) client rewrite and our
+  self-originated `/0` default membership use the 4-octet router ID instead,
+  or on an IPv6 session a valid configured `local_ipv6_nexthop`. Apart from that, the `/0` default keeps ordinary attributes. An
+  export policy that sets an explicit link-local next hop on other
+  memberships or on the `/0` is sent as configured, and receivers reject it.
 
 ---
 

@@ -3098,10 +3098,10 @@ impl PeerSession {
             }
         }
         // Send RT-Constrain announcements via MP_REACH_NLRI, grouped by
-        // (next-hop, attributes) and chunked. The stored next-hop passes
-        // through reflection unchanged; the one exception is the locally-
-        // originated default NLRI, whose next-hop is stored unspecified and
-        // emitted as the session-local address (mirroring next-hop-self).
+        // (next-hop, attributes) and chunked. `prepare_rtc_candidate` resolves
+        // the next hop: the session-local address for the locally-originated
+        // default NLRI and for local-AS memberships advertised to a reflector
+        // client (RFC 4684 §3.2(i)), and the stored next hop otherwise.
         let rtc_announce = scope.slice(OutboundPhase::RtcAnnounce, &update.rtc_announce);
         if !rtc_announce.is_empty()
             && self

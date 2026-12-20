@@ -535,7 +535,8 @@ async fn denied_bgpls_replacements_reconcile_exact_refresh_identity_for_both_saf
 async fn send_route_update_emits_rtc_reach_and_unreach() {
     let (mut session, _rib_rx) = make_test_session_with_rib(65001, 65002);
     let (client, mut server) = connected_stream_pair().await;
-    let session_local_ip = client.local_addr().unwrap().ip();
+    // The test socket is on loopback, which is never a valid next hop.
+    let session_local_ip: IpAddr = "192.0.2.10".parse().unwrap();
     session.test_install_stream(client);
     let mut negotiated = negotiated_session(65002, false);
     negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::RtConstrain)];
@@ -557,6 +558,9 @@ async fn send_route_update_emits_rtc_reach_and_unreach() {
         is_llgr_stale: false,
         path_id: 0,
     };
+    let profile =
+        SessionExportProfile::capture(&session).with_test_local_addr(Some(session_local_ip));
+    let snapshot = session.export_encoder.publish(profile);
     session.send_route_update(OutboundRouteUpdate {
         announce_rules: Arc::default(),
         announce_rule_exclusion: None,
@@ -565,7 +569,7 @@ async fn send_route_update_emits_rtc_reach_and_unreach() {
         shared_withdraw: SharedWithdrawals::default(),
         exempt_announce: 0,
         replay: None,
-        exact_export_snapshot: Some(session.publish_export_profile()),
+        exact_export_snapshot: Some(snapshot),
         announce_source_exclusion: None,
         otc_blocked: vec![],
         announce: vec![].into(),
@@ -719,4 +723,466 @@ fn prepare_outbound_attributes_rtc_adds_rr_attrs_for_ibgp_reflection() {
         a,
         PathAttribute::NextHop(_) | PathAttribute::MpReachNlri(_) | PathAttribute::MpUnreachNlri(_)
     )));
+}
+
+async fn emit_rr_rtc_update(
+    client_role: bool,
+    ipv6_transport: bool,
+    local_addr_override: Option<IpAddr>,
+    route: rustbgpd_rib::RtcRibRoute,
+) -> (rustbgpd_wire::UpdateMessage, IpAddr) {
+    let (mut session, _rib_rx) = make_test_session_with_rib(65000, 65000);
+    session.config.peer.local_router_id = Ipv4Addr::new(10, 0, 0, 1);
+    session.config.cluster_id = Some(Ipv4Addr::new(10, 0, 0, 9));
+    session.config.route_reflector_client = client_role;
+    let (client, mut server) = if ipv6_transport {
+        let listener = TcpListener::bind("[::1]:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (c, s) = tokio::join!(TcpStream::connect(addr), listener.accept());
+        (c.unwrap(), s.unwrap().0)
+    } else {
+        connected_stream_pair().await
+    };
+    // The test socket is on loopback, which is never a valid next hop.
+    let local_ip = local_addr_override.unwrap_or_else(|| {
+        let addr = if ipv6_transport {
+            "2001:db8::10"
+        } else {
+            "192.0.2.10"
+        };
+        addr.parse().unwrap()
+    });
+    session.test_install_stream(client);
+    let mut negotiated = negotiated_session(65000, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::RtConstrain)];
+    session.negotiated = Some(Arc::new(negotiated));
+    let profile = SessionExportProfile::capture(&session).with_test_local_addr(Some(local_ip));
+    let snapshot = session.export_encoder.publish(profile);
+    session.send_route_update(OutboundRouteUpdate {
+        exact_export_snapshot: Some(snapshot),
+        rtc_announce: vec![route],
+        ..empty_outbound_update()
+    });
+    let Message::Update(msg) = read_single_bgp_message(&mut server).await else {
+        panic!("expected RTC MP_REACH UPDATE");
+    };
+    (msg, local_ip)
+}
+
+fn make_ibgp_rtc_route(
+    nlri: rustbgpd_wire::RtcNlri,
+    source_id: Ipv4Addr,
+    next_hop: IpAddr,
+    extra_attrs: Vec<PathAttribute>,
+) -> rustbgpd_rib::RtcRibRoute {
+    let mut attrs = vec![
+        PathAttribute::Origin(Origin::Igp),
+        PathAttribute::AsPath(AsPath { segments: vec![] }),
+        PathAttribute::LocalPref(100),
+    ];
+    attrs.extend(extra_attrs);
+    rustbgpd_rib::RtcRibRoute {
+        nlri,
+        next_hop,
+        peer: PeerId::from_addr(IpAddr::V4(source_id)),
+        attributes: AttrSet::new(attrs),
+        received_at: Instant::now(),
+        origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
+        peer_router_id: source_id,
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id: 0,
+    }
+}
+
+fn parse_rr_mp_fields(
+    msg: &rustbgpd_wire::UpdateMessage,
+) -> (
+    Vec<Ipv4Addr>,
+    Option<Vec<Ipv4Addr>>,
+    rustbgpd_wire::MpReachNlri,
+) {
+    let parsed = msg.parse(true, false, &[]).unwrap();
+    let originators = parsed
+        .attributes
+        .iter()
+        .filter_map(|a| match a {
+            PathAttribute::OriginatorId(id) => Some(*id),
+            _ => None,
+        })
+        .collect();
+    let cluster = parsed.attributes.iter().find_map(|a| match a {
+        PathAttribute::ClusterList(ids) => Some(ids.clone()),
+        _ => None,
+    });
+    let mp = parsed
+        .attributes
+        .iter()
+        .find_map(|a| match a {
+            PathAttribute::MpReachNlri(mp) => Some(mp.clone()),
+            _ => None,
+        })
+        .expect("expected MP_REACH_NLRI");
+    (originators, cluster, *mp)
+}
+
+#[tokio::test]
+async fn rtc_client_receives_rr_originator_and_local_next_hop_with_controls() {
+    use rustbgpd_wire::RtcNlri;
+
+    let rr_id = Ipv4Addr::new(10, 0, 0, 1);
+    let cluster_id = Ipv4Addr::new(10, 0, 0, 9);
+    let upstream_cluster = Ipv4Addr::new(10, 0, 0, 88);
+    let source_id = Ipv4Addr::new(10, 0, 1, 2);
+    let incoming_originator = Ipv4Addr::new(10, 0, 1, 45);
+    let source_nh = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    let local_nlri = RtcNlri::new(65000, 0x0002_FDE8_0000_002A, 96).unwrap();
+    let foreign_nlri = RtcNlri::new(65200, 0x0002_FDE8_0000_002A, 96).unwrap();
+
+    // 1. Client, local-AS RTC without incoming ORIGINATOR_ID.
+    let (msg, local_ip) = emit_rr_rtc_update(
+        true,
+        false,
+        None,
+        make_ibgp_rtc_route(local_nlri, source_id, source_nh, vec![]),
+    )
+    .await;
+    let (origs, cluster, mp) = parse_rr_mp_fields(&msg);
+    assert_eq!(origs, vec![rr_id]);
+    assert_eq!(cluster.as_deref(), Some([cluster_id].as_slice()));
+    assert_eq!(mp.next_hop, local_ip);
+    assert_eq!(mp.rtc_announced, vec![local_nlri]);
+
+    // 1b. Client, locally-originated non-default RTC (no ORIGINATOR_ID from
+    // `apply_reflector_attributes`): inserts ORIGINATOR_ID = rr_id and keeps
+    // CLUSTER_LIST absent.
+    let mut local_origin_route = make_ibgp_rtc_route(local_nlri, source_id, source_nh, vec![]);
+    local_origin_route.origin_type = rustbgpd_rib::RouteOrigin::Local;
+    let (msg, local_ip) = emit_rr_rtc_update(true, false, None, local_origin_route).await;
+    let (origs, cluster, mp) = parse_rr_mp_fields(&msg);
+    assert_eq!(origs, vec![rr_id]);
+    assert_eq!(cluster, None);
+    assert_eq!(mp.next_hop, local_ip);
+
+    // 2. Client, local-AS RTC with incoming ORIGINATOR_ID + CLUSTER_LIST.
+    let (msg, local_ip) = emit_rr_rtc_update(
+        true,
+        false,
+        None,
+        make_ibgp_rtc_route(
+            local_nlri,
+            source_id,
+            source_nh,
+            vec![
+                PathAttribute::OriginatorId(incoming_originator),
+                PathAttribute::ClusterList(vec![upstream_cluster]),
+            ],
+        ),
+    )
+    .await;
+    let (origs, cluster, mp) = parse_rr_mp_fields(&msg);
+    assert_eq!(origs, vec![rr_id]);
+    assert_eq!(
+        cluster.as_deref(),
+        Some([cluster_id, upstream_cluster].as_slice())
+    );
+    assert_eq!(mp.next_hop, local_ip);
+
+    // 3. Control: non-client keeps source ORIGINATOR_ID and source next hop.
+    let (msg, _) = emit_rr_rtc_update(
+        false,
+        false,
+        None,
+        make_ibgp_rtc_route(local_nlri, source_id, source_nh, vec![]),
+    )
+    .await;
+    let (origs, cluster, mp) = parse_rr_mp_fields(&msg);
+    assert_eq!(origs, vec![source_id]);
+    assert_eq!(cluster.as_deref(), Some([cluster_id].as_slice()));
+    assert_eq!(mp.next_hop, source_nh);
+
+    // 4. Control: foreign origin AS keeps source ORIGINATOR_ID and next hop.
+    let (msg, _) = emit_rr_rtc_update(
+        true,
+        false,
+        None,
+        make_ibgp_rtc_route(foreign_nlri, source_id, source_nh, vec![]),
+    )
+    .await;
+    let (origs, _, mp) = parse_rr_mp_fields(&msg);
+    assert_eq!(origs, vec![source_id]);
+    assert_eq!(mp.next_hop, source_nh);
+
+    // 5. Control: /0 default keeps ordinary reflection (not rewritten by §3.2(i)).
+    let (msg, _) = emit_rr_rtc_update(
+        true,
+        false,
+        None,
+        make_ibgp_rtc_route(RtcNlri::DEFAULT, source_id, source_nh, vec![]),
+    )
+    .await;
+    let (origs, _, mp) = parse_rr_mp_fields(&msg);
+    assert_eq!(origs, vec![source_id]);
+    assert_eq!(mp.next_hop, source_nh);
+}
+
+#[tokio::test]
+async fn vpnv4_client_reflection_keeps_source_originator_and_next_hop() {
+    use rustbgpd_wire::{MplsLabelEntry, RouteDistinguisher, VpnPrefix};
+
+    let rr_id = Ipv4Addr::new(10, 0, 0, 1);
+    let cluster_id = Ipv4Addr::new(10, 0, 0, 9);
+    let source_id = Ipv4Addr::new(10, 0, 1, 2);
+    let source_nh = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+
+    let (mut vpn_session, _rib_rx) = make_test_session_with_rib(65000, 65000);
+    vpn_session.config.peer.local_router_id = rr_id;
+    vpn_session.config.cluster_id = Some(cluster_id);
+    vpn_session.config.route_reflector_client = true;
+    let (client, mut server) = connected_stream_pair().await;
+    vpn_session.test_install_stream(client);
+    let mut negotiated = negotiated_session(65000, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::MplsVpn)];
+    vpn_session.negotiated = Some(Arc::new(negotiated));
+    let vpn_route = rustbgpd_rib::VpnRibRoute {
+        nlri: rustbgpd_wire::VpnNlri {
+            labels: vec![MplsLabelEntry::try_new(100, 0, true).unwrap()],
+            route_distinguisher: RouteDistinguisher::new([0, 0, 0xFD, 0xE8, 0, 0, 0, 1]),
+            prefix: VpnPrefix::v4(Ipv4Addr::new(198, 51, 100, 0), 24).unwrap(),
+        },
+        next_hop: source_nh,
+        link_local_next_hop: None,
+        next_hop_scope: None,
+        peer: PeerId::from_addr(IpAddr::V4(source_id)),
+        attributes: AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+            PathAttribute::LocalPref(100),
+        ]),
+        received_at: Instant::now(),
+        origin_type: rustbgpd_rib::RouteOrigin::Ibgp,
+        peer_router_id: source_id,
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id: 0,
+    };
+    vpn_session.send_route_update(OutboundRouteUpdate {
+        exact_export_snapshot: Some(vpn_session.publish_export_profile()),
+        vpn_announce: vec![vpn_route].into(),
+        ..empty_outbound_update()
+    });
+    let Message::Update(vpn_msg) = read_single_bgp_message(&mut server).await else {
+        panic!("expected VPNv4 MP_REACH UPDATE");
+    };
+    let (origs, cluster, mp) = parse_rr_mp_fields(&vpn_msg);
+    assert_eq!(origs, vec![source_id]);
+    assert_eq!(cluster.as_deref(), Some([cluster_id].as_slice()));
+    assert_eq!(mp.next_hop, source_nh);
+}
+
+#[tokio::test]
+async fn rtc_client_receives_local_ipv6_next_hop_on_ipv6_session() {
+    use rustbgpd_wire::RtcNlri;
+
+    let rr_id = Ipv4Addr::new(10, 0, 0, 1);
+    let source_id = Ipv4Addr::new(10, 0, 1, 2);
+    let source_nh = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    let local_nlri = RtcNlri::new(65000, 0x0002_FDE8_0000_002A, 96).unwrap();
+
+    let (msg, local_ip) = emit_rr_rtc_update(
+        true,
+        true,
+        None,
+        make_ibgp_rtc_route(local_nlri, source_id, source_nh, vec![]),
+    )
+    .await;
+    assert!(local_ip.is_ipv6());
+    let (origs, _, mp) = parse_rr_mp_fields(&msg);
+    assert_eq!(origs, vec![rr_id]);
+    assert_eq!(mp.next_hop, local_ip);
+    assert_eq!(mp.link_local_next_hop, None);
+    assert_eq!(mp.rtc_announced, vec![local_nlri]);
+
+    // Receivers treat a link-local or loopback next hop as a withdraw, so the
+    // router ID is used instead.
+    for invalid in ["fe80::1", "::1", "127.0.0.1"] {
+        let invalid: IpAddr = invalid.parse().unwrap();
+        let (msg, _) = emit_rr_rtc_update(
+            true,
+            invalid.is_ipv6(),
+            Some(invalid),
+            make_ibgp_rtc_route(local_nlri, source_id, source_nh, vec![]),
+        )
+        .await;
+        let (origs, _, mp) = parse_rr_mp_fields(&msg);
+        assert_eq!(origs, vec![rr_id], "{invalid}");
+        assert_eq!(mp.next_hop, IpAddr::V4(rr_id), "{invalid}");
+    }
+}
+
+fn make_local_default_rtc_route(rr_id: Ipv4Addr) -> rustbgpd_rib::RtcRibRoute {
+    rustbgpd_rib::RtcRibRoute {
+        nlri: rustbgpd_wire::RtcNlri::DEFAULT,
+        next_hop: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+        peer: PeerId::from_addr(IpAddr::V4(Ipv4Addr::UNSPECIFIED)),
+        attributes: AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+            PathAttribute::LocalPref(100),
+        ]),
+        received_at: Instant::now(),
+        origin_type: rustbgpd_rib::RouteOrigin::Local,
+        peer_router_id: rr_id,
+        is_stale: false,
+        is_llgr_stale: false,
+        path_id: 0,
+    }
+}
+
+#[tokio::test]
+async fn scoped_link_local_rtc_falls_back_even_when_capability_negotiated() {
+    use rustbgpd_wire::RtcNlri;
+
+    let rr_id = Ipv4Addr::new(10, 0, 0, 1);
+    let source_id = Ipv4Addr::new(10, 0, 1, 2);
+    let client_id = Ipv4Addr::new(10, 0, 1, 3);
+    let source_nh = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    let ll_rr = IpAddr::V6("fe80::1".parse().unwrap());
+    let ll_client = IpAddr::V6("fe80::2".parse().unwrap());
+    let cfg_global_v6: std::net::Ipv6Addr = "2001:db8::1".parse().unwrap();
+    let local_nlri = RtcNlri::new(65000, 0x0002_FDE8_0000_002A, 96).unwrap();
+
+    let cases: [(
+        &str,
+        Option<std::net::Ipv6Addr>,
+        rustbgpd_rib::RtcRibRoute,
+        IpAddr,
+    ); 4] = [
+        (
+            "local-AS membership without configured global IPv6 next hop",
+            None,
+            make_ibgp_rtc_route(local_nlri, source_id, source_nh, vec![]),
+            IpAddr::V4(rr_id),
+        ),
+        (
+            "local-AS membership with configured global IPv6 next hop",
+            Some(cfg_global_v6),
+            make_ibgp_rtc_route(local_nlri, source_id, source_nh, vec![]),
+            IpAddr::V6(cfg_global_v6),
+        ),
+        (
+            "self-originated /0 without configured global IPv6 next hop",
+            None,
+            make_local_default_rtc_route(rr_id),
+            IpAddr::V4(rr_id),
+        ),
+        (
+            "self-originated /0 with configured global IPv6 next hop",
+            Some(cfg_global_v6),
+            make_local_default_rtc_route(rr_id),
+            IpAddr::V6(cfg_global_v6),
+        ),
+    ];
+
+    for (label, configured_v6, route, expected_nh) in cases {
+        let expected_nlri = route.nlri;
+
+        // Sender: scoped IPv6 link-local iBGP RR-client session with link-local
+        // next-hop capability negotiated.
+        let (mut rr_session, _rr_rib_rx) = make_test_session_with_rib(65000, 65000);
+        rr_session.peer_ip = ll_client;
+        rr_session.config.peer.local_router_id = rr_id;
+        rr_session.config.cluster_id = Some(Ipv4Addr::new(10, 0, 0, 9));
+        rr_session.config.route_reflector_client = true;
+        rr_session.config.peer_interface = Some("eth0".to_string());
+        rr_session.config.peer_scope_id = Some(2);
+        rr_session.config.local_ipv6_nexthop = configured_v6;
+        let (client_sock, mut server_sock) = connected_stream_pair().await;
+        rr_session.test_install_stream(client_sock);
+        let mut rr_neg = negotiated_session(65000, false);
+        rr_neg.negotiated_families = vec![(Afi::Ipv4, Safi::RtConstrain)];
+        rr_neg.link_local_next_hop = true;
+        rr_session.negotiated = Some(Arc::new(rr_neg));
+        let profile = SessionExportProfile::capture(&rr_session).with_test_local_addr(Some(ll_rr));
+        let snapshot = rr_session.export_encoder.publish(profile);
+        rr_session.send_route_update(OutboundRouteUpdate {
+            exact_export_snapshot: Some(snapshot),
+            rtc_announce: vec![route],
+            ..empty_outbound_update()
+        });
+        let Message::Update(wire_msg) = read_single_bgp_message(&mut server_sock).await else {
+            panic!("{label}: expected RTC MP_REACH UPDATE");
+        };
+
+        // Receiver: scoped link-local rustbgpd speaker with the same negotiated
+        // capability runs full wire decode + validation.
+        let (mut client_session, mut rib_rx) = make_test_session_with_rib(65000, 65000);
+        client_session.peer_ip = ll_rr;
+        client_session.config.peer.local_router_id = client_id;
+        client_session.config.peer_interface = Some("eth0".to_string());
+        client_session.config.peer_scope_id = Some(2);
+        let mut client_neg = negotiated_session(65000, false);
+        client_neg.negotiated_families = vec![(Afi::Ipv4, Safi::RtConstrain)];
+        client_neg.link_local_next_hop = true;
+        install_test_negotiated_session(&mut client_session, client_neg);
+        enter_test_fsm_established(&mut client_session);
+
+        client_session.process_update(wire_msg).await;
+
+        let RibUpdate::RtcRoutesReceived { announced, .. } = rib_rx
+            .try_recv()
+            .unwrap_or_else(|e| panic!("{label}: receiver rejected RTC UPDATE ({e})"))
+        else {
+            panic!("{label}: expected RtcRoutesReceived");
+        };
+        assert_eq!(announced.len(), 1, "{label}");
+        assert_eq!(announced[0].nlri, expected_nlri, "{label}");
+        assert_eq!(announced[0].next_hop, expected_nh, "{label}");
+    }
+}
+
+#[tokio::test]
+async fn client_accepts_reflected_local_as_rtc_carrying_its_originator_id() {
+    use rustbgpd_wire::RtcNlri;
+
+    let rr_local_ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let client_id = Ipv4Addr::new(10, 0, 1, 2);
+    let other_peer_id = Ipv4Addr::new(10, 0, 1, 9);
+    let source_nh = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 2));
+    let local_nlri = RtcNlri::new(65000, 0x0002_FDE8_0000_002A, 96).unwrap();
+
+    // Another peer's winning path arrives already carrying client_id in
+    // ORIGINATOR_ID (RIB distribution suppresses sending a peer's own winning
+    // path back to that peer). Rewriting ORIGINATOR_ID to the reflector's
+    // router ID lets the client accept the reflected membership.
+    let (reflected_msg, _) = emit_rr_rtc_update(
+        true,
+        false,
+        Some(rr_local_ip),
+        make_ibgp_rtc_route(
+            local_nlri,
+            other_peer_id,
+            source_nh,
+            vec![PathAttribute::OriginatorId(client_id)],
+        ),
+    )
+    .await;
+
+    let (mut client_session, mut rib_rx) = make_test_session_with_rib(65000, 65000);
+    client_session.config.peer.local_router_id = client_id;
+    let mut negotiated = negotiated_session(65000, false);
+    negotiated.negotiated_families = vec![(Afi::Ipv4, Safi::RtConstrain)];
+    install_test_negotiated_session(&mut client_session, negotiated);
+    enter_test_fsm_established(&mut client_session);
+
+    client_session.process_update(reflected_msg).await;
+
+    let RibUpdate::RtcRoutesReceived { announced, .. } = rib_rx.try_recv().expect(
+        "client must accept reflected local-AS membership when another peer's path carried its ORIGINATOR_ID",
+    ) else {
+        panic!("expected RtcRoutesReceived");
+    };
+    assert_eq!(announced.len(), 1);
+    assert_eq!(announced[0].nlri, local_nlri);
+    assert_eq!(announced[0].next_hop, rr_local_ip);
 }
