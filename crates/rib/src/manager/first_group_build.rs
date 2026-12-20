@@ -1244,6 +1244,27 @@ impl RibManager {
     // Keep the existing queue as the authority on pending registrations, even
     // while this job is building. GR and collision handling consult that queue.
     pub(super) fn advance_first_group_build(&mut self) {
+        self.advance_first_group_build_inner(true);
+    }
+
+    /// One private discovery or repair page while a source departure owns the
+    /// actor. It never registers, joins, publishes, or starts a replay. A
+    /// completed scan stays unpublished with its repair scan active until the
+    /// ordinary registration path runs after the departure.
+    pub(super) fn advance_first_group_build_during_departure(&mut self) {
+        let Some(job) = self.first_group_build.as_ref() else {
+            return;
+        };
+        // A per-client-best rank holds candidate identities from candidate
+        // capture; a departing source's table is already detached, so keep
+        // those builds waiting for the ordinary path.
+        if !matches!(job.phase, FirstGroupPhase::Scanning(_)) || job.pcb.is_some() {
+            return;
+        }
+        self.advance_first_group_build_inner(false);
+    }
+
+    fn advance_first_group_build_inner(&mut self, allow_finish: bool) {
         let mut job = self.first_group_build.take().expect("active first group");
         let writer = job.writer.as_deref().map(operation);
         if job.reload.is_none()
@@ -1284,18 +1305,7 @@ impl RibManager {
         let writer_wait = job.writer.is_some() && (rejoin || self.session_end_retained());
         let founder_wait = job.other_destination_waits || (rejoin && job.writer.is_none());
         let keeps_waiting = job.reload.is_some() || founder_wait || writer_wait;
-        if keeps_waiting && job.behind(&self.loc_rib, rejoin || job.other_destination_waits) {
-            job.behind_turns = job.behind_turns.saturating_add(1);
-        }
-        let outrun = job.behind_turns >= BEHIND_TURNS_BEFORE_SEAL
-            // Repairs can keep up while shard growth repeatedly erases
-            // discovery progress. Use the same seal or handoff as repair lag;
-            // never seal a lone founder with no owner to release the lane.
-            || (keeps_waiting
-                && self.loc_rib.registration_rewound_pages()
-                    >= usize::from(BEHIND_TURNS_BEFORE_SEAL))
-            || ((rejoin || job.reload.is_some())
-                && self.loc_rib.registration_scan_rewinds() >= BEHIND_TURNS_BEFORE_SEAL);
+        let outrun = self.first_group_outrun(&mut job, allow_finish, rejoin, keeps_waiting);
         // Before repairs took every turn past half, such input overflowed
         // the log and the founder's build made way for the waiting command.
         // It still does once the attempt's budget is spent. Up to four
@@ -1358,12 +1368,37 @@ impl RibManager {
         if outrun {
             self.seal_first_group_commit_frontier();
         }
-        self.advance_first_group_page(job);
+        self.advance_first_group_page(job, allow_finish);
+    }
+
+    fn first_group_outrun(
+        &self,
+        job: &mut FirstGroupBuild,
+        allow_finish: bool,
+        rejoin: bool,
+        keeps_waiting: bool,
+    ) -> bool {
+        if !allow_finish {
+            return false;
+        }
+        if keeps_waiting && job.behind(&self.loc_rib, rejoin || job.other_destination_waits) {
+            job.behind_turns = job.behind_turns.saturating_add(1);
+        }
+        job.behind_turns >= BEHIND_TURNS_BEFORE_SEAL
+            // Repairs can keep up while shard growth repeatedly erases
+            // discovery progress. Use the same seal or handoff as repair lag;
+            // never seal a lone founder with no owner to release the lane.
+            || (keeps_waiting
+                && self.loc_rib.registration_rewound_pages()
+                    >= usize::from(BEHIND_TURNS_BEFORE_SEAL))
+            || ((rejoin || job.reload.is_some())
+                && self.loc_rib.registration_scan_rewinds()
+                    >= BEHIND_TURNS_BEFORE_SEAL)
     }
 
     /// Stage one bounded page. A completed scan can publish only after all
     /// admitted routes and their distribution have reached the commit frontier.
-    fn advance_first_group_page(&mut self, mut job: Box<FirstGroupBuild>) {
+    fn advance_first_group_page(&mut self, mut job: Box<FirstGroupBuild>, allow_finish: bool) {
         #[cfg(test)]
         let work = super::slice_timing::GroupBuildWork::start();
         if let Some(pcb) = &mut job.pcb {
@@ -1411,6 +1446,10 @@ impl RibManager {
         if self.loc_rib.registration_scan_status() != RegistrationScanStatus::Ready
             || !self.pending_route_batches.is_empty()
         {
+            self.first_group_build = Some(job);
+            return;
+        }
+        if !allow_finish {
             self.first_group_build = Some(job);
             return;
         }
