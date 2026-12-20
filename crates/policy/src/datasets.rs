@@ -301,6 +301,9 @@ impl DatasetHandle {
             }
             error.truncate(end);
             error.push_str(TRUNCATED);
+            // Truncation keeps the original allocation, which can be as
+            // large as the bad line in the file.
+            error.shrink_to_fit();
         }
         *self
             .last_error
