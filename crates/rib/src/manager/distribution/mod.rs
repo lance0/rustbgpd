@@ -8094,7 +8094,7 @@ impl RibManager {
                 let mut rib = self
                     .adj_ribs_out
                     .remove(&peer)
-                    .unwrap_or_else(|| AdjRibOut::with_capacity(peer, loc_rib_len));
+                    .unwrap_or_else(|| AdjRibOut::with_hint(peer, loc_rib_len));
                 let withdrawals = commit(&mut rib, Some(self));
                 self.adj_ribs_out.insert(peer, rib);
                 withdrawals
@@ -8102,7 +8102,7 @@ impl RibManager {
                 let rib = self
                     .adj_ribs_out
                     .entry(peer)
-                    .or_insert_with(|| AdjRibOut::with_capacity(peer, loc_rib_len));
+                    .or_insert_with(|| AdjRibOut::with_hint(peer, loc_rib_len));
                 commit(rib, None)
             };
             #[cfg(test)]
@@ -12311,7 +12311,7 @@ impl RibManager {
             );
             entry.insert(AdjRibIn::with_capacity(
                 peer,
-                pending.route_capacity_hint(),
+                pending.route_capacity_hint().min(crate::slab::SEGMENT),
                 pending.flowspec_capacity_hint(),
             ));
             self.pending_route_batches.push_back(pending);
@@ -15980,7 +15980,7 @@ impl RibManager {
                     let mut first_rib_out = None;
                     let rib_out = match self.adj_ribs_out.get(&peer) {
                         Some(rib) => rib,
-                        None => first_rib_out.insert(AdjRibOut::with_capacity(peer, loc_rib_len)),
+                        None => first_rib_out.insert(AdjRibOut::with_hint(peer, loc_rib_len)),
                     };
 
                     // Stage: compute delta without mutating AdjRibOut. Grouped
