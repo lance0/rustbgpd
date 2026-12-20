@@ -4567,18 +4567,25 @@ impl PeerManager {
                 }
                 outcome
             }
-            Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply) => {
+            Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { prepared_batch }) => {
                 phase_timings.authoritative_fallback = true;
-                // Keep the initial handoff's ordered discard. After a cut
-                // the destination is live: settle only the suffix's proof,
-                // once, even if the authoritative batch then fails.
-                if let Some(id) = prepared_id.take() {
-                    self.discard_prepared_export_destination(
-                        targets[start],
-                        (start != 0).then_some(id),
-                    )
-                    .await;
-                }
+                let settle_after = if let Some(batch) = prepared_batch {
+                    prepared_id = None;
+                    Some(batch)
+                } else {
+                    // Keep the initial handoff's ordered discard when the RIB
+                    // did not hand a prepared destination forward. After a cut
+                    // the destination is live: settle only the suffix's proof,
+                    // once, even if the authoritative batch then fails.
+                    if let Some(id) = prepared_id.take() {
+                        self.discard_prepared_export_destination(
+                            targets[start],
+                            (start != 0).then_some(id),
+                        )
+                        .await;
+                    }
+                    None
+                };
                 // A refused promotion still bounds each synchronous RIB
                 // command. The session legs have already run exactly once.
                 let width = if remainder {
@@ -4600,6 +4607,10 @@ impl PeerManager {
                     if result.is_err() {
                         break;
                     }
+                }
+                if let Some(batch) = settle_after {
+                    self.discard_prepared_export_destination(targets[start], Some(batch))
+                        .await;
                 }
                 result
             }
@@ -4964,7 +4975,11 @@ impl PeerManager {
         promoted: bool,
     ) -> Result<ExportPolicyCohortOutcome, String> {
         use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
-        let handoff = Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply);
+        let handoff = Ok(
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None,
+            },
+        );
         let Some(id) = preparation else {
             self.metrics.record_rib_paced_fallback(
                 PacedJob::DestinationPrestage,
@@ -6938,12 +6953,14 @@ impl PeerManager {
         }
     }
 
-    /// The RIB skips a target it has not registered (a down peer, or a
-    /// deferred `PeerUp`): it has no staged exports, and its registration
-    /// evaluates the current datasets.
+    /// A down peer or deferred `PeerUp` has no member view to refresh.
+    /// The RIB discards affected tables built for waiting first members
+    /// before acknowledging the change, even with no registered targets.
     ///
-    /// Only channel admission has a deadline: nothing has been dispatched
-    /// before it, so expiry is a clean rejection. Once dispatched, the RIB
+    /// Export batches have a channel admission deadline: nothing has been
+    /// dispatched before it, so expiry is a clean rejection. Invalidation
+    /// alone waits for room under the generation's settlement budget, like
+    /// the conditional re-observation it can precede. Once dispatched, the RIB
     /// runs the whole re-evaluation (OLD capture, group restaging and the
     /// members' dirty resyncs) before replying, and it cannot be cancelled.
     /// At full-table scale that is tens of seconds, so the reply wait has no
@@ -6957,39 +6974,36 @@ impl PeerManager {
         operator_reads: OperatorReadAdmission,
         swaps: Option<Vec<rustbgpd_rib::DatasetSwap>>,
     ) -> Result<(), DatasetRefreshFailure> {
-        if peers.is_empty() {
-            return Ok(());
-        }
         let rib_peers: Vec<PeerId> = peers
             .into_iter()
             .map(|peer| self.rib_peer_of(&peer))
             .collect();
         let rib_tx = self.rib_tx.clone();
-        let capacity_deadline = tokio::time::Instant::now() + RIB_REPLY_TIMEOUT;
-        let permit = match self
-            .await_with_readiness(
-                tokio::time::timeout_at(capacity_deadline, rib_tx.reserve()),
-                operator_reads,
-            )
-            .await
-        {
-            Ok(Ok(permit)) => permit,
-            Ok(Err(_)) => {
-                return Err(DatasetRefreshFailure::Rejected(
-                    "dataset export RIB unavailable before dispatch".to_string(),
-                ));
+        let permit = if rib_peers.is_empty() {
+            self.await_with_readiness(rib_tx.reserve(), operator_reads)
+                .await
+        } else {
+            let deadline = tokio::time::Instant::now() + RIB_REPLY_TIMEOUT;
+            match self
+                .await_with_readiness(
+                    tokio::time::timeout_at(deadline, rib_tx.reserve()),
+                    operator_reads,
+                )
+                .await
+            {
+                Ok(result) if tokio::time::Instant::now() < deadline => result,
+                _ => {
+                    return Err(DatasetRefreshFailure::Rejected(
+                        "dataset export RIB capacity deadline before dispatch".to_string(),
+                    ));
+                }
             }
-            Err(_) => {
-                return Err(DatasetRefreshFailure::Rejected(
-                    "dataset export RIB capacity deadline before dispatch".to_string(),
-                ));
-            }
-        };
-        if tokio::time::Instant::now() >= capacity_deadline {
-            return Err(DatasetRefreshFailure::Rejected(
-                "dataset export RIB capacity deadline before dispatch".to_string(),
-            ));
         }
+        .map_err(|_| {
+            DatasetRefreshFailure::Rejected(
+                "dataset export RIB unavailable before dispatch".to_string(),
+            )
+        })?;
         let (reply, response) = oneshot::channel();
         permit.send(RibUpdate::ReevaluatePeerExportPolicies {
             peers: rib_peers,
@@ -7122,8 +7136,12 @@ impl PeerManager {
             }
         }
         let refresh_started = tokio::time::Instant::now();
-        self.reevaluate_dataset_exports(exports, operator_reads, swaps)
-            .await?;
+        // A down export dependent already forced an unbounded invalidation.
+        // Otherwise even an empty roster must reach the RIB.
+        if !exports.is_empty() || !dependents.iter().any(|dependent| dependent.export) {
+            self.reevaluate_dataset_exports(exports, operator_reads, swaps)
+                .await?;
+        }
         for (dependent, is_established) in dependents.iter().zip(&established) {
             if dependent.import
                 && *is_established

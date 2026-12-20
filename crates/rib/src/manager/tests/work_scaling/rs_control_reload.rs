@@ -260,7 +260,9 @@ fn reload_cohort(
         }));
     } else {
         let _ = reply.send(Ok(
-            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None,
+            },
         ));
     }
     while let Some(pending) = manager.pending_clean_policy_transition.take() {
@@ -290,7 +292,9 @@ fn reload_cohort(
                     .expect("fallback cleanup succeeds");
                 if let Some(reply) = failed.take_reply() {
                     let _ = reply.send(Ok(
-                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                            prepared_batch: None,
+                        },
                     ));
                 }
             }
@@ -310,7 +314,10 @@ fn reload_cohort(
         reload.turn(work);
     }
     let clean = response.try_recv().unwrap().unwrap();
-    let fell_back = clean == ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply;
+    let fell_back = clean
+        == ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None,
+        };
     reload.clean = Some(clean);
 
     if fell_back {

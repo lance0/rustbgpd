@@ -1454,7 +1454,7 @@ These cover the config lifecycle, from bootstrap to reload:
 | `rbgp policy check [--fail-on-empty] [--deny-lints[=LINT,...]] [-j] <file.rpol>` | Compile a `.rpol` file and run its `test` blocks offline, without a daemon — a CI or editor gate for policy files. Exit 0 = clean, 1 = compile error, 2 = failing test (or no tests under `--fail-on-empty`), 3 = coverage below a requested threshold, 4 = a lint denied by `--deny-lints`. `-j` prints one `rbgp-policy-check/2.0` document with located findings. See [policy check as a CI and editor gate](../../crates/cli/README.md#policy-check-as-a-ci-and-editor-gate). |
 | `rustbgpd --migrate-config <pin-legacy\|prepare-secure> --offline [--dry-run] <file>` | Rewrite the RFC 8212 posture representation in place, offline (Linux only). `pin-legacy` writes epoch 1 + explicit `false`. `prepare-secure` writes epoch 2 + explicit `true`. `--dry-run` performs the same validation proof and discards the stage. `--offline` is an operator assertion, not a daemon probe — stop or quiesce the daemon first. |
 | `rustbgpd --diff <candidate> [<current>]` | Compare a candidate file against the current on-disk config (`<current>` defaults to `/etc/rustbgpd/config.toml`); print per-section change list with expected reload class and the `SIGHUP reload route`. Exit 0 = no actionable changes, 1 = actionable changes, 2 = load error. This is a static file-vs-file compare: once the candidate is installed over `<current>`, it reports no changes. To compare against the running daemon's view, use `rbgp config diff`. |
-| `rbgp config diff <candidate>` | Compare a candidate file against the running daemon's config snapshot, with the same reload-class annotations. Run it on the installed file after a reload to see what did not take effect, such as restart-required edits. Exit 0 = no changes, 2 = changes present, 1 = error. The 1 and 2 codes are the reverse of `rustbgpd --diff`. |
+| `rbgp config diff <candidate>` | Compare a candidate file against the running daemon's config snapshot, with the same reload-class annotations. Run it on the installed file after a reload to see what did not take effect, such as restart-required edits. As with `rustbgpd --diff`, exit 0 = no actionable changes, 1 = actionable changes, 2 = error. |
 | `systemctl reload rustbgpd` (or `kill -HUP $(pidof rustbgpd)`) | Apply the diff. Live fields hot-apply; restart-required fields are pinned and logged at `ERROR` (the live values are kept). |
 
 The validation pipeline is the same in all three places: TOML parse
@@ -1595,7 +1595,8 @@ rbgp neighbor 10.0.0.2         # detail
 rbgp neighbor 10.0.0.2 --compare 10.0.0.3  # live update-group relationship
 rbgp rib                       # browse Loc-RIB
 rbgp bfd                       # BFD sessions (ADR-0067)
-rbgp evpn                      # EVPN instances + Type 2/3 RIB
+rbgp evpn                      # EVPN best routes, all route types
+rbgp evpn instances            # local instances and readiness
 rbgp top                       # live TUI dashboard
 ```
 
@@ -1786,8 +1787,8 @@ older binary can therefore still reject a newer persisted config. Restoring an
 older version-controlled config also discards API-driven changes made since
 that saved copy, so reconcile those changes explicitly before the rollback.
 
-Before downgrading, run `rbgp doctor --pre-upgrade` against the intended
-rollback config (or `rbgp config status`) and finish a pending confirmed
+Before downgrading, run `rbgp doctor --pre-upgrade <rollback.toml>` with
+the intended rollback config (or `rbgp config status`) and finish a pending confirmed
 transaction with `rbgp config confirm <id>` or `rbgp config abort <id>`. Do not
 delete a live locator to force the downgrade. Once the transaction is terminal,
 verify that the config-adjacent `*.commit-confirm-locator.json` and the retired

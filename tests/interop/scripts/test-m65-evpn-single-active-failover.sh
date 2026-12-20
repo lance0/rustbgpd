@@ -166,7 +166,7 @@ prom_scrape() {
 # Read an unlabelled counter/gauge value; empty if the line isn't emitted.
 prom_value() {
     local name=${1:?}
-    prom_scrape | awk -v n="$name" '$1 == n { print $2; exit }'
+    prom_scrape | awk -v n="$name" '!found && $1 == n { print $2; found=1 }'
 }
 
 # Poll until the named metric reports the wanted value (counters fold

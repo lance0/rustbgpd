@@ -334,7 +334,9 @@ async fn re_permit_extended_route(
     let expected = if both_capable {
         Committed
     } else {
-        RequiresAuthoritativePerPeerApply
+        RequiresAuthoritativePerPeerApply {
+            prepared_batch: None,
+        }
     };
     change_policy(tx, peers, true, Some(expected)).await;
     assert_eq!(
@@ -502,7 +504,9 @@ async fn member_refusal(rs: bool, clean: bool) {
         &tx,
         peers,
         false,
-        clean.then_some(RequiresAuthoritativePerPeerApply),
+        clean.then_some(RequiresAuthoritativePerPeerApply {
+            prepared_batch: None,
+        }),
     )
     .await;
     if clean && rs {

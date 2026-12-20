@@ -165,7 +165,7 @@ test_route_injection() {
     sleep 3
     local best
     best=$(grpc_list_best)
-    if echo "$best" | grep -q '"prefix": "172.16.0.0"'; then
+    if grep -q '"prefix": "172.16.0.0"' <<<"$best"; then
         ok "Injected route in Loc-RIB"
     else
         fail "Injected route not in Loc-RIB"
@@ -240,7 +240,7 @@ test_delete_path() {
     # Should be gone from Loc-RIB
     local best
     best=$(grpc_list_best)
-    if echo "$best" | grep -q '"prefix": "172.16.0.0"'; then
+    if grep -q '"prefix": "172.16.0.0"' <<<"$best"; then
         fail "Injected route still in Loc-RIB after DeletePath"
     else
         ok "Injected route removed from Loc-RIB"

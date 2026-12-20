@@ -1071,7 +1071,9 @@ async fn stable_denial_refusal_pages_past_a_closed_writer() {
         .unwrap();
         assert_eq!(
             result.await.unwrap().unwrap(),
-            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None
+            }
         );
         assert_metric(
             policy_transition_outcome_total(&metrics, "fallback_handoff"),

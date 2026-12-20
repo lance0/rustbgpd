@@ -87,7 +87,7 @@ kill_round_daemons() {
 
 gobgp_established() {
     docker exec "${1:?}" gobgp neighbor "${2:?}" 2>/dev/null \
-        | grep -Eqi 'state.*establish'
+        | grep -Ei 'state.*establish' >/dev/null
 }
 
 rust_established() {

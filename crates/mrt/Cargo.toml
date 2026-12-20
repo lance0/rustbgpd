@@ -19,7 +19,7 @@ snapshot-allocation-diagnostics = []
 
 [dependencies]
 bytes.workspace = true
-nix = { workspace = true, features = ["dir", "fs", "user"] }
+nix = { workspace = true, features = ["dir", "feature", "fs", "user"] }
 serde.workspace = true
 serde_json.workspace = true
 # Warm-checkpoint content digests; already present in the workspace graph.

@@ -936,6 +936,15 @@ mod tests {
                 "actor-read test unexpectedly reached persistence"
             );
         });
+        rpc_service_with_channels(fib_cmd_tx, startup_tables, peer_mgr_tx, config_tx)
+    }
+
+    fn rpc_service_with_channels(
+        fib_cmd_tx: Option<mpsc::Sender<FibRuntimeCommand>>,
+        startup_tables: Vec<FibTableConfig>,
+        peer_mgr_tx: mpsc::Sender<PeerManagerCommand>,
+        config_tx: mpsc::Sender<ConfigEvent>,
+    ) -> RibService {
         let control = make_owned_fib_table_control_fn(
             FibTableControlDeps {
                 local_forwarding_state: None,
@@ -960,6 +969,53 @@ mod tests {
             rustbgpd_api::rib_service::FibRouteSnapshotReader::default(),
         )
         .with_fib_table_control(AuthTier::OperatorOnly, Some(control))
+    }
+
+    #[tokio::test]
+    async fn set_fib_table_rejects_zero_metric_before_persistence_or_runtime_change() {
+        let mut config = Config::load_toml_with_diagnostics(
+            "[global]\nasn = 65001\nrouter_id = '10.0.0.1'\nlisten_port = 179\n\
+             [global.telemetry]\nprometheus_addr = '127.0.0.1:9179'\nlog_format = 'json'\n",
+            "initial",
+        )
+        .unwrap();
+        let original = table("edge", 1000);
+        config.fib_tables.push(original.clone());
+        let (config_tx, config_rx) = mpsc::channel(1);
+        let (_replace_tx, replace_rx) = mpsc::unbounded_channel();
+        let (mutation_tx, mut mutation_rx) = mpsc::channel(1);
+        let bridge = crate::reload::run_config_bridge(config_rx, replace_rx, mutation_tx, config);
+        let (peer_tx, mut peer_rx) = mpsc::channel(1);
+        let (fib_tx, mut fib_rx) = mpsc::channel(1);
+        let service =
+            rpc_service_with_channels(Some(fib_tx), vec![original.clone()], peer_tx, config_tx);
+        let mut candidate = config_to_proto(&original);
+        candidate.metric = 0;
+        let request = service.set_fib_table(Request::new(proto::SetFibTableRequest {
+            table: Some(candidate),
+        }));
+        let fib = async {
+            let Some(FibRuntimeCommand::GetTables { reply }) = fib_rx.recv().await else {
+                panic!("expected initial GetTables")
+            };
+            reply.send(vec![original]).unwrap();
+            fib_rx.recv().await
+        };
+        let error = tokio::select! {
+            result = request => result.unwrap_err(),
+            () = bridge => panic!("config bridge exited"),
+            _ = fib => panic!("invalid metric reached FIB replacement"),
+            _ = mutation_rx.recv() => panic!("invalid metric reached the persister"),
+            _ = peer_rx.recv() => panic!("invalid metric reached the peer manager"),
+        };
+        assert_eq!(error.code(), Code::InvalidArgument);
+        assert!(
+            error.message().contains("metric 0") && error.message().contains("unset"),
+            "{error}"
+        );
+        assert!(mutation_rx.try_recv().is_err());
+        assert!(peer_rx.try_recv().is_err());
+        assert!(fib_rx.try_recv().is_err());
     }
 
     #[tokio::test]

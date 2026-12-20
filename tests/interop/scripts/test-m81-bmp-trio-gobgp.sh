@@ -245,7 +245,7 @@ pmacct_json() {
 # Count pmacct msglog entries matching a jq select expression.
 pmacct_count() {
     local expr=${1:?}
-    pmacct_json | jq -s "[.[] | select($expr)] | length" 2>/dev/null || echo 0
+    pmacct_json | complete_jsonl | jq -s "[.[] | select($expr)] | length"
 }
 
 wait_pmacct() {

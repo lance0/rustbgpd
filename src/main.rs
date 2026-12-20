@@ -1147,9 +1147,40 @@ fn fib_runtime_event_to_bgp_event(
     }
 }
 
+// A bridge is one subscriber to the runtime ring. Count its loss once,
+// before fan-out, even when several WatchEvents clients need to resync.
+fn report_bridge_lag(
+    events: &broadcast::Sender<rustbgpd_api::proto::BgpEvent>,
+    metrics: &BgpMetrics,
+    source: &str,
+    category: rustbgpd_api::proto::EventCategory,
+    missed: u64,
+) {
+    use rustbgpd_api::proto;
+
+    metrics.record_event_stream_lagged("watch_events", source, missed);
+    let summary = format!("{source} event bridge lagged; missed {missed} event(s)");
+    let _ = events.send(proto::BgpEvent {
+        timestamp_unix_ms: rustbgpd_rib::event::unix_time_ms_now(),
+        category: category as i32,
+        event_type: proto::BgpEventType::StreamLagged as i32,
+        severity: proto::EventSeverity::Warning as i32,
+        summary: summary.clone(),
+        payload: Some(proto::bgp_event::Payload::StreamLag(
+            proto::StreamLagEvent {
+                source_category: category as i32,
+                missed_count: missed,
+                reason: summary,
+            },
+        )),
+        ..Default::default()
+    });
+}
+
 fn spawn_fib_dataplane_event_bridge(
     mut fib_events: broadcast::Receiver<fib_runtime::FibRuntimeEvent>,
     bgp_events: broadcast::Sender<rustbgpd_api::proto::BgpEvent>,
+    metrics: BgpMetrics,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -1161,6 +1192,13 @@ fn spawn_fib_dataplane_event_bridge(
                     warn!(
                         missed,
                         "FIB dataplane event bridge lagged; dropping stale route events"
+                    );
+                    report_bridge_lag(
+                        &bgp_events,
+                        &metrics,
+                        "dataplane_route",
+                        rustbgpd_api::proto::EventCategory::Dataplane,
+                        missed,
                     );
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -1230,6 +1268,7 @@ fn bfd_runtime_event_to_bgp_event(
 fn spawn_bfd_event_bridge(
     mut bfd_events: broadcast::Receiver<bfd_runtime::BfdRuntimeEvent>,
     bgp_events: broadcast::Sender<rustbgpd_api::proto::BgpEvent>,
+    metrics: BgpMetrics,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -1241,6 +1280,13 @@ fn spawn_bfd_event_bridge(
                     warn!(
                         missed,
                         "BFD event bridge lagged; dropping stale session events"
+                    );
+                    report_bridge_lag(
+                        &bgp_events,
+                        &metrics,
+                        "bfd",
+                        rustbgpd_api::proto::EventCategory::Bfd,
+                        missed,
                     );
                 }
                 Err(broadcast::error::RecvError::Closed) => break,
@@ -6826,17 +6872,18 @@ async fn run<T>(
         runtime_state_directory.clone(),
     );
 
-    // ADR-0061 general unicast FIB reconciler. Completely opt-in:
-    // an empty `[[fib_tables]]` list returns `None` and leaves
-    // route-server / route-reflector deployments control-plane-only.
+    // ADR-0061 general unicast FIB reconciler. Opt-in: an empty
+    // `[[fib_tables]]` list returns `None` on normal startups (leaving
+    // route-server / route-reflector deployments control-plane-only) and only
+    // starts a short-lived recovery-only worker if `fib-owned.json` still
+    // carries an unfinished runtime table transition to drain.
     let (fib_status_tx, fib_status_rx) =
         tokio::sync::watch::channel(Arc::new(Vec::<fib_runtime::FibRuntimeStatus>::new()));
     // LAN-1014: tokio broadcast allocates its full slot array at
-    // construction. The reconciler's existence is fixed at startup — with no
-    // `[[fib_tables]]` it never spawns, and both SIGHUP reload and FIB-table
-    // CRUD answer restart-required — so on a control-plane-only daemon these
-    // rings can never carry an event. Shrink them to 1-slot placeholders in
-    // that case; the senders stay alive either way so WatchEvents dataplane
+    // construction. With no `[[fib_tables]]`, live SIGHUP reload and FIB-table
+    // CRUD still answer restart-required (any startup recovery worker only
+    // drains pending transition rows and exits), so shrink the rings to 1-slot
+    // placeholders; the senders stay alive either way so WatchEvents dataplane
     // subscribers keep an open (silent) stream.
     let fib_ring_capacity = if config.fib_tables.is_empty() {
         1
@@ -6848,7 +6895,7 @@ async fn run<T>(
     let (fib_bgp_event_tx, _) =
         tokio::sync::broadcast::channel::<rustbgpd_api::proto::BgpEvent>(fib_ring_capacity);
     let _fib_event_bridge_handle =
-        spawn_fib_dataplane_event_bridge(fib_event_rx, fib_bgp_event_tx.clone());
+        spawn_fib_dataplane_event_bridge(fib_event_rx, fib_bgp_event_tx.clone(), metrics.clone());
     let fib_runtime_shutdown = tokio_util::sync::CancellationToken::new();
     let fib_runtime_handle = fib_runtime::spawn(
         fib_runtime::FibRuntimeConfig {
@@ -6867,11 +6914,17 @@ async fn run<T>(
         Some(local_forwarding_state.clone()),
     );
     // Command sender for runtime `[[fib_tables]]` hot-swap (SIGHUP reload now;
-    // gRPC CRUD later). `Some` iff the FIB reconciler actually spawned at
-    // startup (≥1 table, Linux, netlink ok).
-    let fib_cmd_tx = fib_runtime_handle
-        .as_ref()
-        .map(fib_runtime::FibRuntimeHandle::command_sender);
+    // gRPC CRUD later). `Some` iff the FIB reconciler actually spawned for a
+    // non-empty startup table set (a recovery-only worker for a crashed N->0
+    // transition preserves the existing "empty startup config requires restart"
+    // rule).
+    let fib_cmd_tx = (!config.fib_tables.is_empty())
+        .then(|| {
+            fib_runtime_handle
+                .as_ref()
+                .map(fib_runtime::FibRuntimeHandle::command_sender)
+        })
+        .flatten();
 
     // Spawn the BFD actor (single-hop and multihop async, ADR-0067). Runs the sessions in the
     // PeerManager-owned desired set, publishes their state, and emits state
@@ -6896,7 +6949,8 @@ async fn run<T>(
         tokio::sync::broadcast::channel::<bfd_runtime::BfdRuntimeEvent>(bfd_ring_capacity);
     let (bfd_bgp_event_tx, _) =
         tokio::sync::broadcast::channel::<rustbgpd_api::proto::BgpEvent>(bfd_ring_capacity);
-    let _bfd_event_bridge = spawn_bfd_event_bridge(bfd_event_rx, bfd_bgp_event_tx.clone());
+    let _bfd_event_bridge =
+        spawn_bfd_event_bridge(bfd_event_rx, bfd_bgp_event_tx.clone(), metrics.clone());
     // The desired-set receiver + state-change sender are the actor's ends of the
     // coupling channels created above (PeerManager owns the other ends).
     let bfd_runtime_shutdown = tokio_util::sync::CancellationToken::new();
@@ -12330,6 +12384,104 @@ mod tests {
             ),
             ("fe80::1", "eth0")
         );
+    }
+
+    fn assert_bridge_gap(
+        mut rx: broadcast::Receiver<rustbgpd_api::proto::BgpEvent>,
+        category: rustbgpd_api::proto::EventCategory,
+    ) {
+        use rustbgpd_api::proto::{BgpEventType, bgp_event::Payload};
+
+        let gap = rx.try_recv().unwrap();
+        assert_eq!(gap.category, category as i32);
+        assert_eq!(gap.event_type, BgpEventType::StreamLagged as i32);
+        let Some(Payload::StreamLag(lag)) = gap.payload else {
+            panic!("missing bridge lag payload");
+        };
+        assert_eq!(lag.source_category, category as i32);
+        assert_eq!(lag.missed_count, 1);
+        for stamp in [2, 3] {
+            assert_eq!(rx.try_recv().unwrap().timestamp_unix_ms, stamp);
+        }
+        assert!(matches!(
+            rx.try_recv(),
+            Err(broadcast::error::TryRecvError::Closed)
+        ));
+    }
+
+    #[tokio::test]
+    async fn fib_bridge_gap_precedes_surviving_routes() {
+        let (tx, rx) = broadcast::channel(2);
+        let (events, watcher) = broadcast::channel(8);
+        let metrics = BgpMetrics::new();
+        let second = events.subscribe();
+        let bridge = spawn_fib_dataplane_event_bridge(rx, events, metrics.clone());
+        for timestamp_unix_ms in 1..=3 {
+            tx.send(fib_runtime::FibRuntimeEvent {
+                kind: fib_runtime::FibRuntimeEventKind::Installed,
+                table_name: "edge".to_string(),
+                table_id: 1000,
+                metric: 200,
+                prefix: rustbgpd_wire::Prefix::V4(rustbgpd_wire::Ipv4Prefix::new(
+                    "192.0.2.0".parse().unwrap(),
+                    24,
+                )),
+                next_hop: None,
+                peer: None,
+                peer_scope: rustbgpd_rib::route::AspaContextId::DEFAULT,
+                timestamp_unix_ms,
+                reason: String::new(),
+            })
+            .unwrap();
+        }
+        drop(tx);
+        bridge.await.unwrap();
+        assert_bridge_gap(watcher, rustbgpd_api::proto::EventCategory::Dataplane);
+        assert_bridge_gap(second, rustbgpd_api::proto::EventCategory::Dataplane);
+        assert_bridge_loss_counted_once(&metrics, "dataplane_route");
+    }
+
+    #[tokio::test]
+    async fn bfd_bridge_gap_precedes_surviving_transitions() {
+        let (tx, rx) = broadcast::channel(2);
+        let (events, watcher) = broadcast::channel(8);
+        let metrics = BgpMetrics::new();
+        let second = events.subscribe();
+        let bridge = spawn_bfd_event_bridge(rx, events, metrics.clone());
+        for timestamp_unix_ms in 1..=3 {
+            tx.send(bfd_runtime::BfdRuntimeEvent {
+                peer: "192.0.2.1".parse().unwrap(),
+                peer_interface: String::new(),
+                old_state: rustbgpd_bfd::SessionState::Init,
+                new_state: rustbgpd_bfd::SessionState::Up,
+                diagnostic: rustbgpd_bfd::Diagnostic::None,
+                timestamp_unix_ms,
+            })
+            .unwrap();
+        }
+        drop(tx);
+        bridge.await.unwrap();
+        assert_bridge_gap(watcher, rustbgpd_api::proto::EventCategory::Bfd);
+        assert_bridge_gap(second, rustbgpd_api::proto::EventCategory::Bfd);
+        assert_bridge_loss_counted_once(&metrics, "bfd");
+    }
+
+    fn assert_bridge_loss_counted_once(metrics: &BgpMetrics, source: &str) {
+        let family = metrics
+            .registry()
+            .gather()
+            .into_iter()
+            .find(|family| family.name() == "bgp_event_stream_lagged_total")
+            .unwrap();
+        let [row] = family.get_metric() else {
+            panic!("expected one source of lost events");
+        };
+        assert!(
+            row.get_label()
+                .iter()
+                .any(|l| l.name() == "source" && l.value() == source)
+        );
+        assert!((row.get_counter().get_value() - 1.0).abs() < f64::EPSILON);
     }
 
     /// A BFD event's summary, the line `rbgp events watch` prints, names a

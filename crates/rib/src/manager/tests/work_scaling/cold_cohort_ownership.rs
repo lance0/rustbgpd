@@ -403,3 +403,150 @@ fn refused_cold_restore_reports_each_prior_member_in_reverse_order() {
         assert_eq!(manager.export_policy_for(peer), Some(&old));
     }
 }
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises keyed prepare, late route append, clean handback, late refusal, and paged retirement end to end"
+)]
+async fn handed_back_late_refusal_retires_rejected_rows_in_pages() {
+    use crate::update::{CohortPreparation, DestinationPreparation, ExportPolicyCohortOutcome};
+    use std::num::NonZeroU64;
+
+    let (_tx, mut manager) = manager();
+    let old = tagged(OLD);
+    let mut outputs = members(&mut manager, 2, false, Some(&old));
+    for rx in &mut outputs {
+        assert_wire(rx, &BTreeSet::new(), None, None, 1);
+    }
+    let count = 2 * REGISTRATION_PAGE_SIZE + 1;
+    let rows = population(count);
+    let last = *rows.last().unwrap();
+    let prefix_count = count - 1;
+    manager.handle_update(routes_from(external(), 0, 1, prefix_count));
+    drain_route_chunks(&mut manager);
+    let initial_rows: BTreeSet<Prefix> = rows.iter().copied().take(prefix_count).collect();
+    for rx in &mut outputs {
+        assert_wire(rx, &initial_rows, Some(OLD), None, 0);
+    }
+
+    let pending = [member(0), member(1)];
+    let source = manager.grouped_member_of(member(0)).unwrap();
+    let target = late_refusal(last);
+    let batch_id = NonZeroU64::new(808).unwrap();
+
+    // Prepare the destination with the first `count - 1` routes, then announce
+    // `last` so live staging appends it to the final slab slot.
+    let (reply, mut prep_rx) = oneshot::channel();
+    manager.prepare_export_policy_destination(Some(batch_id), member(0), Some(&target), reply);
+    while manager.pending_destination_prestage.is_some() {
+        manager.advance_destination_prestage();
+    }
+    assert_eq!(
+        prep_rx.try_recv().unwrap(),
+        Ok(DestinationPreparation::Staged)
+    );
+    let prepared_gid = manager.prepared_destination.expect("prepared destination");
+    manager.handle_update(RibUpdate::RoutesReceived {
+        peer: external(),
+        session_id: 0,
+        announced: vec![make_route(
+            match last {
+                Prefix::V4(v4) => v4,
+                Prefix::V6(_) => unreachable!(),
+            },
+            match external().addr() {
+                IpAddr::V4(v4) => v4,
+                IpAddr::V6(_) => unreachable!(),
+            },
+        )],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    let last_only = BTreeSet::from([last]);
+    for rx in &mut outputs {
+        assert_wire(rx, &last_only, Some(OLD), None, 0);
+    }
+
+    // Run Clean to fallback through the real actor so it hands back the table.
+    let (reply, mut clean_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(batch_id)),
+        replacements: replacements(&pending, &target),
+        reply,
+    });
+    let (tx, rx) = mpsc::channel(1);
+    manager.rx = rx;
+    drop(tx);
+    let mut manager = Box::pin(manager.run_actor()).await;
+    assert_eq!(
+        clean_rx.try_recv().unwrap().unwrap(),
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: Some(batch_id),
+        }
+    );
+    assert_eq!(manager.prepared_destination, Some(prepared_gid));
+    assert_eq!(manager.prepared_clean_batch, Some(batch_id));
+
+    // Authoritative encounters the late action-only mismatch after accumulating
+    // `count - 1` cloned routes; those rejected rows must retire in pages via
+    // `RejectedBatchedInventory`, not synchronously in one turn.
+    assert_eq!(
+        apply(&mut manager, replacements(&pending, &target)),
+        pending
+    );
+    assert_eq!(manager.refused_inventory_rows_remaining(), Some(count - 1));
+    assert!(manager.optional_destination_retirement_active());
+    assert_eq!(memberless_groups(&manager), 0);
+    assert!(manager.prepared_destination.is_none());
+    assert!(manager.prepared_clean_batch.is_none());
+    assert!(outputs.iter().all(mpsc::Receiver::is_empty));
+    assert!(
+        pending
+            .iter()
+            .all(|&peer| manager.grouped_member_of(peer) == Some(source)
+                && manager.export_policy_for(peer) == Some(&old))
+    );
+
+    let mut charged = 0;
+    let mut peak_rows_freed = 0;
+    let mut pages = 0;
+    for _ in 0..128 {
+        if !manager.optional_destination_retirement_active() {
+            break;
+        }
+        let before_rows = manager.refused_inventory_rows_remaining().unwrap_or(0);
+        let physical = manager.advance_optional_destination_retirement();
+        let after_rows = manager.refused_inventory_rows_remaining().unwrap_or(0);
+        assert!((1..=REGISTRATION_PAGE_SIZE).contains(&physical));
+        peak_rows_freed = peak_rows_freed.max(before_rows.saturating_sub(after_rows));
+        charged += physical;
+        pages += 1;
+    }
+    assert!(!manager.optional_destination_retirement_active());
+    assert!(pages > 1, "retirement must span multiple pages");
+    assert!(
+        peak_rows_freed <= REGISTRATION_PAGE_SIZE,
+        "peak rejected rows freed per turn ({peak_rows_freed}) exceeded page budget"
+    );
+    assert!(
+        charged >= 2 * count - 1,
+        "every staged slot and each retained inventory route is charged"
+    );
+    assert!(manager.first_group_slot_available());
+    assert_eq!(memberless_groups(&manager), 0);
+
+    // Late exact-id settlement is a clean no-op.
+    manager.handle_update(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: member(0),
+        export_policy: Some(target),
+        prepared_batch: Some(batch_id),
+    });
+    assert!(!manager.optional_destination_retirement_active());
+    assert!(manager.first_group_slot_available());
+}

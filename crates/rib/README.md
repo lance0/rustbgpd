@@ -128,7 +128,7 @@ deterministic growth checks.
   with an `rd`, `rbgp rib --prefix P advertised PEER --explain --rd RD`),
   report `srv6_sid_invalid`. The bounded received VPN view
   (`ListVpnRibRoutes` with `FAMILY_ROUTE_VIEW_RECEIVED`,
-  `rbgp rib vpn received`) lists rows without that reason. This does not originate
+  `rbgp rib vpn received PEER`) lists rows without that reason. This does not originate
   SRv6 services or install SRv6 forwarding state.
 - **Adj-RIB-Out** — per-peer outbound route tracking with split horizon,
   iBGP suppression, route reflector reflection rules

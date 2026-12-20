@@ -154,7 +154,11 @@ with 1 tolerated availability miss during a reload. The
 v0.81.0 tag on its on-host verdict, every gate passing. The
 [2026-11-08 run](../soaks/soak-rs-flagship-24h-2026-11-08.md) qualified the
 v0.82.0 tag on its on-host verdict, every gate passing with 1 tolerated
-availability miss during a reload. Use the
+availability miss during a reload. The
+[2026-12-20 run](../soaks/soak-rs-flagship-24h-2026-12-20.md) on untagged
+main `aa38905a8` passed every gate with no management availability miss; it
+does not cover the v0.88.0 release tag, which adds one runtime fix after that
+commit and has a separate one-hour run in the same receipt. Use the
 [runner procedure](../../tests/soak/README.md) and its
 [precommitted gates](../soaks/soak-acceptance-gates.md#readiness-acceptance-and-kubernetes-probes).
 
@@ -455,21 +459,23 @@ cargo with the failing `ip netns add` diagnostic.
 ```bash
 set -euo pipefail
 
-echo "test-token-value" > /tmp/rustbgpd-token
-cat > /tmp/rustbgpd-auth-test.toml <<'EOF'
+AUTH_DIR=$(mktemp -d /tmp/rustbgpd-auth.XXXXXXXX)
+(umask 077; echo "test-token-value" > "$AUTH_DIR/token")
+cat > "$AUTH_DIR/config.toml" <<EOF
 [global]
 asn = 65001
 router_id = "10.0.0.1"
 listen_port = 1179
-runtime_state_dir = "/tmp/rustbgpd-auth"
+runtime_state_dir = "$AUTH_DIR"
+ebgp_requires_policy = true
 
 [global.telemetry]
 prometheus_addr = "127.0.0.1:19179"
 log_format = "json"
 
 [global.telemetry.grpc_uds]
-path = "/tmp/rustbgpd-auth/grpc.sock"
-token_file = "/tmp/rustbgpd-token"
+path = "$AUTH_DIR/grpc.sock"
+token_file = "$AUTH_DIR/token"
 principal = "release-smoke-observer"
 
 # Omit explicit enforcement so the smoke exercises the Tier default.
@@ -482,36 +488,34 @@ cleanup_grpc_auth_smoke() {
     kill "$DAEMON_PID" 2>/dev/null || true
     wait "$DAEMON_PID" 2>/dev/null || true
   fi
-  rm -rf /tmp/rustbgpd-auth /tmp/rustbgpd-token \
-    /tmp/rustbgpd-auth-test.toml /tmp/rustbgpd-auth-unauthenticated.log \
-    /tmp/rustbgpd-auth-mrt-denied.log
+  rm -rf "$AUTH_DIR"
 }
 trap cleanup_grpc_auth_smoke EXIT
 
-./target/release/rustbgpd --check --strict /tmp/rustbgpd-auth-test.toml
-./target/release/rustbgpd /tmp/rustbgpd-auth-test.toml &
+./target/release/rustbgpd --check --strict "$AUTH_DIR/config.toml"
+./target/release/rustbgpd "$AUTH_DIR/config.toml" &
 DAEMON_PID=$!
 sleep 2
 
 # Without token — must fail authentication.
-if ./target/release/rbgp -s unix:///tmp/rustbgpd-auth/grpc.sock health \
-  >/tmp/rustbgpd-auth-unauthenticated.log 2>&1; then
+if ./target/release/rbgp -s "unix://$AUTH_DIR/grpc.sock" health \
+  >"$AUTH_DIR/unauthenticated.log" 2>&1; then
   echo "unauthenticated health unexpectedly succeeded" >&2
   exit 1
 fi
-grep -qi "unauthenticated" /tmp/rustbgpd-auth-unauthenticated.log
+grep -qi "unauthenticated" "$AUTH_DIR/unauthenticated.log"
 
 # With token — health is within the observer role and must succeed.
-./target/release/rbgp -s unix:///tmp/rustbgpd-auth/grpc.sock --token-file /tmp/rustbgpd-token health
+./target/release/rbgp -s "unix://$AUTH_DIR/grpc.sock" --token-file "$AUTH_DIR/token" health
 
 # The same authenticated observer must be denied the operator-only MRT trigger.
-if ./target/release/rbgp -s unix:///tmp/rustbgpd-auth/grpc.sock \
-  --token-file /tmp/rustbgpd-token mrt-dump \
-  >/tmp/rustbgpd-auth-mrt-denied.log 2>&1; then
+if ./target/release/rbgp -s "unix://$AUTH_DIR/grpc.sock" \
+  --token-file "$AUTH_DIR/token" mrt-dump \
+  >"$AUTH_DIR/mrt-denied.log" 2>&1; then
   echo "observer mrt-dump unexpectedly succeeded" >&2
   exit 1
 fi
-grep -qi "permission denied" /tmp/rustbgpd-auth-mrt-denied.log
+grep -qi "permission denied" "$AUTH_DIR/mrt-denied.log"
 ```
 
 ### gRPC authorization audit smoke
@@ -521,8 +525,8 @@ confirm both audit surfaces move:
 
 ```bash
 # With the token-auth daemon above still running:
-./target/release/rbgp -s unix:///tmp/rustbgpd-auth/grpc.sock \
-  --token-file /tmp/rustbgpd-token health
+./target/release/rbgp -s "unix://$AUTH_DIR/grpc.sock" \
+  --token-file "$AUTH_DIR/token" health
 
 # Logs should include target="grpc_authz" with path, tier, result, authn,
 # max_tier, and principal fields.

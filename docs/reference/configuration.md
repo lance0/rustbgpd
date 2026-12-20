@@ -473,26 +473,37 @@ remain retryable as `rejected/active_limit_exceeded` or
 Private `<runtime_state_dir>/blackhole-owned.json` lists the canonical
 prefixes this daemon may have installed. It is a superset of the daemon's
 kernel discard rows at every instant: each reconcile pass writes its install
-candidates into the receipt before installing them, and deletes kernel rows
-before writing the receipt without them. The receipt is written at most once
-for the pass's installs, once for each batch of removals, and once to drop
-candidates that were not installed. A crash at any point therefore leaves every
-daemon row receipted. Only candidates that can be installed are written ahead:
-no more than the active cap still allows, and no more than the receipt's limit
-of 1,000,000 prefixes, in admission order. The rest report
-`rejected/active_limit_exceeded` and retry on the next pass. Before installing,
-the daemon reads the receipt back, so it never installs on the strength of a
-receipt that was deleted or changed outside it. Restart adopts only receipt∩marker and forgets receipted
-prefixes that have no marker row; unreceipted marker-identical rows remain
-foreign. Unclaimed receipt rows stay `adopted_pending_reap` until the 500 s
-deferral expires.
+candidates into the receipt before installing them, checks a fresh kernel
+route dump for our marker (`RTPROT_BGP` + `RTN_BLACKHOLE`, at metric 1024 for
+IPv6) before withdrawing or reaping rows, and releases ownership without
+deleting when a row is already absent or replaced by a foreign route. The
+receipt is written at most once for the pass's installs, once for each batch
+of removals, and once to drop candidates that were not installed. A crash at
+any point therefore leaves every daemon row receipted. Only candidates that can
+be installed are written ahead: no more than the active cap still allows, and no
+more than the receipt's limit of 1,000,000 prefixes, in admission order. The
+rest report `rejected/active_limit_exceeded` and retry on the next pass. Before
+installing, the daemon reads the receipt back, so it never installs on the
+strength of a receipt that was deleted or changed outside it. Restart adopts
+only receipt∩marker and forgets receipted prefixes that have no marker row;
+unreceipted marker-identical rows remain foreign. Unclaimed receipt rows stay
+`adopted_pending_reap` until the 500 s deferral expires.
+
+If a kernel route dump fails, removals wait for the next event or 30-second
+periodic reconcile pass and remain visible in status as `failed/dump_failed`.
+Shutdown cleanup is bounded and best effort within the five-second shutdown
+window: an in-flight reconcile dump is cancelled and its socket retired,
+confirmed IPv4 discard rows are deleted directly (Linux IPv4 matches
+`RTN_BLACKHOLE`), and IPv6 cleanup runs one bounded dump before deleting
+confirmed metric-1024 discard rows (retaining receipts on timeout). A
+replacement between the dump and delete remains possible.
 
 A failed receipt write (for example a full disk) refuses that pass's new
 installs as `failed/receipt_write_failed` and retries on the next pass.
-Withdrawal and shutdown still remove owned rows, and the receipt keeps naming
-them until a write succeeds. A receipt that is unreadable or changed outside
-the daemon fail-stops later mutations as `ownership_state_unavailable` until
-restart.
+Withdrawal and shutdown still attempt marker-verified cleanup of owned rows,
+and the receipt keeps naming them until a write succeeds. A receipt that is
+unreadable or changed outside the daemon fail-stops later mutations as
+`ownership_state_unavailable` until restart.
 
 Live daemons require distinct runtime-state directories. Stopped receipt
 deletion and pre-receipt upgrade preserve surviving markers as foreign. Do not
@@ -609,7 +620,7 @@ permit-all by omission is indistinguishable from an oversight.
 - `bgp_rfc8212_missing_import_policy{peer}` /
   `bgp_rfc8212_missing_export_policy{peer}` are 0/1 per direction.
 - `rbgp doctor` fails `peer.<addr>.rfc8212_policy` for a missing direction.
-- `rbgp rib advertised <peer> --explain` reports the reserved export deny as
+- `rbgp rib --prefix <cidr> advertised <peer> --explain` reports the reserved export deny as
   the `rfc8212_missing_export_policy` gate, not as `policy_denied`.
 
 `/readyz` stays green: a peer without operator policy is a configuration state
@@ -2033,7 +2044,10 @@ BGP.) In non-strict mode, a detection timeout or remote-signaled `Down` tears
 BGP down only after BFD reached `Up`; a handshake timeout does not. Strict
 mode keeps BGP withheld. If the remote clears `AdminDown` while BFD remains
 `Down`, its administrative permit ends in both modes. A local operator disable
-or delete stops BGP through the normal neighbor lifecycle.
+or delete stops BGP through the normal neighbor lifecycle. Disabling a
+neighbor also drains BFD, even if the BGP stop command fails. The command
+still reports the failure. A disabled neighbor retains no BFD hold across
+reload. On re-enable, strict mode waits for a fresh BFD handshake.
 
 A control packet selects its session by Your Discriminator (RFC 5880 §6.8.6),
 whatever its source address. Local discriminators are random, unique and
@@ -2051,6 +2065,13 @@ Multihop sessions use UDP/4784 and do not enforce a receive minimum TTL. Both
 modes transmit with TTL/Hop-Limit 255; there is no BFD receive minimum-TTL
 knob. Set `[global].listen_addresses` when a multihop session must originate
 from a routed loopback. BFD authentication is not supported.
+
+If a UDP socket cannot send immediately, BFD drops that control packet and
+continues processing timers and reloads. The next scheduled transmission
+still runs. Repeated drops can cause the remote peer to time out. If you
+remove BFD while the send buffer is full, the peer can miss the `AdminDown`
+packet and report a timeout instead. Check `bfd_transmit_drops_total` for
+local send failures.
 
 Detection time follows RFC 5880 §6.8.4: the peer's multiplier times the larger
 of our `min_rx_interval` and the peer's advertised Desired Min TX. The peer's
@@ -2070,7 +2091,10 @@ unique bare address plus `interface`; startup resolves that interface to the
 BFD transmit scope, or waits for it when it does not exist yet (see
 [scoped neighbor identity](#scoped-neighbor-identity)).
 Receive-side `IPV6_PKTINFO` must report the same interface for every link-local
-control packet, including zero-discriminator bootstrap packets. The public BFD
+control packet, including zero-discriminator bootstrap packets. If an
+interface-only binding times out while registering BFD, the daemon retries
+cleanup even if the endpoint disappears. Its BFD events cannot stop a BGP
+session on another interface that uses the same address. The public BFD
 status reports the bare peer address beside its `peer_interface`;
 `GetBfdSessions` selects a link-local session by its scoped address (see
 [scoped neighbor identity](#scoped-neighbor-identity)). The BFD metrics' `peer` label is the scoped value
@@ -2462,6 +2486,10 @@ canonical prefix and peer group that accepted the connection. That captured
 provenance does not change if a more-specific range is later removed while the
 session remains established; it is not recomputed from the current
 longest-prefix matcher.
+
+This example shows range matching only. It leaves the eBGP policy posture
+and both policy chains implicit, so `--check` warns and `--check --strict`
+fails. Set the posture and attach import and export policies before use.
 
 ```toml
 [global]
@@ -3623,12 +3651,18 @@ reports `cluster_id (derived)` as restart-required until then. iBGP-learned
 routes from clients are reflected to all iBGP peers, while routes from
 non-clients go to clients only.
 
+<!-- reflector-config:unicast -->
+
 ```toml
 [global]
 asn = 65001
 router_id = "10.0.0.1"
 listen_port = 179
 cluster_id = "10.0.0.1"    # enables route reflector mode
+ebgp_requires_policy = true
+
+[global.telemetry]
+log_format = "json"
 
 [[neighbors]]
 address = "10.0.0.2"
@@ -5409,8 +5443,15 @@ connection attempt, which retries with backoff.
 never affects BGP operation: each target retries independently with capped
 exponential backoff, logs one `warn` per outage (`debug` for repeated
 retries), and surfaces its state as the `gnmi_dialout_connected{target}`
-gauge. Every (re)connection starts a fresh subscription — collectors
-resync from the initial snapshot exactly as a dial-in reconnect would.
+gauge (raised on Publish response headers or on the first observation tick
+after the outbound stream receives a response). TCP/TLS connection
+establishment is bounded to ten seconds; collectors
+need not send response headers. A 600-second local queue-progress watchdog
+reconnects a stalled target, and session exit aborts the old transport tasks.
+Every (re)connection starts a fresh subscription — collectors resync from the
+initial snapshot exactly as a dial-in reconnect would. See
+[gNMI dial-out collector unreachable](operations.md#gnmi-dial-out-collector-unreachable)
+for the timers and limits.
 
 **Reload.** Reload-applied: SIGHUP reconciles targets in place (removed
 targets stop and their gauge series is reaped, added targets start,
@@ -5459,6 +5500,14 @@ names:
 ```
 
 For example: `rib.20260305.143022.123456789.mrt.gz`
+
+If the name already exists, the dump fails and leaves the existing file
+intact. Use one writer per output directory: on filesystems without atomic
+no-replace support, the daemon checks the name just before renaming the file.
+Before querying the RIB, the daemon checks that the temporary names
+fit in `output_dir`. On a filesystem with a 255-byte filename limit,
+`file_prefix` can use up to 220 bytes for plain dumps or 217 bytes for gzip,
+including when the table contains EVPN routes.
 
 Dump files are created with mode 0600. A missing `output_dir`, and any
 missing parent, is created 0700. An existing `output_dir` is held to the same
@@ -5646,9 +5695,11 @@ Peer and route-count guardrails are enforced before any kernel apply.
 If `allowed_peer_groups` or `allowed_neighbors` is non-empty, a best
 route is eligible when its source peer matches either allow-list. If
 `max_routes` is set and the eligible route count for that table exceeds
-the cap, the table freezes for that pass: already-owned rows stay in
-place, no new growth or replacements are emitted, and over-cap candidates
-that are not already owned are reported as `route_limit_exceeded`. The
+the cap, the table freezes for that pass: still-eligible owned rows stay in
+place (owned rows observed absent or no longer eligible are removed), no new
+growth or replacements are emitted, and over-cap candidates that are not
+already owned are reported as `route_limit_exceeded`. Normal reconciliation
+resumes once the eligible count is at or below the cap. The
 rejected status list is sampled for very large over-cap tables so the cap
 does not produce an unbounded API payload.
 `allowed_neighbors` entries are not required to appear in `[[neighbors]]`;
@@ -5676,11 +5727,16 @@ fails, the pass holds its installs and replacements (status
 `owned_state_persist_failed`, metric
 `bgp_fib_owned_state_persist_failures_total`) while removals continue, and
 a runtime table change that cannot be recorded is reverted rather than
-reported as applied. A runtime table change records both the previous and
-the new table set, because the config file is saved only after the change
-is applied: a restart under either set keeps that set's rows, and rows in a
-table the restarted config no longer declares are withdrawn instead of left
-unmanaged. This conservative rule avoids
+reported as applied. A runtime table change records both the previous and the new table set, because
+the config file is saved only after the change is applied: a restart under
+either set keeps that set's rows, and rows in a table unique to one recorded
+generation that the restarted config no longer declares are withdrawn when
+their recorded value still matches the kernel (whereas an offline edit without
+a runtime transition receipt drops ownership). That guarantee starts once the
+daemon has written the transition receipt: if the daemon stops after the
+configuration file was edited but before the reload reached that write, the
+next start treats the edit as an offline change and leaves the removed table's
+routes in the kernel. This conservative rule avoids
 replacing or deleting FRR/BIRD routes in the same table and metric.
 If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
@@ -5717,7 +5773,7 @@ verified entries.
 |-------|------|----------|---------|-------------|
 | `name` | string | yes | -- | Operator-facing table name used in status output. Must be unique and match rustbgpd's identifier rules |
 | `table_id` | u32 | yes | -- | Linux route table id. Must be unique and cannot be `0`, `252`, `253`, `254`, or `255` |
-| `metric` | u32 | yes | -- | Kernel route metric / priority. Part of the daemon-owned route identity |
+| `metric` | u32 | yes | -- | Kernel route metric, `1` through `4294967295`. Part of the daemon-owned route identity. Linux treats `0` as unset: IPv6 uses `1024`, and an IPv4 delete can match any metric |
 | `families` | string[] | no | `["ipv4_unicast", "ipv6_unicast"]` | Address families eligible for install. Only IPv4 and IPv6 unicast are accepted |
 | `allowed_peer_groups` | string[] | no | `[]` | Optional source peer-group allow-list. Entries must reference existing `[peer_groups.NAME]` blocks |
 | `allowed_neighbors` | string[] | no | `[]` | Optional source neighbor-address allow-list. Entries must parse as bare IPv4 or IPv6 addresses (a shared link-local address matches on every interface; use `allowed_peer_groups` for a per-neighbor limit) |

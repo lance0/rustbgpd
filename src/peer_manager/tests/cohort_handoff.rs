@@ -955,7 +955,9 @@ async fn check_refresh_after_handoff(partial_clean: bool, prepared: bool) {
         }
         reply
             .send(Ok(
-                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None,
+                },
             ))
             .unwrap();
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
@@ -1613,7 +1615,9 @@ async fn export_only_snapshot_handoff_batches_the_authoritative_apply() {
         };
         reply
             .send(Ok(
-                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None,
+                },
             ))
             .unwrap();
 
@@ -1681,6 +1685,10 @@ async fn export_only_snapshot_handoff_batches_the_authoritative_apply() {
 /// so the peer manager observes one successful batch reply and performs
 /// no rollback.
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "drives the missing-peer handoff sequence across prepare, clean, and authoritative apply"
+)]
 async fn export_only_snapshot_handoff_skips_missing_peer_and_continues_without_rollback() {
     use rustbgpd_api::peer_types::{PeerManagerReadinessQuery, ResolvedPeerPolicy};
 
@@ -1732,7 +1740,9 @@ async fn export_only_snapshot_handoff_skips_missing_peer_and_continues_without_r
         };
         reply
             .send(Ok(
-                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None,
+                },
             ))
             .unwrap();
 
@@ -1814,7 +1824,9 @@ async fn export_only_snapshot_handoff_failure_restores_every_peer_newest_first()
         };
         reply
             .send(Ok(
-                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None,
+                },
             ))
             .unwrap();
 
@@ -1979,7 +1991,9 @@ async fn export_only_snapshot_handoff_timeout_restores_after_the_owned_forward_c
         };
         reply
             .send(Ok(
-                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None,
+                },
             ))
             .unwrap();
 
@@ -2199,7 +2213,6 @@ async fn policy_rollback_registers_every_rib_restore_before_refresh_and_lifecycl
                     per_client_best: false,
                     interpret_rfc1997: true,
                     add_path_send_families: Vec::new(),
-                    add_path_send_max: 0,
                     negotiated_orf_recv: Vec::new(),
                     negotiated_llgr_families: Vec::new(),
                 })
@@ -3369,7 +3382,9 @@ async fn defer_from_batch(
     };
     reply
         .send(Ok(
-            rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+            rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None,
+            },
         ))
         .unwrap();
     let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
@@ -3817,7 +3832,9 @@ async fn check_suffix(case: Suffix) {
                     Suffix::LostCommit => drop(reply),
                     Suffix::Reconnected | Suffix::FailedBatch => reply
                         .send(Ok(
-                            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                                prepared_batch: None,
+                            },
                         ))
                         .unwrap(),
                     Suffix::Success => {
@@ -4009,7 +4026,9 @@ async fn paced_handoff_walk_is_bounded_by_a_stall_timeout() {
         };
         reply
             .send(Ok(
-                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None,
+                },
             ))
             .unwrap();
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
@@ -4097,7 +4116,9 @@ async fn paced_cohort_walk_does_not_spend_the_remainder_budget() {
         };
         reply
             .send(Ok(
-                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None,
+                },
             ))
             .unwrap();
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
@@ -4512,7 +4533,9 @@ async fn cohort_rollback_restore_commands(
         };
         reply
             .send(Ok(
-                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None,
+                },
             ))
             .unwrap();
         let RibUpdate::ReplacePeerExportPoliciesAuthoritatively { reply, .. } =
@@ -4881,4 +4904,159 @@ async fn post_commit_rollback_encoder_restore_wait_is_ambiguous_before_any_rib_r
         ],
         "both session restore steps precede the RIB restore, which carries only the member whose step succeeded"
     );
+}
+
+/// When the RIB hands a completed prepared destination across a clean-transition
+/// fallback (`RequiresAuthoritativePerPeerApply { prepared_batch: Some(id) }`),
+/// `PeerManager` runs the authoritative apply first (with no pre-apply discard)
+/// and settles the exact batch ID once afterwards — both on success and before
+/// rollback on failure.
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "exercises both success and rollback settlement ordering for prepared-table handback"
+)]
+async fn authoritative_handoff_with_prepared_batch_settles_after_apply_and_before_rollback() {
+    use rustbgpd_api::peer_types::ResolvedPeerPolicy;
+
+    for fail_authoritative in [false, true] {
+        let peers = [
+            IpAddr::V4(Ipv4Addr::new(10, 46, 0, 1)),
+            IpAddr::V4(Ipv4Addr::new(10, 46, 0, 2)),
+        ];
+        let counters: Vec<Arc<CohortSessionCounters>> = peers
+            .iter()
+            .map(|_| Arc::new(CohortSessionCounters::default()))
+            .collect();
+        let (rib_tx, mut rib_rx) = mpsc::channel::<RibUpdate>(16);
+        let (_command_tx, command_rx) = mpsc::channel(16);
+        let mut manager = PeerManager::new(
+            command_rx,
+            65001,
+            Ipv4Addr::new(10, 0, 0, 1),
+            None,
+            None,
+            BgpMetrics::new(),
+            rib_tx.clone(),
+            None,
+        );
+        for (peer, counter) in peers.iter().zip(&counters) {
+            insert_test_managed_peer(
+                &mut manager,
+                *peer,
+                import_tolerant_cohort_test_session(*peer, Arc::clone(counter), None),
+                false,
+            );
+        }
+
+        let shared_export = deny_policy_chain();
+        let apply = manager.apply_resolved_policy_snapshot(
+            peers
+                .iter()
+                .map(|&address| ResolvedPeerPolicy {
+                    address,
+                    interface: None,
+                    import_policy: None,
+                    export_policy: Some(shared_export.clone()),
+                })
+                .collect(),
+        );
+        let mut issued_id = None;
+        let drive_rib = async {
+            let id = prepare_for_handoff(&mut rib_rx, true)
+                .await
+                .expect("preparation batch id");
+            issued_id = Some(id);
+            let RibUpdate::ReplacePeerExportPolicies {
+                replacements,
+                reply,
+                preparation,
+            } = recv_rib(&mut rib_rx).await
+            else {
+                panic!("expected clean cohort command");
+            };
+            assert_eq!(replacements.len(), peers.len());
+            assert_eq!(
+                preparation,
+                Some(rustbgpd_rib::update::CohortPreparation::Initial(id))
+            );
+            reply
+                .send(Ok(
+                    rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                        prepared_batch: Some(id),
+                    },
+                ))
+                .unwrap();
+
+            // First command after fallback MUST be the authoritative batch,
+            // never a pre-apply DiscardPreparedExportPolicyDestination.
+            let RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements,
+                reply,
+            } = recv_rib(&mut rib_rx).await
+            else {
+                panic!(
+                    "expected authoritative batch before settlement (fail={fail_authoritative})"
+                );
+            };
+            assert_eq!(replacements.len(), peers.len());
+            if fail_authoritative {
+                reply
+                    .send(Err(rustbgpd_rib::RibCommandError::internal(
+                        "test authoritative failure",
+                    )))
+                    .unwrap();
+                // Exact-id settlement runs via deferred_rib (sent immediately on
+                // open mailbox) BEFORE rollback restore begins.
+                expect_preparation_settled(&mut rib_rx, id).await;
+                let RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                    replacements: restore_batch,
+                    reply: restore_reply,
+                } = recv_rib(&mut rib_rx).await
+                else {
+                    panic!("expected rollback restore after exact-id settlement");
+                };
+                let receipts = restore_batch
+                    .iter()
+                    .map(|r| rustbgpd_rib::PeerExportPolicyRestoreReceipt::Restored {
+                        peer: r.peer,
+                        original_matched: true,
+                    })
+                    .collect();
+                restore_reply.send(Ok(receipts)).unwrap();
+            } else {
+                reply.send(Ok(Vec::new())).unwrap();
+                expect_preparation_settled(&mut rib_rx, id).await;
+            }
+        };
+
+        let (result, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(apply, drive_rib)
+        })
+        .await
+        .expect("handoff must complete");
+
+        if fail_authoritative {
+            assert!(result.is_err(), "failed authoritative batch must roll back");
+        } else {
+            result.expect("handoff must succeed");
+        }
+        // No second / duplicate DiscardPreparedExportPolicyDestination queued.
+        assert!(
+            manager.deferred_rib.queue.is_empty(),
+            "unexpected leftover deferred cleanup (fail={fail_authoritative})"
+        );
+        while let Ok(extra) = rib_rx.try_recv() {
+            assert!(
+                !matches!(
+                    extra,
+                    RibUpdate::DiscardPreparedExportPolicyDestination { .. }
+                ),
+                "duplicate settlement sent (fail={fail_authoritative}, id={issued_id:?})"
+            );
+        }
+        for peer in peers {
+            manager.delete_peer(key(peer), false).await.unwrap();
+        }
+    }
 }

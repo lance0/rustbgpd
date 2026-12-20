@@ -109,8 +109,8 @@ frr_bfd_multihop() {
 # Label order is not part of the contract, so match each pair independently.
 bfd_down_notifications_sent() {
     prom_scrape "$RUSTBGPD" | awk -v peer="peer=\"$PEER\"" '
-        /^bgp_notifications_sent_total\{/ && /[{,]code="6"/ && /[{,]subcode="9"/ && index($0, peer) {
-            print $2; exit
+        !found && /^bgp_notifications_sent_total\{/ && /[{,]code="6"/ && /[{,]subcode="9"/ && index($0, peer) {
+            print $2; found=1
         }'
 }
 

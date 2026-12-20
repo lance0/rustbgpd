@@ -258,6 +258,10 @@ impl StagedWrite {
         .map_err(|error| name_write_failure(&self.target, &error))
         .map_err(AtomicPublishError::NotPublished)?;
         self.tmp = PathBuf::new();
+        #[cfg(test)]
+        if let Some(after_rename) = AFTER_RENAME.take() {
+            after_rename(&self.target);
+        }
         #[cfg(debug_assertions)]
         if std::env::var("RUSTBGPD_TEST_CONFIG_PUBLISH_FAILURE").as_deref()
             == Ok("publication_ambiguous")
@@ -473,6 +477,11 @@ fn stage_target_at(
         stage.file.sync_all()?;
     }
     Ok(stage)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static AFTER_RENAME: std::cell::Cell<Option<fn(&Path)>> = const { std::cell::Cell::new(None) };
 }
 
 // Test-only fault: fail the staged payload fsync on this thread, after the

@@ -156,7 +156,7 @@ prom_scrape() {
 # Read an unlabelled counter value; empty if the line isn't emitted.
 prom_counter() {
     local name=${1:?}
-    prom_scrape | awk -v n="$name" '$1 == n { print $2; exit }'
+    prom_scrape | awk -v n="$name" '!found && $1 == n { print $2; found=1 }'
 }
 
 rustbgpd_pid() {

@@ -309,6 +309,22 @@ class AnalyzerContracts(unittest.TestCase):
         return subprocess.run(["bash", "-c", "\n".join([*functions, body])],
                               text=True, capture_output=True, check=False)
 
+    def test_large_scrape_first_match_under_pipefail(self):
+        for script, name, args, expected in (
+            ("run-soak-gr-restart-intern-gc.sh", "prom_extract_required", '"$text"', "7\n0\n"),
+            ("../interop/scripts/test-lib.sh", "prom_value", "router", "7\n"),
+        ):
+            with self.subTest(script=script):
+                result = self.bash_functions(script, (name,), rf"""
+set -euo pipefail
+text=$(printf 'target 7\ntarget 9\n'; printf 'filler %s\n' {{1..10000}})
+prom_scrape() {{ printf '%s\n' "$text"; }}
+{name} {args} target
+{name} {args} absent
+""")
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stdout, expected)
+
     def test_gate8b_recovery_transitions_fail_closed(self):
         base = r'''
 PE2_NAME=pe2; PE2_RUNNING=0

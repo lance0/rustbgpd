@@ -343,7 +343,6 @@ async fn assert_mixed_fanout_readiness(selection_release: bool) {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -565,7 +564,6 @@ async fn peer_up_with_capacity(
         route_reflector_client: spec.route_reflector_client,
         orr_vantage: spec.orr_vantage,
         add_path_send_families,
-        add_path_send_max: spec.add_path_send_max,
         negotiated_orf_recv: spec.negotiated_orf_recv,
         negotiated_llgr_families: spec.negotiated_llgr_families,
     })
@@ -679,7 +677,6 @@ fn register_direct_exact_peer(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -725,7 +722,6 @@ fn register_direct_peer_session(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -804,7 +800,6 @@ fn installed_export_chain_query_ignores_update_grouping() {
             } else {
                 add_path_limits(ipv4_sendable(), add_path_send_max)
             },
-            add_path_send_max,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -2497,7 +2492,10 @@ async fn apply_authoritative_policy_handoff(
     export_policy: Option<PolicyChain>,
     outcome: crate::update::ExportPolicyCohortOutcome,
 ) {
-    if outcome != crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+    if !matches!(
+        outcome,
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { .. }
+    ) {
         return;
     }
     for &peer in peers {
@@ -2633,7 +2631,9 @@ async fn run_clean_transition_equivalence(force_ungrouped: bool) -> Vec<Vec<Stri
     assert_eq!(
         outcome,
         if force_ungrouped {
-            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None,
+            }
         } else {
             crate::update::ExportPolicyCohortOutcome::Committed
         }
@@ -2886,7 +2886,6 @@ async fn ungrouped_reasons_surface_per_disqualifier() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -2914,7 +2913,6 @@ async fn ungrouped_reasons_surface_per_disqualifier() {
         route_reflector_client: spec.route_reflector_client,
         orr_vantage: spec.orr_vantage,
         add_path_send_families: vec![],
-        add_path_send_max: spec.add_path_send_max,
         negotiated_orf_recv: spec.negotiated_orf_recv,
         negotiated_llgr_families: spec.negotiated_llgr_families,
     })
@@ -3111,7 +3109,6 @@ async fn per_client_best_with_vpn_or_rtc_families_keeps_fallback_reason() {
             per_client_best: true,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -3619,7 +3616,9 @@ async fn divergent_group_handoff_count(members: u8) -> f64 {
     .unwrap();
     assert_eq!(
         response.await.unwrap().unwrap(),
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     assert_eq!(
         query_update_group(&tx, PeerId::from_addr(peers[0])).await,
@@ -4936,7 +4935,9 @@ async fn clean_policy_transition_falls_back_wholesale_on_member_ceiling_rejectio
     let outcome = response.await.unwrap().unwrap();
     assert_eq!(
         outcome,
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     assert!(
         receivers
@@ -5117,6 +5118,10 @@ async fn clean_policy_transition_falls_back_wholesale_on_member_ceiling_rejectio
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "sets up an Add-Path cohort and checks the whole-cohort fallback outcome"
+)]
 async fn clean_policy_transition_falls_back_wholesale_for_add_path_member() {
     let RunningManager { tx, handle } = spawn_running_manager(64, BgpMetrics::new());
     let probes = Arc::new(AtomicUsize::new(0));
@@ -5197,7 +5202,9 @@ async fn clean_policy_transition_falls_back_wholesale_for_add_path_member() {
     let outcome = response.await.unwrap().unwrap();
     assert_eq!(
         outcome,
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     apply_authoritative_policy_handoff(&tx, &peers, Some(next_policy.clone()), outcome).await;
 
@@ -5630,7 +5637,9 @@ async fn clean_policy_transition_saturation_falls_back_and_heals_without_duplica
     let outcome = response.await.unwrap().unwrap();
     assert_eq!(
         outcome,
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     apply_authoritative_policy_handoff(&tx, &peers, Some(next_policy.clone()), outcome).await;
 
@@ -5758,7 +5767,9 @@ async fn clean_policy_transition_generation_change_rejects_stale_plan() {
     let outcome = response.await.unwrap().unwrap();
     assert_eq!(
         outcome,
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     apply_authoritative_policy_handoff(&tx, &peers, Some(next_policy.clone()), outcome).await;
     for receiver in &mut receivers {
@@ -5826,7 +5837,6 @@ async fn residue_gauge_tracks_tombstones_and_clears_on_resync() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -5934,7 +5944,6 @@ async fn residue_gauge_clears_after_dirty_leaver_moves_to_per_peer_path() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -6416,7 +6425,6 @@ async fn grouped_and_ungrouped_export_counters_match_after_dirty_resync() {
             route_reflector_client: false,
             orr_vantage: vantage,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });
@@ -6593,7 +6601,6 @@ fn direct_clean_transition_fixture(
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -7568,7 +7575,6 @@ async fn snapshot_rows_carry_content_stable_policy_fingerprints() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -7642,7 +7648,9 @@ async fn healthy_transition_past_precommit_budget_hands_off_fail_closed() {
             let reply = failed.take_reply().expect("fallback owns the caller reply");
             reply
                 .send(Ok(
-                    crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                    crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                        prepared_batch: None,
+                    },
                 ))
                 .expect("caller awaits the handoff");
         }
@@ -7655,7 +7663,11 @@ async fn healthy_transition_past_precommit_budget_hands_off_fail_closed() {
     }
     assert_eq!(
         response.try_recv().unwrap(),
-        Ok(crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply)
+        Ok(
+            crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None
+            }
+        )
     );
     // Fail-closed: nothing externally visible happened — no envelope
     // reached any member and every membership is unchanged.
@@ -8069,7 +8081,6 @@ fn full_channel_manager(
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -8336,7 +8347,6 @@ fn refresh_answer_settles_the_owed_withdrawal(shape: RefreshPeer) {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -8679,7 +8689,6 @@ fn grouped_refresh_answer_withdraws_only_the_family_keys_the_member_left() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -8984,7 +8993,6 @@ fn forced_resync_does_not_outlive_registration(end: ForcedSessionEnd, ungrouped:
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     };
@@ -9601,7 +9609,6 @@ fn distribution_replacement_of_closed_receiver_routes_normally() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -10232,7 +10239,6 @@ async fn prestage_mid_walk_join_of_prestaged_destination() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -10365,7 +10371,6 @@ async fn prestage_control_join_without_prestage() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -10855,7 +10860,6 @@ fn register_direct_pcb_peer_capacity(
         per_client_best: true,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -11553,7 +11557,6 @@ fn initial_export_services_interior_readiness_and_fences_other_lanes() {
             } else {
                 vec![]
             },
-            add_path_send_max: if add_path { 2 } else { 0 },
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         };
@@ -11811,7 +11814,6 @@ async fn ingest_cold_capture_services_readiness_and_fences_other_lanes() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -12324,7 +12326,6 @@ async fn dirty_members_converge_on_the_resync_tick_through_the_actor_loop() {
             route_reflector_client: true,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -12444,7 +12445,6 @@ async fn graceful_restart_end_of_rib_leaves_dirty_members_to_the_resync_tick() {
             route_reflector_client: true,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -16930,7 +16930,6 @@ fn refusal_client(
         per_client_best: pcb,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -18789,7 +18788,9 @@ fn assert_rs_control_changed_degrades(prestage: bool) {
                     .expect("fallback cleanup succeeds");
                 if let Some(reply) = failed.take_reply() {
                     let _ = reply.send(Ok(
-                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                            prepared_batch: None,
+                        },
                     ));
                 }
             }
@@ -18807,7 +18808,9 @@ fn assert_rs_control_changed_degrades(prestage: bool) {
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, missing);
     assert_eq!(
         response.try_recv().unwrap().unwrap(),
-        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     for &peer in &peers {
         let (reply, mut response) = oneshot::channel();
@@ -20954,7 +20957,6 @@ fn register_direct_peer_with_policy(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -21697,7 +21699,6 @@ fn mixed_family_fleet_sending(
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -23002,6 +23003,7 @@ mod distinct_reload_scope_receipt;
 mod distinct_reload_work;
 mod fenced_inventory_paging;
 mod optional_eviction_writer;
+mod prepared_handback;
 mod prestaged_control_index;
 mod reload_joiner;
 mod retained_probe_work;

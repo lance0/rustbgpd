@@ -1,0 +1,263 @@
+{
+  "verdict": "pass",
+  "samples": 136,
+  "reloads_issued": 6,
+  "reloads_complete": 6,
+  "trips_executed": 2,
+  "trips_planned": 2,
+  "peak_rss_mb": 638.9,
+  "rss_late_slope_per_hour": null,
+  "intern_late_slope_per_hour": null,
+  "slope_window_evaluated": false,
+  "max_registration_wait_sec": 0,
+  "gates": {
+    "min_samples": {
+      "value": 136,
+      "limit": 108.0,
+      "pass": true
+    },
+    "session_floor": {
+      "value": {
+        "violations": 0,
+        "first": []
+      },
+      "pass": true
+    },
+    "reload_accounting": {
+      "value": {
+        "issued": 6,
+        "complete": 6,
+        "planned": 6
+      },
+      "pass": true
+    },
+    "trip_accounting": {
+      "value": {
+        "executed": 2,
+        "planned": 2,
+        "defects": {}
+      },
+      "pass": true
+    },
+    "exceeded_exact": {
+      "value": 2,
+      "limit": 2,
+      "pass": true
+    },
+    "flap_budget": {
+      "value": 2,
+      "limit": 2,
+      "pass": true
+    },
+    "msgs_sent_monotone": {
+      "value": {
+        "breaks": 0
+      },
+      "pass": true
+    },
+    "readyz": {
+      "value": {
+        "bad_samples": 0,
+        "status_failures": 0,
+        "latency_failures": 0,
+        "longest_consecutive": 0,
+        "first": [],
+        "in_reload_window": 0,
+        "limit_ms": 250.0,
+        "limit_consecutive": 3,
+        "sample_scrape_failures": 0,
+        "observation_gaps": [],
+        "observation_gap_count": 0
+      },
+      "pass": true
+    },
+    "rss_peak_mb": {
+      "value": 638.9,
+      "limit": 3072.0,
+      "pass": true
+    },
+    "rss_late_slope_per_hour": {
+      "value": null,
+      "limit": 10.0,
+      "pass": true,
+      "note": "late window 992s < 3600s: not evaluated (precommitted for >= 24 h windows)"
+    },
+    "intern_late_slope_per_hour": {
+      "value": null,
+      "limit": 100.0,
+      "pass": true,
+      "note": "late window 992s < 3600s: not evaluated (precommitted for >= 24 h windows)"
+    },
+    "no_abort": {
+      "value": [],
+      "pass": true
+    },
+    "outbound_registration_wait": {
+      "value": {
+        "max_seconds": 0,
+        "at_elapsed_sec": 0.0,
+        "samples_over_limit": 0
+      },
+      "limit": 300,
+      "pass": true
+    },
+    "daemon_log": {
+      "value": {
+        "records": 23656,
+        "errors": 0,
+        "defects": 0,
+        "warnings_by_message": {
+          "TCP connect failed": 2,
+          "inbound connection from unknown peer, dropping": 7,
+          "max prefix exceeded": 2
+        },
+        "first_administrative_shutdown_unix": 1797756260.142068,
+        "sighup_settlements_unix": [
+          1797752239.805822,
+          1797752849.620748,
+          1797753457.194962,
+          1797754195.655255,
+          1797754805.890059,
+          1797755415.888294
+        ],
+        "examples": []
+      },
+      "pass": true
+    },
+    "management_evidence": {
+      "value": {
+        "errors": [],
+        "count_mismatches": []
+      },
+      "pass": true
+    },
+    "management_lifetime": {
+      "value": {
+        "load_start": 7815828.056699,
+        "measured_start": 7815828.175510546,
+        "measured_end": 7819885.431185481,
+        "stop_requested": 7819885.489292,
+        "load_end": 7819885.493114,
+        "last_operation_completed": 7819885.322503,
+        "engine_finish_release": 7819885.637256717,
+        "load_end_unix": 1797756259.880206,
+        "engine_first_shutdown_unix": 1797756260.142068
+      },
+      "pass": true
+    },
+    "management_operations": {
+      "value": {
+        "metrics": 4053,
+        "neighbor": 812,
+        "policy_stats": 812,
+        "rib_prefix": 812,
+        "doctor": 7
+      },
+      "pass": true
+    },
+    "management_completion": {
+      "value": {
+        "metrics": {
+          "scheduled": 4058,
+          "completed": 4053,
+          "ratio": 0.9987678659438147
+        },
+        "neighbor": {
+          "scheduled": 812,
+          "completed": 812,
+          "ratio": 1.0
+        },
+        "policy_stats": {
+          "scheduled": 812,
+          "completed": 812,
+          "ratio": 1.0
+        },
+        "rib_prefix": {
+          "scheduled": 812,
+          "completed": 812,
+          "ratio": 1.0
+        },
+        "doctor": {
+          "scheduled": 7,
+          "completed": 7,
+          "ratio": 1.0
+        }
+      },
+      "limit": 0.9,
+      "pass": true
+    },
+    "management_cadence": {
+      "value": {
+        "defects": [],
+        "operations": {
+          "metrics": {
+            "missed": 5,
+            "per_reload": {
+              "1": 1,
+              "2": 1,
+              "3": 1,
+              "4": 1,
+              "5": 1
+            },
+            "outside_windows": []
+          },
+          "neighbor": {
+            "missed": 0,
+            "per_reload": {},
+            "outside_windows": []
+          },
+          "policy_stats": {
+            "missed": 0,
+            "per_reload": {},
+            "outside_windows": []
+          },
+          "rib_prefix": {
+            "missed": 0,
+            "per_reload": {},
+            "outside_windows": []
+          },
+          "doctor": {
+            "missed": 0,
+            "per_reload": {},
+            "outside_windows": []
+          }
+        }
+      },
+      "limit": 2,
+      "pass": true
+    },
+    "management_failures": {
+      "value": {
+        "count": 0,
+        "first": []
+      },
+      "pass": true
+    },
+    "management_availability": {
+      "value": {
+        "count": 0,
+        "per_operation": {
+          "metrics": 0,
+          "neighbor": 0,
+          "policy_stats": 0,
+          "rib_prefix": 0,
+          "doctor": 0
+        },
+        "misses": [],
+        "violations": [],
+        "limit_consecutive": 2,
+        "limit_per_operation": 3,
+        "reload_margin_sec": 10.0
+      },
+      "pass": true
+    },
+    "management_doctor": {
+      "value": {
+        "attempts": 7,
+        "failures": [],
+        "availability_misses": 0
+      },
+      "pass": true
+    }
+  }
+}

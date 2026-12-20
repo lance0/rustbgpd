@@ -606,7 +606,7 @@ impl PeerManager {
             warn!(peer = %peer_addr, session_id, %cause, "session task of a disabled peer crashed; replaced, not started");
             return;
         }
-        if self.bfd_should_withhold(&peer_addr) {
+        if self.bfd_should_withhold(&peer_key) {
             // A BFD session that stays Up sends no new edge: republishing the
             // desired state asks the BFD actor for the acknowledgement that
             // releases the hold, as enable does.

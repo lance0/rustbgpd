@@ -19,7 +19,7 @@ use super::update_groups::{
 };
 use super::{OutboundRouteUpdate, PeerId, RibManager};
 use crate::loc_rib::{REGISTRATION_PAGE_SIZE, RegistrationScanStatus};
-use crate::update::RibUpdate;
+use crate::update::{DatasetSwap, RibUpdate};
 
 /// Build turns in one attempt on which a build that keeps something waiting
 /// may find its repair log more than half full. A claimed build with a
@@ -238,11 +238,11 @@ impl FirstGroupBuild {
             if waiter.session_id == record.session_id && waiter.sender.same_channel(&record.outbound_tx))
     }
 
-    fn behind(&self, loc: &crate::loc_rib::LocRib, rejoin: bool) -> bool {
+    fn behind(&self, loc: &crate::loc_rib::LocRib, waiting_for_slot: bool) -> bool {
         // Two crowded prefixes can keep changing each other while neither
         // invalidates the active rank or fills the log.
         loc.registration_scan_behind()
-            || (rejoin
+            || (waiting_for_slot
                 && loc.registration_discovery_finished()
                 && loc.registration_scan_status() != RegistrationScanStatus::Ready)
             || self.pcb.as_ref().is_some_and(|pcb| pcb.active_changed(loc))
@@ -260,7 +260,7 @@ impl FirstGroupBuild {
 /// Owns the build slot until every detached preparation allocation is released.
 #[derive(Default)]
 pub(super) struct OptionalDestinationRetirement {
-    inventory: OptionalInventoryRetirement,
+    inventories: SmallVec<[OptionalInventoryRetirement; 1]>,
     /// Empty for inventory alone. A source retires alone; a single batch
     /// can leave several unused destinations, all sharing one page budget.
     pub(super) detached: SmallVec<[DetachedDestination; 1]>,
@@ -337,6 +337,21 @@ impl RibManager {
         let threshold = self.first_group_build_min_routes;
         #[cfg(not(test))]
         let threshold = super::INITIAL_DUMP_DEFER_MIN_ROUTES;
+        // Waiting for a stale prepared table to retire is still pre-acceptance:
+        // replay rechecks a closed forward reply and skips the batch before
+        // installing a reload build or any candidate policy.
+        if self.loc_rib.len() >= threshold
+            && self.pending_clean_policy_transition.is_none()
+            && !self.unicast_release_partial()
+            && self.first_group_slot_available_ignoring_prepared()
+            && let Some(prepared) = self.completed_memberless_optional()
+            && self.reload_build_pair(replacements, false).is_some()
+        {
+            self.prepared_clean_batch = None;
+            self.retire_memberless_destination(prepared, None);
+            self.first_group_deferred_intents.push_front(command);
+            return;
+        }
         if self.loc_rib.len() >= threshold
             && self.pending_clean_policy_transition.is_none()
             && !self.unicast_release_partial()
@@ -579,7 +594,18 @@ impl RibManager {
         else {
             return false;
         };
-        if !self.policy_needs_other_build_slot(update, held) {
+        let needs_slot = match operation(update) {
+            // Detaching a published founder needs the same retirement slot
+            // as a discarded destination. Finish a competing build first.
+            RibUpdate::ReevaluatePeerExportPolicies { swaps, .. } => {
+                self.first_group_build.is_some()
+                    && self
+                        .dataset_destinations()
+                        .any(|gid| self.dataset_table_affected(gid, swaps.as_deref()))
+            }
+            _ => self.policy_needs_other_build_slot(update, held),
+        };
+        if !needs_slot {
             return false;
         }
         if let Some(job) = self.first_group_build.as_mut() {
@@ -642,11 +668,15 @@ impl RibManager {
             .is_some_and(|prestage| prestage.owned_destination().is_some())
     }
 
-    pub(super) fn first_group_slot_available(&self) -> bool {
+    pub(super) fn first_group_slot_available_ignoring_prepared(&self) -> bool {
         self.first_group_build.is_none()
             && self.paced_policy_destination.is_none()
             && !self.destination_prestage_holds_build_slot()
             && !self.optional_destination_retirement_active()
+    }
+
+    pub(super) fn first_group_slot_available(&self) -> bool {
+        self.first_group_slot_available_ignoring_prepared()
             && self.completed_memberless_optional().is_none()
     }
 
@@ -750,8 +780,11 @@ impl RibManager {
             .as_mut()
             .expect("optional retirement");
         let mut budget = REGISTRATION_PAGE_SIZE;
-        if !retirement.inventory.retire_page(&mut budget) {
-            return REGISTRATION_PAGE_SIZE - budget;
+        while let Some(inventory) = retirement.inventories.last_mut() {
+            if !inventory.retire_page(&mut budget) {
+                return REGISTRATION_PAGE_SIZE - budget;
+            }
+            retirement.inventories.pop();
         }
         if retirement.detached.is_empty() {
             if budget == 0 {
@@ -808,6 +841,63 @@ impl RibManager {
             })
     }
 
+    // A completed preparation can outlive the policy command: its exact-id
+    // discard may still be in the peer manager's deferred queue. A writer
+    // can also leave its published destination with a waiting registration.
+    fn dataset_destinations(&self) -> impl Iterator<Item = usize> + '_ {
+        self.initial_member_replays
+            .founder_groups
+            .iter()
+            .copied()
+            .chain(self.prepared_destination)
+            .chain(self.paced_policy_destination)
+    }
+
+    fn dataset_table_affected(&self, gid: usize, swaps: Option<&[DatasetSwap]>) -> bool {
+        self.group_ribs
+            .get(&gid)
+            .is_some_and(|group| group.members.is_empty() && group.reads_swapped_dataset(swaps))
+    }
+
+    /// Remove every affected table from lookup before acknowledging the
+    /// refresh. The waiters stay queued and rebuild from the live policy
+    /// after the detached tables retire under one shared page budget.
+    pub(super) fn retire_dataset_founders(&mut self, swaps: Option<&[DatasetSwap]>) {
+        let affected: SmallVec<[usize; 1]> = self
+            .dataset_destinations()
+            .filter(|&gid| {
+                self.replacement_checkpoint(false);
+                self.dataset_table_affected(gid, swaps)
+            })
+            .collect();
+        if affected.is_empty() {
+            return;
+        }
+        for gid in affected {
+            // A founder and a policy command may name the same table.
+            if !self.group_ribs.contains_key(&gid) {
+                continue;
+            }
+            if self.prepared_destination == Some(gid) {
+                self.prepared_clean_batch = None;
+            }
+            self.queue_destination_inventory_retirement(gid);
+            self.note_paced_fallback(
+                PacedJob::FirstGroupBuild,
+                PacedFallbackCause::PolicyEvaluation,
+                None,
+            );
+            let table = self.detach_memberless_destination(gid, None);
+            self.optional_destination_retirement
+                .get_or_insert_default()
+                .detached
+                .push(table);
+        }
+        self.initial_member_replays
+            .founder_groups
+            .retain(|gid| self.group_ribs.contains_key(gid));
+    }
+
     /// Retire a table published for a founder that waited for a replay slot
     /// once no queued registration would join it: its founder left or
     /// changed policy. A policy command's prepared table is also memberless
@@ -861,16 +951,18 @@ impl RibManager {
     /// has no consumer now. Unlink both logs before the next group write.
     pub(super) fn adopt_prepared_destination(&mut self, gid: usize) {
         self.prepared_destination = None;
-        let Some(inventory) = self.take_destination_inventory_retirement(gid) else {
-            return;
-        };
-        debug_assert!(
-            self.optional_destination_retirement.is_none() && self.first_group_build.is_none()
-        );
-        self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
-            inventory,
-            detached: SmallVec::new(),
-        }));
+        self.queue_destination_inventory_retirement(gid);
+    }
+
+    // A dataset refresh can detach a waiting founder without invalidating
+    // this preparation. Its first member can join before retirement ends.
+    fn queue_destination_inventory_retirement(&mut self, gid: usize) {
+        if let Some(inventory) = self.take_destination_inventory_retirement(gid) {
+            self.optional_destination_retirement
+                .get_or_insert_default()
+                .inventories
+                .push(inventory);
+        }
     }
 
     /// Unlink only the proof and its two live logs. Never claim the incumbent
@@ -885,7 +977,7 @@ impl RibManager {
         }
         if self.first_group_build.is_none() && !self.optional_destination_retirement_active() {
             self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
-                inventory: self.take_optional_inventory_retirement(),
+                inventories: smallvec![self.take_optional_inventory_retirement()],
                 detached: SmallVec::new(),
             }));
         } else {
@@ -909,7 +1001,9 @@ impl RibManager {
         self.optional_destination_retirement
             .as_mut()
             .expect("detached destination")
-            .inventory
+            .inventories
+            .last_mut()
+            .expect("cancelled preparation")
             .staging = staging;
     }
 
@@ -935,7 +1029,7 @@ impl RibManager {
             .unwrap_or_default();
         let table = self.detach_memberless_destination(gid, rejected);
         self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
-            inventory,
+            inventories: smallvec![inventory],
             detached: smallvec![table],
         }));
     }
@@ -1042,15 +1136,10 @@ impl RibManager {
             transition_source: true,
             source_batch,
         };
-        match &mut self.optional_destination_retirement {
-            Some(owner) => owner.detached.push(detached),
-            slot @ None => {
-                *slot = Some(Box::new(OptionalDestinationRetirement {
-                    inventory: OptionalInventoryRetirement::default(),
-                    detached: smallvec![detached],
-                }));
-            }
-        }
+        self.optional_destination_retirement
+            .get_or_insert_default()
+            .detached
+            .push(detached);
         Ok(())
     }
 
@@ -1195,7 +1284,7 @@ impl RibManager {
         let writer_wait = job.writer.is_some() && (rejoin || self.session_end_retained());
         let founder_wait = job.other_destination_waits || (rejoin && job.writer.is_none());
         let keeps_waiting = job.reload.is_some() || founder_wait || writer_wait;
-        if keeps_waiting && job.behind(&self.loc_rib, rejoin) {
+        if keeps_waiting && job.behind(&self.loc_rib, rejoin || job.other_destination_waits) {
             job.behind_turns = job.behind_turns.saturating_add(1);
         }
         let outrun = job.behind_turns >= BEHIND_TURNS_BEFORE_SEAL
@@ -1429,7 +1518,7 @@ impl RibManager {
     fn retire_declined_reload_destination(&mut self, mut unused: Box<FirstGroupBuild>) {
         if self.optional_destination_retirement.is_none() {
             self.optional_destination_retirement = Some(Box::new(OptionalDestinationRetirement {
-                inventory: OptionalInventoryRetirement::default(),
+                inventories: SmallVec::new(),
                 detached: smallvec![DetachedDestination {
                     gid: unused.gid,
                     group: OptionalGroupRetirement::with_refusal(unused.table, None),

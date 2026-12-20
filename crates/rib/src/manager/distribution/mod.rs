@@ -1684,6 +1684,7 @@ pub(super) struct PendingCleanPolicyTransition {
     replacements: Vec<PeerExportPolicyReplacement>,
     original_member_count: usize,
     pub(super) deferred: Vec<PeerId>,
+    pub(super) deferred_matches_prepared: bool,
     unlimited_exemplar: Option<usize>,
     reply: Option<
         tokio::sync::oneshot::Sender<Result<crate::update::ExportPolicyCohortOutcome, String>>,
@@ -2086,6 +2087,7 @@ impl PendingCleanPolicyTransition {
             source_batch: None,
             original_member_count: replacements.len(),
             deferred: Vec::new(),
+            deferred_matches_prepared: true,
             unlimited_exemplar: None,
             replacements,
             reply,
@@ -2379,6 +2381,15 @@ impl PendingCleanPolicyTransition {
         match self.phase.as_ref() {
             Some(CleanPolicyTransitionPhase::CommitMembers { cursor, .. }) => Some(*cursor),
             _ => None,
+        }
+    }
+
+    pub(super) fn classified_destination(&self) -> Option<usize> {
+        match self.phase.as_ref()? {
+            CleanPolicyTransitionPhase::Classify { .. } => None,
+            CleanPolicyTransitionPhase::StageDestination { destination, .. }
+            | CleanPolicyTransitionPhase::BuildInventory { destination, .. } => Some(*destination),
+            _ => self.sealed_pair().map(|(_, destination)| destination),
         }
     }
 
@@ -4090,6 +4101,11 @@ impl RibManager {
                         let peer = replacement.peer;
                         let refusal = if seen.insert(peer) {
                             if manager.set_aside_limited_mover(peer, true) {
+                                pending.deferred_matches_prepared &= manager
+                                    .deferred_mover_matches_prepared(
+                                        peer,
+                                        replacement.export_policy.as_ref(),
+                                    );
                                 pending.deferred.push(peer);
                                 continue;
                             }
@@ -4150,17 +4166,29 @@ impl RibManager {
                         pending.phase = Some(CleanPolicyTransitionPhase::Classify { cursor, seen, transition });
                         return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::IneligibleShape);
                     };
-                    // The cohort's destination is now known: consume the
-                    // completed-prestage record. A match hands ownership to
-                    // the transition (the Maintained/memberless arm of the
-                    // staging phase marks it for fallback cleanup); a
-                    // mismatch means the prepared group will never be
-                    // adopted — discard it now, by the exact staged gid.
-                    if let Some(prepared) = manager.prepared_destination.take()
-                        && prepared != destination
+                    // The cohort's destination is now known. Keep a matching
+                    // keyed preparation owned so a pre-commit fallback can hand
+                    // the completed table to the authoritative path; an unkeyed
+                    // preparation is consumed into the transition as before,
+                    // and a foreign batch ID or destination mismatch is
+                    // discarded by its exact staged gid so it is never adopted.
+                    let keyed_mismatch = manager.prepared_clean_batch.is_some()
+                        && pending.preparation.map(CohortPreparation::id)
+                            != manager.prepared_clean_batch;
+                    let owns_prepared = pending
+                        .preparation
+                        .map(CohortPreparation::id)
+                        .is_some_and(|id| manager.prepared_clean_batch == Some(id));
+                    if let Some(prepared) = manager
+                        .prepared_destination
+                        .take_if(|gid| !owns_prepared || *gid != destination)
+                        && (prepared != destination || keyed_mismatch)
                     {
                         manager.retire_prestaged_transition_inventory();
                         let _ = manager.discard_uncommitted_policy_transition_group(prepared);
+                        if keyed_mismatch {
+                            manager.prepared_clean_batch = None;
+                        }
                     }
                     super::retire_hash_set(&mut seen, &mut || checkpoint());
                     manager.replacement_checkpoint(true);
@@ -4204,10 +4232,13 @@ impl RibManager {
                                 .group_ribs
                                 .get(&destination)
                                 .is_some_and(|group| group.members.is_empty())
+                                && manager.prepared_destination != Some(destination)
                             {
-                                // A prepared (still unowned) destination: the
-                                // transition owns its cleanup on fallback
-                                // exactly like one it created itself.
+                                // An unkeyed prepared (still unowned) destination:
+                                // the transition owns its cleanup on fallback
+                                // exactly like one it created itself. A keyed
+                                // preparation stays in `prepared_destination` so
+                                // fallback can hand the completed table forward.
                                 pending.created_destination = Some(destination);
                             }
                             debug!(
@@ -10492,9 +10523,16 @@ impl RibManager {
         // route-dependent decision. A refusal must retain physical ownership
         // independently of whether the caller ever submits its paced walk.
         let destination_existed = self.group_ribs.contains_key(&destination);
-        let speculative = !destination_existed
+        let prepared_handback = !destination_owned
+            && destination_existed
+            && self.prepared_destination == Some(destination)
+            && self.prepared_clean_batch.is_some();
+        let speculative = (!destination_existed || prepared_handback)
             && !self.cold_batched_inventory_can_commit(source, destination, members);
-        if speculative && let Some(cause) = self.uncertain_policy_destination_refusal(source) {
+        if speculative
+            && let Some(cause) =
+                self.uncertain_policy_destination_refusal_for(source, prepared_handback)
+        {
             // One cause per guarded input: slot contention is not the same
             // refusal as an absent or OTC-bearing source.
             self.note_authoritative_cohort_refusal(cause);
@@ -10503,10 +10541,21 @@ impl RibManager {
                 .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
             return false;
         }
-        // Keep a matching completed Prepare owned until the inventory
-        // commits. Cold contention can still evict it after a refusal.
+        // Keep a matching completed Prepare owned until the inventory commits;
+        // retire a stale mismatched Prepare (e.g. a peer changed group in the
+        // seam) in pages when the optional slot is free.
         if let Some(prepared) = self.prepared_destination.take_if(|gid| *gid != destination) {
-            let _ = self.discard_uncommitted_policy_transition_group(prepared);
+            self.prepared_clean_batch = None;
+            if self
+                .group_ribs
+                .get(&prepared)
+                .is_some_and(|group| group.members.is_empty())
+                && self.first_group_slot_available_ignoring_prepared()
+            {
+                self.retire_cancelled_optional_destination(prepared, None);
+            } else {
+                let _ = self.discard_uncommitted_policy_transition_group(prepared);
+            }
         }
         let Some(&exemplar) = members.first() else {
             self.note_authoritative_cohort_refusal(PacedFallbackCause::IneligibleShape);
@@ -10524,8 +10573,9 @@ impl RibManager {
         // with the existing group and its ordinary retry path.
         let phase = std::time::Instant::now();
         let mut paged_build = false;
+        let mut adopted_prepared = false;
         if !destination_owned {
-            if speculative {
+            if speculative && !prepared_handback {
                 self.paced_policy_destination = Some(destination);
             }
             if let Some(table) = self.take_authoritative_destination(destination) {
@@ -10533,6 +10583,7 @@ impl RibManager {
                 let replaced = self.publish_first_group(destination, table);
                 debug_assert!(replaced.is_none());
             } else {
+                adopted_prepared = prepared_handback;
                 self.ensure_group_table(destination, exemplar);
             }
             receipt.destination_ensures += 1;
@@ -10559,7 +10610,7 @@ impl RibManager {
         let mut inventory = {
             let Some(source_group) = self.group_ribs.get(&source) else {
                 self.note_authoritative_cohort_refusal(PacedFallbackCause::UnpublishedTable);
-                if speculative {
+                if speculative && !prepared_handback {
                     self.retire_refused_authoritative_destination(destination, None);
                 }
                 receipt.inventory_build_us = receipt
@@ -10599,7 +10650,16 @@ impl RibManager {
                 Ok(inventory) => inventory,
                 Err((cause, scratch)) => {
                     self.note_authoritative_cohort_refusal(cause);
-                    if speculative {
+                    if prepared_handback {
+                        if scratch
+                            .as_deref()
+                            .is_some_and(super::update_groups::RejectedBatchedInventory::has_work)
+                        {
+                            self.prepared_clean_batch = None;
+                            self.paced_policy_destination = Some(destination);
+                            self.retire_refused_authoritative_destination(destination, scratch);
+                        }
+                    } else if speculative {
                         self.retire_refused_authoritative_destination(destination, scratch);
                     }
                     receipt.inventory_build_us = receipt.inventory_build_us.saturating_add(
@@ -10852,9 +10912,16 @@ impl RibManager {
                 unused.push(destination);
             }
         }
-        // Only a completed single-cohort build can hand its slot to an
-        // emptied source. A member handed back still owns the source.
-        let page_source = paged_build && self.group_ribs[&source].members.len() == members.len();
+        // Release the optional slot before moving members so an emptied source
+        // (even with a single mover) finds the slot free for paged retirement.
+        if adopted_prepared && !members.is_empty() {
+            self.adopt_prepared_destination(destination);
+        }
+        // Only a completed single-cohort build or an adopted handed-over
+        // prepared table can hand its slot to an emptied source. A member
+        // handed back still owns the source.
+        let page_source = (paged_build || adopted_prepared)
+            && self.group_ribs[&source].members.len() == members.len();
         receipt.member_emit_state_us = receipt
             .member_emit_state_us
             .saturating_add(u64::try_from(phase.elapsed().as_micros()).unwrap_or(u64::MAX));
@@ -12084,6 +12151,7 @@ impl RibManager {
             {
                 manager.retire_cancelled_optional_destination(gid, None);
             }
+            manager.prepared_clean_batch = None;
             if let Some(gid) = manager.paced_policy_destination {
                 manager.retire_prepared_first_group(gid);
             }
@@ -16133,8 +16201,6 @@ impl RibManager {
                     let target_peer_asn = self.peer_asn.get(&peer).copied();
                     let target_peer_group = self.peer_group.get(&peer).map(String::as_str);
                     let cluster_id = self.cluster_id;
-                    let peer_add_path_send_max =
-                        self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0);
                     let (orf_filters, orf_gated, conditional) = if private_unicast {
                         (
                             self.peer_orf_filters.get(&peer),
@@ -16219,7 +16285,7 @@ impl RibManager {
                             peer_add_path_send_limits
                                 .and_then(|limits| limits.get(&family))
                                 .copied()
-                                .unwrap_or(peer_add_path_send_max)
+                                .unwrap_or(0)
                         } else {
                             0
                         };
@@ -16596,7 +16662,6 @@ impl RibManager {
                         sendable: sendable.as_ref(),
                         llgr: llgr.as_ref(),
                         orr_ctx,
-                        add_path_send_max: peer_add_path_send_max,
                         add_path_send_limits: peer_add_path_send_limits,
                         add_path_send_families: &peer_add_path_send_families,
                         export_pol: export_pol.as_ref(),

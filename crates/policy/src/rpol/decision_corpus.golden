@@ -1,4 +1,4 @@
-# rpol decision corpus: 286 programs, 2153 cases. Regenerate with
+# rpol decision corpus: 292 programs, 2153 cases. Regenerate with
 # RPOL_DECISION_GOLDEN_BLESS=1 cargo test -p rustbgpd-policy --lib corpus_decisions_are_pinned
 
 ## constructs (cases exercising each)
@@ -370,6 +370,12 @@ docs/artifacts/soak/soak-rs-flagship-20261101T061310Z/scenario/member.rpol = doc
 docs/artifacts/soak/soak-rs-flagship-20261108T172214Z/scenario/gen-a.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
 docs/artifacts/soak/soak-rs-flagship-20261108T172214Z/scenario/gen-b.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol
 docs/artifacts/soak/soak-rs-flagship-20261108T172214Z/scenario/member.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
+docs/artifacts/soak/soak-rs-flagship-20261219T064250Z/scenario/gen-a.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
+docs/artifacts/soak/soak-rs-flagship-20261219T064250Z/scenario/gen-b.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol
+docs/artifacts/soak/soak-rs-flagship-20261219T064250Z/scenario/member.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
+docs/artifacts/soak/soak-rs-flagship-v088-hour/scenario/gen-a.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
+docs/artifacts/soak/soak-rs-flagship-v088-hour/scenario/gen-b.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol
+docs/artifacts/soak/soak-rs-flagship-v088-hour/scenario/member.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
 docs/perf/artifacts/explain-cache-opt-in-2026-07/gen-a.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol
 docs/perf/artifacts/explain-cache-opt-in-2026-07/gen-b.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-b.rpol
 docs/perf/artifacts/explain-cache-opt-in-2026-07/member.rpol = docs/artifacts/soak/soak-rs-flagship-20260816T062037Z/scenario/gen-a.rpol

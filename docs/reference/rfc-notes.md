@@ -2447,7 +2447,8 @@ or finite.
   peer-group `send_hold_time` knob (§6 MAY); 0 disables; non-zero
   values ≤ the effective hold time are rejected at config load (§4.4).
   Also settable over gRPC (`AddNeighbor` / `PeerGroupDefinition`, same
-  validation) and via `rbgp neighbor <addr> add --send-hold-time`.
+  validation) and via
+  `rbgp neighbor <addr> add --remote-asn <asn> --send-hold-time <seconds>`.
 
 ---
 

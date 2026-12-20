@@ -42,7 +42,6 @@ async fn channel_full_marks_dirty_and_resyncs() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -211,7 +210,6 @@ async fn dirty_resync_starvation(grouped: bool) {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -393,7 +391,6 @@ async fn initial_dump_failure_leaves_adjribout_empty() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -465,7 +462,6 @@ async fn initial_dump_failure_resyncs_via_timer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -554,7 +550,6 @@ async fn stale_peer_down_after_replacement_peer_up_is_discarded() {
             route_reflector_client: true,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         };
@@ -633,7 +628,6 @@ async fn stale_peer_down_after_replacement_peer_up_is_discarded() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -711,7 +705,6 @@ async fn stale_graceful_restart_from_superseded_session_is_discarded() {
             route_reflector_client: true,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         };
@@ -758,7 +751,6 @@ async fn stale_graceful_restart_from_superseded_session_is_discarded() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -844,7 +836,6 @@ async fn peer_down_of_replacement_session_fails_over_to_surviving_session() {
             route_reflector_client: true,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         };
@@ -976,7 +967,6 @@ async fn peer_down_of_replacement_session_fails_over_to_surviving_session() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1229,7 +1219,6 @@ async fn graceful_restart_of_replacement_session_fails_over_to_surviving_session
             route_reflector_client: true,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         };
@@ -1330,7 +1319,6 @@ async fn failover_inbound_refresh_covers_negotiated_but_not_sendable_families() 
             route_reflector_client: true,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         };
@@ -1400,7 +1388,6 @@ pub(super) fn session_peer_up(
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     }
@@ -2200,7 +2187,6 @@ pub(super) fn test_peer_up(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     }
@@ -2576,7 +2562,9 @@ pub(super) fn finish_clean_transition(manager: &mut RibManager) {
                     .expect("fallback cleanup succeeds");
                 if let Some(reply) = failed.take_reply() {
                     let _ = reply.send(Ok(
-                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                            prepared_batch: None,
+                        },
                     ));
                 }
             }
@@ -2686,7 +2674,10 @@ async fn cohort_skips_unregistered_member(member: UnregisteredMember) {
         .await
         .expect("the cohort replies")
         .unwrap_or_else(|error| panic!("{member:?}: cohort rejected: {error}"));
-    if outcome == crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+    if matches!(
+        outcome,
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { .. }
+    ) {
         manager
             .apply_export_policy_replacements_synchronously(
                 [first, second, third]

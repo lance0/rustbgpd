@@ -229,7 +229,6 @@ fn peer_up_direct_with_options(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv,
         negotiated_llgr_families: vec![],
     });
@@ -293,7 +292,6 @@ async fn seeded_manager() -> (
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })

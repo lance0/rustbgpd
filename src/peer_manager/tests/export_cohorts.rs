@@ -3473,7 +3473,9 @@ async fn run_large_remainder_pair(layout: LargePairLayout) -> LargePairRun {
                             }
                             PairPreparation::HandBack => reply
                                 .send(Ok(
-                                    ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                                    ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                                        prepared_batch: None,
+                                    },
                                 ))
                                 .unwrap(),
                         }

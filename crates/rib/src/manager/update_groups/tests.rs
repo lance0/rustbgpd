@@ -302,7 +302,6 @@ fn register_growth_peer(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -4106,7 +4105,6 @@ fn register_pcb_member(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -4562,7 +4560,6 @@ fn grouped_vpn_non_full_encoder_refusal_keeps_the_owed_withdrawal() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -4633,7 +4630,6 @@ fn capacity_one_vpn_member() -> (
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -5859,7 +5855,6 @@ fn register_ungrouped_pcb_peer(
         per_client_best: true,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });

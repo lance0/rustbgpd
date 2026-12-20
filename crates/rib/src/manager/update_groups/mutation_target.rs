@@ -28,11 +28,25 @@ enum SlotTarget {
 impl RibManager {
     /// Why a route-dependent speculative destination cannot take a slot, or
     /// `None` when it can. Checks keep the predicate's short-circuit order.
+    #[cfg(test)]
     pub(in crate::manager) fn uncertain_policy_destination_refusal(
         &self,
         source: usize,
     ) -> Option<PacedFallbackCause> {
-        if !self.first_group_slot_available() {
+        self.uncertain_policy_destination_refusal_for(source, false)
+    }
+
+    pub(in crate::manager) fn uncertain_policy_destination_refusal_for(
+        &self,
+        source: usize,
+        owns_prepared_slot: bool,
+    ) -> Option<PacedFallbackCause> {
+        let slot_free = if owns_prepared_slot {
+            self.first_group_slot_available_ignoring_prepared()
+        } else {
+            self.first_group_slot_available()
+        };
+        if !slot_free {
             return Some(PacedFallbackCause::SlotBusy);
         }
         let Some(group) = self.group_ribs.get(&source) else {
@@ -299,7 +313,10 @@ impl RibManager {
                 input.sendable_families.push((afi as u16, safi as u8));
                 if let Some(limit) = limit {
                     input.add_path_send = limit > 0
-                        || self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0) > 0;
+                        || self
+                            .peer_add_path_send_limits
+                            .get(&peer)
+                            .is_some_and(|limits| limits.values().any(|&existing| existing > 0));
                 }
             }
             MembershipChange::RemoveConditionalAttachment => {

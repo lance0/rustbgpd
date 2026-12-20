@@ -1,0 +1,1090 @@
+# reloadstall peers=1000 changed_peers=1000 stable_peers=0 prefixes=400000 per_peer=400 pid=1685098
+established 1000 at 1.7s
+establishment transport_retries=0 recovered_peers=0
+first_exact_bitmap,mode=reload,peers=1000,total=400000,per_peer=400,expected=399600,completed=1000,min_unique=399600,max_unique=399600
+converged (>= 399600/observer) at 9.0s rss_mib=430
+control_maxgap_ms: p50=27.17 p95=29.41 max=49.82 (n=1000)
+control_rss_mib 514
+control_churn_write_maxgap_ms 20.2 bound_ms 31.25 writes 1921
+reloadstall_csv_header,reload,peers_total,peers_changed,peers_stable,prefixes,completion_p50_s,completion_p95_s,completion_max_s,changed_maxgap_p50_ms,changed_maxgap_p95_ms,changed_maxgap_max_ms,all_observer_maxgap_p50_ms,all_observer_maxgap_p95_ms,all_observer_maxgap_max_ms,changed_first_generation_update_p50_ms,changed_first_generation_update_p95_ms,changed_first_generation_update_max_ms,rss_before_mib,rss_after_mib,stable_marker_peers,sessions_up,parse_errors
+reloadstall_actor_scrape_csv_header,reload,seq,window,since_trigger_ms,actor_poll_max_us
+reloadstall_actor_csv_header,reload,outcome,scrapes,actor_poll_pre_us,actor_poll_stage_us,actor_poll_max_us,phase_lines,phase_outcome,cohort_targets,remainder_targets,authoritative_remainder_apply_us,phase_total_us
+reloadstall_actor_run_csv_header,reloads,actor_poll_max_us
+trip_csv_header,trip,peers_total,teardown_s,withdraw_s,holddown_s,reannounce_s,rss_mib,sessions_up,parse_errors
+reloadstall_actor_scrape_csv,1,0,pre_stage,0,18579
+reloadstall_actor_scrape_csv,1,0,pre_trigger,0,17354
+reload 1 SIGHUP wall_us=1797662615641230 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,1,1,reload,385,19297
+reloadstall_actor_scrape_csv,1,2,reload,1717,28149
+reloadstall_actor_scrape_csv,1,3,reload,2989,36132
+reloadstall_actor_scrape_csv,1,4,reload,5086,63483
+reload 1 daemon_applied complete_before=0 complete_after=1
+reloadstall_actor_scrape_csv,1,5,reload,6364,71028
+reloadstall_actor_csv,1,complete,5,18579,17354,71028,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,1,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 1 completion_s: p50=5.92 p95=5.96 max=5.97 (n=1000)
+reload 1 maxgap_ms: p50=194.75 p95=274.90 max=366.87 (n=1000)
+reload 1 all_observer_maxgap_ms: p50=194.75 p95=274.90 max=366.87 (n=1000)
+reload 1 changed_first_generation_update_ms: p50=3402.40 p95=3455.23 max=3491.26 (n=1000)
+reload 1 rss_mib before=510 after=590 comms_sample=[4286056400]
+reload 1 sessions_up 1000/1000
+reload 1 stable_marker_peers 0/0
+reload 1 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,1,1000,1000,0,400000,5.923007,5.959610,5.966824,194.746,274.901,366.867,194.746,274.901,366.867,3402.397,3455.233,3491.265,510,590,0,1000,0
+reloadstall_actor_scrape_csv,2,0,pre_stage,0,17198
+reloadstall_actor_scrape_csv,2,0,pre_trigger,0,18650
+reload 2 SIGHUP wall_us=1797664423332754 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,2,1,reload,397,19921
+reloadstall_actor_scrape_csv,2,2,reload,1684,36993
+reloadstall_actor_scrape_csv,2,3,reload,3000,34052
+reloadstall_actor_scrape_csv,2,4,reload,4821,67299
+reload 2 daemon_applied complete_before=1 complete_after=2
+reloadstall_actor_scrape_csv,2,5,reload,6528,92594
+reloadstall_actor_csv,2,complete,5,17198,18650,92594,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,2,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 2 completion_s: p50=6.10 p95=6.12 max=6.12 (n=1000)
+reload 2 maxgap_ms: p50=143.12 p95=193.62 max=245.63 (n=1000)
+reload 2 all_observer_maxgap_ms: p50=143.12 p95=193.62 max=245.63 (n=1000)
+reload 2 changed_first_generation_update_ms: p50=3522.02 p95=3573.04 max=3615.36 (n=1000)
+reload 2 rss_mib before=571 after=602 comms_sample=[4286055400]
+reload 2 sessions_up 1000/1000
+reload 2 stable_marker_peers 0/0
+reload 2 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,2,1000,1000,0,400000,6.099289,6.115939,6.121863,143.124,193.622,245.629,143.124,193.622,245.629,3522.023,3573.039,3615.361,571,602,0,1000,0
+reloadstall_actor_scrape_csv,3,0,pre_stage,0,21866
+reloadstall_actor_scrape_csv,3,0,pre_trigger,0,24743
+reload 3 SIGHUP wall_us=1797666232001329 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,3,1,reload,436,22811
+reloadstall_actor_scrape_csv,3,2,reload,1756,46527
+reloadstall_actor_scrape_csv,3,3,reload,3120,43763
+reloadstall_actor_scrape_csv,3,4,reload,4413,32573
+reloadstall_actor_scrape_csv,3,5,reload,5686,32226
+reloadstall_actor_scrape_csv,3,6,reload,6929,25288
+reloadstall_actor_scrape_csv,3,7,reload,9441,64625
+reload 3 daemon_applied complete_before=2 complete_after=3
+reloadstall_actor_scrape_csv,3,8,reload,10203,74287
+reloadstall_actor_csv,3,complete,8,21866,24743,74287,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,3,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 3 completion_s: p50=9.75 p95=9.78 max=9.79 (n=1000)
+reload 3 maxgap_ms: p50=1570.75 p95=1627.79 max=1666.62 (n=1000)
+reload 3 all_observer_maxgap_ms: p50=1570.75 p95=1627.79 max=1666.62 (n=1000)
+reload 3 changed_first_generation_update_ms: p50=7075.46 p95=7132.67 max=7165.51 (n=1000)
+reload 3 rss_mib before=562 after=596 comms_sample=[4286056400]
+reload 3 sessions_up 1000/1000
+reload 3 stable_marker_peers 0/0
+reload 3 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,3,1000,1000,0,400000,9.748071,9.775292,9.785067,1570.746,1627.785,1666.625,1570.746,1627.785,1666.625,7075.456,7132.671,7165.510,562,596,0,1000,0
+reloadstall_actor_scrape_csv,4,0,pre_stage,0,42082
+reloadstall_actor_scrape_csv,4,0,pre_trigger,0,27848
+reload 4 SIGHUP wall_us=1797668044549721 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,4,1,reload,415,27819
+reloadstall_actor_scrape_csv,4,2,reload,1894,43473
+reloadstall_actor_scrape_csv,4,3,reload,3236,43834
+reloadstall_actor_scrape_csv,4,4,reload,4552,44560
+reloadstall_actor_scrape_csv,4,5,reload,5811,17732
+reloadstall_actor_scrape_csv,4,6,reload,7487,25896
+reloadstall_actor_scrape_csv,4,7,reload,9749,54948
+reload 4 daemon_applied complete_before=3 complete_after=4
+reloadstall_actor_scrape_csv,4,8,reload,10239,40109
+reloadstall_actor_csv,4,complete,8,42082,27848,54948,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,4,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 4 completion_s: p50=9.63 p95=9.64 max=9.64 (n=1000)
+reload 4 maxgap_ms: p50=1545.54 p95=1623.61 max=1771.00 (n=1000)
+reload 4 all_observer_maxgap_ms: p50=1545.54 p95=1623.61 max=1771.00 (n=1000)
+reload 4 changed_first_generation_update_ms: p50=6981.85 p95=7059.83 max=7084.99 (n=1000)
+reload 4 rss_mib before=583 after=610 comms_sample=[4286055400]
+reload 4 sessions_up 1000/1000
+reload 4 stable_marker_peers 0/0
+reload 4 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,4,1000,1000,0,400000,9.625523,9.640992,9.643722,1545.537,1623.606,1770.999,1545.537,1623.606,1770.999,6981.853,7059.834,7084.994,583,610,0,1000,0
+reloadstall_actor_scrape_csv,5,0,pre_stage,0,22581
+reloadstall_actor_scrape_csv,5,0,pre_trigger,0,26162
+reload 5 SIGHUP wall_us=1797669856961659 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,5,1,reload,546,27220
+reloadstall_actor_scrape_csv,5,2,reload,1907,42958
+reloadstall_actor_scrape_csv,5,3,reload,3469,44461
+reloadstall_actor_scrape_csv,5,4,reload,4738,35697
+reloadstall_actor_scrape_csv,5,5,reload,6601,59481
+reload 5 daemon_applied complete_before=4 complete_after=5
+reloadstall_actor_scrape_csv,5,6,reload,8029,59886
+reloadstall_actor_csv,5,complete,6,22581,26162,59886,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,5,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 5 completion_s: p50=7.61 p95=7.63 max=7.65 (n=1000)
+reload 5 maxgap_ms: p50=143.57 p95=204.34 max=259.34 (n=1000)
+reload 5 all_observer_maxgap_ms: p50=143.57 p95=204.34 max=259.34 (n=1000)
+reload 5 changed_first_generation_update_ms: p50=5063.55 p95=5158.50 max=5180.36 (n=1000)
+reload 5 rss_mib before=584 after=613 comms_sample=[4286056400]
+reload 5 sessions_up 1000/1000
+reload 5 stable_marker_peers 0/0
+reload 5 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,5,1000,1000,0,400000,7.613129,7.626394,7.647365,143.573,204.339,259.338,143.573,204.339,259.338,5063.554,5158.498,5180.357,584,613,0,1000,0
+reloadstall_actor_scrape_csv,6,0,pre_stage,0,29763
+reloadstall_actor_scrape_csv,6,0,pre_trigger,0,17677
+reload 6 SIGHUP wall_us=1797671667086334 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,6,1,reload,422,17843
+reloadstall_actor_scrape_csv,6,2,reload,1679,33856
+reloadstall_actor_scrape_csv,6,3,reload,2934,34709
+reloadstall_actor_scrape_csv,6,4,reload,5072,74606
+reload 6 daemon_applied complete_before=5 complete_after=6
+reloadstall_actor_scrape_csv,6,5,reload,6066,71582
+reloadstall_actor_csv,6,complete,5,29763,17677,74606,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,6,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 6 completion_s: p50=5.63 p95=5.65 max=5.67 (n=1000)
+reload 6 maxgap_ms: p50=136.63 p95=204.06 max=266.25 (n=1000)
+reload 6 all_observer_maxgap_ms: p50=136.63 p95=204.06 max=266.25 (n=1000)
+reload 6 changed_first_generation_update_ms: p50=3106.47 p95=3176.70 max=3213.11 (n=1000)
+reload 6 rss_mib before=583 after=621 comms_sample=[4286055400]
+reload 6 sessions_up 1000/1000
+reload 6 stable_marker_peers 0/0
+reload 6 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,6,1000,1000,0,400000,5.631203,5.652787,5.672838,136.633,204.056,266.250,136.633,204.056,266.250,3106.472,3176.698,3213.113,583,621,0,1000,0
+reloadstall_actor_scrape_csv,7,0,pre_stage,0,16767
+reloadstall_actor_scrape_csv,7,0,pre_trigger,0,20825
+reload 7 SIGHUP wall_us=1797673475349277 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,7,1,reload,360,17646
+reloadstall_actor_scrape_csv,7,2,reload,1659,35900
+reloadstall_actor_scrape_csv,7,3,reload,2997,34594
+reloadstall_actor_scrape_csv,7,4,reload,5135,59533
+reload 7 daemon_applied complete_before=6 complete_after=7
+reloadstall_actor_scrape_csv,7,5,reload,6213,89083
+reloadstall_actor_csv,7,complete,5,16767,20825,89083,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,7,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 7 completion_s: p50=5.87 p95=5.90 max=5.91 (n=1000)
+reload 7 maxgap_ms: p50=156.04 p95=237.71 max=310.78 (n=1000)
+reload 7 all_observer_maxgap_ms: p50=156.04 p95=237.71 max=310.78 (n=1000)
+reload 7 changed_first_generation_update_ms: p50=3307.79 p95=3373.53 max=3404.06 (n=1000)
+reload 7 rss_mib before=600 after=610 comms_sample=[4286056400]
+reload 7 sessions_up 1000/1000
+reload 7 stable_marker_peers 0/0
+reload 7 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,7,1000,1000,0,400000,5.873959,5.901982,5.911890,156.045,237.706,310.777,156.045,237.706,310.777,3307.792,3373.532,3404.063,600,610,0,1000,0
+reloadstall_actor_scrape_csv,8,0,pre_stage,0,27017
+reloadstall_actor_scrape_csv,8,0,pre_trigger,0,27361
+reload 8 SIGHUP wall_us=1797675284068165 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,8,1,reload,485,24983
+reloadstall_actor_scrape_csv,8,2,reload,1806,48012
+reloadstall_actor_scrape_csv,8,3,reload,3262,25109
+reloadstall_actor_scrape_csv,8,4,reload,4767,35292
+reloadstall_actor_scrape_csv,8,5,reload,6938,67637
+reload 8 daemon_applied complete_before=7 complete_after=8
+reloadstall_actor_scrape_csv,8,6,reload,7588,61866
+reloadstall_actor_csv,8,complete,6,27017,27361,67637,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,8,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 8 completion_s: p50=7.10 p95=7.12 max=7.13 (n=1000)
+reload 8 maxgap_ms: p50=160.91 p95=240.95 max=279.17 (n=1000)
+reload 8 all_observer_maxgap_ms: p50=160.91 p95=240.95 max=279.17 (n=1000)
+reload 8 changed_first_generation_update_ms: p50=4485.60 p95=4599.58 max=4642.93 (n=1000)
+reload 8 rss_mib before=605 after=615 comms_sample=[4286055400]
+reload 8 sessions_up 1000/1000
+reload 8 stable_marker_peers 0/0
+reload 8 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,8,1000,1000,0,400000,7.100874,7.117173,7.126424,160.909,240.946,279.173,160.909,240.946,279.173,4485.600,4599.576,4642.929,605,615,0,1000,0
+trip 1 announce_over wall_us=1797677092964755 member=0 prefixes=64
+trip 1 torn_down wall_us=1797677093015979 after_s=0.051
+trip 1 reconnect transport_retries=0 recovered_peers=0
+trip 1 reestablished wall_us=1797677213148669 holddown_s=120.133
+trip 1 reannounced wall_us=1797677213148770
+trip_csv,1,1000,0.051,0.031,120.133,0.019,542,1000,0
+trip 1 complete wall_us=1797677213249808 rss_mib=542
+reloadstall_actor_scrape_csv,9,0,pre_stage,0,15048
+reloadstall_actor_scrape_csv,9,0,pre_trigger,0,14167
+reload 9 SIGHUP wall_us=1797677214305736 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,9,1,reload,380,14110
+reloadstall_actor_scrape_csv,9,2,reload,1678,41548
+reloadstall_actor_scrape_csv,9,3,reload,3013,27022
+reloadstall_actor_scrape_csv,9,4,reload,4271,2409
+reloadstall_actor_scrape_csv,9,5,reload,6231,61622
+reload 9 daemon_applied complete_before=8 complete_after=9
+reloadstall_actor_scrape_csv,9,6,reload,7800,62896
+reloadstall_actor_csv,9,complete,6,15048,14167,62896,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,9,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 9 completion_s: p50=7.34 p95=7.36 max=7.37 (n=1000)
+reload 9 maxgap_ms: p50=1275.14 p95=1277.34 max=3224.20 (n=1000)
+reload 9 all_observer_maxgap_ms: p50=1275.14 p95=1277.34 max=3224.20 (n=1000)
+reload 9 changed_first_generation_update_ms: p50=4751.91 p95=4842.48 max=4902.11 (n=1000)
+reload 9 rss_mib before=541 after=601 comms_sample=[4286056400]
+reload 9 sessions_up 1000/1000
+reload 9 stable_marker_peers 0/0
+reload 9 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,9,1000,1000,0,400000,7.338469,7.363460,7.366845,1275.139,1277.344,3224.195,1275.139,1277.344,3224.195,4751.909,4842.478,4902.109,541,601,0,1000,0
+reloadstall_actor_scrape_csv,10,0,pre_stage,0,24693
+reloadstall_actor_scrape_csv,10,0,pre_trigger,0,26583
+reload 10 SIGHUP wall_us=1797679024617871 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,10,1,reload,450,25913
+reloadstall_actor_scrape_csv,10,2,reload,1853,43661
+reloadstall_actor_scrape_csv,10,3,reload,3200,45409
+reloadstall_actor_scrape_csv,10,4,reload,4495,45141
+reloadstall_actor_scrape_csv,10,5,reload,6472,83918
+reloadstall_actor_scrape_csv,10,6,reload,8608,56675
+reload 10 daemon_applied complete_before=9 complete_after=10
+reloadstall_actor_scrape_csv,10,7,reload,8994,45838
+reloadstall_actor_csv,10,complete,7,24693,26583,83918,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,10,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 10 completion_s: p50=7.94 p95=7.98 max=7.99 (n=1000)
+reload 10 maxgap_ms: p50=209.98 p95=375.00 max=534.71 (n=1000)
+reload 10 all_observer_maxgap_ms: p50=209.98 p95=375.00 max=534.71 (n=1000)
+reload 10 changed_first_generation_update_ms: p50=5362.98 p95=5468.01 max=5610.15 (n=1000)
+reload 10 rss_mib before=592 after=581 comms_sample=[4286055400]
+reload 10 sessions_up 1000/1000
+reload 10 stable_marker_peers 0/0
+reload 10 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,10,1000,1000,0,400000,7.944763,7.980652,7.993145,209.984,374.999,534.714,209.984,374.999,534.714,5362.977,5468.013,5610.151,592,581,0,1000,0
+reloadstall_actor_scrape_csv,11,0,pre_stage,0,20761
+reloadstall_actor_scrape_csv,11,0,pre_trigger,0,16549
+reload 11 SIGHUP wall_us=1797680835600918 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,11,1,reload,339,17507
+reloadstall_actor_scrape_csv,11,2,reload,1723,37267
+reloadstall_actor_scrape_csv,11,3,reload,2991,36688
+reloadstall_actor_scrape_csv,11,4,reload,5110,75444
+reloadstall_actor_scrape_csv,11,5,reload,6699,68203
+reload 11 daemon_applied complete_before=10 complete_after=11
+reloadstall_actor_scrape_csv,11,6,reload,7300,38567
+reloadstall_actor_csv,11,complete,6,20761,16549,75444,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,11,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 11 completion_s: p50=6.36 p95=6.40 max=6.41 (n=1000)
+reload 11 maxgap_ms: p50=170.96 p95=284.60 max=418.99 (n=1000)
+reload 11 all_observer_maxgap_ms: p50=170.96 p95=284.60 max=418.99 (n=1000)
+reload 11 changed_first_generation_update_ms: p50=3764.25 p95=3930.04 max=4061.13 (n=1000)
+reload 11 rss_mib before=582 after=618 comms_sample=[4286056400]
+reload 11 sessions_up 1000/1000
+reload 11 stable_marker_peers 0/0
+reload 11 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,11,1000,1000,0,400000,6.357124,6.404476,6.411552,170.964,284.603,418.991,170.964,284.603,418.991,3764.252,3930.043,4061.134,582,618,0,1000,0
+reloadstall_actor_scrape_csv,12,0,pre_stage,0,16715
+reloadstall_actor_scrape_csv,12,0,pre_trigger,0,18142
+reload 12 SIGHUP wall_us=1797682644854402 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,12,1,reload,476,27002
+reloadstall_actor_scrape_csv,12,2,reload,1828,34337
+reloadstall_actor_scrape_csv,12,3,reload,3116,31392
+reloadstall_actor_scrape_csv,12,4,reload,5625,74684
+reload 12 daemon_applied complete_before=11 complete_after=12
+reloadstall_actor_scrape_csv,12,5,reload,6252,75241
+reloadstall_actor_csv,12,complete,5,16715,18142,75241,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,12,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 12 completion_s: p50=5.76 p95=5.80 max=5.81 (n=1000)
+reload 12 maxgap_ms: p50=245.91 p95=474.88 max=592.51 (n=1000)
+reload 12 all_observer_maxgap_ms: p50=245.91 p95=474.88 max=592.51 (n=1000)
+reload 12 changed_first_generation_update_ms: p50=3256.87 p95=3317.13 max=3342.00 (n=1000)
+reload 12 rss_mib before=596 after=618 comms_sample=[4286055400]
+reload 12 sessions_up 1000/1000
+reload 12 stable_marker_peers 0/0
+reload 12 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,12,1000,1000,0,400000,5.755985,5.797433,5.808316,245.911,474.881,592.507,245.911,474.881,592.507,3256.873,3317.126,3341.999,596,618,0,1000,0
+reloadstall_actor_scrape_csv,13,0,pre_stage,0,16555
+reloadstall_actor_scrape_csv,13,0,pre_trigger,0,19409
+reload 13 SIGHUP wall_us=1797684453402240 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,13,1,reload,367,15376
+reloadstall_actor_scrape_csv,13,2,reload,1626,35282
+reloadstall_actor_scrape_csv,13,3,reload,2929,34407
+reloadstall_actor_scrape_csv,13,4,reload,5356,88228
+reload 13 daemon_applied complete_before=12 complete_after=13
+reloadstall_actor_scrape_csv,13,5,reload,6354,54525
+reloadstall_actor_csv,13,complete,5,16555,19409,88228,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,13,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 13 completion_s: p50=5.86 p95=5.88 max=5.90 (n=1000)
+reload 13 maxgap_ms: p50=174.85 p95=252.82 max=329.91 (n=1000)
+reload 13 all_observer_maxgap_ms: p50=174.85 p95=252.82 max=329.91 (n=1000)
+reload 13 changed_first_generation_update_ms: p50=3221.38 p95=3278.20 max=3330.56 (n=1000)
+reload 13 rss_mib before=601 after=644 comms_sample=[4286056400]
+reload 13 sessions_up 1000/1000
+reload 13 stable_marker_peers 0/0
+reload 13 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,13,1000,1000,0,400000,5.863606,5.880796,5.899120,174.851,252.816,329.913,174.851,252.816,329.913,3221.375,3278.195,3330.558,601,644,0,1000,0
+reloadstall_actor_scrape_csv,14,0,pre_stage,0,23283
+reloadstall_actor_scrape_csv,14,0,pre_trigger,0,28043
+reload 14 SIGHUP wall_us=1797686262060437 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,14,1,reload,494,34496
+reloadstall_actor_scrape_csv,14,2,reload,1863,49415
+reloadstall_actor_scrape_csv,14,3,reload,3410,47090
+reloadstall_actor_scrape_csv,14,4,reload,4682,34244
+reloadstall_actor_scrape_csv,14,5,reload,6430,66628
+reloadstall_actor_scrape_csv,14,6,reload,8169,69532
+reload 14 daemon_applied complete_before=13 complete_after=14
+reloadstall_actor_scrape_csv,14,7,reload,8661,45932
+reloadstall_actor_csv,14,complete,7,23283,28043,69532,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,14,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 14 completion_s: p50=7.87 p95=7.91 max=7.92 (n=1000)
+reload 14 maxgap_ms: p50=189.45 p95=282.17 max=348.48 (n=1000)
+reload 14 all_observer_maxgap_ms: p50=189.45 p95=282.17 max=348.48 (n=1000)
+reload 14 changed_first_generation_update_ms: p50=5283.51 p95=5386.79 max=5426.42 (n=1000)
+reload 14 rss_mib before=596 after=635 comms_sample=[4286055400]
+reload 14 sessions_up 1000/1000
+reload 14 stable_marker_peers 0/0
+reload 14 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,14,1000,1000,0,400000,7.873236,7.913944,7.921589,189.451,282.165,348.479,189.451,282.165,348.479,5283.509,5386.792,5426.416,596,635,0,1000,0
+reloadstall_actor_scrape_csv,15,0,pre_stage,0,15222
+reloadstall_actor_scrape_csv,15,0,pre_trigger,0,17947
+reload 15 SIGHUP wall_us=1797688072650251 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,15,1,reload,376,20039
+reloadstall_actor_scrape_csv,15,2,reload,1665,33065
+reloadstall_actor_scrape_csv,15,3,reload,2938,33628
+reloadstall_actor_scrape_csv,15,4,reload,5130,69975
+reload 15 receiver_barriers_complete awaiting_daemon_settlement
+reloadstall_actor_scrape_csv,15,5,reload,6458,54900
+reload 15 daemon_applied complete_before=14 complete_after=15
+reloadstall_actor_scrape_csv,15,6,reload,6883,13906
+reloadstall_actor_csv,15,complete,6,15222,17947,69975,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,15,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 15 completion_s: p50=5.69 p95=5.73 max=5.75 (n=1000)
+reload 15 maxgap_ms: p50=211.36 p95=319.74 max=400.31 (n=1000)
+reload 15 all_observer_maxgap_ms: p50=211.36 p95=319.74 max=400.31 (n=1000)
+reload 15 changed_first_generation_update_ms: p50=3220.62 p95=3419.77 max=3514.44 (n=1000)
+reload 15 rss_mib before=603 after=593 comms_sample=[4286056400]
+reload 15 sessions_up 1000/1000
+reload 15 stable_marker_peers 0/0
+reload 15 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,15,1000,1000,0,400000,5.689516,5.727623,5.750830,211.359,319.739,400.314,211.359,319.739,400.314,3220.621,3419.771,3514.441,603,593,0,1000,0
+reloadstall_actor_scrape_csv,16,0,pre_stage,0,24565
+reloadstall_actor_scrape_csv,16,0,pre_trigger,0,15279
+reload 16 SIGHUP wall_us=1797689881586734 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,16,1,reload,355,21005
+reloadstall_actor_scrape_csv,16,2,reload,1774,22217
+reloadstall_actor_scrape_csv,16,3,reload,3075,33960
+reloadstall_actor_scrape_csv,16,4,reload,5109,67944
+reloadstall_actor_scrape_csv,16,5,reload,6527,72712
+reload 16 daemon_applied complete_before=15 complete_after=16
+reloadstall_actor_scrape_csv,16,6,reload,7026,42121
+reloadstall_actor_csv,16,complete,6,24565,15279,72712,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,16,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 16 completion_s: p50=6.20 p95=6.21 max=6.23 (n=1000)
+reload 16 maxgap_ms: p50=169.30 p95=283.33 max=401.17 (n=1000)
+reload 16 all_observer_maxgap_ms: p50=169.30 p95=283.33 max=401.17 (n=1000)
+reload 16 changed_first_generation_update_ms: p50=3575.85 p95=3656.15 max=3703.43 (n=1000)
+reload 16 rss_mib before=592 after=623 comms_sample=[4286055400]
+reload 16 sessions_up 1000/1000
+reload 16 stable_marker_peers 0/0
+reload 16 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,16,1000,1000,0,400000,6.197545,6.214842,6.234254,169.299,283.334,401.170,169.299,283.334,401.170,3575.846,3656.146,3703.435,592,623,0,1000,0
+trip 2 announce_over wall_us=1797691689734107 member=0 prefixes=64
+trip 2 torn_down wall_us=1797691689785109 after_s=0.051
+trip 2 reconnect transport_retries=0 recovered_peers=0
+trip 2 reestablished wall_us=1797691810023081 holddown_s=120.238
+trip 2 reannounced wall_us=1797691810023244
+trip_csv,2,1000,0.051,0.108,120.238,0.026,542,1000,0
+trip 2 complete wall_us=1797691810125360 rss_mib=542
+reloadstall_actor_scrape_csv,17,0,pre_stage,0,14749
+reloadstall_actor_scrape_csv,17,0,pre_trigger,0,11724
+reload 17 SIGHUP wall_us=1797691810910771 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,17,1,reload,401,16883
+reloadstall_actor_scrape_csv,17,2,reload,1706,34188
+reloadstall_actor_scrape_csv,17,3,reload,2999,34497
+reloadstall_actor_scrape_csv,17,4,reload,4407,1491
+reloadstall_actor_scrape_csv,17,5,reload,6472,69519
+reload 17 daemon_applied complete_before=16 complete_after=17
+reloadstall_actor_scrape_csv,17,6,reload,7883,62174
+reloadstall_actor_csv,17,complete,6,14749,11724,69519,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,17,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 17 completion_s: p50=7.29 p95=7.30 max=7.31 (n=1000)
+reload 17 maxgap_ms: p50=1039.77 p95=1040.45 max=3051.72 (n=1000)
+reload 17 all_observer_maxgap_ms: p50=1039.77 p95=1040.45 max=3051.72 (n=1000)
+reload 17 changed_first_generation_update_ms: p50=4623.91 p95=4729.06 max=4785.85 (n=1000)
+reload 17 rss_mib before=548 after=585 comms_sample=[4286056400]
+reload 17 sessions_up 1000/1000
+reload 17 stable_marker_peers 0/0
+reload 17 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,17,1000,1000,0,400000,7.286024,7.301831,7.306726,1039.769,1040.454,3051.724,1039.769,1040.454,3051.724,4623.910,4729.060,4785.845,548,585,0,1000,0
+reloadstall_actor_scrape_csv,18,0,pre_stage,0,18966
+reloadstall_actor_scrape_csv,18,0,pre_trigger,0,16421
+reload 18 SIGHUP wall_us=1797693621043080 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,18,1,reload,380,15039
+reloadstall_actor_scrape_csv,18,2,reload,1671,33007
+reloadstall_actor_scrape_csv,18,3,reload,2958,32444
+reloadstall_actor_scrape_csv,18,4,reload,5575,75734
+reload 18 daemon_applied complete_before=17 complete_after=18
+reloadstall_actor_scrape_csv,18,5,reload,6386,65907
+reloadstall_actor_csv,18,complete,5,18966,16421,75734,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,18,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 18 completion_s: p50=5.98 p95=6.01 max=6.02 (n=1000)
+reload 18 maxgap_ms: p50=170.76 p95=259.97 max=330.99 (n=1000)
+reload 18 all_observer_maxgap_ms: p50=170.76 p95=259.97 max=330.99 (n=1000)
+reload 18 changed_first_generation_update_ms: p50=3457.55 p95=3569.34 max=3605.37 (n=1000)
+reload 18 rss_mib before=587 after=594 comms_sample=[4286055400]
+reload 18 sessions_up 1000/1000
+reload 18 stable_marker_peers 0/0
+reload 18 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,18,1000,1000,0,400000,5.982199,6.008969,6.015927,170.765,259.972,330.992,170.765,259.972,330.992,3457.551,3569.337,3605.366,587,594,0,1000,0
+reloadstall_actor_scrape_csv,19,0,pre_stage,0,21787
+reloadstall_actor_scrape_csv,19,0,pre_trigger,0,23569
+reload 19 SIGHUP wall_us=1797695430003265 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,19,1,reload,422,22830
+reloadstall_actor_scrape_csv,19,2,reload,1742,46292
+reloadstall_actor_scrape_csv,19,3,reload,3074,46174
+reloadstall_actor_scrape_csv,19,4,reload,4345,26464
+reloadstall_actor_scrape_csv,19,5,reload,6483,34879
+reloadstall_actor_scrape_csv,19,6,reload,8193,89775
+reload 19 daemon_applied complete_before=18 complete_after=19
+reloadstall_actor_scrape_csv,19,7,reload,8691,34785
+reloadstall_actor_csv,19,complete,7,21787,23569,89775,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,19,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 19 completion_s: p50=7.83 p95=7.84 max=7.85 (n=1000)
+reload 19 maxgap_ms: p50=181.45 p95=288.66 max=442.39 (n=1000)
+reload 19 all_observer_maxgap_ms: p50=181.45 p95=288.66 max=442.39 (n=1000)
+reload 19 changed_first_generation_update_ms: p50=5272.85 p95=5384.40 max=5487.79 (n=1000)
+reload 19 rss_mib before=604 after=628 comms_sample=[4286056400]
+reload 19 sessions_up 1000/1000
+reload 19 stable_marker_peers 0/0
+reload 19 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,19,1000,1000,0,400000,7.826928,7.843520,7.848983,181.452,288.661,442.387,181.452,288.661,442.387,5272.851,5384.401,5487.791,604,628,0,1000,0
+reloadstall_actor_scrape_csv,20,0,pre_stage,0,21962
+reloadstall_actor_scrape_csv,20,0,pre_trigger,0,17257
+reload 20 SIGHUP wall_us=1797697240693905 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,20,1,reload,365,17460
+reloadstall_actor_scrape_csv,20,2,reload,1669,26105
+reloadstall_actor_scrape_csv,20,3,reload,2953,32077
+reloadstall_actor_scrape_csv,20,4,reload,4790,72491
+reloadstall_actor_scrape_csv,20,5,reload,6366,89504
+reload 20 daemon_applied complete_before=19 complete_after=20
+reloadstall_actor_scrape_csv,20,6,reload,6809,57022
+reloadstall_actor_csv,20,complete,6,21962,17257,89504,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,20,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 20 completion_s: p50=6.09 p95=6.12 max=6.13 (n=1000)
+reload 20 maxgap_ms: p50=135.66 p95=190.71 max=296.10 (n=1000)
+reload 20 all_observer_maxgap_ms: p50=135.66 p95=190.71 max=296.10 (n=1000)
+reload 20 changed_first_generation_update_ms: p50=3444.86 p95=3486.82 max=3508.74 (n=1000)
+reload 20 rss_mib before=591 after=612 comms_sample=[4286055400]
+reload 20 sessions_up 1000/1000
+reload 20 stable_marker_peers 0/0
+reload 20 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,20,1000,1000,0,400000,6.087329,6.115661,6.127644,135.662,190.710,296.095,135.662,190.710,296.095,3444.857,3486.817,3508.741,591,612,0,1000,0
+reloadstall_actor_scrape_csv,21,0,pre_stage,0,24590
+reloadstall_actor_scrape_csv,21,0,pre_trigger,0,26207
+reload 21 SIGHUP wall_us=1797699049756953 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,21,1,reload,443,23509
+reloadstall_actor_scrape_csv,21,2,reload,1890,43919
+reloadstall_actor_scrape_csv,21,3,reload,3243,45824
+reloadstall_actor_scrape_csv,21,4,reload,4607,23648
+reloadstall_actor_scrape_csv,21,5,reload,6910,63123
+reload 21 receiver_barriers_complete awaiting_daemon_settlement
+reloadstall_actor_scrape_csv,21,6,reload,8338,70188
+reload 21 daemon_applied complete_before=20 complete_after=21
+reloadstall_actor_scrape_csv,21,7,reload,8731,39042
+reloadstall_actor_csv,21,complete,7,24590,26207,70188,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,21,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 21 completion_s: p50=7.64 p95=7.67 max=7.67 (n=1000)
+reload 21 maxgap_ms: p50=151.04 p95=237.21 max=297.51 (n=1000)
+reload 21 all_observer_maxgap_ms: p50=151.04 p95=237.21 max=297.51 (n=1000)
+reload 21 changed_first_generation_update_ms: p50=5021.40 p95=5079.20 max=5108.67 (n=1000)
+reload 21 rss_mib before=604 after=616 comms_sample=[4286056400]
+reload 21 sessions_up 1000/1000
+reload 21 stable_marker_peers 0/0
+reload 21 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,21,1000,1000,0,400000,7.638962,7.665166,7.672932,151.039,237.212,297.511,151.039,237.212,297.511,5021.404,5079.201,5108.666,604,616,0,1000,0
+reloadstall_actor_scrape_csv,22,0,pre_stage,0,23265
+reloadstall_actor_scrape_csv,22,0,pre_trigger,0,19079
+reload 22 SIGHUP wall_us=1797700860399030 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,22,1,reload,408,18815
+reloadstall_actor_scrape_csv,22,2,reload,1773,33990
+reloadstall_actor_scrape_csv,22,3,reload,3109,28346
+reloadstall_actor_scrape_csv,22,4,reload,5210,65197
+reloadstall_actor_scrape_csv,22,5,reload,6954,79756
+reload 22 daemon_applied complete_before=21 complete_after=22
+reloadstall_actor_scrape_csv,22,6,reload,7409,35904
+reloadstall_actor_csv,22,complete,6,23265,19079,79756,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,22,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 22 completion_s: p50=6.74 p95=6.76 max=6.77 (n=1000)
+reload 22 maxgap_ms: p50=139.59 p95=191.43 max=289.25 (n=1000)
+reload 22 all_observer_maxgap_ms: p50=139.59 p95=191.43 max=289.25 (n=1000)
+reload 22 changed_first_generation_update_ms: p50=3855.32 p95=3916.89 max=3949.41 (n=1000)
+reload 22 rss_mib before=590 after=616 comms_sample=[4286055400]
+reload 22 sessions_up 1000/1000
+reload 22 stable_marker_peers 0/0
+reload 22 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,22,1000,1000,0,400000,6.738036,6.760969,6.774823,139.587,191.429,289.252,139.587,191.429,289.252,3855.324,3916.892,3949.411,590,616,0,1000,0
+reloadstall_actor_scrape_csv,23,0,pre_stage,0,23099
+reloadstall_actor_scrape_csv,23,0,pre_trigger,0,22594
+reload 23 SIGHUP wall_us=1797702670014965 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,23,1,reload,437,23573
+reloadstall_actor_scrape_csv,23,2,reload,1747,46270
+reloadstall_actor_scrape_csv,23,3,reload,3074,48911
+reloadstall_actor_scrape_csv,23,4,reload,4341,35036
+reloadstall_actor_scrape_csv,23,5,reload,6223,66869
+reloadstall_actor_scrape_csv,23,6,reload,7934,97827
+reload 23 daemon_applied complete_before=22 complete_after=23
+reloadstall_actor_scrape_csv,23,7,reload,8366,49178
+reloadstall_actor_csv,23,complete,7,23099,22594,97827,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,23,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 23 completion_s: p50=7.79 p95=7.81 max=7.82 (n=1000)
+reload 23 maxgap_ms: p50=234.42 p95=338.95 max=495.84 (n=1000)
+reload 23 all_observer_maxgap_ms: p50=234.42 p95=338.95 max=495.84 (n=1000)
+reload 23 changed_first_generation_update_ms: p50=5137.66 p95=5303.63 max=5425.27 (n=1000)
+reload 23 rss_mib before=609 after=622 comms_sample=[4286056400]
+reload 23 sessions_up 1000/1000
+reload 23 stable_marker_peers 0/0
+reload 23 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,23,1000,1000,0,400000,7.789575,7.812898,7.816909,234.416,338.952,495.842,234.416,338.952,495.842,5137.661,5303.632,5425.266,609,622,0,1000,0
+reloadstall_actor_scrape_csv,24,0,pre_stage,0,24232
+reloadstall_actor_scrape_csv,24,0,pre_trigger,0,17229
+reload 24 SIGHUP wall_us=1797704480398630 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,24,1,reload,351,16303
+reloadstall_actor_scrape_csv,24,2,reload,1629,35120
+reloadstall_actor_scrape_csv,24,3,reload,2945,34208
+reloadstall_actor_scrape_csv,24,4,reload,5087,64643
+reload 24 daemon_applied complete_before=23 complete_after=24
+reloadstall_actor_scrape_csv,24,5,reload,6621,60956
+reloadstall_actor_csv,24,complete,5,24232,17229,64643,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,24,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 24 completion_s: p50=5.94 p95=5.97 max=5.98 (n=1000)
+reload 24 maxgap_ms: p50=143.78 p95=227.47 max=342.04 (n=1000)
+reload 24 all_observer_maxgap_ms: p50=143.78 p95=227.47 max=342.04 (n=1000)
+reload 24 changed_first_generation_update_ms: p50=3336.58 p95=3414.34 max=3434.66 (n=1000)
+reload 24 rss_mib before=590 after=600 comms_sample=[4286055400]
+reload 24 sessions_up 1000/1000
+reload 24 stable_marker_peers 0/0
+reload 24 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,24,1000,1000,0,400000,5.943057,5.965940,5.981018,143.782,227.473,342.036,143.782,227.473,342.036,3336.576,3414.338,3434.659,590,600,0,1000,0
+trip 3 announce_over wall_us=1797706288261926 member=0 prefixes=64
+trip 3 torn_down wall_us=1797706288313717 after_s=0.051
+trip 3 reconnect transport_retries=0 recovered_peers=0
+trip 3 reestablished wall_us=1797706408451651 holddown_s=120.138
+trip 3 reannounced wall_us=1797706408451898
+trip_csv,3,1000,0.051,0.084,120.138,0.230,574,1000,0
+trip 3 complete wall_us=1797706408760156 rss_mib=574
+reloadstall_actor_scrape_csv,25,0,pre_stage,0,23610
+reloadstall_actor_scrape_csv,25,0,pre_trigger,0,22361
+reload 25 SIGHUP wall_us=1797706409803515 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,25,1,reload,624,41683
+reloadstall_actor_scrape_csv,25,2,reload,1903,42051
+reloadstall_actor_scrape_csv,25,3,reload,3185,37628
+reloadstall_actor_scrape_csv,25,4,reload,4477,13752
+reloadstall_actor_scrape_csv,25,5,reload,5722,1671
+reloadstall_actor_scrape_csv,25,6,reload,7796,73037
+reload 25 receiver_barriers_complete awaiting_daemon_settlement
+reloadstall_actor_scrape_csv,25,7,reload,9095,81488
+reload 25 daemon_applied complete_before=24 complete_after=25
+reloadstall_actor_scrape_csv,25,8,reload,9515,12660
+reloadstall_actor_csv,25,complete,8,23610,22361,81488,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,25,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 25 completion_s: p50=8.31 p95=8.34 max=8.35 (n=1000)
+reload 25 maxgap_ms: p50=798.56 p95=820.20 max=4306.70 (n=1000)
+reload 25 all_observer_maxgap_ms: p50=798.56 p95=820.20 max=4306.70 (n=1000)
+reload 25 changed_first_generation_update_ms: p50=5697.05 p95=5717.29 max=5725.43 (n=1000)
+reload 25 rss_mib before=573 after=600 comms_sample=[4286056400]
+reload 25 sessions_up 1000/1000
+reload 25 stable_marker_peers 0/0
+reload 25 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,25,1000,1000,0,400000,8.311758,8.336122,8.349090,798.557,820.199,4306.701,798.557,820.199,4306.701,5697.050,5717.294,5725.426,573,600,0,1000,0
+reloadstall_actor_scrape_csv,26,0,pre_stage,0,18723
+reloadstall_actor_scrape_csv,26,0,pre_trigger,0,19392
+reload 26 SIGHUP wall_us=1797708221425223 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,26,1,reload,384,18776
+reloadstall_actor_scrape_csv,26,2,reload,1675,36412
+reloadstall_actor_scrape_csv,26,3,reload,2960,35275
+reloadstall_actor_scrape_csv,26,4,reload,5407,62185
+reload 26 receiver_barriers_complete awaiting_daemon_settlement
+reloadstall_actor_scrape_csv,26,5,reload,6992,35142
+reload 26 daemon_applied complete_before=25 complete_after=26
+reloadstall_actor_scrape_csv,26,6,reload,7280,15187
+reloadstall_actor_csv,26,complete,6,18723,19392,62185,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,26,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 26 completion_s: p50=6.00 p95=6.02 max=6.04 (n=1000)
+reload 26 maxgap_ms: p50=151.88 p95=213.37 max=299.03 (n=1000)
+reload 26 all_observer_maxgap_ms: p50=151.88 p95=213.37 max=299.03 (n=1000)
+reload 26 changed_first_generation_update_ms: p50=3363.32 p95=3430.73 max=3470.25 (n=1000)
+reload 26 rss_mib before=588 after=624 comms_sample=[4286055400]
+reload 26 sessions_up 1000/1000
+reload 26 stable_marker_peers 0/0
+reload 26 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,26,1000,1000,0,400000,5.996672,6.022356,6.036399,151.884,213.373,299.026,151.884,213.373,299.026,3363.321,3430.729,3470.249,588,624,0,1000,0
+reloadstall_actor_scrape_csv,27,0,pre_stage,0,16183
+reloadstall_actor_scrape_csv,27,0,pre_trigger,0,25692
+reload 27 SIGHUP wall_us=1797710030925708 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,27,1,reload,490,22823
+reloadstall_actor_scrape_csv,27,2,reload,1850,44774
+reloadstall_actor_scrape_csv,27,3,reload,3174,46749
+reloadstall_actor_scrape_csv,27,4,reload,4496,35798
+reloadstall_actor_scrape_csv,27,5,reload,5763,33809
+reloadstall_actor_scrape_csv,27,6,reload,7009,25931
+reloadstall_actor_scrape_csv,27,7,reload,9568,77171
+reload 27 daemon_applied complete_before=26 complete_after=27
+reloadstall_actor_scrape_csv,27,8,reload,10209,90960
+reloadstall_actor_csv,27,complete,8,16183,25692,90960,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,27,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 27 completion_s: p50=9.74 p95=9.77 max=9.78 (n=1000)
+reload 27 maxgap_ms: p50=1623.79 p95=1746.36 max=1801.46 (n=1000)
+reload 27 all_observer_maxgap_ms: p50=1623.79 p95=1746.36 max=1801.46 (n=1000)
+reload 27 changed_first_generation_update_ms: p50=7111.70 p95=7231.85 max=7290.50 (n=1000)
+reload 27 rss_mib before=606 after=637 comms_sample=[4286056400]
+reload 27 sessions_up 1000/1000
+reload 27 stable_marker_peers 0/0
+reload 27 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,27,1000,1000,0,400000,9.735295,9.772597,9.780183,1623.788,1746.361,1801.456,1623.788,1746.361,1801.456,7111.704,7231.845,7290.499,606,637,0,1000,0
+reloadstall_actor_scrape_csv,28,0,pre_stage,0,20018
+reloadstall_actor_scrape_csv,28,0,pre_trigger,0,15460
+reload 28 SIGHUP wall_us=1797711843302851 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,28,1,reload,357,16077
+reloadstall_actor_scrape_csv,28,2,reload,1704,35773
+reloadstall_actor_scrape_csv,28,3,reload,3077,29968
+reloadstall_actor_scrape_csv,28,4,reload,5790,59945
+reload 28 daemon_applied complete_before=27 complete_after=28
+reloadstall_actor_scrape_csv,28,5,reload,6567,69192
+reloadstall_actor_csv,28,complete,5,20018,15460,69192,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,28,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 28 completion_s: p50=6.12 p95=6.14 max=6.14 (n=1000)
+reload 28 maxgap_ms: p50=237.10 p95=344.08 max=454.30 (n=1000)
+reload 28 all_observer_maxgap_ms: p50=237.10 p95=344.08 max=454.30 (n=1000)
+reload 28 changed_first_generation_update_ms: p50=3512.55 p95=3614.99 max=3664.21 (n=1000)
+reload 28 rss_mib before=603 after=638 comms_sample=[4286055400]
+reload 28 sessions_up 1000/1000
+reload 28 stable_marker_peers 0/0
+reload 28 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,28,1000,1000,0,400000,6.123347,6.136291,6.139200,237.102,344.081,454.303,237.102,344.081,454.303,3512.555,3614.989,3664.206,603,638,0,1000,0
+reloadstall_actor_scrape_csv,29,0,pre_stage,0,15565
+reloadstall_actor_scrape_csv,29,0,pre_trigger,0,17111
+reload 29 SIGHUP wall_us=1797713651880889 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,29,1,reload,483,30141
+reloadstall_actor_scrape_csv,29,2,reload,1767,35156
+reloadstall_actor_scrape_csv,29,3,reload,3047,42489
+reloadstall_actor_scrape_csv,29,4,reload,5780,152386
+reloadstall_actor_scrape_csv,29,5,reload,7341,174945
+reload 29 daemon_applied complete_before=28 complete_after=29
+reloadstall_actor_scrape_csv,29,6,reload,7848,46485
+reloadstall_actor_csv,29,complete,6,15565,17111,174945,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,29,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 29 completion_s: p50=6.90 p95=6.93 max=6.94 (n=1000)
+reload 29 maxgap_ms: p50=198.00 p95=576.12 max=1078.22 (n=1000)
+reload 29 all_observer_maxgap_ms: p50=198.00 p95=576.12 max=1078.22 (n=1000)
+reload 29 changed_first_generation_update_ms: p50=3599.04 p95=4085.92 max=4590.99 (n=1000)
+reload 29 rss_mib before=591 after=615 comms_sample=[4286056400]
+reload 29 sessions_up 1000/1000
+reload 29 stable_marker_peers 0/0
+reload 29 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,29,1000,1000,0,400000,6.899148,6.932344,6.938645,198.001,576.121,1078.216,198.001,576.121,1078.216,3599.037,4085.917,4590.995,591,615,0,1000,0
+reloadstall_actor_scrape_csv,30,0,pre_stage,0,20296
+reloadstall_actor_scrape_csv,30,0,pre_trigger,0,24828
+reload 30 SIGHUP wall_us=1797715461702522 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,30,1,reload,347,16465
+reloadstall_actor_scrape_csv,30,2,reload,1620,32949
+reloadstall_actor_scrape_csv,30,3,reload,2915,34450
+reloadstall_actor_scrape_csv,30,4,reload,4814,58983
+reloadstall_actor_scrape_csv,30,5,reload,6393,90892
+reload 30 daemon_applied complete_before=29 complete_after=30
+reloadstall_actor_scrape_csv,30,6,reload,6741,33926
+reloadstall_actor_csv,30,complete,6,20296,24828,90892,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,30,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 30 completion_s: p50=6.02 p95=6.05 max=6.06 (n=1000)
+reload 30 maxgap_ms: p50=207.84 p95=328.60 max=470.74 (n=1000)
+reload 30 all_observer_maxgap_ms: p50=207.84 p95=328.60 max=470.74 (n=1000)
+reload 30 changed_first_generation_update_ms: p50=3502.12 p95=3633.96 max=3731.79 (n=1000)
+reload 30 rss_mib before=602 after=618 comms_sample=[4286055400]
+reload 30 sessions_up 1000/1000
+reload 30 stable_marker_peers 0/0
+reload 30 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,30,1000,1000,0,400000,6.016364,6.047983,6.056451,207.842,328.599,470.735,207.842,328.599,470.735,3502.116,3633.960,3731.792,602,618,0,1000,0
+reloadstall_actor_scrape_csv,31,0,pre_stage,0,14423
+reloadstall_actor_scrape_csv,31,0,pre_trigger,0,14727
+reload 31 SIGHUP wall_us=1797717270587753 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,31,1,reload,363,16514
+reloadstall_actor_scrape_csv,31,2,reload,1729,34285
+reloadstall_actor_scrape_csv,31,3,reload,2992,34695
+reloadstall_actor_scrape_csv,31,4,reload,5034,65942
+reloadstall_actor_scrape_csv,31,5,reload,6443,75673
+reload 31 daemon_applied complete_before=30 complete_after=31
+reloadstall_actor_scrape_csv,31,6,reload,6890,43834
+reloadstall_actor_csv,31,complete,6,14423,14727,75673,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,31,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 31 completion_s: p50=6.03 p95=6.07 max=6.08 (n=1000)
+reload 31 maxgap_ms: p50=165.38 p95=233.74 max=281.96 (n=1000)
+reload 31 all_observer_maxgap_ms: p50=165.38 p95=233.74 max=281.96 (n=1000)
+reload 31 changed_first_generation_update_ms: p50=3498.39 p95=3613.34 max=3665.48 (n=1000)
+reload 31 rss_mib before=600 after=610 comms_sample=[4286056400]
+reload 31 sessions_up 1000/1000
+reload 31 stable_marker_peers 0/0
+reload 31 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,31,1000,1000,0,400000,6.033961,6.069128,6.078004,165.381,233.736,281.964,165.381,233.736,281.964,3498.390,3613.345,3665.479,600,610,0,1000,0
+reloadstall_actor_scrape_csv,32,0,pre_stage,0,14935
+reloadstall_actor_scrape_csv,32,0,pre_trigger,0,16640
+reload 32 SIGHUP wall_us=1797719079461279 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,32,1,reload,362,17080
+reloadstall_actor_scrape_csv,32,2,reload,1657,35539
+reloadstall_actor_scrape_csv,32,3,reload,2932,36325
+reloadstall_actor_scrape_csv,32,4,reload,5049,63825
+reloadstall_actor_scrape_csv,32,5,reload,6408,68429
+reload 32 daemon_applied complete_before=31 complete_after=32
+reloadstall_actor_scrape_csv,32,6,reload,6788,36237
+reloadstall_actor_csv,32,complete,6,14935,16640,68429,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,32,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 32 completion_s: p50=6.06 p95=6.08 max=6.11 (n=1000)
+reload 32 maxgap_ms: p50=195.94 p95=323.10 max=416.54 (n=1000)
+reload 32 all_observer_maxgap_ms: p50=195.94 p95=323.10 max=416.54 (n=1000)
+reload 32 changed_first_generation_update_ms: p50=3475.95 p95=3680.71 max=3793.62 (n=1000)
+reload 32 rss_mib before=592 after=639 comms_sample=[4286055400]
+reload 32 sessions_up 1000/1000
+reload 32 stable_marker_peers 0/0
+reload 32 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,32,1000,1000,0,400000,6.055676,6.081209,6.109067,195.945,323.101,416.542,195.945,323.101,416.542,3475.950,3680.714,3793.622,592,639,0,1000,0
+trip 4 announce_over wall_us=1797720887518748 member=0 prefixes=64
+trip 4 torn_down wall_us=1797720887569986 after_s=0.051
+trip 4 reconnect transport_retries=0 recovered_peers=0
+trip 4 reestablished wall_us=1797721007698931 holddown_s=120.129
+trip 4 reannounced wall_us=1797721007699131
+trip_csv,4,1000,0.051,0.014,120.129,0.227,551,1000,0
+trip 4 complete wall_us=1797721008004345 rss_mib=551
+reloadstall_actor_scrape_csv,33,0,pre_stage,0,24981
+reloadstall_actor_scrape_csv,33,0,pre_trigger,0,21986
+reload 33 SIGHUP wall_us=1797721008967055 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,33,1,reload,764,45893
+reloadstall_actor_scrape_csv,33,2,reload,2107,43662
+reloadstall_actor_scrape_csv,33,3,reload,3508,44278
+reloadstall_actor_scrape_csv,33,4,reload,4803,33562
+reloadstall_actor_scrape_csv,33,5,reload,6085,39851
+reloadstall_actor_scrape_csv,33,6,reload,8426,60164
+reloadstall_actor_scrape_csv,33,7,reload,9799,71824
+reload 33 daemon_applied complete_before=32 complete_after=33
+reloadstall_actor_scrape_csv,33,8,reload,10117,46884
+reloadstall_actor_csv,33,complete,8,24981,21986,71824,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,33,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 33 completion_s: p50=9.47 p95=9.49 max=9.50 (n=1000)
+reload 33 maxgap_ms: p50=968.03 p95=1143.93 max=5449.92 (n=1000)
+reload 33 all_observer_maxgap_ms: p50=968.03 p95=1143.93 max=5449.92 (n=1000)
+reload 33 changed_first_generation_update_ms: p50=6906.89 p95=7082.46 max=7169.44 (n=1000)
+reload 33 rss_mib before=556 after=601 comms_sample=[4286056400]
+reload 33 sessions_up 1000/1000
+reload 33 stable_marker_peers 0/0
+reload 33 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,33,1000,1000,0,400000,9.470728,9.489208,9.501434,968.028,1143.933,5449.916,968.028,1143.933,5449.916,6906.887,7082.458,7169.436,556,601,0,1000,0
+reloadstall_actor_scrape_csv,34,0,pre_stage,0,26190
+reloadstall_actor_scrape_csv,34,0,pre_trigger,0,26718
+reload 34 SIGHUP wall_us=1797722821560494 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,34,1,reload,454,25270
+reloadstall_actor_scrape_csv,34,2,reload,1850,41691
+reloadstall_actor_scrape_csv,34,3,reload,3195,45926
+reloadstall_actor_scrape_csv,34,4,reload,4485,42245
+reloadstall_actor_scrape_csv,34,5,reload,6937,72376
+reload 34 receiver_barriers_complete awaiting_daemon_settlement
+reloadstall_actor_scrape_csv,34,6,reload,8324,79206
+reload 34 daemon_applied complete_before=33 complete_after=34
+reloadstall_actor_scrape_csv,34,7,reload,8855,36114
+reloadstall_actor_csv,34,complete,7,26190,26718,79206,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,34,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 34 completion_s: p50=7.80 p95=7.82 max=7.83 (n=1000)
+reload 34 maxgap_ms: p50=237.69 p95=385.02 max=557.03 (n=1000)
+reload 34 all_observer_maxgap_ms: p50=237.69 p95=385.02 max=557.03 (n=1000)
+reload 34 changed_first_generation_update_ms: p50=5137.79 p95=5240.20 max=5327.93 (n=1000)
+reload 34 rss_mib before=600 after=602 comms_sample=[4286055400]
+reload 34 sessions_up 1000/1000
+reload 34 stable_marker_peers 0/0
+reload 34 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,34,1000,1000,0,400000,7.803947,7.823094,7.830752,237.685,385.021,557.035,237.685,385.021,557.035,5137.788,5240.198,5327.926,600,602,0,1000,0
+reloadstall_actor_scrape_csv,35,0,pre_stage,0,26252
+reloadstall_actor_scrape_csv,35,0,pre_trigger,0,25118
+reload 35 SIGHUP wall_us=1797724632646713 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,35,1,reload,428,31641
+reloadstall_actor_scrape_csv,35,2,reload,1804,43057
+reloadstall_actor_scrape_csv,35,3,reload,3208,44459
+reloadstall_actor_scrape_csv,35,4,reload,4516,44804
+reloadstall_actor_scrape_csv,35,5,reload,7075,73862
+reload 35 receiver_barriers_complete awaiting_daemon_settlement
+reloadstall_actor_scrape_csv,35,6,reload,8482,75870
+reload 35 daemon_applied complete_before=34 complete_after=35
+reloadstall_actor_scrape_csv,35,7,reload,8916,39592
+reloadstall_actor_csv,35,complete,7,26252,25118,75870,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,35,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 35 completion_s: p50=7.92 p95=7.93 max=7.94 (n=1000)
+reload 35 maxgap_ms: p50=212.84 p95=336.15 max=434.82 (n=1000)
+reload 35 all_observer_maxgap_ms: p50=212.84 p95=336.15 max=434.82 (n=1000)
+reload 35 changed_first_generation_update_ms: p50=5297.63 p95=5461.60 max=5631.10 (n=1000)
+reload 35 rss_mib before=590 after=624 comms_sample=[4286056400]
+reload 35 sessions_up 1000/1000
+reload 35 stable_marker_peers 0/0
+reload 35 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,35,1000,1000,0,400000,7.915310,7.934435,7.938601,212.835,336.149,434.824,212.835,336.149,434.824,5297.627,5461.600,5631.097,590,624,0,1000,0
+reloadstall_actor_scrape_csv,36,0,pre_stage,0,21402
+reloadstall_actor_scrape_csv,36,0,pre_trigger,0,15850
+reload 36 SIGHUP wall_us=1797726443471914 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,36,1,reload,362,14863
+reloadstall_actor_scrape_csv,36,2,reload,1638,35489
+reloadstall_actor_scrape_csv,36,3,reload,2911,32711
+reloadstall_actor_scrape_csv,36,4,reload,4911,70275
+reloadstall_actor_scrape_csv,36,5,reload,6336,101552
+reload 36 daemon_applied complete_before=35 complete_after=36
+reloadstall_actor_scrape_csv,36,6,reload,6670,39697
+reloadstall_actor_csv,36,complete,6,21402,15850,101552,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,36,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 36 completion_s: p50=5.96 p95=5.99 max=6.00 (n=1000)
+reload 36 maxgap_ms: p50=167.49 p95=270.46 max=335.56 (n=1000)
+reload 36 all_observer_maxgap_ms: p50=167.49 p95=270.46 max=335.56 (n=1000)
+reload 36 changed_first_generation_update_ms: p50=3248.43 p95=3335.58 max=3344.45 (n=1000)
+reload 36 rss_mib before=607 after=642 comms_sample=[4286055400]
+reload 36 sessions_up 1000/1000
+reload 36 stable_marker_peers 0/0
+reload 36 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,36,1000,1000,0,400000,5.964949,5.990532,6.003016,167.488,270.457,335.562,167.488,270.457,335.562,3248.432,3335.576,3344.446,607,642,0,1000,0
+reloadstall_actor_scrape_csv,37,0,pre_stage,0,27724
+reloadstall_actor_scrape_csv,37,0,pre_trigger,0,17915
+reload 37 SIGHUP wall_us=1797728252550199 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,37,1,reload,378,19388
+reloadstall_actor_scrape_csv,37,2,reload,1787,33854
+reloadstall_actor_scrape_csv,37,3,reload,3033,39709
+reloadstall_actor_scrape_csv,37,4,reload,4937,97907
+reloadstall_actor_scrape_csv,37,5,reload,6412,74844
+reload 37 daemon_applied complete_before=36 complete_after=37
+reloadstall_actor_scrape_csv,37,6,reload,6956,38511
+reloadstall_actor_csv,37,complete,6,27724,17915,97907,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,37,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 37 completion_s: p50=6.01 p95=6.03 max=6.04 (n=1000)
+reload 37 maxgap_ms: p50=191.16 p95=359.34 max=440.24 (n=1000)
+reload 37 all_observer_maxgap_ms: p50=191.16 p95=359.34 max=440.24 (n=1000)
+reload 37 changed_first_generation_update_ms: p50=3429.70 p95=3480.19 max=3491.89 (n=1000)
+reload 37 rss_mib before=604 after=628 comms_sample=[4286056400]
+reload 37 sessions_up 1000/1000
+reload 37 stable_marker_peers 0/0
+reload 37 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,37,1000,1000,0,400000,6.006724,6.030228,6.036307,191.157,359.341,440.242,191.157,359.341,440.242,3429.699,3480.193,3491.891,604,628,0,1000,0
+reloadstall_actor_scrape_csv,38,0,pre_stage,0,22343
+reloadstall_actor_scrape_csv,38,0,pre_trigger,0,21517
+reload 38 SIGHUP wall_us=1797730061891309 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,38,1,reload,536,25844
+reloadstall_actor_scrape_csv,38,2,reload,1800,45126
+reloadstall_actor_scrape_csv,38,3,reload,3049,36003
+reloadstall_actor_scrape_csv,38,4,reload,5566,77735
+reload 38 receiver_barriers_complete awaiting_daemon_settlement
+reloadstall_actor_scrape_csv,38,5,reload,6940,84737
+reload 38 daemon_applied complete_before=37 complete_after=38
+reloadstall_actor_scrape_csv,38,6,reload,7227,31225
+reloadstall_actor_csv,38,complete,6,22343,21517,84737,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,38,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 38 completion_s: p50=6.42 p95=6.44 max=6.44 (n=1000)
+reload 38 maxgap_ms: p50=173.31 p95=418.16 max=528.92 (n=1000)
+reload 38 all_observer_maxgap_ms: p50=173.31 p95=418.16 max=528.92 (n=1000)
+reload 38 changed_first_generation_update_ms: p50=3858.16 p95=3947.62 max=3980.69 (n=1000)
+reload 38 rss_mib before=599 after=626 comms_sample=[4286055400]
+reload 38 sessions_up 1000/1000
+reload 38 stable_marker_peers 0/0
+reload 38 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,38,1000,1000,0,400000,6.422086,6.440018,6.443836,173.309,418.164,528.918,173.309,418.164,528.918,3858.165,3947.625,3980.693,599,626,0,1000,0
+reloadstall_actor_scrape_csv,39,0,pre_stage,0,21489
+reloadstall_actor_scrape_csv,39,0,pre_trigger,0,23442
+reload 39 SIGHUP wall_us=1797731871028625 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,39,1,reload,420,22605
+reloadstall_actor_scrape_csv,39,2,reload,1754,44427
+reloadstall_actor_scrape_csv,39,3,reload,3091,45317
+reloadstall_actor_scrape_csv,39,4,reload,4377,33662
+reloadstall_actor_scrape_csv,39,5,reload,5629,39237
+reloadstall_actor_scrape_csv,39,6,reload,6876,25536
+reloadstall_actor_scrape_csv,39,7,reload,9577,59445
+reload 39 daemon_applied complete_before=38 complete_after=39
+reloadstall_actor_scrape_csv,39,8,reload,10303,72771
+reloadstall_actor_csv,39,complete,8,21489,23442,72771,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,39,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 39 completion_s: p50=9.57 p95=9.60 max=9.61 (n=1000)
+reload 39 maxgap_ms: p50=1611.10 p95=1721.67 max=1860.49 (n=1000)
+reload 39 all_observer_maxgap_ms: p50=1611.10 p95=1721.67 max=1860.49 (n=1000)
+reload 39 changed_first_generation_update_ms: p50=7060.48 p95=7167.84 max=7215.51 (n=1000)
+reload 39 rss_mib before=613 after=629 comms_sample=[4286056400]
+reload 39 sessions_up 1000/1000
+reload 39 stable_marker_peers 0/0
+reload 39 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,39,1000,1000,0,400000,9.568962,9.598698,9.607749,1611.095,1721.667,1860.490,1611.095,1721.667,1860.490,7060.479,7167.843,7215.514,613,629,0,1000,0
+reloadstall_actor_scrape_csv,40,0,pre_stage,0,26910
+reloadstall_actor_scrape_csv,40,0,pre_trigger,0,20331
+reload 40 SIGHUP wall_us=1797733683489430 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,40,1,reload,420,22398
+reloadstall_actor_scrape_csv,40,2,reload,1931,42432
+reloadstall_actor_scrape_csv,40,3,reload,3196,31283
+reloadstall_actor_scrape_csv,40,4,reload,4953,34801
+reloadstall_actor_scrape_csv,40,5,reload,6926,71105
+reload 40 daemon_applied complete_before=39 complete_after=40
+reloadstall_actor_scrape_csv,40,6,reload,7461,50875
+reloadstall_actor_csv,40,complete,6,26910,20331,71105,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,40,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 40 completion_s: p50=6.90 p95=6.92 max=6.93 (n=1000)
+reload 40 maxgap_ms: p50=134.75 p95=191.74 max=269.47 (n=1000)
+reload 40 all_observer_maxgap_ms: p50=134.75 p95=191.74 max=269.47 (n=1000)
+reload 40 changed_first_generation_update_ms: p50=4289.92 p95=4355.32 max=4371.24 (n=1000)
+reload 40 rss_mib before=606 after=629 comms_sample=[4286055400]
+reload 40 sessions_up 1000/1000
+reload 40 stable_marker_peers 0/0
+reload 40 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,40,1000,1000,0,400000,6.900757,6.920603,6.929425,134.748,191.744,269.468,134.748,191.744,269.468,4289.917,4355.324,4371.244,606,629,0,1000,0
+trip 5 announce_over wall_us=1797735492139322 member=0 prefixes=64
+trip 5 torn_down wall_us=1797735492191348 after_s=0.052
+trip 5 reconnect transport_retries=0 recovered_peers=0
+trip 5 reestablished wall_us=1797735612322693 holddown_s=120.131
+trip 5 reannounced wall_us=1797735612322772
+trip_csv,5,1000,0.052,0.082,120.131,0.023,549,1000,0
+trip 5 complete wall_us=1797735612425591 rss_mib=549
+reloadstall_actor_scrape_csv,41,0,pre_stage,0,17909
+reloadstall_actor_scrape_csv,41,0,pre_trigger,0,13622
+reload 41 SIGHUP wall_us=1797735613336183 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,41,1,reload,385,13394
+reloadstall_actor_scrape_csv,41,2,reload,1667,37946
+reloadstall_actor_scrape_csv,41,3,reload,3033,28301
+reloadstall_actor_scrape_csv,41,4,reload,4296,11540
+reloadstall_actor_scrape_csv,41,5,reload,6301,66023
+reloadstall_actor_scrape_csv,41,6,reload,7738,78955
+reload 41 daemon_applied complete_before=40 complete_after=41
+reloadstall_actor_scrape_csv,41,7,reload,8163,46117
+reloadstall_actor_csv,41,complete,7,17909,13622,78955,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,41,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 41 completion_s: p50=7.44 p95=7.46 max=7.46 (n=1000)
+reload 41 maxgap_ms: p50=785.47 p95=786.55 max=3357.63 (n=1000)
+reload 41 all_observer_maxgap_ms: p50=785.47 p95=786.55 max=3357.63 (n=1000)
+reload 41 changed_first_generation_update_ms: p50=4791.41 p95=4840.70 max=4863.20 (n=1000)
+reload 41 rss_mib before=545 after=616 comms_sample=[4286056400]
+reload 41 sessions_up 1000/1000
+reload 41 stable_marker_peers 0/0
+reload 41 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,41,1000,1000,0,400000,7.442174,7.455389,7.463448,785.472,786.554,3357.629,785.472,786.554,3357.629,4791.407,4840.699,4863.204,545,616,0,1000,0
+reloadstall_actor_scrape_csv,42,0,pre_stage,0,25636
+reloadstall_actor_scrape_csv,42,0,pre_trigger,0,23690
+reload 42 SIGHUP wall_us=1797737423654601 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,42,1,reload,403,25484
+reloadstall_actor_scrape_csv,42,2,reload,1746,42783
+reloadstall_actor_scrape_csv,42,3,reload,3081,44361
+reloadstall_actor_scrape_csv,42,4,reload,4369,40084
+reloadstall_actor_scrape_csv,42,5,reload,6728,63817
+reload 42 receiver_barriers_complete awaiting_daemon_settlement
+reloadstall_actor_scrape_csv,42,6,reload,8167,60171
+reload 42 daemon_applied complete_before=41 complete_after=42
+reloadstall_actor_scrape_csv,42,7,reload,8490,38286
+reloadstall_actor_csv,42,complete,7,25636,23690,63817,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,42,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 42 completion_s: p50=7.62 p95=7.64 max=7.65 (n=1000)
+reload 42 maxgap_ms: p50=139.39 p95=199.61 max=229.71 (n=1000)
+reload 42 all_observer_maxgap_ms: p50=139.39 p95=199.61 max=229.71 (n=1000)
+reload 42 changed_first_generation_update_ms: p50=5046.99 p95=5127.91 max=5166.34 (n=1000)
+reload 42 rss_mib before=594 after=598 comms_sample=[4286055400]
+reload 42 sessions_up 1000/1000
+reload 42 stable_marker_peers 0/0
+reload 42 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,42,1000,1000,0,400000,7.621453,7.642441,7.652696,139.389,199.607,229.710,139.389,199.607,229.710,5046.995,5127.909,5166.344,594,598,0,1000,0
+reloadstall_actor_scrape_csv,43,0,pre_stage,0,15493
+reloadstall_actor_scrape_csv,43,0,pre_trigger,0,16387
+reload 43 SIGHUP wall_us=1797739234345151 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,43,1,reload,369,16645
+reloadstall_actor_scrape_csv,43,2,reload,1632,33750
+reloadstall_actor_scrape_csv,43,3,reload,2984,38011
+reloadstall_actor_scrape_csv,43,4,reload,4861,64859
+reloadstall_actor_scrape_csv,43,5,reload,6454,69231
+reload 43 daemon_applied complete_before=42 complete_after=43
+reloadstall_actor_scrape_csv,43,6,reload,6735,30840
+reloadstall_actor_csv,43,complete,6,15493,16387,69231,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,43,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 43 completion_s: p50=6.15 p95=6.17 max=6.18 (n=1000)
+reload 43 maxgap_ms: p50=142.79 p95=206.72 max=263.25 (n=1000)
+reload 43 all_observer_maxgap_ms: p50=142.79 p95=206.72 max=263.25 (n=1000)
+reload 43 changed_first_generation_update_ms: p50=3614.10 p95=3706.76 max=3731.55 (n=1000)
+reload 43 rss_mib before=591 after=617 comms_sample=[4286056400]
+reload 43 sessions_up 1000/1000
+reload 43 stable_marker_peers 0/0
+reload 43 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,43,1000,1000,0,400000,6.152571,6.168136,6.175194,142.791,206.715,263.249,142.791,206.715,263.249,3614.097,3706.762,3731.546,591,617,0,1000,0
+reloadstall_actor_scrape_csv,44,0,pre_stage,0,21965
+reloadstall_actor_scrape_csv,44,0,pre_trigger,0,27833
+reload 44 SIGHUP wall_us=1797741043067440 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,44,1,reload,486,29239
+reloadstall_actor_scrape_csv,44,2,reload,1825,43633
+reloadstall_actor_scrape_csv,44,3,reload,3351,43957
+reloadstall_actor_scrape_csv,44,4,reload,4648,37997
+reloadstall_actor_scrape_csv,44,5,reload,6670,64770
+reload 44 receiver_barriers_complete awaiting_daemon_settlement
+reloadstall_actor_scrape_csv,44,6,reload,8010,78467
+reload 44 daemon_applied complete_before=43 complete_after=44
+reloadstall_actor_scrape_csv,44,7,reload,8703,15116
+reloadstall_actor_csv,44,complete,7,21965,27833,78467,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,44,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 44 completion_s: p50=7.51 p95=7.53 max=7.54 (n=1000)
+reload 44 maxgap_ms: p50=176.33 p95=324.98 max=399.79 (n=1000)
+reload 44 all_observer_maxgap_ms: p50=176.33 p95=324.98 max=399.79 (n=1000)
+reload 44 changed_first_generation_update_ms: p50=4930.56 p95=4994.99 max=5030.43 (n=1000)
+reload 44 rss_mib before=590 after=615 comms_sample=[4286055400]
+reload 44 sessions_up 1000/1000
+reload 44 stable_marker_peers 0/0
+reload 44 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,44,1000,1000,0,400000,7.509088,7.532791,7.540537,176.329,324.979,399.785,176.329,324.979,399.785,4930.558,4994.986,5030.426,590,615,0,1000,0
+reloadstall_actor_scrape_csv,45,0,pre_stage,0,34200
+reloadstall_actor_scrape_csv,45,0,pre_trigger,0,25204
+reload 45 SIGHUP wall_us=1797742853951606 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,45,1,reload,500,23610
+reloadstall_actor_scrape_csv,45,2,reload,1824,45048
+reloadstall_actor_scrape_csv,45,3,reload,3220,53398
+reloadstall_actor_scrape_csv,45,4,reload,4511,30759
+reloadstall_actor_scrape_csv,45,5,reload,6638,55702
+reloadstall_actor_scrape_csv,45,6,reload,8107,75584
+reload 45 daemon_applied complete_before=44 complete_after=45
+reloadstall_actor_scrape_csv,45,7,reload,8570,32518
+reloadstall_actor_csv,45,complete,7,34200,25204,75584,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,45,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 45 completion_s: p50=7.82 p95=7.83 max=7.85 (n=1000)
+reload 45 maxgap_ms: p50=172.28 p95=437.19 max=620.06 (n=1000)
+reload 45 all_observer_maxgap_ms: p50=172.28 p95=437.19 max=620.06 (n=1000)
+reload 45 changed_first_generation_update_ms: p50=5200.90 p95=5249.18 max=5269.89 (n=1000)
+reload 45 rss_mib before=589 after=630 comms_sample=[4286056400]
+reload 45 sessions_up 1000/1000
+reload 45 stable_marker_peers 0/0
+reload 45 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,45,1000,1000,0,400000,7.818216,7.834219,7.854542,172.276,437.191,620.064,172.276,437.191,620.064,5200.905,5249.184,5269.891,589,630,0,1000,0
+reloadstall_actor_scrape_csv,46,0,pre_stage,0,18678
+reloadstall_actor_scrape_csv,46,0,pre_trigger,0,15401
+reload 46 SIGHUP wall_us=1797744664486994 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,46,1,reload,397,18558
+reloadstall_actor_scrape_csv,46,2,reload,1840,34457
+reloadstall_actor_scrape_csv,46,3,reload,3140,38006
+reloadstall_actor_scrape_csv,46,4,reload,5161,75491
+reload 46 receiver_barriers_complete awaiting_daemon_settlement
+reloadstall_actor_scrape_csv,46,5,reload,6513,60206
+reload 46 daemon_applied complete_before=45 complete_after=46
+reloadstall_actor_scrape_csv,46,6,reload,6891,26875
+reloadstall_actor_csv,46,complete,6,18678,15401,75491,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,46,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 46 completion_s: p50=5.74 p95=5.75 max=5.76 (n=1000)
+reload 46 maxgap_ms: p50=355.69 p95=584.83 max=781.31 (n=1000)
+reload 46 all_observer_maxgap_ms: p50=355.69 p95=584.83 max=781.31 (n=1000)
+reload 46 changed_first_generation_update_ms: p50=3259.29 p95=3507.12 max=3587.31 (n=1000)
+reload 46 rss_mib before=592 after=597 comms_sample=[4286055400]
+reload 46 sessions_up 1000/1000
+reload 46 stable_marker_peers 0/0
+reload 46 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,46,1000,1000,0,400000,5.737577,5.751168,5.762704,355.695,584.829,781.314,355.695,584.829,781.314,3259.292,3507.116,3587.306,592,597,0,1000,0
+reloadstall_actor_scrape_csv,47,0,pre_stage,0,23834
+reloadstall_actor_scrape_csv,47,0,pre_trigger,0,15128
+reload 47 SIGHUP wall_us=1797746473098744 policy=/tmp/rsfs.8v8pmy/gen-b.rpol
+reloadstall_actor_scrape_csv,47,1,reload,367,15833
+reloadstall_actor_scrape_csv,47,2,reload,1647,33387
+reloadstall_actor_scrape_csv,47,3,reload,2931,35915
+reloadstall_actor_scrape_csv,47,4,reload,4990,65595
+reloadstall_actor_scrape_csv,47,5,reload,6555,58211
+reload 47 daemon_applied complete_before=46 complete_after=47
+reloadstall_actor_scrape_csv,47,6,reload,6826,36255
+reloadstall_actor_csv,47,complete,6,23834,15128,65595,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,47,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 47 completion_s: p50=5.97 p95=6.00 max=6.00 (n=1000)
+reload 47 maxgap_ms: p50=193.44 p95=299.38 max=375.84 (n=1000)
+reload 47 all_observer_maxgap_ms: p50=193.44 p95=299.38 max=375.84 (n=1000)
+reload 47 changed_first_generation_update_ms: p50=3413.14 p95=3514.78 max=3646.13 (n=1000)
+reload 47 rss_mib before=587 after=638 comms_sample=[4286056400]
+reload 47 sessions_up 1000/1000
+reload 47 stable_marker_peers 0/0
+reload 47 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,47,1000,1000,0,400000,5.966219,5.997898,6.002601,193.440,299.377,375.837,193.440,299.377,375.837,3413.143,3514.776,3646.132,587,638,0,1000,0
+reloadstall_actor_scrape_csv,48,0,pre_stage,0,16203
+reloadstall_actor_scrape_csv,48,0,pre_trigger,0,15586
+reload 48 SIGHUP wall_us=1797748281886928 policy=/tmp/rsfs.8v8pmy/gen-a.rpol
+reloadstall_actor_scrape_csv,48,1,reload,448,14395
+reloadstall_actor_scrape_csv,48,2,reload,1841,23737
+reloadstall_actor_scrape_csv,48,3,reload,3139,37480
+reloadstall_actor_scrape_csv,48,4,reload,5383,62769
+reload 48 daemon_applied complete_before=47 complete_after=48
+reloadstall_actor_scrape_csv,48,5,reload,6228,70626
+reloadstall_actor_csv,48,complete,5,16203,15586,70626,0,absent,absent,absent,absent,absent
+reloadstall_policy_transition,48,{"committed":1,"fallback_cleanup_error":0,"fallback_handoff":0}
+reload 48 completion_s: p50=5.79 p95=5.81 max=5.82 (n=1000)
+reload 48 maxgap_ms: p50=159.44 p95=261.82 max=327.58 (n=1000)
+reload 48 all_observer_maxgap_ms: p50=159.44 p95=261.82 max=327.58 (n=1000)
+reload 48 changed_first_generation_update_ms: p50=3246.89 p95=3316.16 max=3349.46 (n=1000)
+reload 48 rss_mib before=595 after=649 comms_sample=[4286055400]
+reload 48 sessions_up 1000/1000
+reload 48 stable_marker_peers 0/0
+reload 48 withdrawals: v4 named 0/0 v6 named 0/0 leaked=0 bystander=0 stable=0 duplicate=0
+reloadstall_csv,48,1000,1000,0,400000,5.794995,5.814463,5.818341,159.440,261.821,327.582,159.440,261.821,327.582,3246.890,3316.158,3349.461,595,649,0,1000,0
+trip 6 announce_over wall_us=1797750089486545 member=0 prefixes=64
+trip 6 torn_down wall_us=1797750089538271 after_s=0.051
+trip 6 reconnect transport_retries=0 recovered_peers=0
+trip 6 reestablished wall_us=1797750209667363 holddown_s=120.129
+trip 6 reannounced wall_us=1797750209667484
+trip_csv,6,1000,0.051,0.075,120.129,0.017,573,1000,0
+trip 6 complete wall_us=1797750209768705 rss_mib=573
+reloadstall_actor_run_csv,48,174945
+final quiesce 120s
+final sessions_up 1000/1000 parse_errors=0
+done rss_mib=544

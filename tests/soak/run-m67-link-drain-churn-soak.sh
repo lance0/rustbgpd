@@ -122,13 +122,12 @@ prom_value() {
     local container=${1:?} metric=${2:?} label_a=${3:-} label_b=${4:-} label_c=${5:-}
     prom_scrape "$container" | awk \
         -v m="$metric" -v a="$label_a" -v b="$label_b" -v c="$label_c" '
-            $0 ~ "^"m"\\{" &&
+            !found && $0 ~ "^"m"\\{" &&
                 (a == "" || index($0, a)) &&
                 (b == "" || index($0, b)) &&
                 (c == "" || index($0, c)) {
                     print $2
                     found = 1
-                    exit
                 }
             END { if (!found) print "0" }
         '

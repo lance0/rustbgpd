@@ -3745,7 +3745,6 @@ async fn mpls_export_with_policy() -> (
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -4176,7 +4175,6 @@ async fn labeled_ipv4_ipv6_next_hop_export_requires_extended_nexthop_on_the_wire
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: vec![],
-                add_path_send_max: 0,
                 negotiated_orf_recv: vec![],
                 negotiated_llgr_families: vec![],
             })
@@ -4355,7 +4353,6 @@ async fn check_mpls_set_next_hop_keeps_link_local(safi: Safi, add_path: bool) {
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: add_path_families.iter().map(|&f| (f, 1)).collect(),
-                add_path_send_max: u32::from(add_path),
                 negotiated_orf_recv: vec![],
                 negotiated_llgr_families: vec![],
             })
@@ -4805,7 +4802,6 @@ async fn action_only_replacement_frames(
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: vec![],
-                add_path_send_max: 0,
                 negotiated_orf_recv: vec![],
                 negotiated_llgr_families: vec![],
             })
@@ -4942,7 +4938,9 @@ async fn action_only_replacement_frames(
                 .unwrap();
             assert_eq!(
                 response.await.unwrap().unwrap(),
-                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                    prepared_batch: None
+                },
                 "action-only inventory must hand off before any cohort member commits"
             );
             assert!(
@@ -5454,7 +5452,6 @@ async fn advertised_hop_case(
         per_client_best,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })

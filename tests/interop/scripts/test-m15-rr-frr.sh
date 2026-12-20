@@ -147,7 +147,7 @@ test_initial_routes() {
     best=$(grpc_list_best)
 
     for prefix in "192.168.1.0" "192.168.2.0"; do
-        if echo "$best" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$best"; then
             ok "$prefix/24 present"
         else
             fail "$prefix/24 missing"

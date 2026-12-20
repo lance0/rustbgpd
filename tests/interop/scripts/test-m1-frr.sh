@@ -62,7 +62,7 @@ test_routes_received() {
 
     # Check each expected prefix is present
     for prefix in "192.168.1.0" "192.168.2.0" "10.10.0.0"; do
-        if echo "$routes" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$routes"; then
             ok "Prefix $prefix present"
         else
             fail "Prefix $prefix missing"
@@ -87,7 +87,7 @@ test_route_attributes() {
     routes=$(grpc_list_routes_for_peer "10.0.0.2")
 
     # ORIGIN should be 0 (IGP) for network statements
-    if echo "$routes" | grep -q '"origin": 0\|"origin":0'; then
+    if grep -q '"origin": 0\|"origin":0' <<<"$routes"; then
         ok "ORIGIN=IGP present"
     else
         # origin 0 may be omitted in proto3 default
@@ -95,14 +95,14 @@ test_route_attributes() {
     fi
 
     # AS_PATH should contain 65002
-    if echo "$routes" | grep -q "65002"; then
+    if grep -q "65002" <<<"$routes"; then
         ok "AS_PATH contains 65002"
     else
         fail "AS_PATH missing 65002"
     fi
 
     # NEXT_HOP should be 10.0.0.2
-    if echo "$routes" | grep -q '"nextHop": "10.0.0.2"'; then
+    if grep -q '"nextHop": "10.0.0.2"' <<<"$routes"; then
         ok "NEXT_HOP=10.0.0.2"
     else
         fail "NEXT_HOP incorrect"
@@ -126,14 +126,14 @@ test_withdrawal() {
     local routes
     routes=$(grpc_list_routes_for_peer "10.0.0.2")
 
-    if echo "$routes" | grep -q '"prefix": "192.168.2.0"'; then
+    if grep -q '"prefix": "192.168.2.0"' <<<"$routes"; then
         fail "192.168.2.0/24 still present after withdrawal"
     else
         ok "192.168.2.0/24 withdrawn"
     fi
 
     # Other routes should still be present
-    if echo "$routes" | grep -q '"prefix": "192.168.1.0"'; then
+    if grep -q '"prefix": "192.168.1.0"' <<<"$routes"; then
         ok "192.168.1.0/24 still present"
     else
         fail "192.168.1.0/24 unexpectedly removed"
