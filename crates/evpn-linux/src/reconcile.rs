@@ -2504,6 +2504,7 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             .iter()
             .map(|(name, port)| (port.ifindex, name.as_str()))
             .collect();
+        self.prune_missing_bridge_port_permanent_failures(&snapshot, &port_names);
         // On a complete dump, a port that replaced an earlier link under the
         // same ifindex must not inherit the old port's confirmed flags,
         // backoff, or permanent failure suppression.
@@ -8027,6 +8028,43 @@ impl<D: Dataplane + crate::dataplane::NexthopOps> ReconcileActor<D> {
             | DataplaneOp::RemoveL3VxlanFdb { .. }
             | DataplaneOp::InstallL3FdbNhg { .. }
             | DataplaneOp::RemoveL3FdbNhg { .. } => {}
+        }
+    }
+
+    /// A BUM or AC-gate failure is keyed by bridge-port ifindex. Once a
+    /// complete link dump no longer contains that port, the failure cannot
+    /// describe a later port that reuses the ifindex; drop it so the new
+    /// port receives its own writes. A still-present port keeps its
+    /// suppression, so a genuinely permanent rejection is not repeated.
+    fn prune_missing_bridge_port_permanent_failures(
+        &mut self,
+        snapshot: &KernelSnapshot,
+        port_names: &BTreeMap<u32, &str>,
+    ) {
+        if self.state.bum_permanent_failures.is_empty()
+            && self.state.ac_gate_permanent_failures.is_empty()
+        {
+            return;
+        }
+        if snapshot.link_dump_incomplete {
+            return;
+        }
+        let before =
+            self.state.bum_permanent_failures.len() + self.state.ac_gate_permanent_failures.len();
+        self.state
+            .bum_permanent_failures
+            .retain(|ifindex, _| port_names.contains_key(ifindex));
+        self.state
+            .ac_gate_permanent_failures
+            .retain(|ifindex, _| port_names.contains_key(ifindex));
+        let removed = before.saturating_sub(
+            self.state.bum_permanent_failures.len() + self.state.ac_gate_permanent_failures.len(),
+        );
+        if removed > 0 {
+            tracing::debug!(
+                removed,
+                "pruned BUM/AC permanent-failure suppressions for vanished bridge ports"
+            );
         }
     }
 
@@ -18570,6 +18608,80 @@ mod accepted_probe_tests {
             handle.bum_port_flags().get(&10),
             Some(&crate::bum_filter::BumPortFlags::suppress_all())
         );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn vanished_port_drops_bum_and_ac_gate_permanent_failures_for_reused_ifindex() {
+        let dp = crate::in_memory::InMemoryDataplane::new();
+        let handle = dp.handle();
+        handle.set_links(port_test_bridge_links("br100", vec![10]));
+        handle.set_bridge_port_with_flags(
+            "eth2",
+            10,
+            Some(crate::ac_gate::BR_STATE_FORWARDING),
+            crate::bum_filter::ObservedBumPortFlags::from_flags(
+                crate::bum_filter::BumPortFlags::allow_all(),
+            ),
+        );
+        let mut bum = rustbgpd_evpn::BumEnforcementTable::new();
+        bum.insert(
+            rustbgpd_evpn::EthernetSegmentIdentifier::new([1; 10]),
+            EvpnInstanceId::new(100).unwrap(),
+            rustbgpd_evpn::DfRole::NonDf,
+            "br100".to_string(),
+        );
+        bum.set_ac_gate(
+            rustbgpd_evpn::EthernetSegmentIdentifier::new([2; 10]),
+            "eth2".to_string(),
+            rustbgpd_evpn::AcGateState::Blocked,
+        );
+        let mut intent = DataplaneIntent::empty();
+        intent.bum_enforcement = Arc::new(bum);
+        let (mut actor, _tx) = port_test_actor(dp, intent);
+        handle.inject_failure_link_not_found(DataplaneOp::SetBumPortFlags {
+            ifindex: 10,
+            flags: crate::bum_filter::BumPortFlags::suppress_all(),
+        });
+        handle.inject_failure_link_not_found(DataplaneOp::SetAcPortState {
+            ifindex: 10,
+            blocked: true,
+        });
+        actor.reconcile_once_for_test().await;
+        assert!(actor.state.bum_permanent_failures.contains_key(&10));
+        assert!(actor.state.ac_gate_permanent_failures.contains_key(&10));
+
+        handle.set_links(port_test_bridge_links("br100", Vec::new()));
+        handle.remove_bridge_port("eth2");
+        actor.reconcile_once_for_test().await;
+        assert!(
+            !actor.state.bum_permanent_failures.contains_key(&10),
+            "vanished port must not keep its BUM suppression for a later ifindex"
+        );
+        assert!(
+            !actor.state.ac_gate_permanent_failures.contains_key(&10),
+            "vanished port must not keep its AC-gate suppression for a later ifindex"
+        );
+
+        assert!(
+            handle.bum_port_flags().is_empty() && handle.ac_port_states().is_empty(),
+            "no port write may be recorded before the port returns"
+        );
+
+        handle.set_links(port_test_bridge_links("br100", vec![10]));
+        handle.set_bridge_port_with_flags(
+            "eth2",
+            10,
+            Some(crate::ac_gate::BR_STATE_FORWARDING),
+            crate::bum_filter::ObservedBumPortFlags::from_flags(
+                crate::bum_filter::BumPortFlags::allow_all(),
+            ),
+        );
+        actor.reconcile_once_for_test().await;
+        assert_eq!(
+            handle.bum_port_flags().get(&10),
+            Some(&crate::bum_filter::BumPortFlags::suppress_all())
+        );
+        assert_eq!(handle.ac_port_states().get(&10), Some(&true));
     }
 
     #[tokio::test(start_paused = true)]
