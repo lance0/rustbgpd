@@ -614,33 +614,40 @@ snapshots, daemon versions/configurations, and report for qualification.
 
 ### Rolling back a batch
 
-While the incumbent still holds Established sessions for the batch (step 8),
-rolling back is make-before-break:
+Prepare this before the cutover: add the `shadow-receive-only` policy from the
+[shadow pilot](route-server-shadow-pilot.md#the-shadow-config) to the
+production config and reload. The command in step 2 attaches an existing policy
+and fails if there is none with that name.
 
-1. **Re-enable export on the incumbent** for the batch members (for BIRD, restore
-   `export` on those protocols and run `birdc configure`). Confirm each member
-   receives the incumbent's routes before touching `rustbgpd` — the member now
-   holds both paths with zero route loss and zero session flaps.
-2. **Stop advertising from `rustbgpd`:**
-   - **Soft rollback (return to receive-only shadow, zero flaps):** switch the
-     member's export chain to a deny-all policy (such as `shadow-receive-only`
-     from the [shadow pilot](route-server-shadow-pilot.md#the-shadow-config)):
+While the incumbent still holds Established sessions for the batch (step 8),
+return the members in this order, so that they always have a path:
+
+1. **Re-enable export on the incumbent** for the batch members. For BIRD, restore
+   `export` on those protocols and run `birdc configure`. Confirm that each
+   member receives the incumbent's routes before you change `rustbgpd`.
+2. **Stop advertising from `rustbgpd`.** There are two ways:
+   - **Keep the session, send nothing.** Both BGP sessions stay up, so diffs and
+     `rbgp doctor` remain available:
+
      ```bash
      rbgp policy chain set-export --neighbor <member> shadow-receive-only
      ```
-     `rustbgpd` withdraws its routes while keeping both BGP sessions Established
-     so diffs and `rbgp doctor` remain available.
-   - **Hard rollback (park the member down):** disable the neighbor so
-     `rustbgpd` sends Cease/2 (`Administrative Shutdown`) and persists
-     `admin_down = true` across restarts:
+
+   - **Take the session down:**
+
      ```bash
      rbgp neighbor <member> disable --reason "rollback to incumbent"
      ```
-3. **Verify on the member:** confirm `rbgp rib sent <member>` is empty (or
-   `rbgp summary` shows `Idle (Admin)` after `disable`), and confirm the member
-   still holds its full route count from the incumbent with zero incumbent flaps.
-   Re-enable later with `rbgp neighbor <member> enable` or restore its export
-   chain once the cause is fixed.
+
+     This lasts only until the daemon restarts. To keep the member down, also
+     set `admin_down = true` on the neighbor in the config and reload.
+3. **Verify.** `rbgp rib sent <member>` is empty, or `rbgp summary` shows
+   `Idle (Admin)` after `disable`. The member still holds its full route count
+   from the incumbent, and that session has not flapped.
+
+Once the cause is fixed, restore the member's export chain, or remove
+`admin_down`, reload, and run `rbgp neighbor <member> enable` if it is still
+disabled.
 
 [openbgpd-bgpctl-out]: https://man.openbsd.org/OpenBSD-7.7/bgpctl.8#out
 [openbgpd-dump]: https://man.openbsd.org/OpenBSD-7.7/bgpd.conf.5#dump
