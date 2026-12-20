@@ -169,10 +169,20 @@ type PeerSnapshotFn = Arc<dyn Fn() -> PeerSnapshotFuture + Send + Sync>;
 type SessionEventsFuture =
     Pin<Box<dyn Future<Output = Result<broadcast::Receiver<Arc<SessionEvent>>, Status>> + Send>>;
 type SessionEventsFn = Arc<dyn Fn() -> SessionEventsFuture + Send + Sync>;
+
+/// Periodic renders omit these leaves without invalidating collector state.
+/// A strict read passes no set and fails at the first unknown leaf instead.
+type UnknownPaths = std::collections::HashSet<CanonicalPath>;
+
+struct RenderedSnapshot {
+    responses: Vec<gnmi::SubscribeResponse>,
+    unknown: UnknownPaths,
+}
+
 /// A heartbeat render running in its own task. Dropping it aborts the task,
 /// so a stream that ends (client gone, lag, failed send) leaves no render-slot
 /// waiter or render behind for a collector that is no longer there.
-struct HeartbeatSnapshotTask(tokio::task::JoinHandle<Result<Vec<gnmi::SubscribeResponse>, Status>>);
+struct HeartbeatSnapshotTask(tokio::task::JoinHandle<Result<RenderedSnapshot, Status>>);
 
 impl Drop for HeartbeatSnapshotTask {
     fn drop(&mut self) {
@@ -208,7 +218,7 @@ fn spawn_heartbeat_snapshot(
     let plan = plan.clone();
     HeartbeatSnapshotTask(tokio::spawn(async move {
         service
-            .render_subscription_snapshot(&plan, Some(&due), false)
+            .render_tracked_subscription_snapshot(&plan, Some(&due), false, None)
             .await
     }))
 }
@@ -324,6 +334,7 @@ pub(crate) struct BudgetedSubscribeItem {
     _queued: QueuedItemGuard,
 }
 
+#[derive(Clone)]
 pub(crate) struct SubscribeSender {
     tx: mpsc::Sender<BudgetedSubscribeItem>,
     budget: Arc<StreamByteBudget>,
@@ -654,7 +665,7 @@ impl GnmiService {
             let mut notifications = Vec::with_capacity(queries.len());
             for query in &queries {
                 let updates = service
-                    .render_query(query, peers.as_deref(), encoding)
+                    .render_query(query, peers.as_deref(), encoding, None)
                     .map_err(|status| {
                         if initial_roster_pending
                             && matches!(query, SupportedPath::Neighbor { .. })
@@ -693,6 +704,7 @@ impl GnmiService {
         query: &SupportedPath,
         peers: Option<&[PeerInfo]>,
         encoding: gnmi::Encoding,
+        mut unknown: Option<&mut UnknownPaths>,
     ) -> Result<Vec<gnmi::Update>, Status> {
         match query {
             SupportedPath::Global { leaf } => Ok(render_global_updates(
@@ -710,8 +722,12 @@ impl GnmiService {
                 let mut updates = Vec::new();
                 for peer in peers {
                     updates.extend(render_one_neighbor_updates(
-                        peer, self.asn, *select, encoding,
-                    ));
+                        peer,
+                        self.asn,
+                        *select,
+                        encoding,
+                        unknown.as_deref_mut(),
+                    )?);
                 }
                 Ok(updates)
             }
@@ -729,15 +745,18 @@ impl GnmiService {
         query: &SupportedPath,
         peers: Option<&[PeerInfo]>,
         encoding: gnmi::Encoding,
+        unknown: Option<&mut UnknownPaths>,
     ) -> Result<Vec<gnmi::Update>, Status> {
         match (query, peers) {
-            (SupportedPath::Neighbor { peer: key, select }, Some(peers)) => Ok(peers
-                .iter()
-                .find(|peer| peer_info_key(peer) == *key)
-                .map_or_else(Vec::new, |peer| {
-                    render_one_neighbor_updates(peer, self.asn, *select, encoding)
-                })),
-            _ => self.render_query(query, peers, encoding),
+            (SupportedPath::Neighbor { peer: key, select }, Some(peers)) => {
+                match peers.iter().find(|peer| peer_info_key(peer) == *key) {
+                    Some(peer) => {
+                        render_one_neighbor_updates(peer, self.asn, *select, encoding, unknown)
+                    }
+                    None => Ok(Vec::new()),
+                }
+            }
+            _ => self.render_query(query, peers, encoding, unknown),
         }
     }
 
@@ -749,6 +768,7 @@ impl GnmiService {
     ) -> Result<Vec<gnmi::SubscribeResponse>, Status> {
         self.render_tracked_subscription_snapshot(plan, due_paths, include_sync, None)
             .await
+            .map(|snapshot| snapshot.responses)
     }
 
     /// Render each of `queries` once for one `Subscribe` snapshot or tick, then
@@ -775,7 +795,8 @@ impl GnmiService {
         encoding: gnmi::Encoding,
         fan_out: usize,
         retained: usize,
-        finish: impl FnOnce(Vec<Vec<gnmi::Update>>) -> R + Send + 'static,
+        mut unknown: Option<UnknownPaths>,
+        finish: impl FnOnce(Vec<Vec<gnmi::Update>>, UnknownPaths) -> R + Send + 'static,
     ) -> Result<R, Status> {
         let permit = Arc::clone(&self.render_slots)
             .acquire_owned()
@@ -799,9 +820,16 @@ impl GnmiService {
             });
             let rendered = queries
                 .iter()
-                .map(|query| service.render_subscription_query(query, peers.as_deref(), encoding))
+                .map(|query| {
+                    service.render_subscription_query(
+                        query,
+                        peers.as_deref(),
+                        encoding,
+                        unknown.as_mut(),
+                    )
+                })
                 .collect::<Result<Vec<_>, _>>()?;
-            Ok(finish(rendered))
+            Ok(finish(rendered, unknown.unwrap_or_default()))
         };
         if subscription_render_inline(planned, fan_out, retained.saturating_add(traversed)) {
             render()
@@ -812,18 +840,18 @@ impl GnmiService {
         }
     }
 
-    /// [`Self::render_subscription_snapshot`] for a `SAMPLE` stream, which
-    /// deletes a `peer-as` leaf it delivered once the leaf disappears
-    /// (`delivered`, per subscription path).
+    /// `SAMPLE` tracks delivered `peer-as` leaves per subscription path.
+    /// `ON_CHANGE` heartbeats reconcile their own presence map after rendering.
     async fn render_tracked_subscription_snapshot(
         &self,
         plan: &SubscriptionPlan,
         due_paths: Option<&[usize]>,
         include_sync: bool,
         mut delivered: Option<&mut Vec<DeliveredPeerAs>>,
-    ) -> Result<Vec<gnmi::SubscribeResponse>, Status> {
+    ) -> Result<RenderedSnapshot, Status> {
         let mut updates = Vec::new();
         let mut deletes = Vec::new();
+        let mut unknown = UnknownPaths::new();
         if !plan.updates_only {
             let (queries, due) = due_queries(plan, |index| {
                 due_paths.is_none_or(|due| due.contains(&index))
@@ -833,23 +861,34 @@ impl GnmiService {
             let (fan_out, retained) = tracked.as_deref().map_or((1, 0), |tracked| {
                 (due.len(), retained_sample_entries(&[], tracked))
             });
-            (updates, deletes, tracked) = self
+            // Only periodic reads have another chance to report a missing value.
+            let heartbeat =
+                plan.stream_mode == Some(gnmi::SubscriptionMode::OnChange) && due_paths.is_some();
+            let periodic = heartbeat || plan.stream_mode == Some(gnmi::SubscriptionMode::Sample);
+            (updates, deletes, tracked, unknown) = self
                 .render_subscription_queries(
                     queries,
                     plan.encoding,
                     fan_out,
                     retained,
-                    move |rendered| {
+                    periodic.then(UnknownPaths::new),
+                    move |rendered, unknown| {
                         let mut deletes = Vec::new();
                         if let Some(delivered) = tracked.as_mut() {
                             for (index, query) in due {
                                 let source = &rendered[query];
-                                deletes.extend(delivered[index].track(source, source));
+                                deletes.extend(delivered[index].track(source, source, &unknown));
                             }
                         }
                         let updates =
                             deduplicate_update_paths(rendered.into_iter().flatten().collect());
-                        (updates, deduplicate_paths(deletes), tracked)
+                        // Only the heartbeat loop reconciles presence outside the render.
+                        let unknown = if heartbeat {
+                            unknown
+                        } else {
+                            UnknownPaths::new()
+                        };
+                        (updates, deduplicate_paths(deletes), tracked, unknown)
                     },
                 )
                 .await?;
@@ -865,7 +904,7 @@ impl GnmiService {
         if include_sync {
             responses.push(sync_response());
         }
-        Ok(responses)
+        Ok(RenderedSnapshot { responses, unknown })
     }
 
     async fn render_controlled_sample_snapshot(
@@ -890,7 +929,8 @@ impl GnmiService {
                 plan.encoding,
                 fan_out,
                 retained,
-                move |rendered| {
+                Some(UnknownPaths::new()),
+                move |rendered, unknown| {
                     let (mut caches, mut delivered) = state;
                     let mut updates = Vec::new();
                     let mut deletes = Vec::new();
@@ -906,11 +946,12 @@ impl GnmiService {
                             source.clone(),
                             force,
                             caches[index].as_mut(),
+                            &unknown,
                         );
                         if withhold_updates {
                             sent.clear();
                         }
-                        deletes.extend(delivered[index].track(source, &sent));
+                        deletes.extend(delivered[index].track(source, &sent, &unknown));
                         updates.extend(sent);
                     }
                     let updates = deduplicate_update_paths(updates);
@@ -955,8 +996,8 @@ impl GnmiService {
             .render_tracked_subscription_snapshot(plan, due_paths, include_sync, delivered)
             .await
         {
-            Ok(responses) => {
-                for response in responses {
+            Ok(snapshot) => {
+                for response in snapshot.responses {
                     if tx.send(Ok(response)).await.is_err() {
                         return false;
                     }
@@ -1007,6 +1048,27 @@ impl GnmiService {
                     let _ = tx.send(Err(err)).await;
                     return;
                 }
+            }
+        }
+    }
+
+    /// Wait for a request after a STREAM subscription's initial list. A clean
+    /// client half-close (`None`) is normal and leaves the server streaming;
+    /// any further request is rejected.
+    async fn stream_inbound_error<S>(inbound: &mut S) -> Status
+    where
+        S: Stream<Item = Result<gnmi::SubscribeRequest, Status>> + Unpin,
+    {
+        use tokio_stream::StreamExt as _;
+        loop {
+            match inbound.next().await {
+                Some(Ok(_)) => {
+                    return Status::invalid_argument(
+                        "STREAM subscription accepts only its initial SubscriptionList",
+                    );
+                }
+                Some(Err(err)) => return err,
+                None => std::future::pending::<()>().await,
             }
         }
     }
@@ -1271,8 +1333,8 @@ impl GnmiService {
                         .await
                 }, if heartbeat_snapshot.is_some() => {
                     heartbeat_snapshot = None;
-                    let mut responses = match rendered {
-                        Ok(Ok(responses)) => responses,
+                    let RenderedSnapshot { mut responses, unknown } = match rendered {
+                        Ok(Ok(snapshot)) => snapshot,
                         Ok(Err(error)) => {
                             let _ = tx.send(Err(error)).await;
                             return;
@@ -1291,6 +1353,7 @@ impl GnmiService {
                         .filter(|(identity, _)| {
                             due_paths_cover(&plan, &heartbeat_due, identity)
                                 && !refreshed.contains_key(identity)
+                                && !unknown.contains(identity)
                         })
                         .map(|(identity, path)| (identity.clone(), path.clone()))
                         .collect::<Vec<_>>();
@@ -1455,6 +1518,26 @@ enum NeighborLeaf {
     UpdatesReceived,
     NotificationsSent,
     NotificationsReceived,
+}
+
+impl NeighborLeaf {
+    /// Whether rendering this leaf depends on a live session observation
+    /// rather than manager-owned configuration or lifetime totals.
+    fn requires_session(self, peer: &PeerInfo) -> bool {
+        match self {
+            NeighborLeaf::SessionState | NeighborLeaf::EstablishedTransitions => true,
+            NeighborLeaf::PeerAs => {
+                peer.remote_asn_mode != crate::peer_types::RemoteAsnMode::Numeric
+            }
+            NeighborLeaf::NeighborAddress
+            | NeighborLeaf::Enabled
+            | NeighborLeaf::LocalAs
+            | NeighborLeaf::UpdatesSent
+            | NeighborLeaf::UpdatesReceived
+            | NeighborLeaf::NotificationsSent
+            | NeighborLeaf::NotificationsReceived => false,
+        }
+    }
 }
 
 /// The set of neighbor leaves a path selects.
@@ -2212,8 +2295,14 @@ fn parse_supported_path(path: &gnmi::Path) -> Result<SupportedPath, Status> {
     expect_no_keys(&elem[4], "bgp")?;
 
     match elem[5].name.as_str() {
-        "global" => parse_global_path(&elem[6..]),
-        "neighbors" => parse_neighbors_path(&elem[6..]),
+        "global" => {
+            expect_no_keys(&elem[5], "global")?;
+            parse_global_path(&elem[6..])
+        }
+        "neighbors" => {
+            expect_no_keys(&elem[5], "neighbors")?;
+            parse_neighbors_path(&elem[6..])
+        }
         _ => Err(Status::unimplemented("unsupported OpenConfig BGP path")),
     }
 }
@@ -2336,7 +2425,10 @@ fn parse_neighbor_state_leaf(tail: &[gnmi::PathElem]) -> Result<NeighborSelect, 
             ensure_no_extra_leaf_keys(first)?;
             Ok(NeighborSelect::One(NeighborLeaf::EstablishedTransitions))
         }
-        "messages" => parse_neighbor_messages_leaf(&tail[1..]),
+        "messages" => {
+            expect_no_keys(first, "messages")?;
+            parse_neighbor_messages_leaf(&tail[1..])
+        }
         _ => Err(Status::unimplemented(
             "unsupported OpenConfig BGP neighbor state path",
         )),
@@ -2492,9 +2584,7 @@ fn render_neighbor_updates(
         .iter()
         .find(|peer| peer_info_key(peer) == *key)
         .ok_or_else(|| Status::not_found(format!("neighbor {key} not found")))?;
-    Ok(render_one_neighbor_updates(
-        peer, local_as, select, encoding,
-    ))
+    render_one_neighbor_updates(peer, local_as, select, encoding, None)
 }
 
 fn render_one_neighbor_updates(
@@ -2502,19 +2592,27 @@ fn render_one_neighbor_updates(
     local_as: u32,
     select: NeighborSelect,
     encoding: gnmi::Encoding,
-) -> Vec<gnmi::Update> {
-    select
-        .leaves()
-        .into_iter()
-        .filter_map(|leaf| {
-            let value = neighbor_leaf_value(peer, local_as, leaf)?;
-            Some(leaf_update(
-                neighbor_leaf_path(&peer_info_key(peer), leaf),
+    mut unknown: Option<&mut UnknownPaths>,
+) -> Result<Vec<gnmi::Update>, Status> {
+    let key = peer_info_key(peer);
+    let mut updates = Vec::new();
+    for leaf in select.leaves() {
+        if peer.stale && leaf.requires_session(peer) {
+            let Some(unknown) = unknown.as_deref_mut() else {
+                return Err(Status::unavailable(format!(
+                    "neighbor {key} session observation is unavailable"
+                )));
+            };
+            unknown.insert(CanonicalPath::from(&neighbor_leaf_path(&key, leaf)));
+        } else if let Some(value) = neighbor_leaf_value(peer, local_as, leaf) {
+            updates.push(leaf_update(
+                neighbor_leaf_path(&key, leaf),
                 &value,
                 encoding,
-            ))
-        })
-        .collect()
+            ));
+        }
+    }
+    Ok(updates)
 }
 
 /// A leaf's value, `None` when the neighbor has none to report.
@@ -2534,10 +2632,13 @@ fn neighbor_leaf_value(peer: &PeerInfo, local_as: u32, leaf: NeighborLeaf) -> Op
         // has no per-neighbor local-as override.
         NeighborLeaf::LocalAs => LeafValue::U32(local_as),
         NeighborLeaf::SessionState => LeafValue::Str(session_state_name(peer.state).to_string()),
-        // `established-transitions` is sourced from `flap_count`, which counts
-        // transitions *out of* Established — an off-by-one approximation of the
-        // OpenConfig definition (transitions *into* Established).
-        NeighborLeaf::EstablishedTransitions => LeafValue::U64(peer.flap_count),
+        // `flap_count` counts transitions out of Established. Every ended
+        // session entered Established first, so transitions into Established
+        // are that count plus one while the current session is Established.
+        NeighborLeaf::EstablishedTransitions => LeafValue::U64(
+            peer.flap_count
+                .saturating_add(u64::from(peer.state == SessionState::Established)),
+        ),
         NeighborLeaf::UpdatesSent => LeafValue::U64(peer.updates_sent),
         NeighborLeaf::UpdatesReceived => LeafValue::U64(peer.updates_received),
         NeighborLeaf::NotificationsSent => LeafValue::U64(peer.notifications_sent),
@@ -2764,9 +2865,13 @@ struct DeliveredPeerAs(HashMap<CanonicalPath, gnmi::Path>);
 
 impl DeliveredPeerAs {
     /// One rendering of the path: `source` is everything it rendered and
-    /// `sent` what went out. Returns a delete for each delivered leaf that
-    /// `source` no longer carries; a leaf never delivered stays silent.
-    fn track(&mut self, source: &[gnmi::Update], sent: &[gnmi::Update]) -> Vec<gnmi::Path> {
+    /// `sent` what went out. Delete only delivered leaves known to be absent.
+    fn track(
+        &mut self,
+        source: &[gnmi::Update],
+        sent: &[gnmi::Update],
+        unknown: &UnknownPaths,
+    ) -> Vec<gnmi::Path> {
         let peer_as = |updates: &[gnmi::Update]| {
             updates
                 .iter()
@@ -2778,7 +2883,7 @@ impl DeliveredPeerAs {
         let present = peer_as(source);
         let mut deletes = Vec::new();
         self.0.retain(|identity, path| {
-            let kept = present.contains_key(identity);
+            let kept = present.contains_key(identity) || unknown.contains(identity);
             if !kept {
                 deletes.push(path.clone());
             }
@@ -2793,6 +2898,7 @@ fn filter_sample_source_updates(
     updates: Vec<gnmi::Update>,
     force: bool,
     cache: Option<&mut SampleValueCache>,
+    unknown: &UnknownPaths,
 ) -> Vec<gnmi::Update> {
     let Some(cache) = cache else {
         return updates;
@@ -2813,6 +2919,8 @@ fn filter_sample_source_updates(
             filtered.push(update);
         }
     }
+    // Carry forward only previously known values, even on a forced heartbeat.
+    current.extend(unknown.iter().filter_map(|path| cache.0.remove_entry(path)));
     cache.0 = current;
     filtered
 }
@@ -3043,20 +3151,30 @@ impl gnmi::g_nmi_server::GNmi for GnmiService {
             gnmi::subscription_list::Mode::Stream => {
                 let service = self.clone();
                 let (tx, rx) = subscribe_channel(SUBSCRIBE_CHANNEL_DEPTH);
+                let error_tx = tx.clone();
                 let stream_mode = plan.stream_mode;
                 tokio::spawn(async move {
                     // Hold the concurrency permit for the lifetime of the task.
                     let _permit = permit;
-                    match stream_mode {
-                        Some(gnmi::SubscriptionMode::OnChange) => {
-                            service.run_on_change(plan, tx).await;
+                    let producer = async move {
+                        match stream_mode {
+                            Some(gnmi::SubscriptionMode::OnChange) => {
+                                service.run_on_change(plan, tx).await;
+                            }
+                            // SAMPLE is the default for any STREAM
+                            // subscription whose `mode` field is unset or
+                            // set to SAMPLE. TARGET_DEFINED is rejected
+                            // upstream by validate_subscription_mode.
+                            _ => service.run_stream_sample(plan, tx).await,
                         }
-                        // SAMPLE is the default for any STREAM
-                        // subscription whose `mode` field is unset or
-                        // set to SAMPLE. TARGET_DEFINED is rejected
-                        // upstream by validate_subscription_mode.
-                        _ => service.run_stream_sample(plan, tx).await,
-                    }
+                    };
+                    tokio::pin!(producer);
+                    let mut inbound = inbound;
+                    let error = tokio::select! {
+                        () = &mut producer => return,
+                        error = Self::stream_inbound_error(&mut inbound) => error,
+                    };
+                    let _ = error_tx.send(Err(error)).await;
                 });
                 Ok(Response::new(Box::pin(rx)))
             }
@@ -3871,7 +3989,7 @@ mod tests {
                 "65002".to_string(),
                 "65001".to_string(),
                 "\"ESTABLISHED\"".to_string(),
-                "\"4\"".to_string(),
+                "\"5\"".to_string(),
                 "\"12\"".to_string(),
                 "\"11\"".to_string(),
                 "\"3\"".to_string(),
@@ -7737,5 +7855,575 @@ mod tests {
 
         drop(rx);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stale_neighbor_session_is_unavailable_without_hiding_other_reads() {
+        let mut stale_peer = test_peer("10.0.0.2".parse().unwrap());
+        stale_peer.state = SessionState::Idle;
+        stale_peer.stale = true;
+        stale_peer.flap_count = 1;
+        stale_peer.remote_asn_mode = crate::peer_types::RemoteAsnMode::External;
+        stale_peer.negotiated_remote_asn = None;
+        let mut healthy = test_peer("10.0.0.3".parse().unwrap());
+        healthy.state = SessionState::Established;
+        healthy.remote_asn_mode = crate::peer_types::RemoteAsnMode::External;
+        healthy.negotiated_remote_asn = Some(65009);
+
+        let service = test_service(vec![stale_peer, healthy]);
+        let stale_key = PeerKey::new("10.0.0.2".parse().unwrap(), None);
+
+        let unknown_state = service
+            .get(get_request(neighbor_session_state_path("10.0.0.2")))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            unknown_state.code(),
+            tonic::Code::Unavailable,
+            "{unknown_state}"
+        );
+        let full_state = service
+            .get(get_request(mounted_path(&[
+                pe("bgp"),
+                pe("neighbors"),
+                keyed_pe("neighbor", "neighbor-address", "10.0.0.2"),
+                pe("state"),
+            ])))
+            .await
+            .unwrap_err();
+        assert_eq!(full_state.code(), tonic::Code::Unavailable, "{full_state}");
+        let negotiated_peer_as = service
+            .get(get_request(neighbor_leaf_path(
+                &stale_key,
+                NeighborLeaf::PeerAs,
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            negotiated_peer_as.code(),
+            tonic::Code::Unavailable,
+            "{negotiated_peer_as}"
+        );
+        let transitions = service
+            .get(get_request(neighbor_leaf_path(
+                &stale_key,
+                NeighborLeaf::EstablishedTransitions,
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            transitions.code(),
+            tonic::Code::Unavailable,
+            "{transitions}"
+        );
+        let all_neighbors = service
+            .get(get_request(all_neighbors_path()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            all_neighbors.code(),
+            tonic::Code::Unavailable,
+            "{all_neighbors}"
+        );
+
+        // Manager-owned leaves on the stale row stay available.
+        let enabled = service
+            .get(get_request(neighbor_leaf_path(
+                &stale_key,
+                NeighborLeaf::Enabled,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(json_ietf_values(&enabled), vec!["true".to_string()]);
+        let updates = service
+            .get(get_request(neighbor_leaf_path(
+                &stale_key,
+                NeighborLeaf::UpdatesSent,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(json_ietf_values(&updates), vec!["\"12\"".to_string()]);
+
+        // A different healthy keyed peer is unaffected.
+        let healthy_state = service
+            .get(get_request(neighbor_session_state_path("10.0.0.3")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            json_ietf_values(&healthy_state),
+            vec!["\"ESTABLISHED\"".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn observed_idle_is_authoritative_and_stale_numeric_peer_as_remains_readable() {
+        let global = test_service(Vec::new())
+            .get(get_request(mounted_path(&[
+                pe("bgp"),
+                pe("global"),
+                pe("state"),
+            ])))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            json_ietf_values(&global),
+            vec!["65001".to_string(), "\"192.0.2.1\"".to_string()]
+        );
+
+        let mut observed_idle = test_peer("10.0.0.5".parse().unwrap());
+        observed_idle.state = SessionState::Idle;
+        observed_idle.stale = false;
+        let observed = test_service(vec![observed_idle])
+            .get(get_request(neighbor_session_state_path("10.0.0.5")))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(json_ietf_values(&observed), vec!["\"IDLE\"".to_string()]);
+
+        let mut stale_numeric = test_peer("10.0.0.4".parse().unwrap());
+        stale_numeric.state = SessionState::Idle;
+        stale_numeric.stale = true;
+        let numeric_peer_as = test_service(vec![stale_numeric])
+            .get(get_request(neighbor_leaf_path(
+                &PeerKey::new("10.0.0.4".parse().unwrap(), None),
+                NeighborLeaf::PeerAs,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(
+            json_ietf_values(&numeric_peer_as),
+            vec!["65002".to_string()]
+        );
+    }
+
+    fn changing_peers(peers: Vec<PeerInfo>) -> (GnmiService, Arc<Mutex<Vec<PeerInfo>>>) {
+        let peers = Arc::new(Mutex::new(peers));
+        let snapshot = Arc::clone(&peers);
+        let service = GnmiService::with_peer_snapshot(65001, "192.0.2.1", move || {
+            let peers = snapshot.lock().unwrap().clone();
+            async move { Ok(peers) }
+        });
+        (service, peers)
+    }
+
+    async fn next_second() {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+    }
+
+    fn assert_silent(rx: &mut SubscribeReceiver) {
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_wildcard_sample_keeps_known_leaves_and_recovers() {
+        let mut stale = external_peer(None);
+        stale.stale = true;
+        let healthy = test_peer("10.0.0.3".parse().unwrap());
+        let (service, peers) = changing_peers(vec![stale, healthy]);
+        let list = controlled_sample_list(all_neighbors_path(), false, 1_000_000_000, 0);
+        // Dial-out uses this same producer as dial-in STREAM.
+        let mut rx = service.spawn_stream_subscription(&list).unwrap().responses;
+        tokio::task::yield_now().await;
+        let key = PeerKey::new("10.0.0.2".parse().unwrap(), None);
+        let mut expected = NeighborSelect::AllState.leaves();
+        expected.retain(|leaf| {
+            !matches!(
+                leaf,
+                NeighborLeaf::SessionState
+                    | NeighborLeaf::EstablishedTransitions
+                    | NeighborLeaf::PeerAs
+            )
+        });
+        let mut paths: Vec<_> = expected
+            .into_iter()
+            .map(|leaf| neighbor_leaf_path(&key, leaf))
+            .collect();
+        let healthy_key = PeerKey::new("10.0.0.3".parse().unwrap(), None);
+        paths.extend(
+            NeighborSelect::AllState
+                .leaves()
+                .into_iter()
+                .map(|leaf| neighbor_leaf_path(&healthy_key, leaf)),
+        );
+        for initial in [true, false] {
+            let notification = subscribe_notification(rx.try_recv().unwrap().unwrap());
+            assert_eq!(notification.delete, [] as [gnmi::Path; 0]);
+            assert!(
+                notification
+                    .update
+                    .iter()
+                    .filter_map(|u| u.path.as_ref())
+                    .eq(&paths)
+            );
+            if initial {
+                assert_eq!(rx.try_recv().unwrap().unwrap(), sync_response());
+                next_second().await;
+            }
+        }
+        peers.lock().unwrap()[0] = external_peer(Some(65009));
+        next_second().await;
+        let recovered = subscribe_notification(rx.try_recv().unwrap().unwrap());
+        assert_eq!(recovered.delete, [] as [gnmi::Path; 0]);
+        for leaf in [
+            NeighborLeaf::SessionState,
+            NeighborLeaf::EstablishedTransitions,
+            NeighborLeaf::PeerAs,
+        ] {
+            let path = neighbor_leaf_path(&key, leaf);
+            assert!(
+                recovered
+                    .update
+                    .iter()
+                    .any(|u| u.path.as_ref() == Some(&path))
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_sample_syncs_without_empty_updates() {
+        let mut stale = external_peer(None);
+        stale.stale = true;
+        let (service, peers) = changing_peers(vec![stale]);
+        let path = neighbor_session_state_path("10.0.0.2");
+        let list = controlled_sample_list(path.clone(), false, 1_000_000_000, 0);
+        let mut rx = service.spawn_stream_subscription(&list).unwrap().responses;
+        tokio::task::yield_now().await;
+        assert_eq!(rx.try_recv().unwrap().unwrap(), sync_response());
+        next_second().await;
+        assert_silent(&mut rx);
+        peers.lock().unwrap()[0].stale = false;
+        next_second().await;
+        assert_eq!(
+            subscribe_paths(rx.try_recv().unwrap().unwrap()),
+            [Some(path)]
+        );
+    }
+
+    async fn check_stale_peer_as(suppress: bool, heartbeat: u64) {
+        let path = neighbor_leaf_path(
+            &PeerKey::new("10.0.0.2".parse().unwrap(), None),
+            NeighborLeaf::PeerAs,
+        );
+        let (service, peers) = changing_peers(vec![external_peer(Some(65009))]);
+        let list = controlled_sample_list(path.clone(), suppress, 1_000_000_000, heartbeat);
+        let mut rx = service.spawn_stream_subscription(&list).unwrap().responses;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            subscribe_paths(rx.try_recv().unwrap().unwrap()),
+            [Some(path.clone())]
+        );
+        assert_eq!(rx.try_recv().unwrap().unwrap(), sync_response());
+
+        let mut stale = external_peer(None);
+        stale.stale = true;
+        peers.lock().unwrap()[0] = stale.clone();
+        next_second().await;
+        assert_silent(&mut rx);
+        if suppress {
+            next_second().await; // Forced heartbeat while unknown.
+            assert_silent(&mut rx);
+            peers.lock().unwrap()[0] = external_peer(Some(65009));
+            next_second().await;
+            assert_silent(&mut rx); // Same AS: the cache survived both ticks.
+            peers.lock().unwrap()[0] = stale;
+            next_second().await;
+            assert_silent(&mut rx);
+        }
+        peers.lock().unwrap()[0] = external_peer(None);
+        next_second().await;
+        let down = subscribe_notification(rx.try_recv().unwrap().unwrap());
+        assert_eq!(down.update, [] as [gnmi::Update; 0]);
+        assert_eq!(down.delete, [path]);
+        next_second().await;
+        assert_silent(&mut rx);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_sample_deletes_peer_as_only_on_real_absence() {
+        check_stale_peer_as(false, 0).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_sample_heartbeat_preserves_suppression_and_delivered_peer_as() {
+        check_stale_peer_as(true, 2_000_000_000).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stale_on_change_heartbeat_preserves_presence_until_removal() {
+        let events = broadcast::channel(64).0;
+        let (service, peers) = changing_peers(vec![external_peer(Some(65009))]);
+        let path = neighbor_session_state_path("10.0.0.2");
+        let mut list = stream_on_change_list(path.clone());
+        list.subscription[0].heartbeat_interval = 1_000_000_000;
+        let mut rx = service
+            .with_test_session_events(&events)
+            .spawn_stream_subscription(&list)
+            .unwrap()
+            .responses;
+        tokio::task::yield_now().await;
+        assert_eq!(
+            subscribe_paths(rx.try_recv().unwrap().unwrap()),
+            [Some(path.clone())]
+        );
+        assert_eq!(rx.try_recv().unwrap().unwrap(), sync_response());
+        peers.lock().unwrap()[0].stale = true;
+        next_second().await;
+        assert_silent(&mut rx);
+        peers.lock().unwrap().clear();
+        next_second().await;
+        assert_eq!(subscribe_deletes(rx.try_recv().unwrap().unwrap()), [path]);
+        next_second().await;
+        assert_silent(&mut rx);
+    }
+
+    #[tokio::test]
+    async fn stale_requested_snapshots_and_initial_on_change_are_unavailable() {
+        let mut stale = external_peer(None);
+        stale.stale = true;
+        let (service, _events) = live_service(vec![stale]);
+        let mut harness = serve(service).await;
+        let path = neighbor_session_state_wildcard_path();
+        let error = harness
+            .client
+            .get(get_request(path.clone()))
+            .await
+            .unwrap_err();
+        assert_eq!(error.code(), tonic::Code::Unavailable);
+        for list in [
+            subscription_list(
+                gnmi::subscription_list::Mode::Once,
+                gnmi::SubscriptionMode::TargetDefined,
+                path.clone(),
+            ),
+            subscription_list(
+                gnmi::subscription_list::Mode::Poll,
+                gnmi::SubscriptionMode::TargetDefined,
+                path.clone(),
+            ),
+            stream_on_change_list(path),
+        ] {
+            let error = subscribe_outage_status(&mut harness.client, list).await;
+            assert_eq!(error.code(), tonic::Code::Unavailable);
+        }
+    }
+
+    #[tokio::test]
+    async fn stream_sample_rejects_second_subscription_list_and_keeps_half_closed_stream() {
+        let service = test_service(vec![test_peer("10.0.0.2".parse().unwrap())]);
+        let mut harness = serve(service).await;
+        let list = subscription_list(
+            gnmi::subscription_list::Mode::Stream,
+            gnmi::SubscriptionMode::Sample,
+            neighbor_session_state_path("10.0.0.2"),
+        );
+        let (req_tx, req_rx) = tokio::sync::mpsc::channel(4);
+        req_tx.send(subscribe_msg(list.clone())).await.unwrap();
+        req_tx.send(subscribe_msg(list.clone())).await.unwrap();
+        let mut duplicate = harness
+            .client
+            .subscribe(ReceiverStream::new(req_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match next_bounded(&mut duplicate).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("duplicate STREAM/SAMPLE list closed cleanly"),
+                    Err(status) => break status,
+                }
+            }
+        })
+        .await
+        .expect("duplicate STREAM/SAMPLE list did not end with InvalidArgument");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+
+        let mut half_closed = harness
+            .client
+            .subscribe(tokio_stream::iter(vec![subscribe_msg(list)]))
+            .await
+            .unwrap()
+            .into_inner();
+        let initial = next_bounded(&mut half_closed).await.unwrap().unwrap();
+        assert_eq!(subscribe_paths(initial).len(), 1);
+        assert_sync(&mut half_closed).await;
+        let tick = tokio::time::timeout(Duration::from_secs(3), half_closed.message())
+            .await
+            .expect("half-closed STREAM/SAMPLE stopped sampling")
+            .unwrap()
+            .unwrap();
+        assert_eq!(subscribe_paths(tick).len(), 1);
+        drop(req_tx);
+    }
+
+    #[tokio::test]
+    async fn stream_on_change_rejects_second_subscription_list_and_keeps_half_closed_stream() {
+        let (service, events) = live_service(vec![test_peer("10.0.0.2".parse().unwrap())]);
+        let mut harness = serve(service).await;
+        let list = stream_on_change_list(neighbor_session_state_wildcard_path());
+        let (req_tx, req_rx) = tokio::sync::mpsc::channel(4);
+        req_tx.send(subscribe_msg(list.clone())).await.unwrap();
+        req_tx.send(subscribe_msg(list.clone())).await.unwrap();
+        let mut duplicate = harness
+            .client
+            .subscribe(ReceiverStream::new(req_rx))
+            .await
+            .unwrap()
+            .into_inner();
+        let error = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match next_bounded(&mut duplicate).await {
+                    Ok(Some(_)) => {}
+                    Ok(None) => panic!("duplicate STREAM/ON_CHANGE list closed cleanly"),
+                    Err(status) => break status,
+                }
+            }
+        })
+        .await
+        .expect("duplicate STREAM/ON_CHANGE list did not end with InvalidArgument");
+        assert_eq!(error.code(), tonic::Code::InvalidArgument, "{error}");
+
+        let mut half_closed = harness
+            .client
+            .subscribe(tokio_stream::iter(vec![subscribe_msg(list)]))
+            .await
+            .unwrap()
+            .into_inner();
+        let initial = next_bounded(&mut half_closed).await.unwrap().unwrap();
+        assert_eq!(subscribe_paths(initial).len(), 1);
+        assert_sync(&mut half_closed).await;
+        events
+            .send(session_event(
+                crate::peer_types::SessionLifecycleEventType::StateChanged,
+                Some(SessionState::Idle),
+            ))
+            .unwrap();
+        let update = next_bounded(&mut half_closed).await.unwrap().unwrap();
+        assert_eq!(subscribe_paths(update).len(), 1);
+        drop(req_tx);
+    }
+
+    async fn subscribe_call_status(
+        harness: &mut SubscribeHarness,
+        list: gnmi::SubscriptionList,
+    ) -> Status {
+        match harness
+            .client
+            .subscribe(tokio_stream::iter(vec![subscribe_msg(list)]))
+            .await
+        {
+            Err(status) => status,
+            Ok(response) => response
+                .into_inner()
+                .message()
+                .await
+                .expect_err("expected Subscribe to fail before any response"),
+        }
+    }
+
+    #[tokio::test]
+    async fn keyed_unkeyed_containers_are_rejected_for_get_and_subscribe() {
+        let service = test_service(vec![test_peer("10.0.0.2".parse().unwrap())]);
+        let mut harness = serve(service).await;
+        let paths = [
+            mounted_path(&[pe("bgp"), keyed_pe("global", "bogus", "1"), pe("state")]),
+            mounted_path(&[
+                pe("bgp"),
+                keyed_pe("neighbors", "bogus", "1"),
+                keyed_pe("neighbor", "neighbor-address", "10.0.0.2"),
+                pe("state"),
+            ]),
+            mounted_path(&[
+                pe("bgp"),
+                pe("neighbors"),
+                keyed_pe("neighbor", "neighbor-address", "10.0.0.2"),
+                pe("state"),
+                keyed_pe("messages", "bogus", "1"),
+            ]),
+        ];
+        for path in paths {
+            let get = harness
+                .client
+                .get(get_request(path.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(get.code(), tonic::Code::InvalidArgument, "{get}");
+            let list = subscription_list(
+                gnmi::subscription_list::Mode::Once,
+                gnmi::SubscriptionMode::TargetDefined,
+                path.clone(),
+            );
+            let subscribe = subscribe_call_status(&mut harness, list).await;
+            assert_eq!(
+                subscribe.code(),
+                tonic::Code::InvalidArgument,
+                "{subscribe}"
+            );
+        }
+
+        for path in [
+            mounted_path(&[pe("bgp"), pe("global"), pe("state"), pe("total-prefixes")]),
+            mounted_path(&[
+                pe("bgp"),
+                pe("neighbors"),
+                keyed_pe("neighbor", "neighbor-address", "10.0.0.2"),
+                pe("state"),
+                pe("total-prefixes"),
+            ]),
+            mounted_path(&[pe("bgp"), keyed_pe("bogus", "bogus", "1")]),
+        ] {
+            let get = harness
+                .client
+                .get(get_request(path.clone()))
+                .await
+                .unwrap_err();
+            assert_eq!(get.code(), tonic::Code::Unimplemented, "{get}");
+            let list = subscription_list(
+                gnmi::subscription_list::Mode::Once,
+                gnmi::SubscriptionMode::TargetDefined,
+                path.clone(),
+            );
+            let subscribe = subscribe_call_status(&mut harness, list).await;
+            assert_eq!(subscribe.code(), tonic::Code::Unimplemented, "{subscribe}");
+        }
+    }
+
+    #[tokio::test]
+    async fn established_transitions_counts_entries_into_established() {
+        let transitions = |state: SessionState, flap_count: u64| {
+            let mut peer = test_peer("10.0.0.2".parse().unwrap());
+            peer.state = state;
+            peer.flap_count = flap_count;
+            match neighbor_leaf_value(&peer, 65001, NeighborLeaf::EstablishedTransitions) {
+                Some(LeafValue::U64(value)) => value,
+                other => panic!("expected uint64 established-transitions, got {other:?}"),
+            }
+        };
+        assert_eq!(transitions(SessionState::Established, 0), 1);
+        assert_eq!(transitions(SessionState::Idle, 1), 1);
+        assert_eq!(transitions(SessionState::Established, 1), 2);
+        assert_eq!(transitions(SessionState::Idle, 0), 0);
+
+        let mut peer = test_peer("10.0.0.2".parse().unwrap());
+        peer.state = SessionState::Established;
+        peer.flap_count = 1;
+        let response = test_service(vec![peer])
+            .get(get_request(neighbor_leaf_path(
+                &PeerKey::new("10.0.0.2".parse().unwrap(), None),
+                NeighborLeaf::EstablishedTransitions,
+            )))
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(json_ietf_values(&response), vec!["\"2\"".to_string()]);
     }
 }

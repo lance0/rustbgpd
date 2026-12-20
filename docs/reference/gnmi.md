@@ -71,6 +71,31 @@ not hold the transaction: its manager-owned fields are captured at admission
 admission and reply. An unavailable or timed-out snapshot still fails the
 request or terminates the subscription with its error; dial-out reconnects.
 
+Each supported container rejects unexpected keys: `global[...]`, `neighbors[...]`,
+and `messages[...]` return `INVALID_ARGUMENT` for both `Get` and `Subscribe`
+instead of silently ignoring the key. Unsupported model paths still return
+`UNIMPLEMENTED`. A `STREAM` subscription accepts only its initial
+`SubscriptionList`; any later request ends that RPC with `INVALID_ARGUMENT`,
+while a client that only closes its sending side keeps its stream and continues
+to receive data until it closes the response side.
+
+When a session doesn't answer in time, the native snapshot marks the neighbor
+`stale`. Its `session-state`, `established-transitions`, and negotiated
+`peer-as` (`external` or `internal`) are unknown. gNMI never reports the
+placeholder `Idle` as an outage. An observed `Idle` still reports `IDLE`.
+
+- `Get`, `ONCE`, `POLL`, and the initial `ON_CHANGE` snapshot return
+  `UNAVAILABLE` if they need an unknown leaf.
+- `SAMPLE` (including its initial snapshot) and `ON_CHANGE` heartbeats skip
+  only the unknown leaves. They send neither updates nor deletes for those
+  leaves. The stream stays open, and initial sync still completes even if
+  every selected leaf is unknown. Sampling resumes when values are known;
+  `suppress_redundant` compares against the last known value.
+
+Other neighbors, global state, and the stale neighbor's `neighbor-address`,
+`enabled`, `local-as`, numeric `peer-as`, and message counters remain readable.
+The same streaming rules apply to dial-out.
+
 ### `Set` static-neighbor scope
 
 The first supported config surface is static, numbered BGP neighbors under:
@@ -390,8 +415,14 @@ neighbors keep their bare keys. `Set` does not accept link-local neighbors.
 session negotiated, and the leaf is absent, never 0, while the session is not
 Established: `Get` omits it, and a `SAMPLE` subscription sends no update for
 it until the session comes up and an exact delete for it when the session goes
-down after delivering it. `ON_CHANGE` covers only `session-state`. An
-interface-only neighbor is listed once it has learned its peer's address.
+down after delivering it. A stale observation does not trigger or cancel that
+delete: `SAMPLE` waits for a known absence.
+
+`state/established-transitions` counts transitions into `Established`. Unlike
+the original mapping in [ADR-0070](../adr/0070-gnmi-openconfig-telemetry.md),
+the leaf reports the native flap count (transitions out) plus one while the
+session is Established. `ON_CHANGE` covers only `session-state`. An interface-only neighbor
+is listed once it has learned its peer's address.
 
 ## gnmic Examples
 
@@ -544,9 +575,9 @@ TARGET_DEFINED remains unsupported.
 | `gnmi.gNMI` is missing on a TCP listener | The listener is plaintext or bearer-token-only. Configure native mTLS with `tls_cert_file`, `tls_key_file`, and `tls_client_ca_file`. |
 | `PERMISSION_DENIED` | The method exceeds the listener `max_tier`, the mTLS principal is not mapped in `[security.grpc.roles]`, or the mapped role is below the method tier. |
 | `UNIMPLEMENTED` for a path | The path is valid OpenConfig but outside rustbgpd's supported whitelist. This is expected for per-AFI counters, negotiated capabilities, `last-established`, and unsupported subtrees. |
-| `INVALID_ARGUMENT` | The path is malformed, uses unsupported key syntax, or omits required keys such as `network-instance`, `protocol`, or `neighbor-address`. |
+| `INVALID_ARGUMENT` | The path is malformed, puts keys on an unkeyed container such as `global`, `neighbors`, or `messages`, uses unsupported key syntax, or omits required keys such as `network-instance`, `protocol`, or `neighbor-address`. A `STREAM` subscription that sends more than its initial `SubscriptionList` also returns this. |
 | `NOT_FOUND` | The requested keyed object does not exist, such as a neighbor address that is not configured. |
-| `UNAVAILABLE` | The daemon is starting and the configured-peer roster is not installed yet (retry), or the peer snapshot failed. |
+| `UNAVAILABLE` | The daemon is starting and the configured-peer roster is not installed yet (retry), the peer snapshot failed, or `Get`, `ONCE`, `POLL`, or the initial `ON_CHANGE` snapshot needs an unknown session value. |
 | `Set` returns `UNIMPLEMENTED` | The path or extension is outside the supported Set subset, such as unsupported neighbor leaves, `union_replace`, or a non-Commit extension. |
 
 ## Interop Proof
