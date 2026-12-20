@@ -600,10 +600,7 @@ enum SessionError {
     },
 }
 
-/// Whether a finished session restarts the reconnect delay and warning state.
-/// A subscription error restarts them when the outbound stream received any
-/// response. Every other retry restarts them only when the outbound stream
-/// received a response and the session lasted longer than the preceding delay.
+/// Whether the session was connected, so that its end counts as a resync.
 fn session_was_connected(outcome: &Result<bool, SessionError>) -> bool {
     match outcome {
         Ok(_) | Err(SessionError::Transport { .. }) => true,
@@ -612,6 +609,10 @@ fn session_was_connected(outcome: &Result<bool, SessionError>) -> bool {
     }
 }
 
+/// Whether a finished session restarts the reconnect delay and warning state.
+/// A subscription error restarts them when the outbound stream received any
+/// response. Every other retry restarts them only when the outbound stream
+/// received a response and the session lasted longer than the preceding delay.
 fn session_restarts_backoff(
     outcome: &Result<bool, SessionError>,
     elapsed: Duration,
