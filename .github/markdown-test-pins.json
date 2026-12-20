@@ -21,7 +21,7 @@
     "docs/how-to/explain.md": ["crates/cli/src/main.rs"],
     "docs/project/roadmap.md": ["crates/telemetry/src/metrics.rs"],
     "docs/reference/api.md": ["crates/cli/tests/argument_errors.rs"],
-    "docs/reference/configuration.md": ["crates/mrt/src/codec.rs"],
+    "docs/reference/configuration.md": ["crates/mrt/src/codec.rs", "tests/starter_configs_check_strict.rs"],
     "docs/reference/grpc-method-inventory.md": ["crates/api/src/authz.rs"],
     "docs/reference/notification-registry.md": ["crates/wire/tests/notification_registry.rs"],
     "docs/reference/operations.md": ["crates/cli/src/main.rs", "crates/cli/tests/argument_errors.rs", "crates/telemetry/src/metrics.rs", "crates/telemetry/src/reason_labels.rs", "tests/grpc_failure_exit_code.rs"],

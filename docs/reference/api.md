@@ -3219,14 +3219,14 @@ same distinctions as the text output:
 
 | Field | Meaning |
 |---|---|
-| `received` | Accepted post-policy Adj-RIB-In route from `received_from`, if retained. Omitted when no source is requested or no accepted route is retained. |
+| `received` | Accepted post-policy Adj-RIB-In route from `received_from`, or `null` if no source was requested or no accepted route is retained. |
 | `candidate_count` | Number of currently retained accepted candidates across sources. |
-| `best` | Installed Loc-RIB route. |
-| `selection_best` | Winner of a fresh comparison over the retained candidates, without installing it. |
-| `compared` | Requested retained source when it loses; otherwise the runner-up when the source wins or none was requested. Absent when the requested source is not retained or there is no comparison. |
-| `selection_reason` | Decisive reason why `selection_best` beats `compared`; absent without a pair. |
+| `best` | Installed Loc-RIB route, or `null` if none is installed. |
+| `selection_best` | Winner of a fresh comparison over the retained candidates, without installing it, or `null` if there is no winner. |
+| `compared` | Requested retained source when it loses; otherwise the runner-up when the source wins or none was requested. `null` when the requested source is not retained or there is no comparison. |
+| `selection_reason` | Decisive reason why `selection_best` beats `compared`; `null` without a pair. |
 | `selection_deferred` | EVPN selection is currently deferred; the installed best may differ from fresh selection or be absent. |
-| `export` | Present only when `advertised_to` was requested. |
+| `export` | Export decision for `advertised_to`, or `null` if no destination was requested. |
 
 Selection uses the live EVPN comparator: freshness ranks precede Type 2 sticky
 and MAC Mobility sequence preferences, followed by the remaining BGP criteria.

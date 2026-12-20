@@ -564,7 +564,7 @@ semantics:
 - Superseded snapshots are retained only while in-flight walks still
   pin them; there is no generation history.
 
-`rbgp policy stats` reports every dataset's kind, generation, record
+`rbgp policy stats --direction both` reports every dataset's kind, generation, record
 count, bound path, and last refresh error. Explain traces annotate
 dataset probes with the pinned generation —
 `route.origin-as in customers [dataset asn-set customers, gen 7]` —
@@ -2197,7 +2197,7 @@ precedence. `--coverage-matched-min PCT` independently gates the
 percentage of source terms matched by at least one test route. It
 also implies `--coverage` and uses the same exit codes and precedence.
 Both thresholds accept a finite percentage from **0 through 100**;
-invalid values exit **2** before the policy file is loaded. Both
+invalid values exit **64** before the policy file is loaded. Both
 thresholds can be supplied; both must pass.
 
 The matched threshold uses the same source-term denominator, including

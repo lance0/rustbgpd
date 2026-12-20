@@ -788,14 +788,20 @@ than reflected; see the
 
 **Example config:** `examples/rr-evpn-fabric/config.toml` — three VTEP
 peers in AS 65000 with `families = ["l2vpn_evpn"]` and
-`route_reflector_client = true`.
+`route_reflector_client = true`. The example below shows one of the three.
+
+<!-- reflector-config:evpn -->
 
 ```toml
 [global]
 asn = 65000
 router_id = "10.0.0.100"
+listen_port = 179
 cluster_id = "10.0.0.100"
 ebgp_requires_policy = false
+
+[global.telemetry]
+log_format = "json"
 
 [[neighbors]]
 address = "10.0.0.1"

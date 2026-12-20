@@ -214,6 +214,23 @@ fn every_example_config_passes_check_strict() {
 }
 
 #[test]
+fn reflector_config_fences_pass_check_strict() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("reflector.toml");
+    for (guide, family) in [
+        ("docs/explanation/use-cases.md", "evpn"),
+        ("docs/reference/configuration.md", "unicast"),
+    ] {
+        let document = fs::read_to_string(repo_root().join(guide)).expect("read guide");
+        let marker = format!("<!-- reflector-config:{family} -->");
+        fs::write(&path, anchored_toml_fence(&document, &marker)).expect("write reflector config");
+        let (code, stdout, stderr) =
+            run(&["--check", "--strict", path.to_str().expect("utf-8 path")]);
+        assert_clean(guide, code, &stdout, &stderr);
+    }
+}
+
+#[test]
 fn use_case_config_fences_pass_base_and_authenticated_tcp_check_strict() {
     let document = fs::read_to_string(repo_root().join("docs/explanation/use-cases.md"))
         .expect("read use-case guide");
