@@ -8,6 +8,8 @@
 //! own, because an accepted-but-ignored `--strict` would make a CI gate
 //! report success for a config nobody checked.
 
+mod support;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -194,11 +196,40 @@ fn run(config_toml: &str, args: &[&str]) -> (Option<i32>, String, String) {
 }
 
 #[cfg(target_os = "linux")]
+fn assert_socket_path_rejected(path: &str, reason: &str) {
+    let config = CLEAN.replace("/tmp/rustbgpd-check-strict/grpc.sock", path);
+    let (code, stdout, stderr) = run(&config, &["--check", "--strict"]);
+    assert_eq!(code, Some(1), "{stdout} {stderr}");
+    assert!(stderr.contains(path) && stderr.contains(reason), "{stderr}");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_socket_path_rejects_trailing_slash() {
+    assert_socket_path_rejected("/run/rustbgpd/grpc.sock/", "end with a filename");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_socket_path_rejects_terminal_dot() {
+    assert_socket_path_rejected("/run/rustbgpd/grpc.sock/.", "end with a filename");
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_socket_path_rejects_overlong_address() {
+    assert_socket_path_rejected(
+        &format!("/run/rustbgpd/{}", "x".repeat(108)),
+        "invalid socket path",
+    );
+}
+
+#[cfg(target_os = "linux")]
 #[test]
 fn check_socket_directory_is_read_only_and_rejects_shared_write() {
     use std::os::unix::fs::PermissionsExt;
 
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::private_tempdir();
     let lab = dir.path().join("lab");
     std::fs::create_dir(&lab).unwrap();
     let state = lab.join("state");
@@ -206,7 +237,6 @@ fn check_socket_directory_is_read_only_and_rejects_shared_write() {
     let mode = |path: &std::path::Path, bits| {
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
     };
-    mode(dir.path(), 0o700);
     mode(&lab, 0o755);
     let args = &["--check", "--strict"];
     assert_eq!(run(&config, args).0, Some(0));
@@ -677,7 +707,7 @@ fn write_private(path: &std::path::Path) {
 }
 
 fn check_tls_material(cert: &str, key: &str, ca: &str, expected_error: Option<&str>) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support::private_tempdir();
     let cert_file = dir.path().join("server.pem");
     let key_file = dir.path().join("server.key");
     let ca_file = dir.path().join("client-ca.pem");
@@ -865,7 +895,7 @@ fn check_tls_expiry_warnings_are_opt_in_and_strict_sensitive() {
         (EXPIRED_CHECK_CERT, Some(0), false),
         (EXPIRED_CHECK_CERT, Some(1), true),
     ] {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = support::private_tempdir();
         let cert_file = dir.path().join("server.pem");
         let key_file = dir.path().join("server.key");
         let ca_file = dir.path().join("client-ca.pem");

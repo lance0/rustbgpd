@@ -2666,7 +2666,6 @@ fn bind_uds_listener_inner(
     }
     // Validate both sockaddr lengths before inspecting or removing an existing
     // endpoint. Binding through procfs keeps every operation beneath this fd.
-    UnixAddr::new(path).map_err(|error| format!("invalid socket path: {error}"))?;
     let directory = prepare_uds_parent(path)?;
     let name = path.file_name().ok_or("socket path has no filename")?;
     let anchored_path =
@@ -2724,14 +2723,12 @@ fn bind_uds_listener_inner(
 }
 
 #[cfg(target_os = "linux")]
-fn prepare_uds_parent(path: &Path) -> Result<File, String> {
-    use nix::errno::Errno;
-    use nix::fcntl::{OFlag, open, openat};
-    use nix::sys::stat::{Mode, mkdirat};
-    use nix::unistd::geteuid;
+fn uds_parent_path(path: &Path) -> Result<&Path, String> {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Component;
 
+    nix::sys::socket::UnixAddr::new(path)
+        .map_err(|error| format!("invalid socket path: {error}"))?;
     let last = path
         .as_os_str()
         .as_bytes()
@@ -2747,6 +2744,18 @@ fn prepare_uds_parent(path: &Path) -> Result<File, String> {
     {
         return Err("socket path must not contain '..' components".to_string());
     }
+    Ok(parent)
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_uds_parent(path: &Path) -> Result<File, String> {
+    use nix::errno::Errno;
+    use nix::fcntl::{OFlag, open, openat};
+    use nix::sys::stat::{Mode, mkdirat};
+    use nix::unistd::geteuid;
+    use std::path::Component;
+
+    let parent = uds_parent_path(path)?;
     let flags = OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
     let mut directory = File::from(
         open(Path::new("/"), flags, Mode::empty())
@@ -2813,11 +2822,11 @@ fn uds_metadata(directory: &File, path: &Path) -> Result<std::fs::Metadata, Stri
 /// account. Return a note in that case, even for a strict configuration check.
 ///
 /// # Errors
-/// Returns the startup diagnostic for an unsafe local directory.
+/// Returns the startup diagnostic for an invalid path or unsafe local directory.
 #[cfg(target_os = "linux")]
 pub fn check_uds_parent(path: &Path) -> Result<Option<String>, String> {
     let owner = nix::unistd::geteuid().as_raw();
-    let parent = path.parent().ok_or("socket path has no parent")?;
+    let parent = uds_parent_path(path)?;
     let mut current = PathBuf::new();
     for component in parent.components() {
         current.push(component);

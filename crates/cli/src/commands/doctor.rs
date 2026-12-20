@@ -3182,6 +3182,23 @@ fn listener_probe_hosts(document: &toml::Value, daemon_address: &str) -> Vec<Str
     }
 }
 
+// A hostname does not tell us which family the TCP probe will use.
+fn wildcard_probe_port(bound: &[SocketAddr]) -> Result<u16, Check> {
+    let mut sockets = bound.iter().filter(|addr| addr.ip().is_unspecified());
+    if let Some(socket) = sockets.next()
+        && sockets.all(|other| other.port() == socket.port())
+    {
+        return Ok(socket.port());
+    }
+    Err(Check {
+        name: "bgp.listener".to_string(),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "skipped TCP probe: no single wildcard port for the remote hostname; rustbgpd reported these startup binds: {bound:?}"
+        ),
+    })
+}
+
 async fn listener_reachability_check(
     document: &toml::Value,
     daemon_address: &str,
@@ -3236,6 +3253,14 @@ async fn listener_reachability_check(
                 continue;
             };
             probe_port = socket.port();
+        } else if !bound.is_empty() && port == 0 {
+            probe_port = match wildcard_probe_port(bound) {
+                Ok(actual) => actual,
+                Err(check) => {
+                    checks.push(check);
+                    continue;
+                }
+            };
         }
         let addr = ip.map_or_else(
             || format!("{host}:{probe_port}"),
@@ -3251,10 +3276,12 @@ async fn listener_reachability_check(
         }
         let spec = ProbeSpec {
             name: "bgp.listener".to_string(),
-            label: if bound.is_empty() || ip.is_none() {
+            label: if bound.is_empty() {
                 "TCP endpoint (owner unverified)".to_string()
+            } else if explicit {
+                "TCP endpoint (bound at startup; current owner unverified)".to_string()
             } else {
-                "BGP listener".to_string()
+                "TCP endpoint (wildcard bound at startup; current owner unverified)".to_string()
             },
             addr,
             advice: if local {
@@ -3283,7 +3310,8 @@ fn missing_listener(address: SocketAddr, status: CheckStatus) -> Check {
         name: "bgp.listener".to_string(),
         status,
         detail: format!(
-            "rustbgpd did not bind {address} at startup; check the daemon log and other processes using the port"
+            "rustbgpd did not bind {address} at startup; {} may be unavailable on the daemon host, or another process may hold the port; check the daemon log",
+            if address.is_ipv4() { "IPv4" } else { "IPv6" }
         ),
     }
 }
@@ -9773,6 +9801,12 @@ paths = ["x"]
             healthy_checks[0].detail
         );
         assert!(healthy_checks[0].detail.contains(&live.to_string()));
+        assert!(healthy_checks[0].detail.contains("bound at startup"));
+        assert!(
+            healthy_checks[0]
+                .detail
+                .contains("current owner unverified")
+        );
         assert!(!healthy_checks[0].detail.contains("127.0.0.1:"));
         let unbound = listener_reachability_check(
             &healthy,
@@ -10394,6 +10428,39 @@ paths = ["x"]
             listener_probe_summary(neither_family, false, false).status,
             CheckStatus::Fail
         );
+    }
+
+    #[tokio::test]
+    async fn listener_remote_hostname_uses_only_an_unambiguous_wildcard_port() {
+        let document = toml::from_str("[global]\nlisten_port = 0").unwrap();
+        // The uppercase spelling exercises the remote hostname path on loopback.
+        let endpoint = "https://LOCALHOST:50051";
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let v4 = SocketAddr::from(([0; 4], port));
+        let v6 = SocketAddr::from(([0; 8], port));
+        let shared = listener_reachability_check(&document, endpoint, 0, &[v4, v6]).await;
+        assert_eq!(shared.status, CheckStatus::Ok, "{}", shared.detail);
+        assert!(
+            shared
+                .detail
+                .contains(&format!("LOCALHOST:{port} reachable"))
+        );
+        let single = listener_reachability_check(&document, endpoint, 0, &[v4]).await;
+        assert_eq!(single.status, CheckStatus::Warn, "{}", single.detail);
+        assert!(single.detail.contains("IPv6 may be unavailable"));
+        assert!(
+            single
+                .detail
+                .contains(&format!("LOCALHOST:{port} reachable"))
+        );
+
+        let other = SocketAddr::from(([0; 8], port - 1));
+        let split = listener_reachability_check(&document, endpoint, 0, &[v4, other]).await;
+        assert_eq!(split.status, CheckStatus::Warn, "{}", split.detail);
+        assert!(split.detail.contains("skipped TCP probe"));
+        assert!(split.detail.contains(&v4.to_string()));
+        assert!(split.detail.contains(&other.to_string()));
     }
 
     #[tokio::test]

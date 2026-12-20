@@ -1,5 +1,7 @@
 //! Acceptance gate for the retained 1,000-peer route-server scenario.
 
+mod support;
+
 #[test]
 /// Load-bearing proof: restoring the generator's local ASN to 65500 makes
 /// peer 988 iBGP and fails the indexed eBGP assertion before `--check` runs;
@@ -7,7 +9,7 @@
 fn emitted_1000_peer_scenario_is_all_ebgp_and_daemon_valid() {
     use std::collections::BTreeSet;
 
-    let dir = tempfile::tempdir().expect("tempdir");
+    let dir = support::private_tempdir();
     let generator = format!(
         "{}/bench/scale/reloadstall/gen-scenario.py",
         env!("CARGO_MANIFEST_DIR")

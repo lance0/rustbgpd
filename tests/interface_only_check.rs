@@ -4,6 +4,8 @@
 
 #![cfg(target_os = "linux")]
 
+mod support;
+
 use std::process::Command;
 
 /// `CAP_NET_RAW` (bit 13) in this process's effective set: the child
@@ -21,7 +23,7 @@ fn has_cap_net_raw() -> bool {
 }
 
 fn check(neighbor: &str) -> std::process::Output {
-    let temp = tempfile::tempdir().expect("tempdir");
+    let temp = support::private_tempdir();
     let config = temp.path().join("rustbgpd.toml");
     std::fs::write(
         &config,

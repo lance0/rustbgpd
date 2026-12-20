@@ -2571,6 +2571,9 @@ fn bgp_listener_single_family_bind_failure_degrades_and_serves() {
     assert_eq!(check["status"], "warn", "{check}");
     let detail = check["detail"].as_str().unwrap();
     assert!(detail.contains(&format!("0.0.0.0:{bgp_port}")), "{detail}");
+    assert!(detail.contains("IPv4 may be unavailable"), "{detail}");
+    assert!(detail.contains("wildcard bound at startup"), "{detail}");
+    assert!(detail.contains("current owner unverified"), "{detail}");
     assert!(
         detail.contains(&format!("[::1]:{bgp_port} reachable")),
         "{detail}"
