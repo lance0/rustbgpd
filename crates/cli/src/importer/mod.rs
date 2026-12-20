@@ -116,7 +116,12 @@ pub enum LimitNote {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FamilyLimit {
     pub limit: u32,
-    pub action: MaxPrefixAction,
+    /// `Some(action)` when the source sets or defaults an explicit action (all
+    /// BIRD `import limit` statements, FRR `warning-only` / `restart`, `GoBGP`).
+    /// `None` when the source sets a count whose action inherits from the same
+    /// family on its peer group (FRR `maximum-prefix <N>` without
+    /// `warning-only`), defaulting to `Shutdown` if no group sets one.
+    pub action: Option<MaxPrefixAction>,
     pub note: Option<LimitNote>,
 }
 
@@ -496,8 +501,13 @@ fn finish(
     }
 
     // Shared post-parse resolution of inherited families, per-family limits,
-    // and single neighbor/group max_prefix_action across BIRD and FRR.
-    resolve_limits_and_families(&mut model.groups, &mut neighbors, &mut model.warnings);
+    // and single neighbor/group max_prefix_action.
+    resolve_limits_and_families(
+        format,
+        &mut model.groups,
+        &mut neighbors,
+        &mut model.warnings,
+    );
 
     // Fail closed on fields the daemon's `--check` rejects wholesale: a
     // clean exit alongside a translation validation refuses would break
@@ -758,23 +768,23 @@ fn emit_limit_note(
 
 fn resolve_pair_action(
     scope: &str,
-    v4: Option<&FamilyLimit>,
-    v6: Option<&FamilyLimit>,
+    v4: Option<MaxPrefixAction>,
+    v6: Option<MaxPrefixAction>,
     warn_on_conflict: bool,
     warnings: &mut Vec<String>,
 ) -> Option<MaxPrefixAction> {
     match (v4, v6) {
         (None, None) => None,
-        (Some(limit), None) | (None, Some(limit)) => Some(limit.action),
-        (Some(v4), Some(v6)) if v4.action == v6.action => Some(v4.action),
+        (Some(action), None) | (None, Some(action)) => Some(action),
+        (Some(v4), Some(v6)) if v4 == v6 => Some(v4),
         (Some(v4), Some(v6)) => {
             if warn_on_conflict {
                 warnings.push(format!(
                     "{scope}: conflicting max-prefix actions across families (ipv4_unicast wants \
                      \"{}\", ipv6_unicast wants \"{}\"); rustbgpd has one `max_prefix_action` per \
                      neighbor/group — emitting \"shutdown\"",
-                    v4.action.as_str(),
-                    v6.action.as_str(),
+                    v4.as_str(),
+                    v6.as_str(),
                 ));
             }
             Some(MaxPrefixAction::Shutdown)
@@ -782,7 +792,20 @@ fn resolve_pair_action(
     }
 }
 
+fn effective_family_action(
+    own: Option<&FamilyLimit>,
+    inherited: Option<&FamilyLimit>,
+) -> Option<MaxPrefixAction> {
+    match (own, inherited) {
+        (Some(n), Some(g)) => Some(n.action.or(g.action).unwrap_or(MaxPrefixAction::Shutdown)),
+        (Some(n), None) => Some(n.action.unwrap_or(MaxPrefixAction::Shutdown)),
+        (None, Some(g)) => Some(g.action.unwrap_or(MaxPrefixAction::Shutdown)),
+        (None, None) => None,
+    }
+}
+
 fn resolve_limits_and_families(
+    format: SourceFormat,
     groups: &mut [Group],
     neighbors: &mut [Neighbor],
     warnings: &mut Vec<String>,
@@ -791,8 +814,14 @@ fn resolve_limits_and_families(
         let scope = format!("peer group {}", group.name);
         group.max_prefix_action = resolve_pair_action(
             &scope,
-            group.ipv4_limit.as_ref(),
-            group.ipv6_limit.as_ref(),
+            group
+                .ipv4_limit
+                .as_ref()
+                .map(|l| l.action.unwrap_or(MaxPrefixAction::Shutdown)),
+            group
+                .ipv6_limit
+                .as_ref()
+                .map(|l| l.action.unwrap_or(MaxPrefixAction::Shutdown)),
             true,
             warnings,
         );
@@ -813,9 +842,11 @@ fn resolve_limits_and_families(
             .as_ref()
             .and_then(|name| groups.iter().find(|g| &g.name == name));
         // rustbgpd replaces the group's family list whenever a neighbor sets
-        // `families`; merge inherited group families so adding one family on a
-        // neighbor never drops another family from its group.
-        if !neighbor.families.is_empty()
+        // `families`. BIRD and FRR add member families on top of the group's,
+        // whereas GoBGP replaces `peer-groups.afi-safis` when a neighbor sets
+        // `neighbors.afi-safis` (`OverwriteNeighborConfigWithPeerGroup`).
+        if format != SourceFormat::Gobgp
+            && !neighbor.families.is_empty()
             && let Some(group) = group
             && !group.families.is_empty()
         {
@@ -824,14 +855,14 @@ fn resolve_limits_and_families(
             dedupe(&mut merged);
             neighbor.families = merged;
         }
-        let eff_v4 = neighbor
-            .ipv4_limit
-            .as_ref()
-            .or_else(|| group.and_then(|g| g.ipv4_limit.as_ref()));
-        let eff_v6 = neighbor
-            .ipv6_limit
-            .as_ref()
-            .or_else(|| group.and_then(|g| g.ipv6_limit.as_ref()));
+        let eff_v4 = effective_family_action(
+            neighbor.ipv4_limit.as_ref(),
+            group.and_then(|g| g.ipv4_limit.as_ref()),
+        );
+        let eff_v6 = effective_family_action(
+            neighbor.ipv6_limit.as_ref(),
+            group.and_then(|g| g.ipv6_limit.as_ref()),
+        );
         // Warn on neighbor conflict only when the neighbor itself contributed
         // at least one of the surviving limits (if both came purely from the
         // group, the group already emitted the conflict warning).

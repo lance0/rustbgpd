@@ -306,12 +306,16 @@ fn top_open(model: &mut Model, line: usize, header: &str) -> Frame {
     match words.as_slice() {
         ["protocol" | "template", "bgp", rest @ ..] => {
             let template = words[0] == "template";
-            let name = rest.first().copied().unwrap_or("").to_owned();
+            let name = rest
+                .first()
+                .copied()
+                .map(unquote_symbol)
+                .unwrap_or_default();
             let from = rest
                 .iter()
                 .position(|w| *w == "from")
                 .and_then(|i| rest.get(i + 1))
-                .map(|s| (*s).to_owned());
+                .map(|s| unquote_symbol(s));
             Frame::Bgp(Box::new(BgpAcc {
                 name,
                 line,
@@ -369,18 +373,21 @@ fn top_stmt(model: &mut Model, line: usize, text: &str) {
 }
 
 fn bgp_open(model: &mut Model, acc: &mut BgpAcc, line: usize, header: &str) -> Frame {
-    match header.split_whitespace().next() {
-        Some("ipv4") => {
+    let words: Vec<&str> = header.split_whitespace().collect();
+    match words.as_slice() {
+        ["ipv4"] => {
             acc.families.push("ipv4_unicast".to_owned());
             Frame::Channel(false)
         }
-        Some("ipv6") => {
+        ["ipv6"] => {
             acc.families.push("ipv6_unicast".to_owned());
             Frame::Channel(true)
         }
         _ => {
             let guidance = if header.contains("filter") {
                 RPOL_GUIDANCE
+            } else if matches!(words.as_slice(), ["ipv4" | "ipv6", ..]) {
+                "address family outside the structural subset (ipv4/ipv6 unicast only)"
             } else {
                 GENERIC_GUIDANCE
             };
@@ -535,7 +542,7 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
                 {
                     let pair = Some(FamilyLimit {
                         limit,
-                        action,
+                        action: Some(action),
                         note,
                     });
                     if ipv6 {
@@ -638,4 +645,11 @@ fn warn_untranslated_port_opts(
 
 fn unquote(s: &str) -> String {
     s.trim().trim_matches('"').to_owned()
+}
+
+fn unquote_symbol(s: &str) -> String {
+    s.strip_prefix('\'')
+        .and_then(|rest| rest.strip_suffix('\''))
+        .unwrap_or(s)
+        .to_owned()
 }

@@ -1872,7 +1872,6 @@ fn frr_no_default_ipv4_peer_group_families_and_limit_inheritance() {
                   exit-address-family\n\
                   address-family ipv6 unicast\n\
                    neighbor G activate\n\
-                   neighbor G maximum-prefix 200 warning-only\n\
                    neighbor 192.0.2.1 activate\n\
                    neighbor 192.0.2.1 maximum-prefix 100\n\
                   exit-address-family\n!\n";
@@ -1908,6 +1907,185 @@ fn frr_no_default_ipv4_peer_group_families_and_limit_inheritance() {
         imported.report.warnings
     );
     assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn gobgp_member_families_replace_peer_group_families() {
+    let source = r#"
+[global.config]
+as = 65000
+router-id = "192.0.2.1"
+
+[[peer-groups]]
+[peer-groups.config]
+peer-group-name = "G"
+peer-as = 65001
+[[peer-groups.afi-safis]]
+[peer-groups.afi-safis.config]
+afi-safi-name = "ipv4-unicast"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.2"
+peer-group = "G"
+[[neighbors.afi-safis]]
+[neighbors.afi-safis.config]
+afi-safi-name = "ipv6-unicast"
+"#;
+    let imported =
+        import_source(SourceFormat::Gobgp, "gobgp-pg-fams.toml", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    let fams: Vec<&str> = n["families"]
+        .as_array()
+        .expect("families")
+        .iter()
+        .map(|v| v.as_str().expect("str"))
+        .collect();
+    assert_eq!(
+        fams,
+        vec!["ipv6_unicast"],
+        "GoBGP replaces peer-group afi-safis when neighbor sets its own"
+    );
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
+fn frr_member_bare_maximum_prefix_inherits_group_warning_only() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.1\n\
+                  neighbor G peer-group\n\
+                  neighbor G remote-as 65001\n\
+                  neighbor 192.0.2.2 peer-group G\n\
+                  address-family ipv4 unicast\n\
+                   neighbor G maximum-prefix 100 warning-only\n\
+                   neighbor 192.0.2.2 maximum-prefix 200\n\
+                  exit-address-family\n!\n";
+    let imported =
+        import_source(SourceFormat::Frr, "frr-inherit-warn.conf", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    assert_eq!(
+        doc["peer_groups"]["G"]["max_prefix_action"].as_str(),
+        Some("warning")
+    );
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["max_prefixes_ipv4_unicast"].as_integer(), Some(200));
+    assert!(
+        n.get("max_prefix_action").is_none(),
+        "FRR member inherits warning-only from group when giving only a count: {n}"
+    );
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
+fn frr_no_default_ipv4_neighbor_with_no_active_family_warns() {
+    let source = "router bgp 65000\n\
+                  bgp router-id 192.0.2.1\n\
+                  no bgp default ipv4-unicast\n\
+                  neighbor 192.0.2.2 remote-as 65001\n!\n";
+    let imported = import_source(SourceFormat::Frr, "frr-no-af.conf", source).expect("translates");
+    assert!(
+        imported
+            .report
+            .warnings
+            .iter()
+            .any(|w| { w.contains("192.0.2.2") && w.contains("no bgp default ipv4-unicast") }),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn bird_multicast_and_multiword_channels_are_skipped_not_unicast() {
+    let source = "router id 192.0.2.1;\n\
+                  protocol bgp foo {\n\
+                    local as 65000;\n\
+                    neighbor 192.0.2.2 as 65001;\n\
+                    ipv4 multicast {\n\
+                      import limit 100 action block;\n\
+                    };\n\
+                    ipv6 multicast;\n\
+                  }\n";
+    let imported =
+        import_source(SourceFormat::Bird, "bird-mcast.conf", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert!(
+        n.get("families").is_none(),
+        "multicast channels must not emit unicast families: {n}"
+    );
+    assert!(
+        n.get("max_prefixes_ipv4_unicast").is_none(),
+        "multicast limit must not become ipv4_unicast limit: {n}"
+    );
+    assert!(
+        n.get("max_prefix_action").is_none(),
+        "multicast limit action must not leak onto neighbor: {n}"
+    );
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|s| s.stanza.contains("ipv4 multicast")),
+        "{:?}",
+        imported.report.skipped
+    );
+    assert!(
+        imported
+            .report
+            .skipped
+            .iter()
+            .any(|s| s.stanza.contains("ipv6 multicast")),
+        "{:?}",
+        imported.report.skipped
+    );
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn bird_single_quoted_template_names_resolve_inheritance() {
+    let source = "router id 192.0.2.1;\n\
+                  template bgp 'base' {\n\
+                    local as 65000;\n\
+                    disabled;\n\
+                    ipv4 { import limit 100 action block; };\n\
+                  }\n\
+                  template bgp child from base {}\n\
+                  protocol bgp foo from 'child' {\n\
+                    neighbor 192.0.2.2 as 65001;\n\
+                  }\n";
+    let imported =
+        import_source(SourceFormat::Bird, "bird-quoted.conf", source).expect("translates");
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    let child = &doc["peer_groups"]["child"];
+    assert_eq!(child["admin_down"].as_bool(), Some(true));
+    assert_eq!(child["max_prefixes_ipv4_unicast"].as_integer(), Some(100));
+    assert_eq!(child["max_prefix_action"].as_str(), Some("block"));
+    let n = &doc["neighbors"].as_array().expect("neighbors")[0];
+    assert_eq!(n["peer_group"].as_str(), Some("child"));
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert!(
+        imported.report.skipped.is_empty(),
+        "{:?}",
+        imported.report.skipped
+    );
+    assert_eq!(imported.report.exit_code, 0);
 }
 
 #[test]

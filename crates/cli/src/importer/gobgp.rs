@@ -375,12 +375,12 @@ fn neighbor(model: &mut Model, source: &str, idx: usize, value: &toml::Value) {
         families: s.families,
         ipv4_limit: s.max_prefixes_ipv4_unicast.map(|limit| FamilyLimit {
             limit,
-            action: MaxPrefixAction::Shutdown,
+            action: Some(MaxPrefixAction::Shutdown),
             note: None,
         }),
         ipv6_limit: s.max_prefixes_ipv6_unicast.map(|limit| FamilyLimit {
             limit,
-            action: MaxPrefixAction::Shutdown,
+            action: Some(MaxPrefixAction::Shutdown),
             note: None,
         }),
         max_prefix_action: None,
@@ -414,12 +414,12 @@ fn peer_group(model: &mut Model, source: &str, value: &toml::Value) {
         families: s.families,
         ipv4_limit: s.max_prefixes_ipv4_unicast.map(|limit| FamilyLimit {
             limit,
-            action: MaxPrefixAction::Shutdown,
+            action: Some(MaxPrefixAction::Shutdown),
             note: None,
         }),
         ipv6_limit: s.max_prefixes_ipv6_unicast.map(|limit| FamilyLimit {
             limit,
-            action: MaxPrefixAction::Shutdown,
+            action: Some(MaxPrefixAction::Shutdown),
             note: None,
         }),
         max_prefix_action: None,

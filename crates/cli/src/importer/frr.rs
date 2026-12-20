@@ -224,6 +224,22 @@ pub fn parse(input: &str) -> Model {
         if neighbor.hold_time.is_none() && group.and_then(|g| g.hold_time).is_none() {
             neighbor.hold_time = default_hold;
         }
+        if !default_ipv4
+            && neighbor.families.is_empty()
+            && !inherits_families
+            && neighbor.address.parse::<std::net::IpAddr>().is_ok()
+            && neighbor
+                .remote_asn
+                .or_else(|| group.and_then(|g| g.remote_asn))
+                .is_some()
+        {
+            model.warnings.push(format!(
+                "neighbor {}: `no bgp default ipv4-unicast` leaves no address family active in \
+                 FRR, but rustbgpd enables default families when `families` is omitted — activate \
+                 the intended families or remove the neighbor by hand",
+                neighbor.address
+            ));
+        }
     }
     model
 }
@@ -386,10 +402,14 @@ fn apply_maximum_prefix(
     };
     let ipv6 = matches!(af, Some(Af::V6));
     let (action, note) = match rest {
-        [] => (MaxPrefixAction::Shutdown, None),
-        ["warning-only"] => (MaxPrefixAction::Warning, None),
+        // Bare `maximum-prefix <N>` in FRR inherits `warning-only` from the
+        // same address family on a peer group when present, defaulting to
+        // shutdown otherwise.
+        [] => (None, None),
+        ["warning-only"] => (Some(MaxPrefixAction::Warning), None),
         other => {
             let has_warning_only = other.contains(&"warning-only");
+            let has_restart = other.contains(&"restart");
             let dropped_vec: Vec<&str> = other
                 .iter()
                 .copied()
@@ -401,9 +421,11 @@ fn apply_maximum_prefix(
                 dropped_vec.join(" ")
             };
             let action = if has_warning_only {
-                MaxPrefixAction::Warning
+                Some(MaxPrefixAction::Warning)
+            } else if has_restart {
+                Some(MaxPrefixAction::Shutdown)
             } else {
-                MaxPrefixAction::Shutdown
+                None
             };
             (action, Some(LimitNote::FrrExtraOptions { line, dropped }))
         }
