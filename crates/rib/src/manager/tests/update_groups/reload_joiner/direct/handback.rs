@@ -122,7 +122,8 @@ fn grouped_receivers(
                     *sendable_families = dual_stack_sendable();
                 }
             }
-            if i < affected
+            if matches!(miss, Miss::Reject | Miss::RejectPcb)
+                && i < affected
                 && let RibUpdate::SetPeerExportEncoder {
                     encoder: installed, ..
                 } = &mut msg

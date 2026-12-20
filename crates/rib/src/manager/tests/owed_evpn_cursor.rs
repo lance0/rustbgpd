@@ -556,6 +556,26 @@ fn all(rows: u32) -> Vec<(u32, u32)> {
     (0..rows).map(|index| (index, 0)).collect()
 }
 
+#[test]
+fn evpn_marker_under_churn() {
+    for width in [STEP, STEP + 1, 24] {
+        let (mut manager, mut receivers) = owing(1, 24, CREDIT);
+        manager.owed_evpn_rows.sort_starting_log();
+        let rows = churn_until_marker(all(24), STEP, width, |batch| {
+            if !batch.is_empty() {
+                received(&mut manager, batch, &[]);
+            }
+            tick(&mut manager, &mut receivers);
+            let wire = &receivers[0].wire;
+            (wire.markers, wire.table.len(), wire.rows_after_marker)
+        });
+        drain(&mut manager, &mut receivers);
+        assert_eq!(receivers[0].wire.table, table(&rows));
+        assert_eq!(receivers[0].wire.markers, 1);
+        assert_idle(&manager, &receivers);
+    }
+}
+
 /// Work count: an EVPN debt of N keys drains in ceil(N / B) steps per
 /// receiver, none reading more than B keys, and never more than one
 /// 1,024-key chunk however much credit is free. Red with an unbounded
@@ -2491,7 +2511,11 @@ fn an_evpn_eviction_of_group_members_walks_no_group_table_in_its_turn() {
             "receiver {index}"
         );
         assert_eq!(receiver.wire.markers, 1, "receiver {index}");
-        assert_eq!(receiver.wire.rows_after_marker, 0, "receiver {index}");
+        assert_eq!(
+            receiver.wire.rows_after_marker > 0,
+            index == 0,
+            "receiver {index}"
+        );
         assert!(!manager.owes(receiver.peer, EVPN), "receiver {index}");
         assert!(!manager.dirty_peers.contains(&receiver.peer));
     }
@@ -2586,11 +2610,18 @@ fn evicted_group_members_meet_a_regroup_and_refreshes_before_their_units() {
         assert_eq!(receiver.wire.markers, 1, "receiver {index}");
         // The regrouped member was resynced in the regroup's turn: the
         // row that changed afterward follows its End-of-RIB.
-        assert_eq!(
-            receiver.wire.rows_after_marker,
-            usize::from(index == 1),
-            "receiver {index}"
-        );
+        if index == 0 {
+            assert!(
+                receiver.wire.rows_after_marker > 0,
+                "reader finished during rotation"
+            );
+        } else {
+            assert_eq!(
+                receiver.wire.rows_after_marker,
+                usize::from(index == 1),
+                "receiver {index}"
+            );
+        }
         assert!(!manager.owes(receiver.peer, EVPN), "receiver {index}");
         assert!(!manager.dirty_peers.contains(&receiver.peer));
     }
@@ -2625,7 +2656,11 @@ fn an_evicted_group_member_that_flaps_before_its_unit_starts_again() {
         assert_eq!(receiver.wire.table, table(&expected), "receiver {index}");
         assert_eq!(receiver.wire.unicast_table, unicast_table(UNICAST));
         assert_eq!(receiver.wire.markers, 1, "receiver {index}");
-        assert_eq!(receiver.wire.rows_after_marker, 0, "receiver {index}");
+        assert_eq!(
+            receiver.wire.rows_after_marker > 0,
+            index == 0,
+            "receiver {index}"
+        );
         assert!(!manager.dirty_peers.contains(&receiver.peer));
     }
 }
@@ -2670,7 +2705,11 @@ fn an_evicted_group_members_position_holds_no_list_entry() {
     for (index, receiver) in receivers.iter().enumerate() {
         assert_eq!(receiver.wire.table, table(&expected), "receiver {index}");
         assert_eq!(receiver.wire.markers, 1, "receiver {index}");
-        assert_eq!(receiver.wire.rows_after_marker, 0, "receiver {index}");
+        assert_eq!(
+            receiver.wire.rows_after_marker > 0,
+            index == 0,
+            "receiver {index}"
+        );
     }
 }
 
@@ -2777,7 +2816,11 @@ fn a_stalled_evicted_member_holds_no_other_members_unit() {
             assert_eq!(receiver.wire.table, table(&expected), "receiver {index}");
             assert_eq!(receiver.wire.unicast_table, unicast_table(unicast));
             assert_eq!(receiver.wire.markers, 1, "receiver {index}");
-            assert_eq!(receiver.wire.rows_after_marker, 0, "receiver {index}");
+            assert_eq!(
+                receiver.wire.rows_after_marker > 0,
+                index == 0,
+                "receiver {index}"
+            );
             assert!(!manager.owes(receiver.peer, EVPN), "receiver {index}");
         }
         assert_eq!(manager.owed_evpn_rows.len(), 0, "the list is freed");
@@ -2809,6 +2852,16 @@ fn evicted_receivers_meet_a_hold(grouped: bool, dirty: bool, admitted: bool) {
         }
     }
     let evicted = [receivers[1].peer, receivers[2].peer];
+    // Keep the unmarked case partway through the first table. Without
+    // this, reads of withdrawn rows can cost no credit and finish it.
+    let charges = (!admitted).then(|| {
+        evicted.map(|peer| {
+            crate::outbound_credit::OutboundCharge::new(
+                &manager.outbound_credit_handle(peer),
+                CREDIT - 1,
+            )
+        })
+    });
     let mut fresh: Vec<(u32, u32)> = Vec::new();
     let mut withdrawn = false;
     for _round in 0..900u32 {
@@ -2828,6 +2881,7 @@ fn evicted_receivers_meet_a_hold(grouped: bool, dirty: bool, admitted: bool) {
             receivers[0].write();
         }
     }
+    drop(charges);
     assert!(withdrawn, "{case}");
     for peer in evicted {
         assert!(manager.owed_row_evicted.contains(&peer), "{case}: evicted");

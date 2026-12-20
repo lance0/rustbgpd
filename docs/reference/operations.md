@@ -2139,7 +2139,8 @@ administratively; the daemon starts it when nothing else withholds it (strict
 BFD, or an interface-only neighbor with no bound link-local address).
 `rbgp doctor` reports a crash latch, or a max-prefix latch with no armed
 restart, as a stuck peer that names the latch and the last error, rather than
-as administratively disabled.
+as administratively disabled. A hold reported by the daemon is shown even when
+the session read is stale.
 
 Before an explicit enable, inspect the latch:
 
@@ -2473,6 +2474,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `destination_prestage` | Optional preparation of a clean policy destination |
 | `policy_inventory` | A fenced rebuild after a missing or incomplete inventory, or retirement of a retained export proof |
 | `owed_rows` | A receiver's owed-row drain or gated stream handed to resync |
+| `grouped_distribution` | Ordinary grouped unicast route distribution |
 
 | `cause` | Meaning |
 |---------|---------|
@@ -2511,6 +2513,7 @@ RIB checks competing paths for that prefix against the same tables.
 | `exact_export` | The cohort could not prove exact export of its announcements |
 | `small_departure` | A nonempty source departure took the synchronous path at or below 256 receiver-keys (affected unicast prefixes and FlowSpec keys times registered outbound peers) |
 | `outbound_credit` | Outbound queue credit refused a page or a gated stream |
+| `probe_cache_cap` | A shared unicast exact-export probe could not be retained because the group's probe cache reached its cap — 8 wire profiles per payload variant (16 per group) for length-bearing entries in ordinary distribution and initial replay, or 128 per payload variant (256 per group) for folded-maximum entries in clean and authoritative transitions — so later siblings in that profile re-probe. When one cohort has many distinct export profiles (for example, distinct local addresses), each distinct profile runs one full pre-commit check, and exceeding the 60 s limit falls back with `lag` |
 
 An `initial_replay` can restart as a paced reconcile. The RIB counts each
 new rewind, including one requested by a selection release, forced refresh
@@ -4389,13 +4392,16 @@ by interface:
   `peer.<learned>%<if>.*`, like any other peer.
 - `interface_only.<if>.session` names a max-prefix or session-crash latch
   holding an unbound neighbor down; it stays down until a peer address is
-  bound on the link and `rbgp neighbor <if> enable` clears it. Like a latched
-  peer, it is yellow and turns red once the last retained
-  event on the interface is more than two minutes old. A max-prefix restart
-  countdown is a timed hold instead: yellow with the time remaining, however
-  long, unless a session-crash latch also holds the neighbor. While either
-  hold is in place, the link-down detail no longer says the session starts
-  when the link comes up.
+  bound on the link and `rbgp neighbor <if> enable` clears it. It also names
+  an operator disable or configured `admin_down` hold of an unbound neighbor,
+  which is green. Like a latched peer, the latch is yellow and turns red once
+  the last retained event on the interface is more than two minutes old. A
+  max-prefix restart countdown is a timed hold instead: yellow with the time
+  remaining, however long, unless a session-crash latch also holds the
+  neighbor. The `interface_only.<if>.discovery` link-down detail says the
+  session starts when the link comes up only when the daemon reports the
+  neighbor as enabled; a reported hold, or an older daemon that reports no
+  state, leaves that promise out.
 - `interface_only.<if>.bmp` is yellow when the neighbor's session reports
   nothing to BMP (`NeighborState.bmp_identity_excluded`), or when its learned address was
   refused with `bmp_identity_conflict` because another BMP-monitored
@@ -5811,6 +5817,10 @@ the `ManagedPeer` desired-state record, mirrors to the live session,
 and survives session flaps mid-maintenance. The toggle does NOT
 persist across daemon restart by design (RFC 8326 is a maintenance-
 window action, not a steady state).
+
+If route selection is on hold when you set or clear `gshut`, the daemon
+refreshes the affected routes with the current setting when the hold ends.
+Wait for traffic to shift before taking the session down.
 
 `--all` and `--all --clear` also reach neighbors that are between sessions,
 so one that comes back during the maintenance window follows the latest

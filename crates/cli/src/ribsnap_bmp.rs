@@ -285,7 +285,10 @@ fn convert_reader(
     use std::io::Read as _;
 
     let display = opts.file.display();
-    let mut importer = Importer::default();
+    let mut importer = Importer {
+        peer_filter: peer_filter.clone(),
+        ..Importer::default()
+    };
     let mut offset = 0_usize;
     let mut index = 0_usize;
     let mut body = Vec::new();
@@ -530,6 +533,8 @@ struct Importer {
     rib_in_skipped: u64,
     /// Route Mirroring messages skipped.
     mirrored_skipped: u64,
+    /// Peers the caller selected; empty means every complete peer.
+    peer_filter: BTreeSet<IpAddr>,
 }
 
 impl Importer {
@@ -729,6 +734,7 @@ impl Importer {
                 pph.addr
             ));
         };
+        let selected = self.peer_filter.is_empty() || self.peer_filter.contains(&pph.addr);
         let count = cur.read_u32()?;
         for _ in 0..count {
             let stat_type = cur.read_u16()?;
@@ -747,6 +753,9 @@ impl Importer {
                         .try_into()
                         .map_err(|_| format!("stat type 17 length {len} != 11"))?;
                     let reported = u64::from_be_bytes(v);
+                    if !selected {
+                        continue; // excluded peers do not gate the snapshot
+                    }
                     let Some(fam) = Fam::from_wire(u16::from_be_bytes([*a0, *a1]), *s) else {
                         continue; // non-unicast family gauge: not tracked
                     };
@@ -773,6 +782,9 @@ impl Importer {
                         .try_into()
                         .map_err(|_| format!("stat type 15 length {len} != 8"))?;
                     let reported = u64::from_be_bytes(v);
+                    if !selected {
+                        continue; // excluded peers do not gate the snapshot
+                    }
                     if state.non_unicast_skipped > 0
                         || !state.expected.iter().all(|f| state.eor.contains(f))
                     {
@@ -2282,6 +2294,48 @@ mod tests {
         capture.extend(route_monitoring(&info, &simple_announce([10, 0, 0, 0], 24)));
         capture.extend(route_monitoring(&info, &eor_v4()));
         assert!(run_capture(&capture).is_ok());
+    }
+
+    #[test]
+    fn excluded_peer_stats_do_not_gate_a_selected_snapshot() {
+        let (mut capture, selected) = v4_peer_capture();
+        capture.extend(route_monitoring(
+            &selected,
+            &simple_announce([10, 0, 0, 0], 24),
+        ));
+        capture.extend(route_monitoring(&selected, &eor_v4()));
+        let excluded = rib_out_info("192.0.2.7", 65007);
+        let open = open_pdu(65500, vec![mp(Afi::Ipv4, Safi::Unicast)]);
+        let peer_open = open_pdu(65007, vec![mp(Afi::Ipv4, Safi::Unicast)]);
+        capture.extend(peer_up(&excluded, &open, &peer_open));
+        capture.extend(route_monitoring(
+            &excluded,
+            &simple_announce([10, 7, 0, 0], 24),
+        ));
+        capture.extend(route_monitoring(&excluded, &eor_v4()));
+        capture.extend(stats(&excluded, 99, &[(1, 1, 99)]));
+        let file = write_capture(&capture);
+        let err = run(&opts(file.path(), &[])).unwrap_err();
+        assert!(err.contains("stat 15"), "{err}");
+        let filter = vec!["192.0.2.1".to_string()];
+        let (snapshot, _) = run(&opts(file.path(), &filter)).unwrap();
+        assert!(snapshot.contains("10.0.0.0/24"));
+        assert!(!snapshot.contains("10.7.0.0/24"));
+    }
+
+    #[test]
+    fn selected_peer_stats_mismatch_is_still_refused() {
+        let (mut capture, selected) = v4_peer_capture();
+        capture.extend(route_monitoring(
+            &selected,
+            &simple_announce([10, 0, 0, 0], 24),
+        ));
+        capture.extend(route_monitoring(&selected, &eor_v4()));
+        capture.extend(stats(&selected, 2, &[(1, 1, 1)]));
+        let file = write_capture(&capture);
+        let filter = vec!["192.0.2.1".to_string()];
+        let err = run(&opts(file.path(), &filter)).unwrap_err();
+        assert!(err.contains("stat 15"), "{err}");
     }
 
     #[test]

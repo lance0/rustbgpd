@@ -3731,8 +3731,7 @@ pub(in crate::manager) fn lease_rejection(
 /// in-place replacement where it can:
 ///
 /// - a path already on the wire keeps its key: a local injection by its
-///   source path ID, a received path by its source peer (several paths of
-///   one peer take that peer's keys lowest first, in rank order);
+///   source path ID, a received path by its source peer and inbound path ID;
 /// - a path that newly blackholes (deferral-exempt, or carrying BLACKHOLE
 ///   after export policy; local or received) first takes over a departing
 ///   blackhole row's key, so one blackhole replaces another in place; then
@@ -3763,7 +3762,7 @@ pub(in crate::manager) fn lease_rejection(
 pub(in crate::manager) struct AddPathKeys {
     /// Local rows, sorted by source path ID.
     local_held: smallvec::SmallVec<[HeldLocalKey; 4]>,
-    /// Received rows outside a hold, sorted by (peer, key).
+    /// Received rows outside a hold, sorted by (peer, inbound path ID, key).
     peer_held: smallvec::SmallVec<[HeldPeerKey; 4]>,
     /// Keys whose row is leaving, each pool sorted ascending and consumed
     /// from `*_next`: blackhole rows whose intent left, then other rows.
@@ -4000,7 +3999,7 @@ impl AddPathKeys {
 
     /// The key a staged path keeps, called in rank order before
     /// [`Self::assign_changed`]: a local path's row by source path ID, a
-    /// received path's peer's lowest untaken row. `Err` carries the path's
+    /// received path by peer and inbound path ID. `Err` carries the path's
     /// own row's key when it changed class, `None` when it holds no row; its
     /// key is planned once every staged path has been seen.
     pub(in crate::manager) fn keep(

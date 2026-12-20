@@ -97,6 +97,8 @@
 //!   re-announce only the compliant base slice, and verify re-announce
 //!   propagation. 0/absent = never. Requires the SIGHUP reload mode with
 //!   `changed_peers == n_peers`, no overlap, and `n_peers > CHURNERS`.
+//! - `RELOADSTALL_NEIGHBOR_CHURN=1`: after every reload in the IPv4 RS
+//!   soak, join, restart and remove one extra dynamic GR source.
 //! - `RELOADSTALL_TRIP_PREFIXES`: over-limit block size (default 64);
 //!   drawn from base indexes `[total, total + K)` so observers'
 //!   completion bitmaps ignore it and member-in treats it as base.
@@ -231,6 +233,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpSocket, TcpStream};
 use tokio::sync::{mpsc, watch};
 
+mod neighbor_churn;
 mod pacing_windows;
 mod recovery_mass_dirty;
 mod rs_control_tags;
@@ -5062,6 +5065,14 @@ fn main() {
         "RELOADSTALL_QUIET_PROBE needs the update-wait probe or its silent pacing twin"
     );
     let wait_probe = wait_probe.map(|p| p.with_quiet_gap(gap));
+    let churn_metrics = match env_u64("RELOADSTALL_NEIGHBOR_CHURN", 0) {
+        0 => None,
+        1 if trip_every > 0 && wait_probe.is_none() && n_peers < 51_200 => reload_metrics_addr,
+        _ => {
+            eprintln!("neighbor churn needs IPv4 trip mode and one free stub address");
+            std::process::exit(2);
+        }
+    };
     assert!(
         rejoin_metrics_addr.ip().is_loopback() && rejoin_metrics_addr.port() > 0,
         "RELOADSTALL_REJOIN_METRICS_ADDR must be loopback with nonzero port"
@@ -6214,6 +6225,12 @@ fn main() {
             }
             drain_cycle_events(&ctx.obs);
             update_wait::set_phase(&ctx, format!("reload{r}_quiesce"));
+            if let Some(addr) = churn_metrics {
+                if let Err(error) = neighbor_churn::cycle(ctx.daemon, addr, n_peers, r).await {
+                    let marker = format!("FAIL: reload {r} neighbor churn: {error}");
+                    exit_after_actor_rows(None, run_actor_max_us, Some(marker)).await;
+                }
+            }
             // Quiesce between cycles (soak mode overrides the historical 20 s
             // to self-pace the whole window).
             tokio::time::sleep(Duration::from_secs(cycle_quiesce_secs)).await;

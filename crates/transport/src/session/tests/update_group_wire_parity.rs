@@ -1076,6 +1076,7 @@ async fn wire_parity_trace_detects_attribute_and_eor_perturbations() {
     assert_ne!(trace(&early), baseline, "premature EoR undetected");
 }
 
+mod forced_hold;
 mod initial_replay;
 mod private_departure;
 mod refresh_jobs;

@@ -11,7 +11,7 @@ const SOURCE_SESSION: u64 = 161;
 const WAITER_SESSION: u64 = 163;
 const LATE_SESSION: u64 = 164;
 
-fn connect(
+pub(super) fn connect(
     manager: &mut RibManager,
     address: Ipv4Addr,
     session_id: u64,

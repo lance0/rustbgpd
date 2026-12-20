@@ -106,6 +106,7 @@ axum = "0.8"
 tower = "0.5"
 hyper-util = { version = "0.1", features = ["tokio"] }
 libc = "0.2"
+rustix = { version = "1.1", features = ["fs"] }
 x509-parser = "0.18"
 serde = { version = "1", features = ["derive"] }
 schemars = "1.2"

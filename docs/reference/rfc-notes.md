@@ -1695,9 +1695,15 @@ separate from control-plane-only families advertising F=1.
 - ORF filters use prefix-list semantics: sequence order, first match wins,
   implicit deny on a non-empty list, permit-all when empty.
 - The initial advertisement for an ORF-negotiated family is gated until the
-  peer's first plain ROUTE-REFRESH or `IMMEDIATE` ORF for that family. `DEFER`
-  installs state without lifting the gate and waits for a later immediate or
-  plain refresh to sweep advertisements and withdrawals. Once the family's
+  peer's first plain ROUTE-REFRESH or `IMMEDIATE` ORF for that family. Valid
+  `DEFER` updates install the filter at once without lifting the gate and hold
+  back only the full resend (a malformed group still resets the installed list
+  and forces a resync even with `DEFER`): route changes in the meantime use the
+  new filter (for single-best receivers when the best path changes; for
+  Add-Path, per-client-best, and resolved-ORR receivers on any candidate update
+  of the prefix), and rustbgpd re-evaluates the remaining prefixes when an
+  `IMMEDIATE` ORF message or a plain `ROUTE-REFRESH` arrives (RFC 5291 section
+  6). Once the family's
   initial End-of-RIB has been sent and no selection hold applies, a registered
   peer's `IMMEDIATE` ORF update answers only the requested family through the
   shared refresh path (without re-sending other families), emitting `BoRR` and
