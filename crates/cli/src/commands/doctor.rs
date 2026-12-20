@@ -3276,7 +3276,7 @@ async fn listener_reachability_check(
         }
         let spec = ProbeSpec {
             name: "bgp.listener".to_string(),
-            label: if bound.is_empty() {
+            label: if bound.is_empty() || ip.is_none() {
                 "TCP endpoint (owner unverified)".to_string()
             } else if explicit {
                 "TCP endpoint (bound at startup; current owner unverified)".to_string()
@@ -10441,19 +10441,12 @@ paths = ["x"]
         let v6 = SocketAddr::from(([0; 8], port));
         let shared = listener_reachability_check(&document, endpoint, 0, &[v4, v6]).await;
         assert_eq!(shared.status, CheckStatus::Ok, "{}", shared.detail);
-        assert!(
-            shared
-                .detail
-                .contains(&format!("LOCALHOST:{port} reachable"))
-        );
+        let reachable = format!("TCP endpoint (owner unverified) LOCALHOST:{port} reachable");
+        assert!(shared.detail.contains(&reachable));
         let single = listener_reachability_check(&document, endpoint, 0, &[v4]).await;
         assert_eq!(single.status, CheckStatus::Warn, "{}", single.detail);
         assert!(single.detail.contains("IPv6 may be unavailable"));
-        assert!(
-            single
-                .detail
-                .contains(&format!("LOCALHOST:{port} reachable"))
-        );
+        assert!(single.detail.contains(&reachable));
 
         let other = SocketAddr::from(([0; 8], port - 1));
         let split = listener_reachability_check(&document, endpoint, 0, &[v4, other]).await;

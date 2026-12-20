@@ -723,9 +723,10 @@ uses `local-operator`. Without a token, that implicit identity uses
 | `principal`  | string | no       | --      | Stable ADR-0064 audit principal label for this UDS listener |
 
 On Linux, `rustbgpd --check` inspects existing socket directories without
-creating them. Run it on the daemon host as the service user. If another
-account owns the path or the check cannot inspect it, you get a note even
-with `--strict`. For a private directory with group or world write access,
+creating them. Run it on the daemon host as the service user. An ownership
+mismatch or inaccessible path produces a note even with `--strict`. The check
+continues past ownership mismatches and rejects unsafe modes regardless of
+owner. For a private directory with group or world write access,
 run `chmod go-w` on the named directory. Do not change shared directories
 such as `/tmp`.
 At startup the daemon checks the path again and creates missing directories

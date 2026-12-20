@@ -2825,8 +2825,13 @@ fn uds_metadata(directory: &File, path: &Path) -> Result<std::fs::Metadata, Stri
 /// Returns the startup diagnostic for an invalid path or unsafe local directory.
 #[cfg(target_os = "linux")]
 pub fn check_uds_parent(path: &Path) -> Result<Option<String>, String> {
-    let owner = nix::unistd::geteuid().as_raw();
+    check_uds_parent_for_uid(path, nix::unistd::geteuid().as_raw())
+}
+
+#[cfg(target_os = "linux")]
+fn check_uds_parent_for_uid(path: &Path, owner: u32) -> Result<Option<String>, String> {
     let parent = uds_parent_path(path)?;
+    let mut note = None;
     let mut current = PathBuf::new();
     for component in parent.components() {
         current.push(component);
@@ -2842,13 +2847,19 @@ pub fn check_uds_parent(path: &Path) -> Result<Option<String>, String> {
         };
         let immediate = current == parent;
         if let Err(error) = validate_uds_directory(&metadata, &current, owner, immediate) {
-            if metadata.is_dir() && !uds_owner_trusted(metadata.uid(), owner, immediate) {
-                return Ok(Some(error));
+            if !uds_directory_mode_safe(&metadata, immediate) {
+                return Err(error);
             }
-            return Err(error);
+            note.get_or_insert(error);
         }
     }
-    Ok(None)
+    Ok(note)
+}
+
+#[cfg(target_os = "linux")]
+fn uds_directory_mode_safe(metadata: &std::fs::Metadata, socket_parent: bool) -> bool {
+    metadata.is_dir()
+        && (metadata.mode() & 0o022 == 0 || (!socket_parent && metadata.mode() & 0o1000 != 0))
 }
 
 #[cfg(target_os = "linux")]
@@ -2867,9 +2878,7 @@ fn validate_uds_directory(
     // Sticky ancestors therefore only contain a root/daemon-owned path entry;
     // another uid cannot rename that subtree, even through a writable /tmp.
     let trusted_owner = uds_owner_trusted(metadata.uid(), owner, socket_parent);
-    let trusted_mode =
-        metadata.mode() & 0o022 == 0 || (!socket_parent && metadata.mode() & 0o1000 != 0);
-    if !metadata.is_dir() || !trusted_owner || !trusted_mode {
+    if !trusted_owner || !uds_directory_mode_safe(metadata, socket_parent) {
         return Err(format!(
             "unsafe {} {}: directory must be {}owned and {}; uid={}, mode={:o}; {}",
             if socket_parent {
@@ -3359,10 +3368,31 @@ mod tests {
     fn uds_rejects_a_socket_directly_in_shared_tmp() {
         // Historical examples used /tmp/name.sock. Sticky /tmp protects an
         // owned child directory, but is not an acceptable immediate parent.
-        let error = prepare_uds_parent(Path::new("/tmp/rustbgpd-uds-boundary.sock"))
-            .err()
-            .unwrap();
+        let path = Path::new("/tmp/rustbgpd-uds-boundary.sock");
+        let error = prepare_uds_parent(path).unwrap_err();
         assert!(error.contains("unsafe socket parent /tmp"), "{error}");
+        let error = check_uds_parent_for_uid(path, 1).unwrap_err();
+        assert!(error.contains("unsafe socket parent /tmp"), "{error}");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn uds_check_continues_after_an_ownership_note() {
+        let temp = uds_test_directory();
+        let uid = temp.path().metadata().unwrap().uid();
+        if uid == 0 {
+            // Root-owned ancestors are trusted for every daemon UID.
+            return;
+        }
+        let other = uid.wrapping_add(1);
+        let child = temp.path().join("shared");
+        let path = child.join("grpc.sock");
+        let note = check_uds_parent_for_uid(&path, other).unwrap().unwrap();
+        assert!(note.contains("unsafe ancestor"), "{note}");
+        std::fs::create_dir(&child).unwrap();
+        std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o777)).unwrap();
+        let error = check_uds_parent_for_uid(&path, other).unwrap_err();
+        assert!(error.contains("unsafe socket parent"), "{error}");
     }
 
     #[cfg(target_os = "linux")]
