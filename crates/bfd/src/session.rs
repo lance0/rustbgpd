@@ -310,8 +310,9 @@ impl Session {
         if self.state == SessionState::AdminDown {
             return Vec::new();
         }
-        // RFC 5880 §6.8.18: even a peer that requested silence may now
-        // be waiting for us to initiate a new session.
+        // RFC 5880 §§6.8.1, 6.8.18: even if already Down, resume discovery
+        // without addressing a restarted peer by its old discriminator.
+        self.remote_discriminator = 0;
         self.remote_min_rx_us = 1;
         if self.state == SessionState::Down {
             let mut actions = Vec::new();
@@ -324,7 +325,6 @@ impl Session {
         // A detection timeout is a genuine liveness failure, not a remote
         // AdminDown — the BGP coupling must tear the session down.
         self.remote_admin_down = false;
-        self.remote_discriminator = 0;
         self.poll_in_progress = false;
         let mut actions = vec![
             Action::StateChanged {
@@ -733,7 +733,35 @@ mod tests {
                     }),
                     "{local:?} after RX={required}: {actions:?}"
                 );
-                assert_eq!(sent(&s.handle(Event::TxTimerExpires))[0].state, Down);
+                let tx = s.handle(Event::TxTimerExpires);
+                let resumed = sent(&tx)[0];
+                assert_eq!(resumed.state, Down);
+                assert_eq!(
+                    resumed.your_discriminator, 0,
+                    "{local:?} after {remote:?} with RX={required}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn down_after_expiry_learns_the_returning_peers_discriminator() {
+        use SessionState::{Down, Init, Up};
+        for your_discriminator in [0, cfg().local_discriminator] {
+            for returning in [0xBB, 0xCC] {
+                let (mut s, _) = Session::new(cfg()).unwrap();
+                let _ = s.handle(Event::PacketReceived(peer(Up, cfg().local_discriminator)));
+                assert_eq!(s.state(), Down);
+                assert_eq!(s.remote_discriminator(), 0xBB);
+                let _ = s.handle(Event::DetectTimerExpires);
+
+                // A delayed Down or a restarted peer can resume the handshake.
+                let mut packet = peer(Down, your_discriminator);
+                packet.my_discriminator = returning;
+                let actions = s.handle(Event::PacketReceived(packet));
+                assert_eq!(state_changes(&actions), [(Down, Init)]);
+                let tx = s.handle(Event::TxTimerExpires);
+                assert_eq!(sent(&tx)[0].your_discriminator, returning);
             }
         }
     }

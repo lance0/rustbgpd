@@ -2161,6 +2161,54 @@ fn insert_unique(map: &mut HashMap<String, Option<u8>>, key: String, hops: u8) {
     }
 }
 
+fn md5_configured_peers(value: &toml::Value) -> BTreeSet<String> {
+    let mut peers = BTreeSet::new();
+    for row in value
+        .get("neighbors")
+        .and_then(toml::Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let group = row
+            .get("peer_group")
+            .and_then(toml::Value::as_str)
+            .and_then(|name| value.get("peer_groups")?.get(name));
+        let configured = row.get("md5_password").is_some()
+            || group.is_some_and(|group| group.get("md5_password").is_some());
+        if !configured {
+            continue;
+        }
+        let address = row
+            .get("address")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default();
+        let interface = row
+            .get("interface")
+            .and_then(toml::Value::as_str)
+            .unwrap_or_default();
+        peers.insert(peer_identity(address, interface));
+    }
+    peers
+}
+
+fn md5_connect_check(
+    identity: &str,
+    state: &str,
+    stale: bool,
+    md5_configured: bool,
+) -> Option<Check> {
+    if stale || state != "Connect" || !md5_configured {
+        return None;
+    }
+    Some(Check {
+        name: format!("peer.{identity}.md5_password"),
+        status: CheckStatus::Warn,
+        detail: format!(
+            "peer {identity} has TCP MD5 configured and is in Connect; confirm the MD5 password matches on both sides (the password is not printed). The kernel drops mismatched packets before BGP can send a NOTIFICATION. Run 'nstat -az TcpExtTCPMD5Failure' to check for a rising count."
+        ),
+    })
+}
+
 fn gtsm_inventory(value: &toml::Value) -> GtsmInventory {
     let mut inventory = GtsmInventory::default();
     for row in value
@@ -5368,6 +5416,7 @@ async fn run_with_deadlines(
                         .as_ref()
                         .and(effective_config.as_ref())
                         .map(gtsm_inventory);
+                    let md5_peers = effective_config.as_ref().map(md5_configured_peers);
                     let transitions = last_transition_by_peer(&session_events);
                     let losses = last_loss_by_peer(&session_events);
                     let admin_states = latest_admin_state_by_peer(&session_events);
@@ -5606,6 +5655,16 @@ async fn run_with_deadlines(
                             session_evidence,
                             gtsm.as_ref(),
                             admin_enabled.as_ref(),
+                        ) {
+                            reporter.record(check.name, check.status, check.detail)?;
+                        }
+                        if let Some(check) = md5_connect_check(
+                            &record.identity,
+                            &record.support.state,
+                            record.support.stale,
+                            md5_peers
+                                .as_ref()
+                                .is_some_and(|peers| peers.contains(&record.identity)),
                         ) {
                             reporter.record(check.name, check.status, check.detail)?;
                         }
@@ -6833,6 +6892,41 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         assert_eq!(checks.len(), 1);
         assert!(checks[0].status == CheckStatus::Ok);
         assert!(checks[0].detail.contains("Established"));
+    }
+
+    #[test]
+    fn md5_connect_check_names_password_and_kernel_failure_without_secret() {
+        let document: toml::Value = toml::from_str(
+            r#"
+[peer_groups.edge]
+md5_password = "<redacted>"
+[[neighbors]]
+address = "192.0.2.2"
+remote_asn = 65002
+peer_group = "edge"
+[[neighbors]]
+address = "192.0.2.3"
+remote_asn = 65003
+"#,
+        )
+        .unwrap();
+        let peers = md5_configured_peers(&document);
+        assert!(peers.contains("192.0.2.2"));
+        assert!(!peers.contains("192.0.2.3"));
+
+        let check = md5_connect_check("192.0.2.2", "Connect", false, true)
+            .expect("MD5 peer in Connect gets an advisory");
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(check.detail.contains("both sides"), "{}", check.detail);
+        assert!(
+            check.detail.contains("nstat -az TcpExtTCPMD5Failure"),
+            "{}",
+            check.detail
+        );
+        assert!(!check.detail.contains("<redacted>"), "{}", check.detail);
+        assert!(md5_connect_check("192.0.2.2", "Connect", true, true).is_none());
+        assert!(md5_connect_check("192.0.2.2", "Established", false, true).is_none());
+        assert!(md5_connect_check("192.0.2.2", "Connect", false, false).is_none());
     }
 
     /// Load-bearing max-prefix hold-down proof: deleting the countdown branch

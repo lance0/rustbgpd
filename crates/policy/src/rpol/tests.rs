@@ -1932,6 +1932,21 @@ fn unknown_community_set_suggests() {
 }
 
 #[test]
+fn as_set_in_as_path_contains_points_to_loop() {
+    let (_, rendered) = diagnostics_of(
+        "asn-set bogon-asns { 64512, 65535 }
+         policy p { term t { if route.as-path contains bogon-asns { reject } accept } }",
+    );
+    assert!(rendered.contains("`contains` takes one AS"), "{rendered}");
+    let loop_text = "for asn in route.as-path { if asn in bogon-asns { reject } }";
+    assert!(rendered.contains(loop_text), "{rendered}");
+    compile_ok(&format!(
+        "asn-set bogon-asns {{ 64512, 65535 }}
+         policy p {{ term t {{ {loop_text} accept }} }}"
+    ));
+}
+
+#[test]
 fn unknown_asn_set_suggests() {
     let (_, rendered) = diagnostics_of(
         "asn-set peers { 64500 }

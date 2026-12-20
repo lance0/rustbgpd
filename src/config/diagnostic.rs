@@ -186,7 +186,17 @@ fn unknown_field_label(source: &str, offset: usize, message: &str) -> Option<Str
     // rather than a table-name heuristic: statements also occur in inline
     // arrays and quoted or dotted TOML tables.
     let policy_statement = candidates.clone().any(|key| key == "match_as_path");
-    let suggestions = rustbgpd_policy::rpol::closest_matches(name, candidates, 3);
+    let mut suggestions = rustbgpd_policy::rpol::closest_matches(name, candidates.clone(), 3);
+    if suggestions.is_empty() {
+        suggestions = candidates
+            .filter(|candidate| {
+                candidate
+                    .strip_prefix(name)
+                    .is_some_and(|rest| rest.starts_with('_'))
+            })
+            .take(3)
+            .collect();
+    }
     let mut label = if let Some((last, head)) = suggestions.split_last() {
         let alternatives = if head.is_empty() {
             format!("`{last}`")
@@ -1212,6 +1222,36 @@ error: failed to parse config
    | ^^^^^^^^^^^^^^^^^^ unknown field `route_server_clint` in [[neighbors]]; \
 did you mean `route_server_client`?"
         );
+    }
+
+    #[test]
+    fn route_server_neighbor_key_suggests_route_server_client() {
+        let source = "\
+[global]
+asn = 65000
+router_id = \"1.2.3.4\"
+listen_port = 179
+
+[global.telemetry]
+prometheus_addr = \"0.0.0.0:9090\"
+log_format = \"json\"
+
+[[neighbors]]
+address = \"10.0.0.1\"
+remote_asn = 65001
+route_server = true
+";
+        let err: ConfigError = toml::from_str::<super::super::Config>(source)
+            .unwrap_err()
+            .into();
+        let rendered = render_diagnostic(source, "config.toml", &err).unwrap();
+        assert!(
+            rendered.contains(
+                "unknown field `route_server` in [[neighbors]]; did you mean `route_server_client`?"
+            ),
+            "got: {rendered}"
+        );
+        assert!(!rendered.contains("expected one of"), "got: {rendered}");
     }
 
     #[test]

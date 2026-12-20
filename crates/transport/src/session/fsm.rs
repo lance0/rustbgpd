@@ -377,6 +377,18 @@ impl PeerSession {
         notification: &rustbgpd_wire::NotificationMessage,
         shutdown_reason: Option<&str>,
     ) {
+        self.record_notification_cause_with_detail(direction, notification, shutdown_reason, None);
+    }
+
+    /// Record the notification cause, appending a local diagnostic detail to
+    /// `last_error` when present (for example rejected OPEN identifiers).
+    pub(super) fn record_notification_cause_with_detail(
+        &mut self,
+        direction: SessionNotificationDirection,
+        notification: &rustbgpd_wire::NotificationMessage,
+        shutdown_reason: Option<&str>,
+        detail: Option<&str>,
+    ) {
         let inner_hard_reset_maintenance = notification.subcode == cease_subcode::HARD_RESET
             && notification.data.len() >= 2
             && notification.data[0] == NotificationCode::Cease.as_u8()
@@ -400,13 +412,17 @@ impl PeerSession {
             notification.subcode,
             notification_description(notification)
         );
+        let last_error_cause = match detail {
+            Some(detail) => format!("{cause}: {}", sanitized_notification_reason(detail)),
+            None => cause.clone(),
+        };
         self.teardown_cause = Some(match shutdown_reason {
             Some(reason) => format!("{cause}: \"{}\"", sanitized_notification_reason(reason)),
             None => cause.clone(),
         });
         self.notification_ended_connection = true;
         if !local_maintenance {
-            self.set_last_error(cause);
+            self.set_last_error(last_error_cause);
         }
     }
 
@@ -993,6 +1009,7 @@ impl PeerSession {
             if hard_reset_notification_in_actions(&actions) {
                 self.sent_hard_reset = true;
             }
+            let open_detail = open_rejection_detail_for_batch(&event, &actions, &self.config.peer);
             // Classify before executing the batch: some FSM paths publish
             // SessionDown before their SendNotification action. This observes
             // the batch without changing protocol action order.
@@ -1028,9 +1045,16 @@ impl PeerSession {
                         event,
                         Event::AdministrativeReset { .. } | Event::ManualStop { .. }
                     ));
-            let follow_up = self.execute_actions(actions).await;
+            let follow_up = self
+                .execute_actions_with_open_detail(actions, open_detail.as_deref())
+                .await;
             pending.extend(follow_up);
         }
+    }
+
+    /// Execute a batch of FSM actions, returning any follow-up events.
+    pub(super) async fn execute_actions(&mut self, actions: Vec<Action>) -> Vec<Event> {
+        self.execute_actions_with_open_detail(actions, None).await
     }
 
     /// Execute a batch of FSM actions, returning any follow-up events.
@@ -1040,7 +1064,11 @@ impl PeerSession {
         clippy::too_many_lines,
         reason = "central FSM action interpreter is kept together to preserve ordering invariants"
     )]
-    pub(super) async fn execute_actions(&mut self, actions: Vec<Action>) -> Vec<Event> {
+    async fn execute_actions_with_open_detail(
+        &mut self,
+        actions: Vec<Action>,
+        open_detail: Option<&str>,
+    ) -> Vec<Event> {
         let mut follow_up = Vec::new();
         // Decode-error batches can put SessionDown before SendNotification.
         // Prepare its final bytes while peer receive limits and BMP context
@@ -1162,12 +1190,13 @@ impl PeerSession {
                     self.log_notification(
                         SessionNotificationDirection::Sent,
                         &notif,
-                        shutdown_reason.as_deref(),
+                        shutdown_reason.as_deref().or(open_detail),
                     );
-                    self.record_notification_cause(
+                    self.record_notification_cause_with_detail(
                         SessionNotificationDirection::Sent,
                         &notif,
                         shutdown_reason.as_deref(),
+                        open_detail,
                     );
                     // RFC 8538: track outbound Hard Reset to bypass GR
                     if code == NotificationCode::Cease && subcode == cease_subcode::HARD_RESET {
@@ -2101,6 +2130,60 @@ impl PeerSession {
                 }
             }
         }
+    }
+}
+
+/// Describe a rejected OPEN action's identifying values for logs and the
+/// neighbor's last-error text.
+fn open_rejection_detail_for_batch(
+    event: &Event,
+    actions: &[Action],
+    config: &rustbgpd_fsm::PeerConfig,
+) -> Option<String> {
+    let Event::OpenReceived(open) = event else {
+        return None;
+    };
+    let notification = actions.iter().find_map(|action| match action {
+        Action::SendNotification(notification) => Some(notification),
+        _ => None,
+    })?;
+    if notification.code != NotificationCode::OpenMessage {
+        return None;
+    }
+    let peer_asn = open.four_byte_as();
+    match notification.subcode {
+        rustbgpd_wire::notification::open_subcode::BAD_PEER_AS => {
+            let expected = if config.remote_asn_external {
+                format!("any AS except local AS {}", config.local_asn)
+            } else if config.remote_asn == 0 {
+                "a nonzero AS".to_string()
+            } else {
+                format!("AS {}", config.remote_asn)
+            };
+            Some(if open.my_as == 0 && peer_asn != 0 {
+                format!(
+                    "peer sent AS 0 in the OPEN header and AS {peer_asn} in the 4-octet AS capability, expected {expected}"
+                )
+            } else if peer_asn == 0 {
+                format!("peer sent AS {peer_asn} (AS 0 is invalid), expected {expected}")
+            } else {
+                format!("peer sent AS {peer_asn}, expected {expected}")
+            })
+        }
+        rustbgpd_wire::notification::open_subcode::BAD_BGP_IDENTIFIER
+            if open.bgp_identifier.is_unspecified() =>
+        {
+            Some("peer sent router ID 0.0.0.0, expected a nonzero router ID".to_string())
+        }
+        rustbgpd_wire::notification::open_subcode::BAD_BGP_IDENTIFIER
+            if peer_asn == config.local_asn && open.bgp_identifier == config.local_router_id =>
+        {
+            Some(format!(
+                "peer sent router ID {}, matching local router ID {}",
+                open.bgp_identifier, config.local_router_id
+            ))
+        }
+        _ => None,
     }
 }
 
