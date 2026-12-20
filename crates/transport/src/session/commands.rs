@@ -1871,6 +1871,9 @@ impl PeerSession {
                     self.stop_requested = false;
                     self.clear_reconnect_streak();
                     self.start_after_rib_admission().await;
+                } else if self.fsm.state() == SessionState::Established {
+                    // BFD permits the next dial again. Do not restart this one.
+                    self.stop_requested = false;
                 }
                 ControlFlow::Continue(())
             }
@@ -1890,9 +1893,15 @@ impl PeerSession {
                 self.manual_stop(reason, false).await;
                 ControlFlow::Continue(())
             }
-            PeerCommand::BfdDown => {
+            PeerCommand::BfdWithhold | PeerCommand::BfdDown => {
                 self.stop_requested = true;
                 self.reconnect_timer = None;
+                if matches!(cmd, PeerCommand::BfdWithhold) {
+                    if self.fsm.state() != SessionState::Established {
+                        self.drive_fsm(Event::BfdDown).await;
+                    }
+                    return ControlFlow::Continue(());
+                }
                 // Before OPEN the FSM stops silently, without a SessionDown
                 // action. End only the previous session's retained routes.
                 if matches!(

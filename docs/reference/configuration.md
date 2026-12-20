@@ -2036,8 +2036,8 @@ bfd = { profile = "fast" }
 
 In **non-strict** mode (default) BGP establishes normally and a later BFD-down
 tears it down faster than the hold timer; recovery re-establishes. In **strict**
-mode the BGP session is withheld (on both the active-open and inbound paths)
-until BFD first reaches Up.
+mode both incoming and outgoing BGP connections wait for BFD to reach `Up`,
+except during a remote administrative shutdown.
 
 A **remote `AdminDown`** — the peer *administratively disabling* BFD — is treated
 per RFC 5882 §4.1 as administrative, not a liveness failure: the BGP adjacency is
@@ -2048,13 +2048,27 @@ stays `Down` in this case — the remote-AdminDown cause is tracked separately �
 `GetBfdSessions` still shows `Down` and reports
 `remote_administrative_down = true`; the BGP coupling uses that cause to permit
 BGP.) In non-strict mode, a detection timeout or remote-signaled `Down` tears
-BGP down only after BFD reached `Up`; a handshake timeout does not. Strict
-mode keeps BGP withheld. If the remote clears `AdminDown` while BFD remains
-`Down`, its administrative permit ends in both modes. A local operator disable
-or delete stops BGP through the normal neighbor lifecycle. Disabling a
-neighbor also drains BFD, even if the BGP stop command fails. The command
-still reports the failure. A disabled neighbor retains no BFD hold across
-reload. On re-enable, strict mode waits for a fresh BFD handshake.
+BGP down only after BFD reached `Up`; a handshake timeout does not. If the
+remote clears `AdminDown` while BFD remains `Down`, its administrative permit
+ends in both modes and BGP is torn down.
+
+When the peer ends `AdminDown` and BFD enters `Init`, strict mode applies
+again:
+
+- New incoming connections are refused and outgoing attempts stop.
+- A primary BGP handshake in `OpenSent` or `OpenConfirm` closes with
+  Cease/BFD Down (6/10, wrapped in Hard Reset if Notification GR was
+  negotiated). A pending collision candidate uses Cease/Connection
+  Collision Resolution (6/7) instead.
+- An `Established` session stays up. If it disconnects, it waits for BFD
+  `Up` or another remote `AdminDown` before reconnecting. If BFD times out
+  in `Init`, the session closes with Cease/BFD Down.
+
+A local operator disable or delete stops BGP through the normal neighbor
+lifecycle. Disabling a neighbor also drains BFD, even if the BGP stop
+command fails. The command still reports the failure. A disabled neighbor
+retains no BFD hold across reload. On re-enable, strict mode waits for a
+fresh BFD handshake.
 
 A control packet selects its session by Your Discriminator (RFC 5880 §6.8.6),
 whatever its source address. Local discriminators are random, unique and

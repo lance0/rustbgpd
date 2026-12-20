@@ -2410,12 +2410,15 @@ or finite.
   previously reused for this cause. The data field is empty: RFC 9384
   defines no reason string for the subcode, so the RFC 9003 shutdown
   communication is neither attached on send nor extracted on receipt.
-- **Only a genuine transition triggers it.** BFD reporting Down or
-  AdminDown for a session that was already held down — a level re-report or
-  resync ack — is release-only and never tears BGP down. A freshly
-  (re)started BFD session legitimately starts Down, so treating a level
-  report as an event would flap every non-strict peer at startup. Only a
-  real Up→Down transition reaches the FSM as a BFD Down event.
+- **When the daemon sends it.** An Up→Down failure tears down BGP, as
+  does the end of a remote administrative permit while BFD remains Down.
+  A repeated Down report for an unchanged session is not a new failure.
+  In strict mode, a timeout from Init also tears down BGP, even if BFD
+  never reached Up. Switching a live strict neighbor to another configured
+  BFD profile can send the same Cease: the replacement BFD session starts
+  Down and must permit BGP again. If remote AdminDown ends and BFD enters
+  Init, a BGP handshake closes with this Cease but an already established
+  BGP session stays up.
 - **Handshake states, not just Established.** BFD Down in OpenSent or
   OpenConfirm also sends the typed Cease, and uniquely among failed
   handshakes it emits `SessionDown` so the shared transport teardown path

@@ -14,6 +14,7 @@ use rustbgpd_rib::{PeerExportPolicyRestoreReceipt, RibCommandError};
 use rustbgpd_transport::{PeerCommand, SessionIdentity, SessionRole, SessionTaskExitNotice};
 
 use crate::bfd_runtime::BfdStateChangeSender;
+use crate::peer_manager::bfd::{BfdHold, BfdIntent};
 use crate::peer_manager::policy::PolicySnapshotFailureKind;
 
 #[derive(Default)]
@@ -804,7 +805,14 @@ async fn due_bfd_down_retry_is_delivered_at_a_walk_seam() {
         } = lab(3);
         let (mut mgr, states) = couple_bfd(mgr, peers[2]);
         mgr.mark_bfd_withheld(peers[2]);
-        mgr.schedule_bfd_retry(peers[2], start);
+        mgr.schedule_bfd_retry(
+            peers[2],
+            if start {
+                BfdIntent::Start
+            } else {
+                BfdIntent::Down
+            },
+        );
         if in_generation {
             begin_generation(&mut mgr);
         }
@@ -2919,7 +2927,11 @@ async fn bfd_up_handled_before_a_held_peers_task_exit_starts_the_replacement() {
             watch::channel(crate::bfd_runtime::BfdRuntimeConfig::default());
         let (states, states_rx) = crate::bfd_runtime::state_change_channel();
         let mut mgr = mgr.with_bfd_coupling(desired_tx, states_rx, configured);
-        mgr.bfd_coupling.as_mut().unwrap().held_down.insert(peer);
+        mgr.bfd_coupling
+            .as_mut()
+            .unwrap()
+            .held_down
+            .insert(peer, BfdHold::Failure);
         desired_rx.mark_unchanged();
         if in_generation {
             begin_generation(&mut mgr);
@@ -3082,7 +3094,11 @@ async fn held_bfd_peer() -> (PeerManager, IpAddr, TcpListener) {
         .unwrap()
         .transport_config
         .remote_addr = listener.local_addr().unwrap();
-    mgr.bfd_coupling.as_mut().unwrap().held_down.insert(peer);
+    mgr.bfd_coupling
+        .as_mut()
+        .unwrap()
+        .held_down
+        .insert(peer, BfdHold::Failure);
     tokio::spawn(async move {
         while let Some(update) = recv_after_clean_restore(&mut rib_rx).await {
             answer(update);
@@ -3100,7 +3116,7 @@ async fn held_bfd_peer() -> (PeerManager, IpAddr, TcpListener) {
 #[tokio::test]
 async fn a_start_retry_moves_to_the_replacement_inside_a_generation() {
     let (mut mgr, peer, listener) = held_bfd_peer().await;
-    mgr.schedule_bfd_retry(peer, true);
+    mgr.schedule_bfd_retry(peer, BfdIntent::Start);
     begin_generation(&mut mgr);
     let crashed = mgr.peers[&key(peer)].session_id();
     mgr.handle_session_notification(task_exited(&mgr, peer))
@@ -3127,9 +3143,13 @@ async fn an_owed_start_goes_to_the_replacement_at_once() {
     for relaxed in [false, true] {
         let (mut mgr, peer, listener) = held_bfd_peer().await;
         if relaxed {
-            mgr.mark_bfd_withheld(peer);
+            mgr.bfd_coupling
+                .as_mut()
+                .unwrap()
+                .held_down
+                .insert(peer, BfdHold::Initial);
         } else {
-            mgr.schedule_bfd_retry(peer, true);
+            mgr.schedule_bfd_retry(peer, BfdIntent::Start);
         }
         mgr.handle_session_notification(task_exited(&mgr, peer))
             .await;
