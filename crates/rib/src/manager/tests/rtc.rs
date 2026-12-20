@@ -146,6 +146,139 @@ async fn rtc_default_nlri_stored() {
     handle.await.unwrap();
 }
 
+async fn announce_preferred_default(tx: &mpsc::Sender<RibUpdate>, addr: Ipv4Addr) {
+    let mut route = make_rtc_rib_route(addr, 0, 200);
+    route.nlri = rustbgpd_wire::RtcNlri::DEFAULT;
+    tx.send(RibUpdate::RtcRoutesReceived {
+        session_id: 0,
+        peer: peer_v4(addr),
+        announced: vec![route],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+}
+
+fn assert_local_default(update: &OutboundRouteUpdate) {
+    assert_eq!(update.rtc_withdraw, []);
+    assert_eq!(update.rtc_announce.len(), 1);
+    let route = &update.rtc_announce[0];
+    assert!(route.nlri.is_default());
+    assert_eq!(route.origin_type, crate::route::RouteOrigin::Local);
+}
+
+#[tokio::test]
+async fn preferred_default_does_not_withdraw_our_interest_or_share_the_peers_filter() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    tx.send(registering_peer_up(peer_v4(source), 0))
+        .await
+        .unwrap();
+    let vpn = make_vpn_rib_route_with_rts(source, 60, vec![rt(100)]);
+    let key = vpn.key();
+    tx.send(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: peer_v4(source),
+        announced: vec![vpn],
+        withdrawn: vec![],
+    })
+    .await
+    .unwrap();
+
+    let a = Ipv4Addr::new(10, 0, 0, 2);
+    let b = Ipv4Addr::new(10, 0, 0, 3);
+    let mut first = vpn_rtc_peer_up(&tx, peer_v4(a)).await;
+    let mut second = vpn_rtc_peer_up(&tx, peer_v4(b)).await;
+    drain_strict_vpn_rtc_initial_dump(&mut first).await;
+    drain_strict_vpn_rtc_initial_dump(&mut second).await;
+
+    for (addr, out) in [(a, &mut first), (b, &mut second)] {
+        announce_preferred_default(&tx, addr).await;
+        let update = next_update(out).await;
+        assert!(update.rtc_withdraw.is_empty(), "lost our default to {addr}");
+        assert!(update.rtc_announce.is_empty());
+        assert_eq!(update.vpn_announce.len(), 1);
+        assert_eq!(update.vpn_announce[0].key(), key);
+    }
+
+    // Only A stops receiving the VPN route. Both still have our wildcard.
+    tx.send(RibUpdate::RtcRoutesReceived {
+        session_id: 0,
+        peer: peer_v4(a),
+        announced: vec![],
+        withdrawn: vec![crate::route::RtcRibRouteKey {
+            nlri: rustbgpd_wire::RtcNlri::DEFAULT,
+            path_id: 0,
+        }],
+    })
+    .await
+    .unwrap();
+    let update = next_update(&mut first).await;
+    assert_eq!(update.vpn_withdraw, vec![key]);
+    assert_eq!(update.rtc_withdraw, []);
+    assert!(update.rtc_announce.is_empty());
+    let best = query_rtc_routes(&tx).await;
+    assert_eq!(best[0].origin_type, crate::route::RouteOrigin::Local);
+    assert!(first.try_recv().is_err());
+    assert!(second.try_recv().is_err());
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn preferred_default_already_present_when_local_default_originates() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    // Register a receive-only source to exercise the reverse insertion order.
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    tx.send(registering_peer_up(peer_v4(source), 0))
+        .await
+        .unwrap();
+    announce_preferred_default(&tx, source).await;
+    assert_eq!(query_rtc_routes(&tx).await[0].peer, peer_v4(source));
+
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let mut out = rtc_peer_up(&tx, target, true, false).await;
+    assert_local_default(&next_update(&mut out).await);
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
+#[tokio::test]
+async fn preferred_default_does_not_replace_local_default_on_refresh() {
+    let (tx, rx) = mpsc::channel(64);
+    let manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    let handle = tokio::spawn(manager.run());
+
+    let addr = Ipv4Addr::new(10, 0, 0, 1);
+    let peer = peer_v4(addr);
+    let mut out = rtc_peer_up(&tx, peer, false, false).await;
+    drain_rtc_initial_dump(&mut out).await;
+    announce_preferred_default(&tx, addr).await;
+    tx.send(RibUpdate::RouteRefreshRequest {
+        queued: Arc::default(),
+        session_id: 0,
+        peer,
+        afi: Afi::Ipv4,
+        safi: Safi::RtConstrain,
+    })
+    .await
+    .unwrap();
+    let replay = next_update(&mut out).await;
+    assert_local_default(&replay);
+    assert_eq!(replay.end_of_rib, rtc_sendable());
+
+    drop(tx);
+    handle.await.unwrap();
+}
+
 /// RFC 4684 §3.2: RTC routes reflect between iBGP RR clients through the
 /// shared reflection machinery (`ORIGINATOR_ID` / `CLUSTER_LIST` are
 /// attached by transport's `prepare_outbound_attributes_rtc`, pinned in
