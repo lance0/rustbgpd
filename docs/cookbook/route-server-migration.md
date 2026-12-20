@@ -37,7 +37,9 @@ rbgp diff advertised --neighbor 198.51.100.2 --against bird-member.ndjson
 
 The importer covers local AS, router-id, neighbors (address, remote AS,
 description), peer groups, address families, hold timers, max-prefix
-limits, and administrative-down state: BIRD `disabled`, FRR
+limits and actions (BIRD `block`/`warn`/`disable` and FRR `warning-only`;
+BIRD `restart` and other trailing limit options emit a review warning),
+and administrative-down state: BIRD `disabled`, FRR
 `neighbor X shutdown [message ...]` and GoBGP `admin-down` become
 [`admin_down`](../reference/configuration.md#administrative-down-admin_down). MD5/auth presence is flagged but secrets are never imported. BIRD
 filters, FRR route-maps/prefix-lists, and GoBGP policy-definitions are

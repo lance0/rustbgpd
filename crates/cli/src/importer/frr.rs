@@ -6,7 +6,7 @@
 //! attachments) are reported for `.rpol` hand-translation, never
 //! guessed at.
 
-use super::{GENERIC_GUIDANCE, Group, Model, Neighbor, RPOL_GUIDANCE, Skip};
+use super::{GENERIC_GUIDANCE, Group, MaxPrefixAction, Model, Neighbor, RPOL_GUIDANCE, Skip};
 
 /// Top-level daemon boilerplate with no BGP-structural content.
 const BENIGN_TOP: &[&str] = &[
@@ -354,11 +354,9 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
             Some(Af::V6) => entry(model, &peer, line).family("ipv6_unicast"),
             _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
         },
-        ["maximum-prefix", limit, ..] => match (af, limit.parse::<u32>()) {
-            (Some(Af::V4), Ok(limit)) => entry(model, &peer, line).max_prefixes(limit, false),
-            (Some(Af::V6), Ok(limit)) => entry(model, &peer, line).max_prefixes(limit, true),
-            _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
-        },
+        ["maximum-prefix", limit, rest @ ..] => {
+            apply_maximum_prefix(model, line, text, &peer, af, limit, rest);
+        }
         [
             "route-map" | "prefix-list" | "filter-list" | "distribute-list" | "unsuppress-map",
             ..,
@@ -366,6 +364,64 @@ fn neighbor_line(model: &mut Model, line: usize, text: &str, rest: &str, af: Opt
             skip(model, line, text.to_owned(), RPOL_GUIDANCE);
         }
         _ => skip(model, line, text.to_owned(), GENERIC_GUIDANCE),
+    }
+}
+
+/// Translate `neighbor <peer> maximum-prefix <limit> [rest...]` for v4/v6 AFs.
+fn apply_maximum_prefix(
+    model: &mut Model,
+    line: usize,
+    text: &str,
+    peer: &str,
+    af: Option<&Af>,
+    limit: &str,
+    rest: &[&str],
+) {
+    let (Some(Af::V4 | Af::V6), Ok(limit)) = (af, limit.parse::<u32>()) else {
+        skip(model, line, text.to_owned(), GENERIC_GUIDANCE);
+        return;
+    };
+    let ipv6 = matches!(af, Some(Af::V6));
+    let action = match rest {
+        [] => MaxPrefixAction::Shutdown,
+        ["warning-only"] => MaxPrefixAction::Warning,
+        other => {
+            let has_warning_only = other.contains(&"warning-only");
+            let dropped_vec: Vec<&str> = other
+                .iter()
+                .copied()
+                .filter(|token| !has_warning_only || *token != "warning-only")
+                .collect();
+            let dropped = if dropped_vec.is_empty() {
+                other.join(" ")
+            } else {
+                dropped_vec.join(" ")
+            };
+            model.warnings.push(format!(
+                "neighbor {peer}: line {line}: `maximum-prefix` option(s) `{dropped}` \
+                 are outside the structural subset; dropped — review max-prefix \
+                 thresholds/restart settings by hand"
+            ));
+            if has_warning_only {
+                MaxPrefixAction::Warning
+            } else {
+                MaxPrefixAction::Shutdown
+            }
+        }
+    };
+    entry(model, peer, line).max_prefixes(limit, ipv6);
+    let prev = entry(model, peer, line).set_max_prefix_action(action);
+    if let Some(existing) = prev
+        && existing != action
+    {
+        model.warnings.push(format!(
+            "neighbor {peer}: line {line}: `maximum-prefix` action \"{}\" \
+             conflicts with earlier \"{}\" on another address family (rustbgpd has \
+             one `max_prefix_action` per neighbor/group); keeping \"{}\"",
+            action.as_str(),
+            existing.as_str(),
+            existing.as_str(),
+        ));
     }
 }
 
@@ -450,6 +506,18 @@ impl Entry<'_> {
             *v6 = Some(limit);
         } else {
             *v4 = Some(limit);
+        }
+    }
+    fn set_max_prefix_action(self, action: MaxPrefixAction) -> Option<MaxPrefixAction> {
+        let slot = match self {
+            Entry::Group(g) => &mut g.max_prefix_action,
+            Entry::Neighbor(n) => &mut n.max_prefix_action,
+        };
+        if let Some(existing) = *slot {
+            Some(existing)
+        } else {
+            *slot = Some(action);
+            None
         }
     }
 }

@@ -7,7 +7,7 @@
 //! `import filter { ... }`, `export where ...`) is reported for `.rpol`
 //! hand-translation, never guessed at.
 
-use super::{GENERIC_GUIDANCE, Group, Model, Neighbor, RPOL_GUIDANCE, Skip};
+use super::{GENERIC_GUIDANCE, Group, MaxPrefixAction, Model, Neighbor, RPOL_GUIDANCE, Skip};
 
 const INCLUDE_GUIDANCE: &str = "BIRD imports are deliberately single-file; flatten all referenced \
                                  files into one source before importing";
@@ -189,6 +189,7 @@ struct BgpAcc {
     families: Vec<String>,
     max_prefixes_ipv4_unicast: Option<u32>,
     max_prefixes_ipv6_unicast: Option<u32>,
+    max_prefix_action: Option<MaxPrefixAction>,
     auth_present: bool,
     admin_down: Option<bool>,
 }
@@ -408,6 +409,22 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, line: usize, text: &str) {
         // `local as N;` and `local <ip> as N;`
         ["local", rest @ ..] if rest.len() >= 2 && rest[rest.len() - 2] == "as" => {
             if let Ok(asn) = rest[rest.len() - 1].parse::<u32>() {
+                let prefix = &rest[..rest.len() - 2];
+                let dropped = match prefix {
+                    [] => None,
+                    [only] if only.parse::<std::net::IpAddr>().is_ok() => None,
+                    [first, extra @ ..] if first.parse::<std::net::IpAddr>().is_ok() => {
+                        Some(extra.join(" "))
+                    }
+                    other => Some(other.join(" ")),
+                };
+                if let Some(dropped) = dropped {
+                    model.warnings.push(format!(
+                        "{}: line {line}: `local` option(s) `{dropped}` are outside the \
+                         structural subset; dropped — carry over by hand if needed",
+                        scope(acc)
+                    ));
+                }
                 match model.local_asn {
                     Some(existing) if existing != asn => model.warnings.push(format!(
                         "{}: local AS {asn} differs from previously seen {existing}; \
@@ -428,6 +445,14 @@ fn bgp_stmt(model: &mut Model, acc: &mut BgpAcc, line: usize, text: &str) {
         ),
         ["neighbor", rest @ ..] if rest.len() >= 3 && rest[rest.len() - 2] == "as" => {
             if let Ok(asn) = rest[rest.len() - 1].parse::<u32>() {
+                if rest.len() > 3 {
+                    let dropped = rest[1..rest.len() - 2].join(" ");
+                    model.warnings.push(format!(
+                        "{}: line {line}: `neighbor` option(s) `{dropped}` are outside the \
+                         structural subset; dropped — carry over by hand if needed",
+                        scope(acc)
+                    ));
+                }
                 acc.address = Some(rest[0].to_owned());
                 acc.remote_asn = Some(asn);
                 acc.line = line;
@@ -492,8 +517,32 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
                 "BIRD retained {direction} table is operational state; no rustbgpd policy translation is needed"
             ),
         ),
-        ["import", "limit", value, ..] => {
+        ["import", "limit", value, rest @ ..] => {
             if let Ok(limit) = value.parse::<u32>() {
+                let parsed_action = match rest {
+                    // BIRD 2/3 default when no action is specified is `disable`,
+                    // which matches rustbgpd's default `shutdown`.
+                    [] | ["action", "disable"] => Some(MaxPrefixAction::Shutdown),
+                    ["action", "block"] => Some(MaxPrefixAction::Block),
+                    ["action", "warn"] => Some(MaxPrefixAction::Warning),
+                    ["action", "restart"] => {
+                        model.warnings.push(format!(
+                            "{acc_scope}: line {line}: `import limit {value} action restart` \
+                             has no fixed restart delay to translate; kept the limit with \
+                             default shutdown action — set `max_prefix_restart_seconds` by hand \
+                             if automatic restart is wanted"
+                        ));
+                        Some(MaxPrefixAction::Shutdown)
+                    }
+                    other => {
+                        let tail = other.join(" ");
+                        model.warnings.push(format!(
+                            "{acc_scope}: line {line}: unrecognized `import limit` tail `{tail}`; \
+                             kept the limit with default shutdown action — review `max_prefix_action` by hand"
+                        ));
+                        None
+                    }
+                };
                 if let Some(Frame::Bgp(acc)) =
                     stack.iter_mut().rev().find(|f| matches!(f, Frame::Bgp(_)))
                 {
@@ -502,10 +551,31 @@ fn channel_stmt(model: &mut Model, stack: &mut [Frame], ipv6: bool, line: usize,
                     } else {
                         acc.max_prefixes_ipv4_unicast = Some(limit);
                     }
+                    if let Some(action) = parsed_action {
+                        match acc.max_prefix_action {
+                            None => acc.max_prefix_action = Some(action),
+                            Some(existing) if existing != action => {
+                                model.warnings.push(format!(
+                                    "{acc_scope}: line {line}: `import limit` action \"{}\" \
+                                     conflicts with earlier \"{}\" on another channel (rustbgpd \
+                                     has one `max_prefix_action` per neighbor/group); keeping \"{}\"",
+                                    action.as_str(),
+                                    existing.as_str(),
+                                    existing.as_str(),
+                                ));
+                            }
+                            Some(_) => {}
+                        }
+                    }
                 }
                 return;
             }
-            skip(model, line, text, GENERIC_GUIDANCE);
+            skip(
+                model,
+                line,
+                &format!("{acc_scope}: {text}"),
+                GENERIC_GUIDANCE,
+            );
         }
         ["import" | "export", ..] => {
             skip(model, line, &format!("{acc_scope}: {text}"), RPOL_GUIDANCE);
@@ -537,6 +607,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
             families: acc.families,
             max_prefixes_ipv4_unicast: acc.max_prefixes_ipv4_unicast,
             max_prefixes_ipv6_unicast: acc.max_prefixes_ipv6_unicast,
+            max_prefix_action: acc.max_prefix_action,
             auth_present: acc.auth_present,
             admin_down: acc.admin_down,
             admin_down_reason: None,
@@ -562,6 +633,7 @@ fn finalize_bgp(model: &mut Model, acc: BgpAcc) {
         families: acc.families,
         max_prefixes_ipv4_unicast: acc.max_prefixes_ipv4_unicast,
         max_prefixes_ipv6_unicast: acc.max_prefixes_ipv6_unicast,
+        max_prefix_action: acc.max_prefix_action,
         auth_present: acc.auth_present,
         admin_down: acc.admin_down,
         admin_down_reason: None,

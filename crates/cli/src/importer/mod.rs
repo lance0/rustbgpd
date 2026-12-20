@@ -81,6 +81,25 @@ pub struct Model {
     pub warnings: Vec<String>,
 }
 
+/// Action taken when a peer's max-prefix limit is reached.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MaxPrefixAction {
+    Shutdown,
+    Block,
+    Warning,
+}
+
+impl MaxPrefixAction {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Shutdown => "shutdown",
+            Self::Block => "block",
+            Self::Warning => "warning",
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct Group {
     pub name: String,
@@ -92,6 +111,7 @@ pub struct Group {
     pub families: Vec<String>,
     pub max_prefixes_ipv4_unicast: Option<u32>,
     pub max_prefixes_ipv6_unicast: Option<u32>,
+    pub max_prefix_action: Option<MaxPrefixAction>,
     /// Source configures MD5/auth on the group. Never carries the secret.
     pub auth_present: bool,
     /// Source keeps the group's sessions administratively down.
@@ -112,6 +132,7 @@ pub struct Neighbor {
     pub families: Vec<String>,
     pub max_prefixes_ipv4_unicast: Option<u32>,
     pub max_prefixes_ipv6_unicast: Option<u32>,
+    pub max_prefix_action: Option<MaxPrefixAction>,
     /// Source configures MD5/auth for this session. Never carries the secret.
     pub auth_present: bool,
     /// Source keeps this session administratively down (BIRD `disabled`,
@@ -609,6 +630,31 @@ fn write_families(out: &mut String, families: &[String]) {
     let _ = writeln!(out, "families = [{list}]");
 }
 
+fn write_max_prefix_action(
+    out: &mut String,
+    action: Option<MaxPrefixAction>,
+    inherited: Option<MaxPrefixAction>,
+) {
+    match action {
+        Some(MaxPrefixAction::Block | MaxPrefixAction::Warning) => {
+            let _ = writeln!(
+                out,
+                "max_prefix_action = \"{}\"",
+                action.expect("matched Some").as_str()
+            );
+        }
+        Some(MaxPrefixAction::Shutdown)
+            if matches!(
+                inherited,
+                Some(MaxPrefixAction::Block | MaxPrefixAction::Warning)
+            ) =>
+        {
+            out.push_str("max_prefix_action = \"shutdown\"\n");
+        }
+        Some(MaxPrefixAction::Shutdown) | None => {}
+    }
+}
+
 fn write_admin_down(out: &mut String, admin_down: Option<bool>, reason: Option<&str>) {
     if let Some(admin_down) = admin_down {
         let _ = writeln!(out, "admin_down = {admin_down}");
@@ -699,6 +745,7 @@ fn emit_toml(
         if let Some(limit) = group.max_prefixes_ipv6_unicast {
             let _ = writeln!(out, "max_prefixes_ipv6_unicast = {limit}");
         }
+        write_max_prefix_action(&mut out, group.max_prefix_action, None);
         if group.auth_present {
             out.push_str(AUTH_COMMENT);
         }
@@ -732,6 +779,12 @@ fn emit_toml(
         if let Some(limit) = neighbor.max_prefixes_ipv6_unicast {
             let _ = writeln!(out, "max_prefixes_ipv6_unicast = {limit}");
         }
+        let inherited_action = neighbor
+            .peer_group
+            .as_ref()
+            .and_then(|name| groups.iter().find(|g| &g.name == name))
+            .and_then(|group| group.max_prefix_action);
+        write_max_prefix_action(&mut out, neighbor.max_prefix_action, inherited_action);
         if neighbor.auth_present {
             out.push_str(AUTH_COMMENT);
         }

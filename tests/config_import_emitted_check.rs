@@ -467,3 +467,57 @@ fn check_warns_about_unpoliced_ebgp_in_both_enforcement_modes() {
         assert!(!stdout.contains("config OK"), "{path}:\n{stdout}");
     }
 }
+
+#[test]
+fn bird_and_frr_max_prefix_actions_pass_rustbgpd_check() {
+    let bird = "router id 192.0.2.10;\n\
+                template bgp rs_block {\n\
+                  local as 65500;\n\
+                  ipv4 { import limit 5000 action block; };\n\
+                }\n\
+                protocol bgp m_block from rs_block {\n\
+                  neighbor 192.0.2.1 as 64501;\n\
+                }\n\
+                protocol bgp m_warn {\n\
+                  local as 65500;\n\
+                  neighbor 192.0.2.2 as 64502;\n\
+                  ipv4 { import limit 200 action warn; };\n\
+                }\n\
+                protocol bgp m_override from rs_block {\n\
+                  neighbor 192.0.2.3 as 64503;\n\
+                  ipv4 { import limit 300 action disable; };\n\
+                }\n";
+    let frr = "router bgp 65500\n\
+               bgp router-id 192.0.2.10\n\
+               no bgp default ipv4-unicast\n\
+               neighbor 192.0.2.1 remote-as 64501\n\
+               address-family ipv4 unicast\n\
+                neighbor 192.0.2.1 activate\n\
+                neighbor 192.0.2.1 maximum-prefix 100 warning-only\n\
+               exit-address-family\n!\n";
+
+    for (format, path, source) in [
+        (SourceFormat::Bird, "bird-limit-actions.conf", bird),
+        (SourceFormat::Frr, "frr-limit-actions.conf", frr),
+    ] {
+        let imported = import_source(format, path, source)
+            .unwrap_or_else(|e| panic!("{path}: import failed: {e}"));
+        assert_eq!(
+            imported.report.exit_code, 0,
+            "{path}: {:?}",
+            imported.report
+        );
+        assert!(
+            !imported.config_toml.contains("\nmax_prefixes = "),
+            "{path}: block mode must never emit aggregate max_prefixes:\n{}",
+            imported.config_toml
+        );
+        let (code, stdout, stderr) = run_check(&imported.config_toml);
+        assert_eq!(
+            code,
+            Some(0),
+            "{path}: rustbgpd --check rejected emitted config\nstdout:\n{stdout}\nstderr:\n{stderr}\nconfig:\n{}",
+            imported.config_toml
+        );
+    }
+}
