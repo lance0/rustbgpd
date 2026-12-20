@@ -2613,9 +2613,9 @@ subscribers. The cursor resets on daemon restart and is not reused within one
 process.
 
 `WatchEvents` does not backfill recent events for new subscribers. Clients
-that need both context and a live tail should call `ListRouteEvents` first,
-then open a live stream for subsequent deltas (`rbgp events watch --backfill 50`
-does exactly this).
+that need both context and a live tail should open `WatchEvents` first, then
+call `ListRouteEvents`. `rbgp events watch --backfill 50` prints history first
+and skips only the live route events whose IDs it printed from history.
 `WatchEvents` emits `BGP_EVENT_TYPE_STREAM_LAGGED` with a `StreamLagEvent`
 payload when a subscriber falls behind the bounded route broadcast.
 
