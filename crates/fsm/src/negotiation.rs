@@ -14,6 +14,49 @@ use rustbgpd_wire::{
 use crate::action::NegotiatedSession;
 use crate::config::{PeerConfig, graceful_restart_preserves_family};
 
+/// Describe a rejected OPEN's identifying values for logs and last-error
+/// text without changing the NOTIFICATION sent on the wire. Returns `None`
+/// for notification types and subcodes that carry no such detail.
+#[must_use]
+pub fn open_rejection_detail(
+    open: &OpenMessage,
+    config: &PeerConfig,
+    notification: &NotificationMessage,
+) -> Option<String> {
+    if notification.code != NotificationCode::OpenMessage {
+        return None;
+    }
+    let peer_asn = open.four_byte_as();
+    match notification.subcode {
+        open_subcode::BAD_PEER_AS => {
+            let expected = if config.remote_asn_external {
+                format!("any AS except local AS {}", config.local_asn)
+            } else if config.remote_asn == 0 {
+                "a nonzero AS".to_string()
+            } else {
+                format!("AS {}", config.remote_asn)
+            };
+            Some(if open.my_as == 0 || peer_asn == 0 {
+                format!("peer sent AS {peer_asn} (AS 0 is invalid), expected {expected}")
+            } else {
+                format!("peer sent AS {peer_asn}, expected {expected}")
+            })
+        }
+        open_subcode::BAD_BGP_IDENTIFIER if open.bgp_identifier.is_unspecified() => {
+            Some("peer sent router ID 0.0.0.0, expected a nonzero router ID".to_string())
+        }
+        open_subcode::BAD_BGP_IDENTIFIER
+            if peer_asn == config.local_asn && open.bgp_identifier == config.local_router_id =>
+        {
+            Some(format!(
+                "peer sent router ID {}, matching local router ID {}",
+                open.bgp_identifier, config.local_router_id
+            ))
+        }
+        _ => None,
+    }
+}
+
 /// Validate a received OPEN message against our configuration and negotiate
 /// session parameters.
 ///

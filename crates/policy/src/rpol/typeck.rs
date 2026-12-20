@@ -2774,7 +2774,29 @@ impl<'a> Checker<'a> {
             }
             Expr::Contains { field, asn } => {
                 self.require_as_path(field, "contains");
-                self.check_u32_arg(asn, scope);
+                if let U32Arg::Param(name) = asn
+                    && !scope.is_param(&name.node)
+                    && !scope.is_local(&name.node)
+                    && self.file.asn_set(&name.node).is_some()
+                {
+                    self.push_diag(
+                        Diagnostic::coded(
+                            DiagnosticCode::Typecheck,
+                            name.span,
+                            format!(
+                                "`contains` takes one AS, not the asn-set `{}`",
+                                name.node
+                            ),
+                            "an asn-set cannot be passed to `contains`",
+                        )
+                        .with_note(format!(
+                            "use a loop: `for asn in route.as-path {{ if asn in {} {{ reject }} }}`",
+                            name.node
+                        )),
+                    );
+                } else {
+                    self.check_u32_arg(asn, scope);
+                }
             }
             Expr::Apply { policy, args, span } => {
                 let Some(target) = self.check_policy_ref(policy, args, *span, scope) else {

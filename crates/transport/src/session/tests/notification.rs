@@ -220,6 +220,86 @@ fn notification_logs_are_structured_once_per_direction() {
 }
 
 #[test]
+fn bad_peer_as_log_and_last_error_name_sent_and_expected_as() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut session = make_test_session(65001, 65002);
+    let (_server, mut session) = runtime.block_on(async {
+        let (client, server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        session.drive_fsm(Event::ManualStart).await;
+        (server, session)
+    });
+    let events = capture_session_logs(|| {
+        runtime.block_on(session.drive_fsm(peer_open(65003)));
+    });
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    assert!(
+        session
+            .last_error
+            .contains("sent NOTIFICATION 2/2 (Bad Peer AS)"),
+        "{}",
+        session.last_error
+    );
+    for token in ["65003", "65002"] {
+        assert!(session.last_error.contains(token), "{}", session.last_error);
+        assert!(
+            events
+                .iter()
+                .any(|event| event.values().any(|value| value.contains(token))),
+            "log event must name {token}: {events:?}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_router_id_log_and_last_error_name_the_identifier() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut session = make_test_session(65001, 65001);
+    let (_server, mut session) = runtime.block_on(async {
+        let (client, server) = connected_stream_pair().await;
+        session.test_install_stream(client);
+        session.drive_fsm(Event::ManualStart).await;
+        (server, session)
+    });
+    let events = capture_session_logs(|| {
+        runtime.block_on(
+            session.drive_fsm(Event::OpenReceived(rustbgpd_wire::OpenMessage {
+                version: 4,
+                my_as: 65001,
+                hold_time: 90,
+                bgp_identifier: Ipv4Addr::new(10, 0, 0, 1),
+                capabilities: vec![Capability::FourOctetAs { asn: 65001 }],
+            })),
+        );
+    });
+    assert_eq!(session.fsm.state(), SessionState::Idle);
+    assert!(
+        session
+            .last_error
+            .contains("sent NOTIFICATION 2/3 (Bad BGP Identifier)"),
+        "{}",
+        session.last_error
+    );
+    assert!(
+        session.last_error.contains("10.0.0.1"),
+        "{}",
+        session.last_error
+    );
+    assert!(
+        events
+            .iter()
+            .any(|event| event.values().any(|value| value.contains("10.0.0.1"))),
+        "log event must name the duplicate router ID: {events:?}"
+    );
+}
+
+#[test]
 fn collision_notification_log_names_the_owning_connection_state() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
