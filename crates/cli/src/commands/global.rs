@@ -68,6 +68,7 @@ mod tests {
             tcp_ao_detail: "inspection failed".into(),
             // Used by the policy freshness consumer, outside the global CLI summary.
             policy_generation_loaded_timestamp_seconds: i64::MAX,
+            bound_listeners: vec!["0.0.0.0:179".into()],
         };
         assert_eq!(
             serde_json::to_value(json_global(&state)).unwrap(),

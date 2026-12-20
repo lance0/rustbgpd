@@ -488,7 +488,11 @@ Daemon identity and configuration.
 
 | RPC | Description |
 |-----|-------------|
-| `GetGlobal` | Returns ASN, router ID, listen port, host TCP-AO capability probe status and detail, and the Unix-epoch-seconds timestamp of the last successfully accepted full policy generation |
+| `GetGlobal` | Returns ASN, router ID, configured listen port, BGP sockets bound at startup, host TCP-AO capability probe status and detail, and the Unix-epoch-seconds timestamp of the last successfully accepted full policy generation |
+
+`bound_listeners` lists socket addresses such as `0.0.0.0:179` and
+`[::]:179`. It records successful startup binds, not current reachability.
+An empty list means the information is unavailable, as on older daemons.
 
 ```bash
 # Get daemon identity

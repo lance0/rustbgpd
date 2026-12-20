@@ -193,6 +193,56 @@ fn run(config_toml: &str, args: &[&str]) -> (Option<i32>, String, String) {
     (code, stdout, stderr)
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn check_socket_directory_is_read_only_and_rejects_shared_write() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().unwrap();
+    let lab = dir.path().join("lab");
+    std::fs::create_dir(&lab).unwrap();
+    let state = lab.join("state");
+    let config = CLEAN.replace("/tmp/rustbgpd-check-strict", state.to_str().unwrap());
+    let mode = |path: &std::path::Path, bits| {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    mode(dir.path(), 0o700);
+    mode(&lab, 0o755);
+    let args = &["--check", "--strict"];
+    assert_eq!(run(&config, args).0, Some(0));
+    assert!(!state.exists());
+    std::fs::create_dir(&state).unwrap();
+    mode(&state, 0o700);
+    assert_eq!(run(&config, args).0, Some(0));
+    assert!(!state.join("grpc.sock").exists());
+
+    for folder in [&lab, &state] {
+        mode(folder, 0o775);
+        for flags in [&["--check"][..], &args[..]] {
+            let (code, stdout, stderr) = run(&config, flags);
+            assert_eq!(code, Some(1), "{stdout} {stderr}");
+            assert!(stderr.contains(folder.to_str().unwrap()), "{stderr}");
+            assert!(stderr.contains("chmod go-w"), "{stderr}");
+        }
+        mode(folder, 0o700);
+    }
+    assert_eq!(run(&config, args).0, Some(0));
+    assert!(!state.join("grpc.sock").exists());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn check_socket_directory_for_another_user_is_only_a_note() {
+    if nix::unistd::geteuid().is_root() {
+        return;
+    }
+    let config = CLEAN.replace("/tmp/rustbgpd-check-strict/grpc.sock", "/grpc.sock");
+    let (code, stdout, stderr) = run(&config, &["--check", "--strict"]);
+    assert_eq!(code, Some(0), "{stdout} {stderr}");
+    assert!(stderr.contains("note: gRPC UDS /grpc.sock"), "{stderr}");
+    assert!(stderr.contains("as the daemon user"), "{stderr}");
+}
+
 fn legacy_omission(config: &str) -> String {
     config.replace("ebgp_requires_policy = false\n", "")
 }

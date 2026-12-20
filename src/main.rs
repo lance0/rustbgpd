@@ -516,7 +516,7 @@ impl PinnedRuntimeStateDirectory {
         if !rustbgpd_api::credential_file::runtime_state_dir_accepted(&metadata, geteuid().as_raw())
         {
             return Err(format!(
-                "runtime-state directory {} has unsafe type, owner, or mode (is_dir={}, uid={}, expected_uid={}, mode={:o})",
+                "runtime-state directory {} has unsafe type, owner, or mode (is_dir={}, uid={}, expected_uid={}, mode={:o}); use a private daemon-owned directory and run chmod go-w on it",
                 path.display(),
                 metadata.is_dir(),
                 metadata.uid(),
@@ -632,7 +632,8 @@ fn verify_runtime_state_ancestors(
             return Err(format!(
                 "{role} {} is reachable through {ancestor} (uid={}, mode={:o}), which a \
                  user other than root or the daemon user could replace; it must be owned by root \
-                 or the daemon user and not writable by others unless sticky",
+                 or the daemon user and not writable by others unless sticky; for a private \
+                 directory, run chmod go-w on it",
                 path.display(),
                 metadata.uid(),
                 mode & 0o7777
@@ -3794,6 +3795,22 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
+        #[cfg(target_os = "linux")]
+        for listener in &grpc_listeners {
+            if let ListenerEndpoint::Uds { path, .. } = &listener.endpoint {
+                match rustbgpd_api::server::check_uds_parent(path) {
+                    Ok(None) => {}
+                    Ok(Some(note)) => eprintln!(
+                        "note: gRPC UDS {}: {note}; recheck on the daemon host as the daemon user",
+                        path.display()
+                    ),
+                    Err(error) => {
+                        eprintln!("error: gRPC UDS {}: {error}", path.display());
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+        }
         // The summary line is the only thing some operators read. When
         // anything was flagged it must not be able to pass for a clean
         // result, so `OK` is spent only on a check with nothing to report
@@ -7165,6 +7182,7 @@ async fn run<T>(
         asn: config.global.asn,
         router_id: config.global.router_id.clone(),
         listen_port: u32::from(config.global.listen_port),
+        bound_listeners: listener.local_addrs(),
         metrics: metrics.clone(),
         start_time,
         peer_mgr_readiness_tx: peer_mgr_readiness_tx.clone(),
