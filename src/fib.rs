@@ -498,6 +498,11 @@ pub(crate) struct FibOwnedState {
     /// the booted generation's rows adoptable and lets rows in tables it no
     /// longer declares be withdrawn instead of stranded.
     pub transition_tables: Vec<FibTableConfig>,
+    /// True when the other generation of the latest runtime table change was
+    /// empty (for example `[] -> [B]` or a rolled-back `[A] -> []`), so
+    /// restart recovery knows a transition occurred even though
+    /// `transition_tables` is empty.
+    pub transition_empty: bool,
 }
 
 /// Settle write-ahead alternates against the live kernel: adopt the

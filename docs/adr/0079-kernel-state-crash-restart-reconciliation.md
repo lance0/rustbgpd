@@ -107,9 +107,12 @@ signature comparison becomes per-table and set-based — shipped:
 previously any `[[fib_tables]]` edit across an unclean restart, even
 stanza reordering, quarantined the whole file and froze stale routes
 as `foreign_route_exists`; now only the edited or removed table's
-routes drop out of ownership, with a `.stale` evidence copy preserved
-beside the still-live file — and convergence of the unicast path onto
-the sweep model is left as a future simplification, not a requirement.
+routes drop out of ownership on offline edits (with a `.stale` evidence
+copy preserved beside the still-live file), whereas after a runtime
+table change a table unique to one recorded generation and absent from
+the restarted config is withdrawn when its recorded value still matches
+the kernel — and convergence of the unicast path onto the sweep model is
+left as a future simplification, not a requirement.
 
 ### Operational hazards recorded (not solved here)
 

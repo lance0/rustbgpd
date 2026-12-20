@@ -259,7 +259,8 @@ impl FibRuntimeHandle {
 }
 
 /// Spawn the Linux-backed general FIB reconciler. Returns `None`
-/// when no `[[fib_tables]]` are configured or the platform has no
+/// when no `[[fib_tables]]` are configured and no unfinished runtime
+/// transition receipt needs recovery, or when the platform has no
 /// Linux route primitive.
 #[must_use]
 #[expect(
@@ -276,59 +277,40 @@ pub fn spawn(
     shutdown: CancellationToken,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
 ) -> Option<FibRuntimeHandle> {
-    let (initial_owned, recovery_only) = if config.enabled() {
-        (None, false)
-    } else {
-        let recovered = load_owned_state(&config);
-        if recovered.routes.is_empty() && recovered.in_flight.is_empty() {
-            return None;
-        }
-        (Some(recovered), true)
-    };
-
     #[cfg(target_os = "linux")]
     {
-        match LinuxUnicastFib::connect(metrics.clone()) {
-            Ok(fib) => Some(spawn_with_fib_state(
-                config,
-                rib_tx,
-                rib_query_tx,
-                fib,
-                metrics,
-                status_tx,
-                event_tx,
-                shutdown,
-                forwarding_state,
-                initial_owned,
-                recovery_only,
-            )),
-            Err(e) => {
-                metrics.record_fib_kernel_failure("setup");
-                warn!(error = %e, "general FIB install requested, but netlink setup failed");
-                None
-            }
-        }
+        spawn_with_connector(
+            config,
+            rib_tx,
+            rib_query_tx,
+            metrics,
+            status_tx,
+            event_tx,
+            shutdown,
+            forwarding_state,
+            LinuxUnicastFib::connect,
+        )
     }
 }
 
-#[cfg(test)]
 #[expect(
     clippy::too_many_arguments,
-    reason = "testable startup gating mirrors spawn without opening a netlink socket"
+    reason = "actor startup wires runtime channels, shutdown, forwarding authority, and backend connector"
 )]
-fn spawn_or_recover_with_fib<F>(
+fn spawn_with_connector<F, E>(
     config: FibRuntimeConfig,
     rib_tx: mpsc::Sender<RibUpdate>,
     rib_query_tx: mpsc::Sender<RibUpdate>,
-    fib: F,
     metrics: BgpMetrics,
     status_tx: watch::Sender<Arc<Vec<FibRuntimeStatus>>>,
     event_tx: broadcast::Sender<FibRuntimeEvent>,
     shutdown: CancellationToken,
     forwarding_state: Option<std::sync::Arc<crate::forwarding_state::ForwardingState>>,
+    connect: impl FnOnce(BgpMetrics) -> Result<F, E>,
 ) -> Option<FibRuntimeHandle>
 where
     F: UnicastFib + Send + 'static,
+    E: std::fmt::Display,
 {
     let (initial_owned, recovery_only) = if config.enabled() {
         (None, false)
@@ -339,19 +321,27 @@ where
         }
         (Some(recovered), true)
     };
-    Some(spawn_with_fib_state(
-        config,
-        rib_tx,
-        rib_query_tx,
-        fib,
-        metrics,
-        status_tx,
-        event_tx,
-        shutdown,
-        forwarding_state,
-        initial_owned,
-        recovery_only,
-    ))
+
+    match connect(metrics.clone()) {
+        Ok(fib) => Some(spawn_with_fib_state(
+            config,
+            rib_tx,
+            rib_query_tx,
+            fib,
+            metrics,
+            status_tx,
+            event_tx,
+            shutdown,
+            forwarding_state,
+            initial_owned,
+            recovery_only,
+        )),
+        Err(e) => {
+            metrics.record_fib_kernel_failure("setup");
+            warn!(error = %e, "general FIB install requested, but netlink setup failed");
+            None
+        }
+    }
 }
 
 #[cfg(test)]
@@ -476,29 +466,29 @@ async fn run_loop<F>(
     interval.tick().await;
     let mut window = RouteEventWindow::new();
     let mut held_retry_keys = BTreeSet::new();
-    let mut cmd_open = !recovery_only;
 
     if recovery_only {
-        reconcile_once_with_events(
-            &config,
-            &rib_query_tx,
-            &mut fib,
-            &metrics,
-            &status_tx,
-            &event_tx,
-            &mut owned,
-            &mut unresolved,
-            HeldRetry::All,
-            &shutdown,
-        )
-        .await;
-        fib.worker_progress().complete_pass();
-        if owned.routes.is_empty() && owned.in_flight.is_empty() {
-            owned.transition_tables.clear();
-            let _ = persist_owned_state(&config, &owned, &metrics);
-            return;
-        }
         loop {
+            reconcile_once_with_events(
+                &config,
+                &rib_query_tx,
+                &mut fib,
+                &metrics,
+                &status_tx,
+                &event_tx,
+                &mut owned,
+                &mut unresolved,
+                HeldRetry::All,
+                &shutdown,
+            )
+            .await;
+            fib.worker_progress().complete_pass();
+            if owned.routes.is_empty() && owned.in_flight.is_empty() {
+                owned.transition_tables.clear();
+                owned.transition_empty = false;
+                let _ = persist_owned_state(&config, &owned, &metrics);
+                return;
+            }
             tokio::select! {
                 biased;
                 () = shutdown.cancelled() => {
@@ -516,30 +506,12 @@ async fn run_loop<F>(
                     .await;
                     return;
                 }
-                _ = interval.tick() => {
-                    reconcile_once_with_events(
-                        &config,
-                        &rib_query_tx,
-                        &mut fib,
-                        &metrics,
-                        &status_tx,
-                        &event_tx,
-                        &mut owned,
-                        &mut unresolved,
-                        HeldRetry::All,
-                        &shutdown,
-                    )
-                    .await;
-                    fib.worker_progress().complete_pass();
-                    if owned.routes.is_empty() && owned.in_flight.is_empty() {
-                        owned.transition_tables.clear();
-                        let _ = persist_owned_state(&config, &owned, &metrics);
-                        return;
-                    }
-                }
+                _ = interval.tick() => {}
             }
         }
     }
+
+    let mut cmd_open = true;
 
     let mut route_events = subscribe_route_events(&rib_tx).await;
     let mut candidate_changes = subscribe_fib_candidate_changes(&rib_tx).await;
@@ -603,6 +575,7 @@ async fn run_loop<F>(
                         let previous = std::mem::replace(&mut config.tables, tables);
                         let prior_transition =
                             std::mem::replace(&mut owned.transition_tables, previous.clone());
+                        let prior_transition_empty = owned.transition_empty;
                         merge_pending_transition_tables(
                             &mut owned.transition_tables,
                             &prior_transition,
@@ -610,6 +583,7 @@ async fn run_loop<F>(
                             &owned.routes,
                             &owned.in_flight,
                         );
+                        owned.transition_empty = previous.is_empty() && !config.tables.is_empty();
                         let signature_write = persist_owned_state(&config, &owned, &metrics);
                         let started = tokio::time::Instant::now();
                         let pass = if signature_write.is_ok() {
@@ -672,12 +646,14 @@ async fn run_loop<F>(
                                 Err(AtomicPublishError::NotPublished(_))
                             ) {
                                 owned.transition_tables = prior_transition;
+                                owned.transition_empty = prior_transition_empty;
                                 true
                             } else {
                                 // Keep the candidate as the other generation: a
                                 // row the reconcile installed into a candidate-only
                                 // table is then withdrawn after a restart instead
                                 // of stranded.
+                                let candidate_empty = candidate.is_empty();
                                 owned.transition_tables = candidate;
                                 merge_pending_transition_tables(
                                     &mut owned.transition_tables,
@@ -686,6 +662,8 @@ async fn run_loop<F>(
                                     &owned.routes,
                                     &owned.in_flight,
                                 );
+                                owned.transition_empty =
+                                    candidate_empty && !config.tables.is_empty();
                                 persist_owned_state(&config, &owned, &metrics).is_ok()
                             };
                             let reason = if let Err(error) = &signature_write {
@@ -2332,6 +2310,12 @@ struct PersistedFibOwnedState<Rows: ReceiptRows = Vec<PersistedFibRoute>> {
     /// additive like `in_flight`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     transition_tables: Vec<PersistedFibTableSignature>,
+    /// True when the other generation of the latest runtime table change was
+    /// empty (see `FibOwnedState::transition_empty`). Optional and additive:
+    /// omitted when false, defaults to false on older files, and ignored by
+    /// older readers.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    transition_empty: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2714,7 +2698,7 @@ fn load_owned_state(config: &FibRuntimeConfig) -> FibOwnedState {
         .map(PersistedFibTableSignature::key)
         .collect();
     let generations = || persisted.tables.iter().chain(&persisted.transition_tables);
-    let changing = !persisted.transition_tables.is_empty();
+    let changing = !persisted.transition_tables.is_empty() || persisted.transition_empty;
     let mut valid_tables: BTreeSet<FibTableKey> = BTreeSet::new();
     let mut withdraw_tables: BTreeMap<FibTableKey, &PersistedFibTableSignature> = BTreeMap::new();
     for signature in generations() {
@@ -2969,6 +2953,7 @@ fn write_owned_state_at(
         routes: LiveRows(&owned.routes),
         in_flight: LiveRows(&owned.in_flight),
         transition_tables: table_signatures(&owned.transition_tables),
+        transition_empty: owned.transition_empty,
     };
     let bytes = serde_json::to_vec(&persisted)
         .map_err(|e| not_published(format!("serialize owned-state: {e}")))?;
@@ -6454,6 +6439,7 @@ metric = 200
             routes: vec![route],
             in_flight: Vec::new(),
             transition_tables: Vec::new(),
+            transition_empty: false,
         };
         let bytes = serde_json::to_vec_pretty(&persisted).unwrap();
         write_private_fixture(&path, &bytes).unwrap();
@@ -6663,6 +6649,7 @@ metric = 200
                     .map(PersistedFibRoute::from)
                     .collect(),
                 transition_tables: table_signatures(&owned.transition_tables),
+                transition_empty: owned.transition_empty,
             };
             write_owned_state(&path, &tables, &owned).unwrap();
             assert_eq!(
@@ -6732,6 +6719,7 @@ metric = 200
             }],
             in_flight: Vec::new(),
             transition_tables: Vec::new(),
+            transition_empty: false,
         };
         write_private_fixture(&path, serde_json::to_vec_pretty(&persisted).unwrap()).unwrap();
 
@@ -8149,7 +8137,8 @@ metric = 200
     }
 
     #[tokio::test]
-    async fn subsequent_table_edit_preserves_unfinished_withdrawal_signature_across_crash() {
+    async fn subsequent_table_edit_rollback_preserves_unfinished_withdrawal_signature_across_crash()
+    {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("fib-owned.json");
         let pending = table("a", 1000, 200, &["ipv4_unicast"]);
@@ -8169,7 +8158,7 @@ metric = 200
         };
         write_owned_state(&path, std::slice::from_ref(&active), &initial_owned).unwrap();
 
-        let mut cfg = config_with(vec![active]);
+        let mut cfg = config_with(vec![active.clone()]);
         cfg.owned_state_path = Some(path.clone());
 
         // Fail A's withdrawal while keeping B's kernel row intact.
@@ -8212,6 +8201,8 @@ metric = 200
         .unwrap();
 
         // A second edit changes B while A's withdrawal is still unfinished.
+        // The orphan guard rejects and rolls back the edit because A still has
+        // an unwithdrawn owned route outside [B'].
         let (reply, outcome) = oneshot::channel();
         handle
             .command_sender()
@@ -8221,24 +8212,30 @@ metric = 200
             })
             .await
             .unwrap();
-        let _ = outcome.await.unwrap();
+        assert!(matches!(
+            outcome.await.unwrap(),
+            OwnedFibReplaceOutcome::CompensationAmbiguous(_)
+        ));
 
-        // Simulate crash before A finishes withdrawing; boot with [B'].
-        let mut restart_cfg = config_with(vec![edited]);
-        restart_cfg.owned_state_path = Some(path);
-        let recovered = load_owned_state(&restart_cfg);
-        assert!(
-            recovered.routes.contains_key(&pending_route.key),
-            "unfinished withdrawal for table A must remain recoverable across a later edit to B: {recovered:?}"
-        );
-        assert!(
-            recovered
-                .transition_tables
-                .iter()
-                .any(|t| t.table_id == 1000 && t.metric == 200),
-            "table A signature must be retained in transition_tables: {:?}",
-            recovered.transition_tables
-        );
+        // Simulate crash before A finishes withdrawing; booting either the
+        // reverted [B] or the candidate [B'] must keep A recoverable.
+        for booted in [active, edited] {
+            let mut restart_cfg = config_with(vec![booted]);
+            restart_cfg.owned_state_path = Some(path.clone());
+            let recovered = load_owned_state(&restart_cfg);
+            assert!(
+                recovered.routes.contains_key(&pending_route.key),
+                "unfinished withdrawal for table A must remain recoverable after rollback: {recovered:?}"
+            );
+            assert!(
+                recovered
+                    .transition_tables
+                    .iter()
+                    .any(|t| t.table_id == 1000 && t.metric == 200),
+                "table A signature must be retained in transition_tables: {:?}",
+                recovered.transition_tables
+            );
+        }
         handle.shutdown().await;
     }
 
@@ -8345,16 +8342,16 @@ metric = 200
         let (rib_tx, _rib_rx) = mpsc::channel(4);
         let (status_tx, _) = watch::channel(Arc::new(Vec::new()));
         let (event_tx, _) = broadcast::channel(16);
-        let handle = spawn_or_recover_with_fib(
+        let handle = spawn_with_connector(
             empty_cfg.clone(),
             rib_tx.clone(),
             rib_tx.clone(),
-            fib,
             metrics(),
             status_tx.clone(),
             event_tx.clone(),
             CancellationToken::new(),
             None,
+            |_| Ok::<_, std::io::Error>(fib),
         )
         .expect("empty config with pending N->0 transition receipt must spawn recovery worker");
 
@@ -8379,21 +8376,204 @@ metric = 200
         let mut offline_cfg = config_with(vec![]);
         offline_cfg.owned_state_path = Some(offline_path.clone());
         assert!(
-            spawn_or_recover_with_fib(
+            spawn_with_connector(
                 offline_cfg,
                 rib_tx.clone(),
                 rib_tx,
-                FakeFib::default(),
                 metrics(),
                 status_tx,
                 event_tx,
                 CancellationToken::new(),
                 None,
+                |_| Ok::<_, std::io::Error>(FakeFib::default()),
             )
             .is_none(),
             "offline removal of last table must drop ownership without spawning recovery"
         );
         assert!(stale_owned_state_path(&offline_path).exists());
+    }
+
+    #[tokio::test]
+    async fn empty_generation_add_transition_recovers_on_empty_startup_with_v5_compat() {
+        #[derive(Deserialize)]
+        struct LegacyV5Envelope {
+            version: u32,
+            tables: Vec<PersistedFibTableSignature>,
+            routes: Vec<PersistedFibRoute>,
+        }
+
+        // [A] -> [] succeeds, then [] -> [B] succeeds and installs B's route,
+        // then the daemon crashes before saving [B] to the config file and
+        // restarts with []. B's route must be recovered for withdrawal.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let table_a = table("a", 1000, 200, &["ipv4_unicast"]);
+        let table_b = table("b", 1001, 200, &["ipv4_unicast"]);
+        let route_b = fib_route_in("b", 1001, 200, v4(24), ip("198.51.100.1"));
+
+        let mut cfg = config_with(vec![table_a]);
+        cfg.owned_state_path = Some(path.clone());
+        let (rib_tx, _count, _events, _candidates) =
+            rib_with_events(vec![route(v4(24), ip("198.51.100.1"))]);
+        let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let handle = spawn_with_fib(
+            cfg,
+            rib_tx.clone(),
+            rib_tx,
+            FakeFib::default(),
+            metrics(),
+            status_tx,
+            event_tx,
+            CancellationToken::new(),
+            None,
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while status_rx.borrow().is_empty() {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        let (reply, outcome) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables {
+                tables: vec![],
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome.await.unwrap(), OwnedFibReplaceOutcome::Applied);
+
+        let (reply, outcome) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables {
+                tables: vec![table_b],
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(outcome.await.unwrap(), OwnedFibReplaceOutcome::Applied);
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        assert!(
+            raw.contains("\"transition_empty\":true"),
+            "empty-generation transition must serialize transition_empty: {raw}"
+        );
+        let legacy: LegacyV5Envelope = serde_json::from_str(&raw).unwrap();
+        assert_eq!(legacy.version, OWNED_STATE_VERSION);
+        assert_eq!(legacy.tables.len(), 1);
+        assert_eq!(legacy.routes.len(), 1);
+
+        let mut empty_cfg = config_with(vec![]);
+        empty_cfg.owned_state_path = Some(path);
+        let recovered = load_owned_state(&empty_cfg);
+        assert!(
+            recovered.routes.contains_key(&route_b.key),
+            "crash after [] -> [B] before saving config must recover B for withdrawal: {recovered:?}"
+        );
+        assert!(
+            recovered
+                .transition_tables
+                .iter()
+                .any(|t| t.table_id == 1001 && t.metric == 200),
+            "table B must be in transition_tables for withdrawal: {:?}",
+            recovered.transition_tables
+        );
+
+        let mut non_transition_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
+        non_transition_json
+            .as_object_mut()
+            .unwrap()
+            .remove("transition_empty");
+        let legacy_path = dir.path().join("legacy-v5.json");
+        std::fs::write(
+            &legacy_path,
+            serde_json::to_vec(&non_transition_json).unwrap(),
+        )
+        .unwrap();
+        let mut legacy_empty_cfg = config_with(vec![]);
+        legacy_empty_cfg.owned_state_path = Some(legacy_path);
+        assert!(
+            load_owned_state(&legacy_empty_cfg).routes.is_empty(),
+            "legacy v5 receipt without transition_empty must treat empty config as offline removal"
+        );
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn empty_generation_rollback_transition_recovers_on_empty_startup() {
+        // [A] -> [] fails to withdraw A's route and reverts to [A], while the
+        // config on disk already holds []. Restarting with [] must still
+        // recover A for withdrawal.
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fib-owned.json");
+        let table_a = table("a", 1000, 200, &["ipv4_unicast"]);
+        let route_a = fib_route_in("a", 1000, 200, v4(24), ip("198.51.100.1"));
+        let mut cfg = config_with(vec![table_a]);
+        cfg.owned_state_path = Some(path.clone());
+        let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fib = FakeFib {
+            fail_apply_signal: Some(fail_flag.clone()),
+            ..FakeFib::default()
+        };
+        let (rib_tx, _count, _events, _candidates) =
+            rib_with_events(vec![route(v4(24), ip("198.51.100.1"))]);
+        let (status_tx, mut status_rx) = watch::channel(Arc::new(Vec::new()));
+        let (event_tx, _) = broadcast::channel(16);
+        let handle = spawn_with_fib(
+            cfg,
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            metrics(),
+            status_tx,
+            event_tx,
+            CancellationToken::new(),
+            None,
+        );
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while status_rx.borrow().is_empty() {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        fail_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+        let (reply, outcome) = oneshot::channel();
+        handle
+            .command_sender()
+            .send(FibRuntimeCommand::OwnedReplaceTables {
+                tables: vec![],
+                reply,
+            })
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome.await.unwrap(),
+            OwnedFibReplaceOutcome::CompensationAmbiguous(_)
+        ));
+
+        let mut empty_cfg = config_with(vec![]);
+        empty_cfg.owned_state_path = Some(path);
+        let recovered = load_owned_state(&empty_cfg);
+        assert!(
+            recovered.routes.contains_key(&route_a.key),
+            "crash after rolled-back [A] -> [] with empty config on disk must recover A: {recovered:?}"
+        );
+        assert!(
+            recovered
+                .transition_tables
+                .iter()
+                .any(|t| t.table_id == 1000 && t.metric == 200),
+            "table A must be in transition_tables for withdrawal: {:?}",
+            recovered.transition_tables
+        );
+        handle.shutdown().await;
     }
 
     #[tokio::test(start_paused = true)]
