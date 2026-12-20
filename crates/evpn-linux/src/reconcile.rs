@@ -18553,6 +18553,7 @@ mod accepted_probe_tests {
         assert!(actor.state.bum_permanent_failures.contains_key(&10));
         assert!(actor.state.ac_gate_permanent_failures.contains_key(&10));
 
+        handle.set_links(port_test_bridge_links("br100", Vec::new()));
         handle.remove_bridge_port("eth2");
         actor.reconcile_once_for_test().await;
         assert!(
@@ -18564,6 +18565,12 @@ mod accepted_probe_tests {
             "vanished port must not keep its AC-gate suppression for a later ifindex"
         );
 
+        assert!(
+            handle.bum_port_flags().is_empty() && handle.ac_port_states().is_empty(),
+            "no port write may be recorded before the port returns"
+        );
+
+        handle.set_links(port_test_bridge_links("br100", vec![10]));
         handle.set_bridge_port_with_flags(
             "eth2",
             10,
