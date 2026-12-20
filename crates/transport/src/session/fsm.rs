@@ -2143,12 +2143,44 @@ fn open_rejection_detail_for_batch(
     let Event::OpenReceived(open) = event else {
         return None;
     };
-    actions.iter().find_map(|action| match action {
-        Action::SendNotification(notification) => {
-            rustbgpd_fsm::negotiation::open_rejection_detail(open, config, notification)
+    let notification = actions.iter().find_map(|action| match action {
+        Action::SendNotification(notification) => Some(notification),
+        _ => None,
+    })?;
+    if notification.code != NotificationCode::OpenMessage {
+        return None;
+    }
+    let peer_asn = open.four_byte_as();
+    match notification.subcode {
+        rustbgpd_wire::notification::open_subcode::BAD_PEER_AS => {
+            let expected = if config.remote_asn_external {
+                format!("any AS except local AS {}", config.local_asn)
+            } else if config.remote_asn == 0 {
+                "a nonzero AS".to_string()
+            } else {
+                format!("AS {}", config.remote_asn)
+            };
+            Some(if open.my_as == 0 || peer_asn == 0 {
+                format!("peer sent AS {peer_asn} (AS 0 is invalid), expected {expected}")
+            } else {
+                format!("peer sent AS {peer_asn}, expected {expected}")
+            })
+        }
+        rustbgpd_wire::notification::open_subcode::BAD_BGP_IDENTIFIER
+            if open.bgp_identifier.is_unspecified() =>
+        {
+            Some("peer sent router ID 0.0.0.0, expected a nonzero router ID".to_string())
+        }
+        rustbgpd_wire::notification::open_subcode::BAD_BGP_IDENTIFIER
+            if peer_asn == config.local_asn && open.bgp_identifier == config.local_router_id =>
+        {
+            Some(format!(
+                "peer sent router ID {}, matching local router ID {}",
+                open.bgp_identifier, config.local_router_id
+            ))
         }
         _ => None,
-    })
+    }
 }
 
 /// Derive the bounded Prometheus teardown reason from one unchanged FSM

@@ -6789,10 +6789,6 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         assert!(checks[0].detail.contains("Established"));
     }
 
-    /// Load-bearing max-prefix hold-down proof: deleting the countdown branch
-    /// turns both intentional warnings back into the identical fixture's
-    /// retained-age failure. Matching only positive values makes the zero
-    /// assertion red. The stale and disabled assertions pin their precedence.
     #[test]
     fn md5_connect_check_names_password_and_kernel_failure_without_secret() {
         let document: toml::Value = toml::from_str(
@@ -6828,6 +6824,10 @@ remote_asn = 65003
         assert!(md5_connect_check("192.0.2.2", "Connect", false, false).is_none());
     }
 
+    /// Load-bearing max-prefix hold-down proof: deleting the countdown branch
+    /// turns both intentional warnings back into the identical fixture's
+    /// retained-age failure. Matching only positive values makes the zero
+    /// assertion red. The stale and disabled assertions pin their precedence.
     #[test]
     fn max_prefix_restart_countdown_is_intentional_at_zero_and_nonzero() {
         let evidence = || {
