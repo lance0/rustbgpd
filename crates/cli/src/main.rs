@@ -2117,7 +2117,11 @@ enum FlowspecAction {
         /// Match components; repeat the flag or separate them with spaces
         ///
         /// Examples: --match "dest=10.0.0.0/24" --match "port>=1024 & <=65535";
-        /// --match "proto==6 tcp-flags=!0x0004"
+        /// --match "proto==6 tcp-flags=0x0012/any"
+        ///
+        /// For tcp-flags and fragment, /any matches any masked bit;
+        /// /match or no suffix requires all masked bits. Older daemons
+        /// reject /any. Prefix a value with ! to negate the test.
         #[arg(long = "match", action = clap::ArgAction::Append)]
         components: Vec<String>,
         /// Actions (e.g., drop, rate=1000, redirect=65001:100)
@@ -2132,10 +2136,14 @@ enum FlowspecAction {
         /// Route distinguisher identifying the VPN rule
         #[arg(long)]
         rd: Option<String>,
-        /// Match components identifying the rule; paste a listed match
+        /// Match components identifying the rule
         ///
         /// Examples: --match "dest=10.0.0.0/24" --match "port>=1024 & <=65535";
-        /// --match "proto==6 tcp-flags=!0x0004"
+        /// --match "proto==6 tcp-flags=0x0012/any"
+        ///
+        /// For tcp-flags and fragment, /any matches any masked bit;
+        /// /match or no suffix requires all masked bits. Older daemons
+        /// reject /any. Prefix a value with ! to negate the test.
         #[arg(long = "match", action = clap::ArgAction::Append)]
         components: Vec<String>,
         /// Succeed and report "not present" when no injected rule matches

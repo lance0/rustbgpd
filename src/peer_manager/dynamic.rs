@@ -112,11 +112,29 @@ fn parse_dynamic_prefix(prefix: &str) -> Result<(IpAddr, u8), String> {
 /// The RFC 8326 initiator toggle lives here too: dynamic auto-removal drops
 /// the whole `ManagedPeer`, so this side table is the only place to preserve
 /// an operator's maintenance-window `GShut` toggle across re-establishment.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct DeadLetteredPending {
     pub(super) refresh: bool,
     pub(super) export_apply: bool,
     pub(super) graceful_shutdown: bool,
+    accepted_range: Option<AcceptedDynamicRange>,
+    remote_asn: u32,
+}
+
+impl DeadLetteredPending {
+    /// Stored intent belongs to the range that accepted the retired peer.
+    /// A different range that accepts the next connection must not inherit
+    /// it. Comparing with that connection's accepted range and configured
+    /// ASN avoids clearing side-table state from every range-removal path,
+    /// including staged transactions that can still roll back.
+    pub(super) fn applies_to(
+        &self,
+        accepted_range: Option<&AcceptedDynamicRange>,
+        configured_asn: u32,
+    ) -> bool {
+        self.accepted_range.as_ref() == accepted_range
+            && (configured_asn == 0 || configured_asn == self.remote_asn)
+    }
 }
 
 impl PeerManager {
@@ -647,6 +665,8 @@ impl PeerManager {
             refresh: managed.pending_refresh,
             export_apply: managed.pending_export_apply,
             graceful_shutdown: managed.advertise_graceful_shutdown,
+            accepted_range: managed.accepted_dynamic_range.clone(),
+            remote_asn: managed.remote_asn,
         };
         let cap = self.dynamic_neighbor_limit as usize;
         let is_new = !self.dead_lettered_pending.contains_key(&peer_addr);
@@ -682,6 +702,12 @@ impl PeerManager {
         let Some(peer_key) = self.unique_peer_key_for_address(peer_addr) else {
             return;
         };
+        let Some(managed) = self.peers.get(&peer_key) else {
+            return;
+        };
+        if !prev.applies_to(managed.accepted_dynamic_range.as_ref(), managed.remote_asn) {
+            return;
+        }
         if let Some(peer) = self.peers.get(&peer_key) {
             peer.handle()
                 .set_desired_graceful_shutdown(prev.graceful_shutdown);

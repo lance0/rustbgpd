@@ -175,6 +175,21 @@ runs both routers in containers.
 
 ## 3. Validate and run
 
+`rustbgpd` refuses to start when its BGP listener cannot bind on either address
+family. With the `lab` profile's `listen_port = 179`, an unprivileged run exits
+immediately with `Permission denied`. Before starting the daemon, choose one:
+
+- Run as root, or grant the binary `cap_net_bind_service`
+  (`sudo setcap cap_net_bind_service=+ep $(command -v rustbgpd)`).
+- For an unprivileged lab run, switch `listen_port` to a port >= 1024 (the test
+  peer still connects because `rustbgpd` dials it on TCP/179):
+
+```bash
+sed -i 's/^listen_port = 179/listen_port = 1179/' config.toml
+```
+
+Then validate, preview a reload diff, and start the daemon:
+
 ```bash
 # Validate config without starting the daemon.
 rustbgpd --check --strict config.toml
@@ -202,14 +217,6 @@ SIGHUP reload route: generation (one owned runtime generation; a late failure re
 
 Plan: 1 to change · 1 session will reset
 ```
-
-The daemon refuses to start when the BGP listener cannot bind on either
-address family — with the starter's `listen_port = 179` that means an
-unprivileged run exits immediately with `Permission denied`. Either run as
-root, grant the binary the bind capability
-(`sudo setcap cap_net_bind_service=+ep $(command -v rustbgpd)`), or set an
-unprivileged `listen_port` (>= 1024) in the config for lab sessions. The test
-peer works with an unprivileged port because rustbgpd opens the session to it.
 
 ## 4. Verify
 
