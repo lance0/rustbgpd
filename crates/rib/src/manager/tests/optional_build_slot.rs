@@ -59,7 +59,14 @@ fn prepare(
 }
 
 fn target_policy() -> rustbgpd_policy::PolicyChain {
-    deny_prefixes_chain(&[Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 32))])
+    // Reject 1,025 /32s, leaving another 1,025 rows for paged retirement.
+    let mut block = update_groups::deny_statement(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 22));
+    block.ge = Some(32);
+    let extra = update_groups::deny_statement(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 4, 0), 32));
+    rustbgpd_policy::PolicyChain::new(vec![rustbgpd_policy::Policy {
+        entries: vec![block, extra],
+        default_action: rustbgpd_policy::PolicyAction::Permit,
+    }])
 }
 
 fn finish_registrations(manager: &mut RibManager) {

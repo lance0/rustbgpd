@@ -160,6 +160,40 @@ fn measure(members: usize, rows: u32) -> Vec<(usize, usize)> {
 }
 
 #[test]
+fn two_production_pages_of_replacements_bound_each_repair_poll() {
+    let page = crate::manager::POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE;
+    let rows = u32::try_from(2 * page).unwrap();
+    for members in [8, 32] {
+        let old = community_chain(0xFDE8_2101);
+        let new = community_chain(0xFDE8_2102);
+        let (mut manager, peers, mut feeds) =
+            direct_clean_transition_fixture(&old, members, 0, None, Some(RS_ASN));
+        let mut write = |manager: &mut RibManager, pref| {
+            for start in (0..rows).step_by(256) {
+                let routes = (start..start + 256)
+                    .map(|i| make_route_with_lp(overlap_prefix(i), OVERLAP_SOURCE, pref))
+                    .collect();
+                churn_fixture_source(manager, routes, vec![]);
+                clear_feeds(&mut feeds);
+            }
+        };
+        write(&mut manager, 100);
+        complete_prestage(&mut manager, peers[0], &new);
+        write(&mut manager, 200);
+        let (peak, total) = commit_work(&mut manager, &peers, &new);
+        // A pure replacement reads the original position and rewrites it.
+        assert_eq!(total, 2 * rows as usize);
+        assert!(peak <= 2 * page, "{members} members: {peak} row accesses");
+        assert!(peak <= 2 * crate::manager::POLICY_TRANSITION_ROUTE_SLICE);
+        for feed in &mut feeds {
+            let update = feed.try_recv().map(delivered).unwrap();
+            assert_eq!(update.announce.len(), rows as usize);
+            assert!(update.announce.iter().all(|r| r.local_pref() == 200));
+        }
+    }
+}
+
+#[test]
 fn dense_churn_pages_fenced_repairs_before_publication() {
     let old = community_chain(0xFDE8_2101);
     let new = community_chain(0xFDE8_2102);

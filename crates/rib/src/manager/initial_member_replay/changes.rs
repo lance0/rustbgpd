@@ -10,12 +10,13 @@ use rustbgpd_wire::Prefix;
 
 use super::{PacedFallbackCause, Phase, REGISTRATION_PAGE_SIZE, RibManager};
 use crate::PeerId;
+use crate::fast_hash::{FastMap, FastSet};
 use crate::manager::distribution::OutboundCommitBatch;
 use crate::manager::selection_deferral::retained_route_bytes;
 use crate::manager::update_groups::{GroupDelta, GroupStageOutput};
 use crate::outbound_credit::OutboundOperation;
 use crate::route::Route;
-use crate::update::ExactExportKey;
+use crate::update::{ExactExportKey, ExactExportSnapshot};
 
 // After a short run of journal-only writer turns, leave new changes to their
 // scan repairs so discovery can make progress while the writer keeps draining.
@@ -36,51 +37,47 @@ struct Announcement {
 }
 
 impl Announcement {
-    fn into_batch(
-        self,
+    fn suppresses_equivalent_wire(
+        &self,
         manager: &RibManager,
         peer: PeerId,
         admitted: bool,
-    ) -> Option<OutboundCommitBatch<'static>> {
-        let mut exact_export_snapshot = None;
+        snapshot: Option<&dyn ExactExportSnapshot>,
+    ) -> bool {
+        let PreviousRoute::Same(old) = &self.previous else {
+            return false;
+        };
         // The stage proved route equality. The receiver supplies the actual
         // prior and a single immutable profile for comparison and admission.
-        if let PreviousRoute::Same(old) = self.previous
-            && admitted
+        admitted
             && (self.route.peer != PeerId::LOCAL
                 || manager
                     .adj_ribs_out
                     .get(&peer)
                     .and_then(|rib| rib.local_export_source(&self.route.prefix, 0))
                     == self.local_source)
-            && let Some(encoder) = manager.peer_export_encoders.get(&peer)
-        {
-            let snapshot = encoder.snapshot();
-            if snapshot.owner_id() == encoder.owner_id() {
-                if snapshot.unicast_next_hop_actions_equal(
+            && snapshot.is_some_and(|snapshot| {
+                snapshot.unicast_next_hop_actions_equal(
                     &self.route,
                     old.as_ref(),
                     self.action.as_ref(),
-                ) {
-                    return None;
-                }
-                exact_export_snapshot = Some(snapshot);
-            }
-        }
-        let prefix = self.route.prefix;
-        let mut batch =
-            OutboundCommitBatch::with_unicast(vec![self.route].into(), vec![self.action].into());
-        batch.exact_export_snapshot = exact_export_snapshot;
-        if let Some(source) = self.local_source {
-            batch.local_sources.insert((prefix, 0), source);
-        }
-        Some(batch)
+                )
+            })
     }
 }
 
 enum Change {
     Announce(Box<Announcement>),
     Withdraw(Prefix),
+}
+
+impl Change {
+    fn prefix(&self) -> Prefix {
+        match self {
+            Self::Announce(row) => row.route.prefix,
+            Self::Withdraw(prefix) => *prefix,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -196,6 +193,28 @@ impl ReplayChanges {
         self.pending.push_back(change);
         true
     }
+
+    /// Drain up to `limit` distinct-prefix entries in publication order.
+    /// Stops before a repeated prefix so multiple versions of one key (for
+    /// example withdraw then re-announce) travel in separate envelopes.
+    fn take_distinct_page(&mut self, limit: usize) -> Vec<Change> {
+        let mut seen = FastSet::default();
+        let mut page = Vec::new();
+        while page.len() < limit {
+            let Some(prefix) = self.pending.front().map(Change::prefix) else {
+                break;
+            };
+            if !seen.insert(prefix) {
+                break;
+            }
+            let change = self.pending.pop_front().expect("peeked replay change");
+            if let Change::Announce(row) = &change {
+                self.body_bytes -= row.charge;
+            }
+            page.push(change);
+        }
+        page
+    }
 }
 
 impl RibManager {
@@ -285,47 +304,84 @@ impl RibManager {
         peer: PeerId,
         mut operation: OutboundOperation,
     ) {
-        let changes = &mut self
+        // A peer with an outbound prefix limit installed mid-replay drains one
+        // entry per turn so withdrawals do not free quota ahead of earlier
+        // announcements in the same batch.
+        let limit = if self.outbound_prefix_limits.contains_key(&peer) {
+            1
+        } else {
+            REGISTRATION_PAGE_SIZE
+        };
+        let page = self
             .initial_member_replays
             .members
             .get_mut(&peer)
             .expect("active replay")
-            .changes;
-        let change = changes.pending.pop_front().expect("pending replay change");
-        let prefix = match &change {
-            Change::Announce(row) => row.route.prefix,
-            Change::Withdraw(prefix) => *prefix,
-        };
-        let key = ExactExportKey::Unicast(prefix, 0);
-        let prior = self
-            .pending_group_admitted
-            .get(&peer)
-            .filter(|view| view.contains(&key))
-            .map(|_| key.clone());
+            .changes
+            .take_distinct_page(limit);
         #[cfg(test)]
-        super::super::slice_timing::record_work("initial_member_replay_visits", 1);
-        let batch = match change {
-            Change::Announce(row) => {
-                changes.body_bytes -= row.charge;
-                let Some(batch) = row.into_batch(self, peer, prior.is_some()) else {
-                    self.initial_member_replays.ready.push_back(peer);
-                    return;
-                };
-                batch
+        super::super::slice_timing::record_work("initial_member_replay_visits", page.len());
+        let mut exact_export_snapshot = None;
+        let mut routes = Vec::new();
+        let mut actions = Vec::new();
+        let mut withdraw = Vec::new();
+        let mut local_sources = FastMap::default();
+        let mut prior = FastSet::default();
+        let mut processed = Vec::with_capacity(page.len());
+        let admitted_view = self.pending_group_admitted.get(&peer);
+        for change in page {
+            let prefix = change.prefix();
+            processed.push(prefix);
+            let key = ExactExportKey::Unicast(prefix, 0);
+            let admitted = admitted_view.is_some_and(|view| view.contains(&key));
+            match change {
+                Change::Announce(row) => {
+                    if matches!(row.previous, PreviousRoute::Same(_))
+                        && admitted
+                        && exact_export_snapshot.is_none()
+                        && let Some(encoder) = self.peer_export_encoders.get(&peer)
+                    {
+                        let snapshot = encoder.snapshot();
+                        if snapshot.owner_id() == encoder.owner_id() {
+                            exact_export_snapshot = Some(snapshot);
+                        }
+                    }
+                    if row.suppresses_equivalent_wire(
+                        self,
+                        peer,
+                        admitted,
+                        exact_export_snapshot.as_deref(),
+                    ) {
+                        continue;
+                    }
+                    if admitted {
+                        prior.insert(key);
+                    }
+                    if let Some(source) = row.local_source {
+                        local_sources.insert((prefix, 0), source);
+                    }
+                    routes.push(row.route);
+                    actions.push(row.action);
+                }
+                Change::Withdraw(prefix) => {
+                    if admitted {
+                        prior.insert(key);
+                        withdraw.push((prefix, 0));
+                    }
+                }
             }
-            Change::Withdraw(prefix) => OutboundCommitBatch {
-                withdraw: vec![(prefix, 0)],
-                ..OutboundCommitBatch::default()
-            },
-        };
-        if prior.is_some() || batch.withdraw.is_empty() {
-            let batch = OutboundCommitBatch {
+        }
+        if !routes.is_empty() || !withdraw.is_empty() {
+            let mut batch = OutboundCommitBatch {
                 slot: operation.slot(),
                 force_unicast_replay: true,
                 unicast_otc_prechecked: true,
-                ..batch
+                withdraw,
+                ..OutboundCommitBatch::with_unicast(routes.into(), actions.into())
             };
-            if !self.commit_initial_member_batch(peer, batch, prior.into_iter().collect(), None) {
+            batch.exact_export_snapshot = exact_export_snapshot;
+            batch.local_sources = local_sources;
+            if !self.commit_initial_member_batch(peer, batch, prior, None) {
                 return;
             }
         }
@@ -335,16 +391,16 @@ impl RibManager {
             .get_mut(&peer)
             .expect("active replay")
             .changes;
-        if self
-            .pending_group_admitted
-            .get(&peer)
-            .is_some_and(|view| view.contains(&key))
-        {
-            changes.absent.remove(&prefix);
-        } else if changes.absent.len() < REGISTRATION_PAGE_SIZE {
-            // Past the cap, a later page that reaches this key probes it
-            // again and admits only what the current group row allows.
-            changes.absent.insert(prefix);
+        let admitted_view = self.pending_group_admitted.get(&peer);
+        for prefix in processed {
+            let key = ExactExportKey::Unicast(prefix, 0);
+            if admitted_view.is_some_and(|view| view.contains(&key)) {
+                changes.absent.remove(&prefix);
+            } else if changes.absent.len() < REGISTRATION_PAGE_SIZE {
+                // Past the cap, a later page that reaches this key probes it
+                // again and admits only what the current group row allows.
+                changes.absent.insert(prefix);
+            }
         }
         self.initial_member_replays.ready.push_back(peer);
     }

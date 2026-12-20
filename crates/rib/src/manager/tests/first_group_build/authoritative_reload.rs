@@ -1,5 +1,6 @@
 //! Cold authoritative replacement: physical actor polls and the synchronous export oracle.
 mod grouped_limit_work;
+mod hold_work;
 mod memo_capacity;
 mod timer_order;
 
@@ -12,6 +13,7 @@ use rustbgpd_policy::PolicyChain;
 
 const OLD: u32 = 0xFDE8_000B;
 const NEW: u32 = 0xFDE8_000C;
+const THIRD: u32 = 0xFDE8_000D;
 const PAGE: usize = crate::loc_rib::REGISTRATION_PAGE_SIZE;
 const MOVERS: [u8; 2] = [1, 2];
 
@@ -846,6 +848,170 @@ async fn a_collision_peer_up_waits_for_the_reload_build_commit() {
     assert!(manager.first_group_build.is_none());
     assert!(manager.dirty_peers.is_empty());
     assert!(manager.eor_pending(peer).is_empty());
+    crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
+}
+
+/// A per-peer policy change that regroups a member arrives while an accepted
+/// reload build is paging. It waits behind the reload (the old policy stays
+/// in effect and mid-build UPDATEs carry OLD), then moves the member to its
+/// new group after the reload commits; the two replies arrive in that order.
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers mid-build wire order, final tables, one owed End-of-RIB and both replies"
+)]
+async fn queued_regroup_waits_for_accepted_reload_build_commit() {
+    let mut fleet = Fleet::new(4096, false, OLD);
+    fleet.manager.first_group_build_min_routes = 1;
+    let marker_prefix = prefixes(60_000)[0];
+    let (reload, mut reply) = command(&policy(NEW), false, 2);
+    fleet.tx.try_send(reload).unwrap();
+    // An ordinary UPDATE after the reload starts is admitted mid-build and
+    // must be exported under OLD before the reload commits.
+    fleet
+        .tx
+        .try_send(test_routes_received(
+            peer_v4(OTHER),
+            vec![route(marker_prefix, OTHER, 140)],
+        ))
+        .unwrap();
+    let (policy_reply_tx, mut policy_reply) = oneshot::channel();
+    fleet
+        .tx
+        .try_send(RibUpdate::ReplacePeerExportPolicy {
+            expected_registration: None,
+            peer: receiver(1),
+            export_policy: Some(policy(THIRD)),
+            reply: policy_reply_tx,
+        })
+        .unwrap();
+    // A new session also waits behind the reload; once admitted it joins the
+    // THIRD group and is owed its initial End-of-RIB.
+    let joiner = receiver(3);
+    let (out, joiner_feed) = mpsc::channel(128);
+    let mut up = test_peer_up(joiner, 1, out);
+    let RibUpdate::PeerUp { export_policy, .. } = &mut up else {
+        unreachable!()
+    };
+    *export_policy = Some(policy(THIRD));
+    fleet.feeds.push(joiner_feed);
+    fleet.wire.push(Wire::new());
+    fleet
+        .tx
+        .try_send(RibUpdate::SetPeerRsControl {
+            peer: joiner,
+            session_id: 1,
+            rs_control_asn: Some(64512),
+        })
+        .unwrap();
+    fleet.tx.try_send(up).unwrap();
+
+    let Fleet {
+        manager,
+        tx,
+        mut feeds,
+        mut wire,
+        ..
+    } = fleet;
+    let mut actor = Box::pin(manager.run_actor());
+    let mut tx = Some(tx);
+    let mut markers = [0usize; 3];
+    let mut marker_versions: [Vec<Vec<u32>>; 3] = [Vec::new(), Vec::new(), Vec::new()];
+    let mut reload_seen = false;
+    let mut policy_seen = false;
+    let manager = poll_fn(|cx| {
+        let polled = actor.as_mut().poll(cx);
+        for (index, (rx, view)) in feeds.iter_mut().zip(wire.iter_mut()).enumerate() {
+            while let Ok(update) = rx.try_recv().map(delivered) {
+                if !update.end_of_rib.is_empty() {
+                    markers[index] += update.end_of_rib.len();
+                }
+                for &(prefix, path_id) in update.unicast_withdrawals() {
+                    assert_eq!(path_id, 0);
+                    view.remove(&prefix);
+                }
+                for row in update.announce.iter() {
+                    assert_eq!(row.path_id, 0);
+                    let communities = row.communities().to_vec();
+                    if row.prefix == marker_prefix {
+                        marker_versions[index].push(communities.clone());
+                    }
+                    view.insert(row.prefix, (row.peer, row.local_pref(), communities));
+                }
+            }
+        }
+        if !reload_seen {
+            reload_seen = reply.received();
+            if !reload_seen {
+                match policy_reply.try_recv() {
+                    Err(oneshot::error::TryRecvError::Empty) => {}
+                    Ok(Ok(())) => panic!("policy replacement replied before the reload commit"),
+                    Ok(Err(error)) => {
+                        panic!("policy replacement failed before the reload commit: {error}")
+                    }
+                    Err(oneshot::error::TryRecvError::Closed) => {
+                        panic!("policy replacement dropped its reply before the reload commit")
+                    }
+                }
+            }
+        }
+        if reload_seen && !policy_seen {
+            match policy_reply.try_recv() {
+                Err(oneshot::error::TryRecvError::Empty) => {}
+                Ok(Ok(())) => policy_seen = true,
+                Ok(Err(error)) => panic!("policy replacement failed: {error}"),
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    panic!("policy replacement dropped its reply")
+                }
+            }
+        }
+        if reload_seen
+            && policy_seen
+            && let Some(tx) = tx.take()
+        {
+            drop(tx);
+            cx.waker().wake_by_ref();
+        }
+        polled
+    })
+    .await;
+
+    assert!(reload_seen && policy_seen);
+    assert_eq!(
+        marker_versions[0],
+        vec![vec![OLD], vec![NEW], vec![THIRD]],
+        "member 1 wire order: OLD mid-build update, NEW reload, THIRD regroup"
+    );
+    assert_eq!(
+        marker_versions[1],
+        vec![vec![OLD], vec![NEW]],
+        "member 2 wire order: OLD mid-build update, NEW reload only"
+    );
+    assert_eq!(
+        marker_versions[2],
+        vec![vec![THIRD]],
+        "new session receives its initial table under THIRD"
+    );
+    assert_eq!(wire[0], expected_table(&manager, THIRD));
+    assert_eq!(wire[1], expected_table(&manager, NEW));
+    assert_eq!(wire[2], expected_table(&manager, THIRD));
+    assert_eq!(
+        markers,
+        [0, 0, 1],
+        "only the new session was owed one End-of-RIB"
+    );
+    assert_eq!(
+        manager.grouped_member_of(joiner),
+        manager.grouped_member_of(receiver(1)),
+        "the new session joined the regrouped member's THIRD group"
+    );
+    assert_ne!(
+        manager.grouped_member_of(receiver(1)),
+        manager.grouped_member_of(receiver(2)),
+        "member 1 moved to the THIRD policy group"
+    );
+    assert_eq!(manager.export_policy_for(receiver(1)), Some(&policy(THIRD)));
+    assert_eq!(manager.export_policy_for(receiver(2)), Some(&policy(NEW)));
     crate::manager::tests::assert_paced_fallbacks(&manager.metrics, &[]);
 }
 

@@ -840,13 +840,71 @@ fn collection_check(
     }
 }
 
+/// Administrative state reported by the daemon in the neighbor JSON.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReportedAdminState {
+    Enabled,
+    OperatorDisabled,
+    ConfigAdminDown,
+    MaxPrefixLatched,
+    SessionCrashLatched,
+}
+
+fn reported_admin_state(admin_state: Option<&str>) -> Option<ReportedAdminState> {
+    match admin_state? {
+        "enabled" => Some(ReportedAdminState::Enabled),
+        "operator_disabled" => Some(ReportedAdminState::OperatorDisabled),
+        "config_admin_down" => Some(ReportedAdminState::ConfigAdminDown),
+        "max_prefix_latched" => Some(ReportedAdminState::MaxPrefixLatched),
+        "session_crash_latched" => Some(ReportedAdminState::SessionCrashLatched),
+        _ => None,
+    }
+}
+
 /// The latch holding a neighbor down until `rbgp neighbor <id> enable`, if
 /// any, from its JSON admin state.
 fn held_latch(admin_state: Option<&str>) -> Option<&'static str> {
-    match admin_state {
-        Some("session_crash_latched") => Some("latched down after repeated session task crashes"),
-        Some("max_prefix_latched") => Some("latched down after max-prefix shutdown"),
+    match reported_admin_state(admin_state) {
+        Some(ReportedAdminState::SessionCrashLatched) => {
+            Some("latched down after repeated session task crashes")
+        }
+        Some(ReportedAdminState::MaxPrefixLatched) => {
+            Some("latched down after max-prefix shutdown")
+        }
         _ => None,
+    }
+}
+
+fn session_evidence_age(
+    session_evidence: SessionHistoryEvidence,
+    now: u64,
+) -> (CheckStatus, String) {
+    match session_evidence {
+        SessionHistoryEvidence::Retained {
+            last_transition_unix: Some(ts),
+            ..
+        } => {
+            let elapsed = now.saturating_sub(ts);
+            let status = if elapsed >= STUCK_PEER_SECS {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::Warn
+            };
+            (status, format!("for {}", output::format_duration(elapsed)))
+        }
+        SessionHistoryEvidence::Retained {
+            last_transition_unix: None,
+            ..
+        } => (
+            CheckStatus::Warn,
+            format!(
+                "for an unknown duration (no transition retained in the bounded {EVENT_HISTORY_LIMIT}-event fleet history)"
+            ),
+        ),
+        SessionHistoryEvidence::Unavailable => (
+            CheckStatus::Warn,
+            "for an unknown duration (session-event history unavailable)".to_string(),
+        ),
     }
 }
 
@@ -870,18 +928,70 @@ fn peer_checks(
     admin_state: Option<&str>,
 ) -> Vec<Check> {
     let mut checks = Vec::new();
-    // A latch holds the neighbor down until an explicit enable, so it is a
-    // stuck peer even when the retained history ends in a disable.
+    // The daemon's reported admin state owns every hold. Its manager-owned
+    // holds and countdowns are filled in even when the session query is stale,
+    // so they lead; a stale row's placeholder state is not printed as fact.
+    // With no reported state, keep the old order: stale first, then history.
+    let reported = reported_admin_state(admin_state);
     let latch = held_latch(admin_state);
-    if stale {
+    let state_suffix = if stale {
+        String::new()
+    } else {
+        format!(" (state {state})")
+    };
+    let state_prefix = if stale {
+        format!("peer {address}")
+    } else {
+        format!("peer {address} in {state}")
+    };
+    let hold = if let Some(remaining) = max_prefix_restart_remaining_millis
+        .filter(|_| matches!(reported, Some(ReportedAdminState::MaxPrefixLatched)))
+    {
+        Some(Check {
+            name: format!("peer.{address}.session"),
+            status: CheckStatus::Warn,
+            detail: format!(
+                "peer {address} is intentionally held down after max-prefix shutdown; automatic restart countdown has {remaining}ms remaining{state_suffix}"
+            ),
+        })
+    } else if let Some(latch) = latch {
+        let (status, since) = session_evidence_age(session_evidence, now);
+        let cause = if last_error.is_empty() {
+            String::new()
+        } else {
+            format!("; last error: {last_error}")
+        };
+        Some(Check {
+            name: format!("peer.{address}.session"),
+            status,
+            detail: format!("{state_prefix} ({latch}) {since}{cause}"),
+        })
+    } else {
+        match reported {
+            Some(ReportedAdminState::OperatorDisabled) => Some(format!(
+                "peer {address} is administratively disabled by operator{state_suffix}"
+            )),
+            Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
+                "peer {address} is administratively disabled by config admin_down{state_suffix}"
+            )),
+            _ => None,
+        }
+        .map(|detail| Check {
+            name: format!("peer.{address}.session"),
+            status: CheckStatus::Ok,
+            detail,
+        })
+    };
+    if let Some(hold) = hold {
+        checks.push(hold);
+    } else if stale {
         checks.push(Check {
             name: format!("peer.{address}.session"),
             status: CheckStatus::Warn,
             detail: format!("peer {address} state read timed out (stale) — session task busy"),
         });
-    } else if let Some(remaining) = max_prefix_restart_remaining_millis
-        // A max-prefix restart cannot lift a crash latch.
-        .filter(|_| admin_state != Some("session_crash_latched"))
+    } else if let Some(remaining) =
+        max_prefix_restart_remaining_millis.filter(|_| reported.is_none())
     {
         checks.push(Check {
             name: format!("peer.{address}.session"),
@@ -899,7 +1009,7 @@ fn peer_checks(
                 output::format_duration(uptime_seconds)
             ),
         });
-    } else if latch.is_none()
+    } else if reported.is_none()
         && matches!(
             session_evidence,
             SessionHistoryEvidence::Retained {
@@ -914,43 +1024,16 @@ fn peer_checks(
             detail: format!("peer {address} administratively disabled (state {state})"),
         });
     } else {
-        let (status, since) = match session_evidence {
-            SessionHistoryEvidence::Retained {
-                last_transition_unix: Some(ts),
-                ..
-            } => {
-                let elapsed = now.saturating_sub(ts);
-                let status = if elapsed >= STUCK_PEER_SECS {
-                    CheckStatus::Fail
-                } else {
-                    CheckStatus::Warn
-                };
-                (status, format!("for {}", output::format_duration(elapsed)))
-            }
-            SessionHistoryEvidence::Retained {
-                last_transition_unix: None,
-                ..
-            } => (
-                CheckStatus::Warn,
-                format!(
-                    "for an unknown duration (no transition retained in the bounded {EVENT_HISTORY_LIMIT}-event fleet history)"
-                ),
-            ),
-            SessionHistoryEvidence::Unavailable => (
-                CheckStatus::Warn,
-                "for an unknown duration (session-event history unavailable)".to_string(),
-            ),
-        };
+        let (status, since) = session_evidence_age(session_evidence, now);
         let cause = if last_error.is_empty() {
             String::new()
         } else {
             format!("; last error: {last_error}")
         };
-        let latch = latch.map_or_else(String::new, |latch| format!(" ({latch})"));
         checks.push(Check {
             name: format!("peer.{address}.session"),
             status,
-            detail: format!("peer {address} in {state}{latch} {since}{cause}"),
+            detail: format!("peer {address} in {state} {since}{cause}"),
         });
     }
     if slow_peer {
@@ -1818,9 +1901,22 @@ fn interface_only_checks(
     let name = |what: &str| format!("interface_only.{interface}.{what}");
     let mut checks = Vec::new();
     let unbound = discovery != "bound";
-    let restart = max_prefix_restart_remaining_millis
-        .filter(|_| unbound && admin_state != Some("session_crash_latched"));
+    let reported = reported_admin_state(admin_state);
+    let restart = max_prefix_restart_remaining_millis.filter(|_| {
+        unbound && matches!(reported, Some(ReportedAdminState::MaxPrefixLatched) | None)
+    });
     let latch = held_latch(admin_state).filter(|_| unbound);
+    let disabled_detail = unbound
+        .then(|| match reported {
+            Some(ReportedAdminState::OperatorDisabled) => Some(format!(
+                "interface-only neighbor on {interface} is administratively disabled by operator"
+            )),
+            Some(ReportedAdminState::ConfigAdminDown) => Some(format!(
+                "interface-only neighbor on {interface} is administratively disabled by config admin_down"
+            )),
+            _ => None,
+        })
+        .flatten();
     if let Some(remaining) = restart {
         checks.push(Check {
             name: name("session"),
@@ -1844,12 +1940,23 @@ fn interface_only_checks(
             ),
             None => (CheckStatus::Warn, "for an unknown duration".to_string()),
         };
+        let cause = if last_error.is_empty() {
+            String::new()
+        } else {
+            format!("; last error: {}", redact_text(last_error))
+        };
         checks.push(Check {
             name: name("session"),
             status,
             detail: format!(
-                "interface-only neighbor on {interface} is {latch} {since}; it stays down, even once a peer is discovered. Once a peer address is bound on the link, `rbgp neighbor {interface} enable` clears it"
+                "interface-only neighbor on {interface} is {latch} {since}{cause}; it stays down, even once a peer is discovered. Once a peer address is bound on the link, `rbgp neighbor {interface} enable` clears it"
             ),
+        });
+    } else if let Some(detail) = disabled_detail {
+        checks.push(Check {
+            name: name("session"),
+            status: CheckStatus::Ok,
+            detail,
         });
     }
     // An address was learned and admission turned it away: discovery itself
@@ -1893,13 +2000,13 @@ fn interface_only_checks(
         )),
         "link_down" => Some((
             CheckStatus::Warn,
-            if latch.is_some() || restart.is_some() {
+            if matches!(reported, Some(ReportedAdminState::Enabled)) {
                 format!(
-                    "interface-only neighbor on {interface}: the link is down (carrier or admin)"
+                    "interface-only neighbor on {interface}: the link is down (carrier or admin); the session starts when it comes up"
                 )
             } else {
                 format!(
-                    "interface-only neighbor on {interface}: the link is down (carrier or admin); the session starts when it comes up"
+                    "interface-only neighbor on {interface}: the link is down (carrier or admin)"
                 )
             },
         )),
@@ -2181,6 +2288,17 @@ fn gtsm_advisory_check(
     inventory: Option<&GtsmInventory>,
     admin_enabled: Option<&AdminEnabledInventory>,
 ) -> Option<Check> {
+    let held = match reported_admin_state(record.support.admin_state) {
+        Some(ReportedAdminState::Enabled) => false,
+        Some(_) => true,
+        None => matches!(
+            session_evidence,
+            SessionHistoryEvidence::Retained {
+                latest_admin_state: Some(RetainedAdminState::Disabled),
+                ..
+            }
+        ),
+    };
     if record.support.stale
         || record.support.state == "Established"
         || record
@@ -2189,13 +2307,7 @@ fn gtsm_advisory_check(
             .is_some_and(|state| state != "bound")
         || record.support.flap_count != 0
         || record.max_prefix_restart_remaining_millis.is_some()
-        || matches!(
-            session_evidence,
-            SessionHistoryEvidence::Retained {
-                latest_admin_state: Some(RetainedAdminState::Disabled),
-                ..
-            }
-        )
+        || held
     {
         return None;
     }
@@ -3605,12 +3717,22 @@ fn detect_run_context() -> &'static str {
 /// mount namespace and effective user and group; without one (first deploy)
 /// host paths are judged on mode alone.
 fn credential_file_checks(document: &toml::Value, process: Option<LocalProcess>) -> Vec<Check> {
-    use crate::credential_file::{CredentialKind, Verdict, assess};
-
     let daemon = process.and_then(|process| {
         let status = process.read_file("status")?;
         parse_proc_status_identity(&status)
     });
+    credential_file_checks_resolved(document, daemon, |path| match process {
+        Some(process) => process_config_path(process.pid, path),
+        None => path.to_path_buf(),
+    })
+}
+
+fn credential_file_checks_resolved(
+    document: &toml::Value,
+    daemon: Option<crate::credential_file::DaemonIdentity>,
+    resolve: impl Fn(&Path) -> PathBuf,
+) -> Vec<Check> {
+    use crate::credential_file::{CredentialKind, Verdict, assess};
     let telemetry = document.get("global").and_then(|g| g.get("telemetry"));
     let mut checks = Vec::new();
     let mut sources = Vec::new();
@@ -3668,18 +3790,19 @@ fn credential_file_checks(document: &toml::Value, process: Option<LocalProcess>)
             let Some(configured) = table.get(field).and_then(toml::Value::as_str) else {
                 continue;
             };
-            let path = match process {
-                Some(process) => process_config_path(process.pid, Path::new(configured)),
-                None => PathBuf::from(configured),
-            };
+            let path = resolve(Path::new(configured));
             let name = format!("credentials.{listener}.{field}");
+            // Metadata and the ACL are both read from the daemon's resolved
+            // path, but a replacement between metadata and getxattr can still
+            // swap them: doctor is a diagnostic; the daemon judges its opened
+            // handle.
             let (status, detail) = match fs::metadata(&path) {
                 Err(error) => (
                     CheckStatus::Warn,
                     format!("{label} file {configured} could not be inspected: {error}"),
                 ),
                 Ok(metadata) => {
-                    match assess(Path::new(configured), label, kind, &metadata, daemon) {
+                    match assess(Path::new(configured), &path, label, kind, &metadata, daemon) {
                         Verdict::Accept => (
                             CheckStatus::Ok,
                             format!("{label} file {configured} passes the daemon's file checks"),
@@ -6175,6 +6298,32 @@ address = "192.0.2.1"
     }
 
     #[test]
+    fn gtsm_advisory_trusts_reported_enabled_over_retained_disable() {
+        let metric = admin_metric("192.0.2.1", "", 1);
+        let inventory = gtsm_inventory(&toml::from_str(gtsm_config()).unwrap());
+        let admin_enabled = admin_enabled_inventory(&metric).unwrap();
+        let disabled =
+            retained_session_evidence_with_admin(None, None, Some(RetainedAdminState::Disabled));
+        let mut record = gtsm_record("192.0.2.1", "");
+        record.support.admin_state = Some("enabled");
+        let check = gtsm_advisory_check(&record, disabled, Some(&inventory), Some(&admin_enabled))
+            .expect("reported enabled must not be masked by an old peer_disabled event");
+        assert_eq!(check.name, "peer.192.0.2.1.ttl_security");
+
+        let mut unspecified = gtsm_record("192.0.2.1", "");
+        unspecified.support.admin_state = None;
+        assert!(
+            gtsm_advisory_check(
+                &unspecified,
+                disabled,
+                Some(&inventory),
+                Some(&admin_enabled),
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
     fn gtsm_advisory_requires_unique_authoritative_admin_metric() {
         let record = gtsm_record("192.0.2.1", "");
         let history = SessionHistoryEvidence::Unavailable;
@@ -6732,6 +6881,325 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         }
     }
 
+    #[test]
+    fn reported_holds_outrank_a_stale_session_read() {
+        let now = 1_000_000;
+        let error = "session task crashed at unix time 1, 3 times in 10 minutes";
+        let diagnose = |admin_state, countdown, evidence| {
+            peer_checks(
+                "10.0.0.2",
+                "10.0.0.2",
+                "Idle",
+                true,
+                countdown,
+                false,
+                "",
+                0,
+                0,
+                evidence,
+                now,
+                error,
+                Some(admin_state),
+            )
+        };
+
+        let restart = diagnose(
+            "max_prefix_latched",
+            Some(30_000),
+            retained_session_evidence_with_admin(Some(now - 5), None, None),
+        );
+        assert_eq!(restart.len(), 1, "{restart:?}");
+        assert_eq!(restart[0].status, CheckStatus::Warn);
+        assert!(
+            restart[0].detail.contains("intentionally held down"),
+            "{}",
+            restart[0].detail
+        );
+        assert!(
+            restart[0].detail.contains("30000ms remaining"),
+            "{}",
+            restart[0].detail
+        );
+
+        let max_prefix = diagnose(
+            "max_prefix_latched",
+            None,
+            retained_session_evidence_with_admin(Some(now - 5), None, None),
+        );
+        assert_eq!(max_prefix.len(), 1, "{max_prefix:?}");
+        assert_eq!(max_prefix[0].status, CheckStatus::Warn);
+        assert!(
+            max_prefix[0]
+                .detail
+                .contains("latched down after max-prefix shutdown"),
+            "{}",
+            max_prefix[0].detail
+        );
+
+        let crash = diagnose(
+            "session_crash_latched",
+            None,
+            retained_session_evidence_with_admin(Some(1), None, None),
+        );
+        assert_eq!(crash.len(), 1, "{crash:?}");
+        assert_eq!(crash[0].status, CheckStatus::Fail);
+        assert!(
+            crash[0]
+                .detail
+                .contains("latched down after repeated session task crashes"),
+            "{}",
+            crash[0].detail
+        );
+        assert!(crash[0].detail.contains(error), "{}", crash[0].detail);
+
+        for (admin_state, want) in [
+            ("operator_disabled", "administratively disabled by operator"),
+            (
+                "config_admin_down",
+                "administratively disabled by config admin_down",
+            ),
+        ] {
+            let checks = diagnose(
+                admin_state,
+                None,
+                retained_session_evidence_with_admin(Some(1), None, None),
+            );
+            assert_eq!(checks.len(), 1, "{admin_state}: {checks:?}");
+            assert_eq!(checks[0].status, CheckStatus::Ok, "{admin_state}");
+            assert!(
+                checks[0].detail.contains(want),
+                "{admin_state}: {}",
+                checks[0].detail
+            );
+        }
+
+        for (admin_state, countdown) in [
+            ("max_prefix_latched", Some(30_000)),
+            ("max_prefix_latched", None),
+            ("session_crash_latched", None),
+            ("operator_disabled", None),
+            ("config_admin_down", None),
+        ] {
+            let checks = diagnose(
+                admin_state,
+                countdown,
+                retained_session_evidence_with_admin(Some(1), None, None),
+            );
+            assert_eq!(checks.len(), 1, "{admin_state}: {checks:?}");
+            assert!(
+                !checks[0].detail.contains(" state read timed out (stale)"),
+                "{admin_state}: {}",
+                checks[0].detail
+            );
+            assert!(
+                !checks[0].detail.contains("Idle"),
+                "{admin_state}: stale placeholder state printed: {}",
+                checks[0].detail
+            );
+        }
+
+        let enabled = diagnose(
+            "enabled",
+            None,
+            retained_session_evidence_with_admin(Some(1), None, None),
+        );
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].status, CheckStatus::Warn);
+        assert!(
+            enabled[0]
+                .detail
+                .contains("state read timed out (stale) — session task busy"),
+            "{}",
+            enabled[0].detail
+        );
+
+        for (admin_state, countdown) in [(None, None), (None, Some(30_000))] {
+            let checks = peer_checks(
+                "10.0.0.2",
+                "10.0.0.2",
+                "Idle",
+                true,
+                countdown,
+                false,
+                "",
+                0,
+                0,
+                retained_session_evidence_with_admin(
+                    Some(1),
+                    None,
+                    Some(RetainedAdminState::Disabled),
+                ),
+                now,
+                error,
+                admin_state,
+            );
+            assert_eq!(checks.len(), 1);
+            assert_eq!(checks[0].status, CheckStatus::Warn);
+            assert!(
+                checks[0]
+                    .detail
+                    .contains("state read timed out (stale) — session task busy"),
+                "{admin_state:?} {countdown:?}: {}",
+                checks[0].detail
+            );
+        }
+    }
+
+    #[test]
+    fn reported_admin_state_owns_every_hold_without_history() {
+        let histories = [
+            SessionHistoryEvidence::Unavailable,
+            retained_session_evidence_with_admin(None, None, None),
+            retained_session_evidence_with_admin(Some(1), None, Some(RetainedAdminState::Enabled)),
+        ];
+        let latch_details = [
+            (
+                "operator_disabled",
+                Some("administratively disabled by operator"),
+                None,
+            ),
+            (
+                "config_admin_down",
+                Some("administratively disabled by config admin_down"),
+                None,
+            ),
+            (
+                "max_prefix_latched",
+                None,
+                Some("latched down after max-prefix shutdown"),
+            ),
+            (
+                "session_crash_latched",
+                None,
+                Some("latched down after repeated session task crashes"),
+            ),
+        ];
+        for (admin_state, disabled_detail, latch_detail) in latch_details {
+            for (index, evidence) in histories.into_iter().enumerate() {
+                let checks = peer_checks(
+                    "10.0.0.2",
+                    "10.0.0.2",
+                    "Idle",
+                    false,
+                    None,
+                    false,
+                    "",
+                    0,
+                    0,
+                    evidence,
+                    1_000_000,
+                    "last error",
+                    Some(admin_state),
+                );
+                let session = &checks[0];
+                assert_eq!(session.name, "peer.10.0.0.2.session");
+                if let Some(detail) = disabled_detail {
+                    assert_eq!(session.status, CheckStatus::Ok, "{admin_state} #{index}");
+                    assert!(
+                        session.detail.contains(detail),
+                        "{admin_state} #{index}: {}",
+                        session.detail
+                    );
+                } else {
+                    let latch = latch_detail.unwrap();
+                    assert_ne!(session.status, CheckStatus::Ok, "{admin_state} #{index}");
+                    assert!(
+                        session.detail.contains(latch),
+                        "{admin_state} #{index}: {}",
+                        session.detail
+                    );
+                    assert!(
+                        !session.detail.contains("administratively disabled"),
+                        "{admin_state} #{index}: {}",
+                        session.detail
+                    );
+                }
+            }
+        }
+
+        for (evidence, want_status, want_detail) in [
+            (
+                SessionHistoryEvidence::Unavailable,
+                CheckStatus::Warn,
+                "session-event history unavailable",
+            ),
+            (
+                retained_session_evidence_with_admin(
+                    Some(1),
+                    None,
+                    Some(RetainedAdminState::Disabled),
+                ),
+                CheckStatus::Fail,
+                "peer 10.0.0.2 in Idle for 11d 13h",
+            ),
+        ] {
+            let checks = peer_checks(
+                "10.0.0.2",
+                "10.0.0.2",
+                "Idle",
+                false,
+                None,
+                false,
+                "",
+                0,
+                0,
+                evidence,
+                1_000_000,
+                "",
+                Some("enabled"),
+            );
+            assert_eq!(checks[0].status, want_status);
+            assert!(
+                checks[0].detail.contains(want_detail),
+                "{}",
+                checks[0].detail
+            );
+            assert!(!checks[0].detail.contains("administratively disabled"));
+        }
+    }
+
+    #[test]
+    fn unspecified_admin_state_falls_back_to_history() {
+        let disabled = peer_checks(
+            "10.0.0.2",
+            "10.0.0.2",
+            "Idle",
+            false,
+            None,
+            false,
+            "",
+            0,
+            0,
+            retained_session_evidence_with_admin(Some(1), None, Some(RetainedAdminState::Disabled)),
+            1_000_000,
+            "",
+            None,
+        );
+        assert_eq!(disabled[0].status, CheckStatus::Ok);
+        assert_eq!(
+            disabled[0].detail,
+            "peer 10.0.0.2 administratively disabled (state Idle)"
+        );
+
+        let enabled = peer_checks(
+            "10.0.0.2",
+            "10.0.0.2",
+            "Idle",
+            false,
+            None,
+            false,
+            "",
+            0,
+            0,
+            retained_session_evidence_with_admin(Some(1), None, Some(RetainedAdminState::Enabled)),
+            1_000_000,
+            "",
+            None,
+        );
+        assert_eq!(enabled[0].status, CheckStatus::Fail);
+        assert!(!enabled[0].detail.contains("administratively disabled"));
+    }
+
     /// Load-bearing blocking predicate and scope proof: removing the
     /// `blocking` filter drops the first check; broadening it to every row
     /// creates checks for eth1. Replacing the scoped identity with the bare
@@ -7253,6 +7721,22 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
         assert_eq!(waiting[0].name, "interface_only.swp1.session");
         assert_eq!(waiting[0].status, CheckStatus::Warn, "{waiting:?}");
         assert!(waiting[0].detail.contains("repeated session task crashes"));
+        let secret = interface_only_checks(
+            "swp1",
+            "awaiting_discovery",
+            "token=must-not-escape",
+            Some("session_crash_latched"),
+            None,
+            Some(1_000),
+            &quiet,
+            2_000,
+        );
+        let session = secret
+            .iter()
+            .find(|check| check.name == "interface_only.swp1.session")
+            .unwrap_or_else(|| panic!("no latch check: {secret:?}"));
+        assert!(session.detail.contains("[REDACTED]"), "{session:?}");
+        assert!(!session.detail.contains("must-not-escape"), "{session:?}");
         assert!(
             latched("bound", "max_prefix_latched", Some(1_000))
                 .iter()
@@ -7266,6 +7750,126 @@ tcp_ao = { key = "<redacted>", send_id = 1, recv_id = 2, algorithm = "hmac(sha25
                 .detail
                 .contains("the session starts when it comes up")
         );
+    }
+
+    #[test]
+    fn interface_only_admin_holds_name_the_state_and_suppress_the_link_promise() {
+        let quiet = unnumbered_evidence(None);
+        for (admin_state, error, want_status, want_text) in [
+            (
+                "operator_disabled",
+                "",
+                CheckStatus::Ok,
+                "administratively disabled by operator",
+            ),
+            (
+                "config_admin_down",
+                "",
+                CheckStatus::Ok,
+                "administratively disabled by config admin_down",
+            ),
+            (
+                "max_prefix_latched",
+                "max prefix exceeded",
+                CheckStatus::Fail,
+                "latched down after max-prefix shutdown",
+            ),
+            (
+                "session_crash_latched",
+                "session task crashed",
+                CheckStatus::Fail,
+                "latched down after repeated session task crashes",
+            ),
+        ] {
+            for discovery in ["link_down", "awaiting_discovery"] {
+                let checks = interface_only_checks(
+                    "swp1",
+                    discovery,
+                    error,
+                    Some(admin_state),
+                    None,
+                    Some(1_000),
+                    &quiet,
+                    2_000,
+                );
+                let session = checks
+                    .iter()
+                    .find(|check| check.name == "interface_only.swp1.session")
+                    .unwrap_or_else(|| {
+                        panic!("{admin_state} {discovery}: no session check: {checks:?}")
+                    });
+                assert_eq!(
+                    session.status, want_status,
+                    "{admin_state} {discovery}: {session:?}"
+                );
+                assert!(
+                    session.detail.contains(want_text),
+                    "{admin_state} {discovery}: {}",
+                    session.detail
+                );
+                assert!(
+                    checks
+                        .iter()
+                        .all(|check| !check.detail.contains("the session starts when it comes up")),
+                    "{admin_state} {discovery}: {checks:?}"
+                );
+            }
+        }
+
+        // An older daemon or an unknown reported state does not promise a
+        // start on link-up; only reported `enabled` does.
+        for admin_state in [None, Some("some_future_state")] {
+            let unspecified = interface_only_checks(
+                "swp1",
+                "link_down",
+                "",
+                admin_state,
+                None,
+                Some(1_000),
+                &quiet,
+                2_000,
+            );
+            let discovery = unspecified
+                .iter()
+                .find(|check| check.name == "interface_only.swp1.discovery")
+                .unwrap_or_else(|| panic!("{admin_state:?}: {unspecified:?}"));
+            assert_eq!(discovery.status, CheckStatus::Warn);
+            assert!(
+                discovery
+                    .detail
+                    .contains("the link is down (carrier or admin)"),
+                "{admin_state:?}: {}",
+                discovery.detail
+            );
+            assert!(
+                !discovery
+                    .detail
+                    .contains("the session starts when it comes up"),
+                "{admin_state:?}: {}",
+                discovery.detail
+            );
+        }
+
+        // A bound interface-only neighbor is checked as a peer: the
+        // interface-only session check must not duplicate that hold.
+        for admin_state in ["operator_disabled", "config_admin_down"] {
+            let bound = interface_only_checks(
+                "swp1",
+                "bound",
+                "",
+                Some(admin_state),
+                None,
+                Some(1_000),
+                &quiet,
+                2_000,
+            );
+            assert!(
+                bound
+                    .iter()
+                    .all(|check| check.name != "interface_only.swp1.session"),
+                "{admin_state}: {bound:?}"
+            );
+        }
     }
 
     /// A max-prefix restart countdown is a timed hold, as for any peer: it
@@ -9302,6 +9906,73 @@ paths = ["x"]
         ))
         .unwrap();
         assert!(credential_file_checks(&disabled, None).is_empty());
+    }
+
+    /// The doctor's resolved path supplies the metadata and the ACL; the
+    /// configured path is only the message. Simulated ACL paths stand in for a
+    /// root-owned 0440 systemd credential the test user cannot create.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn credential_file_checks_read_the_service_acl_from_the_daemon_view() {
+        use crate::credential_file::{DaemonIdentity, set_service_credential_paths_for_test};
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = private_tempdir();
+        let configured = dir.path().join("configured-token");
+        let resolved = dir.path().join("daemon-token");
+        for path in [&configured, &resolved] {
+            fs::write(path, b"x\n").unwrap();
+            fs::set_permissions(path, fs::Permissions::from_mode(0o644)).unwrap();
+        }
+        let configured_text = configured.display().to_string();
+        let document: toml::Value = toml::from_str(&format!(
+            "[global.telemetry.grpc_uds]\ntoken_file = {configured_text:?}\n"
+        ))
+        .unwrap();
+        let resolve = |path: &Path| {
+            if path == configured.as_path() {
+                resolved.clone()
+            } else {
+                path.to_path_buf()
+            }
+        };
+        let status = |checks: Vec<Check>| {
+            assert_eq!(checks.len(), 1);
+            checks.into_iter().next().unwrap()
+        };
+
+        // The daemon's view has the exact ACL; the doctor's own path does not.
+        set_service_credential_paths_for_test(vec![resolved.clone()]);
+        let daemon_view = status(credential_file_checks_resolved(
+            &document,
+            Some(DaemonIdentity::current()),
+            resolve,
+        ));
+        // Only the doctor's own path has it; the daemon's view must win.
+        set_service_credential_paths_for_test(vec![configured.clone()]);
+        let doctor_view = status(credential_file_checks_resolved(
+            &document,
+            Some(DaemonIdentity::current()),
+            resolve,
+        ));
+        set_service_credential_paths_for_test(Vec::new());
+        assert_eq!(
+            (daemon_view.status, doctor_view.status),
+            (CheckStatus::Ok, CheckStatus::Warn),
+            "daemon: {}; doctor: {}",
+            daemon_view.detail,
+            doctor_view.detail
+        );
+        assert!(
+            daemon_view.detail.contains(&configured_text),
+            "{}",
+            daemon_view.detail
+        );
+        assert!(
+            doctor_view.detail.contains(&configured_text),
+            "{}",
+            doctor_view.detail
+        );
     }
 
     #[test]
@@ -12007,10 +12678,22 @@ paths = ["x"]
         let mut refused = interface_only("swp3", "", 1, D::AwaitingDiscovery);
         refused.last_error =
             "bmp_identity_conflict: learned address fe80::2 refused, held by swp1".to_string();
+        let mut held_operator = interface_only("swp4", "fe80::4", 1, D::Bound);
+        held_operator.admin_state =
+            rustbgpd_api::proto::NeighborAdminState::OperatorDisabled as i32;
+        let mut held_config = interface_only("swp5", "fe80::5", 1, D::Bound);
+        held_config.admin_state = rustbgpd_api::proto::NeighborAdminState::ConfigAdminDown as i32;
+        let mut held_crash = interface_only("swp6", "", 1, D::AwaitingDiscovery);
+        held_crash.admin_state =
+            rustbgpd_api::proto::NeighborAdminState::SessionCrashLatched as i32;
+        held_crash.last_error = "token=must-not-escape".to_string();
         *server.state.list_neighbors_response.lock().await = vec![
             excluded,
             interface_only("swp2", "", 1, D::AwaitingDiscovery),
             refused,
+            held_operator,
+            held_config,
+            held_crash,
         ];
         let connection = connect(&server.addr, None).await;
         let dir = private_tempdir();
@@ -12065,6 +12748,31 @@ paths = ["x"]
             !names.contains(&"interface_only.swp3.discovery"),
             "{names:?}"
         );
+        // A bound interface-only neighbor held by the operator or config gets
+        // one session check: the per-peer one.
+        for (interface, peer) in [("swp4", "fe80::4%swp4"), ("swp5", "fe80::5%swp5")] {
+            let session = format!("peer.{peer}.session");
+            assert_eq!(
+                names.iter().filter(|&&name| name == session).count(),
+                1,
+                "{interface}: {names:?}"
+            );
+            assert!(
+                !names.contains(&format!("interface_only.{interface}.session").as_str()),
+                "{interface}: {names:?}"
+            );
+        }
+        let crash = manifest["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["name"] == "interface_only.swp6.session")
+            .unwrap_or_else(|| panic!("no crash latch check: {names:?}"));
+        let detail = crash["detail"].as_str().unwrap();
+        assert!(detail.contains("[REDACTED]"), "{detail}");
+        assert!(detail.contains("repeated session task crashes"), "{detail}");
+        assert!(!detail.contains("must-not-escape"), "{detail}");
+        assert!(!find(&files, "manifest.json").contains("must-not-escape"));
     }
 
     #[tokio::test]

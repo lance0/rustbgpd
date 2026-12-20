@@ -617,9 +617,10 @@ fn a_stalled_evicted_labeled_member_blocks_no_other_members_unit() {
     tick(&mut manager, &mut receivers);
     for receiver in &receivers {
         assert_eq!(receiver.wire.table, expected, "{}", receiver.peer);
+        assert_eq!(receiver.wire.markers[0], 1);
         assert_eq!(
-            (receiver.wire.markers[0], receiver.wire.rows_after_marker[0]),
-            (1, 0)
+            receiver.wire.rows_after_marker[0] > 0,
+            receiver.peer == receivers[0].peer
         );
     }
     assert_idle(&manager, &receivers, "stalled evicted");
@@ -668,11 +669,10 @@ fn no_unit_is_built_for_an_evicted_member_inside_a_labeled_hold() {
     assert_eq!(expected, model.table());
     for receiver in &receivers {
         assert_eq!(receiver.wire.table, expected, "{}", receiver.peer);
+        assert_eq!(receiver.wire.markers[0], 1, "{}", receiver.peer);
         assert_eq!(
-            (receiver.wire.markers[0], receiver.wire.rows_after_marker[0]),
-            (1, 0),
-            "{}",
-            receiver.peer
+            receiver.wire.rows_after_marker[0] > 0,
+            receiver.peer == receivers[0].peer
         );
     }
     assert_idle(&manager, &receivers, "unit in hold");

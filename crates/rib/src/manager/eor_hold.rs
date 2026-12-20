@@ -11,8 +11,8 @@
 //! or the admission of the table it follows ([`RibManager::settle_eor`]).
 //! A release stages no routes: a marker whose family still owes keys stays
 //! behind [`EorHold::OwedKeys`] for the owed-key drain, which reads the
-//! peer's credit. A unicast marker leaves when its family's charged steps
-//! have caught up; any other family is absorbed whole, one per step
+//! peer's credit. A cursor family's marker follows its first table even
+//! if new changes remain; other families are absorbed whole, one per step
 //! ([`RibManager::absorb_owed_eor`]).
 //!
 //! The obligation stores the reasons nothing else owns: the ORF table hold,
@@ -381,11 +381,13 @@ impl EorObligations {
             .map(|(_, stored)| stored)
     }
 
-    fn owe(&mut self, peer: PeerId, family: (Afi, Safi)) {
+    fn owe(&mut self, peer: PeerId, family: (Afi, Safi)) -> bool {
         let owed = self.owed.entry(peer).or_default();
-        if !owed.iter().any(|(owed, _)| *owed == family) {
-            owed.push((family, HoldSet::EMPTY));
+        if owed.iter().any(|(owed, _)| *owed == family) {
+            return false;
         }
+        owed.push((family, HoldSet::EMPTY));
+        true
     }
 
     fn store(&mut self, peer: PeerId, family: (Afi, Safi), hold: EorHold) {
@@ -459,7 +461,7 @@ impl RibManager {
                     || (self.force_outbound_peers.contains(&peer)
                         && !self.selection_partial_caught_up(peer))
             }
-            EorHold::OwedKeys => self.owes(peer, family),
+            EorHold::OwedKeys => self.owes_before_marker(peer, family),
         }
     }
 
@@ -546,7 +548,9 @@ impl RibManager {
     }
 
     fn record_eor_debt(&mut self, peer: PeerId, family: (Afi, Safi)) {
-        self.eor.owe(peer, family);
+        if self.eor.owe(peer, family) {
+            self.restart_marker_walk(peer, family);
+        }
         if family.1 != Safi::Unicast
             && self
                 .selection_deferral
@@ -777,10 +781,20 @@ impl RibManager {
             .collect()
     }
 
+    pub(super) fn eor_waits_only_on_cursor(&self, peer: PeerId, family: (Afi, Safi)) -> bool {
+        self.eor.owes(peer, family)
+            && !self.owed_release_open(family)
+            && self.eor_free_for(
+                peer,
+                family,
+                Offer::Retry,
+                HoldSet::EMPTY.with(EorHold::OwedKeys),
+            )
+    }
+
     /// The first owed marker of `peer` that waits only for its family's
     /// owed keys to be absorbed, as the owed-key drain sees it. A cursor
-    /// family's marker (unicast, EVPN) is never absorbed: it leaves when
-    /// the family's charged drain steps have caught up.
+    /// family's marker is never absorbed: it follows the first table.
     fn eor_waiting_on_owed_keys(&self, peer: PeerId) -> Option<(Afi, Safi)> {
         let owed_keys = HoldSet::EMPTY.with(EorHold::OwedKeys);
         self.eor.families(peer).find(|&family| {

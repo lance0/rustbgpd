@@ -15925,6 +15925,7 @@ fn replacement_readiness_services_production_interiors_before_ack_and_queued_mut
             reply.send(Ok(Vec::new())).unwrap();
         } else if residual {
             fleet.manager.paced_elapsed_for_test = Some(Duration::ZERO);
+            fleet.manager.paced_recompute_for_test = Some(Duration::ZERO);
             fleet
                 .manager
                 .handle_update(RibUpdate::ApplyPacedExportPolicies {
@@ -18964,8 +18965,10 @@ fn fenced_inventory(
     destination: usize,
     rs_asns: &[u32],
 ) -> Option<super::super::update_groups::CleanPolicyTransitionInventory> {
-    let slot_limit = manager.begin_clean_policy_transition_inventory(source, destination)?;
+    let (slot_limit, newly_denied) =
+        manager.begin_clean_policy_transition_inventory(source, destination)?;
     let mut fenced = super::super::update_groups::CleanPolicyTransitionInventoryBuilder::default();
+    fenced.newly_denied = newly_denied;
     let seen = manager
         .extend_clean_policy_transition_inventory(
             source,
@@ -20427,6 +20430,7 @@ fn replacement_summaries_answer_frozen_interiors_before_restore_or_apply_ack() {
                 // batch does, so the per-member interior runs in a paced
                 // restore command, here one that admits every member.
                 fleet.manager.paced_elapsed_for_test = Some(Duration::ZERO);
+                fleet.manager.paced_recompute_for_test = Some(Duration::ZERO);
                 let (reply, mut response) = oneshot::channel();
                 fleet
                     .manager
@@ -20461,6 +20465,7 @@ fn replacement_summaries_answer_frozen_interiors_before_restore_or_apply_ack() {
                 // so the per-member interior runs in a paced command, here
                 // one that admits every member.
                 fleet.manager.paced_elapsed_for_test = Some(Duration::ZERO);
+                fleet.manager.paced_recompute_for_test = Some(Duration::ZERO);
                 let (reply, mut response) = oneshot::channel();
                 fleet
                     .manager

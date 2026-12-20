@@ -374,9 +374,9 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     keys. While the log is more than half full, every build turn repairs
     instead of walking (`take_registration_page` in
     [`loc_rib.rs`](../../crates/rib/src/loc_rib.rs)). A build turn follows
-    at most one route chunk of 1,024 keys, so route messages of any size
-    that replace best paths of prefixes the table already holds no longer
-    fill the log; the walk slows instead. One unit that changes more than
+    at most one route chunk of 1,024 keys, so sustained input that replaces,
+    withdraws, or flaps existing prefixes slows the walk without filling the
+    log or stopping the build. One unit that changes more than
     4,096 best routes at once (a peer going down, a graceful-restart or
     refresh sweep, End-of-RIB, an RPKI table update) still overflows it:
     the partial table is retired, 1,024 slots a turn, and the build starts
@@ -401,7 +401,14 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     overflow restart, a second overflow completes the member through the
     one-turn build, at the next route-batch boundary even while input stays
     queued. A crowded prefix whose partial rank input discards twice is
-    ranked whole in one turn, at the cost of that prefix's candidates. The
+    ranked whole in one turn, at the cost of that prefix's candidates. That
+    forced rank checks every path of that one prefix in one step and is not
+    split across turns. On one shared machine at commit `76ec3a12b`, 700
+    clients each offering 1, 8 or 1,024 paths for the same prefix took about
+    0.36, 1.19 and 152 ms. The 1,024-path case needs very many paths for one
+    prefix (every donor at the default Add-Path receive cap); these are
+    indications, not a bound, and the highest configurable receive limit was
+    not measured. The
     completed group replays to the member in pages (see the initial table
     below). If any registered peer already uses control communities, the
     paged build indexes tagged rows even for a transparent first member.
@@ -416,21 +423,29 @@ if needed. Any other session keeps its own Adj-RIB-Out.
     `imports_during_unpublished_build_reach_both_joiners_before_eor` in
     [`tests/first_group_build.rs`](../../crates/rib/src/manager/tests/first_group_build.rs)
     shows updates installing during a build;
-    `multi_chunk_messages_never_restart_the_cold_build` and
-    `joiner_registers_during_a_multi_chunk_stream_of_any_length` in
-    [`tests/first_group_build/sustained_feed.rs`](../../crates/rib/src/manager/tests/first_group_build/sustained_feed.rs)
-    count turns and restarts under streams of 2,048-, 4,096- and
-    16,378-route messages on 16,384 routes.
+    `multi_chunk_messages_never_restart_the_cold_build`,
+    `joiner_registers_during_a_multi_chunk_stream_of_any_length`,
+    `actor_finishes_first_group_build_during_withdraw_reannounce_stream`, and
+    `actor_finishes_first_group_build_after_sustained_new_prefix_growth_stops`
+    in [`tests/first_group_build/sustained_feed.rs`](../../crates/rib/src/manager/tests/first_group_build/sustained_feed.rs)
+    count turns, work, and restarts under sustained multi-chunk streams on
+    16,384 routes.
   - Measured: at 1M routes, during the first policy-free plain-unicast
     group build, unrelated UPDATE latency fell from 2,209 ms to 0.60 ms.
     That measurement covers construction for a session without export policy
     ([receipt](../perf/first-group-build-registration-2026-11.md): one
     iBGP route-reflector client, IPv4 unicast, in-process harness, one
     concurrent UPDATE).
-  - Not measured in time: a build under a sustained stream. A stream that
-    keeps announcing new prefixes or withdrawing faster than the build
-    turns cover still postpones the join until it ends; the build no
-    longer discards its work while it waits.
+  - Not measured in time: a build under a sustained stream. A feed that
+    keeps adding new prefixes grows the Loc-RIB shards and can rewind the
+    active shard's cursor on resize, postponing the first client's table
+    (and that of clients waiting for the same group) until the growth stops.
+    Every further doubling needs twice as many new prefixes. A maximum-prefix
+    limit bounds it only when every contributing peer has one whose action
+    stops accepting routes: limits are off by default, and `warning` keeps
+    accepting. A lone founder with nothing else waiting
+    leaves route input and timers flowing; once growth stops, the build
+    finishes with exact routes and one End-of-RIB per family.
 - *One-turn build.* Every other grouped session takes `ensure_group_table`:
   a walk of the whole Loc-RIB that stages every family the group owns.
   That includes grouped sessions with a configured role,
@@ -650,6 +665,19 @@ run once. Members get the shared result, each less its own routes
 [ADR-0109](../adr/0109-update-group-shared-encode.md); per-client best in
 [ADR-0126](../adr/0126-shared-group-per-client-best.md)).
 
+**ORR topology rebuild.** A BGP-LS topology change rebuilds the optimal route
+reflection topology and recomputes the shortest paths for each vantage in one
+actor step (`recompute_orr_owned` in
+[`manager/mod.rs`](../../crates/rib/src/manager/mod.rs);
+`OrrTopology::build_with_checkpoint` and `spf_with_checkpoint` in
+[`orr.rs`](../../crates/rib/src/orr.rs)). The rebuild is not split across
+turns. On one shared machine at commit `76ec3a12b` (median of three rebuilds,
+about three links per router), it took 0.7–1.2 ms at 100 routers, 3–7 ms at
+500 routers, and 18–22 ms at 2,000 routers with 1–8 vantage points, reaching
+27–30 ms at 2,000 routers and 32 vantage points. It grows with the number of
+BGP-LS routes and with routers times vantage points; reading the BGP-LS
+attributes was most of the time. These are indications, not a bound.
+
 **Private receivers.** The same pass stages each private receiver in turn,
 so its cost grows with receivers times changed rows. Two known
 private-receiver waits remain on main.
@@ -705,11 +733,12 @@ flowchart TD
     D --> H["Resync tick: whole table, one receiver a unit"]
 ```
 
-The diagram covers the seven families with a row cursor (unicast,
-labeled unicast, VPN and EVPN). A cursor family the receiver holds
+The diagram covers unicast, labeled unicast, VPN and EVPN. Global and
+VPN FlowSpec skip the per-receiver key set and start at the row cursor
+on the first refusal. A cursor family the receiver holds
 privately is recorded as owed and sent later in charged steps; a family it
 shares with its group, or a receiver too far behind, is resynced whole by
-the resync tick. FlowSpec, BGP-LS and RT-Constrain have no cursor: they
+the resync tick. BGP-LS and RT-Constrain have no cursor: they
 are owed only whole and drain as one family-scoped resync outside the row
 credit (whole-family drain, below).
 
@@ -723,7 +752,7 @@ FlowSpec, BGP-LS and RT-Constrain are private for every receiver.
 **Owed keys.** Before a pass stages a private family toward a receiver it
 reads the receiver's row credit and channel (`owing_gate`). When either is
 spent the pass stages nothing: for a cursor family it records which keys
-the receiver is owed, and for FlowSpec, BGP-LS and RT-Constrain it owes
+the receiver is owed, and for BGP-LS and RT-Constrain it owes
 the whole family. Either way the receiver stays clean, with no resync and
 no group capture. The resync tick drains the set once credit returns,
 staging each key from current state by diff against what the receiver
@@ -735,19 +764,36 @@ its keys to the set, or log them in the shared list under a cursor. Test:
 
 **Row cursor.** A family whose owed set outgrows a quarter of the family's
 Loc-RIB plus the receiver's advertised table (at least 64 keys), or that a
-selection release owes whole, moves to a row cursor. Seven families have
-one: IPv4 and IPv6 unicast, IPv4 and IPv6 labeled unicast, VPNv4, VPNv6
-and EVPN. Each has one list, shared by every receiver, of the keys passes
+selection release owes whole, moves to a row cursor. Each family has
+one list, shared by every receiver, of the keys passes
 carried since the oldest debt began, in the order they last changed. A
 receiver holds a position in it. A step sends the next keys after the
 position, at most 1,024 and no more than its free credit, as an ordinary
-update charged against the credit, and the family's End-of-RIB leaves
-after the step that catches up. A key changed behind a position is
-visited again; one changed ahead of it is visited once. Tests are named
-under [what backs each paced mark](#shape-by-stage); they count work and
-check wire content, and none is timed.
+update charged against the credit. A change behind the position puts
+the key back on the list for another visit.
 
-**Whole-family drain.** FlowSpec, BGP-LS and RT-Constrain owed whole still
+**End-of-RIB during catch-up.** A receiver need not wait for changes
+to stop. Once the other holds lift, it reads up to the end it saw on
+its first step. If changes have moved that end, it makes one more pass
+in key order so a route that keeps changing cannot escape the first
+table. The marker follows that table. Newer versions can arrive in
+ordinary updates after the marker. With a fixed set of keys this takes
+at most two passes, not counting waits for credit, writer space or
+another hold. A client that keeps changing its route-target membership
+(RTC) can refill its private set of EVPN changes. Its EVPN marker still
+waits for that set to drain. A quiet table takes one pass. Tests under
+[what backs each paced mark](#shape-by-stage) count work and check
+wire content, not elapsed time.
+
+**FlowSpec.** IPv4 and IPv6 each have separate global and VPN lists.
+A step stops at 1,024 rules or when the next complete rule brings it to
+or above the free credit, whichever comes first. Large rules cost more
+on withdrawal as well as announcement. During selection deferral a
+separate position lets local changes and withdrawals through without
+skipping held changes at release. Route Refresh and operator replay
+still absorb outstanding changes before their own markers.
+
+**Whole-family drain.** BGP-LS and RT-Constrain owed whole still
 drain as one family-scoped resync per receiver under an operation latch,
 not charged against the credit: one RIB turn that grows with the family's
 table ([known issues](known-issues.md)).
@@ -755,8 +801,10 @@ table ([known issues](known-issues.md)).
 **Eviction.** Each list has a cap of twice its peak plus 4,096 keys. The
 peak is the most keys one pass has accounted for while a cursor was held:
 the family's Loc-RIB after the pass plus the keys the pass carried, so the
-rows a pass withdrew still count; it returns to zero when the list is
-freed (`OwedRows::peak` in
+rows a pass withdrew still count. For a FlowSpec source departure,
+the pass includes every changed rule in that family, even when delivery
+takes several pages. The peak returns to zero when the list is freed
+(`OwedRows::peak` in
 [`outbound_owing.rs`](../../crates/rib/src/manager/outbound_owing.rs)).
 A pass that carries every key of an N-key table (an EVPN selection
 release logs its whole inventory, for example) sets a peak of 2N, so the
@@ -772,13 +820,15 @@ counted in `bgp_rib_outbound_owing_fallback_total`.
 - An ungrouped receiver is marked dirty in the pass, with no table walk
   (`a_stalled_vpn_receiver_is_evicted_in_the_pass_and_rebuilt_one_a_tick`
   in [`tests/owed_vpn_cursor.rs`](../../crates/rib/src/manager/tests/owed_vpn_cursor.rs)).
-- A group member evicted from an EVPN or labeled cursor waits clean; the
-  resync tick makes it dirty and captures what its group sent it, for one
+- A group member evicted from an EVPN, labeled or FlowSpec cursor waits
+  clean. The resync tick marks it dirty and captures what its group sent it, for one
   such receiver per tick and never in the pass
   (`a_labeled_eviction_of_group_members_walks_no_group_table_in_its_turn`
   in [`tests/owed_labeled_cursor.rs`](../../crates/rib/src/manager/tests/owed_labeled_cursor.rs)).
 - Neither is rebuilt inside a selection hold of an EVPN or labeled family
-  it is sent; its resync follows the release.
+  it is sent; its resync follows the release. A FlowSpec hold alone does
+  not delay recovery: local rules and withdrawals go out during the hold.
+  Received rules wait for release, then drain from a fresh inventory.
 
 Owed rows that cannot drain for a reason other than credit or channel
 space (a missing encoder, EVPN recovery, a selection gate) are dropped,
@@ -965,36 +1015,44 @@ An export-policy change moves sessions between update groups, because the
 export chain is part of a group's identity. The peer manager hands the
 changed sessions to the RIB, which moves them by one of three paths.
 
-- **Clean cohort: bounded turns.** A clean, unicast-only, single-best
+- **Clean cohort: paged comparison and commit.** A clean, unicast-only, single-best
   cohort moves as one transaction split into actor polls
   ([ADR-0105](../adr/0105-grouped-export-policy-transition.md);
   [receipt](../perf/prestaged-transition-inventory-2026-10.md), 700 peers,
   400,400 prefixes). Clean means grouped to grouped across one pair of
   groups, with no dirty member, Add-Path, per-client best, ORF,
   RT-Constrain, VPN or other private family, and no route blocked by a
-  role's OTC check in either group. Both groups must filter the same routes
-  for the same reasons (`stable_denials`). An outstanding encoding refusal
-  also prevents a clean move. Once a policy move or resync settles a denied
+  role's OTC check in either group. Up to 1,024 prefixes in total can
+  switch between permitted and denied if no moving client has an outbound
+  prefix limit. For a newly permitted route, the old denial must match
+  the current best route's source peer and input path ID. For a new
+  denial, the old advertisement must match the source peer, and the
+  current best route must match both the source peer and the input path
+  ID. Clients receive announcements under the new rules and
+  withdrawals only for routes they held under the old rules, including
+  split horizon and route-server control. A new denial generates one
+  event per client except the source. Renaming the policy keeps the
+  denial history and counts new evaluations under the new name.
+  An outstanding encoding refusal prevents a
+  clean move. Once a policy move or resync settles a denied
   prefix for a client with no remaining route to advertise, the earlier
   refusal no longer blocks that client's next reload.
-  The check scans the smaller of
-  the two filtered-route tables, up to 16,384 allocated hash buckets
-  (14,336 routes) or 16,384 ordered entries. If both tables retain larger
-  allocations, even a few remaining denials can cause a handoff. Two empty
-  tables need no scan. The path covers changes that alter attributes
-  only; a change in what is filtered, or a check refused by that bound,
-  takes one of the paths below. A poll works in strides of
-  1,024 routes or eight
+  The RIB checks the new denial table against the old group. If the
+  new table exceeds the scan limit, the old table can still prove an
+  unchanged set. The scan covers at most 16,384 hash buckets (14,336
+  routes) or 16,384 ordered entries. Each client's old history check
+  covers at most 16,384 denials. A check above these bounds or a
+  withdrawal without a matching denial sends the cohort to one of the
+  paths below. A poll works in strides of 1,024 routes or eight
   members and keeps taking strides until a nominal 25 ms budget is spent,
   so several strides can run in one poll
   (`commit_flush_uses_full_poll_budget_before_parking` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
-  The strides are not caps on a poll. One snapshot step can still walk a
-  whole table in one poll: the destination table's keys, when no pre-staged
-  inventory can be used (`begin_clean_policy_transition_inventory` in
-  [`policy_transition.rs`](../../crates/rib/src/manager/update_groups/policy_transition.rs)).
+  The strides are not caps on a poll. The RIB installs each client's
+  route-server control index in one step. If the RIB cannot use
+  a prepared inventory, it compares destination slots in pages under the fence.
   A new destination group reads the Loc-RIB in pages, one per poll.
-  When routes change after preparation, the RIB repairs the saved inventory
+  When routes change during or after preparation, the RIB repairs the saved inventory
   before admitting more route input. Each poll spends at most 1,024 units
   on log buckets, removals, row moves and additions combined. A large net
   increase beyond the reserved space adds about one fenced poll per
@@ -1142,6 +1200,13 @@ walk discards eight partial selections across its prefixes, each subsequent
 call may finish one prefix beyond that budget. The extra work depends on the
 paths and announcer entries for that prefix. Each new walk starts its own
 discard count. End-of-RIB still follows the family's outstanding delivery.
+
+Fresh prefixes that keep arriving in ascending order ahead of the release
+walk postpone the post-release End-of-RIB and late joiners, even at a
+constant route count, so a per-peer prefix limit does not bound it. Those
+new routes are still selected and sent, and the release finishes with exact
+routes and End-of-RIB once the input stops. Replaced, withdrawn and
+flapping routes do not postpone it.
 
 A per-client-best group releases the same way on main. Its prefixes are
 ranked in bounded steps, staged together as one group delta, and sent to
@@ -1418,6 +1483,22 @@ session end behind a claimed export-policy change:
   queries) that re-hold the queue. A mass disconnect during a build
   exceeds the window of eight and holds the queue.
 
+### What paced source departure and reload builds hold
+
+A large source departure or an accepted export-policy reload build splits its work into pages, but neither has a limit in seconds. Page limits bound one poll, not the job's length.
+
+| Source departure | While the job is live |
+| --- | --- |
+| Still answered | Readiness between polls. Between pages, eligible installed-chain reads can pass; best-path lookups and receiver-free explanations can pass for families the job does not hold, subject to pending teardown and expiry ordering. One unrelated unicast UPDATE can pass between pages. |
+| Waits | Session changes, commands, other reads and summaries, resyncs, replays, builds, End-of-RIB markers, and timers that would send anything. Graceful-restart, LLGR, refresh-window and selection timers keep their original deadlines. |
+
+| Accepted reload build | While the job is live |
+| --- | --- |
+| Still answered | Readiness. Affected peers and members of touched groups retain acceptance-time summaries; unrelated summaries stay live. Ordinary unicast UPDATEs from other peers apply under the old policy between pages. Initial replays, resyncs and marker retries can progress before the build starts holding the queue for commit. |
+| Waits | General reads, session changes, incoming End-of-RIB, refresh and policy commands, and commit. Before the build holds the queue for commit, a due timer can fire between pages. Once it holds the queue, only non-sending End-of-RIB hold and conditional-advertisement expiry can run; graceful-restart, LLGR, refresh and selection expiry wait. |
+
+Turns grow with the table and receiver count. Source departure input pages visit up to 1,024 source slots or conflict keys; private pages spend up to 1,024 retirement units; delivery width depends on receiver shape and queue pressure. A reload build construction page visits at most 1,024 physical Loc-RIB buckets or repair keys, and input during the build can add repair pages. Its final inventory comparison, membership changes and outbound commit run together without paging in one turn that grows with the table size and the number of clients. Expect duration proportional to these counts, not a fixed timeout.
+
 ## Invariants
 
 The RIB keeps these across every stage. Each is pinned by tests; none of
@@ -1432,8 +1513,9 @@ them bounds how long a turn takes.
   never left ready but unsent: test builds check that after every actor
   turn and resync tick, apart from the few tests of the tick's own
   fallback that turn the check off (`assert_eor_settled` in
-  [`eor_hold.rs`](../../crates/rib/src/manager/eor_hold.rs)), and every
-  cursor contract test ends with one End-of-RIB after the last row.
+  [`eor_hold.rs`](../../crates/rib/src/manager/eor_hold.rs)). The cursor
+  tests check first-table coverage at the marker and convergence after
+  later updates.
 - **A receiver never blocks the RIB.** A full channel or spent credit
   becomes owed keys, a cursor position or a dirty mark; delivery resumes
   from the resync tick

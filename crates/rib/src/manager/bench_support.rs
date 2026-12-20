@@ -2878,6 +2878,28 @@ impl RibManager {
             || self.dirty_peers.contains(&peer)
     }
 
+    /// Stop an unfenced Prepare after its first page of changed rows so a
+    /// wire fixture can edit both visited and unvisited destination slots.
+    ///
+    /// # Panics
+    /// If the fixture does not stage a full first page.
+    pub fn bench_reach_inventory_page(&mut self) {
+        let budget = std::mem::replace(&mut self.flush_poll_budget, std::time::Duration::ZERO);
+        while self
+            .prestaged_inventory
+            .as_ref()
+            .is_none_or(|inventory| inventory.announce.is_empty())
+        {
+            assert!(self.pending_destination_prestage.is_some());
+            self.advance_destination_prestage();
+        }
+        self.flush_poll_budget = budget;
+        assert_eq!(
+            self.prestaged_inventory.as_ref().unwrap().announce.len(),
+            super::POLICY_TRANSITION_ROUTE_SLICE
+        );
+    }
+
     /// Park at the first sealed clean-transition seam.
     ///
     /// # Panics

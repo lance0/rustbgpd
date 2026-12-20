@@ -13,6 +13,9 @@ use super::*;
 use crate::outbound_credit::CHUNK_ROWS;
 use crate::route::FlowSpecKey;
 
+mod flowspec_cursor;
+mod forced_hold;
+
 const SOURCE: Ipv4Addr = Ipv4Addr::new(10, 0, 0, 1);
 const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
 const EVPN: (Afi, Safi) = (Afi::L2Vpn, Safi::Evpn);
@@ -1581,9 +1584,15 @@ async fn a_paused_flowspec_drain_resumes_on_the_actor_timer_alone() {
     assert_eq!(flowspec_sent(&spent), (keys[..2].to_vec(), vec![]));
     drop(spent);
     tokio::time::sleep(Duration::from_secs(3)).await;
+    // Both withdrawals spend the window. The third rule disappeared
+    // before delivery, but the cursor cannot inspect it until we read.
+    assert_eq!(credits[0].units(), 12);
+    assert!(cleared() < 0.5);
     let (announced, mut withdrawn) = flowspec_sent(&send_all(&mut stopped_rx));
     withdrawn.sort_by_key(|key| keys.iter().position(|known| known == key));
     assert_eq!((announced, withdrawn), (vec![], keys[..2].to_vec()));
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(stopped_rx.is_empty(), "the unsent rule needs no withdrawal");
     // The timer disarms only with no owed family and no dirty peer.
     assert!((cleared() - 1.0).abs() < f64::EPSILON);
     assert!(reading_rx.is_empty());

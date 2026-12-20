@@ -442,6 +442,27 @@ impl crate::update::ExactExportSnapshot for PermissiveTestExactExport {
         })
     }
 
+    fn reuse_successful_probes(
+        &self,
+        source: &dyn crate::update::ExactExportSnapshot,
+        encoded_lengths: &[usize],
+    ) -> Option<Vec<Result<crate::update::ExactExportResult, crate::update::ExactExportError>>>
+    {
+        source.as_any().downcast_ref::<Self>()?;
+        Some(
+            encoded_lengths
+                .iter()
+                .map(|&encoded_len| {
+                    Ok(crate::update::ExactExportResult {
+                        encoded_len,
+                        max_len: usize::MAX,
+                        generation: 0,
+                    })
+                })
+                .collect(),
+        )
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -851,6 +872,8 @@ pub struct RibManager {
     /// The same lists for `VPNv4` and `VPNv6`, keyed by RD and prefix,
     /// boxed: they are idle unless a VPN receiver owes its family whole.
     owed_vpn_rows: Box<[outbound_owing::OwedRows<rustbgpd_wire::VpnRouteKey>; 2]>,
+    /// Global and VPN `FlowSpec`, one shared log per negotiated family.
+    owed_flowspec_rows: Box<[outbound_owing::OwedRows<outbound_owing::FlowRow>; 4]>,
     /// Receivers the owed-row cap evicted ([`Self::cap_owed_rows`]): dirty,
     /// except a group member, which the resync tick makes dirty one a tick
     /// and which keeps its debt (and a cursor no drain reads) until its
@@ -1240,8 +1263,8 @@ pub struct RibManager {
     /// Includes withdrawals so restored rows absent from Adj-RIB-In are
     /// still removed when the gate releases.
     deferred_selection_keys: selection_deferral::DeferredSelectionKeys,
-    /// Route-refresh responses received while family convergence and `EoR`
-    /// remain held. Replayed after the convergence `EoR` is queued.
+    /// Peer requests and local forced resends waiting for family convergence.
+    /// Replayed after the convergence `EoR` is queued.
     selection_deferred_refresh: HashMap<(Afi, Safi), BTreeSet<PeerId>>,
     /// Local BGP autonomous system number used for RFC 6811 §2 origin
     /// validation of routes with an absent or empty `AS_PATH` (locally
@@ -3131,7 +3154,7 @@ struct PendingRoutesReceived {
     flowspec_announced: std::vec::IntoIter<crate::route::FlowSpecRoute>,
     evpn_withdrawn: std::vec::IntoIter<rustbgpd_wire::EvpnRouteKey>,
     evpn_announced: std::vec::IntoIter<crate::route::EvpnRibRoute>,
-    validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+    validated_with: Option<crate::update::ValidationProvenance>,
     phase: PendingRoutePhase,
     /// A chunk of this batch parked its EVPN fanout; the batch continues,
     /// or finishes its message, once [`RibManager::pending_evpn_fanout`]
@@ -3155,7 +3178,7 @@ impl PendingRoutesReceived {
         flowspec_withdrawn: Vec<crate::route::FlowSpecKey>,
         evpn_announced: Vec<crate::route::EvpnRibRoute>,
         evpn_withdrawn: Vec<rustbgpd_wire::EvpnRouteKey>,
-        validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+        validated_with: Option<crate::update::ValidationProvenance>,
     ) -> Self {
         let route_capacity_hint = (announced.len() + withdrawn.len()).max(16);
         let flowspec_capacity_hint = (flowspec_announced.len() + flowspec_withdrawn.len()).max(4);
@@ -3542,6 +3565,7 @@ impl RibManager {
             owed_rows: Default::default(),
             owed_evpn_rows: outbound_owing::OwedRows::default(),
             owed_vpn_rows: Box::default(),
+            owed_flowspec_rows: Box::default(),
             owed_row_evicted: HashSet::new(),
             held_rebuilds: Default::default(),
             owing_theta_floor: None,
@@ -5243,6 +5267,26 @@ impl RibManager {
             || self.owed_eviction_pending()
     }
 
+    /// Whether an ORR-bound dirty peer is immediately runnable on the next
+    /// resync tick (matches `begin_outbound_operation` admission so a full
+    /// writer or live whole-table operation keeps the ordinary retry cadence
+    /// instead of spinning at the backlog interval).
+    fn orr_resync_runnable(&self) -> bool {
+        if self.peer_orr_vantage.is_empty() || self.dirty_peers.is_empty() {
+            return false;
+        }
+        self.dirty_peers.iter().any(|&peer| {
+            self.peer_orr_vantage.contains_key(&peer)
+                && self.dirty_unit_due(peer)
+                && !self.outbound_operation_live(peer)
+                && self.peer_export_encoders.contains_key(&peer)
+                && self
+                    .outbound_peers
+                    .get(&peer)
+                    .is_some_and(|tx| !tx.is_closed() && tx.capacity() > 0)
+        })
+    }
+
     /// Whether dirty `peer`'s resync is a unit the tick may run now: not
     /// one a selection gate holds after it caught up for the other
     /// families, nor an evicted receiver's inside an EVPN selection hold
@@ -5526,6 +5570,20 @@ impl RibManager {
             // lasts.
             if ran {
                 return true;
+            }
+            // An ORR resync walks every Loc-RIB prefix privately for one peer.
+            // End the tick after one ORR client build so K=8 and K=32 bound
+            // each turn identically; report backlog only when the peer made
+            // progress and another due unit remains.
+            if self.peer_orr_vantage.contains_key(&last) && built {
+                if (!still_dirty || self.selection_partial_caught_up(last))
+                    && self.dirty_unit_remains(&attempted)
+                {
+                    return true;
+                }
+                if still_dirty && !self.selection_partial_caught_up(last) {
+                    return recovered;
+                }
             }
             if recovery && built {
                 return recovered;
@@ -7047,6 +7105,8 @@ impl RibManager {
                         .owing(peer)
                         .map_or_else(Vec::new, outbound_owing::PeerOwing::rendered),
                     owed: self.take_owing_log(peer),
+                    sweep_unread: self.sweep_unread(peer),
+                    post_marker_keys: self.post_marker_keys(peer),
                 });
             }
             #[cfg(test)]
@@ -8865,12 +8925,10 @@ impl RibManager {
         self.rebuild_orr_and_resync();
     }
 
-    /// Resync every established peer bound to a changed ORR vantage: a
-    /// changed next-hop cost surface (metric shift, lookup change, or
-    /// vantage resolution flip) can
-    /// move those peers' per-vantage bests without any unicast RIB
-    /// change. Restage their outbound tables and emit the announce/withdraw
-    /// delta against each peer's admitted routes.
+    /// Mark every established peer bound to a changed ORR vantage dirty so
+    /// the bounded resync tick (`resync_dirty_peers`) restages them one peer
+    /// per turn at the backlog cadence instead of walking the full Loc-RIB
+    /// for all bound peers synchronously in one actor turn.
     fn resync_orr_bound_peers(&mut self, changed: &HashSet<IpAddr>) {
         if changed.is_empty() {
             return;
@@ -8889,10 +8947,9 @@ impl RibManager {
         // Preserve the single dirty-marking seam: ORR currently disqualifies
         // grouping, but routing through the helper also marks group state if
         // that eligibility rule changes later.
-        for &peer in &bound {
+        for peer in bound {
             self.mark_outbound_dirty(peer);
         }
-        self.distribute_scoped_resync(bound, HashMap::new(), false);
     }
 
     /// The ORR topology input: every peer's BGP-LS Adj-RIB-In, excluding
@@ -9510,7 +9567,9 @@ impl RibManager {
                 // work already armed the ordinary interval: credit returns
                 // without telling the RIB, so the tick is what notices it.
                 if !resync_armed && self.resync_timer_pending() {
-                    let interval = if self.owing_runnable() || self.initial_member_replays.parked()
+                    let interval = if self.owing_runnable()
+                        || self.initial_member_replays.parked()
+                        || self.orr_resync_runnable()
                     {
                         DIRTY_RESYNC_BACKLOG_INTERVAL
                     } else {
@@ -9520,7 +9579,7 @@ impl RibManager {
                         .as_mut()
                         .reset(tokio::time::Instant::now() + interval);
                     resync_armed = true;
-                } else if resync_armed && self.owing_runnable() {
+                } else if resync_armed && (self.owing_runnable() || self.orr_resync_runnable()) {
                     let soon = tokio::time::Instant::now() + DIRTY_RESYNC_BACKLOG_INTERVAL;
                     if resync_sleep.deadline() > soon {
                         resync_sleep.as_mut().reset(soon);

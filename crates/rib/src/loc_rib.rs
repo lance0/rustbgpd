@@ -1050,6 +1050,17 @@ impl LocRib {
             .filter_map(|(prefix, ())| self.routes.get(&prefix).map(|(route, _)| route))
     }
 
+    /// Physical hash buckets across the unicast Loc-RIB shards. Tests use it
+    /// to check that a bucket-page walk charges empty buckets.
+    #[cfg(test)]
+    pub(crate) fn physical_buckets(&self) -> usize {
+        self.routes
+            .shards()
+            .iter()
+            .map(hashbrown::HashTable::num_buckets)
+            .sum()
+    }
+
     /// Return the number of best routes.
     #[must_use]
     pub fn len(&self) -> usize {

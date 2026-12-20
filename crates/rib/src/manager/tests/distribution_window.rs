@@ -321,6 +321,166 @@ async fn barrier_update_settles_window_before_it_applies() {
     }
 }
 
+/// A route message that is not unicast-only settles the open window before it
+/// applies. EVPN and `FlowSpec` ride in the same `RoutesReceived` envelope as
+/// unicast, so `admits_unicast` is what keeps them out of the window; the
+/// typed families are barriers by their envelope variant.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one barrier fixture per route family keeps the comparison together"
+)]
+#[tokio::test]
+async fn non_unicast_route_input_settles_the_window_before_it_applies() {
+    type Barrier = fn() -> RibUpdate;
+    let barriers: [(&str, Barrier); 11] = [
+        ("evpn_announce", || {
+            let mut update = routes(A, vec![], vec![]);
+            let RibUpdate::RoutesReceived { evpn_announced, .. } = &mut update else {
+                unreachable!()
+            };
+            evpn_announced.push(make_evpn_imet(A, 1));
+            update
+        }),
+        ("evpn_withdraw", || {
+            let mut update = routes(A, vec![], vec![]);
+            let RibUpdate::RoutesReceived { evpn_withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            evpn_withdrawn.push(make_evpn_imet(A, 2).key());
+            update
+        }),
+        ("flowspec_announce", || {
+            let mut update = routes(A, vec![], vec![]);
+            let RibUpdate::RoutesReceived {
+                flowspec_announced, ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            flowspec_announced.push(make_flowspec_route(A));
+            update
+        }),
+        ("flowspec_withdraw", || {
+            let mut update = routes(A, vec![], vec![]);
+            let RibUpdate::RoutesReceived {
+                flowspec_withdrawn, ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            flowspec_withdrawn.push(make_flowspec_route(A).selection_key());
+            update
+        }),
+        ("mixed_evpn_flowspec", || {
+            let mut update = routes(A, vec![], vec![]);
+            let RibUpdate::RoutesReceived {
+                evpn_announced,
+                flowspec_announced,
+                ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            evpn_announced.push(make_evpn_imet(A, 1));
+            flowspec_announced.push(make_flowspec_route(A));
+            update
+        }),
+        ("wire_evpn_flowspec", || {
+            let mut update = routes(A, vec![], vec![]);
+            let RibUpdate::RoutesReceived {
+                evpn_announced,
+                flowspec_announced,
+                ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            evpn_announced.push(make_evpn_imet(A, 1));
+            flowspec_announced.push(make_flowspec_route(A));
+            RibUpdate::WireRoutesReceived(crate::update::WireRoutesReceived::new(update, 0))
+        }),
+        ("labeled", || RibUpdate::LabeledRoutesReceived {
+            peer: peer_v4(A),
+            session_id: SESSION,
+            announced: vec![make_labeled_rib_route(A, 7, 100, 100)],
+            withdrawn: vec![],
+        }),
+        ("vpn", || RibUpdate::VpnRoutesReceived {
+            peer: peer_v4(A),
+            session_id: SESSION,
+            announced: vec![make_vpn_rib_route(A, 7, 100, 100)],
+            withdrawn: vec![],
+        }),
+        ("bgpls", || RibUpdate::BgpLsRoutesReceived {
+            peer: peer_v4(A),
+            session_id: SESSION,
+            announced: vec![make_bgpls_route(A, 1, 100)],
+            withdrawn: vec![],
+        }),
+        ("rtc", || RibUpdate::RtcRoutesReceived {
+            peer: peer_v4(A),
+            session_id: SESSION,
+            announced: vec![make_rtc_rib_route(A, 1, 100)],
+            withdrawn: vec![],
+        }),
+        ("mixed_plain_flowspec", || {
+            let mut update = routes(A, vec![ibgp_route(pfx(9, 0), A, 100, vec![])], vec![]);
+            let RibUpdate::RoutesReceived {
+                flowspec_announced, ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            flowspec_announced.push(make_flowspec_route(A));
+            update
+        }),
+    ];
+    for (label, barrier) in barriers {
+        let mut o = Oracle::spawn_configured(false, CLUSTER, untimed_window);
+        o.peer_up(A, false, true, None, 64).await;
+        o.peer_up(B, false, true, None, 64).await;
+        o.peer_up(C, false, true, None, 64).await;
+        o.drain_peer_available(C).await;
+        o.queue(vec![
+            routes(A, vec![ibgp_route(pfx(1, 0), A, 100, vec![])], vec![]),
+            routes(A, vec![ibgp_route(pfx(2, 0), A, 100, vec![])], vec![]),
+            barrier(),
+            routes(B, vec![ibgp_route(pfx(3, 0), B, 100, vec![])], vec![]),
+        ])
+        .await;
+        let messages = o.drain_peer_available(C).await;
+        let routed = messages
+            .iter()
+            .filter(|msg| !msg.announce.is_empty() || msg.unicast_withdrawals().next().is_some())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            announced(routed[0]),
+            BTreeSet::from([Prefix::V4(pfx(1, 0)), Prefix::V4(pfx(2, 0))]),
+            "{label}: the window settles before non-unicast route input: {messages:?}"
+        );
+        assert!(
+            routed
+                .iter()
+                .skip(1)
+                .any(|message| announced(message).contains(&Prefix::V4(pfx(3, 0)))),
+            "{label}: input behind the barrier opens a new window: {messages:?}"
+        );
+        if label != "mixed_plain_flowspec" {
+            assert_eq!(
+                routed.len(),
+                2,
+                "{label}: exactly two windows: {messages:?}"
+            );
+            assert_eq!(
+                announced(routed[1]),
+                BTreeSet::from([Prefix::V4(pfx(3, 0))]),
+                "{label}: input behind the barrier opens a new window"
+            );
+        }
+        let _ = o.finish().await;
+    }
+}
+
 /// Synchronous actor turns: finish the queued route batch chunk by chunk and
 /// admit the next primary update only when none remains.
 pub(super) fn drain_primary(manager: &mut RibManager) {

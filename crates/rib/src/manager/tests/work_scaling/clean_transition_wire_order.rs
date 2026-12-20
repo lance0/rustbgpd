@@ -427,6 +427,7 @@ async fn run_with(
 ) -> Run {
     let (tx, mut manager) = manager();
     manager.paced_elapsed_for_test = Some(Duration::ZERO);
+    manager.paced_recompute_for_test = Some(Duration::ZERO);
     let old = super::super::update_groups::community_chain(OLD);
     let new = super::super::update_groups::community_chain(NEW);
     let mut receivers = members(&mut manager, size, true, Some(&old));

@@ -1607,6 +1607,10 @@ pub struct OutboundOwed {
     pub owed: Vec<((u16, u8), Option<String>)>,
     /// Keys and whole families still owed at this query, excluding settled log entries.
     pub owed_pending: Vec<((u16, u8), Option<String>)>,
+    /// Active marker sweeps (`None`) and their as-yet unread keys.
+    pub sweep_unread: std::collections::BTreeSet<((u16, u8), Option<String>)>,
+    /// Unicast and EVPN changes still pending after a completed marker sweep.
+    pub post_marker_keys: Vec<((u16, u8), String)>,
 }
 
 /// Aggregate route-policy evaluation counters for one neighbor.
@@ -3174,6 +3178,31 @@ pub struct SelectionDeferralPeerFamilyState {
     pub release_reason: String,
 }
 
+/// The RPKI and ASPA tables a session validated a batch against, by identity
+/// only. The RIB keeps the session's verdicts when it still holds the same
+/// table and re-validates otherwise.
+///
+/// The references are weak, so a batch waiting in a queue never keeps a
+/// replaced table's data alive. A weak reference still keeps the table's
+/// allocation from being reused, so a pointer match always names the same
+/// table.
+#[derive(Debug, Clone, Default)]
+pub struct ValidationProvenance {
+    /// The VRP table, if the session had one.
+    pub vrp_table: Option<std::sync::Weak<VrpTable>>,
+    /// The ASPA table, if the session had one.
+    pub aspa_table: Option<std::sync::Weak<AspaTable>>,
+}
+
+impl From<&rustbgpd_rpki::ValidationSnapshot> for ValidationProvenance {
+    fn from(snapshot: &rustbgpd_rpki::ValidationSnapshot) -> Self {
+        Self {
+            vrp_table: snapshot.vrp_table.as_ref().map(Arc::downgrade),
+            aspa_table: snapshot.aspa_table.as_ref().map(Arc::downgrade),
+        }
+    }
+}
+
 /// One original-wire batch, retaining the boundary before synthetic withdrawals.
 ///
 /// This travels on the same primary lane and owns the same vectors as
@@ -3198,8 +3227,8 @@ pub struct WireRoutesReceived {
     pub evpn_announced: Vec<EvpnRibRoute>,
     /// EVPN withdrawals, outside this unicast history consumer.
     pub evpn_withdrawn: Vec<EvpnRouteKey>,
-    /// Existing validation snapshot, unchanged by history classification.
-    pub validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+    /// Existing validation provenance, unchanged by history classification.
+    pub validated_with: Option<ValidationProvenance>,
 }
 
 impl WireRoutesReceived {
@@ -3382,11 +3411,11 @@ pub enum RibUpdate {
         evpn_announced: Vec<EvpnRibRoute>,
         /// EVPN route keys withdrawn.
         evpn_withdrawn: Vec<EvpnRouteKey>,
-        /// The RPKI/ASPA tables the session validated `announced` against,
-        /// or `None` if it did not validate them. The RIB keeps a stored
-        /// verdict only for a table it still holds by pointer identity and
-        /// re-validates against its own table otherwise.
-        validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+        /// The RPKI/ASPA table identities the session validated `announced`
+        /// against, or `None` if it did not validate them. The RIB keeps a
+        /// stored verdict only for a table it still holds by pointer identity
+        /// and re-validates against its own table otherwise.
+        validated_with: Option<ValidationProvenance>,
     },
     /// Peer session sent us BGP-LS routes (RFC 9552).
     BgpLsRoutesReceived {

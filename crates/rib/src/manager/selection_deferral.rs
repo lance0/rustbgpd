@@ -2040,6 +2040,7 @@ impl RibManager {
                 && self.owing_peer_in_scope(peer)
                 && self.owing_family_in_scope(peer, owed)
             {
+                self.restart_marker_walk(peer, family);
                 self.owe_whole_family(peer, owed);
             }
         }
@@ -2054,6 +2055,12 @@ impl RibManager {
 
     /// Admit one empty resync pass while the selection gate still holds `EoR`.
     /// The returned peers need only their marker when that gate releases.
+    ///
+    /// Dirty or forced ORR-bound peers are left out of this synchronous pass so
+    /// the bounded per-client resync tick drains them one per turn; a force-only
+    /// ORR peer is promoted to dirty (keeping its force mark) so the tick
+    /// resends unchanged rows too. Non-ORR peers keep the synchronous pass
+    /// unchanged.
     fn run_released_selection_resyncs(
         &mut self,
         family: (Afi, Safi),
@@ -2061,8 +2068,22 @@ impl RibManager {
         feeds: HashMap<PeerId, EvpnCompleteFeed>,
     ) -> HashSet<PeerId> {
         let mut pending = HashSet::new();
+        let mut promote_forced = Vec::new();
         for &peer in self.dirty_peers.iter().chain(&self.force_outbound_peers) {
             self.replacement_checkpoint(false);
+            if self.peer_orr_vantage.contains_key(&peer) {
+                if self.resync_pending(peer)
+                    && !self.dirty_peers.contains(&peer)
+                    && (targets.contains(&peer)
+                        || self
+                            .peer_sendable_families
+                            .get(&peer)
+                            .is_some_and(|f| f.contains(&family)))
+                {
+                    promote_forced.push(peer);
+                }
+                continue;
+            }
             if self.resync_pending(peer)
                 && (targets.contains(&peer)
                     || self
@@ -2075,6 +2096,13 @@ impl RibManager {
                     pending.insert(peer);
                 }
             }
+        }
+        targets.retain(|peer| {
+            !(self.peer_orr_vantage.contains_key(peer)
+                && (self.dirty_peers.contains(peer) || self.force_outbound_peers.contains(peer)))
+        });
+        for peer in promote_forced {
+            self.mark_release_resync(peer, PacedFallbackCause::ForcedResync);
         }
         targets.extend(feeds.keys().copied());
         if !targets.is_empty() {
@@ -2214,7 +2242,8 @@ impl RibManager {
         // VPN pass does not visit the released keys for such a receiver
         // either, so its share of the release turn does not grow with the
         // table. Still per receiver times rows in this turn: a pending
-        // resync of a dirty or forced receiver, the candidate scan of an
+        // resync of a non-ORR dirty or forced receiver (dirty/forced ORR
+        // receivers drain one per resync tick), the candidate scan of an
         // Add-Path, ORR or per-client-best receiver, and a deferred
         // ROUTE-REFRESH answer.
         self.owe_released_family(family);

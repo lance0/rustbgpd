@@ -2148,18 +2148,18 @@ fn aspa_revalidation_keeps_the_verdict_of_an_unresolved_context() {
 fn session_snapshot(
     vrp: &Arc<rustbgpd_rpki::VrpTable>,
     aspa: &Arc<rustbgpd_rpki::AspaTable>,
-) -> rustbgpd_rpki::ValidationSnapshot {
-    rustbgpd_rpki::ValidationSnapshot {
+) -> crate::update::ValidationProvenance {
+    crate::update::ValidationProvenance::from(&rustbgpd_rpki::ValidationSnapshot {
         vrp_table: Some(Arc::clone(vrp)),
         aspa_table: Some(Arc::clone(aspa)),
-    }
+    })
 }
 
 fn receive_batch(
     manager: &mut RibManager,
     peer: PeerId,
     announced: Vec<Route>,
-    validated_with: Option<rustbgpd_rpki::ValidationSnapshot>,
+    validated_with: Option<crate::update::ValidationProvenance>,
 ) {
     register_test_peer(manager, peer, 0);
     manager.handle_update(RibUpdate::RoutesReceived {
@@ -2217,6 +2217,119 @@ fn provenance_aspa(provider: u32) -> Arc<rustbgpd_rpki::AspaTable> {
             provider_asns: vec![provider],
         },
     ]))
+}
+
+/// A batch whose weak provenance has expired must re-validate against the
+/// RIB's current table rather than keep its session verdicts.
+#[test]
+fn expired_validation_provenance_revalidates_against_the_current_table() {
+    let mut manager = delta_manager();
+    let peer = peer_v4(Ipv4Addr::new(1, 0, 0, 9));
+    let old_vrps = provenance_vrps(65003);
+    let old_aspa = provenance_aspa(65002);
+    manager.handle_rpki_cache_update(Arc::clone(&old_vrps), None);
+    manager.handle_aspa_cache_update(Arc::clone(&old_aspa), None);
+    let mut route = provenance_route(0, 65002);
+    route.validation_state = RpkiValidation::Invalid;
+    route.aspa_state = rustbgpd_wire::AspaValidation::Invalid;
+    receive_batch(
+        &mut manager,
+        peer,
+        vec![route],
+        Some(session_snapshot(&old_vrps, &old_aspa)),
+    );
+
+    // Replace both tables with fresh allocations of the same contents and
+    // release the old strong references before the parked batch is applied.
+    let new_vrps = provenance_vrps(65003);
+    let new_aspa = provenance_aspa(65002);
+    manager.handle_rpki_cache_update(Arc::clone(&new_vrps), None);
+    manager.handle_aspa_cache_update(Arc::clone(&new_aspa), None);
+    drop((old_vrps, old_aspa));
+    while manager.process_next_route_chunk() {}
+
+    assert_eq!(
+        stored_verdicts(&manager, peer),
+        vec![(
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(10, 0, 0, 0), 24)),
+            RpkiValidation::Valid,
+            rustbgpd_wire::AspaValidation::Valid,
+        )],
+        "a batch whose provenance expired must re-validate against the current table"
+    );
+}
+
+/// A routes message waiting in a queue, such as a session's backlog behind a
+/// full RIB mailbox, does not keep its validation tables alive.
+#[test]
+fn queued_routes_message_does_not_keep_validation_tables_alive() {
+    let vrps = provenance_vrps(65003);
+    let aspa = provenance_aspa(65002);
+    let message = RibUpdate::RoutesReceived {
+        peer: peer_v4(Ipv4Addr::new(1, 0, 0, 9)),
+        session_id: 0,
+        announced: vec![provenance_route(0, 65002)],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: Some(session_snapshot(&vrps, &aspa)),
+    };
+    let (vrps_alive, aspa_alive) = (Arc::downgrade(&vrps), Arc::downgrade(&aspa));
+    drop((vrps, aspa));
+    assert!(
+        vrps_alive.upgrade().is_none() && aspa_alive.upgrade().is_none(),
+        "the queued message kept its validation tables alive"
+    );
+    drop(message);
+}
+
+/// Batches waiting in the RIB's chunked-insert queue name the tables they
+/// were validated against without keeping replaced tables alive.
+#[test]
+fn parked_route_batches_do_not_keep_replaced_validation_tables_alive() {
+    let mut manager = delta_manager();
+    let peer = peer_v4(Ipv4Addr::new(1, 0, 0, 9));
+    register_test_peer(&mut manager, peer, 0);
+    let mut held = Vec::new();
+    let mut vrps_alive = Vec::new();
+    let mut aspa_alive = Vec::new();
+    for i in 0..8u8 {
+        let vrps = provenance_vrps(65003 + u32::from(i));
+        let aspa = provenance_aspa(65002 + u32::from(i));
+        vrps_alive.push(Arc::downgrade(&vrps));
+        aspa_alive.push(Arc::downgrade(&aspa));
+        manager.handle_update(RibUpdate::RoutesReceived {
+            peer,
+            session_id: 0,
+            announced: vec![provenance_route(i, 65002)],
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: Some(session_snapshot(&vrps, &aspa)),
+        });
+        held.push((vrps, aspa));
+    }
+    assert_eq!(manager.pending_route_batches.len(), 8);
+    manager.handle_rpki_cache_update(provenance_vrps(65100), None);
+    manager.handle_aspa_cache_update(provenance_aspa(65100), None);
+    drop(held);
+    let live_vrps = vrps_alive
+        .iter()
+        .filter(|table| table.upgrade().is_some())
+        .count();
+    let live_aspa = aspa_alive
+        .iter()
+        .filter(|table| table.upgrade().is_some())
+        .count();
+    assert_eq!(
+        (live_vrps, live_aspa),
+        (0, 0),
+        "parked batches kept replaced validation tables alive"
+    );
 }
 
 /// Red proof: re-validating a batch the session validated against the RIB's
@@ -2407,10 +2520,12 @@ fn batch_validated_against_a_vrp_table_the_rib_lacks_stores_not_found() {
         &mut manager,
         peer,
         vec![route],
-        Some(rustbgpd_rpki::ValidationSnapshot {
-            vrp_table: Some(Arc::clone(&vrps)),
-            aspa_table: None,
-        }),
+        Some(crate::update::ValidationProvenance::from(
+            &rustbgpd_rpki::ValidationSnapshot {
+                vrp_table: Some(Arc::clone(&vrps)),
+                aspa_table: None,
+            },
+        )),
     );
     while manager.process_next_route_chunk() {}
     assert_eq!(state_of(&manager, peer, prefix), RpkiValidation::NotFound);
@@ -2433,10 +2548,12 @@ fn batch_validated_against_an_aspa_table_the_rib_lacks_stores_unknown() {
         &mut manager,
         peer,
         vec![route],
-        Some(rustbgpd_rpki::ValidationSnapshot {
-            vrp_table: None,
-            aspa_table: Some(Arc::clone(&aspa)),
-        }),
+        Some(crate::update::ValidationProvenance::from(
+            &rustbgpd_rpki::ValidationSnapshot {
+                vrp_table: None,
+                aspa_table: Some(Arc::clone(&aspa)),
+            },
+        )),
     );
     while manager.process_next_route_chunk() {}
     let aspa_state = |manager: &RibManager| stored_verdicts(manager, peer)[0].2;

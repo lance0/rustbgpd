@@ -2525,18 +2525,13 @@ impl RibManager {
             let admitted = |key: crate::update::ExactExportKey| {
                 proof.as_ref().is_some_and(|proof| proof.contains(&key))
             };
-            let announce = std::mem::take(&mut unicast.announce);
-            let next_hop_override = std::mem::take(&mut unicast.next_hop_override);
-            for (route, action) in announce.into_iter().zip(next_hop_override) {
+            unicast.retain_unicast(|route| {
                 self.replacement_checkpoint(false);
-                if !admitted(crate::update::ExactExportKey::Unicast(
+                !admitted(crate::update::ExactExportKey::Unicast(
                     route.prefix,
                     route.path_id,
-                )) {
-                    unicast.announce.push(route);
-                    unicast.next_hop_override.push(action);
-                }
-            }
+                ))
+            });
             unicast.withdraw.retain(|(prefix, path_id)| {
                 self.replacement_checkpoint(false);
                 admitted(crate::update::ExactExportKey::Unicast(*prefix, *path_id))
@@ -2664,6 +2659,12 @@ impl RibManager {
                 group_id: shared.gid,
                 probe_cache: &mut shared.probe_cache,
                 lazy_group_prior: None,
+                paced_job: match replay_kind {
+                    FamilyReplayKind::SelectionRelease => {
+                        super::initial_member_replay::PacedJob::ReleaseFanout
+                    }
+                    _ => super::initial_member_replay::PacedJob::GroupedResync,
+                },
             });
         let selection_noop = matches!(replay_kind, FamilyReplayKind::SelectionRelease)
             && unicast.pcb_otc_blocked.is_empty()
@@ -2722,7 +2723,11 @@ impl RibManager {
                     rtc_announce,
                     rtc_withdraw,
                     slot,
-                    ..OutboundCommitBatch::with_unicast(announce, next_hop_override)
+                    ..OutboundCommitBatch::with_unicast_and_sources(
+                        announce,
+                        next_hop_override,
+                        unicast.received_source_path_ids,
+                    )
                 },
                 group_prior,
                 shared_unicast_precommit,

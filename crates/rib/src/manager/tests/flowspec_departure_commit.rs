@@ -80,7 +80,7 @@ fn flowspec_departure_refusal_keeps_old_until_recovery_withdraws_it_once() {
             Refusal::Encoder => encoder = Some(manager.peer_export_encoders.remove(&peer).unwrap()),
         }
         take_flowspec_withdrawal_work();
-        manager.distribute_flowspec_departure_page(&HashSet::from([key.clone()]), &[peer]);
+        manager.distribute_flowspec_departure_page(&HashSet::from([key.clone()]), &[peer], true);
         let (_, _, removed) = take_flowspec_withdrawal_work();
         assert_eq!(
             removed, 0,
@@ -164,7 +164,7 @@ fn flowspec_departure_credit_refusal_past_a_bounded_gate_counts_once() {
     });
     manager.peer_export_encoders.insert(peer, hook.clone());
 
-    manager.distribute_flowspec_departure_page(&HashSet::from([key.clone()]), &[peer]);
+    manager.distribute_flowspec_departure_page(&HashSet::from([key.clone()]), &[peer], true);
     assert!(
         hook.charge.lock().unwrap().is_some(),
         "the bounded pass reached admission"
@@ -199,7 +199,7 @@ fn flowspec_departure_with_an_outstanding_recovery_operation_uses_ordinary_stagi
     assert_eq!(output.try_recv().unwrap().flowspec_announce.len(), 1);
     let operation = manager.begin_outbound_operation(peer, 1).unwrap();
     take_flowspec_withdrawal_work();
-    manager.distribute_flowspec_departure_page(&HashSet::from([key.clone()]), &[peer]);
+    manager.distribute_flowspec_departure_page(&HashSet::from([key.clone()]), &[peer], true);
     assert_eq!(take_flowspec_withdrawal_work(), (1, 1, 1));
     assert_eq!(output.try_recv().unwrap().flowspec_withdraw, [key]);
     drop(operation);
@@ -227,8 +227,11 @@ fn flowspec_departure_preserves_an_exact_rejection_and_withdraws_its_admitted_ne
             .is_none()
     );
     take_flowspec_withdrawal_work();
-    manager
-        .distribute_flowspec_departure_page(&HashSet::from([admitted.clone(), rejected]), &[peer]);
+    manager.distribute_flowspec_departure_page(
+        &HashSet::from([admitted.clone(), rejected]),
+        &[peer],
+        true,
+    );
     assert_eq!(
         take_flowspec_withdrawal_work().0,
         1,
@@ -270,6 +273,7 @@ fn flowspec_departure_with_a_surviving_winner_uses_ordinary_staging_for_the_page
     manager.distribute_flowspec_departure_page(
         &HashSet::from([lost_key.clone(), surviving_key.clone()]),
         &[peer],
+        true,
     );
     assert_eq!(take_flowspec_withdrawal_work().0, 1);
     let update = delivered(output.try_recv().unwrap());

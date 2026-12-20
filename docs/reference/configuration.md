@@ -884,7 +884,18 @@ credential paths. Symlinks are followed and their target is judged.
 | Readable or writable by a group other than the daemon's | `token_file`; listener and dial-out `tls_key_file` | Accepted with a warning |
 
 Mode `0600` owned by the daemon user, or `0640` owned by `root:<daemon group>`
-(the packaged config pattern, `root:rustbgpd`), passes silently. A warning
+(the packaged config pattern, `root:rustbgpd`), passes silently. On Linux, the
+single ACL exception is a root-owned mode `0440` secret whose
+`system.posix_acl_access` contains exactly the read-only entry for the daemon's
+uid (the pattern systemd `LoadCredential=` uses under `DynamicUser=`); it
+passes silently as an exception to the mode and owner rules above. This is not
+a general ACL check: a file that already passes those rules is accepted without
+reading its ACL, and a file that fails them with any other ACL (including any
+extra user or group entry or write permission) still warns. Container secret
+defaults (Kubernetes secret volumes
+commonly mount files as 0644 root-owned, and Docker Swarm secrets as 0444) are
+readable by every user inside the container, so they warn but are accepted;
+prefer a daemon-owned 0600 copy or 0640 owned by `root:<daemon group>`. A warning
 names the file, its mode and owner, and the remedy. Listener warnings are
 logged once per load or reload as `grpc_credential_file_permissions`, never per
 request, and count toward `--check --strict`, which exits 1 on a warning.
@@ -893,9 +904,8 @@ checks `credentials.gnmi_dialout.targets[i].<field>`. Dial-out permission
 warnings are reported by doctor and connection reads; they do not count toward
 `--check --strict`. Certificates, CA bundles and CRLs are public and are
 checked for regular-file type, world-writable mode, and size.
-Warnings rather than refusals
-keep existing deployments that mount a shared token, such as the lab and
-Compose examples, running while they are tightened.
+Warnings rather than refusals keep existing deployments that mount a shared
+token, such as container secret defaults, running while they are tightened.
 
 **ADR-0064 principals:** `principal` gives `grpc_authz` records a stable
 operator-controlled identity, and it is
@@ -3088,11 +3098,11 @@ unlimited, and present non-zero is active with that finite limit.
 distributes multiple candidate paths per prefix to this peer, sorted by
 best-path preference. Rank picks which `send_max` paths are sent; a path
 keeps its path ID while it is sent, and a new path takes the lowest free ID,
-so path ID 1 is not necessarily the best path. Received paths keep their
-source peer's IDs, lowest first in rank order, so when one peer contributes
-several paths, one leaving can move a survivor to that peer's lowest ID and
-two of its paths swapping rank swap their IDs. Split horizon, iBGP
-suppression, and per-candidate export policy are evaluated for each path.
+so path ID 1 is not necessarily the best path. Local paths match by injection
+path ID and received paths match by source peer and inbound path ID, so
+rank swaps or a same-peer sibling leaving do not renumber surviving paths.
+Split horizon, iBGP suppression, and per-candidate export policy are evaluated
+for each path.
 
 Both IPv4 and IPv6 unicast are supported. See [ADR-0033](../adr/0033-add-path.md).
 
@@ -3359,8 +3369,13 @@ view. A filter received while the session is waiting for its outbound sender
 applies to that first advertisement. ORF entries follow prefix-list semantics.
 The first matching entry in sequence order wins. A non-empty list denies a
 prefix with no match. An empty or removed list permits all prefixes.
-`DEFER` installs the filter state but waits for a later immediate or
-plain ROUTE-REFRESH to sweep advertisements and withdrawals.
+Valid `DEFER` updates install the filter at once and hold back only the full
+resend (a malformed group still resets the installed list and forces a resync
+even with `DEFER`). Route changes in the meantime use the new filter: for
+single-best receivers when the best path changes, and for Add-Path,
+per-client-best, and resolved-ORR receivers on any candidate update of the
+prefix. As receiver, rustbgpd re-evaluates the remaining prefixes when an
+`IMMEDIATE` ORF message or a plain `ROUTE-REFRESH` arrives (RFC 5291 section 6).
 
 Each peer and AFI/SAFI can retain at most **4,096 Address-Prefix ORF entries**,
 including entries accumulated across `DEFER` updates. Replacing an existing
@@ -3943,10 +3958,10 @@ third of the total. Records are counted as each transfer is received:
   - two in the handoff from the RPKI manager, when the queue to route
     selection or to session revalidation is full.
 
-  That bound does not cover received routes still waiting to be applied, for
-  example in a session's backlog behind busy route selection. Each such batch
-  keeps the tables it was validated against until it is applied, so a replaced
-  table can stay in memory that long.
+  Received routes still waiting to be applied, for example in a session's
+  backlog behind busy route selection, keep only the identity of the tables
+  they were validated against. They do not extend a replaced table's life;
+  if the current table differs, they are revalidated against it.
 
   Each table travels with a list of the entries that changed. No such list is larger than `max_records_total`. From the
   handoff on, each is also no larger than its own table, and a larger one

@@ -2,6 +2,7 @@
 
 mod client_teardown_pages;
 mod eligibility;
+mod hold_work;
 mod last_group;
 mod limited_pages;
 mod private_retirement;
@@ -686,7 +687,7 @@ fn sparse_flowspec_departure_moves_only_advertised_identities_and_charges_their_
         .collect();
     assert_eq!(manager.loc_rib.flowspec_len(), 0);
     take_flowspec_withdrawal_work();
-    manager.distribute_flowspec_departure_page(&page, &[peer]);
+    manager.distribute_flowspec_departure_page(&page, &[peer], true);
     assert_eq!(manager.outbound_credit_rows(peer), expected.len());
     let update = delivered(writer.try_recv().unwrap());
     assert!(update.flowspec_announce.is_empty());
@@ -713,7 +714,7 @@ fn sparse_flowspec_departure_moves_only_advertised_identities_and_charges_their_
     assert_eq!(advertised.family_lens().flowspec_vpn, [0, 1]);
 
     // The table is nonempty, but the same page now has an empty intersection.
-    manager.distribute_flowspec_departure_page(&page, &[peer]);
+    manager.distribute_flowspec_departure_page(&page, &[peer], true);
     assert_eq!(take_flowspec_withdrawal_work(), (0, page.len(), 0));
     assert_eq!(manager.outbound_credit_rows(peer), 0);
     assert!(writer.try_recv().is_err());
@@ -2586,4 +2587,352 @@ async fn shutdown_during_source_departure() {
             }
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum DepartureInputExpected {
+    Held,
+    Announced,
+    Withdrawn,
+}
+
+thread_local! {
+    static DEPARTURE_INPUT_EXPECT: Cell<Option<(DepartureInputExpected, Prefix)>> = const { Cell::new(None) };
+    static DEPARTURE_INPUT_VIOLATION: Cell<bool> = const { Cell::new(false) };
+    static DEPARTURE_INPUT_SAW_ACTIVE: Cell<bool> = const { Cell::new(false) };
+    static DEPARTURE_INPUT_CHECKS: Cell<usize> = const { Cell::new(0) };
+}
+
+fn observe_departure_input(manager: &RibManager) {
+    let Some((expected, prefix)) = DEPARTURE_INPUT_EXPECT.get() else {
+        return;
+    };
+    if manager.source_departure.is_none() {
+        return;
+    }
+    let check = DEPARTURE_INPUT_CHECKS.get() + 1;
+    DEPARTURE_INPUT_CHECKS.set(check);
+    match expected {
+        DepartureInputExpected::Held => {
+            if manager.parked.len() != 1 {
+                DEPARTURE_INPUT_VIOLATION.set(true);
+            }
+        }
+        DepartureInputExpected::Announced | DepartureInputExpected::Withdrawn => {
+            let applied = match expected {
+                DepartureInputExpected::Announced => manager
+                    .loc_rib
+                    .get(&prefix)
+                    .is_some_and(|route| route.peer == peer_v4(OTHER)),
+                DepartureInputExpected::Withdrawn => manager.loc_rib.get(&prefix).is_none(),
+                DepartureInputExpected::Held => unreachable!(),
+            };
+            if check == 1 && applied {
+                DEPARTURE_INPUT_VIOLATION.set(true);
+            }
+            if check > 1 && applied {
+                DEPARTURE_INPUT_SAW_ACTIVE.set(true);
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DepartureInputShape {
+    Announce,
+    Withdraw,
+    MixedPlain,
+    FlowSpecAnnounce,
+    FlowSpecWithdraw,
+    MixedFlowSpec,
+    MixedEvpn,
+    EvpnAnnounce,
+    Labeled,
+    Vpn,
+    BgpLs,
+    Rtc,
+    EndOfRib,
+    SameSessionAnnounce,
+    SameSessionWithdraw,
+    OverlapAnnounce,
+    OverlapWithdraw,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "one match arm per route shape keeps the input matrix in one place"
+)]
+fn departure_input_message(shape: DepartureInputShape) -> RibUpdate {
+    let probe = prefix(900);
+    let probe2 = prefix(901);
+    let mut update = test_routes_received(peer_v4(OTHER), Vec::new());
+    match shape {
+        DepartureInputShape::Announce => {
+            update = test_routes_received(peer_v4(OTHER), vec![make_route(probe, OTHER)]);
+        }
+        DepartureInputShape::Withdraw => {
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            withdrawn.push((Prefix::V4(probe), 0));
+        }
+        DepartureInputShape::MixedPlain => {
+            update = test_routes_received(peer_v4(OTHER), vec![make_route(probe2, OTHER)]);
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            withdrawn.push((Prefix::V4(probe), 0));
+        }
+        DepartureInputShape::FlowSpecAnnounce => {
+            let RibUpdate::RoutesReceived {
+                flowspec_announced, ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            flowspec_announced.push(make_flowspec_route(OTHER));
+        }
+        DepartureInputShape::FlowSpecWithdraw => {
+            let RibUpdate::RoutesReceived {
+                flowspec_withdrawn, ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            flowspec_withdrawn.push(make_flowspec_route(OTHER).selection_key());
+        }
+        DepartureInputShape::MixedFlowSpec => {
+            update = test_routes_received(peer_v4(OTHER), vec![make_route(probe, OTHER)]);
+            let RibUpdate::RoutesReceived {
+                flowspec_announced, ..
+            } = &mut update
+            else {
+                unreachable!()
+            };
+            flowspec_announced.push(make_flowspec_route(OTHER));
+        }
+        DepartureInputShape::MixedEvpn => {
+            update = test_routes_received(peer_v4(OTHER), vec![make_route(probe, OTHER)]);
+            let RibUpdate::RoutesReceived { evpn_withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            evpn_withdrawn.push(make_evpn_imet(OTHER, 1).key());
+        }
+        DepartureInputShape::EvpnAnnounce => {
+            let RibUpdate::RoutesReceived { evpn_announced, .. } = &mut update else {
+                unreachable!()
+            };
+            evpn_announced.push(make_evpn_imet(OTHER, 1));
+        }
+        DepartureInputShape::Labeled => {
+            update = RibUpdate::LabeledRoutesReceived {
+                peer: peer_v4(OTHER),
+                session_id: 0,
+                announced: vec![make_labeled_rib_route(OTHER, 7, 100, 100)],
+                withdrawn: vec![],
+            };
+        }
+        DepartureInputShape::Vpn => {
+            update = RibUpdate::VpnRoutesReceived {
+                peer: peer_v4(OTHER),
+                session_id: 0,
+                announced: vec![make_vpn_rib_route(OTHER, 7, 100, 100)],
+                withdrawn: vec![],
+            };
+        }
+        DepartureInputShape::BgpLs => {
+            update = RibUpdate::BgpLsRoutesReceived {
+                peer: peer_v4(OTHER),
+                session_id: 0,
+                announced: vec![make_bgpls_route(OTHER, 1, 100)],
+                withdrawn: vec![],
+            };
+        }
+        DepartureInputShape::Rtc => {
+            update = RibUpdate::RtcRoutesReceived {
+                peer: peer_v4(OTHER),
+                session_id: 0,
+                announced: vec![make_rtc_rib_route(OTHER, 1, 100)],
+                withdrawn: vec![],
+            };
+        }
+        DepartureInputShape::EndOfRib => {
+            update = RibUpdate::EndOfRib {
+                peer: peer_v4(OTHER),
+                session_id: 0,
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+            };
+        }
+        DepartureInputShape::SameSessionAnnounce => {
+            update = test_routes_received(peer_v4(SOURCE), vec![make_route(probe, SOURCE)]);
+        }
+        DepartureInputShape::SameSessionWithdraw => {
+            update = test_routes_received(peer_v4(SOURCE), Vec::new());
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            withdrawn.push((Prefix::V4(probe), 0));
+        }
+        DepartureInputShape::OverlapAnnounce => {
+            update = test_routes_received(peer_v4(OTHER), vec![make_route(prefix(0), OTHER)]);
+        }
+        DepartureInputShape::OverlapWithdraw => {
+            let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                unreachable!()
+            };
+            withdrawn.push((Prefix::V4(prefix(0)), 0));
+        }
+    }
+    update
+}
+
+async fn run_departure_input(
+    shape: DepartureInputShape,
+    expected: DepartureInputExpected,
+) -> (RibManager, bool, bool, usize) {
+    let (tx, rx) = mpsc::channel(16);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.outbound_row_credit_override = None;
+    super::distribution_window::untimed_window(&mut manager);
+    manager.parked.strict_fifo = true;
+    for peer in [SOURCE, OTHER] {
+        register_test_peer(&mut manager, peer_v4(peer), 0);
+    }
+    let mut output = join(&mut manager, 0, Shape::Grouped);
+    seed(&mut manager, Shape::Grouped, 257);
+    if matches!(
+        shape,
+        DepartureInputShape::Withdraw | DepartureInputShape::MixedPlain
+    ) {
+        manager.handle_update(announce(OTHER, prefix(900)));
+        drain_route_chunks(&mut manager);
+        assert!(
+            manager
+                .loc_rib
+                .get(&Prefix::V4(prefix(900)))
+                .is_some_and(|route| route.peer == peer_v4(OTHER))
+        );
+    }
+    drain_route_chunks(&mut manager);
+    while output.try_recv().is_ok() {}
+    DEPARTURE_INPUT_EXPECT.set(Some((expected, Prefix::V4(prefix(900)))));
+    DEPARTURE_INPUT_VIOLATION.set(false);
+    DEPARTURE_INPUT_SAW_ACTIVE.set(false);
+    DEPARTURE_INPUT_CHECKS.set(0);
+    manager.actor_turn_check = Some(observe_departure_input);
+    tx.try_send(down(SOURCE)).unwrap();
+    tx.try_send(departure_input_message(shape)).unwrap();
+    drop(tx);
+    let mut actor = Box::pin(manager.run_actor());
+    let manager = poll_fn(|cx| {
+        let result = actor.as_mut().poll(cx);
+        while output.try_recv().is_ok() {}
+        result
+    })
+    .await;
+    let violation = DEPARTURE_INPUT_VIOLATION.get();
+    let saw_active = DEPARTURE_INPUT_SAW_ACTIVE.get();
+    let checks = DEPARTURE_INPUT_CHECKS.get();
+    DEPARTURE_INPUT_EXPECT.set(None);
+    (manager, violation, saw_active, checks)
+}
+
+#[tokio::test(start_paused = true)]
+async fn source_departure_keeps_non_unicast_and_same_session_input_until_it_commutes() {
+    let mut case_failures = Vec::new();
+    for (shape, expected) in [
+        (
+            DepartureInputShape::Announce,
+            DepartureInputExpected::Announced,
+        ),
+        (
+            DepartureInputShape::Withdraw,
+            DepartureInputExpected::Withdrawn,
+        ),
+        (
+            DepartureInputShape::MixedPlain,
+            DepartureInputExpected::Withdrawn,
+        ),
+        (
+            DepartureInputShape::FlowSpecAnnounce,
+            DepartureInputExpected::Held,
+        ),
+        (
+            DepartureInputShape::FlowSpecWithdraw,
+            DepartureInputExpected::Held,
+        ),
+        (
+            DepartureInputShape::MixedFlowSpec,
+            DepartureInputExpected::Held,
+        ),
+        (DepartureInputShape::MixedEvpn, DepartureInputExpected::Held),
+        (
+            DepartureInputShape::EvpnAnnounce,
+            DepartureInputExpected::Held,
+        ),
+        (DepartureInputShape::Labeled, DepartureInputExpected::Held),
+        (DepartureInputShape::Vpn, DepartureInputExpected::Held),
+        (DepartureInputShape::BgpLs, DepartureInputExpected::Held),
+        (DepartureInputShape::Rtc, DepartureInputExpected::Held),
+        (DepartureInputShape::EndOfRib, DepartureInputExpected::Held),
+        (
+            DepartureInputShape::SameSessionAnnounce,
+            DepartureInputExpected::Held,
+        ),
+        (
+            DepartureInputShape::SameSessionWithdraw,
+            DepartureInputExpected::Held,
+        ),
+        (
+            DepartureInputShape::OverlapAnnounce,
+            DepartureInputExpected::Held,
+        ),
+        (
+            DepartureInputShape::OverlapWithdraw,
+            DepartureInputExpected::Held,
+        ),
+    ] {
+        let (manager, violation, saw_active, checks) = run_departure_input(shape, expected).await;
+        let positive = matches!(
+            expected,
+            DepartureInputExpected::Announced | DepartureInputExpected::Withdrawn
+        );
+        let mut failures = Vec::new();
+        if checks == 0 {
+            failures.push("departure was never observed");
+        }
+        if violation {
+            failures.push("input applied before the first live check or left the held head");
+        }
+        if saw_active != positive {
+            failures.push("independent input did not apply after the first live check");
+        }
+        let over = super::inbound_overtake::overtakes(&manager);
+        if !over.is_empty() {
+            failures.push("an inbound overtake was counted");
+        }
+        if manager.source_departure.is_some() {
+            failures.push("source departure did not finish");
+        }
+        if manager.parked.len() != 0 {
+            failures.push("primary input remained parked");
+        }
+        if matches!(shape, DepartureInputShape::MixedPlain)
+            && manager
+                .loc_rib
+                .get(&Prefix::V4(prefix(901)))
+                .is_none_or(|route| route.peer != peer_v4(OTHER))
+        {
+            failures.push("re-announced prefix did not apply");
+        }
+        if !failures.is_empty() {
+            case_failures.push(format!("{shape:?}: {}", failures.join("; ")));
+        }
+    }
+    assert!(
+        case_failures.is_empty(),
+        "departure input order failures:\n{}",
+        case_failures.join("\n")
+    );
 }

@@ -845,6 +845,7 @@ impl RibManager {
         announce_source_exclusion: Option<PeerId>,
         announce: &mut Arc<Vec<crate::route::Route>>,
         next_hop_override: &mut Arc<Vec<Option<rustbgpd_policy::NextHopAction>>>,
+        received_source_path_ids: &mut Vec<u32>,
         withdraw: &mut std::borrow::Cow<'_, [(Prefix, u32)]>,
         proofless_freed: Option<&crate::fast_hash::FastSet<Prefix>>,
     ) -> bool {
@@ -890,14 +891,24 @@ impl RibManager {
             let mut kept_routes = Vec::with_capacity(kept);
             self.replacement_checkpoint(true);
             let mut kept_next_hops = Vec::with_capacity(kept);
+            let mut kept_sources = Vec::with_capacity(if received_source_path_ids.is_empty() {
+                0
+            } else {
+                kept
+            });
             self.replacement_checkpoint(true);
             let limits = &self.outbound_prefix_limits[&peer];
             let mut frozen = false;
-            for (route, next_hop) in announce.iter().zip(next_hop_override.iter()) {
+            for (index, (route, next_hop)) in
+                announce.iter().zip(next_hop_override.iter()).enumerate()
+            {
                 self.replacement_checkpoint(false);
                 if keep(route) {
                     kept_routes.push(route.clone());
                     kept_next_hops.push(next_hop.clone());
+                    if let Some(&source) = received_source_path_ids.get(index) {
+                        kept_sources.push(source);
+                    }
                 } else if limits
                     .family(prefix_family(&route.prefix).0)
                     .is_some_and(|family| family.rebuilding)
@@ -923,6 +934,7 @@ impl RibManager {
             self.replacement_checkpoint(true);
             drop(retired);
             self.replacement_checkpoint(true);
+            *received_source_path_ids = kept_sources;
         }
 
         // The read pass produced verdicts from this installed limit. Only the
