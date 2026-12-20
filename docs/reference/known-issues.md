@@ -919,10 +919,11 @@ resolved.
   Targets are preserved verbatim; no VRF import, no MPLS FIB install;
   Add-Path per RFC 7911 is supported for SAFI 128), and
   RT-Constrain (AFI 1, SAFI 132) per RFC 4684 (strict per-peer VPN and
-  EVPN reflection filtering with self-originated default membership, and
-  the §6 End-of-RIB hold for VPN and EVPN, capped at 60 seconds; §3.2(ii)
-  non-client attribute-swap, eBGP RTC subtleties, and Add-Path remain
-  deferred — see the ADR-0077 amendment). IPv4/IPv6 labeled-unicast
+  EVPN reflection filtering with self-originated default membership,
+  §3.2(i) local-AS client `ORIGINATOR_ID` and local-session next-hop
+  rewriting, and the §6 End-of-RIB hold for VPN and EVPN, capped at
+  60 seconds; §3.2(ii) non-client attribute-swap, eBGP RTC subtleties,
+  and Add-Path remain deferred — see the ADR-0077 amendment). IPv4/IPv6 labeled-unicast
   (AFI 1/2, SAFI 4) per RFC 8277 is implemented RR-only — the label and next-hop are preserved
   verbatim, no label allocation, rewrite, or MPLS FIB install; a
   multi-label stack is stored but withheld from every peer, since
