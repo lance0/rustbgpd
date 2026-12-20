@@ -104,6 +104,7 @@ rustbgpd.schema.json                    config JSON Schema
 share/man/man1/rbgp.1                   CLI man page
 share/man/man8/rustbgpd.8               daemon man page
 share/completions/rbgp.{bash,zsh,fish}  shell completions
+share/ribsnap/*.py                      BIRD, FRR and GoBGP snapshot adapters
 share/systemd/rustbgpd.service          hardened systemd unit
 share/systemd/rustbgpd@.service         opt-in per-handle systemd unit
 share/systemd/rustbgpd-dataplane.conf   opt-in CAP_NET_ADMIN drop-in
