@@ -799,7 +799,7 @@ impl PeerManager {
             // latch and can never become a retry loop.
             let _ = self.invalidate_max_prefix_restart_without_recompute(&peer);
             let address = peer.address;
-            if self.bfd_should_withhold(&address) {
+            if self.bfd_should_withhold(&peer) {
                 if let Some(managed) = self.peers.get_mut(&peer) {
                     managed.enabled = true;
                 }
@@ -1662,7 +1662,7 @@ impl PeerManager {
         // level-triggered: always pre-hold on add/enable, then release when the
         // BFD actor confirms the current permitted state through a resync ack
         // or a fresh transition.
-        let withhold = enabled && self.bfd_should_withhold(&address);
+        let withhold = enabled && self.bfd_should_withhold(&peer_key);
         let handle = match self
             .provision_new_peer_session(
                 &peer_key,
@@ -3757,7 +3757,7 @@ impl PeerManager {
         // — start BGP only if BFD is already Up, else withhold until it is.
         // (A freshly-restarted BFD session begins Down with no transition, so an
         // unconditional start here would establish BGP with BFD down.)
-        let withhold = self.bfd_should_withhold(&address);
+        let withhold = self.bfd_should_withhold(&peer);
         let stopped = self.unnumbered_stopped(&peer);
         let Some(managed) = self.peers.get(&peer) else {
             return Err(PeerLifecycleError::NotFound(peer));
@@ -3827,6 +3827,9 @@ impl PeerManager {
             managed.pending_inbound.take()
         };
         self.publish_peer_admin_enabled_metric(&peer, false);
+        // Admin state has committed even if either session fails to stop.
+        // A staged reload publishes the final overlay at commit or rollback.
+        self.set_bfd_peer_disabled(address, true);
         if let Some(pending) = pending {
             let _ = self
                 .quiesce_retiring_session(
@@ -3866,8 +3869,6 @@ impl PeerManager {
             SessionLifecycleEventType::PeerDisabled,
             format!("peer {address} disabled"),
         );
-        // ADR-0067 step 4: drain this peer's BFD session (published disabled).
-        self.set_bfd_peer_disabled(address, true);
         self.mark_unadmitted_disabled_dynamic(&peer);
         info!(peer = %address, "peer disabled");
         Ok(())
