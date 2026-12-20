@@ -734,8 +734,16 @@ async fn next_session_event(
 ) -> Option<PublishEvent> {
     tokio::select! {
         biased;
-        event = events.next() => event,
-        result = ended => Some(PublishEvent::OutboundEnded { cancelled: result.is_err() }),
+        event = events.next() => {
+            // Keep refusal priority, but don't let flow control starve reconnects.
+            if matches!(event, Some(PublishEvent::Message(Ok(Some(_)))))
+                && let Some(result) = ended.now_or_never()
+            {
+                return Some(PublishEvent::OutboundEnded { cancelled: result.is_err() });
+            }
+            event
+        },
+        result = &mut *ended => Some(PublishEvent::OutboundEnded { cancelled: result.is_err() }),
         _ = observation.tick() => Some(PublishEvent::QueueTick),
     }
 }
@@ -1803,8 +1811,23 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn ready_refusal_precedes_queue_observation() {
-        let (_sender, mut ended) = tokio::sync::oneshot::channel();
+    async fn ready_flow_control_cannot_starve_outbound_end() {
+        let (sender, mut ended) = tokio::sync::oneshot::channel();
+        let mut observation = tokio::time::interval(QUEUE_OBSERVATION_INTERVAL);
+        let mut events = tokio_stream::iter(std::iter::repeat_with(|| {
+            PublishEvent::Message(Ok(Some(PublishResponse::default())))
+        }));
+        sender.send(()).unwrap();
+        assert!(matches!(
+            next_session_event(&mut events, &mut ended, &mut observation).await,
+            Some(PublishEvent::OutboundEnded { cancelled: false })
+        ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn ready_refusal_precedes_outbound_end_and_queue_observation() {
+        let (sender, mut ended) = tokio::sync::oneshot::channel();
+        sender.send(()).unwrap();
         let mut observation = tokio::time::interval(QUEUE_OBSERVATION_INTERVAL);
         observation.tick().await;
         // Repeat the tie to catch randomized selection.
