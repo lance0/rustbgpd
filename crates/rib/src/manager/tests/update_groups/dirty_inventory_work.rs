@@ -424,7 +424,10 @@ fn vanished_group_during_repair_refuses_the_inventory() {
                 PacedFallbackCause::GroupChanged
             ))
         ));
+        manager.discard_transition_inventory(&mut Some(dest));
         assert!(manager.prestaged_inventory.is_none());
+        assert!(!manager.group_ribs.contains_key(&dest));
+        drain_retirement(&mut manager);
     }
 }
 

@@ -1127,7 +1127,9 @@ impl RibManager {
         let seal =
             matches!(outcome, Some(Ready(..))) && state.memberless && !state.rs_asns.is_empty();
         self.prestaged_inventory = Some(state);
-        if outcome.is_some() {
+        // A rejected pair goes straight to discard_uncommitted_transition.
+        // Leave the payload with its destination for paged retirement.
+        if matches!(outcome, Some(Ready(..) | Unusable(_))) {
             self.retire_prestaged_transition_inventory();
             if seal
                 && let Some(group) = self.group_ribs.get_mut(&destination)
@@ -1306,17 +1308,6 @@ impl RibManager {
         }) {
             return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
         }
-        // Rules are relative to the walk's ASN superset, which covers the
-        // cohort's own ASNs: every verdict the cohort needs reads them.
-        let mut inventory = CleanPolicyTransitionInventoryBuilder {
-            newly_permitted: std::mem::take(&mut prestaged.newly_permitted),
-            newly_denied,
-            announce: std::mem::take(&mut prestaged.announce),
-            next_hop_override: std::mem::take(&mut prestaged.next_hop_override),
-            rules: std::mem::take(&mut prestaged.rules),
-            classes: std::mem::take(&mut prestaged.classes),
-            ..CleanPolicyTransitionInventoryBuilder::default()
-        };
         // Prefer the dedicated cause: any changed source control set blocks
         // the shared delta whatever else drifted.
         let failed = prestaged
@@ -1333,9 +1324,19 @@ impl RibManager {
             });
         if let Some((key, term)) = failed {
             inventory_degraded(source, destination, Some(key), term);
-            inventory.retire_with(&mut |force| self.replacement_checkpoint(force));
             return PrestagedInventoryOutcome::Degraded(degraded_cause(term));
         }
+        // Rules are relative to the walk's ASN superset, which covers the
+        // cohort's own ASNs: every verdict the cohort needs reads them.
+        let mut inventory = CleanPolicyTransitionInventoryBuilder {
+            newly_permitted: std::mem::take(&mut prestaged.newly_permitted),
+            newly_denied,
+            announce: std::mem::take(&mut prestaged.announce),
+            next_hop_override: std::mem::take(&mut prestaged.next_hop_override),
+            rules: std::mem::take(&mut prestaged.rules),
+            classes: std::mem::take(&mut prestaged.classes),
+            ..CleanPolicyTransitionInventoryBuilder::default()
+        };
         // Permit counts: one per staged entry under the group-uniform
         // label, so `source_counts` already holds the per-source fold
         // (VPN slots are empty: `clean_inventory_pair` proved it).
@@ -1395,15 +1396,10 @@ impl RibManager {
         }
     }
 
-    /// A lagged repair still owns the unread part of the old payload. Hand
-    /// it to the same slot as the abandoned preparation, before synchronous
-    /// cleanup can detach its logs and drain the rows in the fallback poll.
+    /// Both a lagged repair and a rejected seal still own the saved rows.
+    /// Retire them with the abandoned preparation, even after compaction.
     pub(in crate::manager) fn discard_transition_inventory(&mut self, created: &mut Option<usize>) {
-        if let Some(state) = self
-            .prestaged_inventory
-            .as_ref()
-            .filter(|s| s.repair.is_some())
-        {
+        if let Some(state) = &self.prestaged_inventory {
             let gid = state.destination;
             if !state.memberless {
                 self.retire_borrowed_destination_inventory();
