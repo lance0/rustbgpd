@@ -973,7 +973,9 @@ Interpretation decisions:
   position and the ordering stays transitive. The daemon's own BGP
   Identifier is not substituted. FRR, BIRD, and GoBGP all prefer local
   routes over learned ones before this step; rustbgpd keeps them on the
-  same side without moving that preference earlier.
+  same side without moving that preference earlier. RT-Constrain is the
+  exception: the reflector prefers its own default membership (`/0`) even
+  over a peer's `/0` with higher `LOCAL_PREF`. Export policy still applies.
 - Explain output reports the step as `lower_originator_id` when both
   routes carried ORIGINATOR_ID and as `lower_bgp_identifier` otherwise.
   BMP Path Marking is not emitted at present (see the Path Marking notes
@@ -2541,9 +2543,10 @@ or finite.
   instances retains eligible routes and reflects selected paths, subject
   to policy and normal export checks. RT matching for local dataplane
   import is a separate operation; no `retain route-target all` knob is needed.
-- **Next-hop preservation:** EVPN export preserves the VTEP next hop by
-  default, including over eBGP. An export policy specifying a next-hop
-  address can change it; no next-hop-unchanged knob is required.
+- **Next-hop preservation:** EVPN export preserves the VTEP next hop,
+  including over eBGP. Configuration validation rejects an export policy
+  that can set the next hop to `self` or an explicit address on an EVPN
+  route. The received label or VNI is valid at the original next hop.
 - **GR / LLGR stale handling** (RFC 4724 + RFC 9494, Gate 2): EVPN
   routes participate in the stale-route pipeline alongside unicast
   and FlowSpec. On `PeerGracefulRestart`, `mark_stale_evpn((L2Vpn,

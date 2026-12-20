@@ -2821,6 +2821,7 @@ async fn failed_generation_rebuilds_with_prior_diagnostic_settings() {
         candidate.policy.explain.cache_size += 1;
         candidate.policy.reject_retention.enabled = !prior.policy.reject_retention.enabled;
         candidate.policy.reject_retention.capacity += 1;
+        let diagnostics = harness.mgr.diagnostics.subscribe();
         if remove_bystander {
             candidate
                 .neighbors
@@ -2836,6 +2837,10 @@ async fn failed_generation_rebuilds_with_prior_diagnostic_settings() {
             "{outcome:?}"
         );
         assert_eq!(harness.mgr.current_config, prior);
+        assert!(
+            !diagnostics.has_changed().unwrap(),
+            "a reconnect must never see the failed generation"
+        );
         for address in ["10.0.0.2", "10.0.0.9"] {
             let transport = &harness.mgr.peers[&key(address.parse().unwrap())].transport_config;
             assert_eq!(
@@ -9166,19 +9171,13 @@ remote_asn = 65010
     // definition is still present.
     let sync_outcome = harness
         .mgr
-        .sync_rpol_policies_owned(
-            rpol_cfg.policy.rpol_files.clone(),
-            rpol_cfg.policy.rpol.clone(),
-            rpol_cfg.policy.dataset_bindings.clone(),
-        )
+        .sync_rpol_policies_owned(rpol_cfg.policy.rpol_snapshot())
         .await;
     assert!(
         matches!(sync_outcome, OwnedCatalogMutationOutcome::Success),
         "rpol sync must succeed: {sync_outcome:?}"
     );
-    working.policy.rpol_files = rpol_cfg.policy.rpol_files;
-    working.policy.rpol = rpol_cfg.policy.rpol;
-    working.policy.dataset_bindings = rpol_cfg.policy.dataset_bindings;
+    working.policy.adopt_rpol(rpol_cfg.policy.rpol_snapshot());
 
     // Step 7: acknowledge the TOML policy deletion, BEFORE adopt_sighup_catalog.
     let deleted = Box::pin(delete_once(

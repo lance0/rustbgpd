@@ -722,7 +722,7 @@ fn spawn_real_primary(
 
 /// Complete the OPEN/KEEPALIVE exchange and wait until the session task
 /// itself reports Established.
-async fn establish_real_session(mgr: &PeerManager, stream: &mut TcpStream) {
+pub(super) async fn establish_real_session(mgr: &PeerManager, stream: &mut TcpStream) {
     establish_real_session_for(mgr, IpAddr::V4(Ipv4Addr::LOCALHOST), stream).await;
 }
 

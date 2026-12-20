@@ -7236,10 +7236,17 @@ impl BgpMetrics {
 
     /// Record a rejected general unicast FIB route candidate.
     pub fn record_fib_route_rejected(&self, reason: &str) {
-        self.0
-            .fib_routes_rejected
-            .with_label_values(&[reason])
-            .inc();
+        self.record_fib_routes_rejected(reason, 1);
+    }
+
+    /// Record `count` rejected general unicast FIB route candidates for `reason`.
+    pub fn record_fib_routes_rejected(&self, reason: &str, count: u64) {
+        if count > 0 {
+            self.0
+                .fib_routes_rejected
+                .with_label_values(&[reason])
+                .inc_by(count);
+        }
     }
 
     /// Set the number of desired general-FIB routes currently held because
@@ -9909,6 +9916,8 @@ mod tests {
         m.record_fib_route_installed();
         m.record_fib_route_withdrawn();
         m.record_fib_route_rejected("foreign_route_exists");
+        m.record_fib_routes_rejected("peer_not_allowed", 42);
+        m.record_fib_routes_rejected("peer_not_allowed", 0);
         m.record_fib_kernel_failure("setup");
         m.record_fib_kernel_failure("dump");
 
@@ -9920,6 +9929,12 @@ mod tests {
                 .with_label_values(&["foreign_route_exists"])
                 .get(),
             1
+        );
+        assert_eq!(
+            m.0.fib_routes_rejected
+                .with_label_values(&["peer_not_allowed"])
+                .get(),
+            42
         );
         assert_eq!(
             m.0.fib_kernel_failures.with_label_values(&["setup"]).get(),

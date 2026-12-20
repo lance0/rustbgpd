@@ -50,11 +50,11 @@ async fn rfc8212_pinned_dynamic_child_keeps_deny_across_chain_reresolution() {
     managed.export_policy = None;
 
     let outcome = mgr
-        .sync_rpol_policies_owned(
+        .sync_rpol_policies_owned(rpol_snapshot(
             Vec::new(),
             RpolPolicySet::default(),
             rustbgpd_policy::datasets::DatasetBindings::default(),
-        )
+        ))
         .await;
     assert!(
         matches!(outcome, OwnedCatalogMutationOutcome::Success),

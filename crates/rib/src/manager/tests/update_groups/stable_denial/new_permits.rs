@@ -101,6 +101,167 @@ fn new_permits_stop_at_one_production_slice() {
 }
 
 #[test]
+fn exchange_all_releases_at_the_cap_before_counting_replacements() {
+    let bound = u32::try_from(crate::manager::POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE).unwrap();
+    let (old, new) = (policy(OLD, 3, "export"), one_prefix_chain(OLD));
+    for (exchange, limited) in [(false, false), (true, false), (true, true)] {
+        let (mut manager, peers, mut writers) =
+            direct_clean_transition_fixture(&old, 2, 0, None, Some(RS_ASN));
+        // Start with one page admitted and one page denied. Neither set
+        // includes the fixture's special prefix 3.
+        let admitted = 4..4 + bound;
+        let prior = admitted.end..admitted.end + bound;
+        let next = prior.end..prior.end + bound;
+        churn_fixture_source(
+            &mut manager,
+            admitted
+                .map(|i| tagged_route(i, vec![TAGS[0]]))
+                .chain(prior.clone().map(|i| tagged_route(i, vec![DENY])))
+                .collect(),
+            vec![],
+        );
+        discard(&mut writers);
+        if limited {
+            prepare(
+                &mut manager,
+                1,
+                limit_config(&[(peers[1], Some(bound), None)], &[]),
+            )
+            .unwrap();
+            apply(&mut manager, 1, true).unwrap();
+            assert!(manager.clean_admission_complete(peers[1]));
+            assert_eq!(
+                manager.grouped_advertised_routes(peers[1]).unwrap().len(),
+                bound as usize
+            );
+        }
+        let (source, dest) = complete_prestage(&mut manager, peers[0], &new);
+        if exchange {
+            churn_fixture_source(
+                &mut manager,
+                next.clone().map(|i| tagged_route(i, vec![DENY])).collect(),
+                prior.clone().map(|i| Prefix::V4(row(i))).collect(),
+            );
+        }
+        let logged = manager.group_ribs[&dest]
+            .inventory_log
+            .as_ref()
+            .unwrap()
+            .len();
+        assert_eq!(logged, if exchange { 2 * bound as usize } else { 0 });
+        assert!(writers.iter().all(mpsc::Receiver::is_empty));
+        let result = transition(&mut manager, &peers, &new);
+        if limited {
+            // The inventory must pass. Only member admission can refuse the
+            // changed key set and hand it to the authoritative limiter.
+            assert_eq!(result, Err(PacedFallbackCause::IneligibleShape));
+            assert!(
+                peers
+                    .iter()
+                    .all(|&p| manager.grouped_member_of(p) == Some(source))
+            );
+            assert!(writers.iter().all(mpsc::Receiver::is_empty));
+        } else {
+            assert_eq!(result, Ok(()));
+            let expected: BTreeSet<_> = (if exchange { next } else { prior })
+                .map(|i| (Prefix::V4(row(i)), 0))
+                .collect();
+            for writer in &mut writers {
+                let sent = envelopes(writer);
+                assert_eq!(sent.len(), 1);
+                assert_eq!(sent[0].0.keys().copied().collect::<BTreeSet<_>>(), expected);
+                assert!(sent[0].1.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn rejected_repair_retires_over_limit_payload_in_pages() {
+    check_rejected_repair(false);
+}
+
+#[test]
+fn rejected_repair_retires_control_drift_payload_in_pages() {
+    check_rejected_repair(true);
+}
+
+fn check_rejected_repair(drift: bool) {
+    use crate::loc_rib::REGISTRATION_PAGE_SIZE as PAGE;
+
+    let limit = u32::try_from(crate::manager::POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE).unwrap();
+    for members in [8, 32] {
+        let old = policy(OLD, 3, "export");
+        let new = community_chain(NEW);
+        let (mut manager, peers, mut writers) =
+            direct_clean_transition_fixture(&old, members, 0, None, Some(RS_ASN));
+        // Distinct attributes let us count released payload references,
+        // independently of any work charged for the detached group.
+        let end = 4 + u32::try_from(2 * PAGE).unwrap();
+        for start in (4..end).step_by(256) {
+            let rows = (start..(start + 256).min(end))
+                .map(|i| tagged_route(i, vec![0xFDE9_0000 + i]))
+                .collect();
+            churn_fixture_source(&mut manager, rows, vec![]);
+            discard(&mut writers);
+        }
+        let (source, dest) = complete_prestage(&mut manager, peers[0], &new);
+        let saved = &manager.prestaged_inventory.as_ref().unwrap().announce;
+        assert_eq!(saved.len(), 2 * PAGE);
+        let attrs: Vec<_> = saved
+            .iter()
+            .map(|r| Arc::downgrade(&r.attributes))
+            .collect();
+        let cause = if drift {
+            // One failed row is removed during compaction. The remaining
+            // rows must not move into a builder just to be dropped.
+            let key = (saved.last().unwrap().prefix, 0);
+            let group = manager.group_ribs.get_mut(&source).unwrap();
+            group.set_source_attrs_for_test(
+                key,
+                AttrSet::new(vec![PathAttribute::Communities(vec![65_000])]),
+            );
+            group.inventory_log.as_mut().unwrap().insert(key, None);
+            PacedFallbackCause::RsControlChanged
+        } else {
+            let rows = (end..=end + limit)
+                .map(|i| tagged_route(i, vec![DENY]))
+                .collect();
+            churn_fixture_source(&mut manager, rows, vec![]);
+            PacedFallbackCause::InventoryRejected
+        };
+        let refs = || {
+            attrs
+                .iter()
+                .map(std::sync::Weak::strong_count)
+                .sum::<usize>()
+        };
+        let before = refs();
+        assert_eq!(transition(&mut manager, &peers, &new), Err(cause));
+        assert_eq!(before - refs(), usize::from(drift), "fallback: {cause:?}");
+        assert!(writers.iter().all(mpsc::Receiver::is_empty));
+        assert!(
+            peers
+                .iter()
+                .all(|&p| manager.grouped_member_of(p) == Some(source))
+        );
+        assert!(!manager.group_ribs.contains_key(&dest));
+        assert!(manager.group_ribs[&source].inventory_log.is_none());
+        // The over-limit repair appended one full page after the saved
+        // rows. Retirement truncates that suffix first.
+        if !drift {
+            assert_eq!(manager.advance_optional_destination_retirement(), PAGE);
+            assert_eq!(refs(), before);
+        }
+        let remaining = refs();
+        assert_eq!(manager.advance_optional_destination_retirement(), PAGE);
+        assert_eq!(remaining - refs(), PAGE);
+        drain_retirement(&mut manager);
+        assert!(before - refs() >= 2 * PAGE);
+    }
+}
+
+#[test]
 fn encoder_rejects_a_newly_permitted_row_before_commit() {
     let (old, new) = (filter(1), filter(0));
     let (mut manager, peers, mut writers) =

@@ -1652,10 +1652,10 @@ impl LocRib {
 
     /// Recompute the best RT-Constrain route for `key` from the candidates.
     ///
-    /// Selection uses the preference chain in `rtc_tiebreak`: stale rank,
-    /// `LOCAL_PREF`, `AS_PATH` length, ORIGIN, MED, eBGP over iBGP, effective
-    /// BGP Identifier (`ORIGINATOR_ID` when present; a locally originated route
-    /// ranks first), `CLUSTER_LIST` length, then peer address.
+    /// `rtc_tiebreak` prefers the locally originated default first. Among
+    /// learned routes it compares stale rank, `LOCAL_PREF`, `AS_PATH` length,
+    /// ORIGIN, MED, eBGP over iBGP, effective BGP Identifier (`ORIGINATOR_ID`
+    /// when present), `CLUSTER_LIST` length, then peer address.
     pub fn recompute_rtc<'a>(
         &mut self,
         key: RtcRibRouteKey,
@@ -2470,6 +2470,15 @@ fn labeled_originator_id(route: &LabeledRibRoute) -> Option<std::net::Ipv4Addr> 
 }
 
 fn rtc_tiebreak(a: &RtcRibRoute, b: &RtcRibRoute) -> Ordering {
+    use crate::route::RouteOrigin;
+
+    // A peer's wildcard cannot stand in for ours: we would suppress it
+    // back to that peer and stop receiving its VPN routes.
+    let cmp = (b.origin_type == RouteOrigin::Local).cmp(&(a.origin_type == RouteOrigin::Local));
+    if cmp != Ordering::Equal {
+        return cmp;
+    }
+
     let cmp = rtc_stale_rank(a).cmp(&rtc_stale_rank(b));
     if cmp != Ordering::Equal {
         return cmp;

@@ -1538,11 +1538,11 @@ fn rpol_set(name: &str, src: &str) -> rustbgpd_policy::rpol::RpolPolicySet {
 async fn sequential_toml_delete_activates_the_new_rpol_filter() {
     let (mut mgr, peer, rib) = fixture().await;
     let out = mgr
-        .sync_rpol_policies_owned(
+        .sync_rpol_policies_owned(rpol_snapshot(
             vec!["x.rpol".into()],
             rpol_set("filter", "policy filter { term all { reject } }"),
             rustbgpd_policy::datasets::DatasetBindings::default(),
-        )
+        ))
         .await;
     assert!(
         matches!(out, OwnedCatalogMutationOutcome::Success),
@@ -1623,11 +1623,11 @@ async fn global_rename_purges_only_the_member_inheriting_that_import() {
     // Sequential reload publishes the registry first. Only the second
     // member depends on the temporarily missing global name.
     let synced = mgr
-        .sync_rpol_policies_owned(
+        .sync_rpol_policies_owned(rpol_snapshot(
             vec!["x.rpol".into()],
             rpol_set("b", "policy b { term all { reject } }"),
             rustbgpd_policy::datasets::DatasetBindings::default(),
-        )
+        ))
         .await;
     assert!(
         matches!(synced, OwnedCatalogMutationOutcome::Success),
@@ -1677,11 +1677,11 @@ async fn rename_chain(import: bool) {
     mgr.dynamic_ranges = PeerManager::parse_dynamic_ranges(&mgr.current_config);
     let peer = keep(&mut mgr, MEMBER, 1).await;
     let out = mgr
-        .sync_rpol_policies_owned(
+        .sync_rpol_policies_owned(rpol_snapshot(
             vec!["x.rpol".into()],
             rpol_set("b", "policy b { term all { reject } }"),
             rustbgpd_policy::datasets::DatasetBindings::default(),
-        )
+        ))
         .await;
     assert!(
         matches!(out, OwnedCatalogMutationOutcome::Success),
