@@ -154,7 +154,11 @@ with 1 tolerated availability miss during a reload. The
 v0.81.0 tag on its on-host verdict, every gate passing. The
 [2026-11-08 run](../soaks/soak-rs-flagship-24h-2026-11-08.md) qualified the
 v0.82.0 tag on its on-host verdict, every gate passing with 1 tolerated
-availability miss during a reload. Use the
+availability miss during a reload. The
+[2026-12-20 run](../soaks/soak-rs-flagship-24h-2026-12-20.md) on untagged
+main `aa38905a8` passed every gate with no management availability miss; it
+does not cover the v0.88.0 release tag, which adds one runtime fix after that
+commit and has a separate one-hour run in the same receipt. Use the
 [runner procedure](../../tests/soak/README.md) and its
 [precommitted gates](../soaks/soak-acceptance-gates.md#readiness-acceptance-and-kubernetes-probes).
 
