@@ -973,7 +973,9 @@ Interpretation decisions:
   position and the ordering stays transitive. The daemon's own BGP
   Identifier is not substituted. FRR, BIRD, and GoBGP all prefer local
   routes over learned ones before this step; rustbgpd keeps them on the
-  same side without moving that preference earlier.
+  same side without moving that preference earlier. RT-Constrain is the
+  exception: the reflector prefers its own default membership (`/0`) even
+  over a peer's `/0` with higher `LOCAL_PREF`. Export policy still applies.
 - Explain output reports the step as `lower_originator_id` when both
   routes carried ORIGINATOR_ID and as `lower_bgp_identifier` otherwise.
   BMP Path Marking is not emitted at present (see the Path Marking notes
