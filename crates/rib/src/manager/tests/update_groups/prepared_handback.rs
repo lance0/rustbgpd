@@ -879,7 +879,6 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -920,7 +919,6 @@ async fn every_prepared_handback_release_path_cleans_up_once() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -1416,7 +1414,6 @@ async fn two_source_groups_in_one_reload_with_one_handed_over_table_retire_both_
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -1943,7 +1940,6 @@ fn register_mixed_peer(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -1983,7 +1979,6 @@ fn mixed_profile_fixture(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });

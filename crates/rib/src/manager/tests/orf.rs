@@ -139,7 +139,6 @@ async fn orf_setup() -> (
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![(Afi::Ipv4, Safi::Unicast)],
         negotiated_llgr_families: Vec::new(),
     })
@@ -596,7 +595,6 @@ async fn graceful_restart_clears_stale_orf_gate() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: Vec::new(),
     })
@@ -677,7 +675,6 @@ async fn graceful_restart_clears_orf_filter() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: Vec::new(),
     })
@@ -767,7 +764,6 @@ async fn gr_flap_and_reup(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv,
         negotiated_llgr_families: Vec::new(),
     })
@@ -968,7 +964,6 @@ fn check_dirty_initial_refresh(add_path: bool) {
         } else {
             vec![]
         },
-        add_path_send_max: u32::from(add_path),
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -1073,7 +1068,6 @@ async fn gr_restarter_deferred_eor_lifts_per_family() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: both.clone(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1197,7 +1191,6 @@ async fn peer_down_clears_gr_deferred_eor() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: Vec::new(),
     });
@@ -1230,7 +1223,6 @@ async fn peer_down_clears_gr_deferred_eor() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![family],
         negotiated_llgr_families: Vec::new(),
     });
@@ -1291,7 +1283,6 @@ fn register_orf_session(
         } else {
             add_path_limits(ipv4_sendable(), add_path_max)
         },
-        add_path_send_max: add_path_max,
         negotiated_orf_recv: dual_stack_sendable(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -1752,7 +1743,6 @@ fn explain_best_path_orf_case(afi: Afi, denied: Prefix, permitted: Prefix) {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: add_path_limits(dual_stack_sendable(), 4),
-        add_path_send_max: 4,
         negotiated_orf_recv: vec![(afi, Safi::Unicast)],
         negotiated_llgr_families: vec![],
     });
@@ -2842,7 +2832,6 @@ fn seeded_multi_family_orf_manager(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![(Afi::Ipv4, Safi::Unicast)],
         negotiated_llgr_families: vec![],
     });
@@ -3228,7 +3217,6 @@ fn immediate_orf_deferred_answers_apply_filter_immediately_and_answer_once() {
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -3262,7 +3250,6 @@ fn immediate_orf_deferred_answers_apply_filter_immediately_and_answer_once() {
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![v4],
             negotiated_llgr_families: vec![],
         });
@@ -3533,7 +3520,6 @@ fn immediate_orf_single_best_work_stays_flat_across_source_peers() {
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![v4],
             negotiated_llgr_families: vec![],
         });
@@ -3629,7 +3615,6 @@ fn immediate_orf_during_selection_hold_releases_paced() {
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -3680,7 +3665,6 @@ fn immediate_orf_during_selection_hold_releases_paced() {
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![v4],
             negotiated_llgr_families: vec![],
         });
@@ -4223,7 +4207,6 @@ fn register_defer_source(
         route_reflector_client: !ebgp,
         orr_vantage: None,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -4302,15 +4285,14 @@ fn setup_defer_receiver_manager(
     }
 
     let (out_tx, mut out_rx) = mpsc::channel(64);
-    let (per_client_best, orr_vantage, add_path_send_families, add_path_send_max) = match kind {
-        DeferReceiverKind::SingleBest => (false, None, Vec::new(), 0),
-        DeferReceiverKind::AddPath => (false, None, vec![((Afi::Ipv4, Safi::Unicast), 2)], 2),
-        DeferReceiverKind::PerClientBest => (true, None, Vec::new(), 0),
+    let (per_client_best, orr_vantage, add_path_send_families) = match kind {
+        DeferReceiverKind::SingleBest => (false, None, Vec::new()),
+        DeferReceiverKind::AddPath => (false, None, vec![((Afi::Ipv4, Safi::Unicast), 2)]),
+        DeferReceiverKind::PerClientBest => (true, None, Vec::new()),
         DeferReceiverKind::ResolvedOrr => (
             false,
             Some(IpAddr::V4(Ipv4Addr::new(10, 0, B, X))),
             Vec::new(),
-            0,
         ),
     };
     manager.handle_update(RibUpdate::PeerUp {
@@ -4328,7 +4310,6 @@ fn setup_defer_receiver_manager(
         route_reflector_client: !is_rs_ebgp,
         orr_vantage,
         add_path_send_families,
-        add_path_send_max,
         negotiated_orf_recv: vec![(Afi::Ipv4, Safi::Unicast)],
         negotiated_llgr_families: Vec::new(),
     });
@@ -5034,7 +5015,6 @@ fn orf_defer_uncommitted_filter_does_not_survive_peer_down_reconnect() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![(Afi::Ipv4, Safi::Unicast)],
         negotiated_llgr_families: Vec::new(),
     });

@@ -435,7 +435,6 @@ fn vpn_grouped_pages_apply_rtc_split_horizon_and_encoder_rejections() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -534,7 +533,6 @@ fn vpn_grouped_page_refuses_unadmitted_announces_and_undelivered_withdraws() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -637,7 +635,6 @@ fn vpn_grouped_page_rejects_closed_receiver_until_fresh_session() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -812,7 +809,6 @@ fn bgpls_family_pages_advance_version_on_receive_withdraw_and_export() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -1083,7 +1079,6 @@ fn register_destination(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -1414,7 +1409,6 @@ fn flowspec_page_fixture() -> (
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });

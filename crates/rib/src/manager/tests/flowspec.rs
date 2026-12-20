@@ -44,7 +44,6 @@ async fn send_initial_table_includes_flowspec_routes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -173,7 +172,6 @@ async fn route_refresh_flowspec_re_advertises_routes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -231,7 +229,6 @@ async fn dirty_resync_retries_flowspec_updates() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -538,7 +535,6 @@ async fn flowspec_gr_omitted_families_withdraw_all_paths_and_redistribute() {
                     route_reflector_client: false,
                     orr_vantage: None,
                     add_path_send_families: vec![],
-                    add_path_send_max: 0,
                     negotiated_orf_recv: vec![],
                     negotiated_llgr_families: vec![],
                 });
@@ -661,7 +657,6 @@ async fn gr_flowspec_eor_recomputes_and_redistributes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -822,7 +817,6 @@ async fn destinationless_v4_v6_rules_coexist_and_withdraw_independently() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -913,7 +907,6 @@ async fn flowspec_export_prefix_term_does_not_match_destination_less_rules() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -986,7 +979,6 @@ async fn flowspec_export_prefix_term_still_matches_real_destination_prefix() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1347,7 +1339,6 @@ async fn flowspec_export_peer_up(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1400,7 +1391,6 @@ async fn flowspec_source_no_advertise_precedes_removal_policy() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1652,7 +1642,6 @@ async fn flowspec_policy_modifications_suppress_and_recover_without_next_hop() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1960,7 +1949,6 @@ fn flowspec_selection_reads_the_full_scan_candidates(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -2265,7 +2253,6 @@ fn flowspec_export_fixture(
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });

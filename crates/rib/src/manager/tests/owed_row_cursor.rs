@@ -77,7 +77,6 @@ fn up_sized(
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     };
@@ -2184,14 +2183,13 @@ fn a_non_best_change_behind_the_cursor_is_revisited() {
             if let RibUpdate::PeerUp {
                 per_client_best,
                 add_path_send_families,
-                add_path_send_max,
                 ..
             } = registration
             {
                 if per_client {
                     *per_client_best = true;
                 } else {
-                    (*add_path_send_families, *add_path_send_max) = (add_path_limits([V4], 2), 2);
+                    *add_path_send_families = add_path_limits([V4], 2);
                 }
             }
         });

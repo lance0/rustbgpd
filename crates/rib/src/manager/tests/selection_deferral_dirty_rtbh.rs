@@ -103,7 +103,6 @@ fn connect_session_mode(
         per_client_best: matches!(mode, ExportMode::PerClientBest),
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -501,7 +500,6 @@ fn target_with_policy(
         export_policy,
         per_client_best,
         add_path_send_families,
-        add_path_send_max,
         sendable_families,
         ..
     } = &mut up
@@ -511,7 +509,6 @@ fn target_with_policy(
         *sendable_families = vec![FAMILY];
         if add_path_max != 0 {
             *add_path_send_families = add_path_limits([FAMILY], add_path_max);
-            *add_path_send_max = add_path_max;
         }
     }
     manager.handle_update(up);
@@ -1344,13 +1341,11 @@ fn held_add_path_prefix_keeps_capacity_until_its_last_actual_path_leaves() {
     if let RibUpdate::PeerUp {
         per_client_best,
         add_path_send_families,
-        add_path_send_max,
         ..
     } = &mut registration
     {
         *per_client_best = true;
         *add_path_send_families = add_path_limits([FAMILY], 2);
-        *add_path_send_max = 2;
     }
     manager.handle_update(registration);
     rx.try_recv().map(delivered).unwrap();
@@ -2592,14 +2587,12 @@ fn assert_late_waiter_private_counts(ipv6: bool, refuse_capture: bool, fresh_cha
             sendable_families,
             per_client_best,
             add_path_send_families,
-            add_path_send_max,
             ..
         } = &mut up
         {
             *sendable_families = vec![family];
             *per_client_best = true;
             *add_path_send_families = add_path_limits([family], 2);
-            *add_path_send_max = 2;
         }
         up
     };
@@ -3040,14 +3033,12 @@ fn late_waiter_private_refused_capture_keeps_known_capacity_and_recovers_intent(
             sendable_families,
             per_client_best,
             add_path_send_families,
-            add_path_send_max,
             ..
         } = &mut up
         {
             *sendable_families = vec![family];
             *per_client_best = true;
             *add_path_send_families = add_path_limits([family], 2);
-            *add_path_send_max = 2;
         }
         up
     };
@@ -3290,7 +3281,6 @@ fn assert_refused_proof_rtbh_replacement(add_path: bool, held_counts: bool) {
         if let RibUpdate::PeerUp {
             per_client_best,
             add_path_send_families,
-            add_path_send_max,
             sendable_families,
             ..
         } = &mut up
@@ -3299,7 +3289,6 @@ fn assert_refused_proof_rtbh_replacement(add_path: bool, held_counts: bool) {
             if add_path {
                 *per_client_best = true;
                 *add_path_send_families = add_path_limits([FAMILY], 2);
-                *add_path_send_max = 2;
             }
         }
         up
@@ -3599,7 +3588,6 @@ fn connect_rs_member(
         per_client_best: true,
         interpret_rfc1997: false,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });

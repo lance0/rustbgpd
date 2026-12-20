@@ -5649,9 +5649,6 @@ impl RibManager {
         if let Some(limit) = add_path_send_limit {
             record.add_path_send_families.push(family);
             record.add_path_send_limits.insert(family, limit);
-            if record.add_path_send_max == 0 {
-                record.add_path_send_max = limit;
-            }
         }
         if self.outbound_session_ids.get(&peer) != Some(&session_id)
             || !self.peer_sendable_families.contains_key(&peer)
@@ -5674,10 +5671,6 @@ impl RibManager {
                 .entry(peer)
                 .or_default()
                 .insert(family, limit);
-            let max = self.peer_add_path_send_max.entry(peer).or_insert(0);
-            if *max == 0 {
-                *max = limit;
-            }
         }
         // An ORF-gated family's table waits for the peer's own refresh.
         // A GR restarter's marker, a stale-holding helper's within its cap,
@@ -5736,7 +5729,8 @@ impl RibManager {
             Some(record) => (
                 Some(&record.sendable_families),
                 Some(&record.negotiated_llgr_families),
-                record.add_path_send_max > 0 && !record.add_path_send_families.is_empty(),
+                !record.add_path_send_families.is_empty()
+                    && record.add_path_send_limits.values().any(|&limit| limit > 0),
                 record.orr_vantage,
             ),
             None => (

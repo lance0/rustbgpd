@@ -137,7 +137,6 @@ fn run_rtc_update(routes: u16, entries: u16, evpn: u8, evpn_sendable: bool) -> R
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -342,7 +341,6 @@ fn orr_vantage_bind_and_unbind_answer_readiness_inside_the_rebuild() {
             route_reflector_client: true,
             orr_vantage: Some(chain_vantage(1)),
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });

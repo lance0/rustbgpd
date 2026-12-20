@@ -313,7 +313,10 @@ impl RibManager {
                 input.sendable_families.push((afi as u16, safi as u8));
                 if let Some(limit) = limit {
                     input.add_path_send = limit > 0
-                        || self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0) > 0;
+                        || self
+                            .peer_add_path_send_limits
+                            .get(&peer)
+                            .is_some_and(|limits| limits.values().any(|&existing| existing > 0));
                 }
             }
             MembershipChange::RemoveConditionalAttachment => {

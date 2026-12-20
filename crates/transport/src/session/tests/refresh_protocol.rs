@@ -282,7 +282,6 @@ async fn gr_orf_first_refresh_sends_initial_eor_before_any_borr_on_tcp() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![family],
         negotiated_llgr_families: vec![],
     };
@@ -674,7 +673,6 @@ async fn eorr_retires_exact_export_rejection_for_wire_rearrival() {
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: vec![],
-                add_path_send_max: 0,
                 negotiated_orf_recv: if private_orf { vec![fam] } else { vec![] },
                 negotiated_llgr_families: vec![],
             })
@@ -913,7 +911,6 @@ impl OrfErrWireHarness {
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![family],
             negotiated_llgr_families: vec![],
         };

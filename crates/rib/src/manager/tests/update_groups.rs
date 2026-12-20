@@ -343,7 +343,6 @@ async fn assert_mixed_fanout_readiness(selection_release: bool) {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -565,7 +564,6 @@ async fn peer_up_with_capacity(
         route_reflector_client: spec.route_reflector_client,
         orr_vantage: spec.orr_vantage,
         add_path_send_families,
-        add_path_send_max: spec.add_path_send_max,
         negotiated_orf_recv: spec.negotiated_orf_recv,
         negotiated_llgr_families: spec.negotiated_llgr_families,
     })
@@ -679,7 +677,6 @@ fn register_direct_exact_peer(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -725,7 +722,6 @@ fn register_direct_peer_session(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -804,7 +800,6 @@ fn installed_export_chain_query_ignores_update_grouping() {
             } else {
                 add_path_limits(ipv4_sendable(), add_path_send_max)
             },
-            add_path_send_max,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -2891,7 +2886,6 @@ async fn ungrouped_reasons_surface_per_disqualifier() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -2919,7 +2913,6 @@ async fn ungrouped_reasons_surface_per_disqualifier() {
         route_reflector_client: spec.route_reflector_client,
         orr_vantage: spec.orr_vantage,
         add_path_send_families: vec![],
-        add_path_send_max: spec.add_path_send_max,
         negotiated_orf_recv: spec.negotiated_orf_recv,
         negotiated_llgr_families: spec.negotiated_llgr_families,
     })
@@ -3116,7 +3109,6 @@ async fn per_client_best_with_vpn_or_rtc_families_keeps_fallback_reason() {
             per_client_best: true,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -5845,7 +5837,6 @@ async fn residue_gauge_tracks_tombstones_and_clears_on_resync() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -5953,7 +5944,6 @@ async fn residue_gauge_clears_after_dirty_leaver_moves_to_per_peer_path() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -6435,7 +6425,6 @@ async fn grouped_and_ungrouped_export_counters_match_after_dirty_resync() {
             route_reflector_client: false,
             orr_vantage: vantage,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });
@@ -6612,7 +6601,6 @@ fn direct_clean_transition_fixture(
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -7587,7 +7575,6 @@ async fn snapshot_rows_carry_content_stable_policy_fingerprints() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -8094,7 +8081,6 @@ fn full_channel_manager(
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -8361,7 +8347,6 @@ fn refresh_answer_settles_the_owed_withdrawal(shape: RefreshPeer) {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -8704,7 +8689,6 @@ fn grouped_refresh_answer_withdraws_only_the_family_keys_the_member_left() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -9009,7 +8993,6 @@ fn forced_resync_does_not_outlive_registration(end: ForcedSessionEnd, ungrouped:
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     };
@@ -9626,7 +9609,6 @@ fn distribution_replacement_of_closed_receiver_routes_normally() {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -10257,7 +10239,6 @@ async fn prestage_mid_walk_join_of_prestaged_destination() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -10390,7 +10371,6 @@ async fn prestage_control_join_without_prestage() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -10880,7 +10860,6 @@ fn register_direct_pcb_peer_capacity(
         per_client_best: true,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -11578,7 +11557,6 @@ fn initial_export_services_interior_readiness_and_fences_other_lanes() {
             } else {
                 vec![]
             },
-            add_path_send_max: if add_path { 2 } else { 0 },
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         };
@@ -11836,7 +11814,6 @@ async fn ingest_cold_capture_services_readiness_and_fences_other_lanes() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
@@ -12349,7 +12326,6 @@ async fn dirty_members_converge_on_the_resync_tick_through_the_actor_loop() {
             route_reflector_client: true,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -12469,7 +12445,6 @@ async fn graceful_restart_end_of_rib_leaves_dirty_members_to_the_resync_tick() {
             route_reflector_client: true,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -16955,7 +16930,6 @@ fn refusal_client(
         per_client_best: pcb,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -20983,7 +20957,6 @@ fn register_direct_peer_with_policy(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -21726,7 +21699,6 @@ fn mixed_family_fleet_sending(
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         });
