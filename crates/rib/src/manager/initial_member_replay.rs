@@ -244,7 +244,7 @@ pub(super) struct InitialMemberReplays {
     waiters: HashMap<PeerId, SlotWait>,
     // Groups published for a founder that then waited for a slot. One no
     // queued registration claims is retired.
-    founder_groups: Vec<usize>,
+    pub(super) founder_groups: Vec<usize>,
     // An unclaimed table couldn't take the retirement slot. Other
     // registrations may all be parked, so no registration need wake us.
     pub(super) founder_retry: bool,
