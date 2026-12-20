@@ -111,14 +111,16 @@ async fn dataset_refresh_can_reach_the_rib_before_a_deferred_discard() {
         Ok(RibUpdate::QueryLocRibCount { .. })
     ));
     let refresh = mgr.reevaluate_dataset_exports(vec![], OperatorReadAdmission::Served, None);
-    let receiver = async {
-        let Some(RibUpdate::ReevaluatePeerExportPolicies { reply, .. }) = rx.recv().await else {
-            panic!("expected an invalidation before the deferred discard");
-        };
-        reply.send(Ok(())).unwrap();
+    tokio::pin!(refresh);
+    let command = tokio::select! {
+        command = rx.recv() => command,
+        _ = &mut refresh => panic!("refresh returned without invalidating before the deferred discard"),
     };
-    let (result, ()) = tokio::join!(refresh, receiver);
-    result.unwrap_or_else(|error| panic!("{error}"));
+    let Some(RibUpdate::ReevaluatePeerExportPolicies { reply, .. }) = command else {
+        panic!("expected an invalidation before the deferred discard");
+    };
+    reply.send(Ok(())).unwrap();
+    refresh.await.unwrap_or_else(|error| panic!("{error}"));
 }
 
 #[tokio::test(start_paused = true)]
