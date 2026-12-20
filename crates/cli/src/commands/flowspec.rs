@@ -710,8 +710,7 @@ mod tests {
         }
     }
 
-    /// Every component the daemon formats lists in a form that parses back to
-    /// the same component.
+    /// Component text preserves the API expression, including bitmask suffixes.
     #[test]
     fn listed_components_paste_back() {
         let cases = [
@@ -723,13 +722,14 @@ mod tests {
             component(6, "", "==1024"),
             component(7, "", "==3"),
             component(8, "", "==0"),
-            component(9, "", "!0x0004"),
+            component(9, "", "!0x0012/any"),
             component(9, "", "0x0002/match"),
-            component(9, "", "0x0002/match & 0x0004"),
+            component(9, "", "0x0002/match & 0x0004/any"),
             component(3, "", "!=17"),
             component(10, "", "==1280"),
             component(11, "", "==46"),
             component(12, "", "0x0002/match"),
+            component(12, "", "0x0006/any"),
             component(13, "", "==12345"),
             component(4, "", ">=1024 & <=65535"),
             component(4, "", "==80, ==443"),
@@ -788,7 +788,7 @@ mod tests {
             component(4, "", ">=1024 & <=65535"),
             component(4, "", "==80, ==443"),
             component(3, "", "==6"),
-            component(9, "", "0x0002/match & 0x0004"),
+            component(9, "", "0x0012/any & !0x0004/match, 0x0028/any"),
         ];
         let listed = join_components(&originals.each_ref().map(format_component));
         let parsed: Vec<_> = split_components(std::slice::from_ref(&listed))

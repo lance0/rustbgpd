@@ -80,7 +80,7 @@ async fn founder_without_capacity_cannot_block_a_joiner_at_publication() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn losing_a_source_over_the_repair_cap_restarts_the_founder_without_stale_rows() {
+async fn losing_a_source_over_the_repair_cap_keeps_the_founder_without_stale_rows() {
     let (mut m, tx, expected) = fixture(2049);
     let keep = prefixes(3000)[0];
     m.handle_update(test_routes_received(
@@ -109,6 +109,6 @@ async fn losing_a_source_over_the_repair_cap_restarts_the_founder_without_stale_
     crate::manager::tests::assert_paced_fallbacks_where(
         &m.metrics,
         |job| job == "first_group_build",
-        &[("first_group_build", "scan_repair_limit", 1.0)],
+        &[],
     );
 }

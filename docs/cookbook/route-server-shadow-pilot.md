@@ -42,12 +42,11 @@ monitoring, teardown, data return — are identical.
 "Non-authoritative" is a config property here, not a promise:
 
 - **No member relies on it.** Every member's production session to the
-  incumbent is untouched. The shadow's sessions are additional, on the
-  shadow's own host; the hand-written config also puts them on a
-  non-production listener (`listen_port = 1179` below) so nothing can
-  collide with TCP/179 on any host it shares. (The render modes emit
-  `listen_port = 179` and are not hand-edited — give the shadow its own
-  address.)
+  incumbent is untouched. Give the shadow its own IP address: the hand-written
+  config puts its listener on `listen_port = 1179` so it never binds TCP/179,
+  but `rustbgpd` still initiates outbound connections to `<member>:179`, which
+  would collide with the incumbent on a shared IP. (The render modes emit
+  `listen_port = 179` and are not hand-edited.)
 - **Receive-only from the operator's view.** The export chain is a
   single explicit deny-all policy (`shadow-receive-only`: no statements,
   `default_action = "deny"` in TOML; `term everything { reject }` in
@@ -64,11 +63,12 @@ monitoring, teardown, data return — are identical.
 - **Verified, not asserted.** Every config revision must pass
   `rustbgpd --check --strict <config>` (exit 0 — warnings fail). At
   runtime, `rbgp rib sent <member>` must be empty for every member,
-  `rbgp rib --prefix <p> advertised <member> --explain` shows the gate
-  ladder stopping with `[STOP] export_policy` at the
-  `shadow-receive-only` term, and the member's own session shows zero
-  received prefixes. In the arouteserver mode, additionally confirm the
-  receipt: `render-receipt.json` → `site_local.final_neighbors[*].export_policy_chain`
+  `rbgp rib --prefix <p> advertised <member> --explain` stops on
+  `shadow-receive-only` (`[STOP] export_policy` for ordinary clients, or
+  `[STOP] best_route` with `per_client_candidate_denied` naming
+  `shadow-receive-only` when `per_client_best = true`), and the member's own
+  session shows zero received prefixes. In the arouteserver mode, additionally
+  confirm the receipt: `render-receipt.json` → `site_local.final_neighbors[*].export_policy_chain`
   begins with `shadow-receive-only` for every member.
 
 The worst the shadow can do, by construction: hold a TCP session and
@@ -357,12 +357,13 @@ walk the export gate ladder:
 $ rbgp rib --prefix 203.0.113.0/24 advertised 198.51.100.3 --explain
 ```
 
-Every rung above `export_policy` — best-path selection, split horizon,
-family negotiation — evaluates for real against the live staging body;
-the ladder then stops at the `shadow-receive-only` term, which is the
-receive-only posture working as configured. A spot check that stops
-anywhere else, or selects a different best path than the incumbent
-shows for the same prefix, is a finding.
+Every rung above export denial evaluates for real against the live staging
+body. Ordinary clients stop at `[STOP] export_policy` on `shadow-receive-only`;
+clients with `per_client_best = true` (such as `member-beta` at `198.51.100.3`
+above) evaluate export policy per candidate and stop at `[STOP] best_route`
+with `per_client_candidate_denied` naming `"shadow-receive-only"` in
+`Reasons:`. Either stop proves the receive-only posture; stopping for any other
+reason, or selecting a different best path than the incumbent, is a finding.
 
 **The full advertised-view diff.** `rbgp diff advertised`
 ([`docs/how-to/ribdiff.md`](../how-to/ribdiff.md)) compares the shadow's live
@@ -379,8 +380,11 @@ intended transparent export instead of the deny-all:
 address = "198.51.100.250"
 remote_asn = 65510
 description = "operator-observer"
+families = ["ipv4_unicast", "ipv6_unicast"]
 route_server_client = true
 role = "route_server"
+max_prefixes_ipv4_unicast = 1
+max_prefixes_ipv6_unicast = 1
 # The one deliberate exception to shadow-receive-only: the observer is
 # operator-owned and announces nothing, so this changes what no member sees.
 export_policy_chain = ["rs-transparent-export"]
