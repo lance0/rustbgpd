@@ -155,7 +155,6 @@ fn register_target(
         } else {
             add_path_limits([FAMILY], u32::MAX)
         },
-        add_path_send_max: if grouped { 0 } else { u32::MAX },
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: vec![FAMILY],
     });

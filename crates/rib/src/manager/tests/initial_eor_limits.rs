@@ -49,7 +49,6 @@ fn family_of(prefix: &Prefix) -> Family {
 struct Case {
     name: &'static str,
     sendable: Vec<Family>,
-    seed: u32,
     limits: Vec<(Family, u32)>,
     /// Families that must get a marker, with the paths per prefix the
     /// receiver must hold (0 for a withheld family).
@@ -57,23 +56,22 @@ struct Case {
 }
 
 impl Case {
-    fn dual(name: &'static str, seed: u32, v4: u32, v6: u32) -> Self {
+    fn dual(name: &'static str, v4: u32, v6: u32) -> Self {
         Self {
             name,
             sendable: dual_stack_sendable(),
-            seed,
             limits: vec![(V4, v4), (V6, v6)],
             expect: vec![(V4, v4 as usize), (V6, v6 as usize)],
         }
     }
 
     /// IPv4 sendable at `v4`; IPv6 withheld, so it gets only a marker.
-    fn v6_withheld(name: &'static str, seed: u32, v4: u32) -> Self {
+    fn v6_withheld(name: &'static str, v4: u32) -> Self {
         Self {
             sendable: vec![V4],
             limits: vec![(V4, v4)],
             expect: vec![(V4, v4 as usize), (V6, 0)],
-            ..Self::dual(name, seed, v4, 0)
+            ..Self::dual(name, v4, 0)
         }
     }
 
@@ -102,7 +100,6 @@ impl Case {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: self.limits.clone(),
-            add_path_send_max: self.seed,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         }
@@ -644,7 +641,7 @@ fn deferring(mut manager: RibManager) -> RibManager {
 
 #[tokio::test(start_paused = true)]
 async fn main_unequal_limits_after_the_first_table_drains() {
-    let case = Case::dual("MAIN", 1, 1, 3);
+    let case = Case::dual("MAIN", 1, 3);
     let rib = Rib::start(&case, |manager| manager).await;
     let stream = run_drained(&rib, &case, vec![]).await;
     let wrong = stream.judge(&case);
@@ -653,7 +650,7 @@ async fn main_unequal_limits_after_the_first_table_drains() {
 
 #[tokio::test(start_paused = true)]
 async fn held_unequal_limits_while_the_first_operation_is_live() {
-    let case = Case::dual("HELD", 1, 1, 3);
+    let case = Case::dual("HELD", 1, 3);
     let rib = Rib::start(&case, |manager| manager).await;
     let (out_tx, mut out_rx) = mpsc::channel(32);
     let mut stream = Stream::new(&case);
@@ -693,7 +690,7 @@ async fn held_unequal_limits_while_the_first_operation_is_live() {
 
 #[tokio::test(start_paused = true)]
 async fn control_equal_limits() {
-    let case = Case::dual("EQUAL", 3, 3, 3);
+    let case = Case::dual("EQUAL", 3, 3);
     let rib = Rib::start(&case, |manager| manager).await;
     let stream = run_drained(&rib, &case, vec![]).await;
     let wrong = stream.judge(&case);
@@ -702,7 +699,7 @@ async fn control_equal_limits() {
 
 #[tokio::test(start_paused = true)]
 async fn control_deferred_registration() {
-    let case = Case::dual("DEFERRED", 1, 1, 3);
+    let case = Case::dual("DEFERRED", 1, 3);
     let rib = Rib::start(&case, deferring).await;
     let (reply, count) = oneshot::channel();
     let (stream, _out_rx) =
@@ -716,8 +713,8 @@ async fn control_deferred_registration() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn control_lower_limit_only_on_a_withheld_family() {
-    let case = Case::v6_withheld("NONSEND", 1, 3);
+async fn control_withheld_v6_keeps_only_a_marker_and_v4_its_limit() {
+    let case = Case::v6_withheld("NONSEND", 3);
     let rib = Rib::start(&case, |manager| manager).await;
     let stream = run_drained(&rib, &case, vec![withheld_v6(SESSION)]).await;
     let wrong = stream.judge(&case);
@@ -729,7 +726,6 @@ async fn control_no_add_path() {
     let case = Case {
         name: "NOADDPATH",
         sendable: dual_stack_sendable(),
-        seed: 0,
         limits: vec![],
         expect: vec![(V4, 1), (V6, 1)],
     };
@@ -745,7 +741,7 @@ async fn control_no_add_path() {
 /// unlock again sends nothing.
 #[tokio::test(start_paused = true)]
 async fn control_identical_live_update_sends_nothing() {
-    let equal = Case::v6_withheld("IDENTICAL-EQUAL", 3, 3);
+    let equal = Case::v6_withheld("IDENTICAL-EQUAL", 3);
     let rib = Rib::start(&equal, |manager| manager).await;
     let (out_tx, mut out_rx) = mpsc::channel(32);
     let mut stream = Stream::new(&equal);
@@ -776,7 +772,7 @@ async fn control_identical_live_update_sends_nothing() {
 
     let uneven = Case {
         expect: vec![(V4, 1), (V6, 3)],
-        ..Case::v6_withheld("IDENTICAL-UNEVEN", 1, 1)
+        ..Case::v6_withheld("IDENTICAL-UNEVEN", 1)
     };
     let rib = Rib::start(&uneven, deferring).await;
     rib.send(withheld_v6(SESSION)).await;
@@ -801,7 +797,7 @@ async fn control_identical_live_update_sends_nothing() {
 /// Restart helper: both markers wait for it to end, in either order.
 #[tokio::test(start_paused = true)]
 async fn grace_hold_covers_the_first_table() {
-    let case = Case::dual("GRACE", 1, 1, 3);
+    let case = Case::dual("GRACE", 1, 3);
     let rib = Rib::start(&case, |manager| {
         manager.with_eor_grace(EorGraceConfig {
             peers: vec![EorGracePeerConfig {
@@ -844,7 +840,7 @@ async fn grace_hold_covers_the_first_table() {
 /// Registration completes after the deferral witness with no further queued work.
 #[tokio::test(start_paused = true)]
 async fn late_deferred_registration_completes_on_a_quiet_actor() {
-    let case = Case::dual("LATE", 1, 1, 3);
+    let case = Case::dual("LATE", 1, 3);
     let rib = Rib::start(&case, deferring).await;
     let (stream, _out_rx) = run_deferred(&rib, &case, vec![]).await;
     let wrong = stream.judge(&case);
@@ -889,10 +885,11 @@ fn assert_closed(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, name: &str) {
 
 /// Limits apply from a session's first table. They change only with a new
 /// session, up or down, or with the unlock of a withheld family. Nine paths
-/// exist for every prefix, and `PeerUp`'s lowest limit is deliberately 1.
+/// exist for every prefix, and `PeerUp` carries each family's own limit; the
+/// lowest is deliberately 1.
 #[tokio::test(start_paused = true)]
 async fn exact_limits_change_only_with_a_new_session_or_an_unlock() {
-    let shape = |v4, v6| Case::dual("LIMITS", 1, v4, v6);
+    let shape = |v4, v6| Case::dual("LIMITS", v4, v6);
     let rib = Rib::start_with("LIMITS", 9, deferring).await;
     let mut wrong = Vec::new();
     let mut previous: Option<(u64, mpsc::Receiver<OutboundRouteUpdate>)> = None;
@@ -923,7 +920,7 @@ async fn exact_limits_change_only_with_a_new_session_or_an_unlock() {
     assert_eq!(table_turns() - turns, 1, "RESULT [LIMITS]: superseded join");
 
     // The one real change on a live session: an unlock with its own limit.
-    let case = Case::v6_withheld("LIMITS", 1, 2);
+    let case = Case::v6_withheld("LIMITS", 2);
     rib.send(withheld_v6(12)).await;
     let (mut stream, mut out_rx, found) = connect(&rib, &case, 12, Some(11)).await;
     wrong.extend(found);
@@ -966,8 +963,8 @@ async fn the_older_session_takes_over_with_its_own_limits() {
         (Order::TheNewerNeverRegisters, 2),
         (Order::NeitherRegistersBeforeTheEnd, 1),
     ] {
-        let older = Case::dual("COLLISION-OLDER", 2, 2, 5);
-        let newer = Case::dual("COLLISION-NEWER", 1, 1, 1);
+        let older = Case::dual("COLLISION-OLDER", 2, 5);
+        let newer = Case::dual("COLLISION-NEWER", 1, 1);
         let rib = Rib::start_with("COLLISION", 9, deferring).await;
         let before = table_turns();
         let (a_tx, mut a_rx) = mpsc::channel(32);
@@ -1008,8 +1005,8 @@ async fn a_replacement_connection_starts_from_its_own_limits() {
     for (next, supersedes) in [(SESSION, None), (8, None), (8, Some(SESSION))] {
         for (old, new) in [((1, 3), (3, 1)), ((3, 3), (1, 2)), ((1, 1), (2, 3))] {
             let rib = Rib::start_with("REPLACE", SOURCES, |manager| manager).await;
-            let old = Case::dual("REPLACE-OLD", 1, old.0, old.1);
-            let new = Case::dual("REPLACE-NEW", 1, new.0, new.1);
+            let old = Case::dual("REPLACE-OLD", old.0, old.1);
+            let new = Case::dual("REPLACE-NEW", new.0, new.1);
             let (_, mut old_rx, mut wrong) = connect(&rib, &old, SESSION, None).await;
             if supersedes.is_none() {
                 rib.send(down(TARGET, SESSION)).await;
@@ -1027,7 +1024,7 @@ async fn a_replacement_connection_starts_from_its_own_limits() {
 #[tokio::test(start_paused = true)]
 async fn a_session_that_ends_at_once_gets_its_exact_table_or_nothing() {
     for (configure, turns) in [(inline as fn(RibManager) -> RibManager, 1), (deferring, 0)] {
-        let case = Case::dual("DOWN", 1, 1, 3);
+        let case = Case::dual("DOWN", 1, 3);
         let rib = Rib::start(&case, configure).await;
         let (out_tx, mut out_rx) = mpsc::channel(32);
         let mut stream = Stream::new(&case);
@@ -1055,7 +1052,7 @@ async fn a_session_that_ends_at_once_gets_its_exact_table_or_nothing() {
 #[tokio::test(start_paused = true)]
 async fn a_live_unlock_uses_its_own_limit() {
     for (v4, v6) in [(3u8, 1), (1, 3)] {
-        let case = Case::v6_withheld("UNLOCK", v4.into(), v4.into());
+        let case = Case::v6_withheld("UNLOCK", v4.into());
         let rib = Rib::start(&case, |manager| manager).await;
         rib.send(withheld_v6(SESSION)).await;
         let (mut stream, mut out_rx, mut wrong) = connect(&rib, &case, SESSION, None).await;
@@ -1076,11 +1073,11 @@ async fn a_live_unlock_uses_its_own_limit() {
 /// empty IPv6 marker goes out.
 #[tokio::test(start_paused = true)]
 async fn an_unlock_on_a_displaced_session_reaches_its_next_registration() {
-    let older = Case::v6_withheld("DISPLACED", 1, 3);
+    let older = Case::v6_withheld("DISPLACED", 3);
     let rib = Rib::start(&older, |manager| manager).await;
     rib.send(withheld_v6(SESSION)).await;
     let (mut stream, mut out_rx, mut wrong) = connect(&rib, &older, SESSION, None).await;
-    let newer = Case::dual("DISPLACER", 1, 1, 1);
+    let newer = Case::dual("DISPLACER", 1, 1);
     let (_, _newer_rx, found) = connect(&rib, &newer, 8, None).await;
     wrong.extend(found);
     stream.begin_phase();
@@ -1107,7 +1104,7 @@ async fn an_unlock_on_a_displaced_session_reaches_its_next_registration() {
 #[tokio::test(start_paused = true)]
 async fn a_selection_hold_releases_each_family_at_its_own_limit() {
     let waiter = peer_v4(Ipv4Addr::new(198, 51, 100, 9));
-    let case = Case::dual("SELECTION", 1, 1, 3);
+    let case = Case::dual("SELECTION", 1, 3);
     let rib = Rib::spawn(case.name, |manager| {
         manager.with_selection_deferral(SelectionDeferralConfig {
             timeout: Duration::from_mins(10),
@@ -1198,7 +1195,7 @@ async fn a_departure_hold_keeps_the_marker_behind_its_withdrawals() {
         manager.handle_update(unicast_routes(peer_v4(source), routes));
         drain_route_chunks(&mut manager);
     }
-    let case = Case::dual("DEPARTURE", 1, 3, 2);
+    let case = Case::dual("DEPARTURE", 3, 2);
     let (out_tx, mut out_rx) = mpsc::channel(256);
     let mut stream = Stream::new(&case);
     manager.handle_update(gr_helper(TARGET, SESSION, vec![]));
@@ -1263,7 +1260,6 @@ async fn an_rt_membership_hold_keeps_the_vpn_limit() {
         let case = Case {
             name: "RTC",
             sendable: vec![V4, VPN, RTC],
-            seed: 1,
             limits: vec![(V4, 1), (VPN, 2)],
             expect: vec![(V4, 1), (RTC, 0)],
         };
@@ -1317,7 +1313,7 @@ async fn an_rt_membership_hold_keeps_the_vpn_limit() {
 #[tokio::test(start_paused = true)]
 async fn an_orf_gated_family_gets_its_exact_table_on_refresh() {
     for (stale_helper, capped) in [(false, false), (true, false), (true, true)] {
-        let case = Case::dual("ORF", 1, 3, 2);
+        let case = Case::dual("ORF", 3, 2);
         let rib = Rib::start(&case, |manager| manager).await;
         if stale_helper {
             rib.send(gr_helper(TARGET, 6, vec![])).await;
@@ -1377,7 +1373,7 @@ async fn an_orf_gated_family_gets_its_exact_table_on_refresh() {
 /// limit, with the refresh's own marker.
 #[tokio::test(start_paused = true)]
 async fn a_refresh_after_the_markers_keeps_each_limit() {
-    let case = Case::dual("REFRESH", 1, 1, 3);
+    let case = Case::dual("REFRESH", 1, 3);
     let rib = Rib::start(&case, |manager| manager).await;
     let (mut stream, mut out_rx, mut wrong) = connect(&rib, &case, SESSION, None).await;
     stream.begin_phase();
@@ -1402,7 +1398,7 @@ async fn a_refresh_after_the_markers_keeps_each_limit() {
 #[tokio::test(start_paused = true)]
 async fn a_refused_first_table_recovers_at_the_exact_limits() {
     for live_operation in [false, true] {
-        let case = Case::dual("REFUSED", 1, 1, 3);
+        let case = Case::dual("REFUSED", 1, 3);
         let rib = Rib::start(&case, |manager| manager).await;
         let mut unwritten = Vec::new();
         if live_operation {
@@ -1450,7 +1446,6 @@ async fn every_family_on_a_mixed_session_uses_its_own_limit() {
         let case = Case {
             name: "MIXED",
             sendable: FAMILIES.to_vec(),
-            seed: 1,
             limits: vec![(V4, v4), (V6, v6), (VPN, vpn), (LABELED, labeled)],
             expect: vec![
                 (V4, paths(v4)),
@@ -1467,11 +1462,110 @@ async fn every_family_on_a_mixed_session_uses_its_own_limit() {
     }
 }
 
+/// One family of a pair negotiated Add-Path. The other family's received
+/// paths must not enter the Add-Path inventory; both families still keep
+/// their best-route baseline and receive their own path IDs.
+#[test]
+fn one_family_add_path_inventory_skips_the_other_afis_rows() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.test_force_ungrouped = true;
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    let source_peer = peer_v4(source);
+    manager.handle_update(registering_peer_up(source_peer, 0));
+
+    let vpn_v4 = make_vpn_rib_route(source, 1, 100, 100);
+    let mut vpn_v6 = make_vpn_rib_route(source, 2, 100, 100);
+    vpn_v6.nlri.prefix = VpnPrefix::v6("2001:db8:2::".parse().unwrap(), 64).unwrap();
+    vpn_v6.next_hop = IpAddr::V6("2001:db8::1".parse().unwrap());
+    let vpn_v4_key = vpn_v4.nlri.key();
+    let vpn_v6_key = vpn_v6.nlri.key();
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: source_peer,
+        announced: vec![vpn_v4, vpn_v6],
+        withdrawn: Vec::new(),
+    });
+
+    let labeled_v4 = make_labeled_rib_route(source, 1, 100, 100);
+    let mut labeled_v6 = make_labeled_rib_route(source, 2, 100, 100);
+    labeled_v6.nlri.prefix = Prefix::V6(Ipv6Prefix::new("2001:db8:4::".parse().unwrap(), 64));
+    labeled_v6.next_hop = IpAddr::V6("2001:db8::2".parse().unwrap());
+    let labeled_v4_key = labeled_v4.nlri.key();
+    let labeled_v6_key = labeled_v6.nlri.key();
+    manager.handle_update(RibUpdate::LabeledRoutesReceived {
+        session_id: 0,
+        peer: source_peer,
+        announced: vec![labeled_v4, labeled_v6],
+        withdrawn: Vec::new(),
+    });
+    assert_eq!(manager.loc_rib.vpn_len(), 2);
+    assert_eq!(manager.loc_rib.labeled_len(), 2);
+
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let before = crate::manager::slice_timing::group_work();
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: target,
+        session_id: 1,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families: vec![
+            (Afi::Ipv4, Safi::MplsVpn),
+            (Afi::Ipv6, Safi::MplsVpn),
+            (Afi::Ipv4, Safi::LabeledUnicast),
+            (Afi::Ipv6, Safi::LabeledUnicast),
+        ],
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![
+            ((Afi::Ipv4, Safi::MplsVpn), 2),
+            ((Afi::Ipv4, Safi::LabeledUnicast), 2),
+        ],
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    });
+    let after = crate::manager::slice_timing::group_work();
+    let counted =
+        |name| after.get(name).copied().unwrap_or(0) - before.get(name).copied().unwrap_or(0);
+    assert_eq!(counted("initial_vpn_inventory_keys"), 1);
+    assert_eq!(counted("initial_labeled_inventory_keys"), 1);
+
+    let mut vpn = Vec::new();
+    let mut labeled = Vec::new();
+    while let Ok(update) = out_rx.try_recv() {
+        let update = delivered(update);
+        vpn.extend(update.vpn_announce.iter().cloned());
+        labeled.extend(update.labeled_announce.iter().cloned());
+    }
+    let vpn_path = |key: rustbgpd_wire::VpnRouteKey| {
+        vpn.iter()
+            .find(|route| route.nlri.key() == key)
+            .map(|route| route.path_id)
+    };
+    assert_eq!(vpn_path(vpn_v4_key), Some(1));
+    assert_eq!(vpn_path(vpn_v6_key), Some(0));
+    let labeled_path = |key: Prefix| {
+        labeled
+            .iter()
+            .find(|route| route.nlri.key() == key)
+            .map(|route| route.path_id)
+    };
+    assert_eq!(labeled_path(labeled_v4_key), Some(1));
+    assert_eq!(labeled_path(labeled_v6_key), Some(0));
+}
+
 /// A page read between `PeerUp` and its deferred registration is empty. The
 /// first table, at the exact limits, invalidates that walk.
 #[tokio::test(start_paused = true)]
 async fn a_deferred_first_table_invalidates_an_advertised_page_walk() {
-    let case = Case::dual("PAGE", 1, 1, 3);
+    let case = Case::dual("PAGE", 1, 3);
     let rib = Rib::start(&case, deferring).await;
     let page = |expected_version| {
         let (reply, page) = oneshot::channel();
@@ -1512,7 +1606,7 @@ async fn a_deferred_first_table_invalidates_an_advertised_page_walk() {
 /// IPv4 prefixes go out, each at its own path limit.
 #[tokio::test(start_paused = true)]
 async fn an_outbound_prefix_limit_caps_an_uneven_first_table() {
-    let case = Case::dual("PREFIX-LIMIT", 1, 2, 3);
+    let case = Case::dual("PREFIX-LIMIT", 2, 3);
     let rib = Rib::start(&case, |manager| manager).await;
     let (reply, prepared) = oneshot::channel();
     rib.send(RibUpdate::PrepareOutboundPrefixLimits {
@@ -1557,7 +1651,7 @@ async fn each_join_takes_one_table_turn() {
     ] {
         let mut counts = Vec::new();
         for members in [8_u8, 32] {
-            let mut case = Case::dual("TURNS", 1, v4, v6);
+            let mut case = Case::dual("TURNS", v4, v6);
             if sources == 0 {
                 case.expect = vec![(V4, 0), (V6, 0)];
             }

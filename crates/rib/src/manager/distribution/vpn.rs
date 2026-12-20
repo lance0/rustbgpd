@@ -21,11 +21,13 @@ impl RibManager {
     /// Whether Add-Path send is negotiated with `peer` for any VPN family
     /// (SAFI 128) with a non-zero configured `send_max`.
     pub(in crate::manager) fn peer_vpn_add_path_send(&self, peer: PeerId) -> bool {
-        self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0) > 0
-            && self
-                .peer_add_path_send_families
-                .get(&peer)
-                .is_some_and(|families| families.iter().any(|(_, safi)| *safi == Safi::MplsVpn))
+        self.peer_add_path_send_families
+            .get(&peer)
+            .is_some_and(|families| {
+                families.iter().any(|&family| {
+                    family.1 == Safi::MplsVpn && self.add_path_send_max_for_family(peer, family) > 0
+                })
+            })
     }
 
     /// Stage VPNv4/VPNv6 announces and withdrawals for a set of affected
@@ -104,7 +106,6 @@ impl RibManager {
             sendable,
             llgr,
             orr_ctx,
-            add_path_send_max,
             add_path_send_limits,
             add_path_send_families,
             export_pol,
@@ -150,7 +151,7 @@ impl RibManager {
             let key_send_max = if add_path_send_families.contains(&family) {
                 add_path_send_limits
                     .and_then(|limits| limits.get(&family).copied())
-                    .unwrap_or(add_path_send_max)
+                    .unwrap_or(0)
             } else {
                 0
             };
@@ -1392,11 +1393,6 @@ impl RibManager {
                 .export_policy_for(peer)
                 .map(rustbgpd_policy::PolicyChain::share);
             let rtc_filter = self.rtc_export_filter(peer, sendable.as_ref());
-            let add_path_send_max = if peer_add_path {
-                self.peer_add_path_send_max.get(&peer).copied().unwrap_or(0)
-            } else {
-                0
-            };
             let add_path_send_families = self
                 .peer_add_path_send_families
                 .get(&peer)
@@ -1430,7 +1426,6 @@ impl RibManager {
                 sendable: sendable.as_ref(),
                 llgr: llgr.as_ref(),
                 orr_ctx,
-                add_path_send_max,
                 add_path_send_limits: self.peer_add_path_send_limits.get(&peer),
                 add_path_send_families: &add_path_send_families,
                 export_pol: export_pol.as_ref(),

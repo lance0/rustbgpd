@@ -122,7 +122,6 @@ fn receiver_behind(
         } else {
             add_path_limits([L4], add_path)
         },
-        add_path_send_max: add_path,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: Vec::new(),
     });

@@ -54,7 +54,6 @@ fn connect(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: receive_orf.to_vec(),
         negotiated_llgr_families: vec![],
     });
@@ -490,7 +489,6 @@ fn connect_withheld_v6(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![V6],
         negotiated_llgr_families: vec![],
     });

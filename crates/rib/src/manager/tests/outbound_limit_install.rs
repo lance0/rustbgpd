@@ -491,7 +491,6 @@ fn session_up_with_paths(
         } else {
             vec![]
         },
-        add_path_send_max,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });

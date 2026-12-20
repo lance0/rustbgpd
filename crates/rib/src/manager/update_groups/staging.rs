@@ -1117,7 +1117,6 @@ impl RibManager {
                 sendable: Some(&group.sendable),
                 llgr: Some(&group.llgr),
                 orr_ctx: None,              // ORR disqualifies from grouping.
-                add_path_send_max: 0,       // Add-Path send disqualifies from grouping.
                 add_path_send_limits: None, // Effective cap is inapplicable to grouped peers.
                 add_path_send_families: &[],
                 export_pol: chain.as_ref(),

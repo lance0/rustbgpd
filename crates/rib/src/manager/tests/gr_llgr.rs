@@ -32,7 +32,6 @@ async fn gr_marks_stale_and_demotes_routes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -406,7 +405,6 @@ async fn gr_peer_up_defers_stale_to_eor() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -516,7 +514,6 @@ async fn gr_peer_up_timer_expires_sweeps_stale() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -902,7 +899,6 @@ async fn llgr_eor_clears_llgr_stale() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1186,7 +1182,6 @@ fn establish_peer(manager: &mut RibManager, peer: PeerId) -> mpsc::Receiver<Outb
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -1539,7 +1534,6 @@ fn establish_ibgp_peer(
         route_reflector_client,
         orr_vantage: None,
         add_path_send_families: Vec::new(),
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families,
     });
@@ -1771,7 +1765,6 @@ async fn channel_peer_up(
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -2698,7 +2691,6 @@ fn reconnect_with_llgr_stale_time(
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: llgr_families.to_vec(),
     });
@@ -3669,7 +3661,6 @@ async fn end_of_rib_family_scope_leaves_nothing_for_a_full_pass() {
             } else {
                 vec![]
             },
-            add_path_send_max: u32::from(add_path) * 2,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });
@@ -4246,7 +4237,6 @@ async fn readiness_probe_runs_during_mass_graceful_restart_entry() {
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });

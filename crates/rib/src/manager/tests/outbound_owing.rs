@@ -58,7 +58,6 @@ fn up_session(
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -2233,7 +2232,6 @@ fn peer_up_message(
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     }
@@ -2401,12 +2399,10 @@ fn oversized_send_all_keys_drain_one_per_credit_window() {
     let mut registration = peer_up_message(peer, ipv4_sendable(), outbound_tx);
     if let RibUpdate::PeerUp {
         add_path_send_families,
-        add_path_send_max,
         ..
     } = &mut registration
     {
         *add_path_send_families = add_path_limits(ipv4_sendable(), u32::MAX);
-        *add_path_send_max = u32::MAX;
     }
     manager.handle_update(registration);
     send_all(&mut rx);
@@ -2650,13 +2646,11 @@ fn a_partial_credit_window_preserves_the_oldest_owed_keys() {
         let mut registration = peer_up_message(peer, ipv4_sendable(), sender);
         if let RibUpdate::PeerUp {
             add_path_send_families,
-            add_path_send_max,
             ..
         } = &mut registration
             && cap != 0
         {
             *add_path_send_families = add_path_limits(ipv4_sendable(), cap);
-            *add_path_send_max = cap;
         }
         manager.handle_update(registration);
         send_all(&mut rx);
@@ -2746,7 +2740,6 @@ fn owed_key_row_bounds_include_both_sides_and_every_family_cap() {
     let mut manager = manager(32);
     let peer = peer_v4(Ipv4Addr::new(10, 0, 19, 4));
     let families = [(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv6, Safi::MplsVpn)];
-    manager.peer_add_path_send_max.insert(peer, 1);
     manager
         .peer_add_path_send_limits
         .insert(peer, HashMap::from([(families[0], 2), (families[1], 8)]));
@@ -2765,6 +2758,107 @@ fn owed_key_row_bounds_include_both_sides_and_every_family_cap() {
         .insert(families[1], u32::MAX);
     assert_eq!(manager.owing_rows_per_key(peer, true, &families), None);
     assert_eq!(manager.owing_rows_per_key(peer, false, &families), Some(2));
+}
+
+#[test]
+fn owing_rows_use_each_familys_exact_limit_without_a_scalar() {
+    let mut manager = manager(32);
+    let peer = peer_v4(Ipv4Addr::new(10, 0, 19, 6));
+    let (tx, _rx) = mpsc::channel(8);
+    let mut registration = peer_up_message(
+        peer,
+        vec![(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv6, Safi::MplsVpn)],
+        tx,
+    );
+    let RibUpdate::PeerUp {
+        add_path_send_families,
+        ..
+    } = &mut registration
+    else {
+        unreachable!()
+    };
+    *add_path_send_families = vec![((Afi::Ipv6, Safi::MplsVpn), 8)];
+    manager.handle_update(registration);
+
+    let v4 = [(Afi::Ipv4, Safi::MplsVpn)];
+    let v6 = [(Afi::Ipv6, Safi::MplsVpn)];
+    let both = [(Afi::Ipv4, Safi::MplsVpn), (Afi::Ipv6, Safi::MplsVpn)];
+    assert_eq!(manager.owing_rows_per_key(peer, true, &v6), Some(16));
+    assert_eq!(
+        manager.owing_rows_per_key(peer, true, &v4),
+        Some(2),
+        "a sibling family's Add-Path limit does not bound a non-Add-Path family"
+    );
+    assert_eq!(manager.owing_rows_per_key(peer, true, &both), Some(16));
+    assert_eq!(manager.owing_step_keys(peer, OwedFamily::VPNV4, 1024), 512);
+    assert_eq!(manager.owing_step_keys(peer, OwedFamily::VPNV6, 1024), 64);
+    assert_eq!(manager.add_path_send_max_for_family(peer, v4[0]), 0);
+    assert_eq!(manager.add_path_send_max_for_family(peer, v6[0]), 8);
+    assert!(manager.peer_vpn_add_path_send(peer));
+
+    manager
+        .peer_add_path_send_limits
+        .get_mut(&peer)
+        .unwrap()
+        .insert(v4[0], u32::MAX);
+    assert_eq!(manager.owing_rows_per_key(peer, true, &v4), None);
+    assert_eq!(manager.owing_rows_per_key(peer, true, &v6), Some(16));
+    assert_eq!(manager.owing_rows_per_key(peer, true, &both), None);
+
+    let unlocked = peer_v4(Ipv4Addr::new(10, 0, 19, 7));
+    let (tx, _rx) = mpsc::channel(8);
+    manager.handle_update(peer_up_message(unlocked, Vec::new(), tx));
+    assert_eq!(
+        manager.add_path_send_max_for_family(unlocked, (Afi::Ipv4, Safi::LabeledUnicast)),
+        0
+    );
+    assert!(!manager.peer_labeled_add_path_send(unlocked));
+    manager.handle_update(RibUpdate::PeerFamilySendable {
+        peer: unlocked,
+        session_id: 0,
+        family: (Afi::Ipv4, Safi::LabeledUnicast),
+        add_path_send_limit: Some(8),
+    });
+    assert_eq!(
+        manager.add_path_send_max_for_family(unlocked, (Afi::Ipv4, Safi::LabeledUnicast)),
+        8
+    );
+    assert!(manager.peer_labeled_add_path_send(unlocked));
+    assert_eq!(
+        manager.owing_rows_per_key(unlocked, true, &[(Afi::Ipv4, Safi::LabeledUnicast)]),
+        Some(16)
+    );
+
+    let withheld = peer_v4(Ipv4Addr::new(10, 0, 19, 8));
+    let (tx, _rx) = mpsc::channel(8);
+    manager.handle_update(peer_up_message(withheld, ipv4_sendable(), tx));
+    assert!(!manager.peer_has_any_add_path_send(withheld));
+    assert_eq!(
+        manager.owing_rows_per_key(withheld, true, &[(Afi::Ipv4, Safi::LabeledUnicast)]),
+        Some(2)
+    );
+
+    let zero = peer_v4(Ipv4Addr::new(10, 0, 19, 9));
+    let (tx, _rx) = mpsc::channel(8);
+    let mut registration = peer_up_message(zero, vec![(Afi::Ipv4, Safi::LabeledUnicast)], tx);
+    let RibUpdate::PeerUp {
+        add_path_send_families,
+        ..
+    } = &mut registration
+    else {
+        unreachable!()
+    };
+    *add_path_send_families = vec![((Afi::Ipv4, Safi::LabeledUnicast), 0)];
+    manager.handle_update(registration);
+    assert_eq!(
+        manager.add_path_send_max_for_family(zero, (Afi::Ipv4, Safi::LabeledUnicast)),
+        0
+    );
+    assert!(!manager.peer_labeled_add_path_send(zero));
+    assert_eq!(
+        manager.owing_rows_per_key(zero, true, &[(Afi::Ipv4, Safi::LabeledUnicast)]),
+        Some(2)
+    );
 }
 
 #[test]
@@ -3140,12 +3234,10 @@ fn review_p2_vpn_add_path_pass_budgets_with_the_family_cap() {
     let mut registration = peer_up_message(peer, vec![V4, vpn], outbound_tx);
     if let RibUpdate::PeerUp {
         add_path_send_families,
-        add_path_send_max,
         ..
     } = &mut registration
     {
         *add_path_send_families = vec![(V4, 1), (vpn, PATHS)];
-        *add_path_send_max = 1;
     }
     manager.handle_update(registration);
     send_all(&mut rx);
@@ -3794,12 +3886,10 @@ fn labeled_add_path_pass_budgets_with_the_family_cap() {
     let mut registration = peer_up_message(peer, vec![V4, labeled], outbound_tx);
     if let RibUpdate::PeerUp {
         add_path_send_families,
-        add_path_send_max,
         ..
     } = &mut registration
     {
         *add_path_send_families = vec![(V4, 1), (labeled, PATHS)];
-        *add_path_send_max = 1;
     }
     manager.handle_update(registration);
     send_all(&mut rx);
@@ -4680,12 +4770,10 @@ fn typed_owed_drains_use_partial_credit_and_converge() {
                 if family == EVPN
                     && let RibUpdate::PeerUp {
                         add_path_send_families,
-                        add_path_send_max,
                         ..
                     } = &mut registration
                 {
                     *add_path_send_families = add_path_limits([V4], u32::MAX);
-                    *add_path_send_max = u32::MAX;
                 }
                 manager.handle_update(registration);
                 rx
@@ -4907,12 +4995,10 @@ fn begin_close_flushes_typed_withdrawals_and_moves_only() {
                 let mut registration = peer_up_message(target, vec![family], tx);
                 if let RibUpdate::PeerUp {
                     add_path_send_families,
-                    add_path_send_max,
                     ..
                 } = &mut registration
                 {
                     *add_path_send_families = add_path_limits([family], 2);
-                    *add_path_send_max = 2;
                 }
                 manager.handle_update(registration);
                 rx

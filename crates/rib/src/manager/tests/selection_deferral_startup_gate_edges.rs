@@ -36,7 +36,6 @@ fn connect_unicast(
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: if receive_orf { vec![FAMILY] } else { vec![] },
         negotiated_llgr_families: vec![],
     });

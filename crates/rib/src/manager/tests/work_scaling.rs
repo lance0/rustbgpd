@@ -2617,12 +2617,10 @@ fn deferred_unicast_received_replay(size: usize) -> Work {
         let mut up = test_peer_up(peer, 1, outbound_tx);
         if let RibUpdate::PeerUp {
             add_path_send_families,
-            add_path_send_max,
             ..
         } = &mut up
         {
             *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2);
-            *add_path_send_max = 2;
         }
         manager.handle_update(up);
         receivers.push(rx);
@@ -2902,13 +2900,11 @@ fn deferred_unicast_sibling_initial_replay(size: usize) -> Work {
         let mut up = test_peer_up(target, 1, outbound_tx);
         if let RibUpdate::PeerUp {
             add_path_send_families,
-            add_path_send_max,
             ..
         } = &mut up
         {
             *add_path_send_families =
                 add_path_limits([(Afi::Ipv4, Safi::Unicast)], u32::try_from(count).unwrap());
-            *add_path_send_max = u32::try_from(count).unwrap();
         }
         manager.handle_update(up);
         receiver = Some(rx);
@@ -3888,13 +3884,11 @@ fn late_private_up(peer: PeerId, outbound_tx: mpsc::Sender<OutboundRouteUpdate>)
     if let RibUpdate::PeerUp {
         per_client_best,
         add_path_send_families,
-        add_path_send_max,
         ..
     } = &mut up
     {
         *per_client_best = true;
         *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2);
-        *add_path_send_max = 2;
     }
     up
 }
@@ -4067,12 +4061,10 @@ fn add_path_rtbh_demotion(size: usize) -> Work {
     let mut up = test_peer_up(target, 1, outbound_tx);
     if let RibUpdate::PeerUp {
         add_path_send_families,
-        add_path_send_max,
         ..
     } = &mut up
     {
         *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], u32::MAX);
-        *add_path_send_max = u32::MAX;
     }
     manager.handle_update(up);
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 18, 0, 0), 24);
@@ -4173,12 +4165,10 @@ fn held_bulk_promotion(size: usize) -> Work {
     let mut up = test_peer_up(target, 1, outbound_tx);
     if let RibUpdate::PeerUp {
         add_path_send_families,
-        add_path_send_max,
         ..
     } = &mut up
     {
         *add_path_send_families = add_path_limits([(Afi::Ipv4, Safi::Unicast)], u32::MAX);
-        *add_path_send_max = u32::MAX;
     }
     manager.handle_update(up);
     let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 18, 0, 0), 24);

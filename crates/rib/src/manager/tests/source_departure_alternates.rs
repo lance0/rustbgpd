@@ -67,7 +67,6 @@ fn receiver(
     let mut up = test_peer_up(peer, 0, tx);
     let RibUpdate::PeerUp {
         per_client_best,
-        add_path_send_max,
         add_path_send_families,
         ..
     } = &mut up
@@ -75,7 +74,6 @@ fn receiver(
         unreachable!()
     };
     if add_path {
-        *add_path_send_max = 2;
         *add_path_send_families = add_path_limits(ipv4_sendable(), 2);
     } else {
         *per_client_best = true;
