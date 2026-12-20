@@ -12,9 +12,9 @@ use std::sync::{Mutex, PoisonError};
 use jiff::Timestamp;
 use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, open, openat, renameat};
+use nix::fcntl::{AtFlags, OFlag, RenameFlags, open, openat, renameat2};
 use nix::sys::stat::{Mode, SFlag, fstatat};
-use nix::unistd::{UnlinkatFlags, geteuid, unlinkat};
+use nix::unistd::{PathconfVar, UnlinkatFlags, fpathconf, geteuid, unlinkat};
 use tracing::{debug, info, warn};
 
 use crate::types::MrtWriterConfig;
@@ -56,7 +56,24 @@ pub(crate) struct OutputDir {
 /// snapshot. `write_dump` repeats the check so direct library callers retain
 /// the same lazy-directory-creation contract.
 pub(crate) fn prepare_output_dir(config: &MrtWriterConfig) -> std::io::Result<()> {
-    open_output_dir(config).map(drop)
+    let dir = open_output_dir(config)?;
+    // Both temporary names add five bytes to the published name.
+    if let Some(limit) = fpathconf(&dir.file, PathconfVar::NAME_MAX)? {
+        let overhead = "..YYYYMMDD.HHMMSS.000000000.mrt.tmp".len()
+            + if config.compress { ".gz".len() } else { 0 };
+        let max_prefix = usize::try_from(limit)
+            .unwrap_or(usize::MAX)
+            .saturating_sub(overhead);
+        if config.file_prefix.len() > max_prefix {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!(
+                    "MRT file_prefix exceeds the output directory limit of {max_prefix} bytes for this dump format"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Create, open and validate the output directory.
@@ -241,9 +258,8 @@ fn publish(
 pub(crate) struct StreamingDump {
     dir: OutputDir,
     config: MrtWriterConfig,
-    filename: String,
+    run_name: String,
     stage: StagedFile,
-    next_run: u64,
 }
 
 fn dump_filename(config: &MrtWriterConfig, now: Timestamp) -> String {
@@ -270,27 +286,27 @@ impl StreamingDump {
                 path: dir.path.clone(),
             },
             config: config.clone(),
-            filename,
+            run_name: format!(".{filename}.run"),
             stage,
-            next_run: 0,
         })
     }
 
     /// An anonymous, owner-only file in the same filesystem for an EVPN sort run.
     /// Unlink immediately so cancellation and process death cannot leave runs.
     pub(crate) fn create_run(&mut self) -> std::io::Result<File> {
-        let name = format!(".{}.run.{}", self.filename, self.next_run);
-        self.next_run = self
-            .next_run
-            .checked_add(1)
-            .ok_or_else(|| std::io::Error::other("MRT sort run counter exhausted"))?;
+        // Each run is unlinked before the next open, so one stage-length
+        // name suffices even when a merge holds many run descriptors.
         let file = File::from(openat(
             &self.dir.file,
-            name.as_str(),
+            self.run_name.as_str(),
             OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW,
             Mode::from_bits_truncate(0o600),
         )?);
-        unlinkat(&self.dir.file, name.as_str(), UnlinkatFlags::NoRemoveDir)?;
+        unlinkat(
+            &self.dir.file,
+            self.run_name.as_str(),
+            UnlinkatFlags::NoRemoveDir,
+        )?;
         Ok(file)
     }
 
@@ -428,12 +444,23 @@ impl StagedFile {
         durability::sync(&file, "file")?;
         let size = file.metadata()?.len();
         check_cancelled(cancelled)?;
-        renameat(
+        renameat2(
             &self.directory,
             self.tmp_name.as_str(),
             &self.directory,
             self.final_name.as_str(),
-        )?;
+            RenameFlags::RENAME_NOREPLACE,
+        )
+        .map_err(|error| match error {
+            Errno::EEXIST => std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!(
+                    "MRT dump {} already exists; refusing to replace it",
+                    self.final_name
+                ),
+            ),
+            other => other.into(),
+        })?;
         #[cfg(test)]
         durability::record("rename");
         durability::sync(&self.directory, "directory").map_err(|error| {
@@ -513,7 +540,7 @@ mod durability {
 
 /// Remove stage files a previous process left behind in this writer's
 /// output directory: `.<dump name>.tmp` and an unlinked-too-late
-/// `.<dump name>.run.<n>`, where `<dump name>` is this writer's own
+/// `.<dump name>.run` (formerly `.run.<n>`), where `<dump name>` is this writer's own
 /// `<prefix>.<stamp>.mrt[.gz]`. Nothing else is touched. A missing
 /// directory is left for the first dump to create. Returns the number of
 /// files removed; per-file failures are logged and skipped.
@@ -560,15 +587,18 @@ pub(crate) fn sweep_stale_stages(config: &MrtWriterConfig) -> std::io::Result<us
     Ok(removed)
 }
 
-/// `.{dump}.tmp` or `.{dump}.run.{n}` for one of this writer's dump names.
+/// Recognize current stage names and numbered runs from older releases.
 fn is_stage_name(name: &str, prefix: &str) -> bool {
     let Some(name) = name.strip_prefix('.') else {
         return false;
     };
-    let dump = name.strip_suffix(".tmp").or_else(|| {
-        let (dump, run) = name.rsplit_once(".run.")?;
-        (!run.is_empty() && run.bytes().all(|byte| byte.is_ascii_digit())).then_some(dump)
-    });
+    let dump = name
+        .strip_suffix(".tmp")
+        .or_else(|| name.strip_suffix(".run"))
+        .or_else(|| {
+            let (dump, run) = name.rsplit_once(".run.")?;
+            (!run.is_empty() && run.bytes().all(|byte| byte.is_ascii_digit())).then_some(dump)
+        });
     dump.is_some_and(|dump| dump_timestamp(dump, prefix).is_some())
 }
 
@@ -634,6 +664,8 @@ mod tests {
         let stale = [
             format!(".{dump}.mrt.tmp"),
             format!(".{dump}.mrt.gz.tmp"),
+            format!(".{dump}.mrt.run"),
+            format!(".{dump}.mrt.gz.run"),
             format!(".{dump}.mrt.run.0"),
             format!(".{dump}.mrt.gz.run.17"),
         ];
@@ -793,6 +825,62 @@ mod tests {
         let path = write_dump(&config, &[]).unwrap().0;
         assert!(path.exists());
         assert_eq!(std::fs::read(&path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn publication_collision_preserves_the_first_dump() {
+        for compress in [false, true] {
+            let dir = private_tempdir();
+            let directory = File::open(dir.path()).unwrap();
+            let name = if compress { "rib.mrt.gz" } else { "rib.mrt" };
+            let publish = |bytes: &[u8]| write_atomic(&directory, ".stage", name, bytes, compress);
+            publish(b"first").unwrap();
+            let path = dir.path().join(name);
+            let first = std::fs::read(&path).unwrap();
+            let error = publish(b"second").unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(error.to_string().contains(name));
+            assert_eq!(std::fs::read(&path).unwrap(), first);
+            assert_eq!(file_names(dir.path()), [name]);
+        }
+    }
+
+    #[test]
+    fn evpn_runs_fit_at_the_stage_name_limit() {
+        for compress in [false, true] {
+            let dir = private_tempdir();
+            let limit = fpathconf(File::open(dir.path()).unwrap(), PathconfVar::NAME_MAX)
+                .unwrap()
+                .unwrap();
+            let bytes = usize::try_from(limit).unwrap() - if compress { 38 } else { 35 };
+            let mut config = MrtWriterConfig {
+                output_dir: dir.path().to_path_buf(),
+                dump_interval: 3600,
+                compress,
+                file_prefix: format!("é{}", "x".repeat(bytes - 2)),
+                max_files: None,
+                ancestor_check: None,
+            };
+            prepare_output_dir(&config).unwrap();
+            let mut dump = StreamingDump::new(&config).unwrap();
+            let first = dump.create_run().unwrap();
+            let second = dump.create_run().unwrap();
+            assert_ne!(
+                first.metadata().unwrap().ino(),
+                second.metadata().unwrap().ino()
+            );
+            dump.write_all(b"dump").unwrap();
+            let (path, _) = dump.finish(&AtomicBool::new(false)).unwrap();
+            assert_eq!(
+                path.file_name().unwrap().len() + 5,
+                usize::try_from(limit).unwrap()
+            );
+            assert_eq!(file_names(dir.path()).len(), 1);
+            config.file_prefix.push('x');
+            let error = prepare_output_dir(&config).unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+            assert!(error.to_string().contains(&format!("{bytes} bytes")));
+        }
     }
 
     #[test]
