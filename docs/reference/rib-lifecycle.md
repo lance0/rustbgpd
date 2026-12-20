@@ -1024,8 +1024,11 @@ changed sessions to the RIB, which moves them by one of three paths.
   RT-Constrain, VPN or other private family, and no route blocked by a
   role's OTC check in either group. Up to 1,024 prefixes in total can
   switch between permitted and denied if no moving client has an outbound
-  prefix limit. Each change must match the same source peer and input
-  path ID. Clients receive announcements under the new rules and
+  prefix limit. For a newly permitted route, the old denial must match
+  the current best route's source peer and input path ID. For a new
+  denial, the old advertisement must match the source peer, and the
+  current best route must match both the source peer and the input path
+  ID. Clients receive announcements under the new rules and
   withdrawals only for routes they held under the old rules, including
   split horizon and route-server control. A new denial generates one
   event per client except the source. Renaming the policy keeps the

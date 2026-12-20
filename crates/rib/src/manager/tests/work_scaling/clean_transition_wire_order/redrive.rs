@@ -123,11 +123,20 @@ fn replacements_for(
         .collect()
 }
 async fn prepare(tx: &mpsc::Sender<RibUpdate>, peer: PeerId, id: NonZeroU64) {
+    prepare_for(tx, peer, id, community_chain(NEW)).await;
+}
+
+async fn prepare_for(
+    tx: &mpsc::Sender<RibUpdate>,
+    peer: PeerId,
+    id: NonZeroU64,
+    target: rustbgpd_policy::PolicyChain,
+) {
     let (reply, rx) = oneshot::channel();
     tx.send(RibUpdate::PrepareExportPolicyDestination {
         preparation: Some(id),
         peer,
-        export_policy: Some(community_chain(NEW)),
+        export_policy: Some(target),
         reply,
     })
     .await
@@ -497,6 +506,43 @@ async fn only_the_initial_forward_cohort_can_yield() {
     scenario(2, Event::Last).await;
 }
 
+/// Subscribe after the initial two permits. The departed member's counter
+/// handle outlives its registration, so a charge to the lost suffix is visible.
+fn denial_accounting(m: &RibManager) -> impl FnMut(&[usize], [(u64, u64); 4]) + use<> {
+    let mut events = m.route_events_tx.subscribe();
+    let counters = [0, 1, 2, 3].map(|i| m.export_policy_counters[&member(i)].clone());
+    move |denied, totals| {
+        let mut targets = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            assert_eq!(
+                event.event_type,
+                crate::event::RouteEventType::PolicyFiltered
+            );
+            assert_eq!(event.prefix, Prefix::V4(prefix(42, 0)));
+            assert_eq!(event.peer, Some(external().addr()));
+            targets.push(event.target_peer.unwrap());
+        }
+        targets.sort_unstable();
+        assert!(
+            targets
+                .iter()
+                .copied()
+                .eq(denied.iter().map(|&i| member(i).addr())),
+            "{targets:?}"
+        );
+        for (counter, expected) in counters.iter().zip(totals) {
+            let stats = counter.snapshot();
+            assert_eq!(
+                (
+                    stats.export_policy_routes_permitted,
+                    stats.export_policy_routes_denied
+                ),
+                expected
+            );
+        }
+    }
+}
+
 /// Lose an unsent member immediately after the first withdrawal. The
 /// suffix must release its reservations and take a new inventory before
 /// commit. Roll back, then deny the route again on the surviving sessions.
@@ -522,6 +568,7 @@ async fn new_denial_across_departure_restore_and_second_reload() {
             events: vec![down(member(3), 1)],
         });
     });
+    let mut check = denial_accounting(&m);
     m.actor_turn_check = Some(inject);
     let actor = tokio::spawn(m.run_actor());
     let mut terms = community_chain(OLD).policies;
@@ -532,16 +579,7 @@ async fn new_denial_across_departure_restore_and_second_reload() {
     let target = rustbgpd_policy::PolicyChain::from_named(terms);
     for (round, range) in [(1, 0..4), (2, 1..3), (3, 0..3)] {
         let id = NonZeroU64::new(round).unwrap();
-        let (reply, ready) = oneshot::channel();
-        tx.send(RibUpdate::PrepareExportPolicyDestination {
-            preparation: Some(id),
-            peer: member(range.start),
-            export_policy: Some(target.clone()),
-            reply,
-        })
-        .await
-        .unwrap();
-        assert_eq!(ready.await.unwrap(), Ok(DestinationPreparation::Staged));
+        prepare_for(&tx, member(range.start), id, target.clone()).await;
         let batch = replacements_for(range, &target);
         let (reply, result) = oneshot::channel();
         tx.send(RibUpdate::ReplacePeerExportPolicies {
@@ -569,6 +607,7 @@ async fn new_denial_across_departure_restore_and_second_reload() {
                 assert_eq!(rx.capacity(), rx.max_capacity());
             }
             assert!(wires[1..].iter().all(|w| w.sequence.is_empty()));
+            check(&[0], [(3, 1), (2, 0), (2, 0), (2, 0)]);
             continue;
         }
         assert_eq!(outcome, ExportPolicyCohortOutcome::Committed);
@@ -579,13 +618,17 @@ async fn new_denial_across_departure_restore_and_second_reload() {
             w.sequence.clear();
         }
         if round == 2 {
+            check(&[1, 2], [(3, 1), (3, 1), (3, 1), (2, 0)]);
             restore(&tx, 3).await;
+            check(&[], [(5, 1), (5, 1), (5, 1), (2, 0)]);
             record_all(&mut wires, &mut receivers, false);
             for w in &mut wires[..3] {
                 assert_eq!(w.sequence.len(), 1);
                 assert!(w.held[&key].contains("old"));
                 w.sequence.clear();
             }
+        } else {
+            check(&[0, 1, 2], [(6, 2), (6, 2), (6, 2), (2, 0)]);
         }
     }
     drop(tx);
