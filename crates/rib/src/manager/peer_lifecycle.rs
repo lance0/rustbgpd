@@ -4616,17 +4616,36 @@ impl RibManager {
             .inspect(|_| checkpoint_at("initial_inventory"))
             .map(|route| route.nlri.key())
             .collect();
-        if self.add_path_send_max_for_family(peer, (Afi::Ipv4, Safi::MplsVpn)) > 0
-            || self.add_path_send_max_for_family(peer, (Afi::Ipv6, Safi::MplsVpn)) > 0
-        {
+        let vpn_v4_add_path =
+            self.add_path_send_max_for_family(peer, (Afi::Ipv4, Safi::MplsVpn)) > 0;
+        let vpn_v6_add_path =
+            self.add_path_send_max_for_family(peer, (Afi::Ipv6, Safi::MplsVpn)) > 0;
+        #[cfg(test)]
+        let mut vpn_inventory_keys = 0usize;
+        if vpn_v4_add_path || vpn_v6_add_path {
             for rib in self.ribs.values() {
                 all_l3vpn_keys.extend(
                     rib.iter_vpn_slots()
                         .inspect(|_| checkpoint_at("initial_inventory"))
                         .flatten()
-                        .map(|route| route.nlri.key()),
+                        .filter(|route| match route.afi_safi() {
+                            (Afi::Ipv4, Safi::MplsVpn) => vpn_v4_add_path,
+                            (Afi::Ipv6, Safi::MplsVpn) => vpn_v6_add_path,
+                            _ => false,
+                        })
+                        .map(|route| {
+                            #[cfg(test)]
+                            {
+                                vpn_inventory_keys += 1;
+                            }
+                            route.nlri.key()
+                        }),
                 );
             }
+        }
+        #[cfg(test)]
+        if vpn_inventory_keys > 0 {
+            super::slice_timing::record_work("initial_vpn_inventory_keys", vpn_inventory_keys);
         }
         // Skipped when the VPN dump was replayed from the group table
         // above (VPN-staging group member — design §4: join pays no
@@ -4679,17 +4698,39 @@ impl RibManager {
             .inspect(|_| checkpoint_at("initial_inventory"))
             .map(|route| route.nlri.key())
             .collect();
-        if self.add_path_send_max_for_family(peer, (Afi::Ipv4, Safi::LabeledUnicast)) > 0
-            || self.add_path_send_max_for_family(peer, (Afi::Ipv6, Safi::LabeledUnicast)) > 0
-        {
+        let labeled_v4_add_path =
+            self.add_path_send_max_for_family(peer, (Afi::Ipv4, Safi::LabeledUnicast)) > 0;
+        let labeled_v6_add_path =
+            self.add_path_send_max_for_family(peer, (Afi::Ipv6, Safi::LabeledUnicast)) > 0;
+        #[cfg(test)]
+        let mut labeled_inventory_keys = 0usize;
+        if labeled_v4_add_path || labeled_v6_add_path {
             for rib in self.ribs.values() {
                 all_labeled_keys.extend(
                     rib.iter_labeled_slots()
                         .inspect(|_| checkpoint_at("initial_inventory"))
                         .flatten()
-                        .map(|route| route.nlri.key()),
+                        .filter(|route| match route.afi_safi() {
+                            (Afi::Ipv4, Safi::LabeledUnicast) => labeled_v4_add_path,
+                            (Afi::Ipv6, Safi::LabeledUnicast) => labeled_v6_add_path,
+                            _ => false,
+                        })
+                        .map(|route| {
+                            #[cfg(test)]
+                            {
+                                labeled_inventory_keys += 1;
+                            }
+                            route.nlri.key()
+                        }),
                 );
             }
+        }
+        #[cfg(test)]
+        if labeled_inventory_keys > 0 {
+            super::slice_timing::record_work(
+                "initial_labeled_inventory_keys",
+                labeled_inventory_keys,
+            );
         }
         if !all_labeled_keys.is_empty() {
             let mut target = super::distribution::ExportTarget::Peer {

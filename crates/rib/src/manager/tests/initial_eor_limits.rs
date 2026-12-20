@@ -885,7 +885,8 @@ fn assert_closed(rx: &mut mpsc::Receiver<OutboundRouteUpdate>, name: &str) {
 
 /// Limits apply from a session's first table. They change only with a new
 /// session, up or down, or with the unlock of a withheld family. Nine paths
-/// exist for every prefix, and `PeerUp`'s lowest limit is deliberately 1.
+/// exist for every prefix, and `PeerUp` carries each family's own limit; the
+/// lowest is deliberately 1.
 #[tokio::test(start_paused = true)]
 async fn exact_limits_change_only_with_a_new_session_or_an_unlock() {
     let shape = |v4, v6| Case::dual("LIMITS", v4, v6);
@@ -1459,6 +1460,105 @@ async fn every_family_on_a_mixed_session_uses_its_own_limit() {
         let (_, _out_rx, wrong) = connect(&rib, &case, SESSION, None).await;
         rib.finish(&wrong).await;
     }
+}
+
+/// One family of a pair negotiated Add-Path. The other family's received
+/// paths must not enter the Add-Path inventory; both families still keep
+/// their best-route baseline and receive their own path IDs.
+#[test]
+fn one_family_add_path_inventory_skips_the_other_afis_rows() {
+    let (_tx, rx) = mpsc::channel(8);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    manager.test_force_ungrouped = true;
+    let source = Ipv4Addr::new(10, 0, 0, 1);
+    let source_peer = peer_v4(source);
+    manager.handle_update(registering_peer_up(source_peer, 0));
+
+    let vpn_v4 = make_vpn_rib_route(source, 1, 100, 100);
+    let mut vpn_v6 = make_vpn_rib_route(source, 2, 100, 100);
+    vpn_v6.nlri.prefix = VpnPrefix::v6("2001:db8:2::".parse().unwrap(), 64).unwrap();
+    vpn_v6.next_hop = IpAddr::V6("2001:db8::1".parse().unwrap());
+    let vpn_v4_key = vpn_v4.nlri.key();
+    let vpn_v6_key = vpn_v6.nlri.key();
+    manager.handle_update(RibUpdate::VpnRoutesReceived {
+        session_id: 0,
+        peer: source_peer,
+        announced: vec![vpn_v4, vpn_v6],
+        withdrawn: Vec::new(),
+    });
+
+    let labeled_v4 = make_labeled_rib_route(source, 1, 100, 100);
+    let mut labeled_v6 = make_labeled_rib_route(source, 2, 100, 100);
+    labeled_v6.nlri.prefix = Prefix::V6(Ipv6Prefix::new("2001:db8:4::".parse().unwrap(), 64));
+    labeled_v6.next_hop = IpAddr::V6("2001:db8::2".parse().unwrap());
+    let labeled_v4_key = labeled_v4.nlri.key();
+    let labeled_v6_key = labeled_v6.nlri.key();
+    manager.handle_update(RibUpdate::LabeledRoutesReceived {
+        session_id: 0,
+        peer: source_peer,
+        announced: vec![labeled_v4, labeled_v6],
+        withdrawn: Vec::new(),
+    });
+    assert_eq!(manager.loc_rib.vpn_len(), 2);
+    assert_eq!(manager.loc_rib.labeled_len(), 2);
+
+    let target = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let (out_tx, mut out_rx) = mpsc::channel(64);
+    let before = crate::manager::slice_timing::group_work();
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: target,
+        session_id: 1,
+        peer_asn: 65000,
+        peer_router_id: Ipv4Addr::UNSPECIFIED,
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families: vec![
+            (Afi::Ipv4, Safi::MplsVpn),
+            (Afi::Ipv6, Safi::MplsVpn),
+            (Afi::Ipv4, Safi::LabeledUnicast),
+            (Afi::Ipv6, Safi::LabeledUnicast),
+        ],
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: vec![
+            ((Afi::Ipv4, Safi::MplsVpn), 2),
+            ((Afi::Ipv4, Safi::LabeledUnicast), 2),
+        ],
+        negotiated_orf_recv: Vec::new(),
+        negotiated_llgr_families: Vec::new(),
+    });
+    let after = crate::manager::slice_timing::group_work();
+    let counted =
+        |name| after.get(name).copied().unwrap_or(0) - before.get(name).copied().unwrap_or(0);
+    assert_eq!(counted("initial_vpn_inventory_keys"), 1);
+    assert_eq!(counted("initial_labeled_inventory_keys"), 1);
+
+    let mut vpn = Vec::new();
+    let mut labeled = Vec::new();
+    while let Ok(update) = out_rx.try_recv() {
+        let update = delivered(update);
+        vpn.extend(update.vpn_announce.iter().cloned());
+        labeled.extend(update.labeled_announce.iter().cloned());
+    }
+    let vpn_path = |key: rustbgpd_wire::VpnRouteKey| {
+        vpn.iter()
+            .find(|route| route.nlri.key() == key)
+            .map(|route| route.path_id)
+    };
+    assert_eq!(vpn_path(vpn_v4_key), Some(1));
+    assert_eq!(vpn_path(vpn_v6_key), Some(0));
+    let labeled_path = |key: Prefix| {
+        labeled
+            .iter()
+            .find(|route| route.nlri.key() == key)
+            .map(|route| route.path_id)
+    };
+    assert_eq!(labeled_path(labeled_v4_key), Some(1));
+    assert_eq!(labeled_path(labeled_v6_key), Some(0));
 }
 
 /// A page read between `PeerUp` and its deferred registration is empty. The
