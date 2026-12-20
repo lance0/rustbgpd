@@ -473,26 +473,37 @@ remain retryable as `rejected/active_limit_exceeded` or
 Private `<runtime_state_dir>/blackhole-owned.json` lists the canonical
 prefixes this daemon may have installed. It is a superset of the daemon's
 kernel discard rows at every instant: each reconcile pass writes its install
-candidates into the receipt before installing them, and deletes kernel rows
-before writing the receipt without them. The receipt is written at most once
-for the pass's installs, once for each batch of removals, and once to drop
-candidates that were not installed. A crash at any point therefore leaves every
-daemon row receipted. Only candidates that can be installed are written ahead:
-no more than the active cap still allows, and no more than the receipt's limit
-of 1,000,000 prefixes, in admission order. The rest report
-`rejected/active_limit_exceeded` and retry on the next pass. Before installing,
-the daemon reads the receipt back, so it never installs on the strength of a
-receipt that was deleted or changed outside it. Restart adopts only receipt∩marker and forgets receipted
-prefixes that have no marker row; unreceipted marker-identical rows remain
-foreign. Unclaimed receipt rows stay `adopted_pending_reap` until the 500 s
-deferral expires.
+candidates into the receipt before installing them, checks a fresh kernel
+route dump for our marker (`RTPROT_BGP` + `RTN_BLACKHOLE`, at metric 1024 for
+IPv6) before withdrawing or reaping rows, and releases ownership without
+deleting when a row is already absent or replaced by a foreign route. The
+receipt is written at most once for the pass's installs, once for each batch
+of removals, and once to drop candidates that were not installed. A crash at
+any point therefore leaves every daemon row receipted. Only candidates that can
+be installed are written ahead: no more than the active cap still allows, and no
+more than the receipt's limit of 1,000,000 prefixes, in admission order. The
+rest report `rejected/active_limit_exceeded` and retry on the next pass. Before
+installing, the daemon reads the receipt back, so it never installs on the
+strength of a receipt that was deleted or changed outside it. Restart adopts
+only receipt∩marker and forgets receipted prefixes that have no marker row;
+unreceipted marker-identical rows remain foreign. Unclaimed receipt rows stay
+`adopted_pending_reap` until the 500 s deferral expires.
+
+If a kernel route dump fails, removals wait for the next event or 30-second
+periodic reconcile pass and remain visible in status as `failed/dump_failed`.
+Shutdown cleanup is bounded and best effort within the five-second shutdown
+window: an in-flight reconcile dump is cancelled and its socket retired,
+confirmed IPv4 discard rows are deleted directly (Linux IPv4 matches
+`RTN_BLACKHOLE`), and IPv6 cleanup runs one bounded dump before deleting
+confirmed metric-1024 discard rows (retaining receipts on timeout). A
+replacement between the dump and delete remains possible.
 
 A failed receipt write (for example a full disk) refuses that pass's new
 installs as `failed/receipt_write_failed` and retries on the next pass.
-Withdrawal and shutdown still remove owned rows, and the receipt keeps naming
-them until a write succeeds. A receipt that is unreadable or changed outside
-the daemon fail-stops later mutations as `ownership_state_unavailable` until
-restart.
+Withdrawal and shutdown still attempt marker-verified cleanup of owned rows,
+and the receipt keeps naming them until a write succeeds. A receipt that is
+unreadable or changed outside the daemon fail-stops later mutations as
+`ownership_state_unavailable` until restart.
 
 Live daemons require distinct runtime-state directories. Stopped receipt
 deletion and pre-receipt upgrade preserve surviving markers as foreign. Do not
@@ -5716,11 +5727,16 @@ fails, the pass holds its installs and replacements (status
 `owned_state_persist_failed`, metric
 `bgp_fib_owned_state_persist_failures_total`) while removals continue, and
 a runtime table change that cannot be recorded is reverted rather than
-reported as applied. A runtime table change records both the previous and
-the new table set, because the config file is saved only after the change
-is applied: a restart under either set keeps that set's rows, and rows in a
-table the restarted config no longer declares are withdrawn instead of left
-unmanaged. This conservative rule avoids
+reported as applied. A runtime table change records both the previous and the new table set, because
+the config file is saved only after the change is applied: a restart under
+either set keeps that set's rows, and rows in a table unique to one recorded
+generation that the restarted config no longer declares are withdrawn when
+their recorded value still matches the kernel (whereas an offline edit without
+a runtime transition receipt drops ownership). That guarantee starts once the
+daemon has written the transition receipt: if the daemon stops after the
+configuration file was edited but before the reload reached that write, the
+next start treats the edit as an offline change and leaves the removed table's
+routes in the kernel. This conservative rule avoids
 replacing or deleting FRR/BIRD routes in the same table and metric.
 If another writer changes a row while rustbgpd owns it, the next reconcile
 reports `owned_route_drifted`, releases ownership, and preserves the live
@@ -5757,7 +5773,7 @@ verified entries.
 |-------|------|----------|---------|-------------|
 | `name` | string | yes | -- | Operator-facing table name used in status output. Must be unique and match rustbgpd's identifier rules |
 | `table_id` | u32 | yes | -- | Linux route table id. Must be unique and cannot be `0`, `252`, `253`, `254`, or `255` |
-| `metric` | u32 | yes | -- | Kernel route metric / priority. Part of the daemon-owned route identity |
+| `metric` | u32 | yes | -- | Kernel route metric, `1` through `4294967295`. Part of the daemon-owned route identity. Linux treats `0` as unset: IPv6 uses `1024`, and an IPv4 delete can match any metric |
 | `families` | string[] | no | `["ipv4_unicast", "ipv6_unicast"]` | Address families eligible for install. Only IPv4 and IPv6 unicast are accepted |
 | `allowed_peer_groups` | string[] | no | `[]` | Optional source peer-group allow-list. Entries must reference existing `[peer_groups.NAME]` blocks |
 | `allowed_neighbors` | string[] | no | `[]` | Optional source neighbor-address allow-list. Entries must parse as bare IPv4 or IPv6 addresses (a shared link-local address matches on every interface; use `allowed_peer_groups` for a per-neighbor limit) |

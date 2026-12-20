@@ -6872,17 +6872,18 @@ async fn run<T>(
         runtime_state_directory.clone(),
     );
 
-    // ADR-0061 general unicast FIB reconciler. Completely opt-in:
-    // an empty `[[fib_tables]]` list returns `None` and leaves
-    // route-server / route-reflector deployments control-plane-only.
+    // ADR-0061 general unicast FIB reconciler. Opt-in: an empty
+    // `[[fib_tables]]` list returns `None` on normal startups (leaving
+    // route-server / route-reflector deployments control-plane-only) and only
+    // starts a short-lived recovery-only worker if `fib-owned.json` still
+    // carries an unfinished runtime table transition to drain.
     let (fib_status_tx, fib_status_rx) =
         tokio::sync::watch::channel(Arc::new(Vec::<fib_runtime::FibRuntimeStatus>::new()));
     // LAN-1014: tokio broadcast allocates its full slot array at
-    // construction. The reconciler's existence is fixed at startup — with no
-    // `[[fib_tables]]` it never spawns, and both SIGHUP reload and FIB-table
-    // CRUD answer restart-required — so on a control-plane-only daemon these
-    // rings can never carry an event. Shrink them to 1-slot placeholders in
-    // that case; the senders stay alive either way so WatchEvents dataplane
+    // construction. With no `[[fib_tables]]`, live SIGHUP reload and FIB-table
+    // CRUD still answer restart-required (any startup recovery worker only
+    // drains pending transition rows and exits), so shrink the rings to 1-slot
+    // placeholders; the senders stay alive either way so WatchEvents dataplane
     // subscribers keep an open (silent) stream.
     let fib_ring_capacity = if config.fib_tables.is_empty() {
         1
@@ -6913,11 +6914,17 @@ async fn run<T>(
         Some(local_forwarding_state.clone()),
     );
     // Command sender for runtime `[[fib_tables]]` hot-swap (SIGHUP reload now;
-    // gRPC CRUD later). `Some` iff the FIB reconciler actually spawned at
-    // startup (≥1 table, Linux, netlink ok).
-    let fib_cmd_tx = fib_runtime_handle
-        .as_ref()
-        .map(fib_runtime::FibRuntimeHandle::command_sender);
+    // gRPC CRUD later). `Some` iff the FIB reconciler actually spawned for a
+    // non-empty startup table set (a recovery-only worker for a crashed N->0
+    // transition preserves the existing "empty startup config requires restart"
+    // rule).
+    let fib_cmd_tx = (!config.fib_tables.is_empty())
+        .then(|| {
+            fib_runtime_handle
+                .as_ref()
+                .map(fib_runtime::FibRuntimeHandle::command_sender)
+        })
+        .flatten();
 
     // Spawn the BFD actor (single-hop and multihop async, ADR-0067). Runs the sessions in the
     // PeerManager-owned desired set, publishes their state, and emits state

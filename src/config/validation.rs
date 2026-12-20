@@ -2934,10 +2934,9 @@ fn validate_managed_ip_vrf_bindings(config: &Config) -> Result<(), ConfigError> 
         .iter()
         .map(|l3vxlan| (l3vxlan.name.as_str(), l3vxlan))
         .collect();
-    // An `[[evpn_ip_vrfs]]` row installs its Type-5 routes with
-    // `RTPROT_BGP` and metric 0, the same key a `[[fib_tables]]` table
-    // uses: whichever side installs first keeps the row and the other
-    // withholds, and a dump-to-apply race can overwrite. A row bound to
+    // Keep Type-5 and general unicast writers in separate tables.
+    // Both use RTPROT_BGP and can share the same kernel metric
+    // (e.g. Linux assigns 1024 to IPv6 Type-5 routes). A row bound to
     // a managed VRF shares that VRF's table_id and is rejected by the
     // managed-VRF collision check in `validate_managed_netdevs` first.
     let fib_table_ids: HashSet<u32> = config.fib_tables.iter().map(|t| t.table_id).collect();
@@ -3509,6 +3508,16 @@ fn validate_fib_tables(config: &Config) -> Result<(), ConfigError> {
                 });
             }
             _ => {}
+        }
+        if table.metric == 0 {
+            return Err(ConfigError::InvalidFibTable {
+                reason: format!(
+                    "name {:?}: Linux treats metric 0 as unset (IPv6 uses 1024 and IPv4 \
+                     deletes can match any metric); choose a metric from 1 to {}",
+                    table.name,
+                    u32::MAX
+                ),
+            });
         }
         if table.families.is_empty() {
             return Err(ConfigError::InvalidFibTable {
