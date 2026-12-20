@@ -334,6 +334,233 @@ async fn rpki_revalidation_over_4096_routes_keeps_the_first_build() {
     );
 }
 
+// Give each event the same amount of completed discovery to put at risk.
+const DISCOVERY_PAGES: usize = 3;
+
+fn start_bulk_build(
+    m: &mut RibManager,
+    families: &[(Afi, Safi)],
+) -> (BuildAttempts, mpsc::Receiver<OutboundRouteUpdate>) {
+    let founder = receiver(1);
+    let rx = join(m, founder, 1, families);
+    let mut attempts = BuildAttempts::new(m);
+    for _ in 0..DISCOVERY_PAGES {
+        attempts.turn(m, founder);
+    }
+    assert_eq!(
+        attempts.discovery_work,
+        DISCOVERY_PAGES * crate::loc_rib::REGISTRATION_PAGE_SIZE
+    );
+    assert!(m.first_group_build.is_some());
+    (attempts, rx)
+}
+
+async fn finish_bulk_build(
+    m: &mut RibManager,
+    (mut attempts, mut rx): (BuildAttempts, mpsc::Receiver<OutboundRouteUpdate>),
+    expected: &Inventory,
+    families: &[(Afi, Safi)],
+    restarts: usize,
+) {
+    attempts.finish(m, receiver(1));
+    assert_eq!(attempts.attempts, 1 + restarts);
+    assert_eq!(
+        paced_fallbacks(m, "job", "first_group_build"),
+        f64::from(u32::try_from(restarts).unwrap())
+    );
+    assert_eq!(
+        attempts.discarded_work,
+        vec![(DISCOVERY_PAGES * crate::loc_rib::REGISTRATION_PAGE_SIZE, 0); restarts]
+    );
+    assert_initial(&mut rx, expected, families).await;
+    assert!(rx.try_recv().is_err(), "output after final End-of-RIB");
+}
+
+#[tokio::test]
+async fn aspa_update_over_4096_routes_keeps_the_first_build() {
+    use rustbgpd_rpki::{AspaRecord, AspaTable};
+    use rustbgpd_wire::{AspaValidation, AspaValidationContext, BgpRole};
+
+    let (mut m, _primary, mut expected) = fixture(BASE_PER_FAMILY);
+    let context = crate::route::AspaContextId::intern(AspaValidationContext {
+        neighbor_asn: Some(65004),
+        local_role: Some(BgpRole::Customer),
+        first_as_check_exempt: false,
+    });
+    let rows = (0..FLAP_ROUTES)
+        .map(|i| {
+            let Prefix::V4(prefix) = flap_prefix(i) else {
+                unreachable!()
+            };
+            let mut row = make_route_with_as_path(prefix, OTHER, vec![65004, 65003, 65002, 65001]);
+            row.aspa_context = context;
+            expected.insert(row.prefix, (row.peer, 100));
+            row
+        })
+        .collect();
+    m.handle_update(test_routes_received(peer_v4(OTHER), rows));
+    drain_route_chunks(&mut m);
+    let valid = |m: &RibManager| {
+        m.loc_rib
+            .iter()
+            .filter(|row| row.peer == peer_v4(OTHER) && row.aspa_state == AspaValidation::Valid)
+            .count()
+    };
+    assert_eq!(valid(&m), 0);
+    let mut build = start_bulk_build(&mut m, &DUAL);
+    m.handle_update(RibUpdate::AspaTableUpdate {
+        table: Arc::new(AspaTable::new(
+            (65002..=65004)
+                .map(|customer_asn| AspaRecord {
+                    customer_asn,
+                    provider_asns: vec![customer_asn - 1],
+                })
+                .collect(),
+        )),
+        changed_customer_asns: None,
+        admission: None,
+    });
+    // Validation gets one page before registration on ordinary actor turns.
+    assert!(m.validation_walk.is_some());
+    while m.advance_validation_walk() {
+        if m.first_group_build.is_some() {
+            build.0.turn(&mut m, receiver(1));
+        }
+    }
+    assert_eq!(valid(&m), usize::try_from(FLAP_ROUTES).unwrap());
+    finish_bulk_build(&mut m, build, &expected, &DUAL, 0).await;
+}
+
+fn v4_eor(peer: PeerId, session_id: u64) -> RibUpdate {
+    RibUpdate::EndOfRib {
+        peer,
+        session_id,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    }
+}
+
+#[tokio::test]
+async fn end_of_rib_sweeps_over_4096_unreplayed_routes_during_first_build() {
+    let (mut m, _primary, _, _) = populate();
+    let peer = peer_v4(OTHER);
+    mark_stale_peer(&mut m, peer, false);
+    m.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer,
+        session_id: 1,
+        peer_restart_state: true,
+        peer_gr_helper: true,
+        peer_restart_time: 10,
+        peer_gr_families: ipv4_sendable(),
+        peer_enhanced_refresh: false,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+    register_test_peer(&mut m, peer, 1);
+    assert_eq!(m.retained_stale_count(peer), u64::from(FLAP_ROUTES));
+    let build = start_bulk_build(&mut m, &DUAL);
+    m.handle_update(v4_eor(peer, 1));
+    assert_eq!(
+        m.adj_rib_out_commit_stats.eor_unicast_changed,
+        usize::try_from(FLAP_ROUTES).unwrap()
+    );
+    let expected = initial_inventory(BASE_PER_FAMILY);
+    assert_eq!(m.loc_rib.len(), expected.len());
+    finish_bulk_build(&mut m, build, &expected, &DUAL, 1).await;
+}
+
+#[tokio::test]
+async fn enhanced_refresh_sweeps_over_4096_unreplayed_routes_during_first_build() {
+    let (mut m, _primary, _, _) = populate();
+    let peer = peer_v4(OTHER);
+    m.handle_update(RibUpdate::BeginRouteRefresh {
+        peer,
+        session_id: 0,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    let build = start_bulk_build(&mut m, &DUAL);
+    m.handle_update(RibUpdate::EndRouteRefresh {
+        peer,
+        session_id: 0,
+        afi: Afi::Ipv4,
+        safi: Safi::Unicast,
+    });
+    let expected = initial_inventory(BASE_PER_FAMILY);
+    assert_eq!(m.loc_rib.len(), expected.len());
+    finish_bulk_build(&mut m, build, &expected, &DUAL, 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn lease_expiry_withdraws_over_4096_routes_during_first_build() {
+    let (mut m, _primary, expected) = fixture(BASE_PER_FAMILY);
+    for i in 0..FLAP_ROUTES {
+        let mut row = route(flap_prefix(i), Ipv4Addr::UNSPECIFIED, 100);
+        row.origin_type = crate::route::RouteOrigin::Local;
+        row.attributes = AttrSet::new(vec![
+            PathAttribute::Origin(Origin::Igp),
+            PathAttribute::AsPath(AsPath { segments: vec![] }),
+            PathAttribute::NextHop(Ipv4Addr::UNSPECIFIED),
+        ]);
+        let (reply, mut rx) = oneshot::channel();
+        m.handle_update(RibUpdate::InjectLeasedRoute {
+            route: row,
+            owner: "controller".to_string(),
+            lease_seconds: 30,
+            reply,
+        });
+        rx.try_recv().unwrap().unwrap();
+    }
+    assert_eq!(
+        m.loc_rib.len(),
+        expected.len() + usize::try_from(FLAP_ROUTES).unwrap()
+    );
+    let build = start_bulk_build(&mut m, &DUAL);
+    tokio::time::advance(Duration::from_secs(31)).await;
+    let (leases, _) = m.injection_leases.take_expired();
+    assert_eq!(leases.len(), 1);
+    m.handle_update(RibUpdate::ExpireInjectionLeases { leases });
+    assert_eq!(m.loc_rib.len(), expected.len());
+    finish_bulk_build(&mut m, build, &expected, &DUAL, 1).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn selection_release_over_4096_routes_during_other_family_first_build() {
+    use crate::manager::tests::{lifecycle::test_session_routes_received, paced_selection_release};
+
+    // A held family excludes its own founder. The other family is eligible
+    // and shares the same Loc-RIB registration scan.
+    let (_primary, rx) = mpsc::channel(32);
+    let mut m = paced_selection_release::gated_source(rx);
+    m.test_force_ungrouped = false;
+    // Match fixture(): isolate the build from the separate paced replay.
+    m.initial_member_replays.min_routes = Some(usize::MAX);
+    m.outbound_row_credit_override = None;
+    let expected: Inventory = (0..BASE_PER_FAMILY)
+        .map(|i| (prefixes(i)[1], (peer_v4(SOURCE), 100)))
+        .collect();
+    let rows = expected
+        .keys()
+        .copied()
+        .chain((0..FLAP_ROUTES).map(flap_prefix))
+        .map(|prefix| route(prefix, SOURCE, 100))
+        .collect();
+    m.handle_update(test_session_routes_received(peer_v4(SOURCE), 1, rows));
+    drain_route_chunks(&mut m);
+    assert_eq!(m.loc_rib.len(), expected.len());
+    let build = start_bulk_build(&mut m, &DUAL[1..]);
+    m.handle_update(v4_eor(peer_v4(SOURCE), 1));
+    // The release branch continues before the registration branch.
+    assert!(m.unicast_release_runnable());
+    drain_unicast_release(&mut m);
+    assert!(!m.selection_deferred(DUAL[0]));
+    assert_eq!(
+        m.loc_rib.len(),
+        expected.len() + usize::try_from(FLAP_ROUTES).unwrap()
+    );
+    finish_bulk_build(&mut m, build, &expected, &DUAL[1..], 1).await;
+}
+
 #[tokio::test]
 async fn gr_expiry_over_4096_stale_routes_keeps_the_first_build() {
     let (mut manager, _primary, inventory, flap) = populate();
