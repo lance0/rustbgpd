@@ -1,0 +1,1022 @@
+//! Large single events during a cold first-group build. Work counts only.
+
+use super::*;
+use crate::loc_rib::RegistrationScanStatus;
+
+const BASE_PER_FAMILY: u16 = 10_000;
+const FLAP_ROUTES: u32 = 5_000;
+
+fn flap_prefix(index: u32) -> Prefix {
+    Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0xac10_0000 + index), 32))
+}
+
+fn flap_routes() -> Vec<Route> {
+    (0..FLAP_ROUTES)
+        .map(|i| route(flap_prefix(i), OTHER, 100))
+        .collect()
+}
+
+fn populate() -> (RibManager, mpsc::Sender<RibUpdate>, Inventory, Vec<Route>) {
+    let (mut manager, primary, base) = fixture(BASE_PER_FAMILY);
+    let flap = flap_routes();
+    manager.handle_update(test_routes_received(peer_v4(OTHER), flap.clone()));
+    drain_route_chunks(&mut manager);
+    let mut inventory = base;
+    for entry in &flap {
+        inventory.insert(entry.prefix, (entry.peer, entry.local_pref()));
+    }
+    assert_eq!(manager.loc_rib.len(), inventory.len());
+    (manager, primary, inventory, flap)
+}
+
+fn paced_fallbacks(manager: &RibManager, label: &str, value: &str) -> f64 {
+    manager
+        .metrics
+        .registry()
+        .gather()
+        .into_iter()
+        .find(|family| family.name() == "bgp_rib_paced_fallback_total")
+        .expect("the paced fallback counter is registered")
+        .get_metric()
+        .iter()
+        .filter(|metric| {
+            metric
+                .get_label()
+                .iter()
+                .any(|pair| pair.name() == label && pair.value() == value)
+        })
+        .map(|metric| metric.get_counter().get_value())
+        .sum()
+}
+
+fn first_group_work() -> (usize, usize) {
+    let work = crate::manager::slice_timing::group_work();
+    (
+        work.get("first_group_discovery").copied().unwrap_or(0),
+        work.get("first_group_repairs").copied().unwrap_or(0),
+    )
+}
+
+/// Count every build attempt and the real discovery/repair work in it. A
+/// discarded attempt records the work its repair log lost to overflow.
+#[derive(Debug)]
+struct BuildAttempts {
+    attempts: usize,
+    attempt_discovery: usize,
+    attempt_repairs: usize,
+    discovery_work: usize,
+    repair_work: usize,
+    last_work: (usize, usize),
+    overflows: usize,
+    discarded_work: Vec<(usize, usize)>,
+    completed: bool,
+}
+
+impl BuildAttempts {
+    fn new(manager: &RibManager) -> Self {
+        let work = first_group_work();
+        Self {
+            attempts: usize::from(manager.first_group_build.is_some()),
+            attempt_discovery: 0,
+            attempt_repairs: 0,
+            discovery_work: 0,
+            repair_work: 0,
+            last_work: work,
+            overflows: 0,
+            discarded_work: Vec::new(),
+            completed: false,
+        }
+    }
+
+    fn work_delta(&mut self) -> (usize, usize) {
+        let work = first_group_work();
+        let delta = (
+            work.0.saturating_sub(self.last_work.0),
+            work.1.saturating_sub(self.last_work.1),
+        );
+        self.last_work = work;
+        self.discovery_work += delta.0;
+        self.repair_work += delta.1;
+        delta
+    }
+
+    fn record(
+        &mut self,
+        manager: &RibManager,
+        founder: PeerId,
+        had_build: bool,
+        was_scanning: bool,
+    ) {
+        let (discovery, repairs) = self.work_delta();
+        let now_build = manager.first_group_build.is_some();
+        let now_retiring = manager.first_group_retiring_slots().is_some();
+        let now_scanning = now_build && !now_retiring;
+        if was_scanning && now_retiring {
+            self.overflows += 1;
+            self.discarded_work.push((
+                self.attempt_discovery + discovery,
+                self.attempt_repairs + repairs,
+            ));
+            self.attempt_discovery = 0;
+            self.attempt_repairs = 0;
+        } else if was_scanning && now_scanning {
+            self.attempt_discovery += discovery;
+            self.attempt_repairs += repairs;
+        } else if was_scanning && !now_build {
+            if manager.grouped_member_of(founder).is_some() {
+                self.attempt_discovery += discovery;
+                self.attempt_repairs += repairs;
+                self.completed = true;
+            } else {
+                self.overflows += 1;
+                self.discarded_work.push((
+                    self.attempt_discovery + discovery,
+                    self.attempt_repairs + repairs,
+                ));
+                self.attempt_discovery = 0;
+                self.attempt_repairs = 0;
+            }
+        } else if !had_build && now_scanning {
+            self.attempts += 1;
+            self.attempt_discovery = discovery;
+            self.attempt_repairs = repairs;
+        }
+    }
+
+    fn turn(&mut self, manager: &mut RibManager, founder: PeerId) {
+        let had_build = manager.first_group_build.is_some();
+        let was_scanning = had_build && manager.first_group_retiring_slots().is_none();
+        manager.advance_pending_initial_registration();
+        self.record(manager, founder, had_build, was_scanning);
+    }
+
+    fn departure_unit(&mut self, manager: &mut RibManager, founder: PeerId) {
+        let had_build = manager.first_group_build.is_some();
+        let was_scanning = had_build && manager.first_group_retiring_slots().is_none();
+        manager.poll_source_departure_turn();
+        self.record(manager, founder, had_build, was_scanning);
+    }
+
+    fn drain_departure(&mut self, manager: &mut RibManager, founder: PeerId) {
+        for _ in 0..10_000 {
+            if manager.source_departure.is_none() {
+                return;
+            }
+            self.departure_unit(manager, founder);
+        }
+        panic!("source departure did not finish");
+    }
+
+    fn finish(&mut self, manager: &mut RibManager, founder: PeerId) {
+        for _ in 0..10_000 {
+            if manager.grouped_member_of(founder).is_some() && manager.first_group_build.is_none() {
+                self.completed = true;
+                assert_eq!(manager.pending_initial_registrations.len(), 0);
+                return;
+            }
+            self.turn(manager, founder);
+        }
+        panic!("first-group build did not finish");
+    }
+}
+
+fn source_peer_down(manager: &mut RibManager) {
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(OTHER),
+        session_id: 0,
+    });
+    assert!(
+        manager.source_departure.is_some(),
+        "5,000 withdrawn best routes detach into a paused departure"
+    );
+}
+
+fn source_peer_returns(manager: &mut RibManager, flap: &[Route]) {
+    let threshold = manager.first_group_build_min_routes;
+    manager.first_group_build_min_routes = usize::MAX;
+    register_test_peer(manager, peer_v4(OTHER), 0);
+    manager.first_group_build_min_routes = threshold;
+    manager.handle_update(test_routes_received(peer_v4(OTHER), flap.to_vec()));
+    assert!(!manager.pending_route_batches.is_empty());
+}
+
+#[tokio::test]
+async fn flapping_source_keeps_one_first_build_without_overflow() {
+    let (mut manager, _primary, inventory, flap) = populate();
+    let founder = receiver(1);
+    let mut founder_rx = join(&mut manager, founder, 1, &DUAL);
+    assert!(manager.first_group_build.is_some());
+    let mut attempts = BuildAttempts::new(&manager);
+
+    for cycle in 0..3 {
+        for _ in 0..3 {
+            attempts.turn(&mut manager, founder);
+        }
+        assert!(manager.first_group_build.is_some());
+        assert!(manager.grouped_member_of(founder).is_none());
+
+        source_peer_down(&mut manager);
+        attempts.drain_departure(&mut manager, founder);
+        assert_eq!(manager.loc_rib.len(), usize::from(BASE_PER_FAMILY) * 2);
+        let overflows = attempts.overflows;
+        attempts.turn(&mut manager, founder);
+        assert_eq!(attempts.overflows, overflows);
+        assert!(
+            attempts.discarded_work.is_empty(),
+            "cycle {cycle} discarded {:?}",
+            attempts.discarded_work
+        );
+        assert!(manager.first_group_build.is_some());
+
+        source_peer_returns(&mut manager, &flap);
+        let mut chunks = 0usize;
+        while manager.process_next_route_chunk() {
+            chunks += 1;
+            if manager.first_group_build.is_some() {
+                attempts.turn(&mut manager, founder);
+            }
+        }
+        assert_eq!(
+            chunks,
+            usize::try_from(FLAP_ROUTES)
+                .unwrap()
+                .div_ceil(crate::manager::ROUTES_RECEIVED_CHUNK_SIZE)
+        );
+        assert_eq!(manager.loc_rib.len(), inventory.len());
+        assert!(
+            manager.grouped_member_of(founder).is_none(),
+            "cycle {cycle} completed the build despite the flap"
+        );
+        assert!(
+            founder_rx.try_recv().is_err(),
+            "waiting client saw output before the build completed"
+        );
+    }
+
+    assert_eq!(attempts.overflows, 0);
+    assert_eq!(attempts.attempts, 1);
+    assert_eq!(attempts.discarded_work, Vec::new());
+    assert!(!attempts.completed);
+    attempts.finish(&mut manager, founder);
+    assert_eq!(attempts.attempts, 1);
+    assert!(manager.grouped_member_of(founder).is_some());
+    assert_initial(&mut founder_rx, &inventory, &DUAL).await;
+    assert!(
+        founder_rx.try_recv().is_err(),
+        "output after final End-of-RIB"
+    );
+}
+
+#[tokio::test]
+async fn rpki_revalidation_over_4096_routes_keeps_the_first_build() {
+    use rustbgpd_rpki::{VrpEntry, VrpTable};
+
+    let (mut manager, _primary, inventory, _flap) = populate();
+    let founder = receiver(1);
+    let mut founder_rx = join(&mut manager, founder, 1, &DUAL);
+    assert!(manager.first_group_build.is_some());
+    manager.vrp_table = Some(Arc::new(VrpTable::new(vec![])));
+    let mut attempts = BuildAttempts::new(&manager);
+    for _ in 0..3 {
+        attempts.turn(&mut manager, founder);
+    }
+
+    let vrp = VrpEntry {
+        prefix: IpAddr::V4(Ipv4Addr::new(172, 16, 0, 0)),
+        prefix_len: 12,
+        max_len: 32,
+        origin_asn: 65009,
+    };
+    manager.handle_update(RibUpdate::RpkiCacheUpdate {
+        table: Arc::new(VrpTable::new(vec![vrp.clone()])),
+        delta: Some(vec![vrp]),
+        admission: None,
+    });
+    let mut validation_pages = 0usize;
+    if manager.validation_walk.is_some() {
+        validation_pages += 1;
+    }
+    for _ in 0..10_000 {
+        if manager.grouped_member_of(founder).is_some() && manager.validation_walk.is_none() {
+            break;
+        }
+        if manager.validation_walk.is_some() {
+            manager.advance_validation_walk();
+            validation_pages += 1;
+        }
+        if manager.first_group_build.is_some() {
+            attempts.turn(&mut manager, founder);
+        }
+    }
+    assert!(manager.grouped_member_of(founder).is_some());
+    assert!(manager.validation_walk.is_none());
+    assert_eq!(attempts.overflows, 0);
+    assert_eq!(attempts.discarded_work, Vec::new());
+    assert!(
+        validation_pages > 1,
+        "the validation walk covered multiple pages: {validation_pages}"
+    );
+    let invalid_adj = manager.ribs[&peer_v4(OTHER)]
+        .iter()
+        .filter(|route| route.validation_state == RpkiValidation::Invalid)
+        .count();
+    assert_eq!(invalid_adj, usize::try_from(FLAP_ROUTES).unwrap());
+    let invalid_loc = manager
+        .loc_rib
+        .iter()
+        .filter(|route| route.validation_state == RpkiValidation::Invalid)
+        .count();
+    assert_eq!(invalid_loc, usize::try_from(FLAP_ROUTES).unwrap());
+    assert_initial(&mut founder_rx, &inventory, &DUAL).await;
+    assert!(
+        founder_rx.try_recv().is_err(),
+        "output after final End-of-RIB"
+    );
+}
+
+#[tokio::test]
+async fn gr_expiry_over_4096_stale_routes_keeps_the_first_build() {
+    let (mut manager, _primary, inventory, flap) = populate();
+    let source = peer_v4(OTHER);
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer: source,
+        session_id: 0,
+        restart_time: 10,
+        stale_routes_time: 30,
+        gr_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        peer_notification_gr: false,
+        peer_llgr_capable: false,
+        peer_llgr_families: vec![],
+        llgr_stale_time: 0,
+    });
+    assert_eq!(manager.retained_stale_count(source), u64::from(FLAP_ROUTES));
+
+    let founder = receiver(1);
+    let mut founder_rx = join(&mut manager, founder, 1, &DUAL);
+    let mut attempts = BuildAttempts::new(&manager);
+    for _ in 0..3 {
+        attempts.turn(&mut manager, founder);
+    }
+    assert!(manager.first_group_build.is_some());
+
+    manager.sweep_gr_stale(source);
+    assert!(manager.source_departure.is_some());
+    attempts.drain_departure(&mut manager, founder);
+    assert_eq!(manager.loc_rib.len(), usize::from(BASE_PER_FAMILY) * 2);
+    assert_ne!(
+        manager.loc_rib.registration_scan_status(),
+        RegistrationScanStatus::Overflow
+    );
+    let overflows = attempts.overflows;
+    attempts.turn(&mut manager, founder);
+    assert_eq!(attempts.overflows, overflows);
+    assert_eq!(attempts.discarded_work, Vec::new());
+    assert!(
+        founder_rx.try_recv().is_err(),
+        "waiting client saw output before the build completed"
+    );
+
+    attempts.finish(&mut manager, founder);
+    assert_eq!(attempts.attempts, 1);
+    assert!(manager.grouped_member_of(founder).is_some());
+    let mut expected = inventory;
+    for entry in &flap {
+        expected.remove(&entry.prefix);
+    }
+    assert_eq!(expected.len(), usize::from(BASE_PER_FAMILY) * 2);
+    assert_initial(&mut founder_rx, &expected, &DUAL).await;
+    assert!(
+        founder_rx.try_recv().is_err(),
+        "output after final End-of-RIB"
+    );
+}
+
+#[tokio::test]
+async fn departure_finishes_while_a_retained_replay_waits_for_the_build() {
+    let (mut manager, _primary, _inventory, _flap) = populate();
+    let founder = receiver(1);
+    let _founder_rx = join(&mut manager, founder, 1, &DUAL);
+    let mut attempts = BuildAttempts::new(&manager);
+    for _ in 0..3 {
+        attempts.turn(&mut manager, founder);
+    }
+    source_peer_down(&mut manager);
+    manager.retain_first_group_intent(RibUpdate::PeerDown {
+        peer: receiver(2),
+        session_id: 0,
+    });
+    assert!(manager.first_group_replay_due());
+    let mut turns = 0usize;
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        turns += 1;
+        assert!(turns < 10_000, "departure waited for the build");
+    }
+    assert!(turns > 0);
+    assert!(manager.first_group_build.is_some());
+    assert!(manager.first_group_replay_due());
+    assert_eq!(manager.loc_rib.len(), usize::from(BASE_PER_FAMILY) * 2);
+}
+
+#[test]
+fn departure_without_build_keeps_turn_and_page_work() {
+    let (mut manager, _primary, _inventory, _flap) = populate();
+    assert!(manager.first_group_build.is_none());
+    let work_before = first_group_work();
+    let _ = crate::manager::source_departure::take_departure_pages();
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(OTHER),
+        session_id: 0,
+    });
+    assert!(manager.source_departure.is_some());
+    let mut turns = 0usize;
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        turns += 1;
+        assert!(turns < 10_000);
+    }
+    let pages = crate::manager::source_departure::take_departure_pages();
+    assert!(pages > 0 && pages <= turns, "turns={turns} pages={pages}");
+    assert_eq!(
+        first_group_work(),
+        work_before,
+        "a departure with no active build does no first-group work"
+    );
+    assert_eq!(manager.loc_rib.len(), usize::from(BASE_PER_FAMILY) * 2);
+}
+
+/// Stage a cold build until its scan is Ready while a synthetic multi-chunk
+/// withdrawal keeps it unpublished. Draining the chunks leaves the build
+/// complete and still unpublished, ready for a departure to publish it.
+fn stage_ready_first_build(manager: &mut RibManager, founder: PeerId) {
+    let peer = peer_v4(Ipv4Addr::new(192, 0, 2, 3));
+    let mut hold = test_routes_received(peer, Vec::new());
+    let RibUpdate::RoutesReceived { withdrawn, .. } = &mut hold else {
+        unreachable!()
+    };
+    *withdrawn = (0..2 * crate::manager::ROUTES_RECEIVED_CHUNK_SIZE)
+        .map(|i| {
+            (
+                Prefix::V4(Ipv4Prefix::new(
+                    Ipv4Addr::from(0xe000_0000 + u32::try_from(i).unwrap()),
+                    32,
+                )),
+                0,
+            )
+        })
+        .collect();
+    manager.handle_update(hold);
+    assert!(!manager.pending_route_batches.is_empty());
+    for _ in 0..10_000 {
+        if manager.loc_rib.registration_scan_status() == RegistrationScanStatus::Ready {
+            break;
+        }
+        manager.advance_first_group_build();
+    }
+    assert_eq!(
+        manager.loc_rib.registration_scan_status(),
+        RegistrationScanStatus::Ready
+    );
+    assert_eq!(manager.grouped_member_of(founder), None);
+    assert!(
+        manager.first_group_build.is_some(),
+        "the pending route batch keeps the ready build unpublished"
+    );
+    while manager.process_next_route_chunk() {}
+    assert!(manager.pending_route_batches.is_empty());
+    assert!(manager.first_group_build.is_some());
+}
+
+fn departure_pair_prefixes() -> (Prefix, Prefix) {
+    (prefixes(9_000)[1], prefixes(9_001)[1])
+}
+
+async fn finish_actor(
+    primary: mpsc::Sender<RibUpdate>,
+    actor: tokio::task::JoinHandle<RibManager>,
+) -> RibManager {
+    drop(primary);
+    tokio::time::timeout(Duration::from_secs(30), actor)
+        .await
+        .expect("actor did not exit after all senders closed")
+        .unwrap_or_else(|error| panic!("RIB actor failed: {error}"))
+}
+
+fn departure_fixture() -> (
+    RibManager,
+    mpsc::Sender<RibUpdate>,
+    Inventory,
+    Prefix,
+    Prefix,
+) {
+    let (mut manager, primary, _base) = fixture(1);
+    let (withdrawn, replaced) = departure_pair_prefixes();
+    let other = peer_v4(OTHER);
+    let mut from_source = vec![route(withdrawn, SOURCE, 100), route(replaced, SOURCE, 100)];
+    let padding = u32::from(BASE_PER_FAMILY) + 2_000;
+    from_source.extend((0..padding).map(|i| route(flap_prefix(i), SOURCE, 100)));
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), from_source));
+    manager.handle_update(test_routes_received(
+        other,
+        vec![route(replaced, OTHER, 50)],
+    ));
+    drain_route_chunks(&mut manager);
+    register_test_peer(&mut manager, peer_v4(Ipv4Addr::new(192, 0, 2, 3)), 0);
+    let expected = Inventory::from([(replaced, (other, 50))]);
+    (manager, primary, expected, withdrawn, replaced)
+}
+
+async fn departure_never_registers_a_waiting_client(cold_founder: bool) {
+    let (mut manager, primary, expected, withdrawn, replaced) = departure_fixture();
+    let (client, receiver) = if cold_founder {
+        let founder = receiver(1);
+        let rx = join(&mut manager, founder, 1, &[(Afi::Ipv6, Safi::Unicast)]);
+        (founder, rx)
+    } else {
+        let member = receiver(1);
+        let _member_rx = join(&mut manager, member, 1, &[(Afi::Ipv6, Safi::Unicast)]);
+        finish(&mut manager);
+        assert!(manager.grouped_member_of(member).is_some());
+        let cold = receiver(3);
+        let _cold_rx = join(&mut manager, cold, 3, &[(Afi::Ipv4, Safi::Unicast)]);
+        assert!(manager.first_group_build.is_some());
+        let warm = receiver(2);
+        let rx = join(&mut manager, warm, 2, &[(Afi::Ipv6, Safi::Unicast)]);
+        assert!(manager.pending_initial_registrations.contains(&warm));
+        (warm, rx)
+    };
+    if cold_founder {
+        stage_ready_first_build(&mut manager, client);
+    }
+    assert!(
+        manager.pending_initial_registrations.contains(&client),
+        "cold_founder={cold_founder}: the waiting client must be queued"
+    );
+    if cold_founder {
+        assert_eq!(
+            manager.loc_rib.registration_scan_status(),
+            RegistrationScanStatus::Ready
+        );
+        assert!(manager.first_group_build.is_some());
+    }
+    let mut receiver = receiver;
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+    });
+    assert!(manager.source_departure.is_some());
+    assert!(manager.departure_input_page_due());
+    assert!(
+        !manager.first_group_replay_due(),
+        "cold_founder={cold_founder}: no retained replay owns the build slot"
+    );
+    let actor = tokio::spawn(manager.run_actor());
+    assert_initial(&mut receiver, &expected, &[(Afi::Ipv6, Safi::Unicast)]).await;
+    assert!(
+        receiver.try_recv().is_err(),
+        "cold_founder={cold_founder}: output after End-of-RIB"
+    );
+    let manager = finish_actor(primary, actor).await;
+    assert_eq!(manager.loc_rib.len(), 1);
+    assert!(manager.loc_rib.get(&replaced).is_some());
+    assert!(manager.loc_rib.get(&withdrawn).is_none());
+    assert!(receiver.is_empty());
+}
+
+/// A warm joiner of an existing group waits through a source departure for
+/// the post-departure table, including one withdrawn and one replaced prefix.
+#[tokio::test]
+async fn warm_joiner_departure_never_registers_before_its_table_settles() {
+    departure_never_registers_a_waiting_client(false).await;
+}
+
+/// A cold founder waits through a source departure for the post-departure
+/// table, including one withdrawn and one replaced prefix.
+#[tokio::test]
+async fn cold_founder_departure_never_registers_before_its_table_settles() {
+    departure_never_registers_a_waiting_client(true).await;
+}
+
+fn mark_stale_peer(manager: &mut RibManager, peer: PeerId, llgr: bool) {
+    let family = (Afi::Ipv4, Safi::Unicast);
+    manager.handle_update(RibUpdate::PeerGracefulRestart {
+        peer,
+        session_id: 0,
+        restart_time: if llgr { 0 } else { 10 },
+        stale_routes_time: if llgr { 360 } else { 30 },
+        gr_families: vec![family],
+        peer_notification_gr: false,
+        peer_llgr_capable: llgr,
+        peer_llgr_families: if llgr {
+            vec![rustbgpd_wire::LlgrFamily {
+                afi: Afi::Ipv4,
+                safi: Safi::Unicast,
+                forwarding_preserved: false,
+                stale_time: 3600,
+            }]
+        } else {
+            vec![]
+        },
+        llgr_stale_time: if llgr { 3600 } else { 0 },
+    });
+}
+
+fn disjoint_update_prefix() -> Prefix {
+    Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 99), 32))
+}
+
+std::thread_local! {
+    static CUTOFF_UPDATE_VIOLATION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+async fn shared_expiry_keeps_the_first_build(llgr: bool) {
+    let (mut manager, primary, _inventory, _flap) = populate();
+    let first = peer_v4(OTHER);
+    let second = peer_v4(Ipv4Addr::new(192, 0, 2, 3));
+    let third = peer_v4(Ipv4Addr::new(192, 0, 2, 4));
+    register_test_peer(&mut manager, second, 0);
+    register_test_peer(&mut manager, third, 0);
+    manager.handle_update(test_routes_received(
+        second,
+        vec![route(
+            Prefix::V4(Ipv4Prefix::new(Ipv4Addr::new(203, 0, 113, 1), 32)),
+            Ipv4Addr::new(192, 0, 2, 3),
+            100,
+        )],
+    ));
+    drain_route_chunks(&mut manager);
+    mark_stale_peer(&mut manager, first, llgr);
+    mark_stale_peer(&mut manager, second, llgr);
+    let deadline = if llgr {
+        let deadline = manager.next_llgr_deadline().expect("LLGR deadline");
+        assert_eq!(
+            manager
+                .llgr_stale_deadlines
+                .get(&(first, Afi::Ipv4, Safi::Unicast)),
+            Some(&deadline)
+        );
+        assert_eq!(
+            manager
+                .llgr_stale_deadlines
+                .get(&(second, Afi::Ipv4, Safi::Unicast)),
+            Some(&deadline)
+        );
+        crate::manager::graceful_restart::StaleExpiry::Llgr(deadline)
+    } else {
+        let deadline = manager.next_gr_deadline().expect("GR deadline");
+        assert_eq!(manager.gr_stale_deadlines.get(&first), Some(&deadline));
+        assert_eq!(manager.gr_stale_deadlines.get(&second), Some(&deadline));
+        crate::manager::graceful_restart::StaleExpiry::Gr(deadline)
+    };
+    assert_eq!(manager.retained_stale_count(first), u64::from(FLAP_ROUTES));
+    assert_eq!(manager.retained_stale_count(second), 1);
+
+    let founder = receiver(1);
+    let mut founder_rx = join(&mut manager, founder, 1, &DUAL);
+    let mut attempts = BuildAttempts::new(&manager);
+    for _ in 0..3 {
+        attempts.turn(&mut manager, founder);
+    }
+    assert!(manager.first_group_build.is_some());
+
+    manager.advance_stale_expiry(deadline);
+    assert!(manager.source_departure.is_some());
+    assert!(
+        manager.stale_expiry.is_some(),
+        "the second peer at the same cutoff keeps the shared expiry pending"
+    );
+    assert_eq!(manager.retained_stale_count(first), 0);
+    assert_eq!(manager.retained_stale_count(second), 1);
+    let disjoint = disjoint_update_prefix();
+    primary
+        .try_send(test_routes_received(
+            third,
+            vec![route(disjoint, Ipv4Addr::new(192, 0, 2, 4), 100)],
+        ))
+        .unwrap();
+    CUTOFF_UPDATE_VIOLATION.with(|violation| violation.set(false));
+    manager.actor_turn_check = Some(|m| {
+        if m.stale_expiry.is_some() && m.loc_rib.get(&disjoint_update_prefix()).is_some() {
+            CUTOFF_UPDATE_VIOLATION.with(|violation| violation.set(true));
+        }
+    });
+    let actor = tokio::spawn(manager.run_actor());
+    let mut expected = initial_inventory(BASE_PER_FAMILY);
+    expected.insert(disjoint, (third, 100));
+    assert_initial(&mut founder_rx, &expected, &DUAL).await;
+    assert!(founder_rx.try_recv().is_err());
+    let manager = finish_actor(primary, actor).await;
+    assert_eq!(
+        paced_fallbacks(&manager, "job", "first_group_build"),
+        0.0,
+        "the shared expiry restarted the build"
+    );
+    assert!(
+        !CUTOFF_UPDATE_VIOLATION.with(std::cell::Cell::get),
+        "the disjoint UPDATE crossed the shared cutoff"
+    );
+    assert!(manager.stale_expiry.is_none());
+    assert!(manager.source_departure.is_none());
+    assert_eq!(manager.loc_rib.len(), expected.len());
+    for (prefix, &(peer, local_pref)) in &expected {
+        assert_eq!(
+            manager
+                .loc_rib
+                .get(prefix)
+                .map(|route| (route.peer, route.local_pref())),
+            Some((peer, local_pref)),
+            "{prefix}"
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_gr_expiry_keeps_the_first_build() {
+    shared_expiry_keeps_the_first_build(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_llgr_expiry_keeps_the_first_build() {
+    shared_expiry_keeps_the_first_build(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn ready_member_replay_does_not_starve_the_first_build_during_departure() {
+    let (mut manager, _primary, _expected, _withdrawn, _replaced) = departure_fixture();
+    manager.initial_member_replays.min_routes = Some(1);
+    let replay_threshold = manager.first_group_build_min_routes;
+    manager.first_group_build_min_routes = usize::MAX;
+    let member = receiver(2);
+    let mut member_rx = join(&mut manager, member, 2, &[(Afi::Ipv4, Safi::Unicast)]);
+    manager.first_group_build_min_routes = replay_threshold;
+    for _ in 0..256 {
+        if manager.is_initial_member_replay(member) {
+            break;
+        }
+        manager.advance_pending_initial_registration();
+    }
+    assert!(manager.is_initial_member_replay(member));
+    for _ in 0..256 {
+        if member_rx.try_recv().is_ok() {
+            break;
+        }
+        manager.advance_pending_initial_registration();
+    }
+    assert!(
+        !member_rx.is_empty() || manager.initial_member_replays.runnable(),
+        "the replay has started and remains unfinished"
+    );
+    let (reply, _pending) = oneshot::channel();
+    manager.handle_update(RibUpdate::RefreshPeerOutbound {
+        peer: member,
+        reply,
+    });
+    assert!(manager.initial_member_replays.runnable());
+    let founder = receiver(1);
+    let _founder_rx = join(&mut manager, founder, 1, &DUAL);
+    assert!(manager.first_group_build.is_some());
+    let mut attempts = BuildAttempts::new(&manager);
+    for _ in 0..3 {
+        attempts.turn(&mut manager, founder);
+    }
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+    });
+    assert!(manager.source_departure.is_some());
+    let mut input_pages = 0usize;
+    for _ in 0..10_000 {
+        if manager.source_departure.is_none() {
+            break;
+        }
+        let loc_before = manager.loc_rib.len();
+        let work_before = first_group_work();
+        attempts.departure_unit(&mut manager, founder);
+        let work_after = first_group_work();
+        if manager.loc_rib.len() < loc_before {
+            input_pages += 1;
+            assert!(
+                work_after.0 > work_before.0 || work_after.1 > work_before.1,
+                "input page {input_pages} gave the build no page"
+            );
+        }
+    }
+    assert!(manager.source_departure.is_none());
+    assert!(input_pages > 0);
+    assert_eq!(attempts.overflows, 0);
+    assert_eq!(attempts.discarded_work, Vec::new());
+    assert!(
+        attempts.repair_work > 0,
+        "the build repaired during the departure"
+    );
+    assert!(
+        manager.first_group_build.is_some(),
+        "the build survived the departure"
+    );
+    assert!(manager.is_initial_member_replay(member));
+}
+
+#[tokio::test]
+async fn long_departure_keeps_the_build_for_a_waiting_command() {
+    use crate::manager::first_group_build::BEHIND_TURNS_BEFORE_SEAL;
+    use crate::manager::source_departure::take_departure_pages;
+
+    let (mut manager, _primary, _expected) = fixture(0);
+    let (out, mut incumbent_rx) = mpsc::channel(32);
+    let mut up = test_peer_up(receiver(1), 1, out);
+    let RibUpdate::PeerUp {
+        is_ebgp,
+        route_reflector_client,
+        sendable_families,
+        export_policy,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *is_ebgp = false;
+    *route_reflector_client = true;
+    *sendable_families = DUAL.to_vec();
+    *export_policy = Some(deny_default_prefix_chain());
+    manager.handle_update(up);
+    finish(&mut manager);
+    while incumbent_rx.try_recv().is_ok() {}
+    let incumbent = receiver(1);
+    let routes: Vec<Route> = (0..70_000u32)
+        .map(|i| {
+            route(
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0xac10_0000 + i), 32)),
+                SOURCE,
+                100,
+            )
+        })
+        .collect();
+    manager.handle_update(test_routes_received(peer_v4(SOURCE), routes));
+    drain_route_chunks(&mut manager);
+    let founder = receiver(100);
+    let _founder_rx = join(&mut manager, founder, 1, &DUAL);
+    assert!(manager.first_group_build.is_some());
+
+    let (command, mut response) = other_destination(incumbent, 0xfde8_2415);
+    manager.handle_update(command);
+    assert!(manager.first_group_pending_writer().is_some());
+    assert_eq!(manager.first_group_deferred_intents.len(), 1);
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+    });
+    assert!(manager.source_departure.is_some());
+    let _ = take_departure_pages();
+    let mut units = 0usize;
+    let mut restarted = None;
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        units += 1;
+        assert!(units < 20_000, "source departure did not finish");
+        if manager.first_group_retiring_slots().is_some() {
+            restarted.get_or_insert(units);
+        }
+    }
+    let pages = take_departure_pages();
+    assert!(
+        pages > usize::from(BEHIND_TURNS_BEFORE_SEAL),
+        "expected a long departure, got {pages} pages in {units} units"
+    );
+    assert_eq!(paced_fallbacks(&manager, "cause", "lag"), 0.0);
+    assert_eq!(restarted, None, "the build restarted during the departure");
+    assert!(manager.first_group_build.is_some());
+
+    let (mut primary_due, mut search) = (true, 0usize);
+    let mut replied = false;
+    for turn in 1..=20_000 {
+        let sealed = manager.first_group_commit_remaining == Some(0)
+            && manager.first_group_pending_writer().is_some();
+        owner_turn(&mut manager, sealed, &mut primary_due, &mut search).await;
+        if let Ok(result) = response.try_recv() {
+            result.expect("waiting policy command failed");
+            replied = true;
+            break;
+        }
+        assert!(turn < 20_000, "waiting policy command did not complete");
+    }
+    assert!(replied);
+    assert_eq!(paced_fallbacks(&manager, "cause", "lag"), 0.0);
+}
+
+#[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one departure and UPDATE order read top to bottom"
+)]
+async fn admitted_multi_chunk_update_gives_the_build_a_page_per_chunk_during_departure() {
+    use crate::manager::ROUTES_RECEIVED_CHUNK_SIZE;
+
+    let (mut manager, primary, expected, withdrawn, replaced) = departure_fixture();
+    let founder = receiver(1);
+    let (founder_tx, mut founder_rx) = mpsc::channel(16_384);
+    let mut up = test_peer_up(founder, 1, founder_tx);
+    let RibUpdate::PeerUp {
+        is_ebgp,
+        route_reflector_client,
+        sendable_families,
+        ..
+    } = &mut up
+    else {
+        unreachable!()
+    };
+    *is_ebgp = false;
+    *route_reflector_client = true;
+    *sendable_families = DUAL.to_vec();
+    manager.handle_update(up);
+    assert!(manager.first_group_build.is_some());
+    let third_ip = Ipv4Addr::new(192, 0, 2, 4);
+    let third = peer_v4(third_ip);
+    register_test_peer(&mut manager, third, 0);
+    let extra: Vec<Route> = (0..5_000u32)
+        .map(|i| {
+            route(
+                Prefix::V4(Ipv4Prefix::new(Ipv4Addr::from(0xcb00_7100 + i), 32)),
+                third_ip,
+                100,
+            )
+        })
+        .collect();
+    let mut final_expected = expected;
+    for entry in &extra {
+        final_expected.insert(entry.prefix, (third, 100));
+    }
+    let first_extra = extra[0].prefix;
+    let chunks = extra.len().div_ceil(ROUTES_RECEIVED_CHUNK_SIZE);
+    primary
+        .try_send(test_routes_received(third, extra))
+        .unwrap();
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(SOURCE),
+        session_id: 0,
+    });
+    assert!(manager.source_departure.is_some());
+    let mut admission_units = 0usize;
+    while manager.pending_route_batches.is_empty() {
+        assert!(manager.source_departure.is_some());
+        manager.poll_source_departure_turn();
+        admission_units += 1;
+        assert!(admission_units < 10_000, "UPDATE was never admitted");
+    }
+    assert!(manager.source_departure.is_some());
+    assert!(manager.first_group_build.is_some());
+    assert!(manager.grouped_member_of(founder).is_none());
+
+    let mut work_before = first_group_work();
+    let mut chunk_progress = Vec::with_capacity(chunks);
+    let mut chunk_turns = 0usize;
+    while !manager.pending_route_batches.is_empty() {
+        manager.poll_source_departure_turn();
+        let work_after = first_group_work();
+        chunk_progress.push((
+            work_after.0.saturating_sub(work_before.0),
+            work_after.1.saturating_sub(work_before.1),
+        ));
+        work_before = work_after;
+        chunk_turns += 1;
+        assert!(chunk_turns <= chunks + 2, "chunks did not finish");
+        assert!(
+            manager.first_group_retiring_slots().is_none(),
+            "the build restarted during chunk {chunk_turns}"
+        );
+        assert!(
+            manager.grouped_member_of(founder).is_none(),
+            "the build published before the departure and UPDATE finished"
+        );
+        assert!(founder_rx.try_recv().is_err());
+    }
+    assert_eq!(chunk_turns, chunks);
+    for (index, progress) in chunk_progress.iter().enumerate() {
+        assert!(
+            progress.0 + progress.1 > 0,
+            "chunk {} gave the build no private page",
+            index + 1
+        );
+    }
+    assert!(manager.source_departure.is_some());
+    while manager.source_departure.is_some() {
+        manager.poll_source_departure_turn();
+        assert!(manager.first_group_retiring_slots().is_none());
+        assert!(manager.grouped_member_of(founder).is_none());
+        assert!(founder_rx.try_recv().is_err());
+        admission_units += 1;
+        assert!(admission_units < 20_000, "departure did not finish");
+    }
+    assert!(manager.grouped_member_of(founder).is_none());
+    assert!(manager.loc_rib.get(&withdrawn).is_none());
+    assert!(manager.loc_rib.get(&replaced).is_some());
+    assert!(manager.loc_rib.get(&first_extra).is_some());
+    let actor = tokio::spawn(manager.run_actor());
+    assert_initial(&mut founder_rx, &final_expected, &DUAL).await;
+    assert!(founder_rx.try_recv().is_err());
+    let manager = finish_actor(primary, actor).await;
+    assert!(manager.loc_rib.get(&withdrawn).is_none());
+    assert!(manager.loc_rib.get(&replaced).is_some());
+    assert!(manager.loc_rib.get(&first_extra).is_some());
+}
