@@ -63,13 +63,22 @@ const _: () = assert!(
 
 /// One session epoch's count of routes sent to the RIB and not yet finished
 /// there, and of its free small envelopes still outstanding.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct IngestBudget {
     unfinished: AtomicUsize,
-    /// Free envelopes ([`FLEET_FREE_ENVELOPES`]) charged to this epoch and
-    /// not yet returned. Only this epoch's own permits change it.
-    free_outstanding: AtomicUsize,
+    /// Only this epoch's held head waits for a returned free envelope.
+    free: Arc<Semaphore>,
     resumed: tokio::sync::Notify,
+}
+
+impl Default for IngestBudget {
+    fn default() -> Self {
+        Self {
+            unfinished: AtomicUsize::new(0),
+            free: Arc::new(Semaphore::new(FLEET_FREE_ENVELOPES)),
+            resumed: tokio::sync::Notify::new(),
+        }
+    }
 }
 
 impl IngestBudget {
@@ -88,7 +97,7 @@ impl IngestBudget {
     /// Free small envelopes charged to this epoch and not yet returned.
     #[must_use]
     pub fn free_outstanding(&self) -> usize {
-        self.free_outstanding.load(Ordering::Acquire)
+        FLEET_FREE_ENVELOPES - self.free.available_permits()
     }
 
     /// Whether the session's input gate is closed, given whether it was
@@ -113,28 +122,21 @@ impl IngestBudget {
         self.resumed.notified().await;
     }
 
-    /// Charge actual rows to this epoch until the permit drops. Decide
-    /// small-envelope bypass here: a nonempty envelope of at most
-    /// [`FLEET_BYPASS_ROWS`] rows is free while fewer than
-    /// [`FLEET_FREE_ENVELOPES`] of this epoch's free envelopes are
-    /// outstanding. Neither a retry nor a replacement session may reclassify
-    /// work already metered.
+    /// Charge actual rows until the permit drops. Take a free place now if
+    /// possible; otherwise a small head can still get one while waiting for
+    /// fleet rows. Once granted, credit stays with the message across retries.
     #[must_use]
     pub fn charge(self: &Arc<Self>, routes: usize) -> IngestPermit {
         self.unfinished.fetch_add(routes, Ordering::AcqRel);
-        let free_envelope = routes > 0
-            && bypass_sized(routes)
-            && self
-                .free_outstanding
-                .try_update(Ordering::AcqRel, Ordering::Acquire, |free| {
-                    (free < FLEET_FREE_ENVELOPES).then_some(free + 1)
-                })
-                .is_ok();
+        let credit = if routes > 0 && bypass_sized(routes) {
+            Arc::clone(&self.free).try_acquire_owned().ok()
+        } else {
+            None
+        };
         IngestPermit {
             budget: Arc::clone(self),
             routes,
-            free_envelope,
-            fleet: None,
+            credit,
             split_chunk: false,
         }
     }
@@ -146,10 +148,8 @@ impl IngestBudget {
 pub struct IngestPermit {
     budget: Arc<IngestBudget>,
     routes: usize,
-    /// One of its epoch's [`FLEET_FREE_ENVELOPES`] free envelopes: it never
-    /// takes fleet units, and the class never changes.
-    free_envelope: bool,
-    fleet: Option<OwnedSemaphorePermit>,
+    /// One free place from `budget` or paid fleet rows, never both.
+    credit: Option<OwnedSemaphorePermit>,
     split_chunk: bool,
 }
 
@@ -163,7 +163,9 @@ impl IngestPermit {
     /// Whether the message holds fleet rows.
     #[must_use]
     pub fn holds_fleet_rows(&self) -> bool {
-        self.fleet.is_some()
+        self.credit
+            .as_ref()
+            .is_some_and(|held| !Arc::ptr_eq(held.semaphore(), &self.budget.free))
     }
 
     /// Whether the message is a chunk of a split UPDATE
@@ -182,10 +184,6 @@ impl IngestPermit {
 
 impl Drop for IngestPermit {
     fn drop(&mut self) {
-        if self.free_envelope {
-            // Returned to the permit's own epoch, even after a replacement.
-            self.budget.free_outstanding.fetch_sub(1, Ordering::AcqRel);
-        }
         let before = self
             .budget
             .unfinished
@@ -273,8 +271,8 @@ pub const FLEET_BATCH_SHARE_ROUTES: usize = INGEST_BUDGET_ROUTES;
 
 const _: () = assert!(10 * FLEET_BATCH_SHARE_ROUTES <= FLEET_INGEST_ROUTES);
 
-/// A pending acquisition of fleet rows. It keeps its place in the fleet's
-/// FIFO of waiting sessions while it is kept, across run-loop turns.
+/// A held head's credit wait. It keeps its place in the fleet FIFO across
+/// run-loop turns, even when also waiting for a free place in its epoch.
 pub type FleetAcquire =
     Pin<Box<dyn Future<Output = Result<OwnedSemaphorePermit, AcquireError>> + Send>>;
 
@@ -286,9 +284,9 @@ pub type FleetAcquire =
 /// A paid route-bearing message holds its fleet units from admission to the
 /// RIB until the RIB finishes it: its actual rows raised to at least
 /// [`FLEET_BYPASS_ROWS`] and capped at the bound. A message with no routes
-/// takes none, and neither does a message of at most [`FLEET_BYPASS_ROWS`]
-/// rows charged while its epoch has fewer than [`FLEET_FREE_ENVELOPES`] free
-/// envelopes outstanding. Unicast route input larger than
+/// takes none. A message of at most [`FLEET_BYPASS_ROWS`] rows can take one
+/// of its epoch's [`FLEET_FREE_ENVELOPES`] places instead, including one
+/// returned while it waits for fleet units. Unicast route input larger than
 /// [`FLEET_BATCH_SHARE_ROUTES`] is first split into chunks of about that
 /// many rows, never splitting a prefix, and each chunk is a message of its
 /// own. Waiting sessions are served in arrival order.
@@ -358,11 +356,7 @@ impl FleetIngest {
         };
         // An ORF update carries no routes: it spends only its own session's
         // budget and never waits behind other sessions' bulk input.
-        if permit.fleet.is_some()
-            || permit.free_envelope
-            || permit.routes == 0
-            || routes.route_rows().is_none()
-        {
+        if permit.credit.is_some() || permit.routes == 0 || routes.route_rows().is_none() {
             return 0;
         }
         let charged = permit.routes.max(FLEET_BYPASS_ROWS).min(self.bound);
@@ -376,8 +370,8 @@ impl FleetIngest {
     /// waker. A session asking later cannot take rows ahead of it.
     #[must_use]
     pub fn admit_or_queue(&self, update: &mut RibUpdate, rows: u32) -> Option<FleetAcquire> {
-        let semaphore = self.rows.as_ref()?;
-        let mut acquire: FleetAcquire = Box::pin(Arc::clone(semaphore).acquire_many_owned(rows));
+        self.rows.as_ref()?;
+        let mut acquire = self.acquire_for(update, rows);
         // Registering in the queue needs one poll; the caller's next poll
         // installs its own waker before it waits.
         match acquire
@@ -394,6 +388,29 @@ impl FleetIngest {
         }
     }
 
+    /// Wait for the nonzero charge from [`Self::rows_needed`]. Use the
+    /// message's epoch, not the session's current one: a reconnect can leave
+    /// the previous epoch's tail in delivery.
+    pub fn acquire_for(&self, update: &RibUpdate, rows: u32) -> FleetAcquire {
+        if let RibUpdate::SessionRoutes { permit, .. } = update
+            && bypass_sized(permit.routes)
+            && let Some(fleet) = &self.rows
+        {
+            let free = Arc::clone(&permit.budget.free);
+            let paid = Arc::clone(fleet).acquire_many_owned(rows);
+            return Box::pin(async move {
+                // Prefer free on a tie. Dropping the other acquisition returns
+                // even a partial FIFO grant before the head can be published.
+                tokio::select! {
+                    biased;
+                    place = free.acquire_owned() => place,
+                    units = paid => units,
+                }
+            });
+        }
+        self.acquire(rows)
+    }
+
     /// Wait in arrival order for `rows`.
     pub fn acquire(&self, rows: u32) -> FleetAcquire {
         match &self.rows {
@@ -402,12 +419,11 @@ impl FleetIngest {
         }
     }
 
-    /// Hand acquired rows to the message's permit, which returns them when
-    /// the RIB finishes or discards the message. Rows for a message that is
-    /// not metered route input are returned at once.
+    /// Keep the winning credit until the RIB finishes or discards the message.
+    /// A predecessor fence on a non-route message is released immediately.
     pub fn attach(update: &mut RibUpdate, held: OwnedSemaphorePermit) {
         if let RibUpdate::SessionRoutes { permit, .. } = update {
-            permit.fleet = Some(held);
+            permit.credit = Some(held);
         }
     }
 }
@@ -792,30 +808,24 @@ mod tests {
         assert_eq!(budget.free_outstanding(), 0);
     }
 
-    /// A charged message stays charged after older messages return: the
-    /// class is fixed when the envelope is created, never re-derived when
-    /// the epoch has free slots again.
-    #[test]
-    fn a_charge_does_not_shrink_when_older_messages_return() {
-        let fleet = FleetIngest::new();
+    #[tokio::test]
+    async fn dropping_a_waiter_returns_both_unclaimed_grants() {
+        let fleet = FleetIngest::with_rows(FLEET_BYPASS_ROWS);
         let budget = IngestBudget::new();
-        let free = [
-            unicast(0, 1).metered(&budget),
-            unicast(1, 1).metered(&budget),
-        ];
-        let small = unicast(2, 1).metered(&budget);
-        assert_eq!(fleet.rows_needed(&small), minimum());
-        drop(free);
-        assert_eq!(
-            fleet.rows_needed(&small),
-            minimum(),
-            "older returns do not reclassify the message"
-        );
+        let first = budget.charge(1);
+        let second = budget.charge(1);
+        let paid = fleet.acquire(minimum()).await.unwrap();
+        let mut head = unicast(0, 1).metered(&budget);
+        let wait = fleet.admit_or_queue(&mut head, minimum()).unwrap();
+        drop((paid, first));
+        drop((wait, head, second));
+        assert_eq!(fleet.available(), Some(FLEET_BYPASS_ROWS));
+        assert_eq!((budget.free_outstanding(), budget.unfinished()), (0, 0));
     }
 
     /// A replacement session's budget is a new epoch with its own free
-    /// slots. The old epoch's permits keep their class and return their
-    /// slots to the old epoch only, even when they drop after the
+    /// slots. The old epoch's permits return their slots to the old
+    /// epoch only, even when they drop after the
     /// replacement: neither count leaks or goes below zero.
     #[test]
     fn old_free_envelopes_return_to_their_own_epoch_after_replacement() {
@@ -841,11 +851,6 @@ mod tests {
         );
         let new_charged = unicast(2, 1).metered(&replacement);
         assert_eq!(fleet.rows_needed(&new_charged), minimum());
-        assert_eq!(
-            fleet.rows_needed(&old_charged),
-            minimum(),
-            "the old epoch's permit keeps its charge"
-        );
         drop((old_charged, new_free, new_charged));
         assert_eq!((old.free_outstanding(), old.unfinished()), (0, 0));
         assert_eq!(
