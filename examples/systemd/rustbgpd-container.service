@@ -35,14 +35,24 @@ ExecStart=/usr/bin/docker run \
   --name=rustbgpd \
   --rm \
   --network=host \
-  --user=root \
+  --user=0:0 \
   --cap-drop=ALL \
   --cap-add=NET_BIND_SERVICE \
+  --cap-add=SETUID \
+  --cap-add=SETGID \
+  --cap-add=SETPCAP \
+  --cap-add=DAC_OVERRIDE \
   --stop-timeout=1920 \
   --ulimit=nofile=65536:524288 \
+  --entrypoint=/usr/bin/setpriv \
   --mount=type=bind,source=${RUSTBGPD_CONFIG_DIR},target=/etc/rustbgpd,readonly \
   --mount=type=bind,source=${RUSTBGPD_STATE_DIR},target=/var/lib/rustbgpd \
   ${RUSTBGPD_IMAGE} \
+  --reuid=999 --regid=999 --clear-groups \
+  --inh-caps=-all,+net_bind_service \
+  --ambient-caps=-all,+net_bind_service \
+  --bounding-set=-all,+net_bind_service \
+  --no-new-privs -- \
   rustbgpd ${RUSTBGPD_CONFIG_FILE}
 ExecReload=/usr/bin/docker kill --signal=HUP rustbgpd
 ExecStop=-/usr/bin/docker stop -t 1920 rustbgpd

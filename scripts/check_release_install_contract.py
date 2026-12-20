@@ -79,12 +79,17 @@ TEMPLATE_DIRECTIVES = {
     ("Service", "CapabilityBoundingSet"): "CAP_NET_BIND_SERVICE",
 }
 CONTAINER_EXEC_START = (
-    "/usr/bin/docker run --name=rustbgpd --rm --network=host --user=root "
-    "--cap-drop=ALL --cap-add=NET_BIND_SERVICE "
+    "/usr/bin/docker run --name=rustbgpd --rm --network=host --user=0:0 "
+    "--cap-drop=ALL --cap-add=NET_BIND_SERVICE --cap-add=SETUID "
+    "--cap-add=SETGID --cap-add=SETPCAP --cap-add=DAC_OVERRIDE "
     "--stop-timeout=1920 --ulimit=nofile=65536:524288 "
+    "--entrypoint=/usr/bin/setpriv "
     "--mount=type=bind,source=${RUSTBGPD_CONFIG_DIR},target=/etc/rustbgpd,readonly "
     "--mount=type=bind,source=${RUSTBGPD_STATE_DIR},target=/var/lib/rustbgpd "
-    "${RUSTBGPD_IMAGE} rustbgpd ${RUSTBGPD_CONFIG_FILE}"
+    "${RUSTBGPD_IMAGE} --reuid=999 --regid=999 --clear-groups "
+    "--inh-caps=-all,+net_bind_service --ambient-caps=-all,+net_bind_service "
+    "--bounding-set=-all,+net_bind_service --no-new-privs -- "
+    "rustbgpd ${RUSTBGPD_CONFIG_FILE}"
 )
 CONTAINER_DIRECTIVES = {
     ("Unit", "After"): ("docker.service network-online.target",),
@@ -411,9 +416,19 @@ def check_container_deployment_docs(
         "net.ipv4.ip_unprivileged_port_start=0",
         "`--cap-add=NET_BIND_SERVICE` is **not sufficient**",
         "Use exactly one of these deployment paths:",
-        "`--network=host` with `--user=root`",
+        "`--network=host` with the root-to-uid-999 `setpriv` handover",
         "--cap-drop=ALL",
-        "runtime-state owner guard treats that mismatch as unsafe and refuses to start",
+        "--cap-add=SETUID",
+        "--cap-add=SETGID",
+        "--cap-add=SETPCAP",
+        "--cap-add=DAC_OVERRIDE",
+        "--entrypoint=/usr/bin/setpriv",
+        "--inh-caps=-all,+net_bind_service",
+        "--ambient-caps=-all,+net_bind_service",
+        "--bounding-set=-all,+net_bind_service",
+        "--no-new-privs --",
+        "runtime-state owner guard treats that mismatch as unsafe",
+        "sudo chown -R 999:999 /etc/rustbgpd /var/lib/rustbgpd",
         "must be non-empty",
         "Runtime mutation",
         "status does not terminate the attached process",
@@ -448,7 +463,24 @@ def check_container_deployment_docs(
     if host is None:
         errors.append("container deployment docs: host-network recipe missing")
     else:
-        for flag in ("--user=root", "--cap-drop=ALL", "--cap-add=NET_BIND_SERVICE"):
+        if "--user=root" in host:
+            errors.append(
+                "container deployment docs: host-network recipe must use the uid-999 setpriv handover"
+            )
+        for flag in (
+            "--user=0:0",
+            "--cap-drop=ALL",
+            "--cap-add=NET_BIND_SERVICE",
+            "--cap-add=SETUID",
+            "--cap-add=SETGID",
+            "--cap-add=SETPCAP",
+            "--cap-add=DAC_OVERRIDE",
+            "--entrypoint=/usr/bin/setpriv",
+            "--inh-caps=-all,+net_bind_service",
+            "--ambient-caps=-all,+net_bind_service",
+            "--bounding-set=-all,+net_bind_service",
+            "--no-new-privs --",
+        ):
             if flag not in host:
                 errors.append(
                     f"container deployment docs: host-network recipe missing {flag!r}"
