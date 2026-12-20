@@ -62,6 +62,40 @@ metric = 200
 }
 
 #[test]
+fn fib_tables_require_a_nonzero_metric_on_load_reload_and_restore() {
+    let file = NamedTempFile::new().unwrap();
+    let document = |metric: u32| {
+        tier_authorized_uds_test_config(&format!(
+            "{}\n[[fib_tables]]\nname = 'edge'\ntable_id = 1000\nmetric = {metric}\n",
+            valid_toml()
+        ))
+    };
+    fs::write(file.path(), document(1)).unwrap();
+    let prior = AcceptedConfigSnapshot::load(file.path(), None).unwrap();
+    assert_eq!(prior.config_ref().fib_tables[0].metric, 1);
+    let max = AcceptedConfigSnapshot::load_retained(&document(u32::MAX), file.path()).unwrap();
+    assert_eq!(max.config_ref().fib_tables[0].metric, u32::MAX);
+    let invalid = document(0);
+    fs::write(file.path(), &invalid).unwrap();
+    let bindings = &prior.config_ref().policy.dataset_bindings;
+    for result in [
+        AcceptedConfigSnapshot::load(file.path(), None).map(drop),
+        AcceptedConfigSnapshot::load_for_reload(file.path(), &prior, bindings).map(drop),
+        AcceptedConfigSnapshot::load_retained(&invalid, file.path()).map(drop),
+    ] {
+        let error = result.expect_err("metric zero must not become an owned route key");
+        assert!(
+            error.contains("edge") && error.contains("metric 0"),
+            "{error}"
+        );
+        assert!(
+            error.contains("unset") && error.contains("1 to 4294967295"),
+            "{error}"
+        );
+    }
+}
+
+#[test]
 fn fib_tables_reject_duplicate_names_and_tables() {
     let toml = format!(
         r#"
@@ -1656,11 +1690,8 @@ fn managed_netdevs_diff_marks_restart_required() {
 
 #[test]
 fn evpn_ip_vrf_rejects_fib_table_id_collision() {
-    // An unmanaged [[evpn_ip_vrfs]] table_id equal to a [[fib_tables]]
-    // table_id: both install into the same kernel table with RTPROT_BGP
-    // and metric 0, so their route keys collide and each side fails
-    // closed on the other's rows. Rejected at load, before either side
-    // can install anything.
+    // Reject shared tables even when the configured metric differs
+    // from the one Linux assigns to Type-5 routes.
     let toml = format!(
         r#"{}
 [[fib_tables]]

@@ -131,13 +131,13 @@ if evpn_has_route_type "$evpn_json" 3; then
     ok "ListBestEvpnRoutes includes the L2VNI Type 3 (IMET)"
 else
     fail "ListBestEvpnRoutes missing the L2VNI Type 3 (IMET)"
-    echo "$evpn_json" | head -60 >&2
+    head -60 <<<"$evpn_json" >&2
 fi
 if evpn_has_route_type "$evpn_json" 4; then
     ok "ListBestEvpnRoutes includes the Ethernet Segment Type 4"
 else
     fail "ListBestEvpnRoutes missing the Ethernet Segment Type 4"
-    echo "$evpn_json" | head -60 >&2
+    head -60 <<<"$evpn_json" >&2
 fi
 
 # Test 4: tear the tenant down at runtime via ApplyEvpnRuntime.
@@ -181,7 +181,7 @@ log "[test] rustbgpd ListBestEvpnRoutes drained the tenant routes"
 evpn_json=$(grpc_list_evpn)
 if evpn_has_route_type "$evpn_json" 3 || evpn_has_route_type "$evpn_json" 4; then
     fail "ListBestEvpnRoutes still shows tenant Type 3/4 after teardown"
-    echo "$evpn_json" | head -60 >&2
+    head -60 <<<"$evpn_json" >&2
 else
     ok "ListBestEvpnRoutes no longer shows the tenant's Type 3 / Type 4"
 fi

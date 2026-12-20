@@ -86,7 +86,7 @@ test_ipv4_routes_received() {
     routes=$(grpc_list_routes_for_peer "10.0.0.2")
 
     for prefix in "192.168.1.0" "10.10.0.0"; do
-        if echo "$routes" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$routes"; then
             ok "IPv4 prefix $prefix present"
         else
             fail "IPv4 prefix $prefix missing"
@@ -104,7 +104,7 @@ test_ipv6_routes_received() {
     routes=$(grpc_list_routes_for_peer "10.0.0.2")
 
     for prefix in "2001:db8:1::" "2001:db8:2::"; do
-        if echo "$routes" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$routes"; then
             ok "IPv6 prefix $prefix present"
         else
             fail "IPv6 prefix $prefix missing"
@@ -122,7 +122,7 @@ test_ipv6_best_routes() {
     best=$(grpc_list_best_routes)
 
     for prefix in "2001:db8:1::" "2001:db8:2::"; do
-        if echo "$best" | grep -q "\"prefix\": \"$prefix\""; then
+        if grep -q "\"prefix\": \"$prefix\"" <<<"$best"; then
             ok "IPv6 prefix $prefix in best routes"
         else
             fail "IPv6 prefix $prefix not in best routes"
@@ -147,20 +147,20 @@ test_ipv6_withdrawal() {
     local routes
     routes=$(grpc_list_routes_for_peer "10.0.0.2")
 
-    if echo "$routes" | grep -q '"prefix": "2001:db8:2::"'; then
+    if grep -q '"prefix": "2001:db8:2::"' <<<"$routes"; then
         fail "2001:db8:2::/48 still present after withdrawal"
     else
         ok "2001:db8:2::/48 withdrawn"
     fi
 
     # Other routes (IPv4 + remaining IPv6) should still be present
-    if echo "$routes" | grep -q '"prefix": "2001:db8:1::"'; then
+    if grep -q '"prefix": "2001:db8:1::"' <<<"$routes"; then
         ok "2001:db8:1::/48 still present"
     else
         fail "2001:db8:1::/48 unexpectedly removed"
     fi
 
-    if echo "$routes" | grep -q '"prefix": "192.168.1.0"'; then
+    if grep -q '"prefix": "192.168.1.0"' <<<"$routes"; then
         ok "IPv4 192.168.1.0/24 still present"
     else
         fail "IPv4 192.168.1.0/24 unexpectedly removed"
@@ -196,7 +196,7 @@ test_ipv6_injection() {
     local best
     best=$(grpc_list_best_routes)
 
-    if echo "$best" | grep -q '"prefix": "2001:db8:ff::"'; then
+    if grep -q '"prefix": "2001:db8:ff::"' <<<"$best"; then
         ok "Injected IPv6 prefix 2001:db8:ff::/48 in best routes"
     else
         fail "Injected IPv6 prefix 2001:db8:ff::/48 not found in best routes"

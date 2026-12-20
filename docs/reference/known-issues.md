@@ -378,6 +378,25 @@ resolved.
 
 ## Resolved
 
+- **A new client could receive routes from before a dataset refresh
+  (fixed on main after v0.88.0).** From v0.85.0 through v0.88.0, this
+  could happen when a dataset changed after the RIB finished a shared
+  export table that used it but before the first client joined. The
+  refresh could report success yet the next client could receive a newly
+  denied route or miss a newly allowed one, even if the original client
+  had disconnected.
+  For a new group built in pages, this requires at least 10,000 selected
+  unicast routes and a single-best client eligible for paged replay.
+  The client waits if all 64 replay slots are busy, if active replays
+  leave too little proof budget, or if an earlier client is already
+  waiting for that budget. A table prepared for an export policy change
+  can also be reused before its discard reaches the RIB. That case does
+  not require a full replay queue.
+  **Workaround:** If the affected client is the group's only member, reset
+  its BGP session after the refresh and initial replay finish. Reconnecting
+  rebuilds the table. A ROUTE-REFRESH alone replays the old table. Resetting
+  just one member of a shared group does not force a rebuild.
+
 - **Disabling or deleting a Notification GR peer left its routes stale
   (resolved in v0.84.0).** In v0.83.0 and earlier, with the RFC 8538 N bit
   negotiated, a neighbor disable, administrative down (`admin_down`),
@@ -449,8 +468,8 @@ resolved.
 
 - **Add-Path export explain covers exact candidates (resolved).** For
   negotiated IPv4/IPv6 unicast Add-Path send, `ExplainAdvertisedRoute` and
-  `rbgp rib advertised --explain` accept a presence-bearing Adj-RIB-In source
-  peer/path ID (including ID 0), then report its independent outbound path
+  `rbgp rib --prefix <cidr> advertised <peer> --explain` accept an explicit
+  Adj-RIB-In source peer/path ID (including ID 0), then report its outbound path
   ID and the Adj-RIB-Out state at that ID. Legacy winner, VPN, labeled, ORR,
   and `ExplainBestPath` behavior is unchanged when the selector is absent.
 

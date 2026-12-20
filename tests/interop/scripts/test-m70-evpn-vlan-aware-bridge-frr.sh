@@ -68,7 +68,7 @@ frr_withdraw_mac() {
 
 frr_has_vni() {
     local vni=${1:?}
-    frr_vtysh "show evpn vni" | grep -qE "\\b${vni}\\b"
+    frr_vtysh "show evpn vni" | grep -E "\\b${vni}\\b" >/dev/null
 }
 
 frr_route_detail_has_rd_route_rt() {
@@ -105,7 +105,7 @@ frr_has_type3_vni() {
 
 frr_has_local_mac_vni() {
     local vni=${1:?} mac=${2:?}
-    frr_vtysh "show evpn mac vni $vni json" | grep -iqF "$mac"
+    frr_vtysh "show evpn mac vni $vni json" | grep -iF "$mac" >/dev/null
 }
 
 frr_type2_has_mac_rt() {

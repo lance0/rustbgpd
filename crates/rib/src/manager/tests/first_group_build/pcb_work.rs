@@ -54,12 +54,22 @@ const CHARGED: &[&str] = &[
 ];
 
 fn seed(manager: &mut RibManager, prefix_count: u16, paths_per_prefix: u32) {
+    seed_crowded_prefixes(manager, prefix_count, paths_per_prefix, CLIENT_ASN);
+    assert_eq!(manager.loc_rib.len(), usize::from(prefix_count));
+}
+
+pub(super) fn seed_crowded_prefixes(
+    manager: &mut RibManager,
+    prefix_count: u16,
+    paths_per_prefix: u32,
+    client_asn: u32,
+) {
     // Every path from SOURCE beats OTHER in the Loc-RIB, and every one is
     // suppressed toward this member by a 0:CLIENT_ASN control community.
     let prefix = prefixes(0)[0];
     let mut preferred = route(prefix, SOURCE, 200);
     crate::attr_set::AttrSet::edit(&mut preferred.attributes, |attributes| {
-        attributes.push(rustbgpd_wire::PathAttribute::Communities(vec![CLIENT_ASN]));
+        attributes.push(rustbgpd_wire::PathAttribute::Communities(vec![client_asn]));
     });
     let alternate = route(prefix, OTHER, 100);
     for (template, count) in [(preferred, paths_per_prefix - 1), (alternate, 1)] {
@@ -75,7 +85,6 @@ fn seed(manager: &mut RibManager, prefix_count: u16, paths_per_prefix: u32) {
         manager.handle_update(test_routes_received(template.peer, input));
         drain_route_chunks(manager);
     }
-    assert_eq!(manager.loc_rib.len(), usize::from(prefix_count));
     assert_eq!(manager.loc_rib.get(&prefix).unwrap().peer, peer_v4(SOURCE));
 }
 

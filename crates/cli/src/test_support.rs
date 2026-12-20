@@ -170,6 +170,8 @@ pub(crate) struct MockState {
     pub(crate) watch_events_stream_error: Mutex<Option<(Code, String)>>,
     pub(crate) watch_events_response: Mutex<Vec<server_proto::BgpEvent>>,
     pub(crate) last_watch_events: Mutex<Option<server_proto::WatchEventsRequest>>,
+    /// Changes between live subscription and the next history read.
+    pub(crate) route_events_after_watch: Mutex<Vec<server_proto::RouteEvent>>,
     pub(crate) list_session_events_calls: AtomicUsize,
     pub(crate) list_policy_events_calls: AtomicUsize,
     pub(crate) config_diff_calls: AtomicUsize,
@@ -2811,10 +2813,21 @@ impl rustbgpd_api::proto::rib_service_server::RibService for MockRibService {
 
     async fn list_route_events(
         &self,
-        _request: Request<server_proto::ListRouteEventsRequest>,
+        request: Request<server_proto::ListRouteEventsRequest>,
     ) -> Result<Response<server_proto::ListRouteEventsResponse>, Status> {
+        let limit = request.into_inner().limit as usize;
+        let events = if self.state.watch_events_calls.load(Ordering::SeqCst) > 0 {
+            std::mem::take(&mut *self.state.route_events_after_watch.lock().await)
+        } else {
+            Vec::new()
+        };
+        let start = if limit == 0 {
+            0
+        } else {
+            events.len().saturating_sub(limit)
+        };
         Ok(Response::new(server_proto::ListRouteEventsResponse {
-            events: vec![],
+            events: events.into_iter().skip(start).collect(),
         }))
     }
 

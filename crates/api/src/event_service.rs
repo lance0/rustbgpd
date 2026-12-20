@@ -205,7 +205,7 @@ impl EventService {
     }
 
     fn subscribe_dataplane_events(&self) -> broadcast::Receiver<proto::BgpEvent> {
-        let mut guard = self
+        let guard = self
             .dataplane_events
             .lock()
             .expect("dataplane event broadcaster mutex poisoned");
@@ -213,12 +213,27 @@ impl EventService {
             return tx.subscribe();
         }
 
+        // Do not publish a joinable stream until its baseline exists. A
+        // concurrent opener can win while this one projects the snapshots.
+        drop(guard);
+        let baseline = dataplane::read_dataplane_summaries(
+            &self.blackhole_discard_snapshot,
+            &self.fib_route_snapshot,
+        );
+        let mut guard = self
+            .dataplane_events
+            .lock()
+            .expect("dataplane event broadcaster mutex poisoned");
+        if let Some(tx) = guard.as_ref() {
+            return tx.subscribe();
+        }
         let (tx, rx) = broadcast::channel(16);
         *guard = Some(tx.clone());
         drop(guard);
 
         spawn_dataplane_poller(
             tx,
+            baseline,
             self.dataplane_events.clone(),
             self.blackhole_discard_snapshot.clone(),
             self.fib_route_snapshot.clone(),
@@ -1517,7 +1532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn dataplane_summary_event_emits_on_aggregate_change() {
+    async fn dataplane_summary_includes_change_immediately_after_admission() {
         let blackholes = Arc::new(Mutex::new(Vec::<proto::BlackholeDiscard>::new()));
         let (fib_routes, fib_rx) =
             tokio::sync::watch::channel(crate::rib_service::FibRouteSnapshot::default());
@@ -1539,7 +1554,8 @@ mod tests {
             .unwrap();
         let mut stream = response.into_inner();
 
-        tokio::time::sleep(DATAPLANE_EVENT_POLL_INTERVAL * 2).await;
+        // No yield between watch admission and a lasting change. A spawned
+        // poller that has not taken its baseline yet would swallow this update.
         fib_routes.send_replace(crate::rib_service::FibRouteSnapshot::new(vec![
             fib_status(proto::FibRouteState::Installed),
             fib_status(proto::FibRouteState::Failed),
@@ -1597,6 +1613,8 @@ mod tests {
             .unwrap();
         let mut stream = response.into_inner();
 
+        let gap = stream_lag_bgp_event(proto::EventCategory::Dataplane, 3);
+        route_tx.send(gap.clone()).unwrap();
         route_tx
             .send(dataplane_route_event(
                 proto::BgpEventType::DataplaneRouteWithdrawn,
@@ -1622,6 +1640,12 @@ mod tests {
             ))
             .unwrap();
 
+        let warning = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(warning, gap);
         let event = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
             .await
             .unwrap()
@@ -1695,6 +1719,8 @@ mod tests {
             .unwrap();
         let mut stream = response.into_inner();
 
+        let gap = stream_lag_bgp_event(proto::EventCategory::Bfd, 3);
+        bfd_tx.send(gap.clone()).unwrap();
         // Wrong peer — filtered out.
         bfd_tx
             .send(bfd_bgp_event(proto::BgpEventType::BfdSessionUp, "10.0.0.2"))
@@ -1704,6 +1730,12 @@ mod tests {
             .send(bfd_bgp_event(proto::BgpEventType::BfdSessionUp, "10.0.0.1"))
             .unwrap();
 
+        let warning = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(warning, gap);
         let event = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
             .await
             .unwrap()

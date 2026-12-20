@@ -47,7 +47,7 @@ fi
 command -v tshark >/dev/null || { echo 'ERROR: host tshark is required' >&2; exit 1; }
 
 peer_established() {
-    docker exec "$1" gobgp neighbor "$2" 2>/dev/null | grep -qi 'establ'
+    docker exec "$1" gobgp neighbor "$2" 2>/dev/null | grep -i 'establ' >/dev/null
 }
 
 peer_down() {
@@ -108,7 +108,7 @@ sleep 5
 docker kill --signal=INT "$CAP" >/dev/null
 timeout 15 docker wait "$CAP" >/dev/null
 docker cp "$CAP:/tmp/bgp.pcapng" "$ARTIFACT_DIR/bgp.pcapng"
-docker cp "$SINK:/tmp/bmp-raw-11019.jsonl" "$ARTIFACT_DIR/bmp.jsonl"
+docker exec "$SINK" cat /tmp/bmp-raw-11019.jsonl | complete_jsonl >"$ARTIFACT_DIR/bmp.jsonl"
 docker cp "$RUSTBGPD:/tmp/rustbgpd-bmp-passive.log" "$ARTIFACT_DIR/rustbgpd.log"
 tshark -r "$ARTIFACT_DIR/bgp.pcapng" \
     -Y 'bgp.type == 2 && bgp.withdrawn_prefix && (ip.src == 10.0.0.2 || ip.src == 10.0.1.2) && !tcp.analysis.retransmission' \

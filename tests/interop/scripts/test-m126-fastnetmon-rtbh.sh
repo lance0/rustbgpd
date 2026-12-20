@@ -358,7 +358,7 @@ wait_session() { # label limit
 # family ("IPv4" or "IPv6") after line MARK of FRR's log, or nothing.
 frr_eor_after() { # family mark
     docker exec "$FRR" tail -n +"$(($2 + 1))" /tmp/bgpd.log |
-        grep -a -m1 "rcvd End-of-RIB for $1 Unicast from 10.0.0.1" |
+        grep -a "rcvd End-of-RIB for $1 Unicast from 10.0.0.1" | sed -n '1p' |
         while read -r day time _; do
             date -u -d "$day $time" +%s 2>/dev/null || true
         done

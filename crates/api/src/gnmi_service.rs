@@ -239,6 +239,7 @@ pub struct GnmiService {
 
 struct StreamByteBudget {
     queued_bytes: AtomicUsize,
+    queued_items: Arc<AtomicUsize>,
     max_bytes: usize,
     notify: Notify,
     #[cfg(test)]
@@ -249,6 +250,7 @@ impl StreamByteBudget {
     fn new(max_bytes: usize) -> Self {
         Self {
             queued_bytes: AtomicUsize::new(0),
+            queued_items: Arc::new(AtomicUsize::new(0)),
             max_bytes,
             notify: Notify::new(),
             #[cfg(test)]
@@ -306,9 +308,20 @@ impl Drop for BudgetGuard {
     }
 }
 
+struct QueuedItemGuard {
+    queued_items: Arc<AtomicUsize>,
+}
+
+impl Drop for QueuedItemGuard {
+    fn drop(&mut self) {
+        self.queued_items.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(crate) struct BudgetedSubscribeItem {
     item: Result<gnmi::SubscribeResponse, Status>,
     _guard: BudgetGuard,
+    _queued: QueuedItemGuard,
 }
 
 pub(crate) struct SubscribeSender {
@@ -323,14 +336,20 @@ impl SubscribeSender {
     ) -> Result<(), ()> {
         let bytes = item.as_ref().map_or(0, prost::Message::encoded_len);
         self.budget.charge(bytes);
+        let guard = BudgetGuard {
+            bytes,
+            budget: Arc::clone(&self.budget),
+        };
+        let permit = self.tx.reserve().await.map_err(|_| ())?;
+        let queued_items = Arc::clone(&self.budget.queued_items);
+        queued_items.fetch_add(1, Ordering::AcqRel);
         let budgeted = BudgetedSubscribeItem {
             item,
-            _guard: BudgetGuard {
-                bytes,
-                budget: Arc::clone(&self.budget),
-            },
+            _guard: guard,
+            _queued: QueuedItemGuard { queued_items },
         };
-        self.tx.send(budgeted).await.map_err(|_| ())
+        permit.send(budgeted);
+        Ok(())
     }
 
     fn has_budget(&self) -> bool {
@@ -377,24 +396,23 @@ impl SubscribeSender {
 
     pub(crate) fn downgrade(&self) -> SubscribeQueueProbe {
         SubscribeQueueProbe {
-            weak: self.tx.downgrade(),
+            queued_items: Arc::clone(&self.budget.queued_items),
         }
     }
 }
 
 /// Non-owning probe for a bounded Subscribe response queue. Holding it does not
-/// keep the producer task alive; it only reports queued item count while the
-/// sender still exists.
+/// keep the producer task alive; the shared item counter is decremented when
+/// each queued item is consumed or dropped, including while the producer has
+/// already exited.
 #[derive(Clone)]
 pub(crate) struct SubscribeQueueProbe {
-    weak: mpsc::WeakSender<BudgetedSubscribeItem>,
+    queued_items: Arc<AtomicUsize>,
 }
 
 impl SubscribeQueueProbe {
     pub(crate) fn queued_items(&self) -> usize {
-        self.weak.upgrade().map_or(0, |sender| {
-            sender.max_capacity().saturating_sub(sender.capacity())
-        })
+        self.queued_items.load(Ordering::Acquire)
     }
 }
 
@@ -1371,8 +1389,8 @@ impl GnmiService {
 }
 
 /// One spawned dial-out subscription plus a non-owning probe for its bounded
-/// response queue. The weak sender does not keep the subscription alive; it
-/// only exposes channel capacity while a producer still exists.
+/// response queue. The probe shares only the queued-item counter, not the
+/// producer sender, and remains accurate after the producer exits.
 pub(crate) struct SpawnedStreamSubscription {
     pub(crate) responses: SubscribeReceiver,
     pub(crate) queue_probe: SubscribeQueueProbe,
