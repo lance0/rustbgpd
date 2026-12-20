@@ -1147,6 +1147,8 @@ def analyze(rows: list[dict[str, str]], cycles: dict, meta: dict,
 
     observed = cycles["reload_events"]
     if meta.get("neighbor_churn") or any(line.startswith("churn ") for line in observed):
+        # Log order only: the runner finishes FlowSpec before reading the
+        # engine's neighbor markers. The two checks can run concurrently.
         phases = ("flowspec created", "flowspec selected", "flowspec deleted", "flowspec empty",
                   "admitted", "retained", "restarting", "rejoined", "removed")
         expected = (

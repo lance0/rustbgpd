@@ -64,6 +64,12 @@ SOAK_SECONDS="${SOAK_SECONDS:-86400}"
 RELOAD_INTERVAL_SEC="${RELOAD_INTERVAL_SEC:-1800}"
 TRIP_INTERVAL_SEC="${TRIP_INTERVAL_SEC:-14400}"
 SAMPLE_INTERVAL="${SAMPLE_INTERVAL:-30}"
+# Bound all five controller calls together, including helper startup.
+FLOWSPEC_TIMEOUT=5
+if ((SOAK_NEIGHBOR_CHURN && SAMPLE_INTERVAL <= FLOWSPEC_TIMEOUT)); then
+    ((SAMPLE_INTERVAL > 0)) || { echo "SAMPLE_INTERVAL must be positive" >&2; exit 2; }
+    FLOWSPEC_TIMEOUT="$((SAMPLE_INTERVAL - 1)).5"
+fi
 WARMUP_SEC="${WARMUP_SEC:-300}"
 CONTROL_SECS="${CONTROL_SECS:-30}"
 TRIP_LIMIT_MARGIN="${TRIP_LIMIT_MARGIN:-50}"
@@ -445,7 +451,8 @@ handle_line() {
         local round=${BASH_REMATCH[1]}
         cycle_log "reload $round complete"
         if ((SOAK_NEIGHBOR_CHURN)); then
-            python3 -u "$SOAK_SCRIPT_DIR/rs_flowspec_cycle.py" "$RBGP" "unix://$SCEN/grpc.sock" |
+            timeout --signal=KILL "$FLOWSPEC_TIMEOUT" \
+                python3 -u "$SOAK_SCRIPT_DIR/rs_flowspec_cycle.py" "$RBGP" "unix://$SCEN/grpc.sock" |
                 while IFS= read -r step; do
                     cycle_log "churn $round flowspec $step" || exit 1
                 done || abort "reload $round FlowSpec controller cycle failed"
@@ -734,7 +741,6 @@ main() {
     overall_deadline=$((start_epoch + OVERALL_CAP_SEC))
 
     while :; do
-        now=$(date +%s)
         if ! pid_running "$H_PID"; then
             abort "engine exited before final evidence acknowledgement"
         fi
@@ -756,6 +762,7 @@ main() {
             printf 'ack\n' >"$RUN_DIR/engine-finish/ack"
             break
         fi
+        now=$(date +%s)
         if ((now >= next_sample)); then
             sample_row $((now - start_epoch))
             next_sample=$((now + SAMPLE_INTERVAL))

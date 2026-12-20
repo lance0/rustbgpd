@@ -1116,7 +1116,15 @@ rejoin and release of the dynamic slot. The runner adds a local IPv4
 FlowSpec drop rule through the controller socket, checks selection, deletes
 it and checks that it is gone. This tests controller state, not forwarding.
 
-`cycles.log` records both checks. The session, flap and message totals
+The checks can overlap. `cycles.log` lists FlowSpec first because the runner
+finishes it before reading the engine's neighbor markers. The whole FlowSpec
+check has 5 s, reduced to half a second below `SAMPLE_INTERVAL` for intervals
+of 5 s or less. The neighbor check has 60 s. `RELOAD_INTERVAL_SEC` is a pause
+**after** the neighbor check, not a deadline for both checks. An interval
+shorter than their combined budgets can extend the run beyond its nominal
+duration. Both checks must finish before the next reload.
+
+The session, flap and message totals
 track the static fleet only. Neighbor reads must still include every static
 member. The read, readiness and memory limits are unchanged. This mode
 does not restart the daemon and is not a release requirement.
