@@ -56,6 +56,7 @@ impl FibIntent {
     /// Returns every key confirmed by the exact lookup (including keys that
     /// were already present in `routes` or `frozen_eligible_keys`).
     pub(crate) fn merge_exact(&mut self, exact: Self) -> BTreeSet<FibRouteKey> {
+        self.drop_exact_rejected_entries(&exact.drops);
         let already_frozen = self.frozen_tables.clone();
         let mut newly_frozen: BTreeMap<FibTableKey, Vec<FibRoute>> = BTreeMap::new();
         for table_key in exact.frozen_tables {
@@ -100,9 +101,7 @@ impl FibIntent {
         for key in exact.frozen_eligible_keys {
             exact_confirmed.insert(key);
             self.frozen_eligible_keys.insert(key);
-            if !already_frozen.contains(&key.table_key())
-                && let Some(table_name) = exact_frozen_table_names.get(&key.table_key())
-            {
+            if let Some(table_name) = exact_frozen_table_names.get(&key.table_key()) {
                 exact_identities.insert((table_name.clone(), key.prefix));
             }
         }
@@ -142,6 +141,37 @@ impl FibIntent {
         }
 
         exact_confirmed
+    }
+
+    fn drop_exact_rejected_entries(&mut self, exact_drops: &[FibDrop]) {
+        let exact_rejected: HashSet<(&str, Prefix)> = exact_drops
+            .iter()
+            .filter(|drop| !matches!(drop, FibDrop::RouteLimitExceeded { .. }))
+            .filter_map(fib_drop_identity)
+            .collect();
+        if exact_rejected.is_empty() {
+            return;
+        }
+        self.routes.retain(|key, route| {
+            !exact_rejected.contains(&(route.table_name.as_str(), key.prefix))
+        });
+        if !self.frozen_eligible_keys.is_empty() {
+            let frozen_table_names: BTreeMap<FibTableKey, &str> = self
+                .drops
+                .iter()
+                .filter_map(|drop| match drop {
+                    FibDrop::RouteLimitExceeded {
+                        table_name, key, ..
+                    } => Some((key.table_key(), table_name.as_str())),
+                    _ => None,
+                })
+                .collect();
+            self.frozen_eligible_keys.retain(|key| {
+                frozen_table_names
+                    .get(&key.table_key())
+                    .is_none_or(|name| !exact_rejected.contains(&(*name, key.prefix)))
+            });
+        }
     }
 
     fn finalize_newly_frozen_table(&mut self, table_key: FibTableKey, moved_routes: Vec<FibRoute>) {
@@ -468,6 +498,11 @@ pub(crate) struct FibOwnedState {
     /// the booted generation's rows adoptable and lets rows in tables it no
     /// longer declares be withdrawn instead of stranded.
     pub transition_tables: Vec<FibTableConfig>,
+    /// True when the other generation of the latest runtime table change was
+    /// empty (for example `[] -> [B]` or a rolled-back `[A] -> []`), so
+    /// restart recovery knows a transition occurred even though
+    /// `transition_tables` is empty.
+    pub transition_empty: bool,
 }
 
 /// Settle write-ahead alternates against the live kernel: adopt the
@@ -2521,6 +2556,173 @@ mod tests {
             ),
             "expected only fresher NextHopUnspecified for P and no stale PeerNotAllowed: {:?}",
             page_intent.drops
+        );
+    }
+
+    #[test]
+    fn merge_exact_removes_explicitly_rejected_page_route_and_frozen_key() {
+        let allowed_peer = ip("198.51.100.1");
+        let disallowed_peer = ip("198.51.100.2");
+        let p = v4_prefix(2, 24);
+        let q = v4_prefix(3, 24);
+        let r = v4_prefix(4, 24);
+        let s = v4_prefix(5, 24);
+
+        // 1. Non-frozen table: page accepts P and S; exact explicitly rejects P
+        //    (disallowed peer) and does not mention S. P must leave routes; S stays.
+        let mut open_table = table("a", 1000, 200, &["ipv4_unicast"]);
+        open_table.allowed_neighbors = vec![allowed_peer.to_string()];
+        let mut open_page = project_fib_intent(
+            std::slice::from_ref(&open_table),
+            &candidates(vec![
+                route_from_peer(p, ip("203.0.113.2"), RouteOrigin::Ebgp, 0, allowed_peer),
+                route_from_peer(s, ip("203.0.113.5"), RouteOrigin::Ebgp, 0, allowed_peer),
+            ]),
+        );
+        let open_exact = project_fib_intent(
+            &[open_table],
+            &candidates(vec![route_from_peer(
+                p,
+                ip("203.0.113.2"),
+                RouteOrigin::Ebgp,
+                0,
+                disallowed_peer,
+            )]),
+        );
+        let _ = open_page.merge_exact(open_exact);
+        assert!(!open_page.routes.contains_key(&key(p)));
+        assert!(open_page.routes.contains_key(&key(s)));
+
+        // 2. Exact-only freeze: page accepts R (within cap 1); exact explicitly
+        //    rejects R while accepting P and Q (freezing the table).
+        let mut capped = table("a", 1000, 200, &["ipv4_unicast"]);
+        capped.max_routes = Some(1);
+        capped.allowed_neighbors = vec![allowed_peer.to_string()];
+        let mut freeze_page = project_fib_intent(
+            std::slice::from_ref(&capped),
+            &candidates(vec![route_from_peer(
+                r,
+                ip("203.0.113.4"),
+                RouteOrigin::Ebgp,
+                0,
+                allowed_peer,
+            )]),
+        );
+        let freeze_exact = project_fib_intent(
+            std::slice::from_ref(&capped),
+            &candidates(vec![
+                route_from_peer(r, ip("203.0.113.4"), RouteOrigin::Ebgp, 0, disallowed_peer),
+                route_from_peer(p, ip("203.0.113.2"), RouteOrigin::Ebgp, 0, allowed_peer),
+                route_from_peer(q, ip("203.0.113.3"), RouteOrigin::Ebgp, 0, allowed_peer),
+            ]),
+        );
+        let _ = freeze_page.merge_exact(freeze_exact);
+        assert_eq!(
+            freeze_page.frozen_eligible_keys,
+            BTreeSet::from([key(p), key(q)])
+        );
+        let limit_totals: Vec<_> = freeze_page
+            .drops
+            .iter()
+            .filter_map(|drop| match drop {
+                FibDrop::RouteLimitExceeded {
+                    key: drop_key,
+                    total_rows,
+                    ..
+                } => Some((*drop_key, *total_rows)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(limit_totals, vec![(key(p), 2), (key(q), 2)]);
+
+        // 3. Already-frozen table: page freezes on P and Q; exact explicitly rejects P.
+        let mut already_frozen_page = project_fib_intent(
+            std::slice::from_ref(&capped),
+            &candidates(vec![
+                route_from_peer(p, ip("203.0.113.2"), RouteOrigin::Ebgp, 0, allowed_peer),
+                route_from_peer(q, ip("203.0.113.3"), RouteOrigin::Ebgp, 0, allowed_peer),
+            ]),
+        );
+        let already_frozen_exact = project_fib_intent(
+            &[capped],
+            &candidates(vec![route_from_peer(
+                p,
+                ip("203.0.113.2"),
+                RouteOrigin::Ebgp,
+                0,
+                disallowed_peer,
+            )]),
+        );
+        let _ = already_frozen_page.merge_exact(already_frozen_exact);
+        assert_eq!(
+            already_frozen_page.frozen_eligible_keys,
+            BTreeSet::from([key(q)])
+        );
+    }
+
+    #[test]
+    fn merge_exact_clears_stale_peer_rejection_when_both_passes_freeze_same_table() {
+        let allowed_peer = ip("198.51.100.1");
+        let disallowed_peer = ip("198.51.100.2");
+        let p = v4_prefix(2, 24);
+        let q = v4_prefix(3, 24);
+        let r = v4_prefix(4, 24);
+        let s = v4_prefix(5, 24);
+        let mut capped = table("a", 1000, 200, &["ipv4_unicast"]);
+        capped.max_routes = Some(1);
+        capped.allowed_neighbors = vec![allowed_peer.to_string()];
+
+        // Page walk freezes table on P and Q, and rejects R as PeerNotAllowed.
+        let mut page_intent = project_fib_intent(
+            std::slice::from_ref(&capped),
+            &candidates(vec![
+                route_from_peer(p, ip("203.0.113.2"), RouteOrigin::Ebgp, 0, allowed_peer),
+                route_from_peer(q, ip("203.0.113.3"), RouteOrigin::Ebgp, 0, allowed_peer),
+                route_from_peer(r, ip("203.0.113.4"), RouteOrigin::Ebgp, 0, disallowed_peer),
+            ]),
+        );
+        assert!(
+            page_intent
+                .drops
+                .iter()
+                .any(|drop| matches!(drop, FibDrop::PeerNotAllowed { prefix, .. } if *prefix == r))
+        );
+
+        // Exact pass ALSO freezes the same table, now accepting R and S.
+        let exact_intent = project_fib_intent(
+            &[capped],
+            &candidates(vec![
+                route_from_peer(r, ip("203.0.113.4"), RouteOrigin::Ebgp, 0, allowed_peer),
+                route_from_peer(s, ip("203.0.113.5"), RouteOrigin::Ebgp, 0, allowed_peer),
+            ]),
+        );
+        assert!(exact_intent.frozen_tables.contains(&FibTableKey {
+            table_id: 1000,
+            metric: 200,
+        }));
+
+        let _ = page_intent.merge_exact(exact_intent);
+
+        assert!(
+            !page_intent
+                .drops
+                .iter()
+                .any(|drop| matches!(drop, FibDrop::PeerNotAllowed { prefix, .. } if *prefix == r)),
+            "stale PeerNotAllowed for R must be cleared when exact accepts R into frozen table: {:?}",
+            page_intent.drops
+        );
+        let limit_keys: BTreeSet<_> = page_intent
+            .drops
+            .iter()
+            .filter_map(|drop| match drop {
+                FibDrop::RouteLimitExceeded { key: drop_key, .. } => Some(*drop_key),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            limit_keys,
+            BTreeSet::from([key(p), key(q)]),
+            "page walk's RouteLimitExceeded reports must remain intact"
         );
     }
 
