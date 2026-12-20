@@ -307,9 +307,18 @@ per_client_best = true
 ## Capturing the incumbent's advertised view
 
 One snapshot per member, produced on (or from) the incumbent route
-server with the bundled adapters (`scripts/ribsnap/`, stdlib-only
-Python 3; adapter contract in [`docs/how-to/ribdiff.md`](../how-to/ribdiff.md)). All
-converters exit 0 with the snapshot on stdout, or 2 (nothing emitted)
+server with the [snapshot adapters](../how-to/ribdiff.md#snapshot-adapters).
+They need only Python 3 and its standard library. Set `adapters` for your
+installation. With the container image, extract the matching release archive
+and run the scripts on the host.
+
+```bash
+adapters=/usr/share/rustbgpd/ribsnap  # .deb or .rpm
+# adapters=share/ribsnap              # from the extracted archive root
+# adapters=scripts/ribsnap            # from the checkout root
+```
+
+All converters exit 0 with the snapshot on stdout, or 2 (nothing emitted)
 when the input is malformed or not the expected form — a truncated or
 wrong-form capture can never read as "in sync".
 
@@ -317,7 +326,7 @@ wrong-form capture can never read as "in sync".
 
 ```bash
 birdc show route export <member-protocol> all > bird-<member>.txt
-scripts/ribsnap/bird2-export-to-ribsnap.py \
+"$adapters/bird2-export-to-ribsnap.py" \
     --peer <member-ip> --peer-asn <member-asn> bird-<member>.txt \
     > bird-<member>.ndjson
 ```
@@ -353,7 +362,7 @@ Prerequisites and limitations:
 ```bash
 vtysh -c "show ip bgp neighbor <member-ip> advertised-routes detail json" \
     > frr-<member>.json
-scripts/ribsnap/frr-advertised-to-ribsnap.py \
+"$adapters/frr-advertised-to-ribsnap.py" \
     --peer <member-ip> --peer-asn <member-asn> frr-<member>.json \
     > frr-<member>.ndjson
 ```
@@ -382,7 +391,7 @@ Prerequisites and limitations:
 
 ```bash
 gobgp neighbor <member-ip> adj-out -j > gobgp-<member>.json
-scripts/ribsnap/gobgp-adjout-to-ribsnap.py \
+"$adapters/gobgp-adjout-to-ribsnap.py" \
     --peer <member-ip> --peer-asn <member-asn> gobgp-<member>.json \
     > gobgp-<member>.ndjson
 ```
