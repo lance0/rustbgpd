@@ -773,6 +773,9 @@ impl RibManager {
                     .is_some_and(|work| work.page.is_none())
             );
             self.traced_route_chunk();
+            if self.source_departure.is_some() {
+                self.advance_first_group_build_during_departure();
+            }
             return false;
         }
         if self
@@ -787,7 +790,7 @@ impl RibManager {
             if self.stale_expiry.is_some() || self.expiry_cutoffs.any_exhausted() {
                 // This source's disjointness proof does not cover another
                 // peer (or another timer) at the same drained cutoff.
-                self.advance_source_departure();
+                self.advance_departure_retirement_page();
                 return true;
             }
         }
@@ -864,8 +867,19 @@ impl RibManager {
                 Overtake::Keep => {}
             }
         }
-        self.advance_source_departure();
+        self.advance_departure_retirement_page();
         true
+    }
+
+    /// Advance one retirement page and, if it was a retirement page, give the
+    /// active first-group build one private discovery or repair page. The
+    /// build never registers, publishes, or starts a replay through this seam.
+    fn advance_departure_retirement_page(&mut self) {
+        let retirement_page = self.departure_input_page_due() || self.departure_private_page_due();
+        self.advance_source_departure();
+        if retirement_page && self.source_departure.is_some() {
+            self.advance_first_group_build_during_departure();
+        }
     }
 }
 
