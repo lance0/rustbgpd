@@ -1632,9 +1632,8 @@ impl PeerSession {
             return true;
         }
         if self.fleet_acquire.is_some() {
-            // Armed for this same head. The permit's charge was fixed when
-            // its session budget created it, so the armed count still
-            // belongs to this message whatever has happened since.
+            // Keep this head's place in the fleet FIFO and its own epoch's
+            // free-place wait across run-loop turns.
             return false;
         }
         match self.fleet_ingest.admit_or_queue(update, rows) {
@@ -1677,7 +1676,7 @@ impl PeerSession {
                 return;
             }
             if self.fleet_acquire.is_none() {
-                self.fleet_acquire = Some(self.fleet_ingest.acquire(rows));
+                self.fleet_acquire = Some(self.fleet_ingest.acquire_for(head, rows));
             }
         }
         // Awaited in place, so a flush cancelled here keeps its place in
@@ -1888,7 +1887,7 @@ impl PeerSession {
                 let rows = fleet.rows_needed(&update);
                 let own = armed.take();
                 if rows > 0 {
-                    let acquire = own.unwrap_or_else(|| fleet.acquire(rows));
+                    let acquire = own.unwrap_or_else(|| fleet.acquire_for(&update, rows));
                     if let Ok(held) = acquire.await {
                         rustbgpd_rib::ingest_budget::FleetIngest::attach(&mut update, held);
                     }
