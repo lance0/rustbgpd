@@ -51,6 +51,9 @@ const SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(5);
 /// remove needs its own bound or a lost reply stalls the actor.
 const BLACKHOLE_REQUEST_TIMEOUT: Duration = Duration::from_secs(2);
 const BLACKHOLE_DUMP_TIMEOUT: Duration = PLANNING_TIMEOUT;
+/// Bounded kernel-dump deadline during shutdown drain for IPv6 marker
+/// verification, leaving headroom inside `SHUTDOWN_TIMEOUT` for deletes.
+const SHUTDOWN_IPV6_DUMP_TIMEOUT: Duration = Duration::from_secs(2);
 // How long adopted-but-unclaimed rows keep discarding before the reap
 // (ADR-0079 rule 3: reap only after reconvergence). There is no explicit
 // converged-intent signal in this actor, so the bound matches FRR
@@ -427,13 +430,14 @@ async fn run_loop<F>(
     let mut route_events = subscribe_route_events(&rib_tx).await;
     let mut kernel_route_events = fib.take_kernel_route_events();
     let started = tokio::time::Instant::now();
-    reconcile_once(
+    reconcile_once_with_shutdown(
         config,
         &rib_query_tx,
         &mut fib,
         &metrics,
         &status_tx,
         &mut state,
+        &shutdown,
     )
     .await;
     window.completed(started);
@@ -480,13 +484,14 @@ async fn run_loop<F>(
             }
         }
         let started = tokio::time::Instant::now();
-        reconcile_once(
+        reconcile_once_with_shutdown(
             config,
             &rib_query_tx,
             &mut fib,
             &metrics,
             &status_tx,
             &mut state,
+            &shutdown,
         )
         .await;
         window.completed(started);
@@ -702,10 +707,7 @@ async fn query_dataplane_versions(
         .map_err(|_| "timeout")?
 }
 
-#[expect(
-    clippy::too_many_lines,
-    reason = "single level-triggered reconcile pass keeps owned-status publication, install preflight, adoption claim/reap, and counter transition accounting in one auditable order"
-)]
+#[cfg(test)]
 async fn reconcile_once<F>(
     config: BlackholeConfig,
     rib_tx: &mpsc::Sender<RibUpdate>,
@@ -716,21 +718,51 @@ async fn reconcile_once<F>(
 ) where
     F: BlackholeFib,
 {
+    reconcile_once_with_shutdown(
+        config,
+        rib_tx,
+        fib,
+        metrics,
+        status_tx,
+        state,
+        &CancellationToken::new(),
+    )
+    .await;
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "single level-triggered reconcile pass keeps owned-status publication, install preflight, adoption claim/reap, and counter transition accounting in one auditable order"
+)]
+async fn reconcile_once_with_shutdown<F>(
+    config: BlackholeConfig,
+    rib_tx: &mpsc::Sender<RibUpdate>,
+    fib: &mut F,
+    metrics: &BgpMetrics,
+    status_tx: &watch::Sender<Vec<BlackholeStatus>>,
+    state: &mut ReconcilerState,
+    shutdown: &CancellationToken,
+) where
+    F: BlackholeFib,
+{
     let planning_deadline = tokio::time::Instant::now() + PLANNING_TIMEOUT;
-    let (mut derived, first_version, mut churned) =
-        match query_best_route_pages(rib_tx, config, planning_deadline).await {
-            Ok(result) => result,
-            Err(reason) => {
-                metrics.record_dataplane_reconcile_planning_failure("blackhole_discard", reason);
-                warn!(
-                    actor = "blackhole_discard",
-                    reason,
-                    stage = "route_pages",
-                    "dataplane reconcile planning failed"
-                );
-                return;
-            }
-        };
+    let (mut derived, first_version, mut churned) = match tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return,
+        result = query_best_route_pages(rib_tx, config, planning_deadline) => result,
+    } {
+        Ok(result) => result,
+        Err(reason) => {
+            metrics.record_dataplane_reconcile_planning_failure("blackhole_discard", reason);
+            warn!(
+                actor = "blackhole_discard",
+                reason,
+                stage = "route_pages",
+                "dataplane reconcile planning failed"
+            );
+            return;
+        }
+    };
     let provisional_desired: HashSet<Prefix> = derived
         .iter()
         .filter(|candidate| candidate.installable)
@@ -747,21 +779,23 @@ async fn reconcile_once<F>(
         .into_iter()
         .collect();
     if !protected.is_empty() {
-        let (exact, exact_version, exact_churn) =
-            match exact_best_routes(rib_tx, protected, planning_deadline).await {
-                Ok(result) => result,
-                Err(reason) => {
-                    metrics
-                        .record_dataplane_reconcile_planning_failure("blackhole_discard", reason);
-                    warn!(
-                        actor = "blackhole_discard",
-                        reason,
-                        stage = "exact_routes",
-                        "dataplane reconcile planning failed"
-                    );
-                    return;
-                }
-            };
+        let (exact, exact_version, exact_churn) = match tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return,
+            result = exact_best_routes(rib_tx, protected, planning_deadline) => result,
+        } {
+            Ok(result) => result,
+            Err(reason) => {
+                metrics.record_dataplane_reconcile_planning_failure("blackhole_discard", reason);
+                warn!(
+                    actor = "blackhole_discard",
+                    reason,
+                    stage = "exact_routes",
+                    "dataplane reconcile planning failed"
+                );
+                return;
+            }
+        };
         churned |= exact_churn || exact_version != first_version;
         for route in exact.into_iter().flatten() {
             if let Some(candidate) = derive_desired(config, std::slice::from_ref(&route))
@@ -773,7 +807,11 @@ async fn reconcile_once<F>(
             }
         }
     }
-    let seal = match query_dataplane_versions(rib_tx, planning_deadline).await {
+    let seal = match tokio::select! {
+        biased;
+        () = shutdown.cancelled() => return,
+        result = query_dataplane_versions(rib_tx, planning_deadline) => result,
+    } {
         Ok(seal) => seal,
         Err(reason) => {
             metrics.record_dataplane_reconcile_planning_failure("blackhole_discard", reason);
@@ -819,13 +857,22 @@ async fn reconcile_once<F>(
 
     // One kernel dump per pass replaces the previous per-candidate
     // full-table lookups: presence for every candidate, the adoption
-    // sweep, and the reap all read this snapshot.
-    let dump = match tokio::time::timeout(BLACKHOLE_DUMP_TIMEOUT, fib.dump()).await {
-        Ok(result) => result,
-        Err(_) => Err(BlackholeFibError::Unconfirmed(format!(
-            "kernel route dump timeout: reply did not arrive within {}s",
-            BLACKHOLE_DUMP_TIMEOUT.as_secs()
-        ))),
+    // sweep, and the reap all read this snapshot. Shutdown interrupts an
+    // in-flight dump and retires the request socket so drain_owned starts
+    // immediately on a clean socket.
+    let dump = tokio::select! {
+        biased;
+        () = shutdown.cancelled() => {
+            fib.reset_after_timeout();
+            return;
+        }
+        result = tokio::time::timeout(BLACKHOLE_DUMP_TIMEOUT, fib.dump()) => match result {
+            Ok(result) => result,
+            Err(_) => Err(BlackholeFibError::Unconfirmed(format!(
+                "kernel route dump timeout: reply did not arrive within {}s",
+                BLACKHOLE_DUMP_TIMEOUT.as_secs()
+            ))),
+        },
     };
     let presences = match dump {
         Ok(entries) => presence_by_prefix(&entries),
@@ -1064,6 +1111,10 @@ async fn reconcile_once<F>(
         eligible.push(candidate);
     }
 
+    if shutdown.is_cancelled() {
+        state.ownership.flush();
+        return;
+    }
     if kernel_unresponsive {
         // The withdrawal retired the request socket, so no install may run.
         // Surface the candidates the pass would otherwise silently omit.
@@ -1087,7 +1138,7 @@ async fn reconcile_once<F>(
         )
         .await;
     }
-    if !kernel_unresponsive {
+    if !kernel_unresponsive && !shutdown.is_cancelled() {
         reap_or_report_adopted(
             fib,
             metrics,
@@ -1429,12 +1480,8 @@ where
         .copied()
         .filter(|prefix| !desired.contains(prefix))
         .collect();
-    let (to_remove, released_without_delete) =
-        partition_by_marker_presence(state, undesired, presences, "withdraw");
+    let (to_remove, _) = partition_by_marker_presence(state, undesired, presences, "withdraw");
     if to_remove.is_empty() {
-        if released_without_delete {
-            state.ownership.flush();
-        }
         return false;
     }
     let mut kernel_unresponsive = false;
@@ -1536,12 +1583,7 @@ where
             None,
         );
     }
-    if let Some(prefix) = prefixes
-        .iter()
-        .find(|prefix| !ownership.prefixes.contains(prefix))
-    {
-        warn!(%prefix, reason = "receipt lacks owned prefix", "BLACKHOLE ownership disabled");
-        ownership.available = false;
+    if !ensure_receipts_present(ownership, &prefixes) {
         return (
             prefixes
                 .into_iter()
@@ -1588,6 +1630,18 @@ where
     (removals, unconfirmed)
 }
 
+fn ensure_receipts_present(ownership: &mut OwnershipState, prefixes: &[Prefix]) -> bool {
+    if let Some(prefix) = prefixes
+        .iter()
+        .find(|prefix| !ownership.prefixes.contains(prefix))
+    {
+        warn!(%prefix, reason = "receipt lacks owned prefix", "BLACKHOLE ownership disabled");
+        ownership.available = false;
+        return false;
+    }
+    true
+}
+
 /// Partition `prefixes` against a fresh kernel dump so only prefixes still
 /// backed by our marker row are sent to `fib.remove`. Absent or foreign rows
 /// (for example an IPv6 unicast `proto bgp metric 1024` route that replaced a
@@ -1601,12 +1655,7 @@ fn partition_by_marker_presence(
     if prefixes.is_empty() || !state.ownership.available {
         return (prefixes, false);
     }
-    if let Some(prefix) = prefixes
-        .iter()
-        .find(|prefix| !state.ownership.prefixes.contains(prefix))
-    {
-        warn!(%prefix, reason = "receipt lacks owned prefix", "BLACKHOLE ownership disabled");
-        state.ownership.available = false;
+    if !ensure_receipts_present(&mut state.ownership, &prefixes) {
         return (Vec::new(), false);
     }
     let mut to_remove = Vec::with_capacity(prefixes.len());
@@ -1786,29 +1835,33 @@ fn unspecified_peer(prefix: Prefix) -> IpAddr {
 /// no kernel install, claim, reap, or removal may run (Linux IPv6
 /// `RTM_DELROUTE` ignores `RTN_BLACKHOLE` and would delete a foreign unicast
 /// `proto bgp` route at metric 1024). Removals wait for the next successful
-/// dump, and every installable candidate is surfaced as degraded.
+/// dump, and every installable candidate plus every retained undesired owned
+/// or pending adopted row is surfaced as degraded.
 fn degraded_pass_without_dump(
     metrics: &BgpMetrics,
     status_tx: &watch::Sender<Vec<BlackholeStatus>>,
     state: &mut ReconcilerState,
     derived: Vec<Candidate>,
 ) {
-    let mut statuses = Vec::with_capacity(derived.len() + state.owned.len());
+    let mut statuses =
+        Vec::with_capacity(derived.len() + state.owned.len() + state.adoption.pending.len());
     let mut current_rejected = HashSet::new();
+    let mut desired_installable = HashSet::new();
+    let degraded_reason = if state.ownership.available {
+        "dump_failed"
+    } else {
+        "ownership_state_unavailable"
+    };
 
     for candidate in derived {
         if candidate.installable {
+            desired_installable.insert(candidate.prefix);
             statuses.push(BlackholeStatus {
                 prefix: candidate.prefix,
                 peer: candidate.route.peer.addr(),
                 peer_interface: candidate.route.peer_interface(),
                 state: BlackholeState::Failed,
-                reason: if state.ownership.available {
-                    "dump_failed"
-                } else {
-                    "ownership_state_unavailable"
-                }
-                .to_string(),
+                reason: degraded_reason.to_string(),
             });
         } else {
             let rejected_key = RejectedBlackhole {
@@ -1829,6 +1882,35 @@ fn degraded_pass_without_dump(
         }
     }
 
+    for (&prefix, installed) in &state.owned {
+        if !desired_installable.contains(&prefix) {
+            upsert_blackhole_status(
+                &mut statuses,
+                BlackholeStatus {
+                    prefix,
+                    peer: installed.peer,
+                    peer_interface: installed.peer_interface.clone(),
+                    state: BlackholeState::Failed,
+                    reason: degraded_reason.to_string(),
+                },
+            );
+        }
+    }
+    for &prefix in &state.adoption.pending {
+        if !desired_installable.contains(&prefix) && !state.owned.contains_key(&prefix) {
+            upsert_blackhole_status(
+                &mut statuses,
+                BlackholeStatus {
+                    prefix,
+                    peer: unspecified_peer(prefix),
+                    peer_interface: None,
+                    state: BlackholeState::Failed,
+                    reason: degraded_reason.to_string(),
+                },
+            );
+        }
+    }
+
     state.rejected = current_rejected;
     metrics.set_blackhole_discard_active(state.active_count());
     statuses.sort_by_key(|status| status.prefix);
@@ -1842,62 +1924,95 @@ where
     // A delete whose outcome is unknown must be settled by a fresh snapshot,
     // not retried at shutdown: a retry could clear the receipt for a row the
     // first request already removed.
-    let owned: Vec<Prefix> = state
-        .owned
-        .keys()
-        .copied()
-        .filter(|prefix| {
-            state
-                .unconfirmed
-                .as_ref()
-                .is_none_or(|pending| pending.prefix() != *prefix)
-        })
-        .collect();
-    if owned.is_empty() {
+    let mut v4_owned = Vec::new();
+    let mut v6_owned = Vec::new();
+    for &prefix in state.owned.keys() {
+        if state
+            .unconfirmed
+            .as_ref()
+            .is_some_and(|pending| pending.prefix() == prefix)
+        {
+            continue;
+        }
+        match prefix {
+            Prefix::V4(_) => v4_owned.push(prefix),
+            Prefix::V6(_) => v6_owned.push(prefix),
+        }
+    }
+    if v4_owned.is_empty() && v6_owned.is_empty() {
         metrics.set_blackhole_discard_active(state.active_count());
         return;
     }
-    let dump = match tokio::time::timeout(BLACKHOLE_DUMP_TIMEOUT, fib.dump()).await {
-        Ok(result) => result,
-        Err(_) => Err(BlackholeFibError::Unconfirmed(format!(
-            "kernel route dump timeout: reply did not arrive within {}s",
-            BLACKHOLE_DUMP_TIMEOUT.as_secs()
-        ))),
-    };
-    let presences = match dump {
-        Ok(entries) => presence_by_prefix(&entries),
-        Err(error) => {
-            metrics.record_blackhole_discard_kernel_failure("dump");
-            if matches!(error, BlackholeFibError::Unconfirmed(_)) {
-                fib.reset_after_timeout();
+
+    // Linux IPv4 RTM_DELROUTE matches RTN_BLACKHOLE, so confirmed owned IPv4
+    // discard routes can be removed directly without waiting on a dump.
+    let mut kernel_unresponsive = false;
+    if !v4_owned.is_empty() {
+        let (removals, unknown) =
+            remove_then_release(fib, metrics, &mut state.ownership, v4_owned).await;
+        if let Some(prefix) = unknown {
+            state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
+            kernel_unresponsive = true;
+        }
+        for (prefix, removal) in removals {
+            if matches!(removal, Removal::Removed) {
+                state.owned.remove(&prefix);
+                metrics.record_blackhole_discard_withdrawn();
             }
-            warn!(
-                %error,
-                "failed to dump kernel routes before BLACKHOLE shutdown drain; keeping owned receipts"
-            );
-            metrics.set_blackhole_discard_active(state.active_count());
-            return;
         }
-    };
-    let (to_remove, released_without_delete) =
-        partition_by_marker_presence(state, owned, &presences, "shutdown_drain");
-    if to_remove.is_empty() {
-        if released_without_delete {
-            state.ownership.flush();
-        }
-        metrics.set_blackhole_discard_active(state.active_count());
-        return;
     }
-    let (removals, unknown) =
-        remove_then_release(fib, metrics, &mut state.ownership, to_remove).await;
-    if let Some(prefix) = unknown {
-        state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
-    }
-    for (prefix, removal) in removals {
-        if matches!(removal, Removal::Removed) {
-            state.owned.remove(&prefix);
-            metrics.record_blackhole_discard_withdrawn();
+
+    // Linux IPv6 RTM_DELROUTE ignores RTN_BLACKHOLE and matches by prefix +
+    // metric, so verify marker presence with one bounded dump that leaves
+    // headroom inside SHUTDOWN_TIMEOUT for deletes.
+    if !v6_owned.is_empty() && !kernel_unresponsive {
+        let dump = match tokio::time::timeout(SHUTDOWN_IPV6_DUMP_TIMEOUT, fib.dump()).await {
+            Ok(result) => result,
+            Err(_) => Err(BlackholeFibError::Unconfirmed(format!(
+                "kernel route dump timeout: reply did not arrive within {}s",
+                SHUTDOWN_IPV6_DUMP_TIMEOUT.as_secs()
+            ))),
+        };
+        let presences = match dump {
+            Ok(entries) => presence_by_prefix(&entries),
+            Err(error) => {
+                metrics.record_blackhole_discard_kernel_failure("dump");
+                if matches!(error, BlackholeFibError::Unconfirmed(_)) {
+                    fib.reset_after_timeout();
+                }
+                warn!(
+                    %error,
+                    remaining_routes = v6_owned.len(),
+                    "failed to dump kernel routes before IPv6 BLACKHOLE shutdown drain; keeping owned receipts"
+                );
+                metrics.set_blackhole_discard_active(state.active_count());
+                return;
+            }
+        };
+        let (to_remove, released_without_delete) =
+            partition_by_marker_presence(state, v6_owned, &presences, "shutdown_drain");
+        if to_remove.is_empty() {
+            if released_without_delete {
+                state.ownership.flush();
+            }
+        } else {
+            let (removals, unknown) =
+                remove_then_release(fib, metrics, &mut state.ownership, to_remove).await;
+            if let Some(prefix) = unknown {
+                state.unconfirmed = Some(UnconfirmedRequest::Remove(prefix));
+            }
+            for (prefix, removal) in removals {
+                if matches!(removal, Removal::Removed) {
+                    state.owned.remove(&prefix);
+                    metrics.record_blackhole_discard_withdrawn();
+                }
+            }
         }
+    } else if !v6_owned.is_empty() {
+        warn!(
+            remaining_routes = v6_owned.len(),
+            "skipping IPv6 BLACKHOLE shutdown drain after unresponsive kernel delete; keeping owned receipts"
+        );
     }
     metrics.set_blackhole_discard_active(state.active_count());
 }
@@ -2328,9 +2443,21 @@ fn kernel_route_entry(msg: &netlink_packet_route::route::RouteMessage) -> Option
 
 #[cfg(target_os = "linux")]
 fn route_has_ownership_marker(msg: &netlink_packet_route::route::RouteMessage) -> bool {
-    use netlink_packet_route::route::{RouteProtocol, RouteType};
+    use netlink_packet_route::AddressFamily;
+    use netlink_packet_route::route::{RouteAttribute, RouteProtocol, RouteType};
 
-    msg.header.protocol == RouteProtocol::Bgp && msg.header.kind == RouteType::BlackHole
+    if msg.header.protocol != RouteProtocol::Bgp || msg.header.kind != RouteType::BlackHole {
+        return false;
+    }
+    match msg.header.address_family {
+        AddressFamily::Inet6 => {
+            msg.attributes.iter().find_map(|attr| match attr {
+                RouteAttribute::Priority(priority) => Some(*priority),
+                _ => None,
+            }) == Some(IPV6_BLACKHOLE_METRIC)
+        }
+        _ => true,
+    }
 }
 
 #[cfg(test)]
@@ -2369,6 +2496,7 @@ pub(super) mod tests {
         hang_after_apply: HashSet<Prefix>,
         hang_remove: HashSet<Prefix>,
         hang_dump: bool,
+        hang_dump_on_call: Option<(usize, Arc<tokio::sync::Notify>)>,
         receipt: Option<BTreeSet<Prefix>>,
         receipt_disk: Option<BTreeSet<Prefix>>,
         receipt_path: Option<PathBuf>,
@@ -2381,7 +2509,10 @@ pub(super) mod tests {
         install_counter: Option<Arc<AtomicUsize>>,
         install_log: Option<Arc<Mutex<Vec<Prefix>>>>,
         remove_calls: Vec<Prefix>,
+        remove_log: Option<Arc<Mutex<Vec<Prefix>>>>,
         dump_calls: usize,
+        resets: usize,
+        reset_counter: Option<Arc<AtomicUsize>>,
         kernel_events: Option<mpsc::Receiver<KernelRouteEvent>>,
     }
 
@@ -2409,7 +2540,16 @@ pub(super) mod tests {
         > {
             self.dump_calls += 1;
             let hang = self.hang_dump;
+            let hang_on_this_call = self
+                .hang_dump_on_call
+                .as_ref()
+                .filter(|(call, _)| *call == self.dump_calls)
+                .map(|(_, notify)| notify.clone());
             Box::pin(async move {
+                if let Some(notify) = hang_on_this_call {
+                    notify.notify_one();
+                    std::future::pending::<()>().await;
+                }
                 if hang {
                     std::future::pending::<()>().await;
                 }
@@ -2473,6 +2613,9 @@ pub(super) mod tests {
             prefix: Prefix,
         ) -> Pin<Box<dyn Future<Output = Result<(), BlackholeFibError>> + Send + '_>> {
             self.remove_calls.push(prefix);
+            if let Some(log) = &self.remove_log {
+                log.lock().unwrap().push(prefix);
+            }
             let hang = self.hang_remove.remove(&prefix);
             Box::pin(async move {
                 assert!(receipt_names(self.receipt_path.as_deref(), prefix));
@@ -2488,6 +2631,13 @@ pub(super) mod tests {
                 }
                 Ok(())
             })
+        }
+
+        fn reset_after_timeout(&mut self) {
+            self.resets += 1;
+            if let Some(counter) = &self.reset_counter {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
         }
 
         fn take_kernel_route_events(&mut self) -> Option<mpsc::Receiver<KernelRouteEvent>> {
@@ -5503,6 +5653,216 @@ pub(super) mod tests {
         assert!(receipt_file(dir.path()).contains(&format!("\"{prefix}\"")));
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn ipv6_marker_requires_metric_1024_so_metric_2048_discard_does_not_authorize_delete() {
+        use netlink_packet_route::AddressFamily;
+        use netlink_packet_route::route::{
+            RouteAddress, RouteAttribute, RouteFlags, RouteHeader, RouteMessage, RouteProtocol,
+            RouteScope, RouteType,
+        };
+
+        let prefix = v6(128);
+        let addr = match prefix {
+            Prefix::V6(p) => p.addr,
+            Prefix::V4(_) => unreachable!(),
+        };
+        let make_v6 = |kind: RouteType, metric: u32| {
+            let mut msg = RouteMessage::default();
+            msg.header = RouteHeader {
+                address_family: AddressFamily::Inet6,
+                destination_prefix_length: 128,
+                source_prefix_length: 0,
+                tos: 0,
+                table: 254,
+                protocol: RouteProtocol::Bgp,
+                scope: RouteScope::Universe,
+                kind,
+                flags: RouteFlags::default(),
+            };
+            msg.attributes
+                .push(RouteAttribute::Destination(RouteAddress::Inet6(addr)));
+            msg.attributes.push(RouteAttribute::Priority(metric));
+            msg
+        };
+
+        // Foreign unicast proto bgp at metric 1024 plus an unrelated blackhole
+        // proto bgp at metric 2048 must NOT count as our metric-1024 marker.
+        let entries = vec![
+            kernel_route_entry(&make_v6(RouteType::Unicast, IPV6_BLACKHOLE_METRIC)).unwrap(),
+            kernel_route_entry(&make_v6(RouteType::BlackHole, 2048)).unwrap(),
+        ];
+        let presences = presence_by_prefix(&entries);
+        assert_eq!(
+            presences.get(&prefix),
+            Some(&KernelRoutePresence::Foreign),
+            "metric-2048 discard must not authorize deleting a metric-1024 foreign unicast row"
+        );
+
+        // Our own metric-1024 blackhole beside a foreign unicast at metric 20
+        // still dominates as Marker.
+        let owned_entries = vec![
+            kernel_route_entry(&make_v6(RouteType::Unicast, 20)).unwrap(),
+            kernel_route_entry(&make_v6(RouteType::BlackHole, IPV6_BLACKHOLE_METRIC)).unwrap(),
+        ];
+        assert_eq!(
+            presence_by_prefix(&owned_entries).get(&prefix),
+            Some(&KernelRoutePresence::Marker),
+            "metric-1024 blackhole must still dominate foreign rows at other metrics"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_deletes_confirmed_ipv4_without_dump_and_bounds_ipv6_dump_within_budget() {
+        let prefix_v4 = v4(32);
+        let prefix_v6 = v6(128);
+        let (dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let mut fib = FakeFib::default();
+        let mut state = ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            ownership,
+        );
+
+        pass(&mut state, &mut fib, blackholed(&[prefix_v4, prefix_v6])).await;
+        assert!(state.owned.contains_key(&prefix_v4));
+        assert!(state.owned.contains_key(&prefix_v6));
+
+        // Simulate a slow/hanging kernel dump during shutdown.
+        fib.hang_dump = true;
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        tokio::time::timeout(
+            SHUTDOWN_TIMEOUT,
+            drain_owned(&mut fib, &metrics, &mut state),
+        )
+        .await
+        .expect("shutdown drain must complete within SHUTDOWN_TIMEOUT even if dump hangs");
+
+        assert_eq!(
+            fib.remove_calls,
+            vec![prefix_v4],
+            "confirmed IPv4 route must be deleted without waiting for a dump, and IPv6 must not be blindly deleted"
+        );
+        assert!(!state.owned.contains_key(&prefix_v4));
+        assert!(state.owned.contains_key(&prefix_v6));
+        assert!(state.ownership.prefixes.contains(&prefix_v6));
+        assert!(
+            !state.ownership.prefixes.contains(&prefix_v4),
+            "IPv4 receipt must be released after confirmed delete"
+        );
+        assert!(receipt_file(dir.path()).contains(&format!("\"{prefix_v6}\"")));
+        assert!(!receipt_file(dir.path()).contains(&format!("\"{prefix_v4}\"")));
+        assert!(
+            fib.resets >= 1,
+            "timed-out shutdown dump must retire the request socket"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_cancels_in_flight_reconcile_dump_retires_socket_and_drains_within_budget() {
+        let prefix_v4 = v4(32);
+        let prefix_v6 = v6(128);
+        let entered_hang = Arc::new(tokio::sync::Notify::new());
+        let remove_log = Arc::new(Mutex::new(Vec::new()));
+        let reset_counter = Arc::new(AtomicUsize::new(0));
+        let fib = FakeFib {
+            hang_dump_on_call: Some((2, entered_hang.clone())),
+            remove_log: Some(remove_log.clone()),
+            reset_counter: Some(reset_counter.clone()),
+            ..FakeFib::default()
+        };
+        let (rib_tx, _count, _event_tx) = rib_with_events(blackholed(&[prefix_v4, prefix_v6]));
+        let (status_tx, mut status_rx) = watch::channel(Vec::new());
+        let shutdown = CancellationToken::new();
+        let handle = spawn_with_fib(
+            enabled(),
+            rib_tx.clone(),
+            rib_tx,
+            fib,
+            BgpMetrics::with_registry(Registry::new()),
+            status_tx,
+            shutdown,
+            OwnershipState::ephemeral([]),
+        );
+
+        // Wait for the initial reconcile pass to install both routes.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while status_rx.borrow().len() < 2 {
+                status_rx.changed().await.unwrap();
+            }
+        })
+        .await
+        .unwrap();
+
+        // Advance to the periodic 30s pass whose dump (call #2) hangs forever.
+        tokio::time::advance(RECONCILE_INTERVAL).await;
+        tokio::time::timeout(Duration::from_secs(1), entered_hang.notified())
+            .await
+            .expect("second reconcile pass should enter hanging dump");
+
+        // Trigger shutdown while reconcile_once is blocked inside fib.dump().
+        let started = tokio::time::Instant::now();
+        handle.shutdown().await;
+        assert!(
+            started.elapsed() < SHUTDOWN_TIMEOUT,
+            "shutdown must interrupt in-flight reconcile dump and drain before SHUTDOWN_TIMEOUT (elapsed {:?})",
+            started.elapsed()
+        );
+        assert!(
+            reset_counter.load(Ordering::SeqCst) >= 1,
+            "interrupted reconcile dump must retire the request socket"
+        );
+        let removed = remove_log.lock().unwrap().clone();
+        assert!(
+            removed.contains(&prefix_v4) && removed.contains(&prefix_v6),
+            "shutdown drain after interrupted reconcile dump must remove both owned routes: {removed:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn dump_failure_surfaces_deferred_withdrawal_and_clears_on_recovery() {
+        let prefix = v6(128);
+        let (_dir, _pinned, ownership) = durable_ownership(owned_state::FaultPoint::None);
+        let mut fib = FakeFib::default();
+        let mut state = ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            ownership,
+        );
+
+        pass(&mut state, &mut fib, blackholed(&[prefix])).await;
+        assert!(state.owned.contains_key(&prefix));
+
+        // Withdraw BGP route while kernel dump fails: status must still surface
+        // the retained discard as failed/dump_failed.
+        fib.fail_dump = Some("netlink dump down".to_string());
+        let degraded = pass(&mut state, &mut fib, Vec::new()).await;
+        assert_eq!(
+            degraded.len(),
+            1,
+            "deferred withdrawal must remain visible: {degraded:?}"
+        );
+        assert_eq!(degraded[0].prefix, prefix);
+        assert_eq!(degraded[0].state, BlackholeState::Failed);
+        assert_eq!(degraded[0].reason, "dump_failed");
+        assert_eq!(
+            fib.remove_calls.len(),
+            0,
+            "degraded pass must not remove without dump: {:?}",
+            fib.remove_calls
+        );
+
+        // Next good dump withdraws the route and clears status.
+        fib.fail_dump = None;
+        let recovered = pass(&mut state, &mut fib, Vec::new()).await;
+        assert_eq!(fib.remove_calls, vec![prefix]);
+        assert!(
+            recovered.is_empty(),
+            "status must clear once deferred withdrawal succeeds: {recovered:?}"
+        );
+        assert!(state.owned.is_empty());
+    }
+
     /// Marker identity without private receipt authority stays foreign.
     #[tokio::test]
     async fn unreceipted_marker_row_is_not_claimed() {
@@ -5661,9 +6021,19 @@ pub(super) mod tests {
         );
         assert_eq!(fib.install_calls.len(), 0);
         assert!(!adoption.swept, "sweep must wait for a successful dump");
-        assert_eq!(statuses.len(), 1);
-        assert_eq!(statuses[0].state, BlackholeState::Failed);
-        assert_eq!(statuses[0].reason, "dump_failed");
+        assert_eq!(
+            statuses.len(),
+            2,
+            "both desired and deferred stale routes must appear: {statuses:?}"
+        );
+        assert!(
+            statuses
+                .iter()
+                .all(|s| s.state == BlackholeState::Failed && s.reason == "dump_failed"),
+            "all degraded statuses must report failed/dump_failed: {statuses:?}"
+        );
+        assert!(statuses.iter().any(|s| s.prefix == desired));
+        assert!(statuses.iter().any(|s| s.prefix == stale));
         let failures = counter_value(
             &metrics,
             "bgp_blackhole_discard_kernel_failures_total",
@@ -5785,9 +6155,9 @@ pub(super) mod tests {
         }
     }
 
-    async fn pass(
+    async fn pass<F: BlackholeFib>(
         state: &mut ReconcilerState,
-        fib: &mut FakeFib,
+        fib: &mut F,
         routes: Vec<Route>,
     ) -> Vec<BlackholeStatus> {
         let metrics = BgpMetrics::with_registry(Registry::new());
@@ -6583,5 +6953,160 @@ pub(super) mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn query_ipv6_blackhole_metric(
+        fib: &mut LinuxBlackholeFib,
+        v6_addr: Ipv6Addr,
+    ) -> Option<u32> {
+        use futures::StreamExt;
+        use netlink_packet_route::RouteNetlinkMessage;
+        use netlink_packet_route::route::{RouteAddress, RouteAttribute, RouteType};
+        use rtnetlink::RouteMessageBuilder;
+        use rtnetlink::packet_core::NetlinkPayload;
+
+        let handle = fib.request_handle().expect("request handle");
+        let query = RouteMessageBuilder::<Ipv6Addr>::new().build();
+        let responses = crate::netlink_request::request_dump(&handle, "IPv6 route", query)
+            .expect("request dump");
+        let mut responses = std::pin::pin!(responses);
+        let mut reported_metric = None;
+        while let Some(response) = responses.next().await {
+            if let Some(terminal) = crate::netlink_request::dump_terminal(&response, "IPv6 route") {
+                terminal.expect("dump terminal");
+                break;
+            }
+            if let NetlinkPayload::InnerMessage(RouteNetlinkMessage::NewRoute(msg)) =
+                response.payload
+                && msg.header.kind == RouteType::BlackHole
+                && msg.header.destination_prefix_length == 128
+                && msg.attributes.iter().any(|attr| {
+                    matches!(
+                        attr,
+                        RouteAttribute::Destination(RouteAddress::Inet6(a)) if *a == v6_addr
+                    )
+                })
+            {
+                reported_metric = msg.attributes.iter().find_map(|attr| match attr {
+                    RouteAttribute::Priority(priority) => Some(*priority),
+                    _ => None,
+                });
+            }
+        }
+        reported_metric
+    }
+
+    /// Privileged netns proof:
+    /// 1. Linux reports `RTA_PRIORITY = 1024` (`IPV6_BLACKHOLE_METRIC`) on our
+    ///    installed IPv6 discard row.
+    /// 2. IPv4 `RTM_DELROUTE` with `RTN_BLACKHOLE` does not delete a foreign
+    ///    IPv4 unicast `proto bgp` row (even without a dump before delete).
+    /// 3. IPv6 unicast `proto bgp metric 1024` plus an unrelated `blackhole
+    ///    proto bgp metric 2048` row does not authorize deleting the metric-1024
+    ///    foreign unicast row.
+    #[cfg(target_os = "linux")]
+    fn setup_blackhole_dummy_iface() {
+        ip_cmd(&["link", "add", "dummy0", "type", "dummy"]);
+        ip_cmd(&["link", "set", "dummy0", "up"]);
+        ip_cmd(&["addr", "add", "198.51.100.2/24", "dev", "dummy0"]);
+        ip_cmd(&["-6", "addr", "add", "2001:db8:1::2/64", "dev", "dummy0"]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn netns_blackhole_discard_ipv4_delete_preserves_unicast_and_ipv6_metric_1024() {
+        if !enter_blackhole_netns(
+            "netns_blackhole_discard_ipv4_delete_preserves_unicast_and_ipv6_metric_1024",
+        ) {
+            return;
+        }
+        setup_blackhole_dummy_iface();
+
+        let (v4_prefix, v6_prefix) = (v4(32), v6(128));
+        let (v4_text, v6_text) = ("203.0.113.66/32", "2001:db8::66/128");
+        let Prefix::V6(v6_p) = v6_prefix else {
+            unreachable!()
+        };
+        let metrics = BgpMetrics::with_registry(Registry::new());
+        let mut fib = LinuxBlackholeFib::connect(metrics).expect("netlink connect");
+        let mut state = ReconcilerState::new(
+            enabled(),
+            tokio::time::Instant::now() + Duration::from_hours(1),
+            OwnershipState::ephemeral([]),
+        );
+
+        pass(&mut state, &mut fib, blackholed(&[v4_prefix, v6_prefix])).await;
+        assert!(state.owned.contains_key(&v4_prefix) && state.owned.contains_key(&v6_prefix));
+
+        // 1. Verify Linux reports RTA_PRIORITY = 1024 for our installed IPv6 discard.
+        assert_eq!(
+            query_ipv6_blackhole_metric(&mut fib, v6_p.addr).await,
+            Some(IPV6_BLACKHOLE_METRIC),
+            "kernel must report RTA_PRIORITY = 1024 on our installed IPv6 blackhole row"
+        );
+
+        // 2. Replace IPv4 blackhole with foreign unicast proto bgp, then call
+        //    fib.remove(v4_prefix) directly without a dump.
+        ip_cmd(&["route", "del", "blackhole", v4_text]);
+        ip_cmd(&[
+            "route",
+            "add",
+            v4_text,
+            "via",
+            "198.51.100.1",
+            "proto",
+            "bgp",
+        ]);
+        fib.remove(v4_prefix)
+            .await
+            .expect("IPv4 blackhole delete settles via ESRCH");
+        let v4_rows = ip_cmd(&["-4", "route", "show", "table", "main", v4_text]);
+        assert!(
+            v4_rows.contains("198.51.100.1") && v4_rows.contains("proto bgp"),
+            "{v4_rows}"
+        );
+
+        // 3. Replace IPv6 metric-1024 blackhole with foreign unicast metric 1024
+        //    plus an unrelated blackhole proto bgp at metric 2048.
+        ip_cmd(&["-6", "route", "del", "blackhole", v6_text, "metric", "1024"]);
+        ip_cmd(&[
+            "-6",
+            "route",
+            "add",
+            v6_text,
+            "via",
+            "2001:db8:1::1",
+            "proto",
+            "bgp",
+            "metric",
+            "1024",
+        ]);
+        ip_cmd(&[
+            "-6",
+            "route",
+            "add",
+            "blackhole",
+            v6_text,
+            "proto",
+            "bgp",
+            "metric",
+            "2048",
+        ]);
+        pass(&mut state, &mut fib, Vec::new()).await;
+        assert!(!state.owned.contains_key(&v6_prefix));
+        let v6_rows = ip_cmd(&["-6", "route", "show", "table", "main", v6_text]);
+        assert!(
+            v6_rows
+                .lines()
+                .any(|r| r.contains("2001:db8:1::1") && r.contains("metric 1024")),
+            "{v6_rows}"
+        );
+        assert!(
+            v6_rows
+                .lines()
+                .any(|r| r.contains("blackhole") && r.contains("metric 2048")),
+            "{v6_rows}"
+        );
     }
 }
