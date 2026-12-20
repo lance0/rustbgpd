@@ -450,7 +450,7 @@ prom_scrape() {
 prom_value() {
     local container=${1:?}
     local name=${2:?}
-    prom_scrape "$container" | awk -v n="$name" '$1 == n { print $2; exit }'
+    prom_scrape "$container" | awk -v n="$name" '!found && $1 == n { print $2; found=1 }'
 }
 
 # evpn_df_role{esi=...,vni=...,role=$2} value on $1 (empty if absent).
@@ -520,7 +520,7 @@ drain_gauge() {
     local value
     value=$(prom_scrape "$container" \
         | awk -v r="reason=\"${reason}\"" -v e="esi=\"${ESI}\"" \
-            '$0 ~ /^evpn_es_drained\{/ && index($0, r) && index($0, e) { print $2; exit }')
+            '!found && $0 ~ /^evpn_es_drained\{/ && index($0, r) && index($0, e) { print $2; found=1 }')
     echo "${value:-0}"
 }
 

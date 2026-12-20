@@ -132,7 +132,7 @@ frr_vtysh() {
 
 frr_established_seen() {
     frr_vtysh "show bgp neighbors $RUSTBGPD_IP json" \
-        | grep -q '"bgpState":"Established"'
+        | grep '"bgpState":"Established"' >/dev/null
 }
 
 wait_established() {
@@ -160,15 +160,15 @@ prom_scrape() {
 prom_extract_or_zero() {
     local text="$1" metric="$2" label="${3:-}"
     if [ -n "$label" ]; then
-        printf '%s' "$text" | awk -v m="$metric" -v l="$label" '
+        awk -v m="$metric" -v l="$label" '
             $0 ~ "^"m"\\{" && index($0, l) { print $NF; found=1; exit }
             END { if (!found) { print "0" } }
-        '
+        ' <<<"$text"
     else
-        printf '%s' "$text" | awk -v m="$metric" '
+        awk -v m="$metric" '
             $0 ~ "^"m"( |\\{)" { print $NF; found=1; exit }
             END { if (!found) { print "0" } }
-        '
+        ' <<<"$text"
     fi
 }
 

@@ -47,7 +47,7 @@ fi
 command -v tshark >/dev/null || { echo 'ERROR: host tshark is required' >&2; exit 1; }
 
 peer_established() {
-    docker exec "$1" gobgp neighbor "$2" 2>/dev/null | grep -qi 'establ'
+    docker exec "$1" gobgp neighbor "$2" 2>/dev/null | grep -i 'establ' >/dev/null
 }
 
 peer_down() {

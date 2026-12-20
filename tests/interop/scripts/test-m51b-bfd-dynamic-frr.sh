@@ -82,7 +82,7 @@ rb_flaps() {
 
 bfd_up_gauge() {
     prom_scrape "$RUSTBGPD" | awk -v peer="peer=\"$1\"" '
-        /^bfd_session_up\{/ && index($0, peer) { print $2; exit }'
+        !found && /^bfd_session_up\{/ && index($0, peer) { print $2; found=1 }'
 }
 
 frr_bfd_status() {

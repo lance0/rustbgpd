@@ -1435,7 +1435,7 @@ assert_wire() {
     local paths
     paths=$(bird_tshark -Y "$base" -T fields \
         -e bgp.update.path_attribute.as_path_segment.as4 | tr ',' '\n' | sort -u)
-    if [ -n "$paths" ] && ! echo "$paths" | grep -qx "65500"; then
+    if [ -n "$paths" ] && ! grep -qx "65500" <<<"$paths"; then
         ok "no RS→BIRD UPDATE carries 65500 in any AS_PATH segment (saw: $(echo "$paths" | grep -v '^$' | tr '\n' ' '))"
     else
         fail "AS_PATH wire check failed (segments: $(echo "$paths" | tr '\n' ' '))"

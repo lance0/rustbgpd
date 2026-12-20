@@ -146,11 +146,11 @@ fi
 # Test 3: rustbgpd ListBestEvpnRoutes surfaces the injected Type 5
 log "[test] rustbgpd ListBestEvpnRoutes shows the injected Type 5"
 evpn_json=$(grpc_list_evpn)
-if echo "$evpn_json" | grep -q '"routeType": 5' && echo "$evpn_json" | grep -q "$PREFIX"; then
+if grep -q '"routeType": 5' <<<"$evpn_json" && grep -q "$PREFIX" <<<"$evpn_json"; then
     ok "ListBestEvpnRoutes includes the injected Type 5 prefix"
 else
     fail "ListBestEvpnRoutes missing the injected Type 5"
-    echo "$evpn_json" | head -40 >&2
+    head -40 <<<"$evpn_json" >&2
 fi
 
 # Test 4: FRR receives the Type 5 NLRI into its global EVPN RIB
@@ -167,22 +167,22 @@ fi
 # view is an unambiguous decode signal without correlating fields.
 log "[test] Received Type 5 carries next-hop + route-target"
 detail=$(docker exec "$FRR" vtysh -c "show bgp l2vpn evpn route detail" 2>/dev/null || true)
-if echo "$detail" | grep -q "$PREFIX"; then
-    if echo "$detail" | grep -q "$RUSTBGPD_IP"; then
+if grep -q "$PREFIX" <<<"$detail"; then
+    if grep -q "$RUSTBGPD_IP" <<<"$detail"; then
         ok "next-hop ${RUSTBGPD_IP} preserved on the received Type 5"
     else
         fail "next-hop ${RUSTBGPD_IP} not present on the received Type 5"
-        echo "$detail" | head -40 >&2
+        head -40 <<<"$detail" >&2
     fi
-    if echo "$detail" | grep -q "$RT"; then
+    if grep -q "$RT" <<<"$detail"; then
         ok "route-target ${RT} decoded on the received Type 5"
     else
         fail "route-target ${RT} missing on the received Type 5"
-        echo "$detail" | head -40 >&2
+        head -40 <<<"$detail" >&2
     fi
 else
     fail "FRR route detail does not contain ${PREFIX}"
-    echo "$detail" | head -40 >&2
+    head -40 <<<"$detail" >&2
 fi
 
 # Test 5: withdrawal — DeleteEvpnRoute removes it; FRR drops it
@@ -212,12 +212,12 @@ fi
 
 log "[test] rustbgpd ListBestEvpnRoutes shows the overlay-index gateway"
 evpn_json=$(grpc_list_evpn)
-if echo "$evpn_json" | grep -q "$OVERLAY_PREFIX" \
-    && echo "$evpn_json" | grep -q "\"gateway\": \"$OVERLAY_GATEWAY\""; then
+if grep -q "$OVERLAY_PREFIX" <<<"$evpn_json" \
+    && grep -q "\"gateway\": \"$OVERLAY_GATEWAY\"" <<<"$evpn_json"; then
     ok "ListBestEvpnRoutes includes overlay-index Type 5 gateway ${OVERLAY_GATEWAY}"
 else
     fail "ListBestEvpnRoutes missing overlay-index Type 5 gateway ${OVERLAY_GATEWAY}"
-    echo "$evpn_json" | head -60 >&2
+    head -60 <<<"$evpn_json" >&2
 fi
 
 log "[test] FRR receives the overlay-index Type 5 NLRI"

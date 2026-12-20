@@ -98,10 +98,10 @@ prom_df_role() {
     local container=${1:?} role=${2:?}
     prom_scrape "$container" \
         | awk -v esi="$ESI" -v vni="$VNI" -v role="$role" '
-            $0 ~ /^evpn_df_role\{/ \
+            !found && $0 ~ /^evpn_df_role\{/ \
                 && index($0, "esi=\"" esi "\"") \
                 && index($0, "vni=\"" vni "\"") \
-                && index($0, "role=\"" role "\"") { print $NF; exit }'
+                && index($0, "role=\"" role "\"") { print $NF; found=1 }'
 }
 
 wait_for_role() {
@@ -116,7 +116,7 @@ wait_for_role() {
 frr_sees_both_type4() {
     local out
     out=$(docker exec "$PE2" vtysh -c "show bgp l2vpn evpn route type es" 2>/dev/null || true)
-    echo "$out" | grep -q "$PE1_IP" && echo "$out" | grep -q "$PE2_IP"
+    grep -q "$PE1_IP" <<<"$out" && grep -q "$PE2_IP" <<<"$out"
 }
 
 wait_frr_sees_both_type4() {
@@ -130,10 +130,10 @@ wait_frr_sees_both_type4() {
 frr_reports_preference_df_win() {
     local out
     out=$(docker exec "$PE2" vtysh -c "show evpn es detail" 2>/dev/null || true)
-    echo "$out" | grep -qiE 'DF status:[[:space:]]*df' \
-        && echo "$out" | grep -qiE 'DF preference:[[:space:]]*200' \
-        && echo "$out" | grep -qiE 'df_alg:[[:space:]]*preference' \
-        && echo "$out" | grep -qiE 'df_pref:[[:space:]]*100'
+    grep -qiE 'DF status:[[:space:]]*df' <<<"$out" \
+        && grep -qiE 'DF preference:[[:space:]]*200' <<<"$out" \
+        && grep -qiE 'df_alg:[[:space:]]*preference' <<<"$out" \
+        && grep -qiE 'df_pref:[[:space:]]*100' <<<"$out"
 }
 
 wait_frr_reports_preference_df_win() {

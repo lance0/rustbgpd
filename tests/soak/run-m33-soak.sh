@@ -283,12 +283,12 @@ while true; do
         echo "ERROR: RR never reached ${EXPECTED_TOTAL} EVPN routes within $((CONVERGE_TIMEOUT + 30))s" >&2
         docker cp "${MONITOR}:/tmp/monitor.log" "$RUN_DIR/monitor-pre-converge.log" 2>/dev/null || true
         last_count=$(curl -s --max-time 5 "http://${RR_IP}:9179/metrics" 2>/dev/null \
-            | awk '/^bgp_rib_loc_prefixes\{family="l2vpn_evpn"\}/ { print $2; exit }')
+            | awk '!found && /^bgp_rib_loc_prefixes\{family="l2vpn_evpn"\}/ { print $2; found=1 }')
         echo "ERROR: last observed Loc-RIB EVPN count: ${last_count:-<none>}" >&2
         exit 2
     fi
     rib_count=$(curl -s --max-time 5 "http://${RR_IP}:9179/metrics" 2>/dev/null \
-        | awk '/^bgp_rib_loc_prefixes\{family="l2vpn_evpn"\}/ { print $2; exit }')
+        | awk '!found && /^bgp_rib_loc_prefixes\{family="l2vpn_evpn"\}/ { print $2; found=1 }')
     # Strip a Prometheus-style trailing ".0" for integer comparison.
     rib_count_int=${rib_count%.*}
     if [ -n "$rib_count_int" ] && [ "$rib_count_int" -ge "$EXPECTED_TOTAL" ] 2>/dev/null; then
@@ -431,7 +431,7 @@ log "[stage 6] waiting up to ${MONITOR_EXIT_TIMEOUT}s for monitor binary to exit
 # observing that evpn-monitor is no longer in the container's process list.
 monitor_wait_deadline=$(( $(date +%s) + MONITOR_EXIT_TIMEOUT ))
 while [ "$(date +%s)" -lt "$monitor_wait_deadline" ]; do
-    if ! docker top "$MONITOR" 2>/dev/null | grep -q evpn-monitor; then
+    if ! docker top "$MONITOR" 2>/dev/null | grep evpn-monitor >/dev/null; then
         log "monitor exited"
         break
     fi

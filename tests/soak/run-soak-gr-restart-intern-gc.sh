@@ -81,7 +81,7 @@ require_container() {
 
 daemon_running() {
     docker exec "$RUSTBGPD" sh -c 'cat /proc/[0-9]*/comm 2>/dev/null' \
-        | grep -qx rustbgpd
+        | grep -x rustbgpd >/dev/null
 }
 
 # The soak topology launches the container with `cmd: sleep infinity`;
@@ -126,10 +126,10 @@ prom_extract_required() {
         printf 'nan'
         return
     fi
-    printf '%s' "$text" | awk -v m="$metric" '
+    awk -v m="$metric" '
         $0 ~ "^"m"( |\\{)" { print $NF; found=1; exit }
         END { if (!found) { print 0 } }
-    '
+    ' <<<"$text"
 }
 
 # Sum all per-peer series of a labeled gauge from a scraped /metrics blob.
@@ -152,12 +152,12 @@ container_rss_mb() {
 
 frr_established_seen() {
     docker exec "$FRR" vtysh -c "show bgp neighbors $RUSTBGPD_IP json" 2>/dev/null \
-        | grep -q '"bgpState":"Established"'
+        | grep '"bgpState":"Established"' >/dev/null
 }
 
 frr_bgpd_running() {
     docker exec "$FRR" sh -c 'cat /proc/[0-9]*/comm 2>/dev/null' \
-        | grep -qx bgpd
+        | grep -x bgpd >/dev/null
 }
 
 wait_established() {

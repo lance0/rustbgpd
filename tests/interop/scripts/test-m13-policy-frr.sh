@@ -152,7 +152,7 @@ test_export_deny() {
     local frr_b_routes
     frr_b_routes=$(docker exec "$FRR_B" vtysh -c "show bgp ipv4 unicast json" 2>/dev/null)
 
-    if echo "$frr_b_routes" | grep -q "10.10.0.0"; then
+    if grep -q "10.10.0.0" <<<"$frr_b_routes"; then
         fail "10.10.0.0/16 should be denied but appeared on FRR-B"
     else
         ok "10.10.0.0/16 correctly denied to FRR-B"
@@ -160,7 +160,7 @@ test_export_deny() {
 
     # 192.168.1.0 and 192.168.2.0 should be present
     for prefix in "192.168.1.0" "192.168.2.0"; do
-        if echo "$frr_b_routes" | grep -q "$prefix"; then
+        if grep -q "$prefix" <<<"$frr_b_routes"; then
             ok "$prefix/24 present on FRR-B"
         else
             fail "$prefix/24 missing on FRR-B"
@@ -283,7 +283,7 @@ test_export_strips_non_transitive_extended_communities() {
     # Verify rustbgpd Loc-RIB retains both
     local best
     best=$(grpc_list_best)
-    if echo "$best" | grep -q "$transitive_ec" && echo "$best" | grep -q "$non_transitive_ec"; then
+    if grep -q "$transitive_ec" <<<"$best" && grep -q "$non_transitive_ec" <<<"$best"; then
         ok "rustbgpd Loc-RIB retains both transitive and non-transitive extended communities"
     else
         fail "rustbgpd Loc-RIB missing one or both extended communities"

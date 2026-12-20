@@ -136,7 +136,7 @@ type5_entry=$(echo "$evpn_json" | jq -c --arg p "$TENANT_PREFIX" \
     '.routes[]? | select(.routeType == 5 and .prefix == $p)' 2>/dev/null | head -1)
 if [ -z "$type5_entry" ]; then
     fail "rustbgpd has no Type 5 entry for $TENANT_PREFIX"
-    echo "$evpn_json" | head -40 >&2
+    head -40 <<<"$evpn_json" >&2
 else
     ok "Type 5 entry present for $TENANT_PREFIX"
 

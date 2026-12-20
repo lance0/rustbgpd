@@ -204,13 +204,13 @@ prom_extract() {
     # present. Callers fall back to NaN in the CSV.
     local text="$1" metric="$2" label="${3:-}"
     if [ -n "$label" ]; then
-        printf '%s' "$text" | awk -v m="$metric" -v l="$label" '
+        awk -v m="$metric" -v l="$label" '
             $0 ~ "^"m"\\{" && index($0, l) { print $NF; exit }
-        '
+        ' <<<"$text"
     else
-        printf '%s' "$text" | awk -v m="$metric" '
+        awk -v m="$metric" '
             $0 ~ "^"m"( |\\{)" { print $NF; exit }
-        '
+        ' <<<"$text"
     fi
 }
 
@@ -343,7 +343,7 @@ dump_session_state_on_failure() {
         # signal we need when sessions never reach Established).
         matched="$( (printf '%s\n' "$prom" \
             | grep -E '^bgp_session_(established|state_transitions|flaps)_total\{' \
-            || true) | sort | head -40 )"
+            || true) | sort | sed -n '1,40p' )"
         if [ -z "$matched" ]; then
             log "  (no bgp_session_* rows present in scrape)"
         else

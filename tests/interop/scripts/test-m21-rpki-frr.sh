@@ -85,7 +85,7 @@ wait_rpki_validation() {
         local routes
         routes=$(grpc_list_received)
         # Check if any route has "valid" or "invalid" state (not just "not_found")
-        if echo "$routes" | grep -q '"validationState": "valid"'; then
+        if grep -q '"validationState": "valid"' <<<"$routes"; then
             ok "RPKI validation states populated (attempt $i)"
             return 0
         fi
@@ -120,7 +120,7 @@ resp = json.load(sys.stdin)
 print(resp.get('prometheusText', ''))
 " 2>/dev/null || true)
 
-    if echo "$metrics" | grep -q "rpki"; then
+    if grep -q "rpki" <<<"$metrics"; then
         ok "RPKI metrics present in Prometheus output"
     else
         log "No RPKI-specific Prometheus metrics found (may be named differently)"

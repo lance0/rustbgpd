@@ -255,7 +255,7 @@ print(peer["connectionsEstablished"], peer["connectionsDropped"])'
 
 frr_established() {
     frr_vtysh "show bgp neighbors 10.0.0.1 json" 10 2>/dev/null \
-        | grep -q '"bgpState":"Established"'
+        | grep '"bgpState":"Established"' >/dev/null
 }
 
 # Poll $1 (local_state or frr_state) until it reads $2 absent; print the
