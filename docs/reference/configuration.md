@@ -609,7 +609,7 @@ permit-all by omission is indistinguishable from an oversight.
 - `bgp_rfc8212_missing_import_policy{peer}` /
   `bgp_rfc8212_missing_export_policy{peer}` are 0/1 per direction.
 - `rbgp doctor` fails `peer.<addr>.rfc8212_policy` for a missing direction.
-- `rbgp rib advertised <peer> --explain` reports the reserved export deny as
+- `rbgp rib --prefix <cidr> advertised <peer> --explain` reports the reserved export deny as
   the `rfc8212_missing_export_policy` gate, not as `policy_denied`.
 
 `/readyz` stays green: a peer without operator policy is a configuration state
@@ -2476,6 +2476,10 @@ provenance does not change if a more-specific range is later removed while the
 session remains established; it is not recomputed from the current
 longest-prefix matcher.
 
+This example shows range matching only. It leaves the eBGP policy posture
+and both policy chains implicit, so `--check` warns and `--check --strict`
+fails. Set the posture and attach import and export policies before use.
+
 ```toml
 [global]
 asn = 65001
@@ -3636,12 +3640,18 @@ reports `cluster_id (derived)` as restart-required until then. iBGP-learned
 routes from clients are reflected to all iBGP peers, while routes from
 non-clients go to clients only.
 
+<!-- reflector-config:unicast -->
+
 ```toml
 [global]
 asn = 65001
 router_id = "10.0.0.1"
 listen_port = 179
 cluster_id = "10.0.0.1"    # enables route reflector mode
+ebgp_requires_policy = true
+
+[global.telemetry]
+log_format = "json"
 
 [[neighbors]]
 address = "10.0.0.2"
