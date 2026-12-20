@@ -2756,7 +2756,7 @@ mod linux {
         // Fill it before registering with Tokio so there is no cached writable
         // edge. A duplicate descriptor lets the test release the buffer later.
         fn full_bfd_socket(dst: SocketAddr) -> (FamilySockets, std::net::UdpSocket) {
-            let tx = tx_socket(false, None).unwrap();
+            let tx = tx_socket(dst.is_ipv6(), None).unwrap();
             let socket = socket2::SockRef::from(&tx);
             socket.set_send_buffer_size(2048).unwrap();
             let payload = [0; 8192];
@@ -2766,47 +2766,127 @@ mod linux {
                 .unwrap();
             let release = tx.try_clone().unwrap();
             let pair = FamilySockets {
-                rx: tokio::net::UdpSocket::from_std(super::rx_socket(false, 0).unwrap()).unwrap(),
+                rx: tokio::net::UdpSocket::from_std(super::rx_socket(dst.is_ipv6(), 0).unwrap())
+                    .unwrap(),
                 tx: tokio::net::UdpSocket::from_std(tx).unwrap(),
             };
             (pair, release)
         }
 
-        #[tokio::test(start_paused = true)]
-        async fn bfd_full_ipv4_sockets_do_not_stop_ipv6_timers_or_reload() {
+        async fn expect_poll_answer(receiver: &tokio::net::UdpSocket, actor: SocketAddr) {
+            // By the third periodic packet every blocked timer has fired,
+            // regardless of jitter. Use the advertised discriminator to bring
+            // the healthy session Up and require a Final outside its timer.
+            let mut buf = [0; 64];
+            for _ in 0..3 {
+                assert_eq!(receiver.recv(&mut buf).await.unwrap(), 24);
+            }
+            let local = ControlPacket::decode(&buf[..24]).unwrap().my_discriminator;
+            let mut poll = control_packet(77);
+            poll.state = SessionState::Init;
+            poll.your_discriminator = local;
+            poll.poll = true;
+            let peer = tx_socket(actor.is_ipv6(), None).unwrap();
+            peer.send_to(&poll.encode(), actor).unwrap();
+            loop {
+                let len = receiver.recv(&mut buf).await.unwrap();
+                let answer = ControlPacket::decode(&buf[..len]).unwrap();
+                if answer.final_bit {
+                    assert!(!answer.poll);
+                    assert_eq!(answer.state, SessionState::Up);
+                    assert_eq!(answer.your_discriminator, poll.my_discriminator);
+                    return;
+                }
+            }
+        }
+
+        async fn expect_transmit_recovery(
+            sink: &tokio::net::UdpSocket,
+            releases: &[std::net::UdpSocket],
+        ) {
+            let dst = sink.local_addr().unwrap();
+            let mut buf = [0; 64];
+            for socket in releases {
+                socket.send_to(&[0], dst).unwrap();
+            }
+            for _ in releases {
+                assert_eq!(sink.recv(&mut buf).await.unwrap(), buf.len());
+            }
+            let mut sources = std::collections::HashSet::new();
+            while sources.len() < releases.len() {
+                let (len, from) = sink.recv_from(&mut buf).await.unwrap();
+                assert_eq!(len, 24);
+                sources.insert(from.port());
+            }
+        }
+
+        fn assert_transmit_drops(metrics: &rustbgpd_telemetry::BgpMetrics, blocked: usize) {
+            let drops = metrics
+                .registry()
+                .gather()
+                .into_iter()
+                .find(|family| family.name() == "bfd_transmit_drops_total")
+                .unwrap();
+            let minimum = if blocked == 2 { 2.0 } else { 1.0 };
+            assert!(drops.get_metric()[0].get_counter().get_value() >= minimum);
+        }
+
+        async fn check_bfd_backpressure(blocked: &str, healthy: &str) {
             use super::*;
             use tokio::time::timeout;
 
-            let Ok(receiver) = UdpSocket::bind("[::1]:0").await else {
-                eprintln!("skipping: host has no usable IPv6 loopback");
-                return;
-            };
-            let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let sink = UdpSocket::bind((blocked, 0)).await.unwrap();
             let dst = sink.local_addr().unwrap();
-            let (single, release_single) = full_bfd_socket(dst);
+            let receiver = UdpSocket::bind((healthy, 0)).await.unwrap();
+            let mut live = reload_params(healthy, 1);
+            live.destination = receiver.local_addr().unwrap();
+            let pair = loopback_family_sockets(live.peer.is_ipv6()).unwrap();
+            enable_recv_ttl(pair.rx.as_raw_fd(), live.peer.is_ipv6()).unwrap();
+            let actor = pair.rx.local_addr().unwrap();
+            pair.tx.writable().await.unwrap();
+
+            // The IPv4-only case blocks multihop but keeps single-hop live.
+            // Across families block both modes on the same loopback sink.
             let (multi, release_multi) = full_bfd_socket(dst);
-            let v6 = loopback_family_sockets(true).unwrap();
-            v6.tx.writable().await.unwrap();
+            let mut remote = reload_params(
+                if dst.is_ipv6() {
+                    "2001:db8::2"
+                } else {
+                    "127.0.0.2"
+                },
+                1,
+            );
+            remote.multihop = true;
+            remote.destination = dst;
+            let mut sessions = vec![live, remote];
+            let mut releases = vec![release_multi];
+            let single = (blocked != healthy).then(|| {
+                let (single, release) = full_bfd_socket(dst);
+                releases.push(release);
+                let mut peer = reload_params(blocked, 1);
+                peer.destination = dst;
+                sessions.push(peer);
+                single
+            });
+            let (v4, v6) = if actor.is_ipv6() {
+                (single, Some(pair))
+            } else {
+                (Some(pair), single)
+            };
+            let (multi_v4, multi_v6) = if dst.is_ipv6() {
+                (None, Some(multi))
+            } else {
+                (Some(multi), None)
+            };
             let prepared = PreparedRuntime {
-                single_hop: Some(RuntimeSockets {
-                    v4: Some(single),
-                    v6: Some(v6),
-                }),
+                single_hop: Some(RuntimeSockets { v4, v6 }),
                 multihop: Some(RuntimeSockets {
-                    v4: Some(multi),
-                    v6: None,
+                    v4: multi_v4,
+                    v6: multi_v6,
                 }),
             };
-            let mut first = reload_params("127.0.0.1", 1);
-            first.destination = dst;
-            let mut second = reload_params("127.0.0.2", 1);
-            second.multihop = true;
-            second.destination = dst;
-            let mut healthy = reload_params("::1", 1);
-            healthy.destination = receiver.local_addr().unwrap();
-            let desired = BfdRuntimeConfig {
-                sessions: vec![first, second, healthy],
-            };
+            let count = sessions.len();
+            let desired = BfdRuntimeConfig { sessions };
             let (_desired_tx, desired_rx) = watch::channel(desired.clone());
             let (reload_tx, reload_rx) = mpsc::channel(1);
             let (status_tx, _status_rx) = watch::channel(Vec::new());
@@ -2823,15 +2903,8 @@ mod linux {
                 CancellationToken::new(),
                 reload_rx,
             );
-            // Even if the first send is immediate, both IPv4 sockets have
-            // had to send by the third IPv6 packet, regardless of jitter.
-            let mut buf = [0; 64];
-            let timers = timeout(Duration::from_secs(4), async {
-                for _ in 0..3 {
-                    assert_eq!(receiver.recv(&mut buf).await.unwrap(), 24);
-                }
-            })
-            .await;
+            let timers =
+                timeout(Duration::from_secs(4), expect_poll_answer(&receiver, actor)).await;
             let (reply, applied) = oneshot::channel();
             reload_tx
                 .send(BfdReloadCommand {
@@ -2842,36 +2915,37 @@ mod linux {
                 .await
                 .unwrap();
             let ack = timeout(Duration::from_millis(200), applied).await;
-            assert!(ack.is_ok(), "reload stalled; IPv6 timers: {timers:?}");
-            assert_eq!(ack.unwrap().unwrap().len(), 3);
-            timers.expect("IPv6 periodic transmissions stopped");
-            let drops = metrics
-                .registry()
-                .gather()
-                .into_iter()
-                .find(|family| family.name() == "bfd_transmit_drops_total")
-                .unwrap();
-            assert!(drops.get_metric()[0].get_counter().get_value() >= 2.0);
+            assert!(
+                ack.is_ok(),
+                "reload stalled; {healthy} progress: {timers:?}"
+            );
+            assert_eq!(ack.unwrap().unwrap().len(), count);
+            timers.expect("healthy session stopped transmitting or answering Poll");
+            assert_transmit_drops(&metrics, releases.len());
 
-            // Flush the two corked datagrams. Subsequent timers must still
-            // transmit on both sockets, without another configuration change.
-            for socket in [&release_single, &release_multi] {
-                socket.send_to(&[0], dst).unwrap();
-            }
-            for _ in 0..2 {
-                assert_eq!(sink.recv(&mut buf).await.unwrap(), buf.len());
-            }
-            let mut sources = HashSet::new();
-            timeout(Duration::from_secs(3), async {
-                while sources.len() < 2 {
-                    let (len, from) = sink.recv_from(&mut buf).await.unwrap();
-                    assert_eq!(len, 24);
-                    sources.insert(from.port());
-                }
-            })
+            // Include the corked datagrams in the same deadline as recovery.
+            timeout(
+                Duration::from_secs(3),
+                expect_transmit_recovery(&sink, &releases),
+            )
             .await
-            .expect("both IPv4 timers must resume sending");
+            .expect("all blocked timers must resume sending");
             handle.shutdown().await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bfd_full_multihop_socket_keeps_ipv4_single_hop_live() {
+            check_bfd_backpressure("127.0.0.1", "127.0.0.1").await;
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn bfd_full_sockets_keep_the_other_family_live_in_both_directions() {
+            if std::net::UdpSocket::bind("[::1]:0").is_err() {
+                eprintln!("skipping cross-family cases: no usable IPv6 loopback");
+                return;
+            }
+            check_bfd_backpressure("127.0.0.1", "::1").await;
+            check_bfd_backpressure("::1", "127.0.0.1").await;
         }
 
         #[tokio::test]
