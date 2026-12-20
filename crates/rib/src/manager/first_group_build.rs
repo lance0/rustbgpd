@@ -337,6 +337,9 @@ impl RibManager {
         let threshold = self.first_group_build_min_routes;
         #[cfg(not(test))]
         let threshold = super::INITIAL_DUMP_DEFER_MIN_ROUTES;
+        // Waiting for a stale prepared table to retire is still pre-acceptance:
+        // replay rechecks a closed forward reply and skips the batch before
+        // installing a reload build or any candidate policy.
         if self.loc_rib.len() >= threshold
             && self.pending_clean_policy_transition.is_none()
             && !self.unicast_release_partial()

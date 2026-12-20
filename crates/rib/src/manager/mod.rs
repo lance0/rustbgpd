@@ -9461,29 +9461,30 @@ impl RibManager {
                             RibPolicyTransitionOutcome::Committed
                         };
                         manager.finish_policy_transition_observability(transition, member_count, done.elapsed());
-                        let prepared_batch = (shared == 0 && done.deferred_matches_prepared)
-                            .then(|| done.preparation.map(crate::update::CohortPreparation::id))
-                            .flatten()
-                            .filter(|id| {
-                                manager.prepared_clean_batch == Some(*id)
-                                    && manager.completed_memberless_optional().is_some()
-                            });
-                        if prepared_batch.is_none()
+                        if shared != 0
                             && let Some(id) = done.preparation.map(crate::update::CohortPreparation::id)
                         {
-                            if shared != 0 {
-                                manager.prepared_clean_batch.take_if(|owner| *owner == id);
-                            } else {
-                                manager.settle_prepared_clean_batch(id);
-                            }
+                            manager.prepared_clean_batch.take_if(|owner| *owner == id);
                         }
                         let batch = done.source_batch;
+                        let mut deferred_prepared_batch = None;
                         let outcome = if let Some((first, exemplar)) = done.yielded() {
                             crate::update::ExportPolicyCohortOutcome::Yielded { first, exemplar }
                         } else if deferred.is_empty() {
                             crate::update::ExportPolicyCohortOutcome::Committed
                         } else {
-                            crate::update::ExportPolicyCohortOutcome::CommittedExcept { peers: deferred, prepared_batch }
+                            deferred_prepared_batch = done
+                                .preparation
+                                .map(crate::update::CohortPreparation::id)
+                                .filter(|id| {
+                                    shared == 0
+                                        && manager.prepared_clean_batch == Some(*id)
+                                        && manager.completed_memberless_optional().is_some()
+                                });
+                            crate::update::ExportPolicyCohortOutcome::CommittedExcept {
+                                peers: deferred,
+                                prepared_batch: deferred_prepared_batch,
+                            }
                         };
                         restore_reply = done.take_restore_commit(manager);
                         done.retire_inputs(manager);
@@ -9494,7 +9495,7 @@ impl RibManager {
                             Self::record_policy_source_batch(batch_id, usize::from(shared != 0), if shared == 0 { "deferred" } else { "committed" });
                         }
                         if let Some(reply) = reply {
-                            closed_settle_batch = prepared_batch;
+                            closed_settle_batch = deferred_prepared_batch;
                             terminal_reply = Some((reply, Ok(outcome)));
                         }
                         manager.post_commit_query_trace = Some(PostCommitQueryTrace {

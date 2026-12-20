@@ -2181,12 +2181,17 @@ async fn mixed_profile_occupied_lower_gid_discards_prepared_table_in_pages_as_on
     }
 }
 
-/// 7d. Rule 2 (`CommittedExcept` with `shared == 0`): when all movers are
-/// deferred limited peers spanning mixed profiles (not all mapping to the
-/// prepared destination), Clean returns `prepared_batch: None` and settles the
-/// prepared table in pages immediately instead of handing it back or leaking it.
+/// 7d. `CommittedExcept` (`shared == 0`, every mover deferred): matches `main`
+/// by returning `prepared_batch: Some(id)` even for mixed profiles so the
+/// paced walk reuses the prepared iBGP table on the first mover (0 builds, 0
+/// staged rows) and builds only the eBGP destination across the whole walk
+/// (1 build, `ROWS` staged rows, not 2 builds), then settles cleanly.
 #[tokio::test]
-async fn all_deferred_mixed_profile_settles_prepared_table_in_pages_and_returns_none() {
+#[expect(
+    clippy::too_many_lines,
+    reason = "runs mixed all-deferred setup, paced walk, first-mover and total build counts, settlement, and wire parity"
+)]
+async fn all_deferred_mixed_profile_reuses_prepared_table_through_paced_walk_as_on_main() {
     use crate::manager::tests::outbound_prefix_limits::{apply, limit_config, prepare};
 
     const ROWS: u32 = 4_096;
@@ -2199,11 +2204,11 @@ async fn all_deferred_mixed_profile_settles_prepared_table_in_pages_and_returns_
         mut manager,
         ebgp_peers,
         ibgp_peers,
+        mut writers,
+        mut views,
         ..
     } = mixed_profile_fixture(ROWS, &old, &new, false);
 
-    // Give all four movers outbound prefix limits and mark them dirty so
-    // Classify sets every mover aside (`shared == 0`, `CommittedExcept`).
     let mut all_movers = Vec::with_capacity(4);
     all_movers.extend_from_slice(&ibgp_peers);
     all_movers.extend_from_slice(&ebgp_peers);
@@ -2227,32 +2232,111 @@ async fn all_deferred_mixed_profile_settles_prepared_table_in_pages_and_returns_
         assert!(manager.set_aside_limited_mover(peer, true));
     }
 
-    let work_before = group_work();
     let (reply, mut clean_rx) = oneshot::channel();
     manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
         preparation: Some(CohortPreparation::Initial(batch_id)),
         replacements: batch_replacements(&all_movers, &new),
         reply,
     });
-    let manager = run_clean_to_completion(manager).await;
-    let work_after = group_work();
+    let mut manager = run_clean_to_completion(manager).await;
     assert_eq!(
         clean_rx.try_recv().unwrap().unwrap(),
         ExportPolicyCohortOutcome::CommittedExcept {
-            peers: all_movers,
-            prepared_batch: None,
+            peers: all_movers.clone(),
+            prepared_batch: Some(batch_id),
         },
-        "mixed-profile all-deferred batch must not hand back the prepared table"
+        "all-deferred CommittedExcept must retain prepared_batch for paced-walk settlement as on main"
     );
+
+    // Walk deferred peers through the real actor: iBGP movers first, then eBGP.
+    let (tx, rx) = mpsc::channel(32);
+    manager.rx = rx;
+    let work_before = group_work();
+    let actor = tokio::spawn(manager.run_actor());
+
+    let mut remaining = all_movers;
+    let mut cost = None;
+    let mut first_step_work = None;
+    while !remaining.is_empty() {
+        let (reply, paced_rx) = oneshot::channel();
+        tx.send(RibUpdate::ApplyPacedExportPolicies {
+            replacements: batch_replacements(&remaining, &new),
+            cost,
+            reply,
+        })
+        .await
+        .unwrap();
+        let outcome = paced_rx.await.unwrap().unwrap();
+        if first_step_work.is_none() {
+            first_step_work = Some(group_work());
+        }
+        cost = outcome.cost;
+        remaining = outcome.pending;
+        for (writer, view) in writers.iter_mut().zip(&mut views) {
+            apply_wire_updates(writer, view);
+        }
+    }
+    tx.send(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: ibgp_peers[0],
+        export_policy: Some(new.clone()),
+        prepared_batch: Some(batch_id),
+    })
+    .await
+    .unwrap();
+    drop(tx);
+    let mut manager = actor.await.unwrap();
+    let work_after = group_work();
+    let first_work = first_step_work.expect("at least one paced step");
+
+    // Drain any bounded resync chunks left after channel backpressure on the
+    // 16-slot test writers so we verify the complete final wire view.
+    for _ in 0..64 {
+        for (writer, view) in writers.iter_mut().zip(&mut views) {
+            apply_wire_updates(writer, view);
+        }
+        if manager.dirty_peers.is_empty() {
+            break;
+        }
+        manager.resync_dirty_peers_bounded();
+    }
+    assert!(manager.dirty_peers.is_empty());
+
+    assert_eq!(
+        work_delta(&work_before, &first_work, "synchronous_group_builds"),
+        0,
+        "first iBGP mover must adopt the prepared table with zero builds"
+    );
+    assert_eq!(
+        work_delta(&work_before, &first_work, "group_staged_key"),
+        0,
+        "first iBGP mover must stage zero rows"
+    );
+    assert_eq!(
+        work_delta(&work_before, &work_after, "synchronous_group_builds"),
+        1,
+        "only the eBGP cohort should build a new table across the whole walk (1 build, matching main)"
+    );
+    assert_eq!(
+        work_delta(&work_before, &work_after, "group_staged_key"),
+        ROWS as usize,
+        "only the eBGP table rows should be staged across the whole walk"
+    );
+    assert_eq!(manager.grouped_member_of(ibgp_peers[0]), Some(prepared_gid));
+    assert_eq!(manager.grouped_member_of(ibgp_peers[1]), Some(prepared_gid));
+    assert_eq!(
+        manager.grouped_member_of(ebgp_peers[0]),
+        manager.grouped_member_of(ebgp_peers[1])
+    );
+    assert!(manager.prepared_destination.is_none());
     assert!(manager.prepared_clean_batch.is_none());
-    assert!(
-        work_delta(&work_before, &work_after, "optional_retirement_pages") > 1,
-        "unreturned prepared table must retire in multiple pages through the actor"
-    );
-    assert!(!manager.optional_destination_retirement_active());
-    assert!(!manager.group_ribs.contains_key(&prepared_gid));
     assert_no_memberless_groups(&manager);
     assert!(manager.first_group_slot_available());
+
+    for (writer, view) in writers.iter_mut().zip(&mut views) {
+        apply_wire_updates(writer, view);
+        assert_eq!(view.len(), ROWS as usize);
+        assert!(view[&(Prefix::V4(row(0)), 0)].3.contains(&0xFDE8_2102));
+    }
 }
 
 /// 7e. Rule 3 (group change between single-cohort fallback and authoritative
@@ -2375,4 +2459,121 @@ async fn peer_group_change_after_single_cohort_fallback_retires_and_builds_in_pa
         apply_wire_updates(writer, view);
         assert_eq!(view.len(), (ROWS - DENIED_BLOCK_ROUTES) as usize);
     }
+}
+
+/// 7f. Dropping the authoritative reply receiver while a stale prepared table
+/// is retiring before replay skips the batch (pre-acceptance cancellation),
+/// installs nothing, and leaves the slot free.
+#[tokio::test]
+async fn dropped_receiver_during_stale_prepared_retirement_skips_batch_and_frees_slot() {
+    use crate::manager::first_group_build::authoritative_reload_build_pages;
+
+    const ROWS: u32 = 4_096;
+
+    let old = two_term_filter(0, 0xFDE8_2101);
+    let new = two_term_filter(1, 0xFDE8_2101);
+    let batch_id = NonZeroU64::new(709).unwrap();
+
+    let (mut manager, peers, mut writers) = direct_clean_transition_fixture(&old, 2, 0, None, None);
+    manager.first_group_build_min_routes = 1;
+    let mut views = populate_rows(&mut manager, &mut writers, ROWS);
+    settle_fixture_startup(&mut manager);
+
+    let prepared_gid = prepare_destination_staged(
+        &mut manager,
+        batch_id,
+        peers[0],
+        &new,
+        DestinationPreparation::InventoryRejected,
+    );
+    let (reply, mut clean_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPolicies {
+        preparation: Some(CohortPreparation::Initial(batch_id)),
+        replacements: batch_replacements(&peers, &new),
+        reply,
+    });
+    let mut manager = run_clean_to_completion(manager).await;
+    assert_eq!(
+        clean_rx.try_recv().unwrap().unwrap(),
+        ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: Some(batch_id),
+        }
+    );
+
+    for &peer in &peers {
+        manager.handle_update(RibUpdate::PeerFamilySendable {
+            peer,
+            session_id: 0,
+            family: (Afi::Ipv6, Safi::Unicast),
+            add_path_send_limit: None,
+        });
+    }
+    for (writer, view) in writers.iter_mut().zip(&mut views) {
+        apply_wire_updates(writer, view);
+    }
+    let source_before = manager.grouped_member_of(peers[0]).unwrap();
+    assert_eq!(manager.grouped_member_of(peers[1]), Some(source_before));
+
+    // Admitting the authoritative command detaches the stale prepared table
+    // for paged retirement and parks the command pre-acceptance for replay.
+    let work_before = group_work();
+    let pages_before = authoritative_reload_build_pages();
+    let (reply, auth_rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+        replacements: batch_replacements(&peers, &new),
+        reply,
+    });
+    assert!(manager.optional_destination_retirement_active());
+    assert_eq!(manager.first_group_deferred_intents.len(), 1);
+
+    // Drop the receiver while retirement is still active, then let the actor
+    // finish retiring the stale table and replay the cancelled command.
+    drop(auth_rx);
+    let (tx, rx) = mpsc::channel(8);
+    manager.rx = rx;
+    tx.try_send(RibUpdate::DiscardPreparedExportPolicyDestination {
+        peer: peers[0],
+        export_policy: Some(new.clone()),
+        prepared_batch: Some(batch_id),
+    })
+    .unwrap();
+    drop(tx);
+    let manager = Box::pin(manager.run_actor()).await;
+    let work_after = group_work();
+
+    assert_eq!(
+        authoritative_reload_build_pages() - pages_before,
+        0,
+        "cancelled pre-acceptance replay must not start a paged reload build"
+    );
+    assert_eq!(
+        work_delta(&work_before, &work_after, "synchronous_group_builds"),
+        0,
+        "cancelled pre-acceptance replay must not build synchronously"
+    );
+    assert!(
+        work_delta(&work_before, &work_after, "optional_retirement_pages") > 1,
+        "stale prepared table must still finish retiring in pages"
+    );
+    assert!(!manager.group_ribs.contains_key(&prepared_gid));
+    assert_eq!(manager.grouped_member_of(peers[0]), Some(source_before));
+    assert_eq!(manager.grouped_member_of(peers[1]), Some(source_before));
+    assert_eq!(
+        manager
+            .export_chains
+            .get(&peers[0])
+            .and_then(Option::as_ref),
+        Some(&old)
+    );
+    assert_eq!(
+        manager
+            .export_chains
+            .get(&peers[1])
+            .and_then(Option::as_ref),
+        Some(&old)
+    );
+    assert!(manager.prepared_destination.is_none());
+    assert!(manager.prepared_clean_batch.is_none());
+    assert_no_memberless_groups(&manager);
+    assert!(manager.first_group_slot_available());
 }
