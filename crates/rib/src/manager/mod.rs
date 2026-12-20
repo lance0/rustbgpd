@@ -1736,6 +1736,13 @@ impl PrimaryRunBudget {
         self.started.take().is_some()
     }
 
+    /// Only owed intake borrows a batch of dispatches. Hand off before
+    /// another owner spends its own page budget in that same poll.
+    fn take_owed_run(&mut self, manager: &RibManager) -> bool {
+        matches!(manager.owed_resume, OwedResume::Ingest(_))
+            && self.take_active(&manager.actor_suspended)
+    }
+
     /// Clear the open primary run after a branch that already suspended.
     fn clear(&mut self) {
         self.started = None;
@@ -1844,6 +1851,12 @@ enum OwedResume {
     Wait,
     Ready,
     Ingest(std::time::Instant),
+}
+
+/// Read-ahead can use a poll without spending the queued input's turn.
+enum PrimaryUnit {
+    Applied,
+    ReadAhead,
 }
 
 /// What an intake seam's look at the overtake lane did.
@@ -6126,7 +6139,7 @@ impl RibManager {
     /// Apply one queued actor unit before timer or idle-only work. Returning
     /// `true` keeps that work deferred until the primary backlog is empty.
     async fn drain_ready_updates(&mut self) -> bool {
-        if !self.drain_primary_unit(false) {
+        if self.drain_primary_unit(false).is_none() {
             return false;
         }
         tokio::task::yield_now().await;
@@ -6135,11 +6148,10 @@ impl RibManager {
 
     /// Apply one queued primary unit (one route chunk or one message) and
     /// serve the read seams after it, without yielding; the caller decides.
-    fn drain_primary_unit(&mut self, retiring: bool) -> bool {
+    fn drain_primary_unit(&mut self, retiring: bool) -> Option<PrimaryUnit> {
         // Include the first dispatched unit in the budget, whichever owner
         // admitted it. Read-ahead alone yields but does not spend the turn.
-        let mut started =
-            matches!(self.owed_resume, OwedResume::Ready).then(std::time::Instant::now);
+        let started = matches!(self.owed_resume, OwedResume::Ready).then(std::time::Instant::now);
         // Finish an older route batch before receiving its following EoR or
         // other primary message. One unit per call preserves that FIFO and
         // gives operator reads their ordinary seam between units.
@@ -6148,6 +6160,7 @@ impl RibManager {
             && self.pending_route_batches.is_empty()
             && self.parked.len() <= 1
             && self.parked.indexed_rows() == 0;
+        let mut unit = PrimaryUnit::Applied;
         if !self.traced_route_chunk() {
             let parked = self.first_group_deferred_intents.len();
             let caches = self.waiting_validation.len();
@@ -6180,14 +6193,16 @@ impl RibManager {
                     self.traced_route_chunk();
                 }
             } else if read {
-                started = None;
+                unit = PrimaryUnit::ReadAhead;
             } else if parked == self.first_group_deferred_intents.len()
                 && caches == self.waiting_validation.len()
             {
-                return false;
+                return None;
             }
         }
-        if let Some(started) = started {
+        if let Some(started) = started
+            && matches!(unit, PrimaryUnit::Applied)
+        {
             self.owed_resume = OwedResume::Ingest(started);
         }
         let transition_elapsed = self
@@ -6198,7 +6213,7 @@ impl RibManager {
         // A newly accepted cohort owns the next actor turn. Its own
         // between-poll seam decides when general queries can be served.
         self.drain_general_queries_if_unfenced();
-        true
+        Some(unit)
     }
 
     /// Process a single `RibUpdate` message: one actor turn, timed by kind
@@ -9240,9 +9255,22 @@ impl RibManager {
         loop {
             if self.service_due() {
                 let next = tokio::time::Instant::now() + FLUSH_POLL_BUDGET;
-                if self.offer_paced_service() {
-                    self.service_deadline = Some(next);
+                match self.offer_paced_service_with_run(&mut primary_run) {
+                    service_opportunity::PacedService::CaughtUp => {
+                        self.service_deadline = Some(next);
+                    }
+                    service_opportunity::PacedService::MoreWork => {}
+                    service_opportunity::PacedService::YieldForExpiry => {
+                        tokio::task::yield_now().await;
+                        continue;
+                    }
                 }
+            }
+            // The last dispatch can have accepted a policy cohort, which yields
+            // *after* its page, too late for entry.
+            if self.pending_clean_policy_transition.is_some() && primary_run.take_owed_run(&self) {
+                tokio::task::yield_now().await;
+                continue;
             }
             if self.source_departure.is_none()
                 && let Some(expiry) = self.stale_expiry.take()
@@ -9357,6 +9385,10 @@ impl RibManager {
             if self.orr_rebuild_owed_updates > 0 {
                 let deadlines = self.protocol_deadlines();
                 self.observe_page_cutoffs(deadlines, tokio::time::Instant::now());
+                if primary_run.take_owed_run(&self) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 if self.drain_ready_updates().await {
                     primary_run.clear();
                     continue;
@@ -9526,6 +9558,15 @@ impl RibManager {
                 && (self.first_group_pending_writer().is_some()
                     || self.optional_destination_retirement_active());
             let mut first_group_turn = deferred_intent.is_some() || sealed_owner;
+            if !first_group_turn
+                && (self.validation_walk_runnable()
+                    || self.flowspec_validation_runnable()
+                    || self.dampening_history.retirement_pending())
+                && primary_run.take_owed_run(&self)
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
             let maintenance_progress = if first_group_turn {
                 false
             } else {
@@ -9767,6 +9808,19 @@ impl RibManager {
             let (llgr_due, wake_llgr) = schedule(ExpiryTimer::LlgrStale, llgr_due);
             let (refresh_due, wake_refresh) = schedule(ExpiryTimer::RefreshWindow, refresh_due);
             let selection_due = selection_due && !cutoffs.yields(ExpiryTimer::SelectionDeferral);
+            // Capture the cutoff before yielding: arrivals during the
+            // handoff must not join the pre-deadline backlog.
+            if (rtc_eor_due
+                || conditional_due
+                || gr_due
+                || llgr_due
+                || refresh_due
+                || selection_due)
+                && primary_run.take_owed_run(&self)
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
             if rtc_eor_due {
                 // A queued RT-Constrain EoR releases the hold with its
                 // membership applied; let it win over the cap. RFC 4684 §6
@@ -9786,6 +9840,14 @@ impl RibManager {
             // Let the normal admission paths run between pages. A busy
             // route batch bypasses select, so give the next page priority
             // again after one iteration.
+            if !served_attr_gc
+                && has_attr_gc_timer
+                && attr_gc_sleep.deadline() <= now
+                && primary_run.take_owed_run(&self)
+            {
+                tokio::task::yield_now().await;
+                continue;
+            }
             if !std::mem::take(&mut served_attr_gc)
                 && has_attr_gc_timer
                 && attr_gc_sleep.deadline() <= now
@@ -9820,6 +9882,12 @@ impl RibManager {
                     self.owed_resume = OwedResume::Wait;
                 }
             } else if resync_due {
+                // The shared retry can become due during the intake run
+                // between owed pages. Give it a fresh poll as well.
+                if primary_run.take_owed_run(&self) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 debug!(
                     count = self.dirty_peers.len(),
                     "resync timer fired for dirty peers"
@@ -9849,6 +9917,10 @@ impl RibManager {
                 continue;
             }
             if marker_due {
+                if primary_run.take_owed_run(&self) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 let pass_open = self.traced(PostCommitWork::ResyncTick, |manager| {
                     manager.with_resync_readiness(|manager| {
                         if retry_due {
@@ -9925,6 +9997,10 @@ impl RibManager {
             }
 
             if self.validation_walk.is_none() && self.unicast_release_runnable() {
+                if primary_run.take_owed_run(&self) {
+                    tokio::task::yield_now().await;
+                    continue;
+                }
                 if (release_primary_due || self.marker_waits_for_distribution())
                     && self.drain_ready_updates().await
                 {
@@ -9999,7 +10075,7 @@ impl RibManager {
                 let retiring = self.transition_source_retiring().is_some();
                 if !continuing && !slice_owed {
                     let before = std::time::Instant::now();
-                    if self.drain_primary_unit(retiring) {
+                    if self.drain_primary_unit(retiring).is_some() {
                         let started = primary_run.start(before, &self.actor_suspended);
                         // Yield on the receive path's flush budget, not per
                         // unit: while other tasks saturate the workers, each
@@ -10098,12 +10174,30 @@ impl RibManager {
             // Borrow only the ordinary intake slot between polls. Check the
             // live debt again: a primary unit can fence or drop a receiver.
             if !matches!(self.owed_resume, OwedResume::Wait) && !self.rx.is_closed() {
+                let before = std::time::Instant::now();
                 if (!self.pending_route_batches.is_empty() || (accept_primary && backlog != 0))
                     && !matches!(self.owed_resume, OwedResume::Ingest(start)
-                        if start.elapsed() >= self.flush_poll_budget)
-                    && self.drain_ready_updates().await
+                        if before.duration_since(start) >= self.flush_poll_budget)
+                    && let Some(unit) = self.drain_primary_unit(false)
                 {
-                    primary_run.clear();
+                    // Ingest bounds the turn across suspensions; the primary
+                    // run bounds this poll. Inspection alone ends the poll
+                    // without taking the first dispatch away from the FIFO.
+                    let started = primary_run.start(before, &self.actor_suspended);
+                    if matches!(unit, PrimaryUnit::ReadAhead)
+                        || primary_run.should_yield(
+                            started,
+                            std::time::Instant::now(),
+                            self.flush_poll_budget,
+                        )
+                    {
+                        primary_run.clear();
+                        tokio::task::yield_now().await;
+                    }
+                    continue;
+                }
+                if primary_run.take_active(&self.actor_suspended) {
+                    tokio::task::yield_now().await;
                     continue;
                 }
                 self.owed_resume = OwedResume::Wait;
@@ -10120,6 +10214,10 @@ impl RibManager {
                 }
             }
 
+            if self.rx.is_closed() && primary_run.take_owed_run(&self) {
+                tokio::task::yield_now().await;
+                continue;
+            }
             if resync_due && !self.rx.is_closed() {
                 // The ordinary tick owns the retry lanes. Recheck the timer
                 // rather than admitting more input through select.

@@ -1283,6 +1283,33 @@ async fn an_owed_cut_does_not_spend_its_primary_turn_on_read_ahead() {
     ));
 }
 
+/// Even with a full ingest budget remaining, inspecting an overlapping
+/// candidate must end the poll before dispatching the head.
+#[tokio::test(start_paused = true)]
+async fn owed_resume_yields_after_inspection_before_admitting_the_head() {
+    use std::future::Future;
+    use std::task::{Context, Waker};
+
+    let (tx, mut manager, log) = fleet(2, 2);
+    manager.flush_poll_budget = Duration::MAX;
+    manager.after_owed_cut().await;
+    tx.try_send(rows(source(0), 0, MEMBER_ROWS)).unwrap();
+    tx.try_send(rows(source(1), 1_000, MEMBER_ROWS)).unwrap();
+    tx.try_send(rows(OTHER, 0, 1)).unwrap();
+    let mut actor = Box::pin(manager.run_actor());
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(tx.capacity(), tx.max_capacity(), "inspected the queue");
+    assert!(
+        log.lock().unwrap().is_empty(),
+        "dispatched after inspection"
+    );
+    assert!(actor.as_mut().poll(&mut cx).is_pending());
+    assert!(log.lock().unwrap()[0].starts_with(&format!("routes:{}:", peer_v4(source(0)))));
+    drop(tx);
+    assert_eq!(actor.await.loc_rib.len(), 2 * MEMBER_ROWS as usize);
+}
+
 /// Rows are hashed only for a message that could pass, a read-ahead that
 /// hashed rows ends its poll even when nothing passes, and a burst of tables
 /// with no small UPDATE behind it is never hashed.
