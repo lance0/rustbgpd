@@ -4076,8 +4076,9 @@ service InjectionService {
   // from another daemon process returns INVALID_ARGUMENT.
   rpc BatchListPathExportDispositions(BatchListPathExportDispositionsRequest) returns (BatchListPathExportDispositionsResponse);
   // ListPathExportDispositions for one locally injected FlowSpec rule,
-  // identified by its exact AddFlowSpec key (afi_safi, components), with the
-  // same rows, peer order, paging, include_configured, ABORTED and
+  // identified by its exact AddFlowSpec key (afi_safi, rd, components; rd is
+  // empty for global FlowSpec and required for VPN families), with the same
+  // rows, peer order, paging, include_configured, ABORTED and
   // INVALID_ARGUMENT contract. A received rule with the same key never counts
   // as this rule's export: when it is the selected rule, this rule is WITHHELD
   // with reason not_selected. Selection deferral does not hold a local rule, so
@@ -4103,7 +4104,8 @@ service InjectionService {
   // keys in one RIB turn. This diagnostic RPC is outside v1.
   rpc BatchListFlowSpecExportDispositions(BatchListFlowSpecExportDispositionsRequest) returns (BatchListFlowSpecExportDispositionsResponse);
   // Inject or replace a locally originated FlowSpec rule. The rule is an upsert
-  // keyed on (afi_safi, components): repeating an identical request is
+  // keyed on (afi_safi, rd, components), where rd is empty for global FlowSpec
+  // and required for VPN families: repeating an identical request is
   // idempotent, and a request with the same key but different actions or
   // communities replaces the local rule. The response reports which of these
   // happened. OK confirms that the rule was accepted into the local Adj-RIB-In
@@ -4117,8 +4119,9 @@ service InjectionService {
   // key held by a lease owner returns FAILED_PRECONDITION with ErrorInfo reason
   // OWNER_MISMATCH; see AddLeasedPath.
   rpc AddFlowSpec(AddFlowSpecRequest) returns (AddFlowSpecResponse);
-  // Withdraw a locally injected FlowSpec rule by its (afi_safi, components)
-  // key. Only rules added through AddFlowSpec are affected; rules received
+  // Withdraw a locally injected FlowSpec rule by its (afi_safi, rd, components)
+  // key, with rd empty for global FlowSpec and required for VPN families. Only
+  // rules added through AddFlowSpec are affected; rules received
   // from peers are never removed. A key with no local rule returns
   // NOT_FOUND unless allow_missing is set. As for AddFlowSpec, OK confirms
   // the change to the local Adj-RIB-In; selection and distribution follow
@@ -4750,7 +4753,7 @@ message AddFlowSpecResponse {
 enum FlowSpecInjectOutcome {
   // Not reported; a daemon that predates this field leaves it unset.
   FLOW_SPEC_INJECT_OUTCOME_UNSPECIFIED = 0;
-  // No local rule had this (afi_safi, components) key.
+  // No local rule had this (afi_safi, rd, components) key.
   FLOW_SPEC_INJECT_OUTCOME_CREATED = 1;
   // A local rule had this key with different actions or communities; the
   // new payload replaced it.

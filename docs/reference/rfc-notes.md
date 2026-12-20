@@ -2201,12 +2201,13 @@ or finite.
   ICMP, TCP flags, packet length, DSCP, fragment, flow label).
 - Actions via extended communities: traffic-rate, traffic-action,
   traffic-marking, redirect.
-- Typed byte- and packet-rate actions interpret and construct negative rates
-  as zero (RFC 8955 §7.1 and §7.2). As a local choice, NaN
-  and negative zero also become positive zero; positive rates, including
-  positive infinity, are preserved. This affects typed API views and
-  injection only; raw extended-community storage and reflection are
-  unchanged.
+- Typed byte- and packet-rate actions appear as zero in typed views for
+  received negative rates (RFC 8955 §7.1 and §7.2). As a local choice, NaN
+  and negative zero also appear as positive zero there; positive rates,
+  including positive infinity, are preserved. API injection refuses a rate
+  below zero or NaN, typed or in a raw `0x8006` or `0x800c` community, with
+  `INVALID_ARGUMENT` before mutation. Raw extended-community storage and
+  reflection are unchanged.
 - NH length = 0 in MP_REACH_NLRI for FlowSpec.
 - An IPv6 destination component with a non-zero offset (RFC 8956 §3.1)
   carries no destination prefix for policy, RPKI, or validation purposes:
