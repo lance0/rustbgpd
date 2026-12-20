@@ -1955,7 +1955,7 @@ Response headers are optional for receive-only collectors. The 10-second connect
 A session reconnects when its local subscription queue stays non-empty without an outbound handoff for 600 seconds; the queue count includes terminal errors after the producer exits. A collector that stops reading while the queue is empty is not detected.
 Behind a proxy that ends HTTP/2, the state of the collector behind it is unknown.
 `gnmi_dialout_last_publish_timestamp_seconds{target}` records the last local transport handoff, not collector acknowledgement; an idle subscription is not a stall.
-The retry delay and warning restart when the outbound stream received a response and the session lasted longer than the preceding delay. A subscription error restarts them as soon as the stream received any response. Failed or refused connections, stalls, and other transport errors grow the delay.
+The retry delay and warning restart when the outbound stream received a response and the session lasted longer than the preceding delay, including stalls and other transport failures. A subscription error restarts them as soon as the stream received any response. Failed or refused connections grow the delay.
 Session exit aborts that session's transport tasks; every (re)connection restarts the subscription from a fresh initial snapshot + `sync_response`, so the disconnect window is not replayed (BMP, Prometheus, and the daemon logs are the durable record).
 
 ### MRT dump failure

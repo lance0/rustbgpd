@@ -369,11 +369,20 @@ where
 #[derive(Debug)]
 struct SessionGuard {
     state: Arc<SessionTasks>,
+    live: Option<Arc<RwLock<bool>>>,
 }
 
 impl Drop for SessionGuard {
     fn drop(&mut self) {
-        self.state.closed.store(true, Ordering::Release);
+        if let Some(live) = &self.live {
+            // Hold the target-series lock while closing so a metric write
+            // already holding its read side finishes before cleanup runs,
+            // and every later write sees the closed flag.
+            let _live = live.write().unwrap_or_else(PoisonError::into_inner);
+            self.state.closed.store(true, Ordering::Release);
+        } else {
+            self.state.closed.store(true, Ordering::Release);
+        }
         let handles: Vec<_> = {
             let mut handles = self
                 .state
@@ -424,6 +433,14 @@ impl TargetSeries {
         if *live {
             update(&self.metrics, &self.target);
         }
+    }
+
+    fn write_if_session_open(&self, closed: &AtomicBool, update: impl FnOnce(&BgpMetrics, &str)) {
+        self.write(|metrics, target| {
+            if !closed.load(Ordering::Acquire) {
+                update(metrics, target);
+            }
+        });
     }
 
     fn reap(&self) {
@@ -493,10 +510,7 @@ async fn run_target(service: GnmiService, series: TargetSeries, target: DialoutT
             backoff = target.backoff_initial.max(Duration::from_millis(1));
             failure_announced = false;
         }
-        let resync = !matches!(
-            &outcome,
-            Err(SessionError::Connect(_) | SessionError::Fatal(_))
-        );
+        let resync = session_was_connected(&outcome);
         series.write(|metrics, name| {
             if resync {
                 metrics.record_gnmi_dialout_resync(name);
@@ -504,69 +518,58 @@ async fn run_target(service: GnmiService, series: TargetSeries, target: DialoutT
             // Also clears queue_depth to 0 on every exit, including failed dials.
             metrics.set_gnmi_dialout_connected(name, false);
         });
-        match outcome {
-            Ok(_) => {
-                // Connected and then cleanly/abruptly disconnected.
-                warn!(
-                    target = %target.name,
-                    endpoint = %target.endpoint,
-                    "gNMI dial-out collector disconnected; reconnecting"
-                );
-            }
-            Err(SessionError::Ended { status, .. } | SessionError::Transport { status, .. }) => {
-                // One warn per failure run, debug afterwards.
-                if failure_announced {
-                    debug!(
-                        target = %target.name,
-                        code = ?status.code(),
-                        error = %status.message(),
-                        retry_in_secs = backoff.as_secs_f64(),
-                        "gNMI dial-out session ended again"
-                    );
-                } else {
-                    record_failure_warning();
-                    warn!(
-                        target = %target.name,
-                        endpoint = %target.endpoint,
-                        code = ?status.code(),
-                        error = %status.message(),
-                        retry_in_secs = backoff.as_secs_f64(),
-                        "gNMI dial-out session ended with an error; retrying with backoff"
-                    );
-                    failure_announced = true;
-                }
-            }
-            Err(SessionError::Fatal(message)) => {
-                // Subscription list rejected — config-shaped and validated at
-                // load, so this is unreachable in practice; fail loud, once.
-                error!(
-                    target = %target.name,
-                    error = %message,
-                    "gNMI dial-out subscription rejected; target disabled until reload"
-                );
-                return;
-            }
-            Err(SessionError::Connect(message)) => {
-                // Bounded log volume: one warn per outage, debug afterwards.
-                if failure_announced {
-                    debug!(
-                        target = %target.name,
-                        error = %message,
-                        retry_in_secs = backoff.as_secs_f64(),
-                        "gNMI dial-out connect retry failed"
-                    );
-                } else {
-                    record_failure_warning();
-                    warn!(
-                        target = %target.name,
-                        endpoint = %target.endpoint,
-                        error = %message,
-                        retry_in_secs = backoff.as_secs_f64(),
-                        "gNMI dial-out collector unreachable; retrying with backoff"
-                    );
-                    failure_announced = true;
-                }
-            }
+        if let Err(SessionError::Fatal(message)) = &outcome {
+            // Subscription list rejected — config-shaped and validated at
+            // load, so this is unreachable in practice; fail loud, once.
+            error!(
+                target = %target.name,
+                error = %message,
+                "gNMI dial-out subscription rejected; target disabled until reload"
+            );
+            return;
+        }
+        let (first_message, repeat_message, code, detail) = match &outcome {
+            Ok(_) => (
+                "gNMI dial-out collector disconnected; reconnecting",
+                "gNMI dial-out collector disconnected again; reconnecting",
+                None,
+                None,
+            ),
+            Err(SessionError::Ended { status, .. } | SessionError::Transport { status, .. }) => (
+                "gNMI dial-out session ended with an error; retrying with backoff",
+                "gNMI dial-out session ended again",
+                Some(status.code()),
+                Some(status.message()),
+            ),
+            Err(SessionError::Connect(message)) => (
+                "gNMI dial-out collector unreachable; retrying with backoff",
+                "gNMI dial-out connect retry failed",
+                None,
+                Some(message.as_str()),
+            ),
+            Err(SessionError::Fatal(_)) => unreachable!("fatal handled above"),
+        };
+        // One warn per outage, debug afterwards, until a healthy session resets it.
+        if failure_announced {
+            debug!(
+                target = %target.name,
+                endpoint = %target.endpoint,
+                code = ?code,
+                error = ?detail,
+                retry_in_secs = backoff.as_secs_f64(),
+                "{repeat_message}"
+            );
+        } else {
+            record_failure_warning();
+            warn!(
+                target = %target.name,
+                endpoint = %target.endpoint,
+                code = ?code,
+                error = ?detail,
+                retry_in_secs = backoff.as_secs_f64(),
+                "{first_message}"
+            );
+            failure_announced = true;
         }
         tokio::time::sleep(backoff).await;
         delay_before_session = backoff;
@@ -586,6 +589,7 @@ enum SessionError {
     Ended {
         status: tonic::Status,
         handed_over: bool,
+        connected: bool,
     },
     /// A transport, keepalive, or local-queue stall failure without a
     /// subscription status. `handed_over` is true if the outbound stream
@@ -600,6 +604,14 @@ enum SessionError {
 /// A subscription error restarts them when the outbound stream received any
 /// response. Every other retry restarts them only when the outbound stream
 /// received a response and the session lasted longer than the preceding delay.
+fn session_was_connected(outcome: &Result<bool, SessionError>) -> bool {
+    match outcome {
+        Ok(_) | Err(SessionError::Transport { .. }) => true,
+        Err(SessionError::Ended { connected, .. }) => *connected,
+        Err(SessionError::Connect(_) | SessionError::Fatal(_)) => false,
+    }
+}
+
 fn session_restarts_backoff(
     outcome: &Result<bool, SessionError>,
     elapsed: Duration,
@@ -735,6 +747,45 @@ fn mark_connected(
     series.write(|metrics, name| metrics.set_gnmi_dialout_connected(name, true));
 }
 
+fn session_end_outcome(
+    failure: Option<tonic::Status>,
+    cancelled: bool,
+    handed_over: bool,
+    connected: bool,
+) -> Result<bool, SessionError> {
+    match failure {
+        Some(status) => Err(SessionError::Ended {
+            status,
+            handed_over,
+            connected,
+        }),
+        None if cancelled => Err(SessionError::Transport {
+            status: tonic::Status::unavailable("outbound stream cancelled"),
+            handed_over,
+        }),
+        None => Ok(handed_over),
+    }
+}
+
+fn stream_error_outcome(
+    status: tonic::Status,
+    failure: Option<tonic::Status>,
+    handed_over: bool,
+    connected: bool,
+) -> Result<bool, SessionError> {
+    match failure {
+        Some(subscription) => Err(SessionError::Ended {
+            status: subscription,
+            handed_over,
+            connected,
+        }),
+        None => Err(SessionError::Transport {
+            status,
+            handed_over,
+        }),
+    }
+}
+
 /// A session that never became connected is a failed connection, not a
 /// resync. Recorded subscription failures and fatal configuration errors keep
 /// their own outcome.
@@ -769,9 +820,10 @@ async fn publish_session(
     target: &DialoutTarget,
     permission_warnings: &mut Vec<String>,
 ) -> Result<bool, SessionError> {
-    let (channel, transport_guard) = connect(target, permission_warnings)
+    let (channel, mut transport_guard) = connect(target, permission_warnings)
         .await
         .map_err(SessionError::Connect)?;
+    transport_guard.live = Some(Arc::clone(&series.live));
     let mut client = GnmiDialoutClient::new(channel);
 
     // Fresh subscription per connection: the spawned task ends when the
@@ -795,10 +847,7 @@ async fn publish_session(
         Ok(response) => {
             #[cfg(test)]
             let _writes_done = outbound_poll_gate(&publish_series.target);
-            publish_series.write(|metrics, target| {
-                if session_state.closed.load(Ordering::Acquire) {
-                    return;
-                }
+            publish_series.write_if_session_open(&session_state.closed, |metrics, target| {
                 refresh_queue_depth(metrics, target, &dequeue_probe);
                 metrics.record_gnmi_dialout_publish(target);
             });
@@ -807,10 +856,7 @@ async fn publish_session(
             Some(response)
         }
         Err(status) => {
-            publish_series.write(|metrics, target| {
-                if session_state.closed.load(Ordering::Acquire) {
-                    return;
-                }
+            publish_series.write_if_session_open(&session_state.closed, |metrics, target| {
                 refresh_queue_depth(metrics, target, &dequeue_probe);
             });
             // e.g. ON_CHANGE broadcast lag → DataLoss, or a render over the
@@ -873,30 +919,27 @@ async fn publish_session(
     // Every ending reports a recorded subscription failure. A collector that
     // closes its response stream at request EOF makes the inbound end ready
     // alongside `ended_rx`, and either branch may win.
-    let session_end = || match failure
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-    {
-        Some(status) => Err(SessionError::Ended {
-            status,
-            handed_over: handed_over.load(Ordering::Relaxed),
-        }),
-        None => Ok(handed_over.load(Ordering::Relaxed)),
+    let session_end = |cancelled: bool, connected: bool| {
+        session_end_outcome(
+            failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+            cancelled,
+            handed_over.load(Ordering::Relaxed),
+            connected,
+        )
     };
-    let stream_error = |status: tonic::Status| match failure
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .take()
-    {
-        Some(subscription) => Err(SessionError::Ended {
-            status: subscription,
-            handed_over: handed_over.load(Ordering::Relaxed),
-        }),
-        None => Err(SessionError::Transport {
+    let stream_error = |status: tonic::Status, connected: bool| {
+        stream_error_outcome(
             status,
-            handed_over: handed_over.load(Ordering::Relaxed),
-        }),
+            failure
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take(),
+            handed_over.load(Ordering::Relaxed),
+            connected,
+        )
     };
     let mut observed_progress = 0_u64;
     let mut stall_deadline: Option<tokio::time::Instant> = None;
@@ -931,12 +974,12 @@ async fn publish_session(
                     );
                 }
             }
-            _ = &mut ended_rx => {
+            ended = &mut ended_rx => {
                 debug!(
                     target = %target.name,
                     "gNMI dial-out outbound stream ended; reconnecting to resync"
                 );
-                return finish_session(session_end(), connected);
+                return finish_session(session_end(ended.is_err(), connected), connected);
             }
             event = futures::StreamExt::next(&mut publish_events) => match event {
                 Some(PublishEvent::Headers(Ok(()))) => {
@@ -948,15 +991,15 @@ async fn publish_session(
                 }
                 Some(PublishEvent::Headers(Err(status))) => {
                     debug!(target = %target.name, error = %status, "gNMI dial-out Publish failed");
-                    return finish_session(stream_error(status), connected);
+                    return finish_session(stream_error(status, connected), connected);
                 }
                 Some(PublishEvent::Message(Ok(Some(_flow_control)))) => {}
                 Some(PublishEvent::Message(Ok(None))) | None => {
-                    return finish_session(session_end(), connected);
+                    return finish_session(session_end(false, connected), connected);
                 }
                 Some(PublishEvent::Message(Err(status))) => {
                     debug!(target = %target.name, error = %status, "gNMI dial-out stream error");
-                    return finish_session(stream_error(status), connected);
+                    return finish_session(stream_error(status, connected), connected);
                 }
             },
         }
@@ -974,6 +1017,7 @@ async fn connect(
     let state = Arc::new(SessionTasks::default());
     let guard = SessionGuard {
         state: Arc::clone(&state),
+        live: None,
     };
     let mut endpoint = Endpoint::from_shared(target.endpoint.clone())
         .map_err(|e| format!("invalid endpoint {}: {e}", target.endpoint))?
@@ -1572,6 +1616,7 @@ mod tests {
             Err(SessionError::Ended {
                 status: Status::resource_exhausted("over the render bound"),
                 handed_over,
+                connected: true,
             })
         };
         let transport = |handed_over| {
@@ -1580,6 +1625,36 @@ mod tests {
                 handed_over,
             })
         };
+        let disconnected = Err(SessionError::Ended {
+            status: Status::resource_exhausted("over the render bound"),
+            handed_over: false,
+            connected: false,
+        });
+        assert!(!session_was_connected(&disconnected));
+        assert!(session_was_connected(&Ok(false)));
+        assert!(session_was_connected(&transport(false)));
+        assert!(matches!(
+            session_end_outcome(None, true, false, true),
+            Err(SessionError::Transport { .. })
+        ));
+        assert!(matches!(
+            session_end_outcome(Some(Status::data_loss("lag")), true, true, false),
+            Err(SessionError::Ended {
+                handed_over: true,
+                connected: false,
+                ..
+            })
+        ));
+        assert!(matches!(
+            stream_error_outcome(
+                Status::unimplemented("headers refused"),
+                Some(Status::resource_exhausted("render bound")),
+                false,
+                false,
+            ),
+            Err(SessionError::Ended { status, .. })
+                if status.code() == tonic::Code::ResourceExhausted
+        ));
         let delay = Duration::from_secs(10);
         assert!(session_restarts_backoff(
             &ended(true),
@@ -1667,12 +1742,15 @@ mod tests {
         let Err(SessionError::Ended {
             status,
             handed_over,
+            connected,
         }) = &outcome
         else {
             panic!("expected a failed subscription, got {outcome:?}");
         };
         assert_eq!(status.code(), tonic::Code::ResourceExhausted);
         assert!(!handed_over);
+        assert!(!connected);
+        assert!(!session_was_connected(&outcome));
         assert!(!session_restarts_backoff(
             &outcome,
             Duration::ZERO,
@@ -1754,6 +1832,63 @@ mod tests {
         assert!(
             gaps[1] > gaps[0] && gaps[2] > gaps[1],
             "refusal backoff did not grow: {times:?}"
+        );
+        manager.apply(&[]);
+        server.abort();
+    }
+
+    #[derive(Clone)]
+    struct CleanClosingCollector {
+        attempts: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    #[tonic::async_trait]
+    impl GnmiDialout for CleanClosingCollector {
+        type PublishStream =
+            Pin<Box<dyn Stream<Item = Result<PublishResponse, Status>> + Send + 'static>>;
+
+        async fn publish(
+            &self,
+            _request: Request<Streaming<gnmi::SubscribeResponse>>,
+        ) -> Result<Response<Self::PublishStream>, Status> {
+            self.attempts
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Response::new(Box::pin(futures::stream::empty())))
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn clean_disconnects_share_the_outage_warning() {
+        let (reservation, addr) = reserve_port(None);
+        let listener = reservation.listen(1024).expect("serve collector");
+        let attempts = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let collector = CleanClosingCollector {
+            attempts: attempts.clone(),
+        };
+        let server = tokio::spawn(async move {
+            let _ = tonic::transport::Server::builder()
+                .add_service(GnmiDialoutServer::new(collector))
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await;
+        });
+        let mut target = test_target("clean-close", addr);
+        target.backoff_initial = Duration::from_millis(100);
+        target.backoff_max = Duration::from_millis(400);
+        let mut manager = DialoutManager::new(test_service(), BgpMetrics::new());
+        let warnings_before = FAILURE_WARNINGS_LOGGED.with(std::cell::Cell::get);
+        manager.apply(&[target]);
+        for _ in 0..200 {
+            if attempts.load(std::sync::atomic::Ordering::SeqCst) >= 4 {
+                break;
+            }
+            advance_steps(1, Duration::from_millis(100)).await;
+        }
+        assert!(attempts.load(std::sync::atomic::Ordering::SeqCst) >= 4);
+        advance_steps(1, Duration::from_millis(250)).await;
+        assert_eq!(
+            FAILURE_WARNINGS_LOGGED.with(std::cell::Cell::get) - warnings_before,
+            1,
+            "repeated clean disconnects in one outage log one warning"
         );
         manager.apply(&[]);
         server.abort();
@@ -1984,6 +2119,16 @@ mod tests {
         assert_eq!(queue_depth_value(&metrics, "collector-queue"), Some(0));
     }
 
+    async fn advance_to(deadline: tokio::time::Instant) {
+        let now = tokio::time::Instant::now();
+        if deadline > now {
+            tokio::time::advance(deadline - now).await;
+        }
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+    }
+
     async fn advance_steps(steps: usize, step: Duration) {
         for _ in 0..steps {
             tokio::time::advance(step).await;
@@ -2067,9 +2212,10 @@ mod tests {
         let mut manager = DialoutManager::new(test_service(), metrics.clone());
         manager.apply(&[target]);
 
+        let started = tokio::time::Instant::now();
         let mut updates = 0usize;
         let mut syncs = 0usize;
-        for _ in 0..80 {
+        for _ in 0..140 {
             advance_steps(1, Duration::from_secs(5)).await;
             while let Ok(response) = received.try_recv() {
                 match response.response {
@@ -2079,6 +2225,10 @@ mod tests {
                 }
             }
         }
+        assert!(
+            started.elapsed() > Duration::from_secs(600),
+            "healthy session did not run past the watchdog deadline"
+        );
         assert_eq!(
             attempts.load(Ordering::SeqCst),
             1,
@@ -2175,8 +2325,10 @@ mod tests {
         )
         .expect("valid subscription");
         let mut manager = DialoutManager::new(service, metrics.clone());
+        let started = tokio::time::Instant::now();
         manager.apply(&[target]);
-        advance_steps(100, Duration::from_secs(4)).await;
+        advance_steps(180, Duration::from_secs(4)).await;
+        assert!(started.elapsed() > Duration::from_secs(600));
         let mut synced = false;
         while let Ok(response) = received.try_recv() {
             if matches!(
@@ -2329,15 +2481,24 @@ mod tests {
         )
         .expect("valid subscription");
         let mut manager = DialoutManager::new(test_service(), BgpMetrics::new());
+        let started = tokio::time::Instant::now();
         manager.apply(&[target]);
         assert_eq!(
             advance_until_attempts(&attempts, 1, 100, Duration::from_millis(50)).await,
             1
         );
+        advance_steps(8, Duration::from_millis(250)).await;
+        advance_to(started + Duration::from_secs(599)).await;
         assert_eq!(
-            advance_until_attempts(&attempts, 2, 2600, Duration::from_millis(250)).await,
+            attempts.load(Ordering::SeqCst),
+            1,
+            "stalled session reconnected before 600 s"
+        );
+        advance_to(started + Duration::from_secs(620)).await;
+        assert_eq!(
+            advance_until_attempts(&attempts, 2, 100, Duration::from_millis(50)).await,
             2,
-            "stalled session did not reconnect"
+            "stalled session did not reconnect after 600 s"
         );
         let mut events = Vec::new();
         for _ in 0..100 {
@@ -2458,11 +2619,36 @@ mod tests {
         )
         .expect("valid subscription");
         let mut manager = DialoutManager::new(service, BgpMetrics::new());
+        let started = tokio::time::Instant::now();
         manager.apply(&[target]);
         assert_eq!(
-            advance_until_attempts(&attempts, 2, 2800, Duration::from_millis(250)).await,
+            advance_until_attempts(&attempts, 1, 100, Duration::from_millis(50)).await,
+            1
+        );
+        for _ in 0..20 {
+            if calls.load(Ordering::SeqCst) >= 6 {
+                break;
+            }
+            advance_steps(1, Duration::from_secs(1)).await;
+        }
+        let calls_at_error = calls.load(Ordering::SeqCst);
+        assert!(calls_at_error >= 6, "snapshot error was never reached");
+        advance_to(started + Duration::from_secs(599)).await;
+        assert_eq!(
+            attempts.load(Ordering::SeqCst),
+            1,
+            "blocked stream reconnected before 600 s"
+        );
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            calls_at_error,
+            "the snapshot producer did not exit with the queued error"
+        );
+        advance_to(started + Duration::from_secs(620)).await;
+        assert_eq!(
+            advance_until_attempts(&attempts, 2, 100, Duration::from_millis(50)).await,
             2,
-            "a terminal subscription error behind blocked data did not recover"
+            "a terminal subscription error behind blocked data did not recover after 600 s"
         );
         manager.apply(&[]);
         server.abort();
@@ -2702,6 +2888,55 @@ mod tests {
         assert_eq!(queue_depth_value(&metrics, TARGET), None);
         assert_eq!(last_publish_value(&metrics, TARGET), None);
         server.abort();
+    }
+
+    #[test]
+    fn session_close_serializes_with_an_in_flight_metric_write() {
+        let metrics = BgpMetrics::new();
+        let series = TargetSeries::new(metrics.clone(), "session-close");
+        series.write(|metrics, name| {
+            metrics.set_gnmi_dialout_connected(name, true);
+            metrics.set_gnmi_dialout_queue_depth(name, 3);
+        });
+        let state = Arc::new(SessionTasks::default());
+        let guard = SessionGuard {
+            state: Arc::clone(&state),
+            live: Some(Arc::clone(&series.live)),
+        };
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let poll_series = series.clone();
+        let poll_state = Arc::clone(&state);
+        let poll = std::thread::spawn(move || {
+            poll_series.write_if_session_open(&poll_state.closed, |metrics, name| {
+                entered_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                metrics.set_gnmi_dialout_queue_depth(name, 7);
+                metrics.record_gnmi_dialout_publish(name);
+            });
+        });
+        entered_rx.recv().unwrap();
+
+        let cleanup_series = series.clone();
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let cleanup = std::thread::spawn(move || {
+            drop(guard);
+            cleanup_series.write(|metrics, name| {
+                metrics.set_gnmi_dialout_connected(name, false);
+            });
+            let _ = done_tx.send(());
+        });
+        let finished_early = done_rx.recv_timeout(Duration::from_millis(50)).is_ok();
+        release_tx.send(()).unwrap();
+        poll.join().unwrap();
+        cleanup.join().unwrap();
+        if !finished_early {
+            done_rx
+                .recv_timeout(Duration::from_secs(1))
+                .expect("session cleanup did not finish");
+        }
+        assert_eq!(queue_depth_value(&metrics, "session-close"), Some(0));
+        assert_eq!(gauge_value(&metrics, "session-close"), Some(0));
     }
 
     #[tokio::test(flavor = "multi_thread")]
