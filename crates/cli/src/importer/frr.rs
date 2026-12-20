@@ -23,6 +23,7 @@ const BENIGN_TOP: &[&str] = &[
     "line vty",
     "password ",
     "enable password",
+    "enable secret",
     "agentx",
     "end",
     "exit",
@@ -185,7 +186,10 @@ pub fn parse(input: &str) -> Model {
             );
             continue;
         }
-        if text.starts_with("router ") || text.starts_with("vrf ") || text.starts_with("interface ")
+        if text.starts_with("router ")
+            || text.starts_with("vrf ")
+            || text.starts_with("interface ")
+            || text.starts_with("key chain ")
         {
             skip(&mut model, line, text.to_owned(), GENERIC_GUIDANCE);
             swallow_top = true;
@@ -247,9 +251,21 @@ pub fn parse(input: &str) -> Model {
 fn skip(model: &mut Model, line: usize, stanza: String, guidance: impl Into<String>) {
     model.skips.push(Skip {
         line: Some(line),
-        stanza,
+        stanza: redact_secret_line(stanza),
         guidance: guidance.into(),
     });
+}
+
+fn redact_secret_line(line: String) -> String {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if let Some(pos) = words
+        .iter()
+        .position(|w| matches!(*w, "password" | "key-string" | "secret"))
+        && pos + 1 < words.len()
+    {
+        return format!("{} <redacted>", words[..=pos].join(" "));
+    }
+    line
 }
 
 /// One line inside `router bgp` (global part or a supported

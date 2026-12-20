@@ -2357,24 +2357,20 @@ negotiated-hold-time = 90
         import_source(SourceFormat::Gobgp, "gobgp-timers.toml", source).expect("translates");
     assert_eq!(imported.report.exit_code, 2);
     assert!(
-        imported
-            .report
-            .warnings
-            .iter()
-            .any(|w| w.contains("192.0.2.1")
-                && w.contains("timers = 30")
-                && w.contains("not a table")),
+        imported.report.warnings.iter().any(|w| {
+            w.contains("192.0.2.1")
+                && w.contains("timers is an integer, expected a table")
+                && !w.contains("= 30")
+        }),
         "{:?}",
         imported.report.warnings
     );
     assert!(
-        imported
-            .report
-            .warnings
-            .iter()
-            .any(|w| w.contains("192.0.2.2")
-                && w.contains("timers.config = 30")
-                && w.contains("not a table")),
+        imported.report.warnings.iter().any(|w| {
+            w.contains("192.0.2.2")
+                && w.contains("timers.config is an integer, expected a table")
+                && !w.contains("= 30")
+        }),
         "{:?}",
         imported.report.warnings
     );
@@ -2458,4 +2454,176 @@ peer-as = 64497
         !imported.config_toml.contains("99999"),
         "emitted config must never contain auth-password value"
     );
+}
+
+#[test]
+fn gobgp_container_type_warnings_never_leak_auth_password() {
+    let cases = [
+        (
+            "single-bracket-neighbors.toml",
+            "SENTINEL-GOBGP-NEIGHBORS-SECRET",
+            r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-as = 64496
+auth-password = "SENTINEL-GOBGP-NEIGHBORS-SECRET"
+"#,
+        ),
+        (
+            "single-bracket-peer-groups.toml",
+            "SENTINEL-GOBGP-GROUPS-SECRET",
+            r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+
+[peer-groups.config]
+peer-group-name = "ixp"
+peer-as = 64499
+auth-password = "SENTINEL-GOBGP-GROUPS-SECRET"
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.1"
+peer-as = 64496
+"#,
+        ),
+        (
+            "array-config.toml",
+            "SENTINEL-GOBGP-ARRAY-CONFIG-SECRET",
+            r#"
+[global.config]
+as = 64500
+router-id = "192.0.2.10"
+
+[[neighbors]]
+config = [{ auth-password = "SENTINEL-GOBGP-ARRAY-CONFIG-SECRET" }]
+
+[[neighbors]]
+[neighbors.config]
+neighbor-address = "192.0.2.2"
+peer-as = 64496
+"#,
+        ),
+    ];
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (filename, secret, source) in cases {
+        let src = dir.path().join(filename);
+        std::fs::write(&src, source).expect("write source");
+        for json in [false, true] {
+            let out = dir.path().join(format!("{filename}.{json}.out.toml"));
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rbgp"));
+            cmd.args(["config", "import", "--format", "gobgp"])
+                .arg(&src)
+                .arg("--out")
+                .arg(&out);
+            if json {
+                cmd.arg("--json");
+            }
+            let output = cmd.output().expect("run rbgp config import");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert!(
+                !stdout.contains(secret),
+                "{filename} (json={json}): secret leaked to stdout:\n{stdout}"
+            );
+            assert!(
+                !stderr.contains(secret),
+                "{filename} (json={json}): secret leaked to stderr:\n{stderr}"
+            );
+            if let Ok(written) = std::fs::read_to_string(&out) {
+                assert!(
+                    !written.contains(secret),
+                    "{filename} (json={json}): secret leaked to emitted config:\n{written}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn bird_and_frr_skips_never_leak_passwords() {
+    let frr_secret_1 = "SENTINEL-FRR-ENABLE-SECRET";
+    let frr_secret_2 = "SENTINEL-FRR-KEYSTRING-SECRET";
+    let frr_secret_3 = "SENTINEL-FRR-NO-PASS-SECRET";
+    let frr_source = format!(
+        "enable secret 5 {frr_secret_1}\n\
+         !\n\
+         key chain BGP-KEYS\n \
+          key 1\n  \
+           key-string {frr_secret_2}\n\
+         !\n\
+         router bgp 64500\n \
+          bgp router-id 192.0.2.10\n \
+          neighbor 192.0.2.1 remote-as 64496\n \
+          no neighbor 192.0.2.1 password {frr_secret_3}\n\
+         !\n"
+    );
+
+    let bird_secret_1 = "SENTINEL-BIRD-TOP-SECRET";
+    let bird_secret_2 = "SENTINEL-BIRD-CHAN-SECRET";
+    let bird_source = format!(
+        "router id 192.0.2.10;\n\
+         password \"{bird_secret_1}\";\n\
+         protocol bgp p1 {{\n\
+           local as 64500;\n\
+           neighbor 192.0.2.1 as 64496;\n\
+           ipv4 {{\n\
+             password \"{bird_secret_2}\";\n\
+           }};\n\
+         }}\n"
+    );
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (format_flag, filename, source, secrets) in [
+        (
+            "frr",
+            "frr-secrets.conf",
+            frr_source,
+            vec![frr_secret_1, frr_secret_2, frr_secret_3],
+        ),
+        (
+            "bird",
+            "bird-secrets.conf",
+            bird_source,
+            vec![bird_secret_1, bird_secret_2],
+        ),
+    ] {
+        let src = dir.path().join(filename);
+        std::fs::write(&src, &source).expect("write source");
+        for json in [false, true] {
+            let out = dir.path().join(format!("{filename}.{json}.out.toml"));
+            let mut cmd = std::process::Command::new(env!("CARGO_BIN_EXE_rbgp"));
+            cmd.args(["config", "import", "--format", format_flag])
+                .arg(&src)
+                .arg("--out")
+                .arg(&out);
+            if json {
+                cmd.arg("--json");
+            }
+            let output = cmd.output().expect("run rbgp config import");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let written = std::fs::read_to_string(&out).unwrap_or_default();
+            for secret in &secrets {
+                assert!(
+                    !stdout.contains(secret),
+                    "{filename} (json={json}): secret {secret} leaked to stdout:\n{stdout}"
+                );
+                assert!(
+                    !stderr.contains(secret),
+                    "{filename} (json={json}): secret {secret} leaked to stderr:\n{stderr}"
+                );
+                assert!(
+                    !written.contains(secret),
+                    "{filename} (json={json}): secret {secret} leaked to emitted config:\n{written}"
+                );
+            }
+        }
+    }
 }

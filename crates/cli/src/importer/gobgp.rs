@@ -48,9 +48,13 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
                         neighbor(&mut model, input, idx, item);
                     }
                 } else {
-                    model.warnings.push(format!(
-                        "neighbors = {val} is not an array; dropped — carry it over by hand if needed"
-                    ));
+                    warn_wrong_container(
+                        &mut model,
+                        "neighbors",
+                        val,
+                        "an array",
+                        "dropped — carry it over by hand if needed",
+                    );
                 }
             }
             "peer-groups" => {
@@ -59,9 +63,13 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
                         peer_group(&mut model, input, item);
                     }
                 } else {
-                    model.warnings.push(format!(
-                        "peer-groups = {val} is not an array; dropped — carry it over by hand if needed"
-                    ));
+                    warn_wrong_container(
+                        &mut model,
+                        "peer-groups",
+                        val,
+                        "an array",
+                        "dropped — carry it over by hand if needed",
+                    );
                 }
             }
             // GoBGP's zebra integration: rustbgpd exports to the kernel
@@ -89,15 +97,51 @@ pub fn parse(input: &str) -> Result<Model, ImportError> {
     Ok(model)
 }
 
+fn type_with_article(value: &toml::Value) -> String {
+    let ty = value.type_str();
+    let article = if matches!(ty, "array" | "integer") {
+        "an"
+    } else {
+        "a"
+    };
+    format!("{article} {ty}")
+}
+
+/// Report a container with the wrong TOML type without printing its contents
+/// (a mis-bracketed `[neighbors.config]` table or `config = [...]` array can
+/// contain `auth-password`).
+fn warn_wrong_container(
+    model: &mut Model,
+    field: &str,
+    value: &toml::Value,
+    expected: &str,
+    tail: &str,
+) {
+    model.warnings.push(format!(
+        "{field} is {}, expected {expected}; {tail}",
+        type_with_article(value),
+    ));
+}
+
 /// `as_str` with the drop made visible: a non-string value on a string
 /// field becomes a report warning (exit 2) instead of vanishing.
 fn string_field(model: &mut Model, field: &str, value: &toml::Value) -> Option<String> {
     if let Some(s) = value.as_str() {
         Some(s.to_owned())
     } else {
-        model.warnings.push(format!(
-            "{field} = {value} is not a string; dropped — carry it over by hand if needed"
-        ));
+        if value.is_table() || value.is_array() {
+            warn_wrong_container(
+                model,
+                field,
+                value,
+                "a string",
+                "dropped — carry it over by hand if needed",
+            );
+        } else {
+            model.warnings.push(format!(
+                "{field} = {value} is not a string; dropped — carry it over by hand if needed"
+            ));
+        }
         None
     }
 }
@@ -126,10 +170,20 @@ fn as_u32(value: &toml::Value) -> Option<u32> {
 fn u32_field(model: &mut Model, field: &str, value: &toml::Value) -> Option<u32> {
     let parsed = as_u32(value);
     if parsed.is_none() {
-        model.warnings.push(format!(
-            "{field} = {value} is not a valid u32 (0..=4294967295); dropped — carry it \
-             over by hand if needed"
-        ));
+        if value.is_table() || value.is_array() {
+            warn_wrong_container(
+                model,
+                field,
+                value,
+                "a u32 (0..=4294967295)",
+                "dropped — carry it over by hand if needed",
+            );
+        } else {
+            model.warnings.push(format!(
+                "{field} = {value} is not a valid u32 (0..=4294967295); dropped — carry it \
+                 over by hand if needed"
+            ));
+        }
     }
     parsed
 }
@@ -138,10 +192,20 @@ fn u32_field(model: &mut Model, field: &str, value: &toml::Value) -> Option<u32>
 fn u16_field(model: &mut Model, field: &str, value: &toml::Value) -> Option<u16> {
     let parsed = as_u32(value).and_then(|v| u16::try_from(v).ok());
     if parsed.is_none() {
-        model.warnings.push(format!(
-            "{field} = {value} is not a valid u16 (0..=65535); dropped — the rustbgpd \
-             default applies"
-        ));
+        if value.is_table() || value.is_array() {
+            warn_wrong_container(
+                model,
+                field,
+                value,
+                "a u16 (0..=65535)",
+                "dropped — the rustbgpd default applies",
+            );
+        } else {
+            model.warnings.push(format!(
+                "{field} = {value} is not a valid u16 (0..=65535); dropped — the rustbgpd \
+                 default applies"
+            ));
+        }
     }
     parsed
 }
@@ -167,19 +231,26 @@ fn skip_key(model: &mut Model, source: &str, needle: &str, stanza: &str, guidanc
 
 fn global(model: &mut Model, source: &str, value: &toml::Value) {
     let Some(table) = value.as_table() else {
-        model.warnings.push(format!(
-            "global = {value} is not a table; dropped — carry it over by hand if needed"
-        ));
+        warn_wrong_container(
+            model,
+            "global",
+            value,
+            "a table",
+            "dropped — carry it over by hand if needed",
+        );
         return;
     };
     for (key, val) in table {
         match key.as_str() {
             "config" => {
                 let Some(config) = val.as_table() else {
-                    model.warnings.push(format!(
-                        "global.config = {val} is not a table; dropped — carry it over by hand \
-                         if needed"
-                    ));
+                    warn_wrong_container(
+                        model,
+                        "global.config",
+                        val,
+                        "a table",
+                        "dropped — carry it over by hand if needed",
+                    );
                     continue;
                 };
                 for (ckey, cval) in config {
@@ -243,73 +314,18 @@ fn session(
 ) -> Session {
     let mut s = Session::default();
     let Some(table) = value.as_table() else {
-        model.warnings.push(format!(
-            "{label} = {value} is not a table; dropped — carry it over by hand if needed"
-        ));
+        warn_wrong_container(
+            model,
+            label,
+            value,
+            "a table",
+            "dropped — carry it over by hand if needed",
+        );
         return s;
     };
     for (key, val) in table {
         match key.as_str() {
-            "config" => {
-                let Some(config) = val.as_table() else {
-                    model.warnings.push(format!(
-                        "{label}: config = {val} is not a table; dropped — carry it over by hand \
-                         if needed"
-                    ));
-                    continue;
-                };
-                for (ckey, cval) in config {
-                    match ckey.as_str() {
-                        "neighbor-address" => {
-                            s.address = string_field(
-                                model,
-                                &format!("{label}: config.neighbor-address"),
-                                cval,
-                            );
-                        }
-                        "peer-group-name" => {
-                            s.group_name = string_field(
-                                model,
-                                &format!("{label}: config.peer-group-name"),
-                                cval,
-                            );
-                        }
-                        "peer-as" => {
-                            s.remote_asn =
-                                u32_field(model, &format!("{label}: config.peer-as"), cval);
-                        }
-                        "description" => {
-                            s.description =
-                                string_field(model, &format!("{label}: config.description"), cval);
-                        }
-                        "peer-group" => {
-                            s.peer_group =
-                                string_field(model, &format!("{label}: config.peer-group"), cval);
-                        }
-                        "auth-password" => match cval.as_str() {
-                            Some(p) => s.auth_present = !p.is_empty(),
-                            None => model.warnings.push(format!(
-                                "{label}: config.auth-password is not a string; ignored — set \
-                                 md5_password manually if TCP MD5/auth is required"
-                            )),
-                        },
-                        "admin-down" => match cval.as_bool() {
-                            Some(admin_down) => s.admin_down = Some(admin_down),
-                            None => model.warnings.push(format!(
-                                "{label}: config.admin-down = {cval} is not a boolean; \
-                                 dropped — set admin_down by hand if the session must stay down"
-                            )),
-                        },
-                        other => skip_key(
-                            model,
-                            source,
-                            other,
-                            &format!("{label}: config.{other}"),
-                            GENERIC_GUIDANCE,
-                        ),
-                    }
-                }
-            }
+            "config" => session_config(model, source, label, val, &mut s),
             "timers" => timers(model, source, label, val, &mut s),
             "afi-safis" => {
                 if let Some(items) = val.as_array() {
@@ -317,10 +333,13 @@ fn session(
                         afi_safi(model, source, header, label, afi, &mut s);
                     }
                 } else {
-                    model.warnings.push(format!(
-                        "{label}: afi-safis = {val} is not an array; dropped — carry it over by \
-                         hand if needed"
-                    ));
+                    warn_wrong_container(
+                        model,
+                        &format!("{label}: afi-safis"),
+                        val,
+                        "an array",
+                        "dropped — carry it over by hand if needed",
+                    );
                 }
             }
             "apply-policy" => skip_key(
@@ -342,11 +361,82 @@ fn session(
     s
 }
 
+fn session_config(
+    model: &mut Model,
+    source: &str,
+    label: &str,
+    val: &toml::Value,
+    s: &mut Session,
+) {
+    let Some(config) = val.as_table() else {
+        warn_wrong_container(
+            model,
+            &format!("{label}: config"),
+            val,
+            "a table",
+            "dropped — carry it over by hand if needed",
+        );
+        return;
+    };
+    for (ckey, cval) in config {
+        match ckey.as_str() {
+            "neighbor-address" => {
+                s.address = string_field(model, &format!("{label}: config.neighbor-address"), cval);
+            }
+            "peer-group-name" => {
+                s.group_name =
+                    string_field(model, &format!("{label}: config.peer-group-name"), cval);
+            }
+            "peer-as" => {
+                s.remote_asn = u32_field(model, &format!("{label}: config.peer-as"), cval);
+            }
+            "description" => {
+                s.description = string_field(model, &format!("{label}: config.description"), cval);
+            }
+            "peer-group" => {
+                s.peer_group = string_field(model, &format!("{label}: config.peer-group"), cval);
+            }
+            "auth-password" => match cval.as_str() {
+                Some(p) => s.auth_present = !p.is_empty(),
+                None => model.warnings.push(format!(
+                    "{label}: config.auth-password is not a string; ignored — set \
+                     md5_password manually if TCP MD5/auth is required"
+                )),
+            },
+            "admin-down" => match cval.as_bool() {
+                Some(admin_down) => s.admin_down = Some(admin_down),
+                None if cval.is_table() || cval.is_array() => warn_wrong_container(
+                    model,
+                    &format!("{label}: config.admin-down"),
+                    cval,
+                    "a boolean",
+                    "dropped — set admin_down by hand if the session must stay down",
+                ),
+                None => model.warnings.push(format!(
+                    "{label}: config.admin-down = {cval} is not a boolean; \
+                     dropped — set admin_down by hand if the session must stay down"
+                )),
+            },
+            other => skip_key(
+                model,
+                source,
+                other,
+                &format!("{label}: config.{other}"),
+                GENERIC_GUIDANCE,
+            ),
+        }
+    }
+}
+
 fn timers(model: &mut Model, source: &str, label: &str, value: &toml::Value, s: &mut Session) {
     let Some(table) = value.as_table() else {
-        model.warnings.push(format!(
-            "{label}: timers = {value} is not a table; dropped — carry it over by hand if needed"
-        ));
+        warn_wrong_container(
+            model,
+            &format!("{label}: timers"),
+            value,
+            "a table",
+            "dropped — carry it over by hand if needed",
+        );
         return;
     };
     for (section, sval) in table {
@@ -361,10 +451,13 @@ fn timers(model: &mut Model, source: &str, label: &str, value: &toml::Value, s: 
             continue;
         }
         let Some(config) = sval.as_table() else {
-            model.warnings.push(format!(
-                "{label}: timers.config = {sval} is not a table; dropped — carry it over by hand \
-                 if needed"
-            ));
+            warn_wrong_container(
+                model,
+                &format!("{label}: timers.config"),
+                sval,
+                "a table",
+                "dropped — carry it over by hand if needed",
+            );
             continue;
         };
         let keepalive = config.get("keepalive-interval").and_then(|v| {
@@ -410,9 +503,13 @@ fn afi_safi(
     s: &mut Session,
 ) {
     let Some(table) = value.as_table() else {
-        model.warnings.push(format!(
-            "{label}: afi-safis entry = {value} is not a table; skipped"
-        ));
+        warn_wrong_container(
+            model,
+            &format!("{label}: afi-safis entry"),
+            value,
+            "a table",
+            "skipped",
+        );
         return;
     };
     let Some(config_val) = table.get("config") else {
@@ -426,9 +523,13 @@ fn afi_safi(
         return;
     };
     let Some(config) = config_val.as_table() else {
-        model.warnings.push(format!(
-            "{label}: afi-safi.config = {config_val} is not a table; skipped"
-        ));
+        warn_wrong_container(
+            model,
+            &format!("{label}: afi-safi.config"),
+            config_val,
+            "a table",
+            "skipped",
+        );
         return;
     };
     let Some(name_val) = config.get("afi-safi-name") else {
@@ -442,9 +543,19 @@ fn afi_safi(
         return;
     };
     let Some(name) = name_val.as_str() else {
-        model.warnings.push(format!(
-            "{label}: afi-safi.config.afi-safi-name = {name_val} is not a string; skipped"
-        ));
+        if name_val.is_table() || name_val.is_array() {
+            warn_wrong_container(
+                model,
+                &format!("{label}: afi-safi.config.afi-safi-name"),
+                name_val,
+                "a string",
+                "skipped",
+            );
+        } else {
+            model.warnings.push(format!(
+                "{label}: afi-safi.config.afi-safi-name = {name_val} is not a string; skipped"
+            ));
+        }
         return;
     };
     let (family, ipv6) = match name {
@@ -509,6 +620,13 @@ fn afi_safi_config_extras(
                      (GoBGP still advertises the family in OPEN even when enabled = false); \
                      emitted with `{family}` — review `families` by hand"
                 )),
+                None if cval.is_table() || cval.is_array() => warn_wrong_container(
+                    model,
+                    &format!("{label}: afi-safi {name}: config.enabled"),
+                    cval,
+                    "a boolean",
+                    "ignored — review `families` by hand",
+                ),
                 None => model.warnings.push(format!(
                     "{label}: afi-safi {name}: config.enabled = {cval} is not a boolean; \
                      ignored — review `families` by hand"
@@ -535,10 +653,13 @@ fn prefix_limit(
     s: &mut Session,
 ) {
     let Some(table) = value.as_table() else {
-        model.warnings.push(format!(
-            "{label}: afi-safi {afi_name}: prefix-limit = {value} is not a table; dropped — \
-             carry it over by hand if needed"
-        ));
+        warn_wrong_container(
+            model,
+            &format!("{label}: afi-safi {afi_name}: prefix-limit"),
+            value,
+            "a table",
+            "dropped — carry it over by hand if needed",
+        );
         return;
     };
     for (section, sval) in table {
@@ -553,10 +674,13 @@ fn prefix_limit(
             continue;
         }
         let Some(config) = sval.as_table() else {
-            model.warnings.push(format!(
-                "{label}: afi-safi {afi_name}: prefix-limit.config = {sval} is not a table; \
-                 dropped — carry it over by hand if needed"
-            ));
+            warn_wrong_container(
+                model,
+                &format!("{label}: afi-safi {afi_name}: prefix-limit.config"),
+                sval,
+                "a table",
+                "dropped — carry it over by hand if needed",
+            );
             continue;
         };
         for (ckey, cval) in config {
