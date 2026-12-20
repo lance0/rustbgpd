@@ -7,6 +7,8 @@ use super::{
     classify_update_group, routes_equal, source_control_input,
 };
 use crate::PeerId;
+use crate::manager::POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE;
+use std::collections::HashSet;
 use tracing::info;
 
 use crate::fast_hash::{AddrMap, FastSet, FastState, ShardedMap};
@@ -51,9 +53,26 @@ fn degraded_cause(term: &str) -> PacedFallbackCause {
     }
 }
 
-/// The per-key checks every clean-transition inventory walk applies to one
-/// staged destination entry: the source group stages the same key (`Err`
-/// "source table drift") from the same source peer (`Err` "source flip").
+/// Single-best export sets the outbound path ID to zero. Denial history
+/// instead identifies the *input* path, including a received Add-Path ID.
+fn released_denial(
+    old: &GroupRibOut,
+    new: &GroupRibOut,
+    route: &Route,
+    loc: &crate::loc_rib::LocRib,
+) -> bool {
+    route.path_id == 0
+        && !new.policy_filtered.contains_key(&route.prefix)
+        && loc.get(&route.prefix).is_some_and(|best| {
+            best.peer == route.peer
+                && old.policy_filtered.get(&route.prefix).is_some_and(|paths| {
+                    paths.len() == 1 && paths.get(&(best.peer, best.path_id)).is_some()
+                })
+        })
+}
+
+/// Each destination slot must replace a row from the same peer or release
+/// that winner's exact denial. Only a replacement has a prior RS verdict.
 /// With RS ASNs in play, both groups' SOURCE control communities must decide
 /// the same verdicts (`Err` [`RS_CONTROL_CHANGED`]): an export-policy reload
 /// never changes the source route, so every member keeps its verdict and the
@@ -66,35 +85,42 @@ fn inventory_entry(
     route: &Route,
     rs_asns: &[u32],
     classes: &mut RuleClasses,
+    loc: &crate::loc_rib::LocRib,
+    newly_permitted: &mut HashSet<Prefix>,
 ) -> Result<InventoryEntry, &'static str> {
     use crate::manager::distribution::rs_control::{
         rs_control_projection, rs_control_route_tagged,
     };
     let key = (route.prefix, route.path_id);
-    let prior = old
-        .table
-        .get(&route.prefix, route.path_id)
-        .ok_or("source table drift")?;
-    if prior.peer != route.peer {
-        return Err("source flip");
-    }
     let source = (!rs_asns.is_empty()).then(|| new.source_control(key));
-    if let Some((communities, large)) = source {
-        let (old_communities, old_large) = old.source_control(key);
-        if rs_control_projection(old_communities, old_large, rs_asns)
-            != rs_control_projection(communities, large, rs_asns)
-        {
-            return Err(RS_CONTROL_CHANGED);
-        }
-    }
     let next_hop = new.nh_override(key);
-    if routes_equal(prior, route) {
-        if old.nh_override(key) == next_hop {
-            return Ok(InventoryEntry::Unchanged);
+    if let Some(prior) = old.table.get(&route.prefix, route.path_id) {
+        if prior.peer != route.peer {
+            return Err("source flip");
         }
-        // Action-only diffs require receiver preparation equivalence; keep
-        // these on the authoritative path until shared qualification covers it.
-        return Err("receiver next-hop action diff");
+        if let Some((communities, large)) = source {
+            let (old_communities, old_large) = old.source_control(key);
+            if rs_control_projection(old_communities, old_large, rs_asns)
+                != rs_control_projection(communities, large, rs_asns)
+            {
+                return Err(RS_CONTROL_CHANGED);
+            }
+        }
+        if routes_equal(prior, route) {
+            if old.nh_override(key) == next_hop {
+                return Ok(InventoryEntry::Unchanged);
+            }
+            // Action-only diffs require receiver preparation equivalence.
+            return Err("receiver next-hop action diff");
+        }
+    } else {
+        if !released_denial(old, new, route, loc) {
+            return Err("source table drift");
+        }
+        if newly_permitted.len() >= POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE {
+            return Err("too many released denials");
+        }
+        newly_permitted.insert(route.prefix);
     }
     let rule = source.map_or(0, |(communities, large)| {
         let tagged = rs_asns.iter().any(|&rs_asn| {
@@ -143,6 +169,7 @@ pub(in crate::manager) struct PrestagedTransitionInventory {
     initial_slots: usize,
     complete: bool,
     blocks: Vec<InventoryBlock>,
+    newly_permitted: HashSet<Prefix>,
     /// Owned rows probed in bounded slices and reconciled before final sealing.
     pub(in crate::manager) announce: Vec<Route>,
     pub(in crate::manager) next_hop_override: Vec<Option<NextHopAction>>,
@@ -286,6 +313,7 @@ impl OptionalInventoryRetirement {
             initial_slots: _,
             complete: _,
             blocks,
+            newly_permitted: _,
             announce,
             next_hop_override,
             rules,
@@ -389,16 +417,24 @@ pub(in crate::manager) enum PrestagedInventoryOutcome {
     Unusable(PacedFallbackCause),
 }
 
-/// Whether a source/destination pair is clean enough for the strict
-/// transition inventory: dirty state, residue or private-family
-/// participation rejects the optimization before a member is moved or an
-/// envelope is emitted, and equal unicast table sizes (with every
-/// destination key present in the source) prove equal key sets.
+/// A change can only move an old denial to the advertised table. This
+/// size check alone cannot exclude a simultaneous withdrawal: the paged
+/// destination walk must also find exactly this many distinct additions.
+fn matching_counts(old: &GroupRibOut, new: &GroupRibOut) -> bool {
+    old.policy_filtered
+        .len()
+        .checked_sub(new.policy_filtered.len())
+        .is_some_and(|released| {
+            released <= POLICY_TRANSITION_PRODUCTION_ROUTE_SLICE
+                && old.table.len() + released == new.table.len()
+        })
+}
+
 fn clean_inventory_pair(old: &GroupRibOut, new: &GroupRibOut) -> bool {
     clean_inventory(old)
         && clean_inventory(new)
-        && old.table.len() == new.table.len()
-        && stable_denials(old, new).is_ok()
+        && matching_counts(old, new)
+        && retained_denials(old, new).is_ok()
 }
 
 pub(super) fn clean_inventory(group: &GroupRibOut) -> bool {
@@ -417,7 +453,7 @@ pub(super) fn clean_inventory(group: &GroupRibOut) -> bool {
 /// Compare live identities before prestaging and again under the fence.
 /// Labels are not part of the member's denial history. Commit accounts for
 /// each denial under the destination's current label, less own-source rows.
-fn stable_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static str> {
+fn retained_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static str> {
     // One short proof per cohort. The other table is only probed by key.
     // Count ordered entries or physical hash buckets, including empty ones.
     // Keep each singleton lookup cheap independently of the outer walk.
@@ -425,10 +461,12 @@ fn stable_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static s
     const PATH_CAPACITY_LIMIT: usize = 64;
     let old = &old.policy_filtered;
     let new = &new.policy_filtered;
-    if old.len() != new.len() {
-        return Err("denial count changed");
+    // Every NEW denial must already exist. With equal counts we may
+    // still walk either side. Bound the OLD member history check too.
+    if old.len() > SCAN_LIMIT {
+        return Err("denial proof exceeds scan limit");
     }
-    if old.is_empty() {
+    if new.is_empty() {
         return Ok(());
     }
     let slots = |rows: &super::PolicyRows<_, _>| match rows {
@@ -439,7 +477,7 @@ fn stable_denials(old: &GroupRibOut, new: &GroupRibOut) -> Result<(), &'static s
             .map(hashbrown::HashTable::num_buckets)
             .sum(),
     };
-    let (scan, lookup) = if slots(old) <= slots(new) {
+    let (scan, lookup) = if old.len() == new.len() && slots(old) <= slots(new) {
         (old, new)
     } else {
         (new, old)
@@ -521,7 +559,7 @@ impl RibManager {
         // and live length here is defense in depth only: a balanced
         // withdraw+insert could reuse a visited LIFO slot with equal counts
         // if the fence were ever relaxed.
-        if new.table.unicast_slot_count() != slot_limit || old.table.len() != new.table.len() {
+        if new.table.unicast_slot_count() != slot_limit || !matching_counts(old, new) {
             inventory_degraded(source, destination, None, "destination table drift");
             return Err(PacedFallbackCause::InventoryRejected);
         }
@@ -537,8 +575,14 @@ impl RibManager {
         // fewer (source, label) flips than routes (contiguous prefix blocks
         // from one source are the common shape), so accumulate runs and
         // touch the maps once per flip instead of twice per route.
+        let mut fold = |peer, label, count| {
+            *chunk_totals.entry(label).or_default() += count;
+            let by_source = chunk_by_source.entry(peer).or_default();
+            *by_source.entry(label).or_default() += count;
+        };
         let mut run: Option<(PeerId, Option<&str>, u64)> = None;
         let mut live_seen = 0usize;
+        let last_page = slots.end == slot_limit;
         for slot in slots {
             self.replacement_checkpoint_at("shared_inventory", false);
             let Some(route) = new.table.unicast_slot(slot) else {
@@ -546,7 +590,15 @@ impl RibManager {
             };
             live_seen += 1;
             let key = (route.prefix, route.path_id);
-            match inventory_entry(old, new, route, rs_asns, &mut inventory.classes) {
+            match inventory_entry(
+                old,
+                new,
+                route,
+                rs_asns,
+                &mut inventory.classes,
+                &self.loc_rib,
+                &mut inventory.newly_permitted,
+            ) {
                 Err(term) => {
                     inventory_degraded(source, destination, Some(key), term);
                     return Err(degraded_cause(term));
@@ -574,28 +626,22 @@ impl RibManager {
                     (peer, run_label, count + 1)
                 }
                 Some((peer, run_label, count)) => {
-                    *chunk_totals.entry(run_label).or_default() += count;
-                    *chunk_by_source
-                        .entry(peer)
-                        .or_default()
-                        .entry(run_label)
-                        .or_default() += count;
+                    fold(peer, run_label, count);
                     (route.peer, label, 1)
                 }
                 None => (route.peer, label, 1),
             });
+        }
+        if last_page && old.table.len() + inventory.newly_permitted.len() != new.table.len() {
+            inventory_degraded(source, destination, None, "unmatched old advertisement");
+            return Err(PacedFallbackCause::InventoryRejected);
         }
         #[cfg(test)]
         if live_seen > 0 {
             crate::manager::slice_timing::record_work("fenced_inventory_rows", live_seen);
         }
         if let Some((peer, run_label, count)) = run {
-            *chunk_totals.entry(run_label).or_default() += count;
-            *chunk_by_source
-                .entry(peer)
-                .or_default()
-                .entry(run_label)
-                .or_default() += count;
+            fold(peer, run_label, count);
         }
         for (label, count) in chunk_totals {
             self.replacement_checkpoint(false);
@@ -666,6 +712,7 @@ impl RibManager {
             initial_slots,
             complete: false,
             blocks: Vec::with_capacity(initial_slots.div_ceil(64)),
+            newly_permitted: HashSet::new(),
             announce: Vec::new(),
             next_hop_override: Vec::new(),
             rules: Vec::new(),
@@ -752,7 +799,15 @@ impl RibManager {
             if changed.is_some_and(|writes| writes.contains_key(&key)) {
                 continue;
             }
-            match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
+            match inventory_entry(
+                old,
+                new,
+                route,
+                &prestaged.rs_asns,
+                &mut prestaged.classes,
+                &self.loc_rib,
+                &mut prestaged.newly_permitted,
+            ) {
                 Err(term) => {
                     prestaged.fail(key, term);
                     // Stop at this key. The fence rechecks it, and walks the
@@ -915,6 +970,12 @@ impl RibManager {
         let mut removals = Vec::new();
         let mut replacements = FastMap::default();
         let mut additions = Vec::new();
+        // Remove stale additions before admitting replacements at the cap.
+        if !dirty.is_empty() {
+            prestaged
+                .newly_permitted
+                .retain(|prefix| !dirty.contains(&(*prefix, 0)));
+        }
         for &key in dirty {
             checkpoint();
             // Source-only writes leave the destination handle unchanged.
@@ -925,7 +986,15 @@ impl RibManager {
             let position = slot.and_then(|slot| prestaged.original_position(slot, key));
             prestaged.clear_failure(key);
             if let Some(route) = new.table.get(&key.0, key.1) {
-                match inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes) {
+                match inventory_entry(
+                    old,
+                    new,
+                    route,
+                    &prestaged.rs_asns,
+                    &mut prestaged.classes,
+                    &self.loc_rib,
+                    &mut prestaged.newly_permitted,
+                ) {
                     Err(term) => prestaged.fail(key, term),
                     Ok(InventoryEntry::Unchanged) => {}
                     Ok(InventoryEntry::Changed { next_hop, rule }) => {
@@ -1005,7 +1074,16 @@ impl RibManager {
             let key = prestaged.failed.keys().next().copied();
             let term = key.and_then(|(prefix, path_id)| {
                 let route = new.table.get(&prefix, path_id)?;
-                inventory_entry(old, new, route, &prestaged.rs_asns, &mut prestaged.classes).err()
+                inventory_entry(
+                    old,
+                    new,
+                    route,
+                    &prestaged.rs_asns,
+                    &mut prestaged.classes,
+                    &self.loc_rib,
+                    &mut HashSet::new(),
+                )
+                .err()
             });
             return match term {
                 Some(term) => {
@@ -1021,9 +1099,26 @@ impl RibManager {
             self.replacement_checkpoint_at("shared_inventory", false);
         };
         self.reconcile_prestaged_transition_rows(prestaged, dirty, destination_writes, old, new);
+        // A denied-only write need not touch either advertised slot. Recheck
+        // the released identities (at most one production slice) at the seal.
+        // All other destination keys matched old slots, so equality also
+        // proves no old advertisement was lost without scanning that table.
+        if old.table.len() + prestaged.newly_permitted.len() != new.table.len()
+            || !prestaged.newly_permitted.iter().all(|prefix| {
+                checkpoint();
+                old.table.get(prefix, 0).is_none()
+                    && new
+                        .table
+                        .get(prefix, 0)
+                        .is_some_and(|route| released_denial(old, new, route, &self.loc_rib))
+            })
+        {
+            return PrestagedInventoryOutcome::Degraded(PacedFallbackCause::InventoryRejected);
+        }
         // Rules are relative to the walk's ASN superset, which covers the
         // cohort's own ASNs: every verdict the cohort needs reads them.
         let mut inventory = CleanPolicyTransitionInventoryBuilder {
+            newly_permitted: std::mem::take(&mut prestaged.newly_permitted),
             announce: std::mem::take(&mut prestaged.announce),
             next_hop_override: std::mem::take(&mut prestaged.next_hop_override),
             rules: std::mem::take(&mut prestaged.rules),
@@ -1171,7 +1266,7 @@ impl RibManager {
                     .get(&source)
                     .zip(self.group_ribs.get(&destination))
                     .map_or("group missing", |(old, new)| {
-                        stable_denials(old, new)
+                        retained_denials(old, new)
                             .err()
                             .unwrap_or("advertised inventory or group state differs")
                     })
@@ -1180,16 +1275,16 @@ impl RibManager {
         );
     }
 
-    /// Stable denials already have a target-stamped event history. A differing
+    /// The source denials already have a target-stamped event history. A differing
     /// history must take the authoritative restamp before any writer receives
     /// a clean envelope. Only visit the bounded denial set, in the member
     /// prepare phase. A non-singleton bucket cannot be a single-best verdict.
     pub(in crate::manager) fn clean_denial_history_matches(
         &self,
         peer: PeerId,
-        destination: usize,
+        source: usize,
     ) -> bool {
-        let group = &self.group_ribs[&destination];
+        let group = &self.group_ribs[&source];
         if group.policy_filtered.is_empty() {
             return true;
         }
@@ -1218,9 +1313,8 @@ impl RibManager {
             })
     }
 
-    /// Commit one member's policy history and evaluation counts. A verified
-    /// nonempty denial history stays in place; the destination group owns
-    /// the denial totals and the target's own-source exclusions.
+    /// Retain the verified history except for newly permitted prefixes.
+    /// Replay destination totals, excluding the member's own sources.
     pub(in crate::manager) fn commit_clean_policy_transition_verdicts(
         &mut self,
         peer: PeerId,
@@ -1248,6 +1342,13 @@ impl RibManager {
             group
                 .single_best_denials
                 .extend_counter_rows(peer, &mut rows);
+            if !inventory.newly_permitted.is_empty() {
+                self.update_policy_filtered_routes_for_prefixes(
+                    peer,
+                    &inventory.newly_permitted,
+                    &HashSet::new(),
+                );
+            }
         }
         self.bump_export_counters(peer, &rows);
     }

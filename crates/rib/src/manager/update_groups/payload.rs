@@ -504,6 +504,8 @@ pub(in crate::manager) type SharedUnicastPayload = (
 /// path. The route shells and aligned next-hop decisions are materialized once
 /// for the whole cohort; transport excludes each target's own source.
 pub(in crate::manager) struct CleanPolicyTransitionInventory {
+    /// Old denials now advertised. Only these prefixes leave member history.
+    pub(in crate::manager) newly_permitted: HashSet<Prefix>,
     pub(in crate::manager) announce: std::sync::Arc<Vec<Route>>,
     pub(in crate::manager) next_hop_override: std::sync::Arc<Vec<Option<NextHopAction>>>,
     /// The RFC 7947 control rule of each `announce` row (empty: all `0`).
@@ -579,6 +581,7 @@ fn retire_clean_policy_counts(
 /// peer-visible state.
 #[derive(Default)]
 pub(in crate::manager) struct CleanPolicyTransitionInventoryBuilder {
+    pub(super) newly_permitted: HashSet<Prefix>,
     pub(super) announce: Vec<Route>,
     pub(super) next_hop_override: Vec<Option<NextHopAction>>,
     pub(super) rules: Vec<u32>,
@@ -625,6 +628,7 @@ impl CleanPolicyTransitionInventoryBuilder {
             "clean policy transition prestaged payload sealed"
         );
         CleanPolicyTransitionInventory {
+            newly_permitted: self.newly_permitted,
             announce,
             next_hop_override,
             rules,

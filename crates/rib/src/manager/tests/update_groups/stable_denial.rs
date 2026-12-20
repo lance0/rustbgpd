@@ -1,4 +1,6 @@
 //! The clean policy transition preserves stable single-best export denials.
+mod new_permits;
+
 use super::commit_source_retirement::{RS_ASN, drain_retirement, one_prefix_chain};
 use super::*;
 use crate::manager::PolicyFilteredBucket::{Many, One};
@@ -147,8 +149,9 @@ fn envelopes(writer: &mut mpsc::Receiver<OutboundRouteUpdate>) -> Vec<Envelope> 
         let rows = update
             .announce
             .iter()
-            .filter(|route| update.announce_source_exclusion != Some(route.peer))
-            .map(|route| {
+            .enumerate()
+            .filter(|(index, _)| update.announces(*index))
+            .map(|(_, route)| {
                 let tags = route.communities().to_vec();
                 let value = (route.peer, route.next_hop, route.local_pref(), tags);
                 ((route.prefix, route.path_id), value)
@@ -194,12 +197,12 @@ async fn peak_work(manager: RibManager) -> [usize; 5] {
 
 #[tokio::test]
 async fn stable_denial_work_is_flat_in_members_and_rows() {
-    check_denial_work(false).await;
+    check_denial_work(policy(OLD, 3, "export"), policy(NEW, 3, "export"), 0).await;
 }
 
 #[tokio::test]
 async fn renamed_denial_work_is_flat_in_members_and_rows() {
-    check_denial_work(true).await;
+    check_denial_work(policy(OLD, 3, "export"), policy(OLD, 3, "renamed"), 0).await;
 }
 
 async fn counted_replacement(
@@ -254,13 +257,8 @@ async fn counted_replacement(
 /// Count the real commands, as the actor runs them, at two fleet and two table
 /// sizes. If the clean command hands off, continue with the peer manager's
 /// discard and authoritative command, so the fallback's work is counted too.
-async fn check_denial_work(rename: bool) {
-    let old = policy(OLD, 3, "export");
-    let new = if rename {
-        policy(OLD, 3, "renamed")
-    } else {
-        policy(NEW, 3, "export")
-    };
+async fn check_denial_work(old: PolicyChain, new: PolicyChain, additions: usize) {
+    let rename = new.policies[0].name.as_deref() == Some("renamed");
     let mut failed = Vec::new();
     for (members, rows) in [(8, 1024), (8, 4096), (32, 1024), (32, 4096)] {
         let (mut manager, peers, mut writers) =
@@ -303,11 +301,18 @@ async fn check_denial_work(rename: bool) {
             }
             assert_eq!(sent.len(), 1);
             let (announced, withdrawn, _) = &sent[0];
-            assert_eq!(announced.len(), 1, "only row 0 changes");
-            assert_eq!(announced[&(Prefix::V4(row(0)), 0)].3, [NEW]);
+            if additions == 0 {
+                assert_eq!(announced.len(), 1, "only row 0 changes");
+                assert_eq!(announced[&(Prefix::V4(row(0)), 0)].3, [NEW]);
+            } else {
+                assert_eq!(
+                    announced.keys().copied().collect::<Vec<_>>(),
+                    new_permits::keys(additions)
+                );
+            }
             assert!(withdrawn.is_empty());
         }
-        // Two shared comparisons per cohort and one history lookup per member.
+        // Two shared comparisons and one history lookup per old denial per member.
         let observed = (
             committed,
             loc,
@@ -324,11 +329,11 @@ async fn check_denial_work(rename: bool) {
             0,
             0,
             2,
-            members,
-            rows as usize - 1,
+            members * (1 + additions),
+            rows as usize - 1 - additions,
             0,
             rows as usize,
-            [1, 1, 1, 1, 8],
+            [1, 1, 1, 1 + additions, if additions == 0 { 8 } else { 1 }],
         );
         if observed == expected {
             assert_paced_fallbacks(&metrics, &[]);
@@ -1083,11 +1088,13 @@ async fn stable_denial_refusal_pages_past_a_closed_writer() {
 
 #[test]
 fn stable_denial_full_writer_keeps_every_members_policy_history_and_counters() {
-    let old = policy(OLD, 3, "export");
-    let new = policy(NEW, 3, "renamed");
+    check_full_writer(&policy(OLD, 3, "export"), &policy(NEW, 3, "renamed"));
+}
+
+fn check_full_writer(old: &PolicyChain, new: &PolicyChain) {
     let (mut manager, peers, mut writers) =
-        direct_clean_transition_fixture(&old, 4, 12, None, Some(RS_ASN));
-    let (source, _) = complete_prestage(&mut manager, peers[0], &new);
+        direct_clean_transition_fixture(old, 4, 12, None, Some(RS_ASN));
+    let (source, _) = complete_prestage(&mut manager, peers[0], new);
     let full = &manager.outbound_peers[peers.last().unwrap()];
     let held = (0..full.capacity())
         .map(|_| full.clone().try_reserve_owned().unwrap())
@@ -1106,7 +1113,7 @@ fn stable_denial_full_writer_keeps_every_members_policy_history_and_counters() {
     let before = records(&manager);
     let event = manager.next_route_event_id;
     assert_eq!(
-        transition(&mut manager, &peers, &new),
+        transition(&mut manager, &peers, new),
         Err(PacedFallbackCause::WriterUnavailable)
     );
     assert!(

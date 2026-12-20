@@ -6885,6 +6885,58 @@ fn stable_denial_rechecks_live_identity_after_prestaging() {
     }
 }
 
+/// A denial-only change has no slot to mark dirty. Even with equal totals
+/// the seal must reject a different peer, input path, or denied prefix.
+#[test]
+fn new_permit_rechecks_unlogged_identity_at_seal() {
+    let p = prefix(1);
+    for (denied, peer, path_id) in [
+        (p, OTHER1, 7),
+        (p, OTHER2, 7),
+        (p, OTHER1, 0),
+        (prefix(2), OTHER1, 7),
+    ] {
+        let mut manager = staging_manager();
+        let mut best = route(p, OTHER1);
+        best.path_id = 7;
+        manager.loc_rib.recompute(p, std::iter::once(&best));
+        let write = |group: &mut GroupRibOut, prefix, source_peer, path_id| {
+            let key = PolicyFilteredRouteKey {
+                prefix,
+                source_peer,
+                path_id,
+                target_peer: GROUP_FILTERED_PLACEHOLDER,
+            };
+            group.record_policy_filtered(&HashSet::from([p, prefix]), &[(key, None)], &mut || {});
+        };
+        let mut old = empty_group();
+        write(&mut old, p, OTHER1, 7);
+        let mut new = empty_group();
+        new.apply_delta(&announce_delta(p, OTHER1, None));
+        manager.group_ribs.insert(1, old);
+        manager.group_ribs.insert(2, new);
+        manager.begin_prestaged_transition_inventory(1, 2);
+        while !manager.extend_prestaged_transition_inventory() {}
+        write(
+            manager.group_ribs.get_mut(&1).unwrap(),
+            denied,
+            peer,
+            path_id,
+        );
+        let outcome = manager.take_prestaged_transition_inventory(1, 2, &[]);
+        if (denied, peer, path_id) == (p, OTHER1, 7) {
+            assert!(matches!(outcome, PrestagedInventoryOutcome::Ready(..)));
+        } else {
+            assert!(matches!(
+                outcome,
+                PrestagedInventoryOutcome::Degraded(
+                    rustbgpd_telemetry::reason_labels::PacedFallbackCause::InventoryRejected
+                )
+            ));
+        }
+    }
+}
+
 /// Comparing both denial sets needs every term: the counts, one identity per
 /// prefix on both sides, and a bounded walk of each identity map. Live staging
 /// always writes one identity into a fresh map, so write the others directly.

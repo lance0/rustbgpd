@@ -148,30 +148,53 @@ async fn stable_denial_wire(clean: bool) -> Vec<Vec<Vec<u8>>> {
     change_routes(&primary, false).await;
     let mut phases = vec![capture_phase(&mut members, Some(OLD)).await];
     for tag in [NEW, OLD] {
-        let replacements = peers
-            .map(|peer| PeerExportPolicyReplacement {
-                original_registration: None,
-                peer,
-                export_policy: Some(stable_policy(tag)),
+        apply_policy(
+            &primary,
+            peers,
+            stable_policy(tag),
+            clean,
+            tag == OLD && !clean,
+        )
+        .await;
+        phases.push(capture_phase(&mut members, Some(tag)).await);
+    }
+    change_routes(&primary, true).await;
+    phases.push(capture_phase(&mut members, None).await);
+    drop((members, primary, query));
+    actor.await.unwrap();
+    phases
+}
+
+async fn apply_policy(
+    primary: &mpsc::Sender<RibUpdate>,
+    peers: [PeerId; 2],
+    target: PolicyChain,
+    clean: bool,
+    restore: bool,
+) {
+    let replacements = peers.map(|peer| PeerExportPolicyReplacement {
+        original_registration: None,
+        peer,
+        export_policy: Some(target.clone()),
+    });
+    if clean {
+        let (reply, result) = oneshot::channel();
+        primary
+            .send(RibUpdate::PrepareExportPolicyDestination {
+                preparation: None,
+                peer: peers[0],
+                export_policy: Some(target.clone()),
+                reply,
             })
-            .into();
-        if clean {
-            let (reply, result) = oneshot::channel();
-            primary
-                .send(RibUpdate::PrepareExportPolicyDestination {
-                    preparation: None,
-                    peer: peers[0],
-                    export_policy: Some(stable_policy(tag)),
-                    reply,
-                })
-                .await
-                .unwrap();
-            result.await.unwrap().unwrap();
+            .await
+            .unwrap();
+        result.await.unwrap().unwrap();
+        if !restore {
             let (reply, result) = oneshot::channel();
             primary
                 .send(RibUpdate::ReplacePeerExportPolicies {
                     preparation: None,
-                    replacements,
+                    replacements: replacements.into(),
                     reply,
                 })
                 .await
@@ -180,40 +203,128 @@ async fn stable_denial_wire(clean: bool) -> Vec<Vec<Vec<u8>>> {
                 result.await.unwrap().unwrap(),
                 rustbgpd_rib::ExportPolicyCohortOutcome::Committed
             );
-        } else if tag == NEW {
-            let (reply, result) = oneshot::channel();
-            primary
-                .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
-                    replacements,
-                    reply,
-                })
-                .await
-                .unwrap();
-            assert_eq!(result.await.unwrap().unwrap(), Vec::<PeerId>::new());
+            return;
+        }
+        // The return trip needs a withdrawal. No member may move before handoff.
+        let (reply, result) = oneshot::channel();
+        primary
+            .send(RibUpdate::RestorePeerExportPolicies {
+                replacements: replacements.to_vec(),
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.await.unwrap().unwrap(),
+            rustbgpd_rib::ExportPolicyRestoreOutcome::RequiresAuthoritativeRestore
+        );
+        primary
+            .send(RibUpdate::DiscardPreparedExportPolicyDestination {
+                prepared_batch: None,
+                peer: peers[0],
+                export_policy: Some(target),
+            })
+            .await
+            .unwrap();
+    }
+    if restore {
+        let (reply, result) = oneshot::channel();
+        primary
+            .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
+                replacements: replacements.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            result.await.unwrap().unwrap(),
+            [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored {
+                original_matched: false,
+                peer
+            })
+        );
+    } else {
+        let (reply, result) = oneshot::channel();
+        primary
+            .send(RibUpdate::ReplacePeerExportPoliciesAuthoritatively {
+                replacements: replacements.into(),
+                reply,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.await.unwrap().unwrap(), Vec::<PeerId>::new());
+    }
+}
+
+/// Release just the denial, then restore the original filter. The source
+/// must see neither UPDATE. The other socket must see exactly one of each.
+async fn new_permit_wire(clean: bool) -> Vec<Vec<u8>> {
+    let (primary, rx) = mpsc::channel(16);
+    let (query, queries) = mpsc::channel(8);
+    let actor = tokio::spawn(
+        rustbgpd_rib::RibManager::new(rx, queries, None, None, BgpMetrics::new()).run(),
+    );
+    let peers = ADDRESSES.map(PeerId::from_ipv4);
+    let mut members = [
+        register_rs(&primary, ADDRESSES[0]).await,
+        register_rs(&primary, ADDRESSES[1]).await,
+    ];
+    change_routes(&primary, false).await;
+    capture_phase(&mut members, Some(OLD)).await;
+    let mut frames = vec![];
+    for restore in [false, true] {
+        let mut target = stable_policy(OLD);
+        if !restore {
+            let mut terms = target.policies;
+            terms[0].policy.entries.remove(0);
+            target = PolicyChain::from_named(terms);
+        }
+        apply_policy(&primary, peers, target, clean, restore).await;
+        assert_eq!(members[0].read_delta().await, Delta::default());
+        let receiver = &mut members[1];
+        while let Ok(update) = receiver.exports.try_recv() {
+            receiver.session.test_drain_outbound(update).await;
+        }
+        receiver.session.enqueue_bulk(&Message::Keepalive).unwrap();
+        let frame = read_single_raw_bgp_message(&mut receiver.socket).await;
+        let mut buf = Bytes::copy_from_slice(&frame);
+        let Message::Update(update) =
+            rustbgpd_wire::decode_message(&mut buf, rustbgpd_wire::MAX_MESSAGE_LEN).unwrap()
+        else {
+            panic!("missing permit or rollback UPDATE");
+        };
+        let parsed = update.parse(true, false, &[]).unwrap();
+        let expected = [Ipv4NlriEntry {
+            path_id: 0,
+            prefix: v4_prefix(DENIED),
+        }];
+        if restore {
+            assert_eq!(parsed.withdrawn, expected);
+            assert_eq!(parsed.announced, []);
         } else {
-            let (reply, result) = oneshot::channel();
-            primary
-                .send(RibUpdate::RestorePeerExportPoliciesAuthoritatively {
-                    replacements,
-                    reply,
-                })
-                .await
-                .unwrap();
-            assert_eq!(
-                result.await.unwrap().unwrap(),
-                [peers[1], peers[0]].map(|peer| PeerExportPolicyRestoreReceipt::Restored {
-                    original_matched: false,
-                    peer
-                })
+            assert_eq!(parsed.announced, expected);
+            assert_eq!(parsed.withdrawn, []);
+            assert!(
+                parsed
+                    .attributes
+                    .contains(&PathAttribute::Communities(vec![OLD]))
             );
         }
-        phases.push(capture_phase(&mut members, Some(tag)).await);
+        assert!(matches!(
+            read_single_bgp_message(&mut receiver.socket).await,
+            Message::Keepalive
+        ));
+        frames.push(frame);
     }
-    change_routes(&primary, true).await;
-    phases.push(capture_phase(&mut members, None).await);
     drop((members, primary, query));
     actor.await.unwrap();
-    phases
+    frames
+}
+
+#[tokio::test]
+async fn new_permit_and_restore_match_authoritative_wire() {
+    let authoritative = Box::pin(new_permit_wire(false)).await;
+    assert_eq!(Box::pin(new_permit_wire(true)).await, authoritative);
 }
 
 #[tokio::test]

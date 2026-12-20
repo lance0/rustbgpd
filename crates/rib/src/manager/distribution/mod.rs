@@ -4342,7 +4342,14 @@ impl RibManager {
                     } else if cursor < pending.replacements.len() {
                         let replacement = &pending.replacements[cursor];
                         let peer = replacement.peer;
-                        if !manager.clean_denial_history_matches(peer, destination) {
+                        // Complete OLD admission says nothing about room for
+                        // another prefix. Leave that decision to the limit writer.
+                        if !inventory.newly_permitted.is_empty()
+                            && manager.outbound_prefix_limits.contains_key(&peer)
+                        {
+                            fall_back!(PacedFallbackCause::IneligibleShape);
+                        }
+                        if !manager.clean_denial_history_matches(peer, source) {
                             manager.debug_refused_clean_inventory(source, destination, Some(peer));
                             fall_back!(PacedFallbackCause::InventoryRejected);
                         }
@@ -4559,8 +4566,8 @@ impl RibManager {
                 let page_source = prepared.len() == manager.group_ribs[&source].members.len();
                 while !prepared.is_empty() {
                     checkpoint();
-                    // Whole members, each charged the keys its rs-control
-                    // install visits, until one route slice of that work or
+                    // Whole members, charged for released denials and keys
+                    // their rs-control install visits, until one route slice or
                     // COMMIT_MEMBERS_PER_POLL members, so one stride stays
                     // bounded when every member installs a large control
                     // index. A member with no install work costs nothing.
@@ -4569,6 +4576,7 @@ impl RibManager {
                     for member in prepared.iter().take(super::COMMIT_MEMBERS_PER_POLL) {
                         checkpoint();
                         batch += 1;
+                        charged += inventory.newly_permitted.len();
                         charged += manager.rs_control_context(member.peer).map_or(0, |rs_control| {
                             manager.group_ribs[&destination].rs_member_visits(member.peer, rs_control)
                         });
