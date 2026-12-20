@@ -1168,7 +1168,6 @@ pub struct RibManager {
     llgr_expired_before_sync: HashMap<PeerId, HashSet<(Afi, Safi)>>,
     /// Configured per-peer LLGR parameters, stored on `PeerGracefulRestart`.
     llgr_peer_config: HashMap<PeerId, LlgrPeerConfig>,
-    /// Maximum Add-Path paths per prefix per peer (0 = single-best only).
     /// Effective family-local Add-Path caps, including peer Paths-Limit.
     peer_add_path_send_limits: HashMap<PeerId, HashMap<(Afi, Safi), u32>>,
     /// Route-server clients with RFC 7947 §2.3.2 per-client best-path
