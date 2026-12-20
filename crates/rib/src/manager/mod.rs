@@ -5606,20 +5606,6 @@ impl RibManager {
             .any(|peer| !attempted.contains(peer) && self.dirty_unit_due(*peer))
     }
 
-    /// One page of the queued-primary/registration alternation: a busy
-    /// primary lane advances the first group, otherwise the deferred
-    /// registration walk runs.
-    pub(super) fn advance_registration_page(&mut self, search: &mut usize, accept_primary: bool) {
-        if !self.pending_route_batches.is_empty() || (accept_primary && self.primary_backlog() > 0)
-        {
-            if !self.service_initial_member_replay() {
-                self.advance_busy_first_group(search);
-            }
-        } else {
-            self.advance_pending_initial_registration();
-        }
-    }
-
     /// Complete one deferred outbound registration (LAN-475), targeting the
     /// peer's CURRENT last live session, plus the queued same-group joiners
     /// that share its initial replay (LAN-1826,
@@ -9314,10 +9300,7 @@ impl RibManager {
                     let unit = source_departure::quiet_clock();
                     let retirement_page =
                         self.departure_input_page_due() || self.departure_private_page_due();
-                    let departed = self.poll_source_departure_unit(
-                        std::mem::take(&mut first),
-                        &mut registration_search,
-                    );
+                    let departed = self.poll_source_departure_unit(std::mem::take(&mut first));
                     #[cfg(test)]
                     {
                         self.departure_units_this_turn += 1;
@@ -10192,7 +10175,15 @@ impl RibManager {
                     }
                 } else {
                     handoff_due = true;
-                    self.advance_registration_page(&mut registration_search, accept_primary);
+                    if !self.pending_route_batches.is_empty()
+                        || (accept_primary && self.primary_backlog() > 0)
+                    {
+                        if !self.service_initial_member_replay() {
+                            self.advance_busy_first_group(&mut registration_search);
+                        }
+                    } else {
+                        self.advance_pending_initial_registration();
+                    }
                 }
                 self.drain_query_budget(QUERY_BUDGET_PER_CHUNK, true);
                 tokio::task::yield_now().await;

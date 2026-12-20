@@ -1174,6 +1174,24 @@ impl RibManager {
     // Keep the existing queue as the authority on pending registrations, even
     // while this job is building. GR and collision handling consult that queue.
     pub(super) fn advance_first_group_build(&mut self) {
+        self.advance_first_group_build_inner(true);
+    }
+
+    /// One private discovery or repair page while a source departure owns the
+    /// actor. It never registers, joins, publishes, or starts a replay. A
+    /// completed scan stays unpublished with its repair scan active until the
+    /// ordinary registration path runs after the departure.
+    pub(super) fn advance_first_group_build_during_departure(&mut self) {
+        let Some(job) = self.first_group_build.as_ref() else {
+            return;
+        };
+        if !matches!(job.phase, FirstGroupPhase::Scanning(_)) {
+            return;
+        }
+        self.advance_first_group_build_inner(false);
+    }
+
+    fn advance_first_group_build_inner(&mut self, allow_finish: bool) {
         let mut job = self.first_group_build.take().expect("active first group");
         let writer = job.writer.as_deref().map(operation);
         if job.reload.is_none()
@@ -1288,12 +1306,12 @@ impl RibManager {
         if outrun {
             self.seal_first_group_commit_frontier();
         }
-        self.advance_first_group_page(job);
+        self.advance_first_group_page(job, allow_finish);
     }
 
     /// Stage one bounded page. A completed scan can publish only after all
     /// admitted routes and their distribution have reached the commit frontier.
-    fn advance_first_group_page(&mut self, mut job: Box<FirstGroupBuild>) {
+    fn advance_first_group_page(&mut self, mut job: Box<FirstGroupBuild>, allow_finish: bool) {
         #[cfg(test)]
         let work = super::slice_timing::GroupBuildWork::start();
         if let Some(pcb) = &mut job.pcb {
@@ -1341,6 +1359,10 @@ impl RibManager {
         if self.loc_rib.registration_scan_status() != RegistrationScanStatus::Ready
             || !self.pending_route_batches.is_empty()
         {
+            self.first_group_build = Some(job);
+            return;
+        }
+        if !allow_finish {
             self.first_group_build = Some(job);
             return;
         }
