@@ -11,6 +11,8 @@ This project follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.89.0] — release date pending
+
 ### Security
 
 - An API candidate cannot import a protected credential as policy source

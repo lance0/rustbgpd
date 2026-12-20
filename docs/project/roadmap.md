@@ -331,6 +331,16 @@ for graceful shutdown of held families. A [one-hour run on the exact release
 build](../soaks/soak-rs-flagship-24h-2026-12-20.md#one-hour-release-build-run)
 then passed the same 22 gates, with 6 reloads and 2 trips; it is too short to
 judge memory growth.
+
+v0.89.0 (release date pending) adds separate BGP-LS and BGP-LS VPN limits.
+It corrects how gNMI reports stale sessions, how `rbgp doctor` checks BGP
+listeners and how FlowSpec listings represent any-bit matches. A peer reset
+no longer counts as a protocol error. Reloaded policy diagnostics take
+effect when the neighbor next establishes a session. Before restarting,
+check the [upgrade notes](../../CHANGELOG.md) for Linux FIB metrics and
+local gRPC socket permissions. The `rustbgpd-rpki` 0.12.1 patch fixes RTR
+fallback to v1. The 24-hour route-server soak receipt is pending.
+
 Under the [release checklist](release-checklist.md#flagship-operating-proof), a
 qualifying 24-hour management-load soak on the selected candidate is what a
 flagship operating claim requires; a release may ship without one when this
