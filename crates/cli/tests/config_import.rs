@@ -2145,6 +2145,118 @@ end
 }
 
 #[test]
+fn frr_member_inherits_group_limit_conflict_the_group_did_not_warn() {
+    let source = r#"router bgp 65001
+ bgp router-id 192.0.2.1
+ no bgp default ipv4-unicast
+ neighbor G peer-group
+ neighbor G remote-as 65002
+ neighbor 192.0.2.2 peer-group G
+ !
+ address-family ipv4 unicast
+  neighbor G activate
+  neighbor G maximum-prefix 100 warning-only
+ exit-address-family
+ !
+ address-family ipv6 unicast
+  neighbor G maximum-prefix 50
+  neighbor 192.0.2.2 activate
+ exit-address-family
+"#;
+    let imported = import_source(
+        SourceFormat::Frr,
+        "frr-inherited-limit-conflict.conf",
+        source,
+    )
+    .expect("translates");
+    let conflicts: Vec<_> = imported
+        .report
+        .warnings
+        .iter()
+        .filter(|warning| warning.contains("conflicting max-prefix actions"))
+        .collect();
+    assert_eq!(
+        conflicts.len(),
+        1,
+        "expected one inherited conflict warning: {:?}",
+        imported.report.warnings
+    );
+    let warning = conflicts[0];
+    assert!(warning.contains("neighbor 192.0.2.2"), "{warning}");
+    assert!(warning.contains("peer group G line 10"), "{warning}");
+    assert!(warning.contains("peer group G line 14"), "{warning}");
+    assert_eq!(imported.report.exit_code, 2);
+    let doc: toml::Value = toml::from_str(&imported.config_toml).expect("valid toml");
+    assert_eq!(
+        doc["neighbors"].as_array().unwrap()[0]["max_prefix_action"].as_str(),
+        Some("shutdown")
+    );
+}
+
+#[test]
+fn frr_group_active_both_families_conflict_warns_once() {
+    let source = "router bgp 65001\n\
+                  bgp router-id 192.0.2.1\n\
+                  no bgp default ipv4-unicast\n\
+                  neighbor G peer-group\n\
+                  neighbor G remote-as 65002\n\
+                  neighbor 192.0.2.2 peer-group G\n\
+                  address-family ipv4 unicast\n\
+                   neighbor G activate\n\
+                   neighbor G maximum-prefix 100 warning-only\n\
+                  exit-address-family\n\
+                  address-family ipv6 unicast\n\
+                   neighbor G activate\n\
+                   neighbor G maximum-prefix 50\n\
+                  exit-address-family\n";
+    let imported = import_source(
+        SourceFormat::Frr,
+        "frr-group-both-limit-conflict.conf",
+        source,
+    )
+    .expect("translates");
+    let conflicts: Vec<_> = imported
+        .report
+        .warnings
+        .iter()
+        .filter(|warning| warning.contains("conflicting max-prefix actions"))
+        .collect();
+    assert_eq!(conflicts.len(), 1, "{:?}", imported.report.warnings);
+    assert!(
+        conflicts[0].starts_with("peer group G:"),
+        "{}",
+        conflicts[0]
+    );
+    assert_eq!(imported.report.exit_code, 2);
+}
+
+#[test]
+fn frr_group_active_both_families_equal_actions_stay_clean() {
+    let source = "router bgp 65001\n\
+                  bgp router-id 192.0.2.1\n\
+                  no bgp default ipv4-unicast\n\
+                  neighbor G peer-group\n\
+                  neighbor G remote-as 65002\n\
+                  neighbor 192.0.2.2 peer-group G\n\
+                  address-family ipv4 unicast\n\
+                   neighbor G activate\n\
+                   neighbor G maximum-prefix 100 warning-only\n\
+                  exit-address-family\n\
+                  address-family ipv6 unicast\n\
+                   neighbor G activate\n\
+                   neighbor G maximum-prefix 50 warning-only\n\
+                  exit-address-family\n";
+    let imported = import_source(SourceFormat::Frr, "frr-group-equal-actions.conf", source)
+        .expect("translates");
+    assert!(
+        imported.report.warnings.is_empty(),
+        "{:?}",
+        imported.report.warnings
+    );
+    assert_eq!(imported.report.exit_code, 0);
+}
+
+#[test]
 fn unused_bird_template_conflicting_limit_actions_is_silent() {
     let source = "router id 192.0.2.10;\n\
                   template bgp unused {\n\

@@ -981,6 +981,15 @@ fn family_active(families: &[String], family: &str) -> bool {
     families.is_empty() || families.iter().any(|candidate| candidate == family)
 }
 
+fn group_warned_limit_conflict(group: Option<&Group>) -> bool {
+    group.is_some_and(|group| {
+        family_active(&group.families, "ipv4_unicast")
+            && group.ipv4_limit.is_some()
+            && family_active(&group.families, "ipv6_unicast")
+            && group.ipv6_limit.is_some()
+    })
+}
+
 fn effective_family_action(
     format: SourceFormat,
     group_name: Option<&str>,
@@ -1005,6 +1014,10 @@ fn effective_family_action(
     Some((action, origin))
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "ordered group and member limit resolution shares warning and inheritance state"
+)]
 fn resolve_limits_and_families(
     format: SourceFormat,
     groups: &mut [Group],
@@ -1102,12 +1115,15 @@ fn resolve_limits_and_families(
         } else {
             None
         };
-        // Warn on neighbor conflict only when the neighbor itself contributed
-        // at least one of the surviving limits (if both came purely from the
-        // group, the group already emitted the conflict warning).
+        // Warn on a neighbor conflict when the neighbor contributed a limit,
+        // or when both limits came from the group but the group did not see
+        // the conflict because the member activates a family the group keeps
+        // inactive (its limit is then absent from the group's active pair).
+        let group_warned_conflict = group_warned_limit_conflict(group);
         let neighbor_contributed = neighbor.ipv4_limit.is_some() || neighbor.ipv6_limit.is_some();
+        let warn_on_conflict = neighbor_contributed || !group_warned_conflict;
         let scope = format!("neighbor {}", neighbor.address);
-        let effective = resolve_pair_action(&scope, eff_v4, eff_v6, neighbor_contributed, warnings);
+        let effective = resolve_pair_action(&scope, eff_v4, eff_v6, warn_on_conflict, warnings);
         neighbor.max_prefix_action = effective;
         let emitted = effective.unwrap_or(MaxPrefixAction::Shutdown);
         for limit in [neighbor.ipv4_limit.as_ref(), neighbor.ipv6_limit.as_ref()]
