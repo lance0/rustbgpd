@@ -41,7 +41,6 @@ fn route_refresh_actor_duration_counts_only_accepted_active_refresh_work() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -156,7 +155,6 @@ async fn route_refresh_bgpls_re_advertises_routes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -887,7 +885,6 @@ async fn enhanced_route_refresh_vpn_eorr_reflects_withdrawal_to_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1016,7 +1013,6 @@ async fn eorr_preserves_gr_stale_routes_awaiting_eor() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1181,7 +1177,6 @@ async fn eorr_preserves_llgr_stale_routes_awaiting_eor() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -1276,7 +1271,6 @@ fn peer_down_mid_refresh_zeroes_refresh_gauges() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -1343,7 +1337,6 @@ fn route_refresh_request_releases_its_queued_flag_on_dequeue() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     });
@@ -1692,7 +1685,6 @@ fn refresh_answer_settles_owed_withdrawals_of_every_family() {
                 route_reflector_client: true,
                 orr_vantage: None,
                 add_path_send_families: vec![],
-                add_path_send_max: 0,
                 negotiated_orf_recv: vec![],
                 negotiated_llgr_families: vec![],
             });

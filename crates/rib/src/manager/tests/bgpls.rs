@@ -207,7 +207,6 @@ async fn bgpls_routes_received_reflects_and_withdraws_to_eligible_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -295,7 +294,6 @@ async fn bgpls_no_advertise_withdraws_exact_prior_and_recovers_for_both_safis() 
             route_reflector_client: false,
             orr_vantage: None,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         })
@@ -423,7 +421,6 @@ async fn bgpls_export_policy_does_not_match_dummy_default_prefix() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -483,7 +480,6 @@ async fn bgpls_routes_received_does_not_reflect_back_to_source_peer() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -507,7 +503,6 @@ async fn bgpls_routes_received_does_not_reflect_back_to_source_peer() {
         route_reflector_client: true,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -564,7 +559,6 @@ async fn bgpls_routes_received_does_not_reflect_to_unsendable_peer() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -621,7 +615,6 @@ async fn dirty_resync_includes_bgpls_routes_after_channel_full() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })
@@ -724,7 +717,6 @@ async fn send_initial_table_includes_bgpls_routes() {
         route_reflector_client: false,
         orr_vantage: None,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: Vec::new(),
         negotiated_llgr_families: Vec::new(),
     })

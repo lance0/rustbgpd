@@ -27,7 +27,6 @@ fn register(manager: &mut RibManager, id: u64) {
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });
@@ -153,7 +152,6 @@ fn register_ungrouped(manager: &mut RibManager, peer: PeerId, export_policy: Opt
         per_client_best: false,
         interpret_rfc1997: true,
         add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2),
-        add_path_send_max: 2,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     });

@@ -1564,11 +1564,6 @@ impl PeerSession {
                         })
                         .map(|(family, limit)| (*family, *limit))
                         .collect();
-                    let add_path_send_max = add_path_send_families
-                        .iter()
-                        .map(|(_, limit)| *limit)
-                        .min()
-                        .unwrap_or(0);
 
                     let peer_restart_state = neg.peer_restart_state;
                     // `peer_gr_capable` is cleared for a capability that lists
@@ -1753,7 +1748,6 @@ impl PeerSession {
                         per_client_best: self.config.per_client_best,
                         interpret_rfc1997: self.config.interpret_rfc1997,
                         add_path_send_families,
-                        add_path_send_max,
                         negotiated_orf_recv: self
                             .negotiated
                             .as_ref()

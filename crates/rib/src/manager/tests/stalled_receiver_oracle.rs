@@ -1206,7 +1206,6 @@ impl Harness {
                 } else {
                     vec![]
                 },
-                add_path_send_max: config.add_path,
                 negotiated_orf_recv: if config.orf {
                     vec![(Afi::Ipv4, Safi::Unicast)]
                 } else {

@@ -86,7 +86,6 @@ async fn unicast_peer_up(
         } else {
             vec![]
         },
-        add_path_send_max,
         negotiated_orf_recv: vec![],
         negotiated_llgr_families: vec![],
     })
@@ -380,7 +379,6 @@ async fn vpn_no_export_source_route_suppressed_to_honor_ebgp_only() {
             per_client_best: false,
             interpret_rfc1997: interpret,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -473,7 +471,6 @@ async fn labeled_no_export_source_route_suppressed_to_honor_ebgp_only() {
             per_client_best: false,
             interpret_rfc1997: interpret,
             add_path_send_families: vec![],
-            add_path_send_max: 0,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families: vec![],
         })
@@ -651,7 +648,6 @@ fn explain_best_path_add_path_ranks_match_live_llgr_stale_staging() {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: add_path_limits(ipv4_sendable(), 4),
-            add_path_send_max: 4,
             negotiated_orf_recv: vec![],
             negotiated_llgr_families,
         });
@@ -719,7 +715,6 @@ async fn received_llgr_stale_no_export_form_suppressed_despite_llgr_eligibility(
         // LLGR advertised for the family: the RFC 9494 §4.3 gate passes.
         negotiated_llgr_families: vec![(Afi::Ipv4, Safi::Unicast)],
         add_path_send_families: vec![],
-        add_path_send_max: 0,
         negotiated_orf_recv: vec![],
     })
     .await

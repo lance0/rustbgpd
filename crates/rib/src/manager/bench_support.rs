@@ -2082,7 +2082,6 @@ impl RibManager {
                     per_client_best: false,
                     interpret_rfc1997: false,
                     add_path_send_families: Vec::new(),
-                    add_path_send_max: 0,
                     negotiated_orf_recv: Vec::new(),
                     negotiated_llgr_families: Vec::new(),
                 },
@@ -2411,7 +2410,6 @@ impl RibManager {
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: Vec::new(),
-                add_path_send_max: 0,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),
             },
@@ -2590,7 +2588,6 @@ impl RibManager {
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: vec![((Afi::Ipv4, Safi::Unicast), send_max)],
-                add_path_send_max: send_max,
                 negotiated_orf_recv: Vec::new(),
                 negotiated_llgr_families: Vec::new(),
             },
@@ -2637,7 +2634,6 @@ impl RibManager {
                 per_client_best: false,
                 interpret_rfc1997: true,
                 add_path_send_families: Vec::new(),
-                add_path_send_max: 0,
                 negotiated_orf_recv: if orf.is_some() {
                     vec![family]
                 } else {
@@ -2753,7 +2749,6 @@ impl RibManager {
                     per_client_best,
                     interpret_rfc1997: true, // interpret RFC 1997 (production default)
                     add_path_send_families: Vec::new(), // no Add-Path send
-                    add_path_send_max: 0,
                     negotiated_orf_recv: Vec::new(), // no negotiated receive-side ORF
                     negotiated_llgr_families: Vec::new(), // no negotiated LLGR families
                 },
@@ -3037,7 +3032,6 @@ impl RibManager {
                         per_client_best,
                         interpret_rfc1997: true,
                         add_path_send_families: Vec::new(),
-                        add_path_send_max: 0,
                         negotiated_orf_recv: Vec::new(),
                         negotiated_llgr_families: Vec::new(),
                     },
@@ -3123,7 +3117,6 @@ impl RibManager {
             per_client_best: false,
             interpret_rfc1997: true,
             add_path_send_families: Vec::new(),
-            add_path_send_max: 0,
             negotiated_orf_recv: Vec::new(),
             negotiated_llgr_families: Vec::new(),
         });

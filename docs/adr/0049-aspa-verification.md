@@ -121,6 +121,14 @@ client falls back to v1 and retries immediately for that attempt. On later
 reconnects it probes v2 again. When running at v1, ASPA PDUs are not received
 and all routes remain `Unknown`. The fallback is logged at info level.
 
+> **2026-12-20 update:** RTR fallback does not immediately clear held v2 ASPA
+> data. When a v2 cache is replaced by a v1-only cache, an explicit code-4
+> rejection during negotiation sends the client to v1, but that cache's
+> previously validated v2 ASPAs remain in its table and can keep determining
+> validation results until the v1 End of Data replaces that cache's data or
+> they expire. Other caches can continue supplying ASPA. With a held v2 epoch,
+> the downgrade requires that explicit rejection.
+
 ### Extend VrpManager (not separate AspaManager)
 
 ASPA records arrive in the same RTR data stream as VRPs. The VrpManager
