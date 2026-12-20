@@ -280,6 +280,9 @@ impl PeerManager {
     ) -> ReloadGenerationOutcome {
         let outcome =
             Box::pin(self.apply_held_reload_generation(candidate, actions, datasets)).await;
+        if matches!(outcome, ReloadGenerationOutcome::Applied(_)) {
+            self.publish_diagnostics();
+        }
         // Applied static neighbors are now in the peer table; a refused
         // generation adds none. Either way the preflight's hold ends here.
         self.release_generation_hold();

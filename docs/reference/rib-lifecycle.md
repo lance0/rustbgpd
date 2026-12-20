@@ -1074,11 +1074,16 @@ changed sessions to the RIB, which moves them by one of three paths.
   so several strides can run in one poll
   (`commit_flush_uses_full_poll_budget_before_parking` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
-  The strides are not caps on a poll. The RIB rechecks all keys changed
-  between preparation and commit in one turn. It also installs each
-  client's route-server control index in one step. If the RIB cannot use
+  The strides are not caps on a poll. The RIB installs each client's
+  route-server control index in one step. If the RIB cannot use
   a prepared inventory, it compares destination slots in pages under the fence.
   A new destination group reads the Loc-RIB in pages, one per poll.
+  When routes change during or after preparation, the RIB repairs the saved inventory
+  before admitting more route input. Each poll spends at most 1,024 units
+  on log buckets, removals, row moves and additions combined. A large net
+  increase beyond the reserved space adds about one fenced poll per
+  1,024 saved rows to move them into larger buffers.
+  Readers still see the old policy until commit.
   The last commit poll settles pending End-of-RIB markers and helper-stale
   withdrawals for the movers. The RIB
   answers readiness at every poll and a bounded number of reads between

@@ -3457,11 +3457,17 @@ set for ECMP / multipath rows. The CLI human table renders `Table`, `Metric`,
 `Prefix`, `Next hop`, `State`, and `Reason`; JSON output uses `table_name`,
 `table_id`, `metric`, `prefix`, `next_hop`, `next_hops`, `peer_address`,
 `state`, `reason`, and optional `sampling`. Sampling is present
-on high-cardinality rows such as `route_limit_exceeded`; it reports the number
-of surfaced sample rows, suppressed rows, total rows in that table/metric/reason
-set, the configured `max_routes`, the status sample cap, and whether the sample
-is complete. Pagination still applies only to surfaced rows: `total_count` does
-not include suppressed rows. A pre-existing kernel row in a
+on `route_limit_exceeded` rows and on projection rejection reasons
+(`peer_not_allowed`, `next_hop_family_unsupported`,
+`link_local_next_hop_scope_missing`, `next_hop_unspecified`) whenever rows are
+omitted past the per-table/reason status sample cap (128); it reports the
+number of surfaced sample rows, suppressed rows, total rows in that
+table/metric/reason set, the configured `max_routes` (`0` for non-limit
+reasons), the status sample cap, and whether the sample is complete. When any
+rows are omitted, `rbgp rib fib` also prints a `Sampling:` summary line in
+human output (even without `--limit`). Pagination still applies only to
+surfaced rows: `total_count` does not include suppressed rows. A pre-existing
+kernel row in a
 configured table is reported as `foreign_route_exists`; `RTPROT_BGP` is not
 ownership proof by itself because another daemon can use the same protocol
 marker. A row rustbgpd previously owned but later finds changed by another
@@ -3605,8 +3611,10 @@ emitted directly by the FIB runtime when a route is installed, withdrawn, or
 fails to apply; they are live only and are not replayed by `ListFibRoutes`.
 EVPN events are sourced from the RIB's EVPN best-path broadcast and are also
 retained in a bounded `ListEvpnEvents` process-local history ring.
-The FIB `rejected` count reflects surfaced status rows; high-cardinality
-`route_limit_exceeded` rows carry `ListFibRoutes` sampling metadata with
+The FIB `rejected` count reflects surfaced status rows; sampled projection
+rejection rows (`route_limit_exceeded` and over-cap `peer_not_allowed`,
+`next_hop_family_unsupported`, `link_local_next_hop_scope_missing`, and
+`next_hop_unspecified` sets) carry `ListFibRoutes` sampling metadata with
 suppressed-row totals, so the event count itself is not a global
 suppressed-route total. Empty category and type filters subscribe to
 the default route + session live stream. A non-empty type filter narrows the

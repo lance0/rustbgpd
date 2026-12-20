@@ -1528,6 +1528,8 @@ impl PeerManager {
                 // half. The manager's running value is the session's.
                 let mut transport = resolved.transport_config;
                 transport.cluster_id = self.cluster_id;
+                transport.diagnostic_updates =
+                    rustbgpd_transport::config::DiagnosticUpdates::subscribe(&self.diagnostics);
                 (
                     transport,
                     resolved.label,
