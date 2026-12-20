@@ -12,7 +12,7 @@ use std::sync::{Mutex, PoisonError};
 use jiff::Timestamp;
 use nix::dir::Dir;
 use nix::errno::Errno;
-use nix::fcntl::{AtFlags, OFlag, RenameFlags, open, openat, renameat2};
+use nix::fcntl::{AtFlags, OFlag, RenameFlags, open, openat, renameat, renameat2};
 use nix::sys::stat::{Mode, SFlag, fstatat};
 use nix::unistd::{PathconfVar, UnlinkatFlags, fpathconf, geteuid, unlinkat};
 use tracing::{debug, info, warn};
@@ -426,7 +426,17 @@ impl StagedFile {
         })
     }
 
-    fn finish(mut self, cancelled: &AtomicBool) -> std::io::Result<u64> {
+    fn finish(self, cancelled: &AtomicBool) -> std::io::Result<u64> {
+        self.finish_with(cancelled, |dir, tmp, name| {
+            renameat2(dir, tmp, dir, name, RenameFlags::RENAME_NOREPLACE)
+        })
+    }
+
+    fn finish_with(
+        mut self,
+        cancelled: &AtomicBool,
+        rename_noreplace: impl FnOnce(&File, &str, &str) -> nix::Result<()>,
+    ) -> std::io::Result<u64> {
         check_cancelled(cancelled)?;
         let output = self
             .output
@@ -444,13 +454,20 @@ impl StagedFile {
         durability::sync(&file, "file")?;
         let size = file.metadata()?.len();
         check_cancelled(cancelled)?;
-        renameat2(
-            &self.directory,
-            self.tmp_name.as_str(),
-            &self.directory,
-            self.final_name.as_str(),
-            RenameFlags::RENAME_NOREPLACE,
-        )
+        let dir = &self.directory;
+        let tmp = self.tmp_name.as_str();
+        let name = self.final_name.as_str();
+        match rename_noreplace(dir, tmp, name) {
+            Err(Errno::EINVAL | Errno::ENOSYS | Errno::EOPNOTSUPP) => {
+                // Only one writer owns this directory: the check and rename are not atomic.
+                match fstatat(dir, name, AtFlags::AT_SYMLINK_NOFOLLOW) {
+                    Ok(_) => Err(Errno::EEXIST),
+                    Err(Errno::ENOENT) => renameat(dir, tmp, dir, name),
+                    Err(error) => Err(error),
+                }
+            }
+            result => result,
+        }
         .map_err(|error| match error {
             Errno::EEXIST => std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
@@ -842,6 +859,33 @@ mod tests {
             assert!(error.to_string().contains(name));
             assert_eq!(std::fs::read(&path).unwrap(), first);
             assert_eq!(file_names(dir.path()), [name]);
+        }
+    }
+
+    #[test]
+    fn unsupported_noreplace_checks_the_destination_before_rename() {
+        for error in [Errno::EINVAL, Errno::ENOSYS, Errno::EOPNOTSUPP] {
+            let dir = private_tempdir();
+            let directory = File::open(dir.path()).unwrap();
+            let publish = |name: &str, bytes: &[u8], errno| {
+                let mut stage = StagedFile::new(&directory, ".stage", name, false).unwrap();
+                stage.write_all(bytes).unwrap();
+                stage.finish_with(&AtomicBool::new(false), |_, _, _| Err(errno))
+            };
+            publish("rib.mrt", b"first", error).unwrap();
+            let collision = publish("rib.mrt", b"second", error).unwrap_err();
+            assert_eq!(collision.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(dir.path().join("rib.mrt")).unwrap(), b"first");
+
+            let link = dir.path().join("other.mrt");
+            std::os::unix::fs::symlink("missing", &link).unwrap();
+            let collision = publish("other.mrt", b"third", error).unwrap_err();
+            assert_eq!(collision.kind(), std::io::ErrorKind::AlreadyExists);
+            assert!(link.is_symlink());
+
+            let denied = publish("new.mrt", b"fourth", Errno::EACCES).unwrap_err();
+            assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(file_names(dir.path()), ["other.mrt", "rib.mrt"]);
         }
     }
 

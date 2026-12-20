@@ -5461,7 +5461,9 @@ names:
 For example: `rib.20260305.143022.123456789.mrt.gz`
 
 If the name already exists, the dump fails and leaves the existing file
-intact. Before querying the RIB, the daemon checks that the temporary names
+intact. Use one writer per output directory: on filesystems without atomic
+no-replace support, the daemon checks the name just before renaming the file.
+Before querying the RIB, the daemon checks that the temporary names
 fit in `output_dir`. On a filesystem with a 255-byte filename limit,
 `file_prefix` can use up to 220 bytes for plain dumps or 217 bytes for gzip,
 including when the table contains EVPN routes.
