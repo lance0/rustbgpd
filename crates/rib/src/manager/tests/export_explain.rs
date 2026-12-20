@@ -2451,3 +2451,182 @@ fn explain_best_path_add_path_ranks_match_live_otc_egress() {
     assert!(held.contains_key(&peer_v4(sibling)), "{held:?}");
     assert_eq!(explained, held);
 }
+
+fn setup_exact_export_empty_wire_manager(
+    sources: &[PeerId],
+) -> (RibManager, PeerId, mpsc::Receiver<OutboundRouteUpdate>) {
+    let (_tx, rx) = mpsc::channel(1);
+    let mut manager = RibManager::new(rx, dummy_query_rx(), None, None, BgpMetrics::new());
+    super::distribution_window::untimed_window(&mut manager);
+    for &src in sources {
+        register_test_peer(&mut manager, src, 0);
+    }
+    let target = peer_v4(Ipv4Addr::new(10, 0, 1, 3));
+    let (out_tx, mut out_rx) = mpsc::channel(32);
+    manager.handle_update(RibUpdate::PeerUp {
+        supersedes: None,
+        peer: target,
+        session_id: 0,
+        peer_asn: 65_000,
+        peer_router_id: Ipv4Addr::new(10, 0, 1, 3),
+        outbound_tx: out_tx,
+        export_policy: None,
+        sendable_families: vec![(Afi::Ipv4, Safi::Unicast)],
+        is_ebgp: true,
+        route_reflector_client: false,
+        orr_vantage: None,
+        per_client_best: false,
+        interpret_rfc1997: true,
+        add_path_send_families: add_path_limits([(Afi::Ipv4, Safi::Unicast)], 2),
+        add_path_send_max: 2,
+        negotiated_orf_recv: vec![],
+        negotiated_llgr_families: vec![],
+    });
+    manager
+        .peer_export_encoders
+        .insert(target, Arc::new(CommunityCeiling(2)));
+    while out_rx.try_recv().is_ok() {}
+    (manager, target, out_rx)
+}
+
+fn assert_empty_wire_exact_export_rejected(
+    manager: &mut RibManager,
+    target: PeerId,
+    prefix: Ipv4Prefix,
+    rejected_source: crate::update::RouteSourceIdentity,
+) {
+    assert_eq!(
+        manager.adj_ribs_out[&target]
+            .iter_prefix(&Prefix::V4(prefix))
+            .count(),
+        0,
+        "wire must be empty after the update"
+    );
+    assert!(
+        manager.peer_unexportable.get(&target).is_some_and(|r| {
+            r.contains(&crate::update::ExactExportKey::Unicast(
+                Prefix::V4(prefix),
+                2,
+            ))
+        }),
+        "live pass must record rejection at key 2"
+    );
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainAdvertisedRoute {
+        peer: target,
+        prefix: Prefix::V4(prefix),
+        rd: None,
+        labeled: false,
+        source: Some(rejected_source),
+        reply,
+    });
+    let adv = rx.try_recv().unwrap().expect("ExplainAdvertisedRoute");
+    assert_eq!(
+        adv.decision,
+        crate::update::ExplainDecision::Deny,
+        "ExplainAdvertisedRoute must report exact-export rejection: {adv:?}"
+    );
+    assert_eq!(
+        adv.reasons.first().map(|r| r.code),
+        Some("exact_export_rejected")
+    );
+
+    let (reply, mut rx) = oneshot::channel();
+    manager.handle_update(RibUpdate::ExplainBestPath {
+        prefix: Prefix::V4(prefix),
+        peer: Some(target),
+        reply,
+    });
+    let best = rx.try_recv().unwrap().expect("ExplainBestPath");
+    assert!(
+        best.candidates.iter().all(|c| c.advertised_path_id == 0),
+        "ExplainBestPath must not mark the rejected path advertised: {best:?}"
+    );
+}
+
+/// Both two-peer and single-source multi-path cases: when one update empties
+/// the wire (key 1 becomes `NO_ADVERTISE`, key 2 becomes exact-export rejected
+/// and recorded under key 2), both explain paths still report the rejection
+/// even though planning from an empty table assigns key 1.
+#[test]
+fn add_path_explain_reports_exact_export_rejection_after_wire_empties() {
+    let prefix = Ipv4Prefix::new(Ipv4Addr::new(198, 51, 100, 0), 24);
+    let make = |ip: Ipv4Addr, path_id: u32, lp: u32, comms: &[u32]| {
+        let mut r = make_route_with_lp(prefix, ip, lp);
+        r.path_id = path_id;
+        if !comms.is_empty() {
+            AttrSet::edit(&mut r.attributes, |attrs| {
+                attrs.push(PathAttribute::Communities(comms.to_vec()));
+            });
+        }
+        r
+    };
+
+    // Case 1: two source peers (pre-existing on main).
+    let first_ip = Ipv4Addr::new(10, 0, 1, 1);
+    let second_ip = Ipv4Addr::new(10, 0, 1, 2);
+    let first = peer_v4(first_ip);
+    let second = peer_v4(second_ip);
+    let (mut manager, target, mut out_rx) = setup_exact_export_empty_wire_manager(&[first, second]);
+    manager.handle_update(super::lifecycle::test_routes_received(
+        first,
+        vec![make(first_ip, 0, 200, &[])],
+    ));
+    manager.handle_update(super::lifecycle::test_routes_received(
+        second,
+        vec![make(second_ip, 0, 100, &[])],
+    ));
+    drain_route_chunks(&mut manager);
+    while out_rx.try_recv().is_ok() {}
+    manager.handle_update(super::lifecycle::test_routes_received(
+        first,
+        vec![make(
+            first_ip,
+            0,
+            200,
+            &[rustbgpd_wire::COMMUNITY_NO_ADVERTISE],
+        )],
+    ));
+    manager.handle_update(super::lifecycle::test_routes_received(
+        second,
+        vec![make(second_ip, 0, 100, &[1, 2, 3])],
+    ));
+    drain_route_chunks(&mut manager);
+    while out_rx.try_recv().is_ok() {}
+    assert_empty_wire_exact_export_rejected(
+        &mut manager,
+        target,
+        prefix,
+        crate::update::RouteSourceIdentity {
+            peer: second,
+            path_id: 0,
+        },
+    );
+
+    // Case 2: single multi-path source (paths 7 and 9 on keys 1 and 2).
+    let (mut manager, target, mut out_rx) = setup_exact_export_empty_wire_manager(&[first]);
+    manager.handle_update(super::lifecycle::test_routes_received(
+        first,
+        vec![make(first_ip, 7, 200, &[]), make(first_ip, 9, 100, &[])],
+    ));
+    drain_route_chunks(&mut manager);
+    while out_rx.try_recv().is_ok() {}
+    manager.handle_update(super::lifecycle::test_routes_received(
+        first,
+        vec![
+            make(first_ip, 7, 200, &[rustbgpd_wire::COMMUNITY_NO_ADVERTISE]),
+            make(first_ip, 9, 100, &[1, 2, 3]),
+        ],
+    ));
+    drain_route_chunks(&mut manager);
+    while out_rx.try_recv().is_ok() {}
+    assert_empty_wire_exact_export_rejected(
+        &mut manager,
+        target,
+        prefix,
+        crate::update::RouteSourceIdentity {
+            peer: first,
+            path_id: 9,
+        },
+    );
+}

@@ -4468,6 +4468,7 @@ impl RibManager {
                     || ConditionalGate::requires_as_path_string(conditional.as_ref());
                 let mut permitted: Vec<(&crate::route::Route, Option<bool>)> = Vec::new();
                 let mut otc_blocked: Vec<bool> = Vec::new();
+                let mut exact_rejected: Vec<bool> = Vec::new();
                 let local_role = self.peer_local_roles.get(&peer_addr).copied().flatten();
                 let mut export_memo = distribution::ExportMemo::default();
                 // Rank picks the paths; their keys follow live staging, on
@@ -4533,25 +4534,42 @@ impl RibManager {
                     // RFC 9234: an OTC-blocked row keeps its rank and key
                     // but is dropped at commit, like live staging.
                     otc_blocked.push(distribution::otc_egress_blocked(&modified, local_role));
+                    let mut probed = None;
                     let class = keys.plan_class(
                         distribution::blackholing(cand, &modified, local_role),
                         || {
-                            distribution::exact_exportable(
+                            let ok = distribution::exact_exportable(
                                 snapshot.as_deref(),
                                 cand,
                                 &modified,
                                 rs_control,
                                 action.as_ref(),
-                            )
+                            );
+                            probed = Some(ok);
+                            ok
                         },
                     );
+                    let rejected = !probed.unwrap_or_else(|| {
+                        distribution::exact_exportable(
+                            snapshot.as_deref(),
+                            cand,
+                            &modified,
+                            rs_control,
+                            action.as_ref(),
+                        )
+                    });
+                    exact_rejected.push(rejected);
                     permitted.push((*cand, class));
                 }
                 let keys = keys.assign_all(&permitted, limit, &mut || {});
-                for (((cand, _), key), otc_blocked) in
-                    permitted.into_iter().zip(keys).zip(otc_blocked)
+                for ((((cand, _), key), otc_blocked), exact_rejected) in permitted
+                    .into_iter()
+                    .zip(keys)
+                    .zip(otc_blocked)
+                    .zip(exact_rejected)
                 {
                     if otc_blocked
+                        || exact_rejected
                         || self
                             .peer_unexportable
                             .get(&peer_addr)

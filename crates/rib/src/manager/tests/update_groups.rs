@@ -18965,8 +18965,10 @@ fn fenced_inventory(
     destination: usize,
     rs_asns: &[u32],
 ) -> Option<super::super::update_groups::CleanPolicyTransitionInventory> {
-    let slot_limit = manager.begin_clean_policy_transition_inventory(source, destination)?;
+    let (slot_limit, newly_denied) =
+        manager.begin_clean_policy_transition_inventory(source, destination)?;
     let mut fenced = super::super::update_groups::CleanPolicyTransitionInventoryBuilder::default();
+    fenced.newly_denied = newly_denied;
     let seen = manager
         .extend_clean_policy_transition_inventory(
             source,

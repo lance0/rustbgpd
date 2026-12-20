@@ -1020,36 +1020,43 @@ An export-policy change moves sessions between update groups, because the
 export chain is part of a group's identity. The peer manager hands the
 changed sessions to the RIB, which moves them by one of three paths.
 
-- **Clean cohort: bounded turns.** A clean, unicast-only, single-best
+- **Clean cohort: paged comparison and commit.** A clean, unicast-only, single-best
   cohort moves as one transaction split into actor polls
   ([ADR-0105](../adr/0105-grouped-export-policy-transition.md);
   [receipt](../perf/prestaged-transition-inventory-2026-10.md), 700 peers,
   400,400 prefixes). Clean means grouped to grouped across one pair of
   groups, with no dirty member, Add-Path, per-client best, ORF,
   RT-Constrain, VPN or other private family, and no route blocked by a
-  role's OTC check in either group. Both groups must deny the same
-  prefixes from the same source peers with the same path IDs. Renaming
-  the policy keeps the denial history and counts the new evaluations
-  under the new name. An outstanding encoding refusal also prevents a
+  role's OTC check in either group. Up to 1,024 prefixes in total can
+  switch between permitted and denied if no moving client has an outbound
+  prefix limit. For a newly permitted route, the old denial must match
+  the current best route's source peer and input path ID. For a new
+  denial, the old advertisement must match the source peer, and the
+  current best route must match both the source peer and the input path
+  ID. Clients receive announcements under the new rules and
+  withdrawals only for routes they held under the old rules, including
+  split horizon and route-server control. A new denial generates one
+  event per client except the source. Renaming the policy keeps the
+  denial history and counts new evaluations under the new name.
+  An outstanding encoding refusal prevents a
   clean move. Once a policy move or resync settles a denied
   prefix for a client with no remaining route to advertise, the earlier
   refusal no longer blocks that client's next reload.
-  The check scans the smaller of
-  the two filtered-route tables, up to 16,384 allocated hash buckets
-  (14,336 routes) or 16,384 ordered entries. If both tables retain larger
-  allocations, even a few remaining denials can cause a handoff. Two empty
-  tables need no scan. The path covers attribute and policy label
-  changes. A change in what is filtered, or a check refused by that bound,
-  takes one of the paths below. A poll works in strides of
-  1,024 routes or eight
+  The RIB checks the new denial table against the old group. If the
+  new table exceeds the scan limit, the old table can still prove an
+  unchanged set. The scan covers at most 16,384 hash buckets (14,336
+  routes) or 16,384 ordered entries. Each client's old history check
+  covers at most 16,384 denials. A check above these bounds or a
+  withdrawal without a matching denial sends the cohort to one of the
+  paths below. A poll works in strides of 1,024 routes or eight
   members and keeps taking strides until a nominal 25 ms budget is spent,
   so several strides can run in one poll
   (`commit_flush_uses_full_poll_budget_before_parking` in
   [`tests/update_groups.rs`](../../crates/rib/src/manager/tests/update_groups.rs)).
-  The strides are not caps on a poll. One snapshot step can still walk a
-  whole table in one poll: the destination table's keys, when no pre-staged
-  inventory can be used (`begin_clean_policy_transition_inventory` in
-  [`policy_transition.rs`](../../crates/rib/src/manager/update_groups/policy_transition.rs)).
+  The strides are not caps on a poll. The RIB rechecks all keys changed
+  between preparation and commit in one turn. It also installs each
+  client's route-server control index in one step. If the RIB cannot use
+  a prepared inventory, it compares destination slots in pages under the fence.
   A new destination group reads the Loc-RIB in pages, one per poll.
   The last commit poll settles pending End-of-RIB markers and helper-stale
   withdrawals for the movers. The RIB

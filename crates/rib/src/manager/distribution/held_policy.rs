@@ -1,8 +1,8 @@
 //! Member-local repair for a policy move which committed during unicast selection deferral.
 //! The live registration owns two cursors; the existing charged key list is the only proof.
 use super::{
-    Afi, AlignedUnicastPayload, ExactExportKey, FastSet, LOCAL_PEER, OnReservationRefusal,
-    OutboundCommitBatch, OutboundRouteUpdate, PacedFallbackCause, PeerId, Prefix, RibManager, Safi,
+    Afi, ExactExportKey, FastSet, LOCAL_PEER, OnReservationRefusal, OutboundCommitBatch,
+    OutboundRouteUpdate, PacedFallbackCause, PeerId, Prefix, RibManager, Safi,
     UnicastDistributionResult, prefix_family, rs_control,
 };
 use crate::adj_rib_out::is_unicast_host;
@@ -198,18 +198,10 @@ impl RibManager {
                         .is_some_and(|s| s.deferral_exempt))
         };
         if batch.unicast.announce.iter().any(|r| !keep(r)) {
-            let (ann, nh): (Vec<_>, Vec<_>) = batch
+            let keep_rows: Vec<bool> = batch.unicast.announce.iter().map(keep).collect();
+            batch
                 .unicast
-                .announce
-                .iter()
-                .zip(batch.unicast.next_hop_override.iter())
-                .filter(|(r, _)| keep(r))
-                .map(|(r, n)| (r.clone(), n.clone()))
-                .unzip();
-            batch.unicast = AlignedUnicastPayload {
-                announce: ann.into(),
-                next_hop_override: nh.into(),
-            };
+                .retain_keep(&keep_rows, &mut || self.replacement_checkpoint(false));
             batch.shared_group_encode = None;
         }
         let can_withdraw = |&(prefix, id): &(Prefix, u32)| {
