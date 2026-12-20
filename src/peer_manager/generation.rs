@@ -93,7 +93,9 @@ struct RemovedPeer {
 #[derive(Default)]
 struct AppliedEffects {
     dataset_prior: Option<DatasetRollback>,
-    dataset_dependents: Vec<DatasetDependent>,
+    // Some, even when empty, means publication changed content. An inner
+    // reshape can consume dataset_prior but cannot settle the RIB refresh.
+    dataset_dependents: Option<Vec<DatasetDependent>>,
     policy_priors: Option<Vec<ResolvedPeerPolicy>>,
     prior_config: Option<Config>,
     conditional_prior: Option<super::conditional::ConditionalAdvertisementPrior>,
@@ -489,21 +491,22 @@ impl PeerManager {
             }
         }
 
-        // The policy phase settled every prepared export destination before
-        // shared dataset handles advance. Publish the entire batch without
-        // yielding, then settle the union of old and candidate dependents.
-        applied.dataset_dependents = dependents;
+        // The policy phase has finished, but its last discard may still be
+        // queued. Publish without yielding, then invalidate even if the last
+        // dependent has gone: the RIB can still hold a memberless table.
+        applied.dataset_dependents = (!changed_datasets.is_empty()).then_some(dependents);
         applied.dataset_prior = Some(datasets.publish());
-        if let Err(error) = self
-            .refresh_dataset_generation_dependents(
-                &applied.dataset_dependents,
-                applied
-                    .dataset_prior
-                    .as_ref()
-                    .map(crate::config::DatasetRollback::swaps),
-                OperatorReadAdmission::Served,
-            )
-            .await
+        if let Some(dependents) = &applied.dataset_dependents
+            && let Err(error) = self
+                .refresh_dataset_generation_dependents(
+                    dependents,
+                    applied
+                        .dataset_prior
+                        .as_ref()
+                        .map(crate::config::DatasetRollback::swaps),
+                    OperatorReadAdmission::Served,
+                )
+                .await
         {
             let ambiguous = matches!(error, DatasetRefreshFailure::Ambiguous(_));
             return self
@@ -1070,9 +1073,10 @@ impl PeerManager {
         {
             failures.push(format!("restore policy chains: {}", error.message));
         }
-        if let Err(error) = self
+        if let Some(dependents) = &applied.dataset_dependents
+            && let Err(error) = self
             .refresh_dataset_generation_dependents(
-                &applied.dataset_dependents,
+                dependents,
                 None,
                 Self::unwind_read_admission(
                     &failures,
