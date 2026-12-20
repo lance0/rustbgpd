@@ -2056,8 +2056,10 @@ When the peer ends `AdminDown` and BFD enters `Init`, strict mode applies
 again:
 
 - New incoming connections are refused and outgoing attempts stop.
-- A BGP handshake in `OpenSent` or `OpenConfirm` closes with Cease/BFD Down
-  (6/10, wrapped in Hard Reset if Notification GR was negotiated).
+- A primary BGP handshake in `OpenSent` or `OpenConfirm` closes with
+  Cease/BFD Down (6/10, wrapped in Hard Reset if Notification GR was
+  negotiated). A pending collision candidate uses Cease/Connection
+  Collision Resolution (6/7) instead.
 - An `Established` session stays up. If it disconnects, it waits for BFD
   `Up` or another remote `AdminDown` before reconnecting. If BFD times out
   in `Init`, the session closes with Cease/BFD Down.

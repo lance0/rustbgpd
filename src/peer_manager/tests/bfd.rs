@@ -715,6 +715,73 @@ async fn strict_init_disable_beats_permission() {
 }
 
 #[tokio::test]
+async fn strict_reenable_after_detach_clears_a_blocked_release() {
+    let (mut mgr, listener, _stream, _rib) = permitted_primary().await;
+    let peer = listener.local_addr().unwrap().ip();
+    mgr.handle_bfd_state_change(initializing(peer)).await;
+    super::events::session_state_where(&mgr, |s| s.fsm_state == SessionState::Idle).await;
+
+    let queue = mgr.peers[&key(peer)].handle().commands_sender();
+    let slots = queue.reserve_many(queue.max_capacity()).await.unwrap();
+    let (tx, rx) = mpsc::channel(1);
+    mgr = mgr.with_bfd_reload(tx);
+    let actor = answer_reload(rx, rustbgpd_bfd::SessionState::Down);
+    let coupling = mgr.bfd_coupling.as_mut().unwrap();
+    coupling.pending = Some(HashMap::new());
+    coupling.reloading = true;
+    mgr.commit_bfd_reload(None).await.unwrap();
+    assert_eq!(actor.await.unwrap().unwrap().sessions.len(), 0);
+    assert!(mgr.bfd_retry_deadline().is_some());
+    drop(slots);
+
+    mgr.disable_peer(key(peer), None).await.unwrap();
+    assert!(mgr.bfd_retry_deadline().is_none());
+    mgr.enable_peer(key(peer)).await.unwrap();
+    assert!(
+        !mgr.bfd_withholding(&peer),
+        "inbound still blocked without BFD"
+    );
+}
+
+#[tokio::test]
+async fn strict_reenable_after_disable_timeout_stops_only_a_surviving_session() {
+    use super::events::{establish_real_session, session_state_where};
+    for blocked in [false, true] {
+        let (mut mgr, listener, mut stream, _rib) = permitted_primary().await;
+        let peer = listener.local_addr().unwrap().ip();
+        establish_real_session(&mgr, &mut stream).await;
+        if blocked {
+            let queue = mgr.peers[&key(peer)].handle().commands_sender();
+            let _slots = queue.reserve_many(queue.max_capacity()).await.unwrap();
+            let error = mgr.disable_peer(key(peer), None).await.unwrap_err();
+            assert!(error.to_string().contains("failed to stop peer"), "{error}");
+        } else {
+            mgr.disable_peer(key(peer), None).await.unwrap();
+        }
+        let before = session_state_where(&mgr, |_| true).await;
+        assert_eq!(before.fsm_state == SessionState::Established, blocked);
+        mgr.drain_ready_session_lifecycle_notifications();
+        mgr.enable_peer(key(peer)).await.unwrap();
+        let revision = mgr.bfd_coupling.as_ref().unwrap().configured[&peer].revision;
+        for mut change in [initializing(peer), handshake_timeout(peer)] {
+            change.revision = revision;
+            mgr.handle_bfd_state_change(change).await;
+        }
+        let idle = session_state_where(&mgr, |_| true).await;
+        assert_eq!(idle.fsm_state, SessionState::Idle);
+        assert_eq!(idle.flap_count, 1);
+        if blocked {
+            expect_bfd_cease(&mut stream, &mut BytesMut::new()).await;
+        } else {
+            assert_eq!(idle.notifications_sent, before.notifications_sent);
+            assert_eq!(idle.last_error, before.last_error);
+            assert_eq!(idle.last_error_unix_ms, before.last_error_unix_ms);
+            assert!(mgr.session_lifecycle_rx.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn strict_init_retries_only_the_last_intent() {
     let peer = "10.0.0.2".parse().unwrap();
     for latest in ["init", "up", "timeout", "up-init", "non-strict", "admin"] {

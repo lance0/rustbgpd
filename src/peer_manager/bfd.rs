@@ -61,7 +61,7 @@ struct BfdCommandRetry {
 pub(super) enum BfdHold {
     /// Waiting for the first Start. No BGP session to stop.
     Initial,
-    /// Repeated enable awaits confirmation while BGP may still be running.
+    /// Enable awaits confirmation while BGP may still be running.
     Recheck,
     /// Strict admission only. An Established session may still need a Down.
     Admission,
@@ -1169,14 +1169,21 @@ impl PeerManager {
 
     /// Mark a configured peer's BFD session enabled (`disabled = false`, e.g.
     /// neighbor enable / (re-)add) or disabled (`true`, e.g. disable / delete)
-    /// and republish the desired set. No-op when coupling is off or the peer is
-    /// not BFD-configured.
+    /// and republish the desired set. Disable also retires a pending release.
     pub(super) fn set_bfd_peer_disabled(&mut self, peer: IpAddr, disabled: bool) {
         if disabled {
             self.cancel_bfd_retry(peer, None);
         }
         let relevant = self.bfd_coupling.as_mut().is_some_and(|c| {
-            if c.reloading || !c.configured.contains_key(&peer) {
+            if c.reloading {
+                return false;
+            }
+            if !c.configured.contains_key(&peer) {
+                // Detach may have left Start queued for retry. Once canceled,
+                // no BFD session remains to release the inbound hold.
+                if disabled {
+                    c.held_down.remove(&peer);
+                }
                 return false;
             }
             let changed = if disabled {
@@ -1255,7 +1262,7 @@ impl PeerManager {
     pub(super) fn mark_bfd_withheld(&mut self, peer: IpAddr) {
         self.cancel_bfd_retry(peer, Some(BfdIntent::Start));
         if let Some(c) = self.bfd_coupling.as_mut() {
-            // Repeated enable and replacement must not downgrade a failure.
+            // Replacement must not downgrade a failure.
             c.held_down.entry(peer).or_insert(BfdHold::Initial);
         }
     }
