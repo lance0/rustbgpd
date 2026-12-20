@@ -379,10 +379,10 @@ Release images are published to GHCR; `:latest` tracks the newest release and
 `docker build -t rustbgpd .` produces the same lean runtime image under the
 bare `rustbgpd` tag for local use only.
 
-First adapt the `lab` config from step 2 for a container. Two of its values
-are host defaults that do not work under Docker: state under `/tmp` is not on
-the volume, and a `127.0.0.1` metrics bind is unreachable from a published
-port.
+First adapt the `lab` config from step 2 for a container. State under `/tmp`
+is outside the mounted volume. On the bridge network, a published port also
+can't reach a metrics listener on `127.0.0.1`. For host networking, leave the
+`prometheus_addr` line out of this command to keep metrics on `127.0.0.1`.
 
 ```bash
 sed -i \
@@ -394,6 +394,11 @@ sed -i \
 The `edge` profile already ships both values in their container form, so
 starting from `--init-config edge` needs no such edit.
 
+For a directly connected eBGP router or any IPv6 peer, continue with the
+[host-network recipe](../how-to/deployment.md#host-networking-and-privileged-bgp-ports).
+The bridge command below is for IPv4 iBGP or IPv4 eBGP with multihop
+enabled on the router.
+
 ```bash
 docker run -d --name rustbgpd \
   --stop-timeout=1920 \
@@ -404,6 +409,9 @@ docker run -d --name rustbgpd \
   ghcr.io/lance0/rustbgpd:latest \
   /bin/sh -c 'cp -n /etc/rustbgpd/config.template.toml /var/lib/rustbgpd/config.toml && exec rustbgpd /var/lib/rustbgpd/config.toml'
 ```
+
+If a session to a router on the same link stays in `Connect` or `Active`,
+switch to the host-network recipe above.
 
 `--ulimit` sets the ceiling: rustbgpd raises its soft `nofile` limit to the
 hard limit at startup, so the hard limit is what the daemon runs with.

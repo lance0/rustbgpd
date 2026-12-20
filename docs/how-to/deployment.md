@@ -895,8 +895,12 @@ For your own deployment:
   is mounted under another container filename, pass that filename explicitly
   after the image, for example `rustbgpd /etc/rustbgpd/router.toml`.
 
-- **Bridge networking and state**: mount a volume at the daemon's
-  `runtime_state_dir` so the
+- **Bridge networking and state**: Published ports work for IPv4 peers
+  with a TTL of at least 2. This includes iBGP (default TTL 64) and eBGP
+  with multihop enabled on the router. For directly connected eBGP or IPv6
+  peers, use [host networking](#host-networking-and-privileged-bgp-ports).
+
+  Mount a volume at the daemon's `runtime_state_dir` so the
   GR restart marker and FIB and BLACKHOLE ownership receipts survive container
   restarts. The daemon runs as uid/gid 999 and rewrites its config in
   place, so both host directories must be owned by that uid and the
@@ -923,12 +927,11 @@ For your own deployment:
     ghcr.io/lance0/rustbgpd:latest
   ```
 
-  This recipe succeeds because Docker sets
+  Docker sets
   `net.ipv4.ip_unprivileged_port_start=0` inside its default bridge network
   namespace. Port 179 is therefore not privileged there; no capability flag is
   responsible for the bind. Add `NET_ADMIN` only when the container actually
-  programs its network namespace. The bridge path is the supported choice when
-  the daemon does not need to bind a particular host/peering-LAN address.
+  programs its network namespace.
 
   The `edge` profile is used because its `runtime_state_dir`,
   `grpc_uds` path, and `0.0.0.0` metrics bind are already the container
@@ -937,10 +940,17 @@ For your own deployment:
 
 ### Host networking and privileged BGP ports
 
-Host networking is the second supported container path, and is required when
-`listen_addresses` must name a host/peering-LAN address, a multihop session
-pins its source, or the daemon must program the host network namespace. It does
-not inherit Docker's bridge-netns low-port setting:
+Use host networking for directly connected eBGP and for IPv6 peers.
+A directly connected eBGP router sends packets with TTL 1 by default, so
+the host drops them on the extra hop to the container. On Docker's default
+IPv4-only bridge, Docker's proxy accepts IPv6 connections and rustbgpd
+sees the proxy's address instead of the peer's.
+
+Host networking is also required when `listen_addresses` names a host or
+peering LAN address, a multihop session pins its source address, or the
+daemon must program the host network namespace.
+
+Host networking uses the host's low-port setting.
 
 | Docker network mode | Effective `net.ipv4.ip_unprivileged_port_start` | Image uid 999 can bind `:179` |
 |---|---:|---|
@@ -955,8 +965,8 @@ differs from the bare-binary systemd unit above, whose
 
 Use exactly one of these deployment paths:
 
-1. Keep the default bridge network and published ports when address pinning is
-   unnecessary; the image continues to run as uid 999.
+1. If none of the cases above apply, keep the default bridge and published
+   ports. The image runs as uid 999.
 2. Use `--network=host` with `--user=root` and bind a root-owned host state
    directory at `/var/lib/rustbgpd`:
 
