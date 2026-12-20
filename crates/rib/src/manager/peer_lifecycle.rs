@@ -4984,7 +4984,11 @@ impl RibManager {
             labeled_withdraw,
             rtc_announce,
             rtc_withdraw,
-            ..OutboundCommitBatch::with_unicast(announce, next_hop_override)
+            ..OutboundCommitBatch::with_unicast_and_sources(
+                announce,
+                next_hop_override,
+                unicast.received_source_path_ids,
+            )
         });
         let sent = match (admitted, batch) {
             (Err(failure), batch) => {

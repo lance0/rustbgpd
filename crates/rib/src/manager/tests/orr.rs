@@ -5209,3 +5209,809 @@ fn orr_mixed_family_churn_preserves_resync_slot_and_repairs_unicast_withdrawal()
     assert_eq!(unicast_withdrawn, 1);
     assert_eq!(labeled_announced, 3);
 }
+
+#[derive(Default)]
+struct ReleaseWireSummary {
+    unicast: std::collections::HashMap<Prefix, IpAddr>,
+    bgpls_announces: usize,
+    labeled_announces: usize,
+    bgpls_eors: usize,
+    labeled_eors: usize,
+    bgpls_borrs: usize,
+    bgpls_eorrs: usize,
+    bgpls_eor_before_routes: bool,
+    borr_before_bgpls_eor: bool,
+    labeled_eor_before_routes: bool,
+}
+
+impl ReleaseWireSummary {
+    fn drain(&mut self, rx: &mut mpsc::Receiver<OutboundRouteUpdate>, target_nh: IpAddr) {
+        const BGPLS: (Afi, Safi) = (Afi::BgpLs, Safi::BgpLs);
+        const LU: (Afi, Safi) = (Afi::Ipv4, Safi::LabeledUnicast);
+        while let Ok(u) = rx.try_recv() {
+            for &(afi, safi, sub) in &u.refresh_markers {
+                if (afi, safi) == BGPLS && sub == rustbgpd_wire::RouteRefreshSubtype::BoRR {
+                    if self.bgpls_eors == 0 {
+                        self.borr_before_bgpls_eor = true;
+                    }
+                    self.bgpls_borrs += 1;
+                }
+            }
+            for (p, _) in u.unicast_withdrawals() {
+                self.unicast.remove(p);
+            }
+            for r in u.announce.iter() {
+                if self.bgpls_eors > 0 && r.next_hop == target_nh {
+                    self.bgpls_eor_before_routes = true;
+                }
+                self.unicast.insert(r.prefix, r.next_hop);
+            }
+            if !u.bgpls_announce.is_empty() {
+                if self.bgpls_eors > 0 && self.bgpls_borrs == 0 {
+                    self.bgpls_eor_before_routes = true;
+                }
+                self.bgpls_announces += u.bgpls_announce.len();
+            }
+            if !u.labeled_announce.is_empty() {
+                if self.labeled_eors > 0 {
+                    self.labeled_eor_before_routes = true;
+                }
+                self.labeled_announces += u.labeled_announce.len();
+            }
+            for &(afi, safi, sub) in &u.refresh_markers {
+                if (afi, safi) == BGPLS && sub == rustbgpd_wire::RouteRefreshSubtype::EoRR {
+                    self.bgpls_eorrs += 1;
+                }
+            }
+            for &fam in &u.end_of_rib {
+                if fam == BGPLS {
+                    self.bgpls_eors += 1;
+                } else if fam == LU {
+                    self.labeled_eors += 1;
+                }
+            }
+        }
+    }
+}
+
+fn setup_bgpls_release_manager(
+    waiters: &[(PeerId, Vec<(Afi, Safi)>)],
+    prefixes: &[Ipv4Prefix],
+    send_deferred_topo: bool,
+) -> RibManager {
+    const BGPLS: (Afi, Safi) = (Afi::BgpLs, Safi::BgpLs);
+    let (_tx, rx) = mpsc::channel(64);
+    let feed = peer_v4(ORR_FEED);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 255, 0, 1)),
+        BgpMetrics::new(),
+    )
+    .with_selection_deferral(SelectionDeferralConfig {
+        timeout: Duration::from_mins(1),
+        waiters: waiters
+            .iter()
+            .map(|(peer, families)| SelectionDeferralWaiterConfig {
+                peer: (*peer).into(),
+                families: families.clone(),
+            })
+            .collect(),
+    });
+    for source in [ORR_SRC_X, ORR_SRC_Y] {
+        let mut reg = registering_peer_up(peer_v4(source), 0);
+        if let RibUpdate::PeerUp {
+            is_ebgp, peer_asn, ..
+        } = &mut reg
+        {
+            *is_ebgp = false;
+            *peer_asn = 65000;
+        }
+        manager.handle_update(reg);
+    }
+    let feed_families = waiters
+        .iter()
+        .find(|(p, _)| *p == feed)
+        .map_or_else(|| vec![BGPLS], |(_, f)| f.clone());
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer: feed,
+        session_id: 1,
+        peer_restart_state: false,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: feed_families,
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+    manager.handle_update(registering_peer_up(feed, 1));
+    assert!(manager.selection_deferred(BGPLS));
+
+    for (src, nh) in [(ORR_SRC_X, orr_nh_x()), (ORR_SRC_Y, orr_nh_y())] {
+        if prefixes.is_empty() {
+            continue;
+        }
+        manager.handle_update(RibUpdate::RoutesReceived {
+            session_id: 0,
+            peer: peer_v4(src),
+            announced: prefixes.iter().map(|&p| ibgp_route(p, src, nh)).collect(),
+            withdrawn: vec![],
+            flowspec_announced: vec![],
+            flowspec_withdrawn: vec![],
+            evpn_announced: vec![],
+            evpn_withdrawn: vec![],
+            validated_with: None,
+        });
+        drain_route_chunks(&mut manager);
+    }
+    if send_deferred_topo {
+        let mut topo = crate::orr::fixtures::square_topology(ORR_FEED);
+        topo.push(a_x_link(100));
+        let mut bgpls_up = feed_update(topo, vec![]);
+        if let RibUpdate::BgpLsRoutesReceived { session_id, .. } = &mut bgpls_up {
+            *session_id = 1;
+        }
+        manager.handle_update(bgpls_up);
+        assert!(manager.ribs[&feed].bgpls_len() > 0);
+    }
+    manager
+}
+
+fn register_gr_waiter(
+    manager: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+    families: Vec<(Afi, Safi)>,
+) {
+    manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+        peer,
+        session_id,
+        peer_restart_state: false,
+        peer_gr_helper: true,
+        peer_restart_time: 120,
+        peer_gr_families: families,
+        peer_enhanced_refresh: true,
+        peer_llgr_families: vec![],
+        local_llgr_stale_time: 0,
+    });
+    manager.handle_update(registering_peer_up(peer, session_id));
+}
+
+fn setup_dormant_bgpls_manager(feed: PeerId, prefixes: &[Ipv4Prefix]) -> RibManager {
+    const BGPLS: (Afi, Safi) = (Afi::BgpLs, Safi::BgpLs);
+    let (_tx, rx) = mpsc::channel(64);
+    let mut manager = RibManager::new(
+        rx,
+        dummy_query_rx(),
+        None,
+        Some(Ipv4Addr::new(10, 255, 0, 1)),
+        BgpMetrics::new(),
+    )
+    .with_selection_deferral(SelectionDeferralConfig {
+        timeout: Duration::from_mins(1),
+        waiters: vec![SelectionDeferralWaiterConfig {
+            peer: feed.into(),
+            families: vec![BGPLS],
+        }],
+    });
+    let mut src_up = registering_peer_up(peer_v4(ORR_SRC_X), 0);
+    if let RibUpdate::PeerUp {
+        is_ebgp, peer_asn, ..
+    } = &mut src_up
+    {
+        *is_ebgp = false;
+        *peer_asn = 65000;
+    }
+    manager.handle_update(src_up);
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: peer_v4(ORR_SRC_X),
+        announced: prefixes
+            .iter()
+            .map(|&p| ibgp_route(p, ORR_SRC_X, orr_nh_x()))
+            .collect(),
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+    manager
+}
+
+fn connect_release_client(
+    manager: &mut RibManager,
+    peer: PeerId,
+    session_id: u64,
+    vantage: Option<IpAddr>,
+    families: Vec<(Afi, Safi)>,
+    capacity: usize,
+) -> mpsc::Receiver<OutboundRouteUpdate> {
+    let (tx, rx) = mpsc::channel(capacity);
+    let mut up = registering_peer_up(peer, session_id);
+    if let RibUpdate::PeerUp {
+        is_ebgp,
+        peer_asn,
+        route_reflector_client,
+        orr_vantage,
+        sendable_families,
+        outbound_tx,
+        ..
+    } = &mut up
+    {
+        *is_ebgp = false;
+        *peer_asn = 65000;
+        *route_reflector_client = true;
+        *orr_vantage = vantage;
+        *sendable_families = families;
+        *outbound_tx = tx;
+    }
+    manager.handle_update(up);
+    rx
+}
+
+/// Releasing a selection-deferred BGP-LS family must not synchronously rebuild
+/// all `K` affected BGP-LS-negotiating ORR clients in one actor turn; work per
+/// turn must stay flat across `K = 8` and `K = 32` with each client's BGP-LS
+/// End-of-RIB emitted once and strictly behind its routes.
+#[test]
+fn orr_bgpls_selection_release_work_per_turn_is_flat_across_8_and_32_clients() {
+    const PREFIXES: usize = 48;
+    const BGPLS: (Afi, Safi) = (Afi::BgpLs, Safi::BgpLs);
+    const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    let prefixes: Vec<Ipv4Prefix> = (0..PREFIXES)
+        .map(|i| Ipv4Prefix::new(Ipv4Addr::new(198, 51, u8::try_from(i).unwrap(), 0), 24))
+        .collect();
+    let feed = peer_v4(ORR_FEED);
+
+    for client_count in [8usize, 32] {
+        let mut manager = setup_bgpls_release_manager(&[(feed, vec![BGPLS])], &prefixes, true);
+        let mut clients = Vec::with_capacity(client_count);
+        for i in 0..client_count {
+            let peer = peer_v4(Ipv4Addr::new(10, 77, 0, u8::try_from(i + 1).unwrap()));
+            let mut rx = connect_release_client(
+                &mut manager,
+                peer,
+                u64::try_from(i + 10).unwrap(),
+                Some(vantage_at_node_a()),
+                vec![V4, BGPLS],
+                64,
+            );
+            assert_eq!(drain_final_unicast(&mut rx).len(), PREFIXES);
+            assert!(manager.eor_pending(peer).contains(&BGPLS));
+            clients.push((peer, rx, ReleaseWireSummary::default()));
+        }
+
+        let builds_before = manager.adj_rib_out_commit_stats.resync_builds;
+        let ((), release_work) = grouped_move_work::measured(|| {
+            manager.handle_update(RibUpdate::EndOfRib {
+                peer: feed,
+                session_id: 1,
+                afi: Afi::BgpLs,
+                safi: Safi::BgpLs,
+            });
+        });
+        assert_eq!(
+            manager.adj_rib_out_commit_stats.resync_builds - builds_before,
+            0,
+            "K={client_count}: BGP-LS release turn must not synchronously resync ORR clients"
+        );
+        assert_eq!(
+            release_work.total("resync winner rows"),
+            0,
+            "K={client_count}: BGP-LS release turn must walk zero ORR resync rows"
+        );
+        assert_eq!(manager.dirty_peers.len(), client_count);
+
+        let mut ticks = 0usize;
+        while !manager.dirty_peers.is_empty() {
+            let b = manager.adj_rib_out_commit_stats.resync_builds;
+            let (backlog, work) =
+                grouped_move_work::measured(|| manager.resync_dirty_peers_bounded());
+            assert_eq!(manager.adj_rib_out_commit_stats.resync_builds - b, 1);
+            assert_eq!(work.total("resync winner rows"), PREFIXES);
+            ticks += 1;
+            assert_eq!(backlog, !manager.dirty_peers.is_empty());
+        }
+        assert_eq!(ticks, client_count);
+        while manager.marker_release_pending() || manager.marker_retry_pending() {
+            let _ = manager.retry_eor_markers_bounded();
+        }
+        for (peer, rx, wire) in &mut clients {
+            wire.drain(rx, orr_nh_y());
+            assert_eq!(wire.unicast.len(), PREFIXES, "K={client_count} {peer}");
+            assert!(wire.unicast.values().all(|nh| *nh == orr_nh_y()));
+            assert!(wire.bgpls_announces > 0);
+            assert_eq!(wire.bgpls_eors, 1);
+            assert!(!wire.bgpls_eor_before_routes);
+            assert!(!manager.eor_pending(*peer).contains(&BGPLS));
+        }
+    }
+}
+
+/// Non-ORR dirty peers still take the synchronous pass in
+/// `run_released_selection_resyncs`, with the same result as on main, while
+/// ORR-bound dirty peers stay paced to the per-client tick.
+#[test]
+fn orr_selection_release_leaves_non_orr_dirty_peer_synchronous() {
+    const BGPLS: (Afi, Safi) = (Afi::BgpLs, Safi::BgpLs);
+    const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    let prefixes: Vec<Ipv4Prefix> = (0..8u8)
+        .map(|i| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 10 + i, 0), 24))
+        .collect();
+    let feed = peer_v4(ORR_FEED);
+    let mut manager = setup_bgpls_release_manager(&[(feed, vec![BGPLS])], &prefixes, true);
+
+    let ordinary = peer_v4(Ipv4Addr::new(10, 78, 0, 1));
+    let mut ordinary_rx =
+        connect_release_client(&mut manager, ordinary, 10, None, vec![V4, BGPLS], 64);
+    let _ = drain_final_unicast(&mut ordinary_rx);
+    assert!(manager.mark_outbound_dirty(ordinary));
+
+    let mut orr_clients = Vec::new();
+    for i in 0..4u8 {
+        let peer = peer_v4(Ipv4Addr::new(10, 78, 0, 10 + i));
+        let mut rx = connect_release_client(
+            &mut manager,
+            peer,
+            u64::from(20 + i),
+            Some(vantage_at_node_a()),
+            vec![V4, BGPLS],
+            64,
+        );
+        let _ = drain_final_unicast(&mut rx);
+        orr_clients.push((peer, rx));
+    }
+
+    let before = manager.adj_rib_out_commit_stats.resync_builds;
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: feed,
+        session_id: 1,
+        afi: Afi::BgpLs,
+        safi: Safi::BgpLs,
+    });
+    assert_eq!(
+        manager.adj_rib_out_commit_stats.resync_builds - before,
+        1,
+        "only the non-ORR dirty peer runs in the release turn"
+    );
+    assert!(!manager.dirty_peers.contains(&ordinary));
+    assert!(!manager.eor_pending(ordinary).contains(&BGPLS));
+    let mut ord_wire = ReleaseWireSummary::default();
+    ord_wire.drain(&mut ordinary_rx, orr_nh_y());
+    assert!(ord_wire.bgpls_announces > 0);
+    assert_eq!(ord_wire.bgpls_eors, 1);
+    assert!(!ord_wire.bgpls_eor_before_routes);
+
+    assert_eq!(manager.dirty_peers.len(), 4);
+    for (peer, _) in &orr_clients {
+        assert!(manager.dirty_peers.contains(peer));
+        assert!(manager.eor_pending(*peer).contains(&BGPLS));
+    }
+    while !manager.dirty_peers.is_empty() {
+        let _ = manager.resync_dirty_peers_bounded();
+    }
+    for (peer, rx) in &mut orr_clients {
+        let mut wire = ReleaseWireSummary::default();
+        wire.drain(rx, orr_nh_y());
+        assert_eq!(wire.bgpls_eors, 1, "peer {peer}");
+        assert!(!wire.bgpls_eor_before_routes);
+    }
+}
+
+/// BGP-LS End-of-RIB stays behind routes and is emitted exactly once in both
+/// marker-first (Order A, peers 0..8) and resync-first (Order B, peers 8..10)
+/// orders, with a full channel during release and with another family (IPv6)
+/// still selection-held.
+#[test]
+fn orr_bgpls_release_eor_stays_behind_routes_in_both_orders_and_full_channel() {
+    const BGPLS: (Afi, Safi) = (Afi::BgpLs, Safi::BgpLs);
+    const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    const V6: (Afi, Safi) = (Afi::Ipv6, Safi::Unicast);
+    let prefixes: Vec<Ipv4Prefix> = (0..8u8)
+        .map(|i| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 20 + i, 0), 24))
+        .collect();
+    let feed = peer_v4(ORR_FEED);
+    let v6_waiter = peer_v4(Ipv4Addr::new(10, 79, 0, 99));
+    let mut manager = setup_bgpls_release_manager(
+        &[(feed, vec![BGPLS]), (v6_waiter, vec![V6])],
+        &prefixes,
+        true,
+    );
+    let mut v6_route = ibgp_route(prefixes[0], ORR_SRC_X, orr_nh_x());
+    v6_route.prefix = Prefix::V6(rustbgpd_wire::Ipv6Prefix::new(
+        "2001:db8:79::".parse().unwrap(),
+        48,
+    ));
+    v6_route.next_hop = IpAddr::V6("2001:db8:79::1".parse().unwrap());
+    manager.handle_update(RibUpdate::RoutesReceived {
+        session_id: 0,
+        peer: peer_v4(ORR_SRC_X),
+        announced: vec![v6_route],
+        withdrawn: vec![],
+        flowspec_announced: vec![],
+        flowspec_withdrawn: vec![],
+        evpn_announced: vec![],
+        evpn_withdrawn: vec![],
+        validated_with: None,
+    });
+    drain_route_chunks(&mut manager);
+
+    // 10 ORR clients (> RESYNC_PEERS_PER_TICK=8): 0 full-channel, 1 & 9 dual-stack v6-held.
+    let mut clients = Vec::new();
+    for i in 0..10u8 {
+        let peer = peer_v4(Ipv4Addr::new(10, 79, 0, 1 + i));
+        let fams = if i == 1 || i == 9 {
+            vec![V4, V6, BGPLS]
+        } else {
+            vec![V4, BGPLS]
+        };
+        let mut rx = connect_release_client(
+            &mut manager,
+            peer,
+            u64::from(10 + i),
+            Some(vantage_at_node_a()),
+            fams,
+            if i == 0 { 2 } else { 64 },
+        );
+        let _ = drain_final_unicast(&mut rx);
+        clients.push((peer, rx, ReleaseWireSummary::default()));
+    }
+    super::arm_selection_waiter(&mut manager, v6_waiter, &[V6]);
+    let c0 = clients[0].0;
+    for _ in 0..2 {
+        assert!(
+            manager.outbound_peers[&c0]
+                .try_send(OutboundRouteUpdate::default())
+                .is_ok()
+        );
+    }
+    assert_eq!(manager.outbound_peers[&c0].capacity(), 0);
+
+    let before = manager.adj_rib_out_commit_stats.resync_builds;
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: feed,
+        session_id: 1,
+        afi: Afi::BgpLs,
+        safi: Safi::BgpLs,
+    });
+    assert_eq!(manager.adj_rib_out_commit_stats.resync_builds - before, 0);
+    // Clients 8 & 9 remain in `eor.releasing`; run data-only ticks first (Order B).
+    for _ in 0..12 {
+        let _ = manager.resync_dirty_peers(false);
+    }
+    {
+        let (_, rx0, wire0) = &mut clients[0];
+        wire0.drain(rx0, orr_nh_y());
+        assert_eq!(wire0.bgpls_eors, 0);
+    }
+    for _ in 0..16 {
+        let _ = manager.resync_dirty_peers_bounded();
+        let _ = manager.retry_eor_markers_bounded();
+        let (_, rx0, wire0) = &mut clients[0];
+        wire0.drain(rx0, orr_nh_y());
+    }
+    assert!(manager.selection_deferred(V6));
+    assert!(manager.selection_partial_caught_up(clients[1].0));
+    assert!(manager.selection_partial_caught_up(clients[9].0));
+    for (idx, (peer, rx, wire)) in clients.iter_mut().enumerate() {
+        wire.drain(rx, orr_nh_y());
+        assert_eq!(wire.unicast.len(), prefixes.len(), "client {idx} ({peer})");
+        assert!(wire.unicast.values().all(|nh| *nh == orr_nh_y()));
+        assert!(wire.bgpls_announces > 0, "client {idx}");
+        assert_eq!(
+            wire.bgpls_eors, 1,
+            "client {idx} must get exactly one BGP-LS EoR"
+        );
+        assert!(
+            !wire.bgpls_eor_before_routes,
+            "client {idx} EoR overtook routes"
+        );
+        assert!(!manager.eor_pending(*peer).contains(&BGPLS), "client {idx}");
+    }
+}
+
+/// Collision-failback `Stage` followed by `Release { already_staged: true }`:
+/// neither ORR client resyncs synchronously during `Stage`; one client finishes
+/// its tick during `Stage` and one finishes after `Release`, and both receive
+/// updated routes before exactly one BGP-LS End-of-RIB on the wire.
+#[test]
+fn orr_bgpls_collision_stage_then_release_keeps_eor_behind_routes() {
+    const BGPLS: (Afi, Safi) = (Afi::BgpLs, Safi::BgpLs);
+    const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    let prefixes: Vec<Ipv4Prefix> = (0..8u8)
+        .map(|i| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 30 + i, 0), 24))
+        .collect();
+    let feed = peer_v4(ORR_FEED);
+    let survivor = peer_v4(Ipv4Addr::new(10, 80, 0, 99));
+    let mut manager = setup_bgpls_release_manager(
+        &[(feed, vec![BGPLS]), (survivor, vec![BGPLS])],
+        &prefixes,
+        true,
+    );
+    for sid in [20u64, 21] {
+        manager.handle_update(RibUpdate::SetPeerGracefulRestartContext {
+            peer: survivor,
+            session_id: sid,
+            peer_restart_state: false,
+            peer_gr_helper: true,
+            peer_restart_time: 120,
+            peer_gr_families: vec![BGPLS],
+            peer_enhanced_refresh: true,
+            peer_llgr_families: vec![],
+            local_llgr_stale_time: 0,
+        });
+        manager.handle_update(registering_peer_up(survivor, sid));
+    }
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: survivor,
+        session_id: 21,
+    });
+
+    let (c_early, c_late) = (
+        peer_v4(Ipv4Addr::new(10, 80, 0, 1)),
+        peer_v4(Ipv4Addr::new(10, 80, 0, 2)),
+    );
+    let mut rx_early = connect_release_client(
+        &mut manager,
+        c_early,
+        10,
+        Some(vantage_at_node_a()),
+        vec![V4, BGPLS],
+        64,
+    );
+    let mut rx_late = connect_release_client(
+        &mut manager,
+        c_late,
+        11,
+        Some(vantage_at_node_a()),
+        vec![V4, BGPLS],
+        64,
+    );
+    let _ = (
+        drain_final_unicast(&mut rx_early),
+        drain_final_unicast(&mut rx_late),
+    );
+
+    // Feed EoR triggers `Stage { family: BGPLS }` (convergence still held by survivor).
+    let before = manager.adj_rib_out_commit_stats.resync_builds;
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: feed,
+        session_id: 1,
+        afi: Afi::BgpLs,
+        safi: Safi::BgpLs,
+    });
+    assert_eq!(manager.adj_rib_out_commit_stats.resync_builds - before, 0);
+    assert!(!manager.selection_deferred(BGPLS) && manager.selection_convergence_held(BGPLS));
+    assert_eq!(manager.dirty_peers.len(), 2);
+
+    // Tick 1 resyncs `c_early` during Stage (routes admitted, 0 EoR); `c_late` stays dirty.
+    let _ = manager.resync_dirty_peers_bounded();
+    assert!(!manager.dirty_peers.contains(&c_early) && manager.dirty_peers.contains(&c_late));
+    let (mut w_early, mut w_late) = (ReleaseWireSummary::default(), ReleaseWireSummary::default());
+    w_early.drain(&mut rx_early, orr_nh_y());
+    w_late.drain(&mut rx_late, orr_nh_y());
+    assert_eq!(
+        (w_early.unicast.len(), w_early.bgpls_eors, w_late.bgpls_eors),
+        (prefixes.len(), 0, 0)
+    );
+    assert!(w_early.unicast.values().all(|nh| *nh == orr_nh_y()) && w_early.bgpls_announces > 0);
+
+    // Survivor completes refresh -> `Release { already_staged: true }` arrives before c_late's tick.
+    manager.handle_update(RibUpdate::BeginRouteRefresh {
+        peer: survivor,
+        session_id: 20,
+        afi: Afi::BgpLs,
+        safi: Safi::BgpLs,
+    });
+    manager.handle_update(RibUpdate::EndRouteRefresh {
+        peer: survivor,
+        session_id: 20,
+        afi: Afi::BgpLs,
+        safi: Safi::BgpLs,
+    });
+    w_early.drain(&mut rx_early, orr_nh_y());
+    w_late.drain(&mut rx_late, orr_nh_y());
+    assert_eq!((w_early.bgpls_eors, w_late.bgpls_eors), (1, 0));
+    assert!(manager.dirty_peers.contains(&c_late));
+
+    // Tick 2 admits `c_late`'s routes first, then exactly one BGP-LS EoR.
+    let _ = manager.resync_dirty_peers_bounded();
+    w_late.drain(&mut rx_late, orr_nh_y());
+    assert!(!manager.dirty_peers.contains(&c_late));
+    assert_eq!(
+        (w_late.unicast.len(), w_late.bgpls_eors),
+        (prefixes.len(), 1)
+    );
+    assert!(w_late.unicast.values().all(|nh| *nh == orr_nh_y()) && w_late.bgpls_announces > 0);
+    assert!(!w_early.bgpls_eor_before_routes && !w_late.bgpls_eor_before_routes);
+}
+
+/// Mid-drain disconnect, a second non-unicast selection release (labeled
+/// unicast), and both held and mid-drain ROUTE-REFRESH requests keep ORR
+/// resyncs paced 1/tick with exact `EoR` and refresh ordering.
+#[test]
+fn orr_bgpls_release_disconnect_second_release_and_refresh_mid_drain() {
+    const BGPLS: (Afi, Safi) = (Afi::BgpLs, Safi::BgpLs);
+    const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    const LU: (Afi, Safi) = (Afi::Ipv4, Safi::LabeledUnicast);
+    let prefixes: Vec<Ipv4Prefix> = (0..8u8)
+        .map(|i| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 40 + i, 0), 24))
+        .collect();
+    let feed = peer_v4(ORR_FEED);
+    let mut manager = setup_bgpls_release_manager(&[(feed, vec![BGPLS, LU])], &prefixes, true);
+    manager.handle_update(RibUpdate::LabeledRoutesReceived {
+        session_id: 0,
+        peer: peer_v4(ORR_SRC_Y),
+        announced: vec![labeled_route_at(ORR_SRC_Y, orr_nh_y(), 41)],
+        withdrawn: vec![],
+    });
+    let mut peers: Vec<_> = (0..4u8)
+        .map(|i| {
+            let peer = peer_v4(Ipv4Addr::new(10, 81, 0, 1 + i));
+            let mut rx = connect_release_client(
+                &mut manager,
+                peer,
+                u64::from(10 + i),
+                Some(vantage_at_node_a()),
+                vec![V4, BGPLS, LU],
+                64,
+            );
+            let _ = drain_final_unicast(&mut rx);
+            (peer, rx, ReleaseWireSummary::default())
+        })
+        .collect();
+    let (c_drop, c_ref_held, c_ref_mid) = (peers[0].0, peers[1].0, peers[2].0);
+    let refresh = |m: &mut RibManager, peer, session_id| {
+        m.handle_update(RibUpdate::RouteRefreshRequest {
+            queued: Arc::default(),
+            peer,
+            session_id,
+            afi: Afi::BgpLs,
+            safi: Safi::BgpLs,
+        });
+    };
+    let eor = |m: &mut RibManager, (afi, safi)| {
+        m.handle_update(RibUpdate::EndOfRib {
+            peer: feed,
+            session_id: 1,
+            afi,
+            safi,
+        });
+    };
+    refresh(&mut manager, c_ref_held, 11);
+
+    let b1 = manager.adj_rib_out_commit_stats.resync_builds;
+    eor(&mut manager, BGPLS);
+    assert_eq!(manager.adj_rib_out_commit_stats.resync_builds - b1, 0);
+    assert_eq!(manager.dirty_peers.len(), 4);
+
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: c_drop,
+        session_id: 10,
+    });
+    assert!(!manager.dirty_peers.contains(&c_drop));
+    refresh(&mut manager, c_ref_mid, 12);
+    let b2 = manager.adj_rib_out_commit_stats.resync_builds;
+    eor(&mut manager, LU);
+    assert_eq!(
+        manager.adj_rib_out_commit_stats.resync_builds - b2,
+        0,
+        "second non-unicast release must not sweep dirty ORR peers synchronously"
+    );
+    assert_eq!(manager.dirty_peers.len(), 3);
+
+    for _ in 0..3 {
+        let b = manager.adj_rib_out_commit_stats.resync_builds;
+        let _ = manager.resync_dirty_peers_bounded();
+        assert_eq!(manager.adj_rib_out_commit_stats.resync_builds - b, 1);
+    }
+    assert_eq!(manager.dirty_peers.len(), 0);
+    for (idx, (peer, rx, wire)) in peers.iter_mut().enumerate().skip(1) {
+        wire.drain(rx, orr_nh_y());
+        assert_eq!(wire.unicast.len(), prefixes.len(), "peer {peer}");
+        assert_eq!((wire.labeled_announces, wire.labeled_eors), (1, 1));
+        assert!(wire.unicast.values().all(|nh| *nh == orr_nh_y()) && wire.bgpls_announces > 0);
+        assert!(!wire.bgpls_eor_before_routes && !wire.labeled_eor_before_routes);
+        assert!(!wire.borr_before_bgpls_eor);
+        assert_eq!(wire.bgpls_eors, if idx == 2 { 2 } else { 1 }, "peer {peer}");
+        if idx == 1 || idx == 2 {
+            assert_eq!((wire.bgpls_borrs, wire.bgpls_eorrs), (1, 1), "peer {peer}");
+        }
+    }
+}
+
+/// A force-only ORR peer (`force_outbound_peers` without `dirty_peers`) is
+/// promoted to dirty on selection release without losing its force bit, both
+/// when it owes the family's End-of-RIB and when its initial End-of-RIB was
+/// already sent before the hold armed, so its bounded resync tick still resends
+/// unchanged rows before any owed BGP-LS End-of-RIB.
+#[test]
+fn orr_force_only_peer_promoted_on_selection_release_resends_unchanged_rows() {
+    const BGPLS: (Afi, Safi) = (Afi::BgpLs, Safi::BgpLs);
+    const V4: (Afi, Safi) = (Afi::Ipv4, Safi::Unicast);
+    let prefixes: Vec<Ipv4Prefix> = (0..8u8)
+        .map(|i| Ipv4Prefix::new(Ipv4Addr::new(198, 51, 50 + i, 0), 24))
+        .collect();
+    let feed = peer_v4(ORR_FEED);
+    let mut manager = setup_dormant_bgpls_manager(feed, &prefixes);
+
+    // `c_no_eor` connects while the gate is dormant (initial BGP-LS EoR already sent).
+    let (c_no_eor, c_with_eor) = (
+        peer_v4(Ipv4Addr::new(10, 82, 0, 1)),
+        peer_v4(Ipv4Addr::new(10, 82, 0, 2)),
+    );
+    let mut rx_no_eor = connect_release_client(
+        &mut manager,
+        c_no_eor,
+        10,
+        Some(vantage_at_node_a()),
+        vec![V4, BGPLS],
+        64,
+    );
+    assert_eq!(drain_final_unicast(&mut rx_no_eor).len(), prefixes.len());
+    assert!(!manager.eor_pending(c_no_eor).contains(&BGPLS));
+
+    register_gr_waiter(&mut manager, feed, 77, vec![BGPLS]);
+    assert!(manager.selection_deferred(BGPLS));
+    let mut rx_with_eor = connect_release_client(
+        &mut manager,
+        c_with_eor,
+        11,
+        Some(vantage_at_node_a()),
+        vec![V4, BGPLS],
+        64,
+    );
+    assert_eq!(drain_final_unicast(&mut rx_with_eor).len(), prefixes.len());
+    assert!(manager.eor_pending(c_with_eor).contains(&BGPLS));
+
+    for peer in [c_no_eor, c_with_eor] {
+        manager.force_outbound_peers.insert(peer);
+    }
+    let before = manager.adj_rib_out_commit_stats.resync_builds;
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: feed,
+        session_id: 77,
+        afi: Afi::BgpLs,
+        safi: Safi::BgpLs,
+    });
+    assert_eq!(manager.adj_rib_out_commit_stats.resync_builds - before, 0);
+    for peer in [c_no_eor, c_with_eor] {
+        assert!(
+            manager.dirty_peers.contains(&peer),
+            "force-only ORR peer must be promoted to dirty"
+        );
+        assert!(
+            manager.force_outbound_peers.contains(&peer),
+            "promotion must keep force_outbound_peers"
+        );
+    }
+    for _ in 0..2 {
+        let b = manager.adj_rib_out_commit_stats.resync_builds;
+        let _ = manager.resync_dirty_peers_bounded();
+        assert_eq!(manager.adj_rib_out_commit_stats.resync_builds - b, 1);
+    }
+    for (peer, rx, expect_eor) in [
+        (c_no_eor, &mut rx_no_eor, 0usize),
+        (c_with_eor, &mut rx_with_eor, 1),
+    ] {
+        assert!(
+            !manager.dirty_peers.contains(&peer) && !manager.force_outbound_peers.contains(&peer)
+        );
+        let (mut resent, mut eors) = (0usize, 0usize);
+        while let Ok(u) = rx.try_recv() {
+            assert_eq!(eors, 0, "BGP-LS EoR must not precede resent unicast rows");
+            resent += u.announce.len();
+            eors += u.end_of_rib.iter().filter(|f| **f == BGPLS).count();
+        }
+        assert_eq!(
+            resent,
+            prefixes.len(),
+            "force promotion must resend all unchanged rows"
+        );
+        assert_eq!(eors, expect_eor);
+    }
+}

@@ -578,6 +578,7 @@ fn source_excluded_route_does_not_consume_grouped_capacity() {
         Some(peer),
         &mut announce,
         &mut next_hop_override,
+        &mut Vec::new(),
         &mut std::borrow::Cow::Borrowed(&[]),
         None,
     ));

@@ -1408,7 +1408,7 @@ impl RibManager {
             let loc_rib_len = self.loc_rib.len();
             self.adj_ribs_out
                 .entry(peer)
-                .or_insert_with(|| crate::adj_rib_out::AdjRibOut::with_capacity(peer, loc_rib_len));
+                .or_insert_with(|| crate::adj_rib_out::AdjRibOut::with_hint(peer, loc_rib_len));
             // Staging only reads this table, so checkpoints can serve other
             // peers' current rows between keys.
             let rib_out = self
