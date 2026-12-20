@@ -121,7 +121,9 @@ async fn change_policy(
             .unwrap();
         assert_eq!(
             result.await.unwrap().unwrap(),
-            rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+            rustbgpd_rib::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None
+            }
         );
     }
     if restore {

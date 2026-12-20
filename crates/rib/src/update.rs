@@ -1315,7 +1315,10 @@ pub enum ExportPolicyCohortOutcome {
         prepared_batch: Option<std::num::NonZeroU64>,
     },
     /// The optimized transition was ineligible or became stale before commit.
-    RequiresAuthoritativePerPeerApply,
+    RequiresAuthoritativePerPeerApply {
+        /// Release this batch's completed preparation after the authoritative fallback settles.
+        prepared_batch: Option<std::num::NonZeroU64>,
+    },
 }
 
 /// Reply of [`RibUpdate::RestorePeerExportPolicies`]: a rollback restore run

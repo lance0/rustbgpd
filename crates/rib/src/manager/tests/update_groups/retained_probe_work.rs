@@ -1117,7 +1117,7 @@ fn multi_variant_probe_cache_retires_cleanly_on_mid_probe_abort() {
                     .expect("fallback cleanup succeeds");
                 if let Some(tx) = failed.take_reply() {
                     let _ = tx.send(Ok(
-                        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply,
+                        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { prepared_batch: None },
                     ));
                 }
                 break cause;
@@ -1133,7 +1133,9 @@ fn multi_variant_probe_cache_retires_cleanly_on_mid_probe_abort() {
     );
     assert_eq!(
         reply.try_recv().unwrap().unwrap(),
-        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+        crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+            prepared_batch: None
+        }
     );
     assert!(manager.pending_clean_policy_transition.is_none());
     // Surviving peers received no partial transition update from the aborted run.

@@ -4567,18 +4567,25 @@ impl PeerManager {
                 }
                 outcome
             }
-            Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply) => {
+            Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply { prepared_batch }) => {
                 phase_timings.authoritative_fallback = true;
-                // Keep the initial handoff's ordered discard. After a cut
-                // the destination is live: settle only the suffix's proof,
-                // once, even if the authoritative batch then fails.
-                if let Some(id) = prepared_id.take() {
-                    self.discard_prepared_export_destination(
-                        targets[start],
-                        (start != 0).then_some(id),
-                    )
-                    .await;
-                }
+                let settle_after = if let Some(batch) = prepared_batch {
+                    prepared_id = None;
+                    Some(batch)
+                } else {
+                    // Keep the initial handoff's ordered discard when the RIB
+                    // did not hand a prepared destination forward. After a cut
+                    // the destination is live: settle only the suffix's proof,
+                    // once, even if the authoritative batch then fails.
+                    if let Some(id) = prepared_id.take() {
+                        self.discard_prepared_export_destination(
+                            targets[start],
+                            (start != 0).then_some(id),
+                        )
+                        .await;
+                    }
+                    None
+                };
                 // A refused promotion still bounds each synchronous RIB
                 // command. The session legs have already run exactly once.
                 let width = if remainder {
@@ -4600,6 +4607,10 @@ impl PeerManager {
                     if result.is_err() {
                         break;
                     }
+                }
+                if let Some(batch) = settle_after {
+                    self.discard_prepared_export_destination(targets[start], Some(batch))
+                        .await;
                 }
                 result
             }
@@ -4964,7 +4975,11 @@ impl PeerManager {
         promoted: bool,
     ) -> Result<ExportPolicyCohortOutcome, String> {
         use rustbgpd_telemetry::reason_labels::{PacedFallbackCause, PacedJob};
-        let handoff = Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply);
+        let handoff = Ok(
+            ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                prepared_batch: None,
+            },
+        );
         let Some(id) = preparation else {
             self.metrics.record_rib_paced_fallback(
                 PacedJob::DestinationPrestage,

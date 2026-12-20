@@ -1168,9 +1168,11 @@ fn answer_rib(
         RibUpdate::ReplacePeerExportPolicies { reply, .. } => {
             let _ = reply.send(match cohort_reply {
                 CohortReply::Committed => Ok(ExportPolicyCohortOutcome::Committed),
-                CohortReply::Authoritative | CohortReply::Paced => {
-                    Ok(ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply)
-                }
+                CohortReply::Authoritative | CohortReply::Paced => Ok(
+                    ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                        prepared_batch: None,
+                    },
+                ),
                 CohortReply::Rejected => Err("test: cohort rejected".to_string()),
             });
         }

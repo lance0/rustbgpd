@@ -3743,17 +3743,29 @@ impl RibManager {
                         pending.phase = Some(CleanPolicyTransitionPhase::Classify { cursor, seen, transition });
                         return CleanPolicyTransitionAdvance::Fallback(pending, PacedFallbackCause::IneligibleShape);
                     };
-                    // The cohort's destination is now known: consume the
-                    // completed-prestage record. A match hands ownership to
-                    // the transition (the Maintained/memberless arm of the
-                    // staging phase marks it for fallback cleanup); a
-                    // mismatch means the prepared group will never be
-                    // adopted — discard it now, by the exact staged gid.
-                    if let Some(prepared) = manager.prepared_destination.take()
-                        && prepared != destination
+                    // The cohort's destination is now known. Keep a matching
+                    // keyed preparation owned so a pre-commit fallback can hand
+                    // the completed table to the authoritative path; an unkeyed
+                    // preparation is consumed into the transition as before,
+                    // and a foreign batch ID or destination mismatch is
+                    // discarded by its exact staged gid so it is never adopted.
+                    let keyed_mismatch = manager.prepared_clean_batch.is_some()
+                        && pending.preparation.map(CohortPreparation::id)
+                            != manager.prepared_clean_batch;
+                    let owns_prepared = pending
+                        .preparation
+                        .map(CohortPreparation::id)
+                        .is_some_and(|id| manager.prepared_clean_batch == Some(id));
+                    if let Some(prepared) = manager
+                        .prepared_destination
+                        .take_if(|gid| !owns_prepared || *gid != destination)
+                        && (prepared != destination || keyed_mismatch)
                     {
                         manager.retire_prestaged_transition_inventory();
                         let _ = manager.discard_uncommitted_policy_transition_group(prepared);
+                        if keyed_mismatch {
+                            manager.prepared_clean_batch = None;
+                        }
                     }
                     super::retire_hash_set(&mut seen, &mut || checkpoint());
                     manager.replacement_checkpoint(true);
@@ -3797,10 +3809,13 @@ impl RibManager {
                                 .group_ribs
                                 .get(&destination)
                                 .is_some_and(|group| group.members.is_empty())
+                                && manager.prepared_destination != Some(destination)
                             {
-                                // A prepared (still unowned) destination: the
-                                // transition owns its cleanup on fallback
-                                // exactly like one it created itself.
+                                // An unkeyed prepared (still unowned) destination:
+                                // the transition owns its cleanup on fallback
+                                // exactly like one it created itself. A keyed
+                                // preparation stays in `prepared_destination` so
+                                // fallback can hand the completed table forward.
                                 pending.created_destination = Some(destination);
                             }
                             debug!(
@@ -11620,6 +11635,7 @@ impl RibManager {
             {
                 manager.retire_cancelled_optional_destination(gid, None);
             }
+            manager.prepared_clean_batch = None;
             if let Some(gid) = manager.paced_policy_destination {
                 manager.retire_prepared_first_group(gid);
             }

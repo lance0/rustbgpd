@@ -9397,6 +9397,11 @@ impl RibManager {
                             RibPolicyTransitionOutcome::Committed
                         };
                         manager.finish_policy_transition_observability(transition, member_count, done.elapsed());
+                        if shared != 0
+                            && let Some(id) = done.preparation.map(crate::update::CohortPreparation::id)
+                        {
+                            manager.prepared_clean_batch.take_if(|owner| *owner == id);
+                        }
                         let batch = done.source_batch;
                         let outcome = if let Some((first, exemplar)) = done.yielded() {
                             crate::update::ExportPolicyCohortOutcome::Yielded { first, exemplar }
@@ -9452,13 +9457,27 @@ impl RibManager {
                         if let Some(batch_id) = failed.source_batch {
                             Self::record_policy_source_batch(batch_id, 0, if cleanup.is_ok() { "handoff" } else { "failed" });
                         }
+                        let prepared_batch = cleanup
+                            .is_ok()
+                            .then(|| {
+                                failed
+                                    .preparation
+                                    .map(crate::update::CohortPreparation::id)
+                                    .filter(|id| {
+                                        manager.prepared_clean_batch == Some(*id)
+                                            && manager.completed_memberless_optional().is_some()
+                                    })
+                            })
+                            .flatten();
                         let reply = failed.take_reply();
                         restore_reply = failed.take_restore_handoff(&cleanup);
                         drop(failed);
                         manager.replacement_checkpoint(true);
                         if let Some(reply) = reply {
                             let result = cleanup.map(|()| {
-                                crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply
+                                crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                                    prepared_batch,
+                                }
                             });
                             terminal_reply = Some((reply, result));
                         }
@@ -9471,10 +9490,15 @@ impl RibManager {
                 }
                 if let Some((reply, result)) = terminal_reply {
                     self.publish_export_roster();
-                    if let Err(Ok(crate::update::ExportPolicyCohortOutcome::CommittedExcept {
-                        prepared_batch: Some(batch),
-                        ..
-                    })) = reply.send(result)
+                    if let Err(Ok(
+                        crate::update::ExportPolicyCohortOutcome::CommittedExcept {
+                            prepared_batch: Some(batch),
+                            ..
+                        }
+                        | crate::update::ExportPolicyCohortOutcome::RequiresAuthoritativePerPeerApply {
+                            prepared_batch: Some(batch),
+                        },
+                    )) = reply.send(result)
                     {
                         self.settle_prepared_clean_batch(batch);
                     }
