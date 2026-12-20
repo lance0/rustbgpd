@@ -518,11 +518,12 @@ holds under [Restart](#restart)).
   between pages. Below that threshold, the same replay applies when an
   existing group has vacant slots and more than 1,024 slots in total. A
   large withdrawal can leave such a group with very few live routes.
-  A client joining an existing single-best group can also
-  negotiate IPv4 or IPv6 FlowSpec alongside unicast if the FlowSpec
-  Loc-RIB is empty when it registers. A rule arriving during replay uses
-  normal FlowSpec delivery. This exception does not apply to building
-  the group or resynchronizing a lagging member.
+  A client joining an existing single-best group can also negotiate
+  global or VPN FlowSpec for IPv4 or IPv6 alongside unicast if the
+  Loc-RIB holds no FlowSpec rules in either scope when it registers.
+  A rule arriving during replay uses normal FlowSpec delivery. This
+  exception does not apply to building the group or resynchronizing a
+  lagging member.
   End-of-RIB follows the last page, at a route-batch
   boundary. A plain single-best member receives queued changes in order.
   If it spends eight consecutive writer turns on those changes, new changes
