@@ -1045,13 +1045,38 @@ never relative to the file's own directory: with
 `/etc/x/main.rpol` and `/etc/x/lib` both listed in `rpol_roots`,
 `import "lib/common.rpol"` in `main.rpol` is refused, while
 `import "common.rpol"` resolves. Listing `/etc/x` in `rpol_roots` admits both.
+A candidate outside confinement is skipped when a later admitted root has the
+same relative import path. Parents derived from `.rpol` and dataset paths join
+the policy directories only when they resolve to a directory; a non-directory
+parent never becomes a file root.
 The candidate's gRPC TLS and token file paths must be ones the running config
-already uses. The file each of those paths resolved to when the config was
-accepted is not admitted as a policy source until the next accepted reload,
+already uses. These checks apply to candidates over the API only; on-disk
+imports resolve as before. A confined API import treats a protected first hit
+like a path outside the roots, so it continues to a later admitted root copy
+and reports escape only when no copy resolves. The file each of those paths
+resolved to when the config was accepted is not admitted as a policy source
 across API commits, and neither is the file the path resolves to when a
 candidate is loaded; a credential symlink rotated in between therefore keeps
-both its old and its new target out. The check follows the configured path, so
-a credential file moved aside by rename is not covered under its new name.
+both its old and its new target out of that load. Credential file identities
+recorded when the config was accepted are carried unchanged across API
+commits, so the identity set stays bounded by the credentials; they keep a
+protected credential file refused under a new name after a rename, and a
+candidate load also records the identity of the credential target it resolves
+for that load. The running config file is not kept in that identity set: its
+accepted and capped superseded open descriptors protect it, including a
+renamed superseded config file, without accumulating refusals across API
+commits when inodes are reused. The accepted credential identity remains until
+the next accepted reload, which records the identities in effect for that
+config; a target observed only by an earlier candidate load, or a rotation no
+load observed, is not retained by identity for later loads. If an inode number
+is reused for a new credential file after a protected file was deleted, the
+new file can be refused by recorded identity until the next accepted reload;
+this fails closed. An unreadable protected path is tolerated only when that
+path has a recorded credential identity and the opened source has one link;
+an unrecorded path, including the running config path, or a multi-link source
+still fails closed. An unchanged SIGHUP keeps a root that was unresolved at
+acceptance unresolved even if a directory or symlink appears there later, and
+an explicit `rpol_roots` file entry still wins over a derived parent.
 Operator callers may stage candidate sources
 elsewhere, including on `ApplyEvpnRuntime`. For every API caller, compile and
 dataset errors for those files report path, line and column without quoting file text; `rbgp policy check`

@@ -2,6 +2,9 @@
 
 use super::*;
 use crate::update::{RoutePage, RoutePageError, RoutePageVersion, RouteQueryFilter, RouteQueryKey};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static POLICY_BEFORE_RELEASE_DONE: AtomicBool = AtomicBool::new(false);
 
 pub(in crate::manager) const SOURCE: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 1);
 const TARGET: Ipv4Addr = Ipv4Addr::new(192, 0, 2, 2);
@@ -211,6 +214,140 @@ async fn input_queued_mid_release_precedes_the_last_batch_and_its_marker() {
         v4_added_after_probe > 0,
         "the unrelated update waited for all released prefixes"
     );
+}
+
+#[tokio::test(start_paused = true)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "covers the first batch seam, reply timing, final attributes and the single End-of-RIB"
+)]
+async fn policy_replacement_waits_for_the_running_release_batch_only() {
+    use crate::manager::tests::update_groups::community_chain;
+
+    let new_community = 0xFDE8_00C9;
+    let (tx, rx) = mpsc::channel(16);
+    let mut manager = gated_source(rx);
+    let mut outbound = private_receiver(&mut manager, TARGET);
+    let expected = start_release(&mut manager);
+
+    // Drive the real continuations until this receiver has admitted its first batch.
+    let mut admitted = BTreeSet::new();
+    for _ in 0..ROUTES * 4 {
+        assert!(
+            manager.selection_convergence_held(FAMILY),
+            "release completed in one turn"
+        );
+        if !manager.release_delivery_pending() {
+            manager.resync_dirty_peers_bounded();
+        }
+        while let Ok(envelope) = outbound.try_recv() {
+            apply(&mut admitted, &envelope);
+            assert_eq!(envelope.end_of_rib, []);
+        }
+        if !admitted.is_empty() && !manager.release_delivery_pending() {
+            break;
+        }
+        let before = manager.loc_rib.len();
+        manager.advance_unicast_release();
+        assert!(
+            manager.loc_rib.len() - before <= 1024,
+            "family-sized selection turn"
+        );
+    }
+    assert!(!admitted.is_empty());
+    assert!(admitted.len() < expected.len());
+
+    let (reply, mut response) = oneshot::channel();
+    tx.try_send(RibUpdate::ReplacePeerExportPolicy {
+        expected_registration: None,
+        peer: peer_v4(TARGET),
+        export_policy: Some(community_chain(new_community)),
+        reply,
+    })
+    .unwrap();
+    POLICY_BEFORE_RELEASE_DONE.store(false, Ordering::SeqCst);
+    manager.actor_turn_check = Some(|m| {
+        if m.export_policy_for(peer_v4(TARGET)).is_some() && m.selection_convergence_held(FAMILY) {
+            POLICY_BEFORE_RELEASE_DONE.store(true, Ordering::SeqCst);
+        }
+    });
+    let task = tokio::spawn(manager.run_actor());
+
+    let mut table: std::collections::BTreeMap<Prefix, Vec<u32>> = admitted
+        .iter()
+        .map(|&prefix| (prefix, Vec::new()))
+        .collect();
+    let mut markers = 0;
+    let mut reply_at = None;
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let envelope = if reply_at.is_some() {
+                outbound.recv().await.expect("live receiver")
+            } else {
+                tokio::select! {
+                    biased;
+                    result = &mut response => {
+                        assert!(result.expect("policy reply").is_ok());
+                        reply_at = Some(table.len());
+                        continue;
+                    }
+                    envelope = outbound.recv() => envelope.expect("live receiver"),
+                }
+            };
+            for &(prefix, _) in envelope.unicast_withdrawals() {
+                assert!(
+                    table.remove(&prefix).is_some(),
+                    "withdrew an unadvertised prefix"
+                );
+            }
+            for route in envelope.announce.iter() {
+                assert_eq!(route.path_id, 0);
+                table.insert(route.prefix, route.communities().to_vec());
+            }
+            if !envelope.end_of_rib.is_empty() {
+                assert_eq!(envelope.end_of_rib, [FAMILY]);
+                markers += 1;
+                if table.len() == expected.len() && reply_at.is_some() {
+                    break;
+                }
+            }
+        }
+    })
+    .await
+    .expect("release and policy replacement did not finish");
+
+    let reply_at = reply_at.expect("policy replacement replied");
+    assert!(
+        POLICY_BEFORE_RELEASE_DONE.load(Ordering::SeqCst),
+        "policy replacement ran only after the whole release walk finished"
+    );
+    assert!(
+        reply_at < expected.len(),
+        "policy replacement waited for all released rows: {reply_at}/{}",
+        expected.len()
+    );
+    assert_eq!(
+        table.keys().copied().collect::<BTreeSet<_>>(),
+        expected,
+        "final advertised table"
+    );
+    assert!(
+        table
+            .values()
+            .all(|communities| communities == &vec![new_community]),
+        "every advertised route carries the replacement community"
+    );
+    assert_eq!(markers, 1, "one End-of-RIB after the last released route");
+
+    drop(tx);
+    let final_state = task.await.unwrap();
+    assert!(!final_state.eor_pending(peer_v4(TARGET)).contains(&FAMILY));
+    assert!(!final_state.owes(peer_v4(TARGET), FAMILY));
+    while let Ok(envelope) = outbound.try_recv() {
+        assert_eq!(envelope.end_of_rib, []);
+        assert!(envelope.announce.is_empty());
+        assert_eq!(envelope.unicast_withdrawals().count(), 0);
+    }
 }
 
 #[test]
@@ -2706,4 +2843,191 @@ fn a_waiting_cache_update_keeps_its_place_before_a_newer_one() {
     manager.handle_update(next);
     while manager.advance_validation_walk() {}
     assert!(Arc::ptr_eq(manager.aspa_table.as_ref().unwrap(), &newest));
+}
+
+fn setup_rearmed_partial_stage(
+    waiters_private: bool,
+) -> (
+    RibManager,
+    mpsc::Receiver<crate::update::OutboundRouteUpdate>,
+    usize,
+    HashSet<Prefix>,
+    Vec<mpsc::Receiver<crate::update::OutboundRouteUpdate>>,
+) {
+    use super::selection_deferral_dirty_rtbh::{connect, connect_session};
+    use crate::outbound_credit::CHUNK_ROWS;
+
+    let [w1, w2, w3] = [1, 2, 3].map(|n| Ipv4Addr::new(10, 0, 0, n));
+    let recv_addr = Ipv4Addr::new(198, 51, 100, 1);
+    let staged_route = make_indexed_route(20_000, SOURCE);
+    let mut manager = held_families(
+        mpsc::channel(1).1,
+        &[w1, w2, w3].map(|ip| (peer_v4(ip), FAMILY)),
+    );
+    super::distribution_window::untimed_window(&mut manager);
+
+    // W1 awaits EoR; W2's replacement teardown puts survivor 21 in
+    // `AwaitingRefresh`; W3 stays dormant (`AwaitingSession`).
+    let mut keep = vec![
+        connect_session(&mut manager, w1, 11, 256, true, false, waiters_private),
+        connect_session(&mut manager, w2, 21, 256, true, false, waiters_private),
+        connect_session(&mut manager, w2, 22, 256, true, false, waiters_private),
+    ];
+    manager.handle_update(RibUpdate::PeerDown {
+        peer: peer_v4(w2),
+        session_id: 22,
+    });
+    assert!(manager.selection_deferred(FAMILY));
+
+    register_test_peer(&mut manager, peer_v4(SOURCE), 1);
+    let initial_routes: Vec<Route> = (0..=u32::try_from(CHUNK_ROWS).unwrap())
+        .map(|n| make_indexed_route(n, SOURCE))
+        .collect();
+    let expected: HashSet<Prefix> = initial_routes
+        .iter()
+        .map(|r| r.prefix)
+        .chain(std::iter::once(staged_route.prefix))
+        .collect();
+    manager.handle_update(update(initial_routes, vec![]));
+    drain_route_chunks(&mut manager);
+    assert_eq!(
+        manager.deferred_selection_storage_shape_for_test(FAMILY).0,
+        CHUNK_ROWS + 1
+    );
+
+    // W1's EoR starts `Stage`. Advance until batch 1 (CHUNK_ROWS) retires while
+    // batch 2 (1 key) stays open, then admit `staged_route` while staged.
+    manager.handle_update(RibUpdate::EndOfRib {
+        peer: peer_v4(w1),
+        session_id: 11,
+        afi: FAMILY.0,
+        safi: FAMILY.1,
+    });
+    for _ in 0..128 {
+        if manager.deferred_selection_storage_shape_for_test(FAMILY).0 == 1 {
+            break;
+        }
+        manager.advance_unicast_release();
+    }
+    assert_eq!(
+        manager.deferred_selection_storage_shape_for_test(FAMILY).0,
+        1
+    );
+    assert!(manager.unicast_release_in_progress(FAMILY.0));
+    manager.handle_update(update(vec![staged_route], vec![]));
+    drain_route_chunks(&mut manager);
+    assert_eq!(
+        manager.deferred_selection_storage_shape_for_test(FAMILY).0,
+        1
+    );
+
+    // Dormant W3 cancels the partial `Stage` and re-arms deferral. A grouped
+    // receiver joins during the hold (new group when `waiters_private`, else
+    // existing group) and receives nothing before release.
+    keep.push(connect_session(
+        &mut manager,
+        w3,
+        31,
+        256,
+        true,
+        false,
+        waiters_private,
+    ));
+    assert!(manager.selection_deferred(FAMILY));
+    let recv_rx = connect(&mut manager, recv_addr, 256, false, false);
+    let gid = manager
+        .grouped_member_of(peer_v4(recv_addr))
+        .expect("receiver is grouped");
+    if waiters_private {
+        assert!(manager.group_ribs[&gid].table.is_empty());
+    }
+    assert!(!manager.deferred_selection_ledger_state_for_test(FAMILY).1);
+    (manager, recv_rx, gid, expected, keep)
+}
+
+/// Re-arming after a partial `Stage` walk has already retired its first batch
+/// from `deferred_selection_keys.unicast` (and admitted a new prefix while
+/// `selection_staged == true`) must still stage and deliver those prefixes to
+/// grouped receivers that found or join a group during the re-armed hold.
+#[tokio::test]
+async fn rearm_after_partial_stage_still_delivers_retired_and_staged_routes() {
+    let w2 = peer_v4(Ipv4Addr::new(10, 0, 0, 2));
+    let w3 = peer_v4(Ipv4Addr::new(10, 0, 0, 3));
+    let absorb = |msg: crate::update::OutboundRouteUpdate,
+                  seen: &mut HashSet<Prefix>,
+                  eors: &mut Vec<(Afi, Safi)>| {
+        for (p, _) in msg.unicast_withdrawals() {
+            seen.remove(p);
+        }
+        seen.extend(msg.announce.iter().map(|r| r.prefix));
+        eors.extend(msg.end_of_rib);
+    };
+
+    for waiters_private in [true, false] {
+        let (mut manager, mut recv_rx, gid, expected, _keep) =
+            setup_rearmed_partial_stage(waiters_private);
+        let (mut seen, mut eors) = (HashSet::new(), Vec::new());
+        while let Ok(msg) = recv_rx.try_recv() {
+            absorb(msg, &mut seen, &mut eors);
+        }
+        assert!(seen.is_empty());
+        assert_eq!(eors, []);
+
+        let (tx, rx) = mpsc::channel(8);
+        manager.rx = rx;
+        for msg in [
+            RibUpdate::EndOfRib {
+                peer: w3,
+                session_id: 31,
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            },
+            RibUpdate::BeginRouteRefresh {
+                peer: w2,
+                session_id: 21,
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            },
+            RibUpdate::EndRouteRefresh {
+                peer: w2,
+                session_id: 21,
+                afi: FAMILY.0,
+                safi: FAMILY.1,
+            },
+        ] {
+            tx.try_send(msg).unwrap();
+        }
+        let mut tx = Some(tx);
+        let manager = tokio::time::timeout(Duration::from_secs(15), async {
+            let mut actor = tokio::spawn(manager.run_actor());
+            loop {
+                tokio::select! {
+                    biased;
+                    Some(msg) = recv_rx.recv() => {
+                        absorb(msg, &mut seen, &mut eors);
+                        if tx.is_some() && eors.contains(&FAMILY) {
+                            assert_eq!(
+                                seen, expected,
+                                "waiters_private={waiters_private}: End-of-RIB arrived before all retired and staged routes"
+                            );
+                            tx.take();
+                        }
+                    }
+                    res = &mut actor => break res.unwrap(),
+                }
+            }
+        })
+        .await
+        .expect("actor finishes release");
+        while let Ok(msg) = recv_rx.try_recv() {
+            absorb(msg, &mut seen, &mut eors);
+        }
+
+        assert_eq!(eors, vec![FAMILY]);
+        assert_eq!(
+            seen, expected,
+            "waiters_private={waiters_private}: receiver must get retired batch-1 and staged routes"
+        );
+        assert_eq!(manager.group_ribs[&gid].table.len(), expected.len());
+    }
 }

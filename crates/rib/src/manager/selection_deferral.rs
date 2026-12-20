@@ -2040,6 +2040,7 @@ impl RibManager {
                 && self.owing_peer_in_scope(peer)
                 && self.owing_family_in_scope(peer, owed)
             {
+                self.restart_marker_walk(peer, family);
                 self.owe_whole_family(peer, owed);
             }
         }

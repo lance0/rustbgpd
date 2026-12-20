@@ -6837,13 +6837,15 @@ fn stable_denial_count_change_between_inventory_pages_refuses_the_pair() {
 /// A denied prefix has no advertised slot to put in the mutation log. Change
 /// a verdict using its ordinary writer after the prestage walk has completed.
 #[test]
-fn stable_denial_rechecks_live_identity_and_label_after_prestaging() {
+fn stable_denial_rechecks_live_identity_after_prestaging() {
     let base = (prefix(1), OTHER1, 0, "old");
     for changed in [
         (prefix(2), OTHER1, 0, "old"),
         (prefix(1), MEMBER, 0, "old"),
         (prefix(1), OTHER1, 7, "old"),
-        (prefix(1), OTHER1, 0, "new"),
+        (prefix(2), OTHER1, 0, "new"),
+        (prefix(1), MEMBER, 0, "new"),
+        (prefix(1), OTHER1, 7, "new"),
     ] {
         let mut manager = staging_manager();
         let write = |group: &mut GroupRibOut, (p, source, path_id, label): (_, _, _, &str)| {

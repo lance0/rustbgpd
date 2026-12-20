@@ -19,6 +19,9 @@ enum Feed {
     /// stream can be any length, and a block comes round again only after
     /// more distinct keys than the repair log holds.
     Replace,
+    /// Alternating multi-chunk withdrawals and re-announcements over the
+    /// same 16,384-prefix pool.
+    WithdrawReannounce,
 }
 
 /// Blocks of `rows` prefixes a replacing feed rotates through.
@@ -53,6 +56,21 @@ fn feed_message(feed: Feed, message: u32, rows: u32) -> RibUpdate {
             *withdrawn = block.map(|n| (feed_key(n), 0)).collect();
             update
         }
+        Feed::WithdrawReannounce => {
+            let blocks = replace_blocks(rows);
+            let block = (message / 2) % blocks;
+            let keys = block * rows..(block + 1) * rows;
+            if message.is_multiple_of(2) {
+                let mut update = test_routes_received(peer_v4(OTHER), Vec::new());
+                let RibUpdate::RoutesReceived { withdrawn, .. } = &mut update else {
+                    unreachable!()
+                };
+                *withdrawn = keys.map(|n| (feed_key(n), 0)).collect();
+                update
+            } else {
+                announce(keys, 100)
+            }
+        }
     }
 }
 
@@ -67,7 +85,7 @@ fn feed_fixture(
     register_test_peer(&mut manager, peer_v4(THIRD), 0);
     let installed = match feed {
         Feed::Announce => 0,
-        Feed::Replace => replace_blocks(rows) * rows,
+        Feed::Replace | Feed::WithdrawReannounce => replace_blocks(rows) * rows,
         Feed::Withdraw => messages * rows,
     };
     if installed > 0 {
@@ -211,7 +229,7 @@ async fn feed_counts(feed: Feed, messages: u32, rows: u32, marker_at: u32, joine
     let final_len = match feed {
         Feed::Announce => table + total + 1,
         Feed::Withdraw => table - total + 1,
-        Feed::Replace => table + 1,
+        Feed::Replace | Feed::WithdrawReannounce => table + 1,
     };
     assert_eq!(manager.loc_rib.len(), final_len);
     assert_eq!(joiner, manager.grouped_member_of(founder).is_some());
@@ -421,6 +439,87 @@ async fn actor_registers_the_joiner_during_a_multi_chunk_stream() {
             actor_case(feed, messages, rows).await;
         }
     }
+}
+
+/// Sustained multi-chunk withdraw/re-announce input through the real actor
+/// loop: the founder finishes its first-group build while input continues,
+/// within a bounded discovery and repair budget (zero restarts).
+#[tokio::test]
+async fn actor_finishes_first_group_build_during_withdraw_reannounce_stream() {
+    let before = crate::manager::slice_timing::group_work();
+    // 32,768 routes (65,536 buckets = 64 discovery pages). Alternating
+    // discovery with repairs on 2-chunk messages completes 64 discovery pages
+    // within ~44 messages (~128 build turns); querying at message 60 (3/4 of
+    // 80) fails if repairs preempt discovery whenever the repair log is
+    // non-empty (which requires 64 messages).
+    let (during, after) = actor_case(Feed::WithdrawReannounce, 80, 2048).await;
+    let work = crate::manager::slice_timing::group_work();
+    let delta = |stage: &str| {
+        work.get(stage).copied().unwrap_or(0) - before.get(stage).copied().unwrap_or(0)
+    };
+    let discovery_buckets = delta("first_group_discovery");
+    let repair_keys = delta("first_group_repairs");
+    let retired_slots = delta("first_group_retired_slots");
+
+    assert!(
+        !during.is_empty() && during == after,
+        "founder should finish before message 60 while withdraw/re-announce continues: during={during:?} after={after:?}"
+    );
+    assert_eq!(
+        retired_slots, 0,
+        "multi-chunk flap must not restart the build"
+    );
+    assert_eq!(
+        discovery_buckets, 65_536,
+        "expected exact 64 discovery pages with no rewound or discarded pages"
+    );
+    // At most 96 repair pages (98,304 keys); without discovery turns beside
+    // repairs the build needs >= 128 repair pages before finishing.
+    assert!(
+        repair_keys <= 96 * PAGE,
+        "repair work {repair_keys} exceeded bounded build turns ({} pages)",
+        repair_keys.div_ceil(PAGE)
+    );
+}
+
+/// Sustained multi-chunk new-prefix growth through the real actor loop: once
+/// growth stops, the founder finishes within a bounded number of discovery and
+/// repair pages, with zero restarts, exact routes, and one End-of-RIB per
+/// family.
+#[tokio::test]
+async fn actor_finishes_first_group_build_after_sustained_new_prefix_growth_stops() {
+    let before = crate::manager::slice_timing::group_work();
+    // 6 x 16,378 = 98,268 new prefixes spread evenly across shards, raising
+    // the table from 16,384 to 114,653 routes (262,144 buckets across 16
+    // shards) before input stops.
+    let (_during, at_feed_end) = actor_case(Feed::Announce, 6, 16378).await;
+    let work = crate::manager::slice_timing::group_work();
+    let delta = |stage: &str| {
+        work.get(stage).copied().unwrap_or(0) - before.get(stage).copied().unwrap_or(0)
+    };
+    let discovery_buckets = delta("first_group_discovery");
+    let repair_keys = delta("first_group_repairs");
+    let retired_slots = delta("first_group_retired_slots");
+
+    assert!(
+        at_feed_end.is_empty(),
+        "new-prefix growth postpones the join until the feed ends, got {at_feed_end:?}"
+    );
+    assert_eq!(
+        retired_slots, 0,
+        "new-prefix growth must not overflow or restart the build"
+    );
+    // Final table has 262,144 buckets (256 pages); allow one full shard-growth
+    // pass of rewound buckets on top of the final scan.
+    assert!(
+        discovery_buckets <= 2 * 262_144,
+        "discovery buckets {discovery_buckets} exceeded bounded completion"
+    );
+    // Every new route (98,268 + 1 marker) is repaired at most once.
+    assert!(
+        repair_keys <= 6 * 16_378 + PAGE,
+        "repair keys {repair_keys} exceeded bounded new-prefix repairs"
+    );
 }
 
 /// A live first-group build keeps the queue in strict arrival order: the

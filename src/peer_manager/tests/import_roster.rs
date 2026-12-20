@@ -526,3 +526,167 @@ async fn configured_peer_registration_publishes_the_roster_once() {
     tx.send(PeerManagerCommand::Shutdown).await.unwrap();
     handle.await.unwrap();
 }
+
+fn roster_burst_peer(subnet: u8, index: usize) -> IpAddr {
+    let hi = u8::try_from(index / 254).expect("test peer index fits /16");
+    let lo = u8::try_from(index % 254).expect("remainder fits u8") + 1;
+    IpAddr::V4(Ipv4Addr::new(10, subnet, hi, lo))
+}
+
+#[tokio::test]
+async fn dynamic_back_to_idle_burst_publishes_roster_once() {
+    let mut results = Vec::new();
+    for count in [8usize, 32, 128] {
+        let mut mgr = test_peer_manager();
+        let roster = mgr.import_roster();
+        let rows = Arc::clone(&mgr.peers.published_rows);
+        let mut first = None;
+        for i in 0..count {
+            let address = roster_burst_peer(20, i);
+            let session_id = 30_000 + i as u64;
+            insert_test_dynamic_managed_peer(
+                &mut mgr,
+                address,
+                session_id,
+                fake_peer_handle(address, SessionState::Idle, None, Arc::default()),
+                true,
+                IpAddr::V4(Ipv4Addr::new(10, 20, 0, 0)),
+                16,
+                "dynamic",
+            );
+            let notice = SessionNotification::BackToIdle {
+                session_id,
+                role: rustbgpd_transport::SessionRole::Primary,
+                peer_addr: address,
+            };
+            if first.is_none() {
+                first = Some(notice);
+            } else {
+                mgr.session_notify_tx.send(notice).unwrap();
+            }
+        }
+        let version_before = roster.load().version();
+        let rows_before = rows.load(Ordering::Relaxed);
+        mgr.handle_session_notification(first.unwrap()).await;
+        mgr.assert_import_roster_projection();
+        assert!(roster.load().peers().is_empty());
+        let publishes = roster.load().version() - version_before;
+        let sorted_rows = rows.load(Ordering::Relaxed) - rows_before;
+        results.push((count, publishes, sorted_rows));
+    }
+    for (count, publishes, sorted_rows) in results {
+        assert_eq!(
+            publishes, 1,
+            "dropping {count} dynamic peers in one round should publish once (got {publishes}, rows={sorted_rows})"
+        );
+        assert_eq!(
+            sorted_rows, 0,
+            "dropping all {count} dynamic peers in one batch publishes an empty roster (got {sorted_rows} rows)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn collision_promotion_publishes_winning_handle_in_import_roster() {
+    let mut mgr = test_peer_manager();
+    let roster = mgr.import_roster();
+    let mut first = None;
+    let mut expected = Vec::with_capacity(8);
+    for i in 0..8usize {
+        let address = roster_burst_peer(21, i);
+        insert_test_managed_peer_with_asn(
+            &mut mgr,
+            address,
+            65002,
+            fake_peer_handle(
+                address,
+                SessionState::OpenConfirm,
+                Some(Ipv4Addr::new(10, 0, 0, 2)),
+                Arc::default(),
+            ),
+            false,
+        );
+        let candidate_id = 20_000 + i as u64;
+        attach_test_pending_inbound(
+            &mut mgr,
+            address,
+            fake_peer_handle(
+                address,
+                SessionState::OpenConfirm,
+                Some(Ipv4Addr::new(10, 0, 0, 2)),
+                Arc::default(),
+            ),
+            candidate_id,
+        );
+        expected.push((address, candidate_id));
+        let open = SessionNotification::OpenReceived {
+            session_id: candidate_id,
+            role: rustbgpd_transport::SessionRole::InboundCandidate,
+            peer_addr: address,
+            remote_router_id: Ipv4Addr::new(10, 0, 0, 2),
+            peer_asn: 65002,
+            graceful_restart: false,
+        };
+        if first.is_none() {
+            first = Some(open);
+        } else {
+            mgr.session_notify_tx.send(open).unwrap();
+        }
+    }
+    mgr.handle_session_notification(first.unwrap()).await;
+    mgr.assert_import_roster_projection();
+    let published = roster.load();
+    for (address, candidate_id) in expected {
+        assert_eq!(
+            published.unique_peer(address).unwrap().session_id,
+            candidate_id
+        );
+    }
+}
+
+/// The ordinary-cohort roster batch ends before `finish_notification_round`
+/// waits on session teardown or RIB barriers, so the retiring dynamic session
+/// is already absent from the published import roster while the retirement
+/// wait is held. Fails if `end_batch` moves after `finish_notification_round`.
+#[tokio::test]
+async fn dynamic_retirement_publishes_roster_before_retirement_wait() {
+    let mut mgr = test_peer_manager();
+    let roster = mgr.import_roster();
+    let address = roster_burst_peer(22, 0);
+    let session_id = 40_001;
+    insert_test_dynamic_managed_peer(
+        &mut mgr,
+        address,
+        session_id,
+        fake_peer_handle(address, SessionState::Idle, None, Arc::default()),
+        true,
+        IpAddr::V4(Ipv4Addr::new(10, 22, 0, 0)),
+        16,
+        "dynamic",
+    );
+    assert!(roster.load().unique_peer(address).is_some());
+
+    let (entered, at_retirement) = oneshot::channel();
+    let (release, resume) = oneshot::channel();
+    mgr.test_retirement_hold = Some((entered, resume));
+    let notice = SessionNotification::BackToIdle {
+        session_id,
+        role: rustbgpd_transport::SessionRole::Primary,
+        peer_addr: address,
+    };
+    let task = tokio::spawn(async move {
+        mgr.handle_session_notification(notice).await;
+        mgr
+    });
+
+    at_retirement.await.unwrap();
+    let published = roster.load();
+    assert!(
+        published.unique_peer(address).is_none() && published.peers().is_empty(),
+        "retiring dynamic peer must be absent from the published roster before retirement waits"
+    );
+
+    release.send(()).unwrap();
+    let mgr = task.await.unwrap();
+    mgr.assert_import_roster_projection();
+}

@@ -347,6 +347,33 @@ class ExportPairsScenarioTests(unittest.TestCase):
                     self.assertFalse(out.exists())
 
 
+class NeighborChurnScenarioTests(unittest.TestCase):
+    def test_off_is_byte_identical_and_on_reserves_only_the_next_address(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("GEN_", "RELOADSTALL_"))}
+        env.update(GEN_TRIP_MAX_PREFIXES="100", GEN_TRIP_RESTART_SECONDS="20")
+        with tempfile.TemporaryDirectory(prefix="churn-gen-", dir="/tmp") as tmp:
+            out = Path(tmp)
+            args = [sys.executable, str(GENERATOR), "200", tmp, "1790", "200"]
+
+            def generate(**options):
+                subprocess.run(args, env={**env, **options}, capture_output=True, check=True)
+                return {p.name: p.read_bytes() for p in out.iterdir()}
+
+            plain = generate()
+            self.assertEqual(plain, generate(RELOADSTALL_NEIGHBOR_CHURN="0"))
+            baseline = tomllib.loads(plain["config.toml"].decode())
+            self.assertNotIn("dynamic_neighbors", baseline)
+            enabled = generate(RELOADSTALL_NEIGHBOR_CHURN="1")
+            config = tomllib.loads(enabled["config.toml"].decode())
+            self.assertEqual(config["neighbors"], baseline["neighbors"])
+            self.assertEqual(config["dynamic_neighbors"], [
+                {"prefix": "127.1.1.1/32", "remote_asn": 64712, "peer_group": "churn"},
+            ])
+            self.assertTrue(config["peer_groups"]["churn"]["graceful_restart"])
+            for name in ("gen-a.rpol", "gen-b.rpol", "member.rpol"):
+                self.assertIn(b"policy probe-none", enabled[name])
+
+
 class QuietProbeScenarioTests(unittest.TestCase):
     def generate(self, directory: Path, env: dict[str, str] | None = None,
                  changed_peers: int | None = None):

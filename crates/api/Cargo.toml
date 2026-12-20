@@ -43,6 +43,9 @@ nix = { workspace = true, features = ["fs", "user"] }
 uuid.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(target_os = "linux")'.dependencies]
+rustix.workspace = true
+
 [build-dependencies]
 tonic-prost-build.workspace = true
 protoc-bin-vendored = "3"

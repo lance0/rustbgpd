@@ -9,6 +9,7 @@ use super::*;
 
 const PRIOR: u32 = 0xfde8_0021;
 const NEXT: u32 = PRIOR + 1;
+const THIRD: u32 = NEXT + 1;
 const ROWS: u16 = 2050;
 
 type RestoreReply =
@@ -258,6 +259,114 @@ async fn closed_mandatory_restore_reinstalls_prior_after_accepted_forward() {
         assert_eq!(seen, [NEXT, PRIOR]);
         assert_tag(&manager, peer, sentinel, PRIOR);
     }
+}
+
+#[tokio::test]
+async fn second_reload_waits_for_the_accepted_reload_build() {
+    use oneshot::error::TryRecvError::Empty;
+
+    let mut reload = Reload::new();
+    let mut first = reload.forward_with(replacements(NEXT));
+    reload.accept();
+    assert_eq!(first.try_recv(), Err(Empty));
+
+    let (marker, update) = other_marker();
+    reload.primary.try_send(update).unwrap();
+    build_turns_until_installed(&mut reload.manager, marker).await;
+    for rx in &mut reload.outputs {
+        let mut seen = Vec::new();
+        while let Ok(update) = rx.try_recv() {
+            seen.extend(marker_tags(&update, marker));
+        }
+        assert_eq!(seen, [PRIOR], "old policy served the live update");
+    }
+    assert_eq!(first.try_recv(), Err(Empty));
+    assert!(
+        reload.manager.accepted_reload_build(),
+        "the first build is still accepted when the second command arrives"
+    );
+
+    let mut second = reload.forward_with(replacements(THIRD));
+    assert_eq!(second.try_recv(), Err(Empty));
+    assert!(reload.manager.accepted_reload_build());
+
+    let (manager, tags) = reload.finish(marker).await;
+    assert_eq!(first.try_recv().unwrap().unwrap(), Vec::<PeerId>::new());
+    assert_eq!(second.try_recv().unwrap().unwrap(), Vec::<PeerId>::new());
+    for (peer, seen) in [receiver(1), receiver(2)].into_iter().zip(tags) {
+        assert_eq!(seen, [NEXT, THIRD], "marker tags");
+        assert_tag(&manager, peer, marker, THIRD);
+    }
+}
+
+#[tokio::test]
+async fn failover_to_live_session_waits_for_the_accepted_reload_build() {
+    use oneshot::error::TryRecvError::Empty;
+
+    let mut reload = Reload::new();
+    let peer = receiver(2);
+    let (up2, mut rx2) = registration(peer, 2, PRIOR);
+    reload.manager.handle_update(up2);
+    finish(&mut reload.manager);
+    assert_eq!(reload.manager.current_session_id(peer), Some(2));
+    assert_eq!(
+        reload.manager.live_sessions.get(&peer).map_or(0, Vec::len),
+        2,
+        "session 1 must survive for failover"
+    );
+    for rx in &mut reload.outputs {
+        while rx.try_recv().is_ok() {}
+    }
+    while rx2.try_recv().is_ok() {}
+
+    let mut reload_reply = reload.forward_with(replacements(NEXT));
+    let marker = reload.accept();
+    assert!(reload.manager.accepted_reload_build());
+    reload
+        .primary
+        .try_send(RibUpdate::PeerDown {
+            peer,
+            session_id: 2,
+        })
+        .unwrap();
+    assert_eq!(reload.manager.current_session_id(peer), Some(2));
+    assert_eq!(reload_reply.try_recv(), Err(Empty));
+
+    let Reload {
+        manager,
+        primary,
+        mut outputs,
+    } = reload;
+    drop(primary);
+    let mut actor = Box::pin(manager.run_actor());
+    let mut table = std::collections::BTreeMap::new();
+    let mut markers = 0;
+    let manager = poll_fn(|cx| {
+        let result = actor.as_mut().poll(cx);
+        while outputs[0].try_recv().is_ok() {}
+        while let Ok(update) = outputs[1].try_recv() {
+            for (prefix, _) in update.unicast_withdrawals() {
+                table.remove(prefix);
+            }
+            for row in update.announce.iter() {
+                table.insert(row.prefix, row.communities().to_vec());
+            }
+            markers += update.end_of_rib.len();
+        }
+        while rx2.try_recv().is_ok() {}
+        result
+    })
+    .await;
+    let _ = marker;
+    assert_eq!(
+        reload_reply.try_recv().unwrap().unwrap(),
+        Vec::<PeerId>::new()
+    );
+    assert_eq!(manager.current_session_id(peer), Some(1));
+    assert_eq!(manager.outbound_session_ids.get(&peer), Some(&1));
+    assert_eq!(table.len(), usize::from(ROWS));
+    assert!(table.values().all(|tags| tags == &[NEXT]));
+    assert_eq!(markers, 1);
 }
 
 #[tokio::test]
